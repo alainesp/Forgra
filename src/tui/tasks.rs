@@ -1,0 +1,3567 @@
+use super::diff_view::highlighted_file_text_without_line_numbers;
+use super::markdown::markdown_preview_text;
+use super::task_labels::{active_task_display_name, task_display_name};
+use super::*;
+#[cfg(test)]
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+#[cfg(not(test))]
+use std::process::Command;
+
+#[cfg(test)]
+use crate::task_delivery::final_patch_path_is_real;
+use crate::task_delivery::{
+    DeliveryChannel, TaskDeliveryState, classify_task_delivery_for_parts,
+    delivery_queue_item_matches, delivery_queue_status_is_outstanding, task_delivery_status_ready,
+};
+use crate::task_runner::prepare_blocked_resume_rework;
+
+const TASK_OUTPUT_LIST_MIN_WIDTH: u16 = 24;
+const TASK_OUTPUT_LIST_MAX_WIDTH: u16 = 34;
+const TASK_OUTPUT_CONTENT_MIN_WIDTH: u16 = 44;
+const TASK_OUTPUT_HEADER_ACTION_RIGHT_GUTTER: u16 = 1;
+const TASK_OUTPUT_CONTENT_COPY_ACTION_RIGHT_GUTTER: u16 = 2;
+const TASK_ARTIFACT_PREVIEW_OVERSCAN_ROWS: usize = 2;
+const SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT: u64 = 4 * 1024;
+const SAVED_TASK_REPLAY_SIZE_LIMIT: u64 = FILE_SIZE_LIMIT;
+const STARTUP_INTERRUPTED_TASK_ERROR: &str = "Task interrupted before startup recovery.";
+const TASK_EVENT_BATCH_WINDOW: Duration = Duration::from_millis(50);
+const TASK_EVENT_BATCH_EVENT_CAP: usize = 64;
+const TASK_EVENT_BATCH_BYTE_CAP: usize = 16 * 1024;
+pub(super) const ACTIVE_TASK_STARTING_PLACEHOLDER: &str =
+    "Task is starting, waiting for terminal output...";
+
+#[cfg(test)]
+thread_local! {
+    static TEST_OPENED_ARTIFACTS_FOLDER: RefCell<Option<Utf8PathBuf>> = const { RefCell::new(None) };
+}
+
+mod output_actions;
+mod output_entries;
+mod output_preview;
+mod recent;
+mod status;
+mod transcript_reader;
+mod transcript_replay;
+
+pub(super) use output_actions::*;
+pub(super) use output_entries::*;
+pub(super) use output_preview::*;
+pub(super) use recent::*;
+pub(super) use status::*;
+pub(super) use transcript_reader::*;
+pub(super) use transcript_replay::*;
+
+#[derive(Debug, Clone)]
+pub(super) struct TaskOutputTabState {
+    pub(in crate::tui) task_id: Option<Uuid>,
+    pub(in crate::tui) active_task_key: Option<TaskKey>,
+    pub(in crate::tui) entries: Vec<TaskOutputEntry>,
+    pub(in crate::tui) selected_output: usize,
+    pub(in crate::tui) expanded_steps: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+enum TaskOutputTabSnapshot {
+    Task {
+        task_id: Uuid,
+        expanded_steps: BTreeSet<String>,
+        selected_output: usize,
+    },
+    Active {
+        task_key: Option<TaskKey>,
+        task_id: Option<Uuid>,
+        selected_output: usize,
+        selected_output_key: Option<TaskOutputSelectionKey>,
+        expanded_steps: BTreeSet<String>,
+        output_selection_locked: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TaskOutputHeaderActionRender {
+    action: TaskOutputAction,
+    icon: &'static str,
+    right_gutter: u16,
+    enabled: bool,
+}
+
+struct ActiveSemanticTranscriptViewport {
+    text: Text<'static>,
+    scroll: usize,
+    header_lines: Vec<(usize, usize)>,
+}
+
+impl TuiApp {
+    pub(super) fn render_task_tab(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        pane_id: u64,
+        tab_id: u64,
+        tab: &TaskTab,
+        pane_focused: bool,
+    ) {
+        self.render_task_output_tab(frame, area, pane_id, tab_id, tab, pane_focused);
+    }
+
+    pub(super) fn render_active_task_tab(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        pane_id: u64,
+        tab_id: u64,
+        tab: &ActiveTaskTab,
+        pane_focused: bool,
+    ) {
+        self.render_active_task_output_browser(frame, area, pane_id, tab_id, tab, pane_focused);
+    }
+
+    fn render_task_output_tab(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        pane_id: u64,
+        tab_id: u64,
+        tab: &TaskTab,
+        pane_focused: bool,
+    ) {
+        let state = self
+            .task_output_state_for_tab(tab_id)
+            .unwrap_or_else(|| TaskOutputTabState {
+                task_id: Some(tab.task_id),
+                active_task_key: None,
+                entries: Vec::new(),
+                selected_output: tab.output.selected,
+                expanded_steps: tab.output.expanded_folders.clone(),
+            });
+        let run = state
+            .task_id
+            .and_then(|task_id| self.recent_task(task_id).cloned());
+        self.render_task_output_browser(
+            frame,
+            area,
+            pane_id,
+            tab_id,
+            run.as_ref(),
+            state.active_task_key,
+            &state.entries,
+            state.selected_output,
+            tab.output.focus,
+            tab.output.transcript_scroll,
+            tab.output.content_scroll,
+            false,
+            pane_focused,
+        );
+    }
+
+    fn render_active_task_output_browser(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        pane_id: u64,
+        tab_id: u64,
+        tab: &ActiveTaskTab,
+        pane_focused: bool,
+    ) {
+        let output_state =
+            self.task_output_state_for_tab(tab_id)
+                .unwrap_or_else(|| TaskOutputTabState {
+                    task_id: tab.task_id,
+                    active_task_key: tab.task_key,
+                    entries: live_task_output_entries(),
+                    selected_output: tab.output.selected,
+                    expanded_steps: tab.output.expanded_folders.clone(),
+                });
+        let run = output_state
+            .task_id
+            .and_then(|task_id| self.recent_task(task_id).cloned());
+        self.render_task_output_browser(
+            frame,
+            area,
+            pane_id,
+            tab_id,
+            run.as_ref(),
+            output_state.active_task_key,
+            &output_state.entries,
+            output_state.selected_output,
+            tab.output.focus,
+            tab.output.transcript_scroll,
+            tab.output.content_scroll,
+            tab.follow_tail,
+            pane_focused,
+        );
+    }
+
+    pub(in crate::tui) fn task_output_state_for_tab(
+        &mut self,
+        tab_id: u64,
+    ) -> Option<TaskOutputTabState> {
+        let snapshot = self.tab_by_id(tab_id).and_then(|tab| match &tab.kind {
+            MainTabKind::Task(run) => Some(TaskOutputTabSnapshot::Task {
+                task_id: run.task_id,
+                expanded_steps: run.output.expanded_folders.clone(),
+                selected_output: run.output.selected,
+            }),
+            MainTabKind::ActiveTask(run) => Some(TaskOutputTabSnapshot::Active {
+                task_key: run.task_key,
+                task_id: run.task_id,
+                selected_output: run.output.selected,
+                selected_output_key: run.output.selected_key.clone(),
+                expanded_steps: run.output.expanded_folders.clone(),
+                output_selection_locked: run.output_selection_locked,
+            }),
+            _ => None,
+        })?;
+
+        match snapshot {
+            TaskOutputTabSnapshot::Task {
+                task_id,
+                expanded_steps,
+                selected_output,
+            } => {
+                let entries = self
+                    .recent_task(task_id)
+                    .cloned()
+                    .map(|run| self.cached_task_output_entries(tab_id, &run, &expanded_steps))
+                    .unwrap_or_default();
+                Some(TaskOutputTabState {
+                    task_id: Some(task_id),
+                    active_task_key: None,
+                    entries,
+                    selected_output,
+                    expanded_steps,
+                })
+            }
+            TaskOutputTabSnapshot::Active {
+                task_key,
+                task_id,
+                selected_output,
+                selected_output_key,
+                expanded_steps,
+                output_selection_locked,
+            } => {
+                let recent = task_id.and_then(|task_id| self.recent_task(task_id).cloned());
+                let expanded_steps = if !output_selection_locked && expanded_steps.is_empty() {
+                    recent
+                        .as_ref()
+                        .and_then(default_active_task_output_step_id)
+                        .map(|step_id| BTreeSet::from([step_id]))
+                        .unwrap_or_default()
+                } else {
+                    expanded_steps
+                };
+                let task_entries = recent
+                    .as_ref()
+                    .map(|run| self.cached_task_output_entries(tab_id, run, &expanded_steps));
+                let uses_task_entries = task_entries
+                    .as_ref()
+                    .is_some_and(|entries| task_output_entries_have_selectable_file(entries));
+                let entries = if uses_task_entries {
+                    task_entries.unwrap_or_default()
+                } else {
+                    live_task_output_entries()
+                };
+                let selected_output = if !output_selection_locked {
+                    if uses_task_entries {
+                        recent
+                            .as_ref()
+                            .map(|run| default_task_output_selection_from_entries(run, &entries))
+                            .unwrap_or(selected_output)
+                    } else {
+                        1
+                    }
+                } else if let Some(key) = selected_output_key.as_ref() {
+                    selected_output_for_key(&entries, key).unwrap_or(selected_output)
+                } else {
+                    selected_output
+                };
+                let selected_output = selected_output.min(entries.len().saturating_sub(1));
+                Some(TaskOutputTabState {
+                    task_id,
+                    active_task_key: task_key,
+                    entries,
+                    selected_output,
+                    expanded_steps,
+                })
+            }
+        }
+    }
+
+    fn cached_task_output_entries(
+        &mut self,
+        tab_id: u64,
+        run: &RecentTask,
+        expanded_steps: &BTreeSet<String>,
+    ) -> Vec<TaskOutputEntry> {
+        let key = task_output_entries_cache_key(run, expanded_steps);
+        if let Some(cache) = self.task_output_entries_cache.get(&tab_id)
+            && cache.key == key
+        {
+            return cache.entries.clone();
+        }
+        let entries = task_output_entries(run, expanded_steps);
+        self.task_output_entries_cache.insert(
+            tab_id,
+            TaskOutputEntriesCache {
+                key,
+                entries: entries.clone(),
+            },
+        );
+        entries
+    }
+
+    fn task_artifact_preview(
+        &mut self,
+        tab_id: u64,
+        path: &Utf8Path,
+        area: Rect,
+    ) -> &TaskArtifactPreviewCache {
+        let markdown_options = TuiApp::markdown_preview_options_for_area(area, self.icon_mode);
+        let fold_state = self
+            .transcript_fold_states
+            .get(&tab_id)
+            .cloned()
+            .unwrap_or_default();
+        let animation_frame = tui_running_status_frame();
+        let cached_has_running_commands = self
+            .task_artifact_preview_cache
+            .get(&tab_id)
+            .is_some_and(|cache| cache.has_running_commands);
+        let key = TaskArtifactPreviewCacheKey {
+            path: path.to_path_buf(),
+            file: file_signature(path),
+            palette: self.palette,
+            icon_mode: self.icon_mode,
+            markdown_options,
+            transcript_fold_signature: fold_state.signature(),
+            preview_width: area.width,
+            animation_frame: cached_has_running_commands.then_some(animation_frame),
+        };
+        let cache_valid = self
+            .task_artifact_preview_cache
+            .get(&tab_id)
+            .is_some_and(|cache| cache.key == key);
+        if !cache_valid {
+            let render = renderable_artifact_text(
+                path,
+                self.palette,
+                markdown_options,
+                &fold_state,
+                self.icon_mode,
+                animation_frame,
+            );
+            let key = TaskArtifactPreviewCacheKey {
+                animation_frame: render.has_running_commands.then_some(animation_frame),
+                ..key
+            };
+            let text = render.text;
+            let line_count = wrapped_artifact_preview_line_count(&text, area.width);
+            let semantic_header_lines =
+                wrapped_semantic_header_lines(&text, &render.semantic_header_lines, area.width);
+            self.task_artifact_preview_cache.insert(
+                tab_id,
+                TaskArtifactPreviewCache {
+                    key,
+                    text,
+                    line_count,
+                    semantic_header_lines,
+                    has_running_commands: render.has_running_commands,
+                },
+            );
+        }
+        self.task_artifact_preview_cache
+            .get(&tab_id)
+            .expect("artifact preview cache was populated")
+    }
+
+    fn active_semantic_transcript_cache(
+        &mut self,
+        task_key: TaskKey,
+        tab_id: u64,
+        viewport_width: u16,
+    ) -> Option<&LiveSemanticTranscriptRenderCache> {
+        let markdown_options = TuiApp::markdown_preview_options_for_area(
+            Rect::new(0, 0, viewport_width, 0),
+            self.icon_mode,
+        );
+        let fold_state = self
+            .transcript_fold_states
+            .get(&tab_id)
+            .cloned()
+            .unwrap_or_default();
+        let active = self.active_tasks.get_mut(&task_key)?;
+        if active.semantic_transcript.is_empty() {
+            return None;
+        }
+        let animation_frame = tui_running_status_frame();
+        let cached_has_running_commands = active
+            .semantic_transcript
+            .render_cache()
+            .is_some_and(|cache| cache.has_running_commands);
+        let key = LiveSemanticTranscriptRenderCacheKey {
+            version: active.semantic_transcript.version(),
+            fold_signature: fold_state.signature(),
+            palette: self.palette,
+            viewport_width,
+            icon_mode: self.icon_mode,
+            animation_frame: cached_has_running_commands.then_some(animation_frame),
+        };
+        if !active.semantic_transcript.render_cache_matches(&key) {
+            let rendered = render_semantic_transcript_preview(
+                active.semantic_transcript.events(),
+                &fold_state,
+                self.palette,
+                markdown_options,
+                self.icon_mode,
+                animation_frame,
+            );
+            let key = LiveSemanticTranscriptRenderCacheKey {
+                animation_frame: rendered.has_running_commands.then_some(animation_frame),
+                ..key
+            };
+            let (text, header_lines) =
+                wrapped_semantic_transcript_render(&rendered, viewport_width);
+            let rebuild_count = active.semantic_transcript.next_render_cache_rebuild_count();
+            active
+                .semantic_transcript
+                .update_render_cache(LiveSemanticTranscriptRenderCache {
+                    key,
+                    line_count: text.lines.len().max(1),
+                    text,
+                    header_lines,
+                    rebuild_count,
+                    has_running_commands: rendered.has_running_commands,
+                });
+        }
+        active.semantic_transcript.render_cache()
+    }
+
+    fn active_semantic_transcript_context_for_tab(
+        &self,
+        tab_id: u64,
+    ) -> Option<(TaskKey, usize, bool)> {
+        let tab = self.tab_by_id(tab_id)?;
+        let (task_key, scroll, follow_tail) = match &tab.kind {
+            MainTabKind::ActiveTask(run) => {
+                (run.task_key?, run.output.transcript_scroll, run.follow_tail)
+            }
+            _ => return None,
+        };
+        self.active_tasks
+            .get(&task_key)
+            .is_some_and(|active| !active.semantic_transcript.is_empty())
+            .then_some((task_key, scroll, follow_tail))
+    }
+
+    fn active_semantic_transcript_viewport(
+        &mut self,
+        task_key: TaskKey,
+        tab_id: u64,
+        transcript_scroll: usize,
+        follow_tail: bool,
+        viewport_height: u16,
+        viewport_width: u16,
+    ) -> Option<ActiveSemanticTranscriptViewport> {
+        let cache = self.active_semantic_transcript_cache(task_key, tab_id, viewport_width)?;
+        let max_scroll = cache
+            .line_count
+            .saturating_sub(usize::from(viewport_height).max(1));
+        let scroll = live_tail_relative_scroll_to_top(transcript_scroll, follow_tail, max_scroll);
+        let text = live_semantic_transcript_viewport_text(cache, scroll, viewport_height);
+        let header_lines = cache.header_lines.clone();
+        Some(ActiveSemanticTranscriptViewport {
+            text,
+            scroll,
+            header_lines,
+        })
+    }
+
+    fn active_semantic_transcript_scroll_for_tab(
+        &mut self,
+        tab_id: u64,
+        viewport_width: u16,
+    ) -> Option<usize> {
+        let (task_key, scroll, follow_tail) =
+            self.active_semantic_transcript_context_for_tab(tab_id)?;
+        let viewport_height = self.task_transcript_viewport_height(tab_id).max(1);
+        let cache = self.active_semantic_transcript_cache(task_key, tab_id, viewport_width)?;
+        let max_scroll = cache.line_count.saturating_sub(viewport_height);
+        Some(live_tail_relative_scroll_to_top(
+            scroll,
+            follow_tail,
+            max_scroll,
+        ))
+    }
+
+    pub(in crate::tui) fn clear_task_output_caches_for_tab(&mut self, tab_id: u64) {
+        self.task_output_entries_cache.remove(&tab_id);
+        self.task_artifact_preview_cache.remove(&tab_id);
+        self.task_transcript_artifact_tail_initialized
+            .remove(&tab_id);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_task_output_browser(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        pane_id: u64,
+        tab_id: u64,
+        run: Option<&RecentTask>,
+        active_task_key: Option<TaskKey>,
+        entries: &[TaskOutputEntry],
+        selected_output: usize,
+        output_focus: TaskOutputFocus,
+        transcript_scroll: usize,
+        content_scroll: usize,
+        follow_tail: bool,
+        pane_focused: bool,
+    ) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let selected = selected_output.min(entries.len().saturating_sub(1));
+        let compact = task_output_split_layout(area).is_none();
+        let show_list = !compact || output_focus == TaskOutputFocus::List;
+        let (list_area, content_area) =
+            if let Some((list, content)) = task_output_split_layout(area) {
+                (Some(list), Some(content))
+            } else if show_list {
+                (Some(area), None)
+            } else {
+                (None, Some(area))
+            };
+
+        if let Some(list_area) = list_area {
+            self.render_task_output_list(
+                frame,
+                list_area,
+                pane_id,
+                tab_id,
+                entries,
+                selected,
+                pane_focused && output_focus == TaskOutputFocus::List,
+            );
+        }
+        if let Some(content_area) = content_area {
+            self.render_task_output_content(
+                frame,
+                content_area,
+                tab_id,
+                run,
+                active_task_key,
+                entries.get(selected),
+                transcript_scroll,
+                content_scroll,
+                follow_tail,
+                pane_focused && output_focus == TaskOutputFocus::Content,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_task_output_list(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        pane_id: u64,
+        tab_id: u64,
+        entries: &[TaskOutputEntry],
+        selected: usize,
+        focused: bool,
+    ) {
+        let folder_enabled = self.task_output_folder_target_for_tab(tab_id).is_some();
+        let items = entries
+            .iter()
+            .map(|entry| {
+                ListItem::new(Line::from(Span::styled(
+                    entry.label(self.icon_mode),
+                    self.palette.text_style(),
+                )))
+            })
+            .collect::<Vec<_>>();
+        let mut state = ListState::default();
+        if !items.is_empty() {
+            state.select(Some(selected));
+        }
+        self.push_task_output_entry_hits(area, pane_id, tab_id, entries.len());
+        frame.render_stateful_widget(
+            List::new(if items.is_empty() {
+                vec![ListItem::new("No artifacts")]
+            } else {
+                items
+            })
+            .block(focused_panel_block("Artifacts", focused, self.palette))
+            .highlight_style(self.palette.selection_style()),
+            area,
+            &mut state,
+        );
+        self.push_task_output_header_action_hit(
+            frame,
+            area,
+            tab_id,
+            TaskOutputHeaderActionRender {
+                action: TaskOutputAction::OpenArtifactsFolder,
+                icon: artifacts_folder_icon(self.icon_mode),
+                right_gutter: TASK_OUTPUT_HEADER_ACTION_RIGHT_GUTTER,
+                enabled: folder_enabled,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_task_output_content(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        tab_id: u64,
+        run: Option<&RecentTask>,
+        active_task_key: Option<TaskKey>,
+        entry: Option<&TaskOutputEntry>,
+        transcript_scroll: usize,
+        content_scroll: usize,
+        follow_tail: bool,
+        focused: bool,
+    ) {
+        let title = entry
+            .map(TaskOutputEntry::title)
+            .unwrap_or_else(|| "Task content".to_owned());
+        let block = focused_panel_block(title, focused, self.palette);
+        let inner = inner_panel_rect(area);
+        frame.render_widget(block, area);
+        let copy_enabled = self.task_artifact_file_copy_available(tab_id);
+        self.push_task_output_header_action_hit(
+            frame,
+            area,
+            tab_id,
+            TaskOutputHeaderActionRender {
+                action: TaskOutputAction::CopySelectedArtifactFile,
+                icon: copy_icon(self.icon_mode),
+                right_gutter: TASK_OUTPUT_CONTENT_COPY_ACTION_RIGHT_GUTTER,
+                enabled: copy_enabled,
+            },
+        );
+        self.push_task_output_content_hit(inner, tab_id);
+        let Some(entry) = entry else {
+            if let Some(run) = run
+                && let Some(subtasks) = subtask_detail_lines(self, run)
+            {
+                let mut lines = vec![Line::from("Subtasks")];
+                lines.extend(subtasks);
+                frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+                return;
+            }
+            frame.render_widget(Paragraph::new("Task metadata is not available yet."), inner);
+            return;
+        };
+        match entry {
+            TaskOutputEntry::Folder { label, .. } => {
+                let text = format!("Select a file under {}.", sanitize_plain_text(label));
+                frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
+            }
+            TaskOutputEntry::LiveTranscript { .. } => {
+                self.render_task_output_transcript(
+                    frame,
+                    inner,
+                    tab_id,
+                    run,
+                    active_task_key,
+                    transcript_scroll,
+                    follow_tail,
+                );
+            }
+            TaskOutputEntry::File { path, .. } => {
+                let (text, content_scroll, semantic_header_lines) = run
+                    .map(|run| {
+                        let artifact_path = run.task_dir.join(path);
+                        let (line_count, semantic_header_lines) = {
+                            let preview = self.task_artifact_preview(tab_id, &artifact_path, inner);
+                            (preview.line_count, preview.semantic_header_lines.clone())
+                        };
+                        let content_scroll = self.initialize_transcript_artifact_tail_scroll(
+                            tab_id,
+                            entry,
+                            content_scroll,
+                            line_count,
+                            inner.height,
+                        );
+                        let preview = self.task_artifact_preview(tab_id, &artifact_path, inner);
+                        let text = artifact_preview_viewport_text(
+                            &preview.text,
+                            content_scroll,
+                            inner.height,
+                            inner.width,
+                        );
+                        (text, content_scroll, semantic_header_lines)
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            Text::from("Task metadata is not available yet."),
+                            content_scroll,
+                            Vec::new(),
+                        )
+                    });
+                frame.render_widget(Paragraph::new(text), inner);
+                self.push_transcript_fold_hits(
+                    inner,
+                    tab_id,
+                    content_scroll,
+                    &semantic_header_lines,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_task_output_transcript(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        tab_id: u64,
+        run: Option<&RecentTask>,
+        active_task_key: Option<TaskKey>,
+        transcript_scroll: usize,
+        follow_tail: bool,
+    ) {
+        if let Some(task_key) = active_task_key {
+            if let Some(active) = self.active_tasks.get(&task_key) {
+                match active.phase {
+                    ActiveTaskPhase::Queued => {
+                        let message = if active.pending_limit_risk_confirmation.is_some() {
+                            "Task is waiting for limit confirmation."
+                        } else {
+                            "Task is queued and will start when a slot is available."
+                        };
+                        frame.render_widget(
+                            Paragraph::new(message).wrap(Wrap { trim: false }),
+                            area,
+                        );
+                        return;
+                    }
+                    ActiveTaskPhase::Running => {}
+                }
+            }
+            if self
+                .active_tasks
+                .get(&task_key)
+                .is_some_and(|active| !active.semantic_transcript.is_empty())
+            {
+                let Some(viewport) = self.active_semantic_transcript_viewport(
+                    task_key,
+                    tab_id,
+                    transcript_scroll,
+                    follow_tail,
+                    area.height,
+                    area.width,
+                ) else {
+                    return;
+                };
+                frame.render_widget(Paragraph::new(viewport.text), area);
+                self.push_transcript_fold_hits(
+                    area,
+                    tab_id,
+                    viewport.scroll,
+                    &viewport.header_lines,
+                );
+                return;
+            }
+            if let Some(active) = self.active_tasks.get_mut(&task_key) {
+                let terminal_size = task_terminal_size_for_content_area(area);
+                active.terminal.resize(terminal_size);
+                active.terminal.mark_dirty_if_parser_size_mismatch();
+                sync_active_task_terminal_parser(active);
+                let scrollback = if follow_tail { 0 } else { transcript_scroll };
+                active.terminal.set_scrollback(scrollback);
+                if terminal_screen_has_visible_content(active.terminal.screen()) {
+                    frame.render_widget(PseudoTerminal::new(active.terminal.screen()), area);
+                } else {
+                    frame.render_widget(
+                        Paragraph::new(ACTIVE_TASK_STARTING_PLACEHOLDER).wrap(Wrap { trim: false }),
+                        area,
+                    );
+                }
+                return;
+            }
+        }
+
+        if let Some(run) = run {
+            let scrollback = if follow_tail { 0 } else { transcript_scroll };
+            self.render_task_transcript_replay(frame, area, tab_id, run, scrollback);
+        } else {
+            frame.render_widget(
+                Paragraph::new("Task metadata is not available yet.").wrap(Wrap { trim: false }),
+                area,
+            );
+        }
+    }
+
+    fn render_task_transcript_replay(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        tab_id: u64,
+        run: &RecentTask,
+        scrollback: usize,
+    ) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let terminal_size = task_terminal_size_for_content_area(area);
+        if let Some(screen) =
+            self.task_transcript_replay_screen(tab_id, run, terminal_size, scrollback)
+        {
+            frame.render_widget(PseudoTerminal::new(screen), area);
+        }
+    }
+
+    fn task_transcript_replay_screen(
+        &mut self,
+        tab_id: u64,
+        run: &RecentTask,
+        terminal_size: HarnessTerminalSize,
+        scrollback: usize,
+    ) -> Option<&vt100::Screen> {
+        let path = latest_execution_transcript_path(run)
+            .unwrap_or_else(|| run.task_dir.join("transcript-missing.md"));
+        let file_metadata = fs::metadata(&path).ok();
+        let file_len = file_metadata.as_ref().map_or(0, |metadata| metadata.len());
+        let modified = file_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.modified().ok());
+        let animation_frame = tui_running_status_frame();
+        let cache_valid = self
+            .task_transcript_replay_cache
+            .get(&tab_id)
+            .is_some_and(|cache| {
+                cache.path == path
+                    && cache.file_len == file_len
+                    && cache.modified == modified
+                    && cache.terminal_size == terminal_size
+                    && cache.icon_mode == self.icon_mode
+                    && (!cache.has_running_commands
+                        || cache.animation_frame == Some(animation_frame))
+            });
+        if !cache_valid {
+            let replay = task_transcript_replay_render(
+                run,
+                &path,
+                file_len,
+                self.icon_mode,
+                animation_frame,
+            );
+            let mut parser = saved_task_parser(terminal_size);
+            parser.process(&replay.bytes);
+            self.task_transcript_replay_cache.insert(
+                tab_id,
+                TaskTranscriptReplayCache {
+                    path,
+                    file_len,
+                    modified,
+                    terminal_size,
+                    icon_mode: self.icon_mode,
+                    animation_frame: replay.has_running_commands.then_some(animation_frame),
+                    has_running_commands: replay.has_running_commands,
+                    parser,
+                },
+            );
+        }
+        let cache = self.task_transcript_replay_cache.get_mut(&tab_id)?;
+        cache
+            .parser
+            .screen_mut()
+            .set_scrollback(scrollback.min(SAVED_TASK_SCROLLBACK_LIMIT));
+        Some(cache.parser.screen())
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn render_task_detail_content(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        render: RunDetailRender<'_>,
+    ) {
+        let selected_step = render.selected_step;
+        let detail_focus = render.detail_focus;
+        let Some(run) = render.run else {
+            frame.render_widget(
+                Paragraph::new("Task metadata is not available yet.").block(focused_panel_block(
+                    render.title,
+                    render.pane_focused,
+                    self.palette,
+                )),
+                area,
+            );
+            return;
+        };
+
+        let columns = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(36), Constraint::Percentage(64)])
+            .split(area);
+        let show_dependencies = !run.metadata.depends_on.is_empty();
+        let dependency_lines = show_dependencies.then(|| dependency_detail_lines(run));
+        let dependency_height = dependency_lines
+            .as_ref()
+            .map(|lines| (lines.len() as u16).saturating_add(2).clamp(3, 6))
+            .unwrap_or(0);
+        let subtask_lines = subtask_detail_lines(self, run);
+        let subtask_height = subtask_lines
+            .as_ref()
+            .map(|lines| (lines.len() as u16).saturating_add(2).clamp(3, 8))
+            .unwrap_or(0);
+        let mut actions = vec![
+            (DetailFocus::Label, "Label"),
+            (DetailFocus::Abort, "Abort active task"),
+            (DetailFocus::Resume, "Resume"),
+        ];
+        if self.task_has_visible_apply_queue_action(run) {
+            actions.push((DetailFocus::Queue, "Open Queue"));
+        } else if self.task_delivery_action_available_in_tui(run) {
+            actions.push((DetailFocus::Apply, "Apply final patch"));
+        }
+        actions.push((DetailFocus::Cleanup, "Cleanup"));
+        let actions_height = (actions.len() as u16).saturating_add(2);
+        let metadata_height = if run.metadata.labels.is_empty() { 8 } else { 9 };
+        let mut left_constraints = vec![Constraint::Length(metadata_height)];
+        if subtask_lines.is_some() {
+            left_constraints.push(Constraint::Length(subtask_height));
+        }
+        if show_dependencies {
+            left_constraints.push(Constraint::Length(dependency_height));
+        }
+        left_constraints.extend([Constraint::Min(5), Constraint::Length(actions_height)]);
+        let left = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints(left_constraints)
+            .split(columns[0]);
+        let mut left_index = 0;
+        let mut metadata_lines = vec![
+            Line::from(format!("id: {}", run.metadata.id)),
+            Line::from(format!("workflow: {}", run.metadata.workflow_id)),
+            Line::from(format!("status: {}", self.task_status_label_for_task(run))),
+            Line::from(format!("serial: {}", run.metadata.serial)),
+            Line::from(format!("target: {}", run.metadata.target)),
+            Line::from(format!("updated: {}", format_time(run.metadata.updated_at))),
+        ];
+        if !run.metadata.labels.is_empty() {
+            metadata_lines.push(task_labels_line(
+                &run.metadata.labels,
+                &self.label_definitions,
+                self.palette,
+            ));
+        }
+        let meta = Paragraph::new(metadata_lines)
+            .block(panel_block("Metadata", self.palette))
+            .wrap(Wrap { trim: false });
+        frame.render_widget(meta, left[left_index]);
+        left_index += 1;
+
+        if let Some(subtask_lines) = subtask_lines {
+            frame.render_widget(
+                Paragraph::new(subtask_lines)
+                    .block(panel_block("Subtasks", self.palette))
+                    .wrap(Wrap { trim: false }),
+                left[left_index],
+            );
+            left_index += 1;
+        }
+
+        if let Some(dependency_lines) = dependency_lines {
+            frame.render_widget(
+                Paragraph::new(dependency_lines)
+                    .block(panel_block("Dependencies", self.palette))
+                    .wrap(Wrap { trim: false }),
+                left[left_index],
+            );
+            left_index += 1;
+        }
+
+        let items = run
+            .metadata
+            .steps
+            .iter()
+            .map(|step| {
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!("{:?}", step.status),
+                        Style::default().fg(step_color(step.status, self.palette)),
+                    ),
+                    Span::raw(format!("  {}  attempts: {}", step.id, step.attempts)),
+                ]))
+            })
+            .collect::<Vec<_>>();
+        let mut state = ListState::default();
+        if !items.is_empty() {
+            state.select(Some(selected_step.min(items.len() - 1)));
+        }
+        let steps_area = left[left_index];
+        left_index += 1;
+        self.push_task_step_hits(steps_area, render.hit, items.len());
+        let steps = List::new(if items.is_empty() {
+            vec![ListItem::new("No steps")]
+        } else {
+            items
+        })
+        .block(focused_panel_block(
+            "Steps",
+            render.pane_focused && detail_focus == DetailFocus::Steps,
+            self.palette,
+        ))
+        .highlight_style(self.palette.selection_style())
+        .highlight_symbol("> ");
+        frame.render_stateful_widget(steps, steps_area, &mut state);
+
+        let action_lines = actions
+            .iter()
+            .map(|(focus, label)| {
+                let style = if render.pane_focused && detail_focus == *focus {
+                    self.palette.selection_style()
+                } else {
+                    self.palette.text_style()
+                };
+                Line::from(Span::styled(*label, style))
+            })
+            .collect::<Vec<_>>();
+        let actions_area = left[left_index];
+        self.push_task_action_hits(actions_area, render.hit, &actions);
+        frame.render_widget(
+            Paragraph::new(action_lines).block(panel_block("Actions", self.palette)),
+            actions_area,
+        );
+
+        let artifact = selected_step_artifact_text_for(run, selected_step);
+        frame.render_widget(
+            Paragraph::new(artifact)
+                .block(panel_block("Artifact / patch", self.palette))
+                .wrap(Wrap { trim: false }),
+            columns[1],
+        );
+    }
+
+    pub(super) fn active_selected_step(&self) -> usize {
+        self.active_detail_state()
+            .map_or(0, |(_, selected_step, _)| selected_step)
+    }
+
+    pub(super) fn active_task_terminal_size_for_launch(
+        &self,
+        tab_id: Option<u64>,
+    ) -> HarnessTerminalSize {
+        tab_id
+            .and_then(|tab_id| {
+                self.layout
+                    .pane_hits
+                    .iter()
+                    .find(|hit| hit.tab_id == Some(tab_id))
+                    .map(|hit| hit.content)
+            })
+            .or_else(|| {
+                self.layout
+                    .pane_hits
+                    .iter()
+                    .find(|hit| hit.id == self.active_pane_id)
+                    .map(|hit| hit.content)
+            })
+            .or_else(|| {
+                self.layout.main_content.and_then(|area| {
+                    pane_layouts(&self.pane_tree, area)
+                        .into_iter()
+                        .find(|layout| layout.id == self.active_pane_id)
+                        .map(|layout| layout.content)
+                })
+            })
+            .map(task_output_transcript_content_area)
+            .map(task_terminal_size_for_content_area)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn active_task_metadata(&self) -> Option<&RecentTask> {
+        match self.active_detail_state().map(|(task_id, _, _)| task_id) {
+            Some(Some(task_id)) => self.recent_task(task_id),
+            Some(None) => None,
+            None => self.selected_task_card_metadata(),
+        }
+    }
+
+    fn selected_task_card_metadata(&self) -> Option<&RecentTask> {
+        let selection = match self.active_pane_tab().map(|tab| &tab.kind) {
+            Some(MainTabKind::Core(MainView::ArchivedTasks)) => self.archived_task_card,
+            _ => self.selected_task_card,
+        }?;
+        match selection {
+            TaskCardSelection::Recent(task_id) => self.recent_task(task_id),
+            TaskCardSelection::Active(task_key) => self
+                .active_tasks
+                .get(&task_key)
+                .and_then(|active| active.task_id)
+                .and_then(|task_id| self.recent_task(task_id)),
+            TaskCardSelection::Session(_) => None,
+        }
+    }
+
+    pub(super) fn open_task_tab(&mut self, task_id: Uuid) {
+        if let Some(tab_id) = self.find_tab_in_active_pane(|tab| tab_displays_task(tab, task_id)) {
+            self.activate_tab_by_id(tab_id);
+            return;
+        }
+        let tab_id = self.push_tab(MainTabKind::Task(TaskTab::output(task_id)));
+        self.select_default_task_output(tab_id);
+        self.focus_pane = FocusPane::Main;
+    }
+
+    pub(super) fn open_dashboard_task_output_tab(&mut self, task_id: Uuid) -> Option<u64> {
+        if let Some(tab_id) = self
+            .tabs
+            .iter()
+            .find(|tab| tab_displays_task_output(tab, task_id))
+            .map(|tab| tab.id)
+        {
+            self.activate_tab_by_id(tab_id);
+            return Some(tab_id);
+        }
+        let tab_id = self.push_tab_auto_panel(MainTabKind::Task(TaskTab::output(task_id)));
+        self.select_default_task_output(tab_id);
+        self.focus_pane = FocusPane::Main;
+        Some(tab_id)
+    }
+
+    pub(super) fn open_dashboard_task_step_output_tab(&mut self, task_id: Uuid, step_id: &str) {
+        let Some(tab_id) = self.open_dashboard_task_output_tab(task_id) else {
+            return;
+        };
+        if self.step_has_selectable_task_output(task_id, step_id) {
+            self.expand_step_and_select_primary_output(tab_id, step_id);
+        } else {
+            self.select_default_task_output(tab_id);
+        }
+    }
+
+    pub(super) fn open_active_task_tab(&mut self) {
+        let Some(task_key) = self.selected_active_task_key().or_else(|| {
+            self.active_tasks
+                .iter()
+                .next()
+                .map(|(task_key, _)| *task_key)
+        }) else {
+            return;
+        };
+        let Some(active) = self.active_tasks.get(&task_key) else {
+            return;
+        };
+        if let Some(tab_id) = active.tab_id
+            && self.active_pane_owns_tab(tab_id)
+        {
+            self.activate_tab_by_id(tab_id);
+            return;
+        }
+        let tab_id = self.push_tab(MainTabKind::ActiveTask(active_task_tab(
+            Some(task_key),
+            active.workflow_id.clone(),
+            active.task_id,
+        )));
+        if let Some(active) = self.active_tasks.get_mut(&task_key) {
+            active.tab_id = Some(tab_id);
+            active.detached = false;
+        }
+    }
+
+    #[cfg(all(test, feature = "tui-harness-tests"))]
+    pub(super) fn open_or_focus_active_task_output(&mut self, task_key: TaskKey) {
+        let Some(active) = self.active_tasks.get(&task_key) else {
+            return;
+        };
+        let workflow_id = active.workflow_id.clone();
+        let task_id = active.task_id;
+        let existing_tab_id = active.tab_id.and_then(|tab_id| {
+            self.tab_by_id(tab_id)
+                .is_some_and(|tab| tab_matches_active_task(tab, task_key, task_id))
+                .then_some(tab_id)
+        });
+        let tab_id = existing_tab_id.or_else(|| {
+            self.tabs
+                .iter()
+                .find(|tab| tab_matches_active_task(tab, task_key, task_id))
+                .map(|tab| tab.id)
+        });
+
+        let tab_id = if let Some(tab_id) = tab_id {
+            if let Some(tab) = self.tab_mut_by_id(tab_id)
+                && let MainTabKind::ActiveTask(tab) = &mut tab.kind
+            {
+                tab.task_key = Some(task_key);
+                tab.task_id = task_id;
+            }
+            self.activate_tab_by_id(tab_id);
+            tab_id
+        } else {
+            self.push_tab_auto_panel(MainTabKind::ActiveTask(active_task_tab(
+                Some(task_key),
+                workflow_id,
+                task_id,
+            )))
+        };
+
+        if let Some(active) = self.active_tasks.get_mut(&task_key) {
+            active.tab_id = Some(tab_id);
+            active.detached = false;
+        }
+    }
+
+    pub(super) fn attach_active_task_tab(
+        &mut self,
+        task_key: TaskKey,
+        existing_tab_id: Option<u64>,
+        workflow_id: String,
+    ) -> u64 {
+        if let Some(tab_id) = existing_tab_id
+            && let Some(index) = self.tab_index_by_id(tab_id)
+        {
+            self.tabs[index].kind =
+                MainTabKind::ActiveTask(active_task_tab(Some(task_key), workflow_id, None));
+            self.activate_tab_by_index(index);
+            return tab_id;
+        }
+        self.push_tab_auto_panel(MainTabKind::ActiveTask(active_task_tab(
+            Some(task_key),
+            workflow_id,
+            None,
+        )))
+    }
+
+    pub(super) fn handle_tabbed_task_details_key(
+        &mut self,
+        key: KeyEvent,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        let Some(tab_id) = self.active_pane_tab_id() else {
+            return;
+        };
+        if self.task_tab_is_output(tab_id) || self.active_task_tab_is_output(tab_id) {
+            self.handle_task_output_key(tab_id, key);
+            return;
+        }
+        match key.code {
+            KeyCode::Char('l') => {
+                if let Some(task_id) = self.task_id_for_detail_tab(tab_id) {
+                    self.open_task_label_editor(task_id);
+                }
+            }
+            KeyCode::Down => self.move_task_detail_step_for_tab(tab_id, 1),
+            KeyCode::Up => self.move_task_detail_step_for_tab(tab_id, -1),
+            KeyCode::Enter => {
+                let focus = self
+                    .tab_by_id(tab_id)
+                    .and_then(|tab| detail_tab_state(&tab.kind))
+                    .map(|(_, _, focus)| focus)
+                    .unwrap_or(DetailFocus::Steps);
+                self.activate_task_detail_focus_for_tab(tab_id, focus, app_tx);
+            }
+            _ => {}
+        }
+    }
+
+    fn activate_task_detail_focus_for_tab(
+        &mut self,
+        tab_id: u64,
+        focus: DetailFocus,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        match focus {
+            DetailFocus::Steps => {}
+            DetailFocus::Label => {
+                if let Some(task_id) = self.task_id_for_detail_tab(tab_id) {
+                    self.open_task_label_editor(task_id);
+                }
+            }
+            DetailFocus::Abort => {
+                let task_key = self.tab_by_id(tab_id).and_then(|tab| match &tab.kind {
+                    MainTabKind::ActiveTask(run) => run.task_key,
+                    _ => None,
+                });
+                if let Some(task_key) = task_key {
+                    self.selected_task_card = Some(TaskCardSelection::Active(task_key));
+                    self.confirm_abort_selected_task();
+                } else {
+                    self.error_message = Some("selected task is not active".to_owned());
+                }
+            }
+            DetailFocus::Resume => {
+                if let Some(task_id) = self.task_id_for_detail_tab(tab_id)
+                    && let Err(error) = self.resume_task_or_reopen_user_input(task_id, app_tx)
+                {
+                    self.error_message = Some(format!("{error:#}"));
+                }
+            }
+            DetailFocus::Apply => {
+                if let Some(task_id) = self.task_id_for_detail_tab(tab_id)
+                    && let Some(run) = self.recent_task(task_id)
+                {
+                    if self.task_has_outstanding_apply_item(task_id) {
+                        self.error_message = Some("task is already in the git queue".to_owned());
+                    } else if self.task_delivery_action_available_in_tui(run) {
+                        self.confirmation = Some((
+                            format!("Queue final patch application from task {task_id}?"),
+                            ConfirmAction::ApplyFinal { task_id },
+                        ));
+                    } else {
+                        self.error_message =
+                            Some("selected task does not have a final patch ready".to_owned());
+                    }
+                }
+            }
+            DetailFocus::Queue => {
+                if let Some(task_id) = self.task_id_for_detail_tab(tab_id) {
+                    self.open_queue_for_task(task_id);
+                }
+            }
+            DetailFocus::Cleanup => {
+                if let Some(task_id) = self.task_id_for_detail_tab(tab_id) {
+                    self.confirmation = Some((
+                        "Confirm cleanup?".to_owned(),
+                        ConfirmAction::CleanupSelected { task_id },
+                    ));
+                }
+            }
+        }
+    }
+
+    fn task_id_for_detail_tab(&self, tab_id: u64) -> Option<Uuid> {
+        self.tab_by_id(tab_id)
+            .and_then(|tab| detail_tab_state(&tab.kind))
+            .and_then(|(task_id, _, _)| task_id)
+    }
+
+    fn move_task_detail_step_for_tab(&mut self, tab_id: u64, delta: isize) {
+        let step_count = self
+            .tab_by_id(tab_id)
+            .and_then(|tab| detail_tab_state(&tab.kind))
+            .and_then(|(task_id, _, _)| task_id)
+            .and_then(|task_id| self.recent_task(task_id))
+            .map(|run| run.metadata.steps.len())
+            .unwrap_or(0);
+        if step_count == 0 {
+            return;
+        }
+        if let Some(tab) = self.tab_mut_by_id(tab_id)
+            && let MainTabKind::ActiveTask(run) = &mut tab.kind
+        {
+            run.selected_step = move_index(run.selected_step, step_count, delta);
+            run.detail_focus = DetailFocus::Steps;
+        }
+    }
+
+    pub(super) fn handle_task_output_key(&mut self, tab_id: u64, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.set_task_output_focus(tab_id, TaskOutputFocus::List);
+            }
+            KeyCode::Tab => {
+                self.move_task_output_focus(tab_id, 1);
+            }
+            KeyCode::BackTab => {
+                self.move_task_output_focus(tab_id, -1);
+            }
+            KeyCode::Enter => {
+                if self.task_output_focus_for_tab(tab_id) != Some(TaskOutputFocus::Content)
+                    || !self.toggle_first_visible_transcript_fold(tab_id)
+                {
+                    self.activate_task_output_selection(tab_id);
+                }
+            }
+            KeyCode::Char(' ') => {
+                if self.task_output_focus_for_tab(tab_id) == Some(TaskOutputFocus::List) {
+                    self.toggle_selected_task_output_folder(tab_id);
+                } else {
+                    self.toggle_first_visible_transcript_fold(tab_id);
+                }
+            }
+            KeyCode::Char('o') => {
+                self.open_task_artifacts_folder(tab_id);
+            }
+            KeyCode::Char('c') => {
+                self.copy_selected_artifact_file(tab_id);
+            }
+            KeyCode::Char('l') => {
+                if let Some(task_id) = self.task_id_for_detail_tab(tab_id) {
+                    self.open_task_label_editor(task_id);
+                }
+            }
+            KeyCode::Down
+            | KeyCode::Up
+            | KeyCode::PageDown
+            | KeyCode::PageUp
+            | KeyCode::Home
+            | KeyCode::End => {
+                if self.task_output_focus_for_tab(tab_id) == Some(TaskOutputFocus::List) {
+                    match key.code {
+                        KeyCode::Down => self.move_task_output_selection(tab_id, 1),
+                        KeyCode::Up => self.move_task_output_selection(tab_id, -1),
+                        KeyCode::Home => self.set_task_output_selection(tab_id, 0),
+                        KeyCode::End => {
+                            let count = self.task_output_entry_count_for_tab(tab_id);
+                            self.set_task_output_selection(tab_id, count.saturating_sub(1));
+                        }
+                        _ => {}
+                    }
+                } else if self.task_selected_output_is_transcript(tab_id) {
+                    self.handle_task_transcript_key(key);
+                } else {
+                    match key.code {
+                        KeyCode::Down => self.scroll_task_output_content_by_id(tab_id, 1, 1),
+                        KeyCode::Up => self.scroll_task_output_content_by_id(tab_id, -1, 1),
+                        KeyCode::PageDown => {
+                            let amount = self.task_output_content_viewport_height(tab_id).max(1);
+                            self.scroll_task_output_content_by_id(tab_id, 1, amount);
+                        }
+                        KeyCode::PageUp => {
+                            let amount = self.task_output_content_viewport_height(tab_id).max(1);
+                            self.scroll_task_output_content_by_id(tab_id, -1, amount);
+                        }
+                        KeyCode::Home => self.set_task_output_content_scroll_by_id(tab_id, 0),
+                        KeyCode::End => {
+                            let scroll = self.task_output_content_max_scroll_by_id(tab_id);
+                            self.set_task_output_content_scroll_by_id(tab_id, scroll);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn handle_task_transcript_key(&mut self, key: KeyEvent) {
+        let Some(tab_id) = self.active_pane_tab_id() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                self.toggle_first_visible_transcript_fold(tab_id);
+            }
+            KeyCode::Down => self.scroll_task_transcript_by_id(tab_id, 1, 1),
+            KeyCode::Up => self.scroll_task_transcript_by_id(tab_id, -1, 1),
+            KeyCode::PageDown => {
+                let amount = self.task_transcript_viewport_height(tab_id).max(1);
+                self.scroll_task_transcript_by_id(tab_id, 1, amount);
+            }
+            KeyCode::PageUp => {
+                let amount = self.task_transcript_viewport_height(tab_id).max(1);
+                self.scroll_task_transcript_by_id(tab_id, -1, amount);
+            }
+            KeyCode::Home => {
+                let scroll = if self.task_transcript_scroll_is_tail_relative(tab_id) {
+                    self.task_transcript_max_scroll_by_id(tab_id)
+                } else {
+                    0
+                };
+                self.set_task_transcript_scroll_by_id(tab_id, scroll, false);
+            }
+            KeyCode::End => {
+                let scroll = if self.task_transcript_scroll_is_tail_relative(tab_id) {
+                    0
+                } else {
+                    self.task_transcript_max_scroll_by_id(tab_id)
+                };
+                self.set_task_transcript_scroll_by_id(tab_id, scroll, true);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn scroll_task_transcript_by_id(
+        &mut self,
+        tab_id: u64,
+        delta: isize,
+        amount: usize,
+    ) {
+        self.pin_active_task_output_selection(tab_id);
+        let live_active = self.active_task_tab_is_live(tab_id);
+        let max_scroll = self.task_transcript_max_scroll_by_id(tab_id);
+        let Some(tab) = self.tab_mut_by_id(tab_id) else {
+            return;
+        };
+        match &mut tab.kind {
+            MainTabKind::Task(run) => {
+                if delta > 0 {
+                    run.output.transcript_scroll =
+                        run.output.transcript_scroll.saturating_sub(amount);
+                } else {
+                    run.output.transcript_scroll = run
+                        .output
+                        .transcript_scroll
+                        .saturating_add(amount)
+                        .min(max_scroll);
+                }
+            }
+            MainTabKind::ActiveTask(run) => {
+                if live_active {
+                    if delta > 0 {
+                        run.output.transcript_scroll =
+                            run.output.transcript_scroll.saturating_sub(amount);
+                        run.follow_tail = run.output.transcript_scroll == 0;
+                    } else {
+                        let base = if run.follow_tail {
+                            0
+                        } else {
+                            run.output.transcript_scroll
+                        };
+                        run.output.transcript_scroll = base.saturating_add(amount).min(max_scroll);
+                        run.follow_tail = false;
+                    }
+                } else {
+                    if delta > 0 {
+                        let base = if run.follow_tail {
+                            max_scroll
+                        } else {
+                            run.output.transcript_scroll
+                        };
+                        run.output.transcript_scroll = base.saturating_add(amount).min(max_scroll);
+                        run.follow_tail = run.output.transcript_scroll >= max_scroll;
+                    } else {
+                        let base = if run.follow_tail {
+                            max_scroll
+                        } else {
+                            run.output.transcript_scroll
+                        };
+                        run.output.transcript_scroll = base.saturating_sub(amount);
+                        run.follow_tail = false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn scroll_task_output_content_by_id(
+        &mut self,
+        tab_id: u64,
+        delta: isize,
+        amount: usize,
+    ) {
+        self.pin_active_task_output_selection(tab_id);
+        let max_scroll = self.task_output_content_max_scroll_by_id(tab_id);
+        let Some(tab) = self.tab_mut_by_id(tab_id) else {
+            return;
+        };
+        match &mut tab.kind {
+            MainTabKind::Task(run) => {
+                if delta > 0 {
+                    run.output.content_scroll = run
+                        .output
+                        .content_scroll
+                        .saturating_add(amount)
+                        .min(max_scroll);
+                } else {
+                    run.output.content_scroll = run.output.content_scroll.saturating_sub(amount);
+                }
+            }
+            MainTabKind::ActiveTask(run) => {
+                if delta > 0 {
+                    run.output.content_scroll = run
+                        .output
+                        .content_scroll
+                        .saturating_add(amount)
+                        .min(max_scroll);
+                } else {
+                    run.output.content_scroll = run.output.content_scroll.saturating_sub(amount);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn set_task_output_content_scroll_by_id(&mut self, tab_id: u64, scroll: usize) {
+        self.pin_active_task_output_selection(tab_id);
+        let max_scroll = self.task_output_content_max_scroll_by_id(tab_id);
+        let Some(tab) = self.tab_mut_by_id(tab_id) else {
+            return;
+        };
+        set_task_output_content_scroll_for_kind(&mut tab.kind, scroll.min(max_scroll));
+    }
+
+    fn set_task_output_content_scroll_for_tab(&mut self, tab_id: u64, scroll: usize) {
+        let Some(tab) = self.tab_mut_by_id(tab_id) else {
+            return;
+        };
+        set_task_output_content_scroll_for_kind(&mut tab.kind, scroll);
+    }
+
+    fn set_task_transcript_scroll_by_id(&mut self, tab_id: u64, scroll: usize, follow_tail: bool) {
+        self.pin_active_task_output_selection(tab_id);
+        let live_active = self.active_task_tab_is_live(tab_id);
+        let max_scroll = self.task_transcript_max_scroll_by_id(tab_id);
+        let Some(tab) = self.tab_mut_by_id(tab_id) else {
+            return;
+        };
+        match &mut tab.kind {
+            MainTabKind::Task(run) => {
+                run.output.transcript_scroll = scroll.min(max_scroll);
+            }
+            MainTabKind::ActiveTask(run) => {
+                run.output.transcript_scroll = scroll.min(max_scroll);
+                run.follow_tail = if live_active {
+                    follow_tail && run.output.transcript_scroll == 0
+                } else {
+                    follow_tail && run.output.transcript_scroll >= max_scroll
+                };
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn move_task_output_focus(&mut self, tab_id: u64, delta: isize) {
+        let Some(tab) = self.tab_mut_by_id(tab_id) else {
+            return;
+        };
+        let values = &[TaskOutputFocus::List, TaskOutputFocus::Content][..];
+        match &mut tab.kind {
+            MainTabKind::Task(run) => {
+                run.output.focus = cycle_task_output_focus(values, run.output.focus, delta);
+            }
+            MainTabKind::ActiveTask(run) => {
+                run.output.focus = cycle_task_output_focus(values, run.output.focus, delta);
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::tui) fn set_task_output_focus(&mut self, tab_id: u64, focus: TaskOutputFocus) {
+        if let Some(tab) = self.tab_mut_by_id(tab_id) {
+            match &mut tab.kind {
+                MainTabKind::Task(run) => run.output.focus = focus,
+                MainTabKind::ActiveTask(run) => run.output.focus = focus,
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn move_task_output_selection(&mut self, tab_id: u64, delta: isize) {
+        let count = self.task_output_entry_count_for_tab(tab_id);
+        if count == 0 {
+            return;
+        }
+        let current = self.task_output_selected_for_tab(tab_id).unwrap_or(0);
+        self.set_task_output_selection(tab_id, move_index(current, count, delta));
+    }
+
+    pub(super) fn activate_task_output_index(&mut self, tab_id: u64, index: usize) {
+        self.set_task_output_selection(tab_id, index);
+        self.activate_task_output_selection(tab_id);
+    }
+
+    fn activate_task_output_selection(&mut self, tab_id: u64) {
+        if self
+            .selected_task_output_entry(tab_id)
+            .is_some_and(|entry| entry.is_folder())
+        {
+            self.toggle_selected_task_output_folder(tab_id);
+        } else {
+            self.set_task_output_focus(tab_id, TaskOutputFocus::Content);
+        }
+    }
+
+    fn toggle_selected_task_output_folder(&mut self, tab_id: u64) {
+        let Some(state) = self.task_output_state_for_tab(tab_id) else {
+            return;
+        };
+        let selected = state
+            .selected_output
+            .min(state.entries.len().saturating_sub(1));
+        let Some(entry) = state.entries.get(selected).cloned() else {
+            return;
+        };
+        let Some(folder_key) = entry.folder_key().map(str::to_owned) else {
+            return;
+        };
+        if !entry.is_folder() {
+            return;
+        };
+        let selected_key = entry.selection_key();
+        if let Some(tab) = self.tab_mut_by_id(tab_id) {
+            match &mut tab.kind {
+                MainTabKind::Task(run) => toggle_folder_expansion(
+                    &mut run.output.expanded_folders,
+                    &folder_key,
+                    &mut run.output.selected,
+                ),
+                MainTabKind::ActiveTask(run) => {
+                    run.output.expanded_folders = state.expanded_steps;
+                    toggle_folder_expansion(
+                        &mut run.output.expanded_folders,
+                        &folder_key,
+                        &mut run.output.selected,
+                    );
+                    run.output.selected = selected;
+                    run.output.selected_key = Some(selected_key);
+                    run.output_selection_locked = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn set_task_output_selection(&mut self, tab_id: u64, index: usize) {
+        let Some(state) = self.task_output_state_for_tab(tab_id) else {
+            return;
+        };
+        let count = state.entries.len();
+        if count == 0 {
+            return;
+        }
+        let selected = index.min(count - 1);
+        let current = state.selected_output.min(count - 1);
+        let selected_key = state
+            .entries
+            .get(selected)
+            .map(TaskOutputEntry::selection_key);
+        if let Some(tab) = self.tab_mut_by_id(tab_id) {
+            match &mut tab.kind {
+                MainTabKind::Task(run) => {
+                    if current != selected {
+                        run.output.content_scroll = 0;
+                    }
+                    run.output.selected = selected;
+                    run.output.focus = TaskOutputFocus::List;
+                }
+                MainTabKind::ActiveTask(run) => {
+                    run.output.expanded_folders = state.expanded_steps;
+                    if current != selected {
+                        run.output.content_scroll = 0;
+                    }
+                    run.output.selected = selected;
+                    run.output.selected_key = selected_key;
+                    run.output.focus = TaskOutputFocus::List;
+                    run.output_selection_locked = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn selected_task_output_entry(&mut self, tab_id: u64) -> Option<TaskOutputEntry> {
+        let state = self.task_output_state_for_tab(tab_id)?;
+        state
+            .entries
+            .get(
+                state
+                    .selected_output
+                    .min(state.entries.len().saturating_sub(1)),
+            )
+            .cloned()
+    }
+
+    pub(in crate::tui) fn pin_active_task_output_selection(&mut self, tab_id: u64) {
+        if !self.active_task_tab_is_output(tab_id) {
+            return;
+        }
+        let Some(state) = self.task_output_state_for_tab(tab_id) else {
+            return;
+        };
+        let selected = state
+            .selected_output
+            .min(state.entries.len().saturating_sub(1));
+        let selected_key = state
+            .entries
+            .get(selected)
+            .map(TaskOutputEntry::selection_key);
+        if let Some(tab) = self.tab_mut_by_id(tab_id)
+            && let MainTabKind::ActiveTask(run) = &mut tab.kind
+        {
+            run.output.expanded_folders = state.expanded_steps;
+            run.output.selected = selected;
+            run.output.selected_key = selected_key;
+            run.output_selection_locked = true;
+        }
+    }
+
+    pub(super) fn open_task_artifacts_folder(&mut self, tab_id: u64) {
+        let Some(target) = self.selected_task_output_folder_target(tab_id) else {
+            self.error_message = Some("folder unavailable".to_owned());
+            return;
+        };
+        self.open_task_output_folder_target(target);
+    }
+
+    fn open_task_output_folder_target(&mut self, target: Utf8PathBuf) {
+        match open_path_in_file_manager(&target) {
+            Ok(()) => {
+                self.error_message = None;
+                self.status_message = Some("opened artifacts folder".to_owned());
+            }
+            Err(error) => {
+                self.error_message = Some(format!("{error:#}"));
+            }
+        }
+    }
+
+    pub(super) fn copy_selected_artifact_file(&mut self, tab_id: u64) {
+        let Some(path) = self.selected_task_artifact_file_path(tab_id) else {
+            self.error_message = Some("no artifact file selected".to_owned());
+            return;
+        };
+        let text = match read_copyable_artifact_text(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                self.error_message = Some(error);
+                return;
+            }
+        };
+        match set_clipboard_text(&text) {
+            Ok(()) => {
+                self.error_message = None;
+                self.status_message = Some("copied artifact file content".to_owned());
+            }
+            Err(error) => {
+                self.error_message = Some(format!("clipboard unavailable: {error:#}"));
+            }
+        }
+    }
+
+    fn selected_task_output_folder_target(&mut self, tab_id: u64) -> Option<Utf8PathBuf> {
+        self.task_output_folder_target_for_tab(tab_id)
+    }
+
+    fn task_output_folder_target_for_tab(&mut self, tab_id: u64) -> Option<Utf8PathBuf> {
+        let state = self.task_output_state_for_tab(tab_id)?;
+        let entry = state
+            .entries
+            .get(
+                state
+                    .selected_output
+                    .min(state.entries.len().saturating_sub(1)),
+            )?
+            .clone();
+        let task_dir = self.task_output_task_dir_for_tab(tab_id)?;
+        let target = match entry {
+            TaskOutputEntry::File { path, .. } => task_dir.join(path).parent()?.to_path_buf(),
+            TaskOutputEntry::Folder { key, .. } => {
+                let sequence = key.strip_prefix("exec:")?.parse::<u32>().ok()?;
+                let task_id = state.task_id?;
+                let execution_dir = self
+                    .recent_task(task_id)?
+                    .metadata
+                    .execution(sequence)?
+                    .execution_dir
+                    .clone();
+                task_dir.join(execution_dir)
+            }
+            TaskOutputEntry::LiveTranscript { step_id } => {
+                let task_id = state.task_id?;
+                let execution_dir = self
+                    .recent_task(task_id)?
+                    .metadata
+                    .latest_step_execution(&step_id)?
+                    .execution_dir
+                    .clone();
+                task_dir.join(execution_dir)
+            }
+        };
+        target.is_dir().then_some(target)
+    }
+
+    fn task_output_task_dir_for_tab(&self, tab_id: u64) -> Option<Utf8PathBuf> {
+        let tab = self.tab_by_id(tab_id)?;
+        match &tab.kind {
+            MainTabKind::Task(run) => self
+                .recent_task(run.task_id)
+                .map(|run| run.task_dir.clone()),
+            MainTabKind::ActiveTask(run) => run
+                .task_id
+                .and_then(|task_id| self.recent_task(task_id).map(|run| run.task_dir.clone()))
+                .or_else(|| {
+                    run.task_key
+                        .and_then(|key| self.active_tasks.get(&key))
+                        .and_then(|active| active.task_dir.clone())
+                }),
+            _ => None,
+        }
+    }
+
+    fn selected_task_artifact_file_path(&mut self, tab_id: u64) -> Option<Utf8PathBuf> {
+        let state = self.task_output_state_for_tab(tab_id)?;
+        let entry = state.entries.get(
+            state
+                .selected_output
+                .min(state.entries.len().saturating_sub(1)),
+        )?;
+        let TaskOutputEntry::File { path, .. } = entry else {
+            return None;
+        };
+        Some(self.task_output_task_dir_for_tab(tab_id)?.join(path))
+    }
+
+    fn task_artifact_file_copy_available(&mut self, tab_id: u64) -> bool {
+        self.selected_task_artifact_file_path(tab_id)
+            .as_ref()
+            .is_some_and(|path| read_copyable_artifact_text(path).is_ok())
+    }
+
+    pub(super) fn task_artifact_preview_area_for_tab(&self, tab_id: u64) -> Option<Rect> {
+        self.task_output_content_area_for_tab(tab_id)
+    }
+
+    fn initialize_transcript_artifact_tail_scroll(
+        &mut self,
+        tab_id: u64,
+        entry: &TaskOutputEntry,
+        current_scroll: usize,
+        line_count: usize,
+        viewport_height: u16,
+    ) -> usize {
+        let max_scroll = line_count.saturating_sub(viewport_height as usize);
+        let Some(key) = transcript_artifact_tail_key(entry) else {
+            return current_scroll.min(max_scroll);
+        };
+        if self
+            .task_transcript_artifact_tail_initialized
+            .entry(tab_id)
+            .or_default()
+            .insert(key)
+        {
+            self.set_task_output_content_scroll_for_tab(tab_id, max_scroll);
+            max_scroll
+        } else {
+            current_scroll.min(max_scroll)
+        }
+    }
+
+    pub(in crate::tui) fn task_output_content_viewport_height(&self, tab_id: u64) -> usize {
+        self.task_output_content_area_for_tab(tab_id)
+            .map(|area| area.height as usize)
+            .unwrap_or(1)
+    }
+
+    pub(in crate::tui) fn task_output_content_max_scroll_by_id(&mut self, tab_id: u64) -> usize {
+        let line_count = self
+            .task_output_content_line_count_for_tab(tab_id)
+            .unwrap_or(1);
+        line_count.saturating_sub(self.task_output_content_viewport_height(tab_id).max(1))
+    }
+
+    fn task_output_content_line_count_for_tab(&mut self, tab_id: u64) -> Option<usize> {
+        let state = self.task_output_state_for_tab(tab_id)?;
+        let run = state
+            .task_id
+            .and_then(|task_id| self.recent_task(task_id).cloned());
+        let entry = state.entries.get(
+            state
+                .selected_output
+                .min(state.entries.len().saturating_sub(1)),
+        )?;
+        match entry {
+            TaskOutputEntry::Folder { .. } => Some(1),
+            TaskOutputEntry::LiveTranscript { .. } => {
+                if let Some((task_key, _, _)) =
+                    self.active_semantic_transcript_context_for_tab(tab_id)
+                {
+                    let width = self
+                        .task_output_content_area_for_tab(tab_id)
+                        .map(|area| area.width)
+                        .unwrap_or(1);
+                    return self
+                        .active_semantic_transcript_cache(task_key, tab_id, width)
+                        .map(|cache| cache.line_count);
+                }
+                self.task_transcript_text_for_tab_id(tab_id)
+                    .map(|text| text.lines().count().max(1))
+            }
+            TaskOutputEntry::File { path, .. } => run.map(|run| {
+                let area = self
+                    .task_output_content_area_for_tab(tab_id)
+                    .unwrap_or_default();
+                self.task_artifact_preview(tab_id, &run.task_dir.join(path), area)
+                    .line_count
+            }),
+        }
+    }
+
+    fn task_transcript_max_scroll_by_id(&mut self, tab_id: u64) -> usize {
+        if let Some((task_key, _, _)) = self.active_semantic_transcript_context_for_tab(tab_id) {
+            let width = self
+                .task_output_content_area_for_tab(tab_id)
+                .map(|area| area.width)
+                .unwrap_or(1);
+            let viewport_height = self.task_transcript_viewport_height(tab_id).max(1);
+            if let Some(cache) = self.active_semantic_transcript_cache(task_key, tab_id, width) {
+                return cache.line_count.saturating_sub(viewport_height);
+            }
+        }
+        if self.active_task_tab_is_live(tab_id) {
+            return ACTIVE_TASK_SCROLLBACK_LIMIT;
+        }
+        if self.task_tab_uses_terminal_scrollback(tab_id) {
+            return SAVED_TASK_SCROLLBACK_LIMIT;
+        }
+        let text = self
+            .task_transcript_text_for_tab_id(tab_id)
+            .unwrap_or_default();
+        let visible = self.task_transcript_viewport_height(tab_id);
+        transcript_max_scroll_for_height(&text, visible)
+    }
+
+    fn task_transcript_viewport_height(&self, tab_id: u64) -> usize {
+        self.task_output_content_area_for_tab(tab_id)
+            .map(|area| area.height as usize)
+            .unwrap_or(1)
+    }
+
+    fn task_transcript_text_for_tab_id(&self, tab_id: u64) -> Option<String> {
+        let tab = self.tab_by_id(tab_id)?;
+        match &tab.kind {
+            MainTabKind::Task(run) => self.recent_task(run.task_id).map(task_transcript_text_for),
+            MainTabKind::ActiveTask(run) => run
+                .task_key
+                .and_then(|key| {
+                    self.active_tasks
+                        .get(&key)
+                        .map(|active| active.terminal.screen().contents())
+                })
+                .filter(|text| !text.trim().is_empty())
+                .or_else(|| {
+                    run.task_id
+                        .and_then(|task_id| self.recent_task(task_id))
+                        .map(task_transcript_text_for)
+                })
+                .or_else(|| {
+                    run.task_key
+                        .and_then(|key| self.active_tasks.get(&key))
+                        .and_then(|active| active.task_dir.as_ref())
+                        .map(|task_dir| read_or_empty_transcript(task_dir))
+                }),
+            _ => None,
+        }
+    }
+
+    fn active_task_tab_is_live(&self, tab_id: u64) -> bool {
+        self.tab_by_id(tab_id).is_some_and(|tab| {
+            matches!(
+                &tab.kind,
+                MainTabKind::ActiveTask(run)
+                    if run.task_key.is_some_and(|key| self.active_tasks.contains_key(&key))
+            )
+        })
+    }
+
+    fn task_tab_uses_terminal_scrollback(&self, tab_id: u64) -> bool {
+        if self
+            .active_semantic_transcript_context_for_tab(tab_id)
+            .is_some()
+        {
+            return false;
+        }
+        self.active_task_tab_is_live(tab_id)
+            || self.tab_by_id(tab_id).is_some_and(|tab| {
+                matches!(&tab.kind, MainTabKind::Task(_))
+                    || matches!(&tab.kind, MainTabKind::ActiveTask(run) if run.task_id.is_some())
+            })
+    }
+
+    fn task_transcript_scroll_is_tail_relative(&self, tab_id: u64) -> bool {
+        self.active_task_tab_is_live(tab_id) || self.task_tab_uses_terminal_scrollback(tab_id)
+    }
+
+    fn task_tab_is_output(&self, tab_id: u64) -> bool {
+        self.tab_by_id(tab_id)
+            .is_some_and(|tab| matches!(&tab.kind, MainTabKind::Task(_)))
+    }
+
+    fn active_task_tab_is_output(&self, tab_id: u64) -> bool {
+        self.tab_by_id(tab_id)
+            .is_some_and(|tab| matches!(&tab.kind, MainTabKind::ActiveTask(_)))
+    }
+
+    fn task_output_focus_for_tab(&self, tab_id: u64) -> Option<TaskOutputFocus> {
+        self.tab_by_id(tab_id).and_then(|tab| match &tab.kind {
+            MainTabKind::Task(run) => Some(run.output.focus),
+            MainTabKind::ActiveTask(run) => Some(run.output.focus),
+            _ => None,
+        })
+    }
+
+    fn task_output_selected_for_tab(&mut self, tab_id: u64) -> Option<usize> {
+        self.task_output_state_for_tab(tab_id)
+            .map(|state| state.selected_output)
+    }
+
+    pub(super) fn task_selected_output_is_transcript(&mut self, tab_id: u64) -> bool {
+        let Some(state) = self.task_output_state_for_tab(tab_id) else {
+            return false;
+        };
+        let Some(entry) = state
+            .entries
+            .get(
+                state
+                    .selected_output
+                    .min(state.entries.len().saturating_sub(1)),
+            )
+            .cloned()
+        else {
+            return false;
+        };
+        matches!(entry, TaskOutputEntry::LiveTranscript { .. })
+    }
+
+    pub(in crate::tui) fn toggle_transcript_fold(&mut self, tab_id: u64, event_index: usize) {
+        self.pin_active_task_output_selection(tab_id);
+        self.clear_codex_session_transcript_selection_for_tab(tab_id);
+        self.transcript_fold_states
+            .entry(tab_id)
+            .or_default()
+            .toggle(event_index);
+        self.task_artifact_preview_cache.remove(&tab_id);
+    }
+
+    pub(in crate::tui) fn toggle_first_visible_transcript_fold(&mut self, tab_id: u64) -> bool {
+        let Some((scroll, header_lines)) = self.visible_transcript_header_lines_for_tab(tab_id)
+        else {
+            return false;
+        };
+        let viewport = self.task_output_content_viewport_height(tab_id);
+        let event_index = header_lines
+            .iter()
+            .find(|(line, _)| *line >= scroll && *line < scroll.saturating_add(viewport))
+            .or_else(|| header_lines.iter().find(|(line, _)| *line >= scroll))
+            .or_else(|| header_lines.last())
+            .map(|(_, event_index)| *event_index);
+        if let Some(event_index) = event_index {
+            self.toggle_transcript_fold(tab_id, event_index);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn visible_transcript_header_lines_for_tab(
+        &mut self,
+        tab_id: u64,
+    ) -> Option<(usize, Vec<(usize, usize)>)> {
+        let fold_state = self
+            .transcript_fold_states
+            .get(&tab_id)
+            .cloned()
+            .unwrap_or_default();
+        let selected_is_live_transcript = matches!(
+            self.selected_task_output_entry(tab_id),
+            Some(TaskOutputEntry::LiveTranscript { .. })
+        );
+        if selected_is_live_transcript
+            && let Some((task_key, _, _)) = self.active_semantic_transcript_context_for_tab(tab_id)
+        {
+            let width = self
+                .task_output_content_area_for_tab(tab_id)
+                .map(|area| area.width)
+                .unwrap_or(1);
+            let scroll = self
+                .active_semantic_transcript_scroll_for_tab(tab_id, width)
+                .unwrap_or(0);
+            let header_lines = self
+                .active_semantic_transcript_cache(task_key, tab_id, width)
+                .map(|cache| cache.header_lines.clone())
+                .unwrap_or_default();
+            return Some((scroll, header_lines));
+        }
+        let path = self.selected_task_artifact_file_path(tab_id)?;
+        let source = read_transcript_aware_tail(
+            &path,
+            FILE_SIZE_LIMIT,
+            SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT,
+        )
+        .ok()?;
+        let TranscriptAwareContent::Semantic(semantic) = source.content else {
+            return None;
+        };
+        let area = self
+            .task_output_content_area_for_tab(tab_id)
+            .unwrap_or_default();
+        let render = render_semantic_transcript_preview(
+            &semantic.events,
+            &fold_state,
+            self.palette,
+            TuiApp::markdown_preview_options_for_area(area, self.icon_mode),
+            self.icon_mode,
+            tui_running_status_frame(),
+        );
+        let width = area.width.max(1);
+        let header_lines = wrapped_semantic_header_lines(&render.text, &render.header_lines, width);
+        Some((
+            self.task_output_content_scroll_for_tab(tab_id),
+            header_lines,
+        ))
+    }
+
+    fn task_output_content_scroll_for_tab(&self, tab_id: u64) -> usize {
+        self.tab_by_id(tab_id)
+            .map(|tab| match &tab.kind {
+                MainTabKind::Task(run) => run.output.content_scroll,
+                MainTabKind::ActiveTask(run) => run.output.content_scroll,
+                _ => 0,
+            })
+            .unwrap_or(0)
+    }
+
+    fn active_detail_tab(&self) -> Option<&MainTab> {
+        self.active_pane_tab()
+    }
+
+    fn active_detail_state(&self) -> Option<(Option<Uuid>, usize, DetailFocus)> {
+        self.active_detail_tab()
+            .and_then(|tab| detail_tab_state(&tab.kind))
+    }
+
+    pub(super) fn launch_resume_task(
+        &mut self,
+        task_id: Uuid,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        if !self.ensure_workspace_owner("resume tasks") {
+            bail!("passive TUI cannot resume tasks");
+        }
+        let existing_active = self
+            .active_tasks
+            .iter()
+            .find_map(|(task_key, active)| (active.task_id == Some(task_id)).then_some(*task_key));
+        let active_context_tab_id = self.active_pane_tab_id().filter(|tab_id| {
+            self.tab_by_id(*tab_id)
+                .is_some_and(|tab| tab_displays_task(tab, task_id))
+        });
+        if let Some(task_key) = existing_active {
+            let can_resume_existing = self
+                .recent_task(task_id)
+                .is_some_and(|run| self.dashboard_task_card_resume_action_available(run));
+            if !can_resume_existing {
+                bail!("task {task_id} is already active");
+            }
+            self.active_tasks.remove(&task_key);
+        }
+        let recent = self.recent_task(task_id);
+        let workflow_id = recent.map_or_else(
+            || "resume".to_owned(),
+            |run| run.metadata.workflow_id.clone(),
+        );
+        let prompt = recent.and_then(|run| {
+            run.metadata
+                .input
+                .as_ref()
+                .map(|input| input.user_prompt.clone())
+        });
+        let store = ArtifactStore::find_from(&self.state_dir, task_id)?;
+        let mut metadata = store.read_metadata()?;
+        if recoverable_graphless_workflow_task(&metadata) {
+            let workflow_id = metadata.workflow_id.clone();
+            let input = metadata
+                .input
+                .clone()
+                .ok_or_else(|| anyhow!("graphless workflow task {task_id} has no input"))?;
+            let options = self.workflow_options_for_metadata(&metadata);
+            let runner = TaskRunner::new(built_in_registry()?, HarnessAdapterMap::real());
+            let outcome = runner.prepare_existing_workflow_task(
+                &self.state_dir,
+                task_id,
+                &workflow_id,
+                input,
+                metadata.jobs,
+                options,
+            )?;
+            let store = ArtifactStore::find_from(&self.state_dir, task_id)?;
+            metadata = store.read_metadata()?;
+            if outcome.status == TaskStatus::Blocked {
+                self.refresh_tasks();
+                self.status_message = Some(format!("task {task_id} blocked"));
+                return Ok(());
+            }
+            let manifest_input = metadata
+                .input
+                .clone()
+                .ok_or_else(|| anyhow!("prepared workflow task {task_id} has no input"))?;
+            let manifest = TuiLaunchManifest::start_workflow(
+                workflow_id.clone(),
+                manifest_input,
+                metadata.jobs,
+                self.workflow_options_for_metadata(&metadata),
+            );
+            let source_tab_id = active_context_tab_id;
+            let should_open_output = source_tab_id.is_some();
+            self.enqueue_prepared_task_pending(
+                outcome,
+                workflow_id,
+                prompt,
+                source_tab_id,
+                should_open_output,
+                !should_open_output,
+                &manifest,
+            )?;
+            self.try_start_queued_tasks(app_tx);
+            self.status_message = Some(format!("queued resume {task_id}"));
+            return Ok(());
+        }
+        if let Some(graph) = metadata.graph.clone() {
+            prepare_blocked_resume_rework(&store, &mut metadata, &graph)?;
+        }
+        let options = self.workflow_options_for_metadata(&metadata);
+        let next_status = if metadata.depends_on.is_empty() {
+            TaskStatus::Queued
+        } else {
+            let evaluation = evaluate_task_dependencies(&self.state_dir, &metadata);
+            if let Some(problem) = evaluation.problem_message() {
+                store.set_task_status(&mut metadata, TaskStatus::Blocked)?;
+                self.status_message = Some(format!("task {task_id} blocked: {problem}"));
+                return Ok(());
+            }
+            if evaluation.is_satisfied() {
+                TaskStatus::Queued
+            } else {
+                TaskStatus::WaitingForDependencies
+            }
+        };
+        store.set_task_status(&mut metadata, next_status)?;
+        let outcome = TaskOutcome::from_store(&store, &metadata);
+        let manifest = if tui_launch_manifest_path(store.root()).exists() {
+            read_tui_launch_manifest(store.root())?
+        } else {
+            match &metadata.kind {
+                TaskKind::Workflow => TuiLaunchManifest::resume_workflow(options),
+                TaskKind::SubtaskGroup { .. } => bail!("subtask group tasks cannot be resumed"),
+            }
+        };
+        let source_tab_id = active_context_tab_id;
+        let should_open_output = source_tab_id.is_some();
+        self.enqueue_prepared_task_pending(
+            outcome,
+            workflow_id,
+            prompt,
+            source_tab_id,
+            should_open_output,
+            !should_open_output,
+            &manifest,
+        )?;
+        self.try_start_queued_tasks(app_tx);
+        self.status_message = Some(format!("queued resume {task_id}"));
+        Ok(())
+    }
+
+    pub(super) fn handle_task_event(&mut self, task_key: TaskKey, event: TaskEvent) {
+        let line = match event {
+            TaskEvent::Started { task_id, task_dir } => {
+                let tab_id = if let Some(active) = self.active_tasks.get_mut(&task_key) {
+                    active.task_id = Some(task_id);
+                    active.task_dir = Some(task_dir);
+                    active.last_activity_at = Some(OffsetDateTime::now_utc());
+                    active.tab_id
+                } else {
+                    None
+                };
+                if let Some(tab_id) = tab_id
+                    && let Some(tab) = self.tab_mut_by_id(tab_id)
+                    && let MainTabKind::ActiveTask(tab) = &mut tab.kind
+                {
+                    tab.task_id = Some(task_id);
+                }
+                self.selected_task_card = Some(TaskCardSelection::Active(task_key));
+                self.refresh_tasks();
+                return;
+            }
+            TaskEvent::StepStarted {
+                task_id,
+                step_id,
+                worktree,
+                mut transcript_events,
+                transcript_had_omissions,
+            } => {
+                let task_dir = self
+                    .active_tasks
+                    .get(&task_key)
+                    .and_then(|active| active.task_dir.clone())
+                    .unwrap_or_else(|| task_root(&self.state_dir, task_id));
+                let transcript_path = active_step_transcript_path(&task_dir, &step_id);
+                for event in &mut transcript_events {
+                    *event.body_mut() = sanitize_plain_text(event.body());
+                }
+                let semantic_source = (!transcript_events.is_empty() || transcript_had_omissions)
+                    .then(|| SemanticTranscriptSource {
+                        events: transcript_events,
+                        warning: transcript_had_omissions
+                            .then(|| TRANSCRIPT_RECORD_OMISSION_WARNING.to_owned()),
+                    });
+                let tab_id = if let Some(active) = self.active_tasks.get_mut(&task_key) {
+                    active.task_id = Some(task_id);
+                    active.last_activity_at = Some(OffsetDateTime::now_utc());
+                    if active.task_dir.is_none() {
+                        active.task_dir = Some(task_dir);
+                    }
+                    active
+                        .semantic_transcript
+                        .bind(step_id, transcript_path, semantic_source);
+                    active.tab_id
+                } else {
+                    None
+                };
+                if let Some(tab_id) = tab_id
+                    && let Some(tab) = self.tab_mut_by_id(tab_id)
+                    && let MainTabKind::ActiveTask(tab) = &mut tab.kind
+                {
+                    tab.task_id = Some(task_id);
+                }
+                self.refresh_tasks();
+                if worktree.is_some() {
+                    self.refresh_project_state();
+                }
+                return;
+            }
+            TaskEvent::Harness(
+                crate::harness_adapters::HarnessStreamEvent::SemanticTranscript { step_id, event },
+            ) => {
+                if let Some(active) = self.active_tasks.get_mut(&task_key) {
+                    active.last_activity_at = Some(OffsetDateTime::now_utc());
+                    active.append_semantic_transcript_event(&step_id, event);
+                }
+                return;
+            }
+            TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Stdout {
+                chunk,
+                ..
+            }) => chunk,
+            TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Stderr {
+                chunk,
+                ..
+            }) => chunk,
+            TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::UserQuestion {
+                step_id,
+                user_question,
+            }) => {
+                if let Some(active) = self.active_tasks.get_mut(&task_key) {
+                    active.last_activity_at = Some(OffsetDateTime::now_utc());
+                    if let Some(task_id) = active.task_id {
+                        while active
+                            .pending_live_question
+                            .as_ref()
+                            .is_some_and(|pending| {
+                                self.dismissed_user_questions
+                                    .contains(&UserQuestionKey::question(
+                                        task_id,
+                                        pending.step_id.clone(),
+                                    ))
+                            })
+                        {
+                            active.pending_live_question = active.queued_live_questions.pop_front();
+                        }
+                    }
+                    let question = LiveUserQuestion {
+                        step_id,
+                        question: user_question.question,
+                        options: user_question.options,
+                        kind: user_question.kind,
+                    };
+                    if let Some(task_id) = active.task_id {
+                        self.dismissed_user_questions
+                            .remove(&UserQuestionKey::question(
+                                task_id,
+                                question.step_id.clone(),
+                            ));
+                    }
+                    if active.pending_live_question.is_some() {
+                        active.queued_live_questions.push_back(question);
+                    } else {
+                        active.pending_live_question = Some(question);
+                    }
+                }
+                self.selected_task_card = Some(TaskCardSelection::Active(task_key));
+                self.refresh_tasks();
+                return;
+            }
+            TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Usage { .. }) => {
+                if let Some(active) = self.active_tasks.get_mut(&task_key) {
+                    active.last_activity_at = Some(OffsetDateTime::now_utc());
+                }
+                return;
+            }
+        };
+        if let Some(active) = self.active_tasks.get_mut(&task_key) {
+            active.last_activity_at = Some(OffsetDateTime::now_utc());
+            let bytes = line.as_bytes();
+            active.terminal.append_output(bytes);
+            active.log_tail.push(line);
+            if active.log_tail.len() > LOG_TAIL_LIMIT {
+                let overflow = active.log_tail.len() - LOG_TAIL_LIMIT;
+                active.log_tail.drain(0..overflow);
+            }
+        }
+    }
+
+    pub(super) fn refresh_tasks(&mut self) {
+        match load_task_dashboard_snapshot(
+            &self.state_dir,
+            self.recent_task_cache.clone(),
+            self.dashboard_audit_cache.clone(),
+            self.task_output_projection_requests(),
+        ) {
+            Ok(snapshot) => {
+                self.recent_tasks = snapshot.tasks.clone();
+                self.interactive_sessions = snapshot.interactive_sessions.clone();
+                self.recent_task_cache = snapshot.recent_cache.clone();
+                self.dashboard_audit_cache = snapshot.audit_cache.clone();
+                self.dashboard_task_projections = snapshot.dashboard.clone();
+                self.task_dashboard_projection.publish_now(snapshot);
+                self.dashboard_frame_cache.clear();
+                self.refresh_chart_cache();
+            }
+            Err(error) => self.error_message = Some(format!("{error:#}")),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn refresh_active_tasks(&mut self) {
+        if self.active_tasks.is_empty() {
+            return;
+        }
+        let active_tasks = self
+            .active_tasks
+            .values()
+            .filter_map(|active| Some((active.task_id?, active.task_dir.clone()?)))
+            .collect::<Vec<_>>();
+        if active_tasks.is_empty() {
+            return;
+        }
+        let mut refreshed = Vec::new();
+        for (task_id, task_dir) in active_tasks {
+            match load_recent_task_from_dir_cached(task_id, task_dir, &mut self.recent_task_cache) {
+                Ok(Some(task)) => refreshed.push(task),
+                Ok(None) => {}
+                Err(error) => {
+                    self.error_message = Some(format!("{error:#}"));
+                    return;
+                }
+            }
+        }
+        self.upsert_recent_tasks(refreshed);
+    }
+
+    #[cfg(test)]
+    fn upsert_recent_tasks(&mut self, tasks: Vec<RecentTask>) {
+        for task in tasks {
+            if let Some(existing) = self
+                .recent_tasks
+                .iter_mut()
+                .find(|run| run.metadata.id == task.metadata.id)
+            {
+                *existing = task;
+            } else {
+                self.recent_tasks.push(task);
+            }
+        }
+        self.recent_tasks
+            .sort_by_key(|run| std::cmp::Reverse(run.metadata.updated_at));
+        self.refresh_chart_cache();
+    }
+
+    pub(super) fn recent_task(&self, task_id: Uuid) -> Option<&RecentTask> {
+        self.recent_tasks
+            .iter()
+            .find(|run| run.metadata.id == task_id)
+    }
+
+    pub(super) fn open_task_label_editor(&mut self, task_id: Uuid) {
+        let Some(labels) = self
+            .recent_task(task_id)
+            .map(|run| run.metadata.labels.join(" "))
+        else {
+            self.error_message = Some("task metadata is not available yet".to_owned());
+            return;
+        };
+        let mut edit = DialogTextEditState::new();
+        edit.text = labels;
+        edit.cursor = edit.text.len();
+        self.task_label_editor = Some(TaskLabelEditorState { task_id, edit });
+        self.clear_transient_overlays();
+    }
+
+    pub(super) fn open_label_editor_for_task_selection(&mut self, selection: TaskCardSelection) {
+        let task_id = match selection {
+            TaskCardSelection::Active(task_key) => self
+                .active_tasks
+                .get(&task_key)
+                .and_then(|active| active.task_id),
+            TaskCardSelection::Recent(task_id) => Some(task_id),
+            TaskCardSelection::Session(_) => None,
+        };
+        if let Some(task_id) = task_id {
+            self.open_task_label_editor(task_id);
+        } else {
+            self.error_message = Some("task metadata is not available yet".to_owned());
+        }
+    }
+
+    pub(super) fn task_delivery_queue_item(&self, task_id: Uuid) -> Option<&QueueItem> {
+        self.queue_items.iter().find(|item| {
+            task_delivery_queue_item_matches(item, task_id)
+                && !matches!(
+                    item.status,
+                    QueueItemStatus::Cancelled | QueueItemStatus::Reworked
+                )
+        })
+    }
+
+    pub(super) fn task_delivery_queue_presentation_for_run(
+        &self,
+        run: &RecentTask,
+    ) -> Option<TaskDeliveryQueuePresentation> {
+        match self.task_delivery_state_for_run_in_memory(run)? {
+            TaskDeliveryState::InFlight { status, .. }
+            | TaskDeliveryState::Blocked { status, .. } => {
+                TaskDeliveryQueuePresentation::from_status(status)
+            }
+            TaskDeliveryState::Delivered { .. }
+            | TaskDeliveryState::Ready
+            | TaskDeliveryState::NotRequired
+            | TaskDeliveryState::Problem(_) => None,
+        }
+    }
+
+    pub(super) fn task_has_outstanding_apply_item(&self, task_id: Uuid) -> bool {
+        self.task_delivery_queue_item(task_id).is_some()
+    }
+
+    pub(super) fn task_has_visible_apply_queue_action_for_card(&self, run: &RecentTask) -> bool {
+        matches!(
+            self.task_delivery_state_for_run_in_memory(run),
+            Some(TaskDeliveryState::InFlight { .. } | TaskDeliveryState::Blocked { .. })
+        )
+    }
+
+    pub(super) fn task_has_visible_apply_queue_action(&self, run: &RecentTask) -> bool {
+        matches!(
+            self.task_delivery_state_for_run_in_memory(run),
+            Some(TaskDeliveryState::InFlight { .. } | TaskDeliveryState::Blocked { .. })
+        )
+    }
+
+    pub(super) fn task_delivery_action_available_in_tui(&self, run: &RecentTask) -> bool {
+        task_delivery_status_ready(run.metadata.status)
+            && run.metadata.parent_subtask.is_none()
+            && DeliveryChannel::from_metadata(&run.metadata).is_none()
+            && self.task_final_patch_ready(run)
+            && !matches!(
+                self.task_delivery_state_for_run_in_memory(run),
+                Some(TaskDeliveryState::InFlight { .. } | TaskDeliveryState::Blocked { .. })
+            )
+    }
+
+    pub(super) fn task_status_label_for_task(&self, run: &RecentTask) -> &'static str {
+        if let Some(label) = task_delivery_delivered_status_label(run) {
+            return label;
+        }
+        if let Some(presentation) = self.task_delivery_queue_presentation_for_run(run) {
+            return presentation.label();
+        }
+        if task_delivery_status_ready(run.metadata.status)
+            && DeliveryChannel::from_metadata(&run.metadata).is_none()
+            && self.task_final_patch_ready(run)
+        {
+            "commit-ready"
+        } else {
+            task_status_label(run.metadata.status)
+        }
+    }
+
+    pub(super) fn task_status_tone_for_task(&self, run: &RecentTask) -> FooterTone {
+        if task_delivery_delivered_status_label(run).is_some() {
+            return FooterTone::Success;
+        }
+        if let Some(presentation) = self.task_delivery_queue_presentation_for_run(run) {
+            return presentation.tone();
+        }
+        if task_delivery_status_ready(run.metadata.status)
+            && DeliveryChannel::from_metadata(&run.metadata).is_none()
+            && self.task_final_patch_ready(run)
+        {
+            FooterTone::Success
+        } else {
+            task_status_tone(run.metadata.status)
+        }
+    }
+
+    pub(super) fn task_final_patch_ready(&self, run: &RecentTask) -> bool {
+        let projected = self
+            .dashboard_task_projections
+            .get(&run.metadata.id)
+            .map(|projection| projection.final_patch_ready);
+        #[cfg(test)]
+        if projected.is_none() {
+            return final_patch_path_is_real(run.task_dir.join("final.patch"));
+        }
+        projected.unwrap_or(false)
+    }
+
+    fn task_delivery_state_for_run_in_memory(&self, run: &RecentTask) -> Option<TaskDeliveryState> {
+        Some(classify_task_delivery_for_parts(
+            &run.metadata,
+            self.task_final_patch_ready(run),
+            &self.queue_items,
+        ))
+    }
+
+    fn task_output_entry_count_for_tab(&mut self, tab_id: u64) -> usize {
+        self.task_output_state_for_tab(tab_id)
+            .map(|state| state.entries.len())
+            .unwrap_or(0)
+    }
+
+    pub(super) fn footer_task_status(&self) -> Option<(String, FooterTone)> {
+        if !self.active_tasks.is_empty() {
+            return Some((
+                format!("running {}", self.active_tasks.len()),
+                FooterTone::Warning,
+            ));
+        }
+        let run = self.active_task_metadata()?;
+        Some((
+            self.task_status_label_for_task(run).to_owned(),
+            self.task_status_tone_for_task(run),
+        ))
+    }
+
+    pub(super) fn selected_harness_label(&self) -> Option<String> {
+        let selected_step = self.active_selected_step();
+        let run = self.active_task_metadata()?;
+        let step = run.metadata.steps.get(selected_step)?;
+        Some(task_step_executor_label(run, step))
+    }
+
+    pub(super) fn allocate_task_key(&mut self) -> TaskKey {
+        let task_key = self.next_task_key;
+        self.next_task_key = self.next_task_key.saturating_add(1);
+        task_key
+    }
+
+    pub(super) fn spawn_task_event_forwarder(
+        &self,
+        task_key: TaskKey,
+        event_rx: mpsc::UnboundedReceiver<TaskEvent>,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> tokio::task::JoinHandle<()> {
+        let tx = app_tx.clone();
+        tokio::spawn(async move {
+            forward_batched_task_events(task_key, event_rx, tx).await;
+        })
+    }
+
+    pub(super) fn selected_active_task_key(&self) -> Option<TaskKey> {
+        match self.selected_task_card {
+            Some(TaskCardSelection::Active(task_key))
+                if self.active_tasks.contains_key(&task_key) =>
+            {
+                Some(task_key)
+            }
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    fn push_task_step_hits(&mut self, area: Rect, hit: ContentHitContext, len: usize) {
+        let inner = inner_panel_rect(area);
+        for index in 0..len {
+            let y = inner.y.saturating_add(index as u16);
+            if y >= inner.y.saturating_add(inner.height) {
+                break;
+            }
+            self.layout.main_content_hits.push(MainContentHit {
+                pane_id: hit.pane_id,
+                tab_id: hit.tab_id,
+                scope: hit.scope,
+                area: Rect {
+                    x: inner.x,
+                    y,
+                    width: inner.width,
+                    height: 1,
+                },
+                kind: MainContentHitKind::RunStep(index),
+            });
+        }
+    }
+
+    #[allow(dead_code)]
+    fn push_task_action_hits(
+        &mut self,
+        area: Rect,
+        hit: ContentHitContext,
+        actions: &[(DetailFocus, &str)],
+    ) {
+        let inner = inner_panel_rect(area);
+        for (index, (focus, _)) in actions.iter().enumerate() {
+            let y = inner.y.saturating_add(index as u16);
+            if y >= inner.y.saturating_add(inner.height) {
+                break;
+            }
+            self.layout.main_content_hits.push(MainContentHit {
+                pane_id: hit.pane_id,
+                tab_id: hit.tab_id,
+                scope: hit.scope,
+                area: Rect {
+                    x: inner.x,
+                    y,
+                    width: inner.width,
+                    height: 1,
+                },
+                kind: MainContentHitKind::RunAction(*focus),
+            });
+        }
+    }
+
+    fn push_task_output_entry_hits(&mut self, area: Rect, pane_id: u64, tab_id: u64, len: usize) {
+        let inner = inner_panel_rect(area);
+        for index in 0..len {
+            let y = inner.y.saturating_add(index as u16);
+            if y >= inner.y.saturating_add(inner.height) {
+                break;
+            }
+            self.layout.main_content_hits.push(MainContentHit {
+                pane_id,
+                tab_id,
+                scope: TaskDetailHitScope::Tab,
+                area: Rect {
+                    x: inner.x,
+                    y,
+                    width: inner.width,
+                    height: 1,
+                },
+                kind: MainContentHitKind::TaskOutputArtifact(index),
+            });
+        }
+    }
+
+    fn push_task_output_content_hit(&mut self, area: Rect, tab_id: u64) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let Some(pane_id) = self.pane_tree.pane_for_tab(tab_id) else {
+            return;
+        };
+        self.layout.main_content_hits.push(MainContentHit {
+            pane_id,
+            tab_id,
+            scope: TaskDetailHitScope::Tab,
+            area,
+            kind: MainContentHitKind::TaskOutputContent,
+        });
+    }
+
+    pub(in crate::tui) fn push_transcript_fold_hits(
+        &mut self,
+        area: Rect,
+        tab_id: u64,
+        scroll: usize,
+        header_lines: &[(usize, usize)],
+    ) {
+        let Some(pane_id) = self.pane_tree.pane_for_tab(tab_id) else {
+            return;
+        };
+        let visible_start = scroll;
+        let visible_end = visible_start.saturating_add(area.height as usize);
+        for (line_index, event_index) in header_lines {
+            if *line_index < visible_start || *line_index >= visible_end {
+                continue;
+            }
+            self.layout.main_content_hits.push(MainContentHit {
+                pane_id,
+                tab_id,
+                scope: TaskDetailHitScope::Tab,
+                area: Rect {
+                    x: area.x,
+                    y: area.y.saturating_add((line_index - visible_start) as u16),
+                    width: area.width,
+                    height: 1,
+                },
+                kind: MainContentHitKind::TranscriptFold(*event_index),
+            });
+        }
+    }
+
+    fn push_task_output_header_action_hit(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        tab_id: u64,
+        render: TaskOutputHeaderActionRender,
+    ) {
+        let icon = render.icon;
+        let right_gutter = render.right_gutter;
+        let icon_width = display_width(icon).min(usize::from(u16::MAX)) as u16;
+        if icon_width == 0
+            || area.width <= icon_width.saturating_add(right_gutter).saturating_add(1)
+        {
+            return;
+        }
+        let hit_area = Rect {
+            x: area
+                .x
+                .saturating_add(area.width)
+                .saturating_sub(icon_width)
+                .saturating_sub(right_gutter),
+            y: area.y,
+            width: icon_width,
+            height: 1,
+        };
+        let style = if render.enabled {
+            self.palette.text_style()
+        } else {
+            self.palette.muted_style()
+        };
+        frame.render_widget(Paragraph::new(Span::styled(icon, style)), hit_area);
+        self.layout
+            .task_output_action_hits
+            .push(TaskOutputActionHit {
+                tab_id,
+                action: render.action,
+                area: hit_area,
+                enabled: render.enabled,
+            });
+    }
+
+    fn task_output_content_area_for_tab(&self, tab_id: u64) -> Option<Rect> {
+        let tab = self.tab_by_id(tab_id)?;
+        if !matches!(&tab.kind, MainTabKind::Task(_))
+            && !matches!(&tab.kind, MainTabKind::ActiveTask(_))
+        {
+            return None;
+        }
+        let content = self
+            .layout
+            .pane_hits
+            .iter()
+            .find(|hit| hit.tab_id == Some(tab_id))
+            .map(|hit| hit.content)?;
+        let focus = self
+            .task_output_focus_for_tab(tab_id)
+            .unwrap_or(TaskOutputFocus::Content);
+        let area = match task_output_split_layout(content) {
+            Some((_, content)) => content,
+            None if focus == TaskOutputFocus::Content => content,
+            None => return None,
+        };
+        Some(inner_panel_rect(area))
+    }
+
+    fn select_default_task_output(&mut self, tab_id: u64) {
+        let Some((task_id, mut expanded_steps)) =
+            self.tab_by_id(tab_id).and_then(|tab| match &tab.kind {
+                MainTabKind::Task(run) => Some((run.task_id, run.output.expanded_folders.clone())),
+                _ => None,
+            })
+        else {
+            return;
+        };
+        let Some(recent) = self.recent_task(task_id) else {
+            return;
+        };
+        if expanded_steps.is_empty()
+            && let Some(step_id) = default_task_output_step_id(recent)
+        {
+            expanded_steps.insert(step_id);
+        }
+        let index = default_task_output_selection(recent, &expanded_steps);
+        if let Some(tab) = self.tab_mut_by_id(tab_id)
+            && let MainTabKind::Task(run) = &mut tab.kind
+        {
+            run.output.expanded_folders = expanded_steps;
+            run.output.selected = index;
+            run.output.focus = TaskOutputFocus::Content;
+        }
+    }
+
+    fn expand_step_and_select_primary_output(&mut self, tab_id: u64, step_id: &str) {
+        let Some(task_id) = self.tab_by_id(tab_id).and_then(|tab| match &tab.kind {
+            MainTabKind::Task(run) => Some(run.task_id),
+            _ => None,
+        }) else {
+            return;
+        };
+        let Some(recent) = self.recent_task(task_id) else {
+            return;
+        };
+        let Some(folder_key) = task_output_folder_key_for_step(recent, step_id) else {
+            return;
+        };
+        let mut expanded = BTreeSet::new();
+        expanded.insert(folder_key);
+        let index = self
+            .recent_task(task_id)
+            .map(|run| {
+                let entries = task_output_entries(run, &expanded);
+                entries
+                    .iter()
+                    .position(|entry| {
+                        matches!(
+                            entry,
+                            TaskOutputEntry::File {
+                                step_id: id,
+                                label,
+                                ..
+                            } if id == step_id && is_primary_output_label(label)
+                        )
+                    })
+                    .or_else(|| {
+                        entries.iter().position(|entry| {
+                            matches!(entry, TaskOutputEntry::File { step_id: id, .. } if id == step_id)
+                        })
+                    })
+                    .or_else(|| {
+                        entries.iter().position(|entry| {
+                            matches!(
+                                entry,
+                                TaskOutputEntry::LiveTranscript { step_id: id } if id == step_id
+                            )
+                        })
+                    })
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        if let Some(tab) = self.tab_mut_by_id(tab_id)
+            && let MainTabKind::Task(run) = &mut tab.kind
+        {
+            run.output.expanded_folders = expanded;
+            if run.output.selected != index {
+                run.output.content_scroll = 0;
+            }
+            run.output.selected = index;
+            run.output.focus = TaskOutputFocus::Content;
+        }
+    }
+
+    fn step_has_selectable_task_output(&self, task_id: Uuid, step_id: &str) -> bool {
+        let Some(run) = self.recent_task(task_id) else {
+            return false;
+        };
+        let Some(folder_key) = task_output_folder_key_for_step(run, step_id) else {
+            return false;
+        };
+        let expanded = BTreeSet::from([folder_key]);
+        task_output_entries(run, &expanded).iter().any(|entry| {
+            matches!(
+                entry,
+                TaskOutputEntry::File { step_id: id, .. }
+                    | TaskOutputEntry::LiveTranscript { step_id: id } if id == step_id
+            )
+        })
+    }
+}
+
+fn active_step_transcript_path(task_dir: &Utf8Path, step_id: &str) -> Option<Utf8PathBuf> {
+    let metadata = read_json::<TaskMetadata>(task_metadata_path(task_dir)).ok();
+    metadata.as_ref().and_then(|metadata| {
+        metadata
+            .step_executions
+            .iter()
+            .rev()
+            .find(|execution| execution.step_id == step_id)
+            .map(|execution| {
+                task_dir
+                    .join(&execution.execution_dir)
+                    .join("transcript.md")
+            })
+    })
+}
+
+async fn forward_batched_task_events(
+    task_key: TaskKey,
+    mut event_rx: mpsc::UnboundedReceiver<TaskEvent>,
+    tx: mpsc::UnboundedSender<TuiMessage>,
+) {
+    let mut batcher = TaskEventBatcher::default();
+    loop {
+        if batcher.has_pending() {
+            tokio::select! {
+                event = event_rx.recv() => {
+                    let Some(event) = event else {
+                        send_batched_task_events(&tx, task_key, batcher.flush());
+                        return;
+                    };
+                    forward_task_event_with_batcher(&tx, task_key, &mut batcher, event);
+                }
+                _ = async {
+                    if let Some(deadline) = batcher.flush_deadline() {
+                        tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).await;
+                    }
+                } => {
+                    send_batched_task_events(&tx, task_key, batcher.flush());
+                }
+            }
+        } else {
+            let Some(event) = event_rx.recv().await else {
+                return;
+            };
+            forward_task_event_with_batcher(&tx, task_key, &mut batcher, event);
+        }
+    }
+}
+
+fn forward_task_event_with_batcher(
+    tx: &mpsc::UnboundedSender<TuiMessage>,
+    task_key: TaskKey,
+    batcher: &mut TaskEventBatcher,
+    event: TaskEvent,
+) {
+    if task_event_is_batchable(&event) {
+        if let Some(events) = batcher.push(event) {
+            send_batched_task_events(tx, task_key, events);
+        }
+        return;
+    }
+    send_batched_task_events(tx, task_key, batcher.flush());
+    let _ = tx.send(TuiMessage::Task(TuiTaskMessage::Event { task_key, event }));
+}
+
+fn send_batched_task_events(
+    tx: &mpsc::UnboundedSender<TuiMessage>,
+    task_key: TaskKey,
+    events: Vec<TaskEvent>,
+) {
+    if events.is_empty() {
+        return;
+    }
+    let _ = tx.send(TuiMessage::Task(TuiTaskMessage::Events {
+        task_key,
+        events,
+    }));
+}
+
+#[derive(Debug, Default)]
+struct TaskEventBatcher {
+    events: Vec<TaskEvent>,
+    bytes: usize,
+    first_buffered_at: Option<Instant>,
+}
+
+impl TaskEventBatcher {
+    fn has_pending(&self) -> bool {
+        !self.events.is_empty()
+    }
+
+    fn flush_deadline(&self) -> Option<Instant> {
+        self.first_buffered_at
+            .map(|at| at + TASK_EVENT_BATCH_WINDOW)
+    }
+
+    fn push(&mut self, event: TaskEvent) -> Option<Vec<TaskEvent>> {
+        self.push_at(event, Instant::now())
+    }
+
+    fn push_at(&mut self, event: TaskEvent, now: Instant) -> Option<Vec<TaskEvent>> {
+        if self.events.is_empty() {
+            self.first_buffered_at = Some(now);
+        }
+        self.bytes = self.bytes.saturating_add(task_event_batch_bytes(&event));
+        self.events.push(event);
+        (self.events.len() >= TASK_EVENT_BATCH_EVENT_CAP || self.bytes >= TASK_EVENT_BATCH_BYTE_CAP)
+            .then(|| self.flush())
+    }
+
+    fn flush(&mut self) -> Vec<TaskEvent> {
+        self.bytes = 0;
+        self.first_buffered_at = None;
+        std::mem::take(&mut self.events)
+    }
+}
+
+fn task_event_is_batchable(event: &TaskEvent) -> bool {
+    matches!(
+        event,
+        TaskEvent::Harness(
+            crate::harness_adapters::HarnessStreamEvent::Stdout { .. }
+                | crate::harness_adapters::HarnessStreamEvent::Stderr { .. }
+                | crate::harness_adapters::HarnessStreamEvent::SemanticTranscript { .. }
+                | crate::harness_adapters::HarnessStreamEvent::Usage { .. },
+        )
+    )
+}
+
+fn task_event_batch_bytes(event: &TaskEvent) -> usize {
+    match event {
+        TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Stdout {
+            step_id,
+            chunk,
+        })
+        | TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Stderr {
+            step_id,
+            chunk,
+        }) => step_id.len().saturating_add(chunk.len()),
+        TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::SemanticTranscript {
+            step_id,
+            event,
+        }) => step_id.len().saturating_add(event.body().len()),
+        TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Usage {
+            step_id,
+            usage: _,
+        }) => step_id
+            .len()
+            .saturating_add(std::mem::size_of::<StepUsageMetrics>()),
+        TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::UserQuestion {
+            ..
+        })
+        | TaskEvent::Started { .. }
+        | TaskEvent::StepStarted { .. } => 0,
+    }
+}
+
+fn task_output_folder_key_for_step(run: &RecentTask, step_id: &str) -> Option<String> {
+    run.metadata
+        .step_executions
+        .iter()
+        .rev()
+        .find(|execution| execution.step_id == step_id)
+        .map(|execution| execution_folder_key(execution.sequence))
+}
+
+fn toggle_folder_expansion(
+    expanded_steps: &mut BTreeSet<String>,
+    folder_key: &str,
+    _selected_output: &mut usize,
+) {
+    if !expanded_steps.remove(folder_key) {
+        expanded_steps.insert(folder_key.to_owned());
+    }
+}
+
+fn set_task_output_content_scroll_for_kind(kind: &mut MainTabKind, scroll: usize) {
+    match kind {
+        MainTabKind::Task(run) => run.output.content_scroll = scroll,
+        MainTabKind::ActiveTask(run) => run.output.content_scroll = scroll,
+        _ => {}
+    }
+}
+
+fn transcript_artifact_tail_key(entry: &TaskOutputEntry) -> Option<String> {
+    let TaskOutputEntry::File { label, path, .. } = entry else {
+        return None;
+    };
+    (artifact_name_is_transcript(label) || artifact_name_is_transcript(path)).then(|| path.clone())
+}
+
+fn artifact_name_is_transcript(value: &str) -> bool {
+    let normalized = value.replace('\\', "/").to_ascii_lowercase();
+    let name = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
+    name == "transcript.md" || name.ends_with("-transcript.md")
+}
+
+pub(super) fn task_step_executor_label(
+    run: &RecentTask,
+    step: &crate::artifacts::StepTaskMetadata,
+) -> String {
+    if let Some(graph_step) = run
+        .metadata
+        .graph
+        .as_ref()
+        .and_then(|graph| graph.step(&step.id))
+    {
+        return match graph_step.kind {
+            StepKind::Harness => step
+                .harness
+                .or(Some(graph_step.harness))
+                .map(|harness| format!("{harness:?}"))
+                .unwrap_or_else(|| "Harness".to_owned()),
+            StepKind::Tool { .. } => "Tool".to_owned(),
+            StepKind::AskUser { .. } => "User input".to_owned(),
+        };
+    }
+
+    step.harness
+        .map(|harness| format!("{harness:?}"))
+        .unwrap_or_else(|| "Tool".to_owned())
+}
+
+pub(super) fn active_task_tab(
+    task_key: Option<TaskKey>,
+    workflow_id: String,
+    task_id: Option<Uuid>,
+) -> ActiveTaskTab {
+    ActiveTaskTab {
+        task_key,
+        workflow_id,
+        task_id,
+        selected_step: 0,
+        detail_focus: DetailFocus::Steps,
+        output: TaskOutputViewState::active_default(),
+        output_selection_locked: false,
+        follow_tail: true,
+    }
+}
+
+impl TuiApp {
+    pub(super) fn tab_title(&self, tab: &MainTab) -> String {
+        match &tab.kind {
+            MainTabKind::Task(run) => self
+                .recent_task(run.task_id)
+                .map(|recent| format!("Artifacts: {}", task_display_name(recent)))
+                .unwrap_or_else(|| format!("Artifacts: {}", short_task_id(run.task_id))),
+            MainTabKind::ActiveTask(run) => run
+                .task_id
+                .and_then(|task_id| self.recent_task(task_id))
+                .map_or_else(
+                    || {
+                        run.task_key
+                            .and_then(|task_key| self.active_tasks.get(&task_key))
+                            .map(|active| {
+                                format!("Running: {}", active_task_display_name(active, None))
+                            })
+                            .unwrap_or_else(|| {
+                                format!("Running: {}", task_title_display(&run.workflow_id))
+                            })
+                    },
+                    |recent| format!("Task: {}", task_display_name(recent)),
+                ),
+            MainTabKind::Interactive(tab) => agent_session_tab_title(
+                self.icon_mode,
+                pty_agent_session_state(&tab.status),
+                &format!("{} terminal", tab.harness.label()),
+            ),
+            MainTabKind::CodexSession(tab) => {
+                agent_session_tab_title(self.icon_mode, codex_session_agent_state(tab), &tab.title)
+            }
+            MainTabKind::BacklogDetail(detail) => self
+                .backlog_items
+                .iter()
+                .find(|item| item.id == detail.item_id)
+                .map(|item| backlog_detail_tab_label(&item.title))
+                .unwrap_or_else(|| tab.title()),
+            _ => tab.title(),
+        }
+    }
+}
+
+impl TaskTab {
+    pub(super) fn output(task_id: Uuid) -> Self {
+        Self {
+            task_id,
+            output: TaskOutputViewState::saved_default(),
+        }
+    }
+}
+
+fn tab_displays_task_output(tab: &MainTab, task_id: Uuid) -> bool {
+    matches!(&tab.kind, MainTabKind::Task(run) if run.task_id == task_id)
+}
+
+#[cfg(all(test, feature = "tui-harness-tests"))]
+fn tab_matches_active_task(tab: &MainTab, task_key: TaskKey, task_id: Option<Uuid>) -> bool {
+    matches!(
+        &tab.kind,
+        MainTabKind::ActiveTask(run)
+            if run.task_key == Some(task_key) || (task_id.is_some() && run.task_id == task_id)
+    )
+}
+
+fn tab_displays_task(tab: &MainTab, task_id: Uuid) -> bool {
+    tab_displays_task_output(tab, task_id)
+        || matches!(&tab.kind, MainTabKind::ActiveTask(run) if run.task_id == Some(task_id))
+}
+
+fn detail_tab_state(kind: &MainTabKind) -> Option<(Option<Uuid>, usize, DetailFocus)> {
+    match kind {
+        MainTabKind::ActiveTask(run) => Some((run.task_id, run.selected_step, run.detail_focus)),
+        _ => None,
+    }
+}
+
+fn task_output_split_layout(area: Rect) -> Option<(Rect, Rect)> {
+    let max_list = area.width.saturating_sub(TASK_OUTPUT_CONTENT_MIN_WIDTH);
+    if max_list < TASK_OUTPUT_LIST_MIN_WIDTH {
+        return None;
+    }
+    let desired = area
+        .width
+        .saturating_mul(24)
+        .checked_div(100)
+        .unwrap_or(TASK_OUTPUT_LIST_MIN_WIDTH);
+    let list_width = desired
+        .clamp(TASK_OUTPUT_LIST_MIN_WIDTH, TASK_OUTPUT_LIST_MAX_WIDTH)
+        .min(max_list);
+    let chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Length(list_width),
+            Constraint::Min(TASK_OUTPUT_CONTENT_MIN_WIDTH),
+        ])
+        .split(area);
+    Some((chunks[0], chunks[1]))
+}
+
+fn task_output_transcript_content_area(area: Rect) -> Rect {
+    task_output_split_layout(area)
+        .map(|(_, content)| inner_panel_rect(content))
+        .unwrap_or_else(|| inner_panel_rect(area))
+}
+
+#[cfg(test)]
+mod task_event_batching_tests {
+    use super::*;
+
+    fn stdout_event(chunk: impl Into<String>) -> TaskEvent {
+        TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Stdout {
+            step_id: "plan".to_owned(),
+            chunk: chunk.into(),
+        })
+    }
+
+    fn semantic_event(body: impl Into<String>) -> TaskEvent {
+        TaskEvent::Harness(
+            crate::harness_adapters::HarnessStreamEvent::SemanticTranscript {
+                step_id: "plan".to_owned(),
+                event: crate::artifacts::TranscriptEvent::agent(body),
+            },
+        )
+    }
+
+    fn question_event() -> TaskEvent {
+        TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::UserQuestion {
+            step_id: "plan".to_owned(),
+            user_question: crate::harness_adapters::HarnessUserQuestion {
+                question: "continue?".to_owned(),
+                options: Vec::new(),
+                kind: HarnessQuestionKind::Clarification,
+            },
+        })
+    }
+
+    fn event_stdout_chunks(events: &[TaskEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Stdout {
+                    chunk,
+                    ..
+                }) => Some(chunk.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn next_task_message(rx: &mut mpsc::UnboundedReceiver<TuiMessage>) -> TuiTaskMessage {
+        match tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("message before timeout")
+            .expect("message")
+        {
+            TuiMessage::Task(message) => message,
+            _ => panic!("expected task message"),
+        }
+    }
+
+    #[test]
+    fn task_event_batcher_preserves_order_and_deadline() {
+        let now = Instant::now();
+        let mut batcher = TaskEventBatcher::default();
+
+        assert!(batcher.push_at(stdout_event("first"), now).is_none());
+        assert!(
+            batcher
+                .push_at(semantic_event("second"), now + Duration::from_millis(1))
+                .is_none()
+        );
+
+        assert_eq!(
+            batcher.flush_deadline(),
+            Some(now + TASK_EVENT_BATCH_WINDOW)
+        );
+        let events = batcher.flush();
+        assert!(matches!(
+            &events[0],
+            TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Stdout {
+                chunk,
+                ..
+            }) if chunk == "first"
+        ));
+        assert!(matches!(
+            &events[1],
+            TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::SemanticTranscript {
+                event,
+                ..
+            }) if event.body() == "second"
+        ));
+    }
+
+    #[test]
+    fn task_event_batcher_flushes_on_event_threshold() {
+        let now = Instant::now();
+        let mut batcher = TaskEventBatcher::default();
+        let mut flushed = None;
+        for index in 0..TASK_EVENT_BATCH_EVENT_CAP {
+            flushed = batcher.push_at(stdout_event(index.to_string()), now);
+        }
+
+        let events = flushed.expect("event cap flushes");
+        assert_eq!(events.len(), TASK_EVENT_BATCH_EVENT_CAP);
+        assert_eq!(event_stdout_chunks(&events).first().unwrap(), "0");
+        assert_eq!(
+            event_stdout_chunks(&events).last().unwrap(),
+            &(TASK_EVENT_BATCH_EVENT_CAP - 1).to_string()
+        );
+        assert!(!batcher.has_pending());
+    }
+
+    #[test]
+    fn task_event_batcher_flushes_on_byte_threshold() {
+        let mut batcher = TaskEventBatcher::default();
+        let events = batcher
+            .push_at(
+                stdout_event("x".repeat(TASK_EVENT_BATCH_BYTE_CAP)),
+                Instant::now(),
+            )
+            .expect("byte cap flushes");
+
+        assert_eq!(events.len(), 1);
+        assert!(!batcher.has_pending());
+    }
+
+    #[tokio::test]
+    async fn task_event_forwarder_flushes_before_immediate_events() {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(forward_batched_task_events(7, event_rx, app_tx));
+
+        event_tx.send(stdout_event("first")).unwrap();
+        event_tx.send(semantic_event("second")).unwrap();
+        event_tx.send(question_event()).unwrap();
+        drop(event_tx);
+        handle.await.unwrap();
+
+        let first = next_task_message(&mut app_rx).await;
+        let second = next_task_message(&mut app_rx).await;
+        assert!(matches!(
+            first,
+            TuiTaskMessage::Events {
+                task_key: 7,
+                ref events
+            } if events.len() == 2
+        ));
+        assert!(matches!(
+            second,
+            TuiTaskMessage::Event {
+                task_key: 7,
+                event: TaskEvent::Harness(
+                    crate::harness_adapters::HarnessStreamEvent::UserQuestion { .. }
+                )
+            }
+        ));
+        assert!(app_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn task_event_forwarder_flushes_on_channel_close() {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(forward_batched_task_events(9, event_rx, app_tx));
+
+        event_tx.send(stdout_event("tail")).unwrap();
+        drop(event_tx);
+        handle.await.unwrap();
+
+        assert!(matches!(
+            next_task_message(&mut app_rx).await,
+            TuiTaskMessage::Events {
+                task_key: 9,
+                ref events
+            } if event_stdout_chunks(events) == vec!["tail".to_owned()]
+        ));
+        assert!(app_rx.try_recv().is_err());
+    }
+}

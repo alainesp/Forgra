@@ -1,0 +1,102 @@
+use super::deps::*;
+use super::*;
+use crate::harness_output::BoundedTextTail;
+
+mod messages;
+mod params;
+mod requests;
+mod turn;
+mod usage;
+
+use messages::{append_stdout, final_turn_text, parse_codex_app_json_output};
+use turn::{CodexAppServerTurnResult, CodexTurnOutcome, codex_wall_deadline};
+pub(crate) use usage::CodexUsageTracker;
+
+pub(super) fn codex_turn_start_params(
+    request: &HarnessRequest,
+    thread_id: &str,
+    input: Vec<Value>,
+) -> Value {
+    params::codex_turn_start_params(request, thread_id, input)
+}
+
+pub(super) fn codex_thread_start_params(request: &HarnessRequest) -> Value {
+    params::codex_thread_start_params(request)
+}
+
+pub(super) fn codex_turn_input(request: &HarnessRequest) -> Result<Vec<Value>> {
+    params::codex_turn_input(request)
+}
+
+#[cfg(test)]
+pub(super) fn codex_strict_output_schema(schema: &Value) -> Value {
+    params::codex_strict_output_schema(schema)
+}
+
+pub(super) async fn run_codex_app_server(mut request: HarnessRequest) -> Result<HarnessResponse> {
+    let mut stdout = BoundedTextTail::default();
+    let mut stderr = BoundedTextTail::default();
+    request.prompt =
+        super::headless::prompt_with_attachment_manifest(&request, request.prompt.clone())?;
+    let original_prompt = params::prompt_for_codex_app_server_log(&request)?;
+    let deadline = codex_wall_deadline(request.timeout);
+    let mut idle_recoveries = 0;
+
+    loop {
+        let CodexAppServerTurnResult {
+            outcome,
+            final_message_text,
+            actual_invocation,
+            usage,
+        } = turn::run_codex_app_server_turn(
+            &mut request,
+            &original_prompt,
+            &mut stdout,
+            &mut stderr,
+            &mut idle_recoveries,
+            deadline,
+        )
+        .await?;
+
+        let turn = match outcome {
+            CodexTurnOutcome::Completed(turn) => turn,
+            CodexTurnOutcome::UserQuestion(user_question) => {
+                return Ok(HarnessResponse {
+                    stdout: stdout.into_string(),
+                    stderr: stderr.into_string(),
+                    final_prompt: Some(request.prompt.clone()),
+                    output: None,
+                    user_question: Some(user_question),
+                    actual_invocation,
+                    usage,
+                });
+            }
+            CodexTurnOutcome::RestartAppServer => continue,
+        };
+        let text = final_turn_text(&turn)
+            .or(final_message_text)
+            .unwrap_or_default();
+        if stdout.as_str().trim().is_empty() && !text.trim().is_empty() {
+            append_stdout(&request, &mut stdout, &text).await?;
+            if !stdout.as_str().ends_with('\n') {
+                append_stdout(&request, &mut stdout, "\n").await?;
+            }
+        }
+
+        let output = match request.output_format {
+            StepArtifactFormat::Json => {
+                parse_codex_app_json_output(&text)?.map(HarnessOutput::Json)
+            }
+            StepArtifactFormat::Markdown => Some(HarnessOutput::Markdown(text.trim().to_owned())),
+        };
+        return Ok(HarnessResponse {
+            stdout: stdout.into_string(),
+            stderr: stderr.into_string(),
+            final_prompt: Some(request.prompt.clone()),
+            output,
+            user_question: None,
+            actual_invocation,
+            usage,
+        });
+    }
+}

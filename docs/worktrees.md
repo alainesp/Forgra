@@ -1,0 +1,115 @@
+# Worktrees and Delivery
+
+Forgra separates workflow execution from repository delivery. `src/git.rs` and `src/git/` own git isolation; `src/queue.rs` owns delivery. Public command behavior is indexed in [CLI](cli.md).
+
+## Isolation
+
+Every workflow task requires a git target, including read-only tasks. Preparation writes task metadata but does not acquire a worktree. The first runnable execution acquires one task-scoped worktree under `.forgra/worktrees/`, and all harness and tool steps for that task share it.
+
+Read-only plan, check, review, and commit-message steps therefore see the implementation state without touching the target checkout. A read-only executable step that changes tracked or non-ignored untracked files fails policy by default: Forgra records the before/after status, restores the pre-step baseline, and stops before retries, checkpoints, or delivery. A source step may set `allow_read_only_mutations = true` to keep the edits and emit a warning that follows the task into delivery validation. Violation and warning diagnostics use descriptive JSON names in the owning execution directory.
+
+Before each strict read-only step, Forgra resets the task worktree to the target `HEAD` and replays the last durable root `final.patch`. Before handing off from, or resuming after, an attempted strict read-only step, it similarly resets to the retained worktree's captured `HEAD` and replays that durable patch; the next implementation or Git preflight remains responsible for target-`HEAD` movement and conflicts. Partial review, check, and build output is therefore discarded without losing captured implementation progress, including when a failed review is skipped before the Git step. Steps with `allow_read_only_mutations = true` keep their live edits eligible for later patch capture.
+
+## Refresh and replay
+
+At the start of an execution or resume, Forgra performs at most one lifecycle refresh immediately before the first runnable harness or non-git tool step. A resume that remains on a dependency, question, or checkpoint does not reset or clean the retained worktree.
+
+Refresh is patch replay, not `git rebase`:
+
+1. If prior mutating progress exists, capture the worktree's current git-visible binary diff.
+2. Reset and clean the worktree to the target repository's current local `HEAD`.
+3. Replay the captured patch with `git apply --3way`.
+4. If needed, allow one configured conflict-resolution harness attempt, then require no unmerged files, the intended `HEAD`, and changes limited to the replayed paths.
+5. Rewrite root `final.patch` from the refreshed result. Historical execution `patch.patch` snapshots are not rewritten.
+
+Without prior mutating progress, dirty retained state is treated as accidental read-only dirt and discarded. Child subtasks without their own mutating progress start from target `HEAD` plus the parent aggregate patch; progressed children replay their cumulative child diff.
+
+Lifecycle artifacts use `worktree_refresh_` names in the owning execution so they do not overwrite implementation or final git replay records. If target `HEAD` moves during refresh or conflict resolution, Forgra retries against the new head up to three times, then blocks the next runnable step and retains the worktree. Resuming an actionable stale-head block starts a new replay attempt against the latest target.
+
+Workflow implementation attempts and final workflow git steps keep their own replay preflights. Those later checks protect against target movement while the workflow itself is running.
+
+## Pooling
+
+Pooling is enabled by default:
+
+```json
+{
+  "worktrees": {
+    "reuse": true
+  }
+}
+```
+
+`worktrees.reuse` in `.forgra/config.json` is the only accepted pool setting; other pool fields are rejected. `tasks.max_active` is a TUI scheduler limit and does not size or prune the pool.
+
+Pooled slots live under `.forgra/worktrees/pool/`. Slot metadata and a lease identify the owning task and step. Acquisition prefers the most recently released idle slot for cache locality, resets it to target `HEAD`, and cleans non-ignored untracked files. Ignored caches may survive reuse. Release clears ownership and the lease, marks the slot idle, and leaves it available; normal acquisition, release, task cleanup, and queue rehearsal never prune by count.
+
+Completed work releases a pooled slot after patch capture and clears task references to that reusable path. Failed, stopped, waiting, blocked, or interrupted work retains its lease for inspection and retry.
+
+With reuse disabled, tasks use `.forgra/worktrees/<task_id>/run`. Per-task paths remain attached to task metadata and never participate in pooled-slot pruning.
+
+## Explicit idle pruning
+
+`forgra worktree list` and the TUI Worktrees footer inventory active, retained, idle, and reclaimable state. `forgra worktree prune --dry-run` reports candidates; prune without `--dry-run` attempts removal.
+
+Only idle, unleased pooled slots are candidates. The prune operation rechecks ownership before deletion, skips a slot acquired after inventory, continues after per-slot failures, and preserves active, retained, waiting, and per-task worktrees. This explicit CLI/TUI path is the only idle-slot deletion mechanism.
+
+## Patch capture
+
+Patches are always captured from the task worktree. Before diffing, Forgra lists non-ignored untracked paths and measures their aggregate UTF-8 size, including one separator byte per path. A fixed, non-configurable 24 KiB limit bounds that path set before Forgra marks it with intent-to-add so new files appear in the binary diff. Tracked changes are not subject to this guard. Empty diffs create neither file.
+
+An oversized set is rejected before any index mutation. The typed diagnostic reports the path count, measured bytes, 24 KiB limit, and first ten sorted repository-relative paths. The running step becomes technically blocked immediately without consuming an automatic retry; Forgra neither resets nor deletes the files and retains the task worktree and lease. After manually removing or ignoring generated files in that retained worktree, resume the task to retry capture. Strict read-only recovery normally removes partial read-only output through durable-patch restoration before capture; edits allowed by `allow_read_only_mutations = true` remain live and can therefore hit the same limit.
+
+Each mutating execution stores its cumulative snapshot as `<sequence>-<label>/patch.patch`. The same paired write updates the stable root `.forgra/tasks/<task_id>/final.patch` selector used by delivery. Parent directories are created only by the first non-empty write; later mutating progress replaces root `final.patch` while preserving historical execution snapshots.
+
+## Delivery phases
+
+A completed mutating task is delivered by a `TaskDelivery` queue item. The destination is current branch, task branch, or GitHub pull request. Delivery options are snapshotted on TUI launches; explicit `task commit` and `task pr create` commands select current-branch and pull-request delivery respectively.
+
+| Phase | Contract |
+| --- | --- |
+| Enqueue | Require a deliverable final patch, reject child-subtask or blocked/already-delivered work, deduplicate in-flight delivery, and enqueue required remote sync first. |
+| Target preflight | Require a clean target checkout and record its current `HEAD`. Queue-owned git is non-interactive and bounded. |
+| Rehearsal | Reset a pooled resolver worktree to that `HEAD`, apply the patch three-way, resolve conflicts if configured, stage, run queue checks, prepare/reuse the commit message, and ensure post-check changes remain inside the original touched paths. |
+| Destination | Replay and commit on the current target branch, or commit in the resolver worktree and publish a task/PR branch. |
+| Completion | Record commit/publication state, update task delivery metadata, and release or retain the resolver lease according to the outcome. |
+
+Queue checks come from `.forgra/config.json`:
+
+```json
+{
+  "queue": {
+    "checks": [["cargo", "test"]],
+    "check_timeout_seconds": 1800
+  }
+}
+```
+
+The batch timeout defaults to `1800` seconds and must be positive. A timeout is a failed check. Task delivery follows the normal check rework path; direct queued git work blocks with its retained output.
+
+After a successful current-branch rehearsal, the queue verifies that the target is still clean and still at the rehearsed `HEAD`, applies the rehearsed patch, stages it, and runs `git commit` with normal hooks. Queue checks are not rerun in the target checkout. If the target head changes, Forgra rehearses once more against the new head; a second race blocks for retry or cancellation.
+
+Task-branch and pull-request delivery do not replay onto the target checkout. They detach the resolver worktree, commit there, update a generated branch, and push with `--force-with-lease` when publication is required. Pull-request delivery always pushes its branch and then creates or updates the GitHub PR. Provider configuration, branch naming, API repository selection, and PR body rules are canonical in [Connectors](connectors.md).
+
+Queued `/git`, selected-path commits, `RemoteSync`, and `RemotePush` operate directly on the target repository and do not use `TaskDelivery` rehearsal. High-risk queued git operations can pause for explicit confirmation.
+
+If the conflict-resolution harness reports an intent ambiguity, Forgra stores its non-empty question in conflict-resolution state, moves the item to the durable `WaitingForUser` status and phase, and retains the resolver evidence. `forgra queue answer [--json] <item-id> <answer>...` requires a non-empty custom answer, stores it for the next conflict-resolution attempt, clears the pending question and item error, and returns the item to pending. It does not drain the queue. On the next worker drain, the answer is included as explicit user context in a later resolution attempt.
+
+`queue confirm` durably approves a high-risk operation; for an item in `WaitingForUser`, it supplies the built-in confirmation answer. `queue retry` resets any non-running item to pending through the applicable rehearsal/conflict recovery path. `queue cancel` cancels a non-running item and cleans up its retained conflict lease. These commands do not drain work; the TUI queue worker or automation operator performs execution.
+
+When TUI setting `git.remote_push_after_task_delivery` is enabled, the TUI worker adds a `RemotePush` after eligible current-branch delivery unless a task snapshot overrides it. A push failure blocks only that push item; retry does not replay the completed delivery. Task-branch and PR destinations own their branch push and do not receive the follow-up item.
+
+## Retention and cleanup
+
+| Outcome or action | Worktree and record behavior |
+| --- | --- |
+| Completed pooled task | Capture patches, release slot to idle, clear reusable path references. |
+| Failed, stopped, blocked, waiting, interrupted | Retain task record and leased worktree. |
+| Successful/ordinary failed rehearsal | Release resolver when recovery evidence is no longer needed. |
+| Blocked or conflicted rehearsal | Retain resolver metadata and lease for retry/cancel cleanup. |
+| Normal task cleanup | Refuse running tasks; remove only `.forgra/tasks/<task_id>/`; release safe pooled ownership but keep all worktree directories. |
+| Forced running-task cleanup | Remove the task record but preserve its pooled owner and lease so a still-running process cannot race with reuse. |
+| Age cleanup | Remove eligible non-running records; it cannot be combined with force. |
+| Worktree prune | Remove only idle pooled directories through the explicit prune path. |
+
+Cleanup never edits tracked ignore files. `.forgra/` remains excluded through `.git/info/exclude`. Retained logs and patches are inspectable recovery evidence; cleanup does not rewrite older output to apply newer redaction rules.

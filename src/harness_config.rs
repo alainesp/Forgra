@@ -1,0 +1,2144 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+
+use anyhow::{Context, Result, anyhow, bail};
+use camino::{Utf8Path, Utf8PathBuf};
+use serde::{Deserialize, Serialize};
+
+use crate::artifacts::{forgra_root, write_json};
+use crate::automation::{AutomationConfig, validate_automation_config};
+use crate::harness_adapters::{ApprovalPolicy, CodexSandboxMode, HarnessOptions};
+use crate::harness_catalog::{
+    DEFAULT_REASONING_EFFORT, GIT_CONFLICT_REASONING_EFFORT, HarnessCatalog,
+};
+use crate::workflows::types::{HarnessKind, HarnessRole};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HarnessRoleInfo {
+    pub role: HarnessRole,
+    pub id: &'static str,
+    pub default_harness: HarnessKind,
+}
+
+const DEFAULT_ROLE_HARNESS: HarnessKind = HarnessKind::Codex;
+const CODEX_WORKFLOW_DEEP_REASONING_EFFORT: &str = "xhigh";
+const CODEX_WORKFLOW_IMPLEMENT_REASONING_EFFORT: &str = "high";
+pub const DEFAULT_QUEUE_CHECK_TIMEOUT_SECONDS: u64 = 60 * 30;
+
+pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 5] = [
+    HarnessRoleInfo {
+        role: HarnessRole::Git,
+        id: "git",
+        default_harness: DEFAULT_ROLE_HARNESS,
+    },
+    HarnessRoleInfo {
+        role: HarnessRole::ConflictResolution,
+        id: "git_conflict_resolution",
+        default_harness: DEFAULT_ROLE_HARNESS,
+    },
+    HarnessRoleInfo {
+        role: HarnessRole::WorkflowPlan,
+        id: "plan",
+        default_harness: DEFAULT_ROLE_HARNESS,
+    },
+    HarnessRoleInfo {
+        role: HarnessRole::WorkflowImplement,
+        id: "implement",
+        default_harness: DEFAULT_ROLE_HARNESS,
+    },
+    HarnessRoleInfo {
+        role: HarnessRole::WorkflowReview,
+        id: "review",
+        default_harness: DEFAULT_ROLE_HARNESS,
+    },
+];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForgraConfig {
+    pub harnesses: HarnessesConfig,
+    pub harness_profiles: BTreeMap<String, HarnessProfile>,
+    pub roles: BTreeMap<HarnessRole, String>,
+    pub queue: QueueConfig,
+    pub automation: AutomationConfig,
+    pub project_environment: ProjectEnvironmentConfig,
+    pub worktrees: WorktreeConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessProfile {
+    pub harness: HarnessKind,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub codex_sandbox: Option<CodexSandboxMode>,
+    pub approval_policy: Option<ApprovalPolicy>,
+}
+
+impl HarnessProfile {
+    pub fn harness_options(&self) -> HarnessOptions {
+        HarnessOptions {
+            model: normalized_optional_value(self.model.as_deref()),
+            effort: normalized_optional_value(self.effort.as_deref()),
+            codex_sandbox: self.codex_sandbox,
+            approval_policy: self.approval_policy,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueConfig {
+    #[serde(default)]
+    pub checks: Vec<Vec<String>>,
+    #[serde(default = "default_queue_check_timeout_seconds")]
+    pub check_timeout_seconds: u64,
+}
+
+impl Default for QueueConfig {
+    fn default() -> Self {
+        Self {
+            checks: Vec::new(),
+            check_timeout_seconds: default_queue_check_timeout_seconds(),
+        }
+    }
+}
+
+fn default_queue_check_timeout_seconds() -> u64 {
+    DEFAULT_QUEUE_CHECK_TIMEOUT_SECONDS
+}
+
+#[derive(Debug, Clone, Default, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectEnvironmentConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<ProjectEnvironmentSetup>,
+}
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectEnvironmentSetup {
+    pub kind: ProjectEnvironmentSetupKind,
+    pub installation: String,
+    pub host_arch: String,
+    pub target_arch: String,
+}
+
+impl ProjectEnvironmentSetup {
+    pub fn visual_studio_dev_shell_latest_x64() -> Self {
+        Self {
+            kind: ProjectEnvironmentSetupKind::VisualStudioDevShell,
+            installation: "latest".to_owned(),
+            host_arch: "x64".to_owned(),
+            target_arch: "x64".to_owned(),
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        match self.kind {
+            ProjectEnvironmentSetupKind::VisualStudioDevShell => format!(
+                "Visual Studio Dev Shell, {}, host {}, target {}",
+                self.installation, self.host_arch, self.target_arch
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectEnvironmentSetupKind {
+    VisualStudioDevShell,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HarnessesConfig {
+    pub enabled: Vec<HarnessKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeConfig {
+    #[serde(default = "default_worktree_reuse")]
+    pub reuse: bool,
+}
+
+impl Default for WorktreeConfig {
+    fn default() -> Self {
+        Self {
+            reuse: default_worktree_reuse(),
+        }
+    }
+}
+
+fn default_worktree_reuse() -> bool {
+    true
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawForgraConfig {
+    #[serde(default)]
+    harnesses: RawHarnessesConfig,
+    #[serde(default)]
+    harness_profiles: BTreeMap<String, RawHarnessProfile>,
+    #[serde(default)]
+    roles: BTreeMap<String, String>,
+    #[serde(default)]
+    queue: QueueConfig,
+    #[serde(default)]
+    automation: AutomationConfig,
+    #[serde(default)]
+    project_environment: ProjectEnvironmentConfig,
+    #[serde(default)]
+    worktrees: WorktreeConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHarnessesConfig {
+    #[serde(default)]
+    enabled: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHarnessProfile {
+    harness: String,
+    model: Option<String>,
+    effort: Option<String>,
+    codex_sandbox: Option<CodexSandboxMode>,
+    approval_policy: Option<ApprovalPolicy>,
+}
+
+pub fn load_forgra_config(base: &Utf8Path) -> (ForgraConfig, Option<String>) {
+    let path = config_path(base);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return (ForgraConfig::default(), None);
+        }
+        Err(error) => {
+            return (
+                ForgraConfig::default(),
+                Some(format!("Forgra config ignored at {path}: {error}")),
+            );
+        }
+    };
+
+    match parse_forgra_config(&text) {
+        Ok(config) => (config, None),
+        Err(error) => (
+            ForgraConfig::default(),
+            Some(format!("Forgra config ignored at {path}: {error:#}")),
+        ),
+    }
+}
+
+pub fn parse_forgra_config(text: &str) -> Result<ForgraConfig> {
+    let raw: RawForgraConfig = serde_json::from_str(text)?;
+    let harnesses = parse_harnesses_config(raw.harnesses)?;
+    let mut harness_profiles = BTreeMap::new();
+    for (name, profile) in raw.harness_profiles {
+        let profile = parse_harness_profile(&name, profile)?;
+        harness_profiles.insert(name, profile);
+    }
+
+    let mut roles = BTreeMap::new();
+    for (role, profile_name) in raw.roles {
+        let role = parse_harness_role(&role)?;
+        if !harness_profiles.contains_key(&profile_name) {
+            return Err(anyhow!(
+                "role '{}' references missing harness profile '{}'",
+                role_id(role),
+                profile_name
+            ));
+        }
+        roles.insert(role, profile_name);
+    }
+    validate_automation_config(&raw.automation)?;
+    validate_queue_config(&raw.queue)?;
+
+    Ok(ForgraConfig {
+        harnesses,
+        harness_profiles,
+        roles,
+        queue: raw.queue,
+        automation: raw.automation,
+        project_environment: raw.project_environment,
+        worktrees: raw.worktrees,
+    })
+}
+
+fn validate_queue_config(config: &QueueConfig) -> Result<()> {
+    if config.check_timeout_seconds == 0 {
+        bail!("queue.check_timeout_seconds must be positive");
+    }
+    Ok(())
+}
+
+fn parse_harnesses_config(raw: RawHarnessesConfig) -> Result<HarnessesConfig> {
+    let mut enabled = Vec::new();
+    for harness in raw.enabled {
+        let harness = HarnessKind::from_harness_id(harness.trim())
+            .ok_or_else(|| anyhow!("unknown enabled harness '{}'", harness))?;
+        if !enabled.contains(&harness) {
+            enabled.push(harness);
+        }
+    }
+    Ok(HarnessesConfig { enabled })
+}
+
+fn parse_harness_profile(name: &str, profile: RawHarnessProfile) -> Result<HarnessProfile> {
+    let harness = HarnessKind::from_harness_id(&profile.harness)
+        .ok_or_else(|| anyhow!("unknown harness '{}'", profile.harness))?;
+    for (field, value) in [("model", &profile.model), ("effort", &profile.effort)] {
+        if value
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("default"))
+        {
+            bail!(
+                "harness profile '{}' sets {field} to the removed 'default' sentinel; omit {field} to inherit",
+                name
+            );
+        }
+    }
+    if profile.codex_sandbox.is_some() && harness != HarnessKind::Codex {
+        bail!(
+            "harness profile '{}' sets codex_sandbox, but codex_sandbox is only valid for codex profiles",
+            name
+        );
+    }
+    if profile.approval_policy.is_some() && !harness_supports_approval_policy(harness) {
+        bail!(
+            "harness profile '{}' sets approval_policy, but approval_policy is only valid for codex or antigravity profiles",
+            name
+        );
+    }
+    Ok(HarnessProfile {
+        harness,
+        model: normalized_optional_value(profile.model.as_deref()),
+        effort: normalized_optional_value(profile.effort.as_deref()),
+        codex_sandbox: profile.codex_sandbox,
+        approval_policy: profile.approval_policy,
+    })
+}
+
+pub fn config_path(base: &Utf8Path) -> Utf8PathBuf {
+    forgra_root(base).join("config.json")
+}
+
+pub fn update_role_profile(
+    base: &Utf8Path,
+    role: HarnessRole,
+    update: impl FnOnce(&mut HarnessProfile),
+) -> Result<HarnessProfile> {
+    let path = config_path(base);
+    let (mut root, config) = read_mutable_config_root(&path)?;
+    let profile_name = profile_name_for_role_or_default(&config, role);
+    let mut profile = config
+        .harness_profiles
+        .get(&profile_name)
+        .cloned()
+        .unwrap_or_else(|| default_profile_for_role(role));
+    update(&mut profile);
+    normalize_harness_profile_fields(&mut profile);
+    write_role_profile_to_root(&mut root, role, &profile_name, &profile)?;
+    write_config_root(&path, &root)?;
+    Ok(profile)
+}
+
+pub fn update_onboarding_forgra_config(
+    base: &Utf8Path,
+    enabled_harnesses: &[HarnessKind],
+    primary_harness: HarnessKind,
+    approval_policy: ApprovalPolicy,
+    queue_checks: &[Vec<String>],
+    project_environment_setup: Option<&ProjectEnvironmentSetup>,
+) -> Result<()> {
+    if !HarnessKind::REAL_HARNESSES.contains(&primary_harness) {
+        bail!(
+            "primary onboarding harness must be real, got {}",
+            primary_harness.display_name()
+        );
+    }
+    for harness in enabled_harnesses {
+        if !HarnessKind::REAL_HARNESSES.contains(harness) {
+            bail!(
+                "enabled onboarding harness must be real, got {}",
+                harness.display_name()
+            );
+        }
+    }
+    validate_queue_check_commands(queue_checks)?;
+
+    let path = config_path(base);
+    let (mut root, config) = read_mutable_config_root(&path)?;
+    write_enabled_harnesses_to_root(&mut root, enabled_harnesses)?;
+    write_queue_checks_to_root(&mut root, queue_checks)?;
+    write_project_environment_setup_to_root(&mut root, project_environment_setup)?;
+    for info in HARNESS_ROLE_INFOS {
+        let profile_name = profile_name_for_role_or_default(&config, info.role);
+        let mut profile = config
+            .harness_profiles
+            .get(&profile_name)
+            .cloned()
+            .unwrap_or_else(|| default_profile_for_role(info.role));
+        if profile.harness != primary_harness {
+            profile.model = None;
+            profile.effort = None;
+        }
+        profile.harness = primary_harness;
+        profile.approval_policy = Some(approval_policy);
+        normalize_harness_profile_fields(&mut profile);
+        write_role_profile_to_root(&mut root, info.role, &profile_name, &profile)?;
+    }
+    write_config_root(&path, &root)?;
+    Ok(())
+}
+
+fn write_project_environment_setup_to_root(
+    root: &mut serde_json::Value,
+    setup: Option<&ProjectEnvironmentSetup>,
+) -> Result<()> {
+    match setup {
+        Some(setup) => {
+            let project_environment = writable_config_object(root, "project_environment")?;
+            project_environment.insert("setup".to_owned(), serde_json::to_value(setup)?);
+        }
+        None => {
+            remove_config_object_field(root, "project_environment", "setup")?;
+        }
+    }
+    Ok(())
+}
+
+fn write_enabled_harnesses_to_root(
+    root: &mut serde_json::Value,
+    enabled_harnesses: &[HarnessKind],
+) -> Result<()> {
+    let harnesses = writable_config_object(root, "harnesses")?;
+    harnesses.insert(
+        "enabled".to_owned(),
+        serde_json::Value::Array(
+            enabled_harnesses
+                .iter()
+                .map(|harness| serde_json::Value::String(harness.harness_id().to_owned()))
+                .collect(),
+        ),
+    );
+    Ok(())
+}
+
+fn write_queue_checks_to_root(
+    root: &mut serde_json::Value,
+    queue_checks: &[Vec<String>],
+) -> Result<()> {
+    let queue = writable_config_object(root, "queue")?;
+    queue.insert("checks".to_owned(), serde_json::json!(queue_checks));
+    Ok(())
+}
+
+fn write_config_root(path: &Utf8Path, root: &serde_json::Value) -> Result<()> {
+    write_json(path, root)
+}
+
+fn read_mutable_config_root(path: &Utf8Path) -> Result<(serde_json::Value, ForgraConfig)> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((serde_json::json!({}), ForgraConfig::default()));
+        }
+        Err(error) => return Err(error).with_context(|| format!("reading {path}")),
+    };
+    let config = parse_forgra_config(&text)
+        .with_context(|| format!("reading existing Forgra config at {path}"))?;
+    let root: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("reading existing Forgra config at {path}"))?;
+    if !root.is_object() {
+        bail!("Forgra config root must be a JSON object at {path}");
+    }
+    Ok((root, config))
+}
+
+fn write_role_profile_to_root(
+    root: &mut serde_json::Value,
+    role: HarnessRole,
+    profile_name: &str,
+    profile: &HarnessProfile,
+) -> Result<()> {
+    let roles = required_config_object(root, "roles")?;
+    roles.insert(
+        role_id(role).to_owned(),
+        serde_json::Value::String(profile_name.to_owned()),
+    );
+
+    let profiles = required_config_object(root, "harness_profiles")?;
+    let profile_value = profiles
+        .entry(profile_name.to_owned())
+        .or_insert_with(|| serde_json::json!({}));
+    let profile_object = normalized_config_object(profile_value);
+    profile_object.insert(
+        "harness".to_owned(),
+        serde_json::Value::String(profile.harness.harness_id().to_owned()),
+    );
+    set_optional_profile_field(profile_object, "model", profile.model.as_deref());
+    set_optional_profile_field(profile_object, "effort", profile.effort.as_deref());
+    let codex_sandbox = (profile.harness == HarnessKind::Codex)
+        .then(|| profile.codex_sandbox.map(serde_json::to_value).transpose())
+        .transpose()?
+        .flatten();
+    set_optional_json_field(profile_object, "codex_sandbox", codex_sandbox);
+    let approval_policy = harness_supports_approval_policy(profile.harness)
+        .then(|| {
+            profile.approval_policy.map(|approval_policy| {
+                serde_json::Value::String(approval_policy.config_value().to_owned())
+            })
+        })
+        .flatten();
+    set_optional_json_field(profile_object, "approval_policy", approval_policy);
+    Ok(())
+}
+
+fn writable_config_object<'a>(
+    root: &'a mut serde_json::Value,
+    key: &str,
+) -> Result<&'a mut serde_json::Map<String, serde_json::Value>> {
+    let root = root
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Forgra config root must be a JSON object"))?;
+    let value = root
+        .entry(key.to_owned())
+        .or_insert_with(|| serde_json::json!({}));
+    Ok(normalized_config_object(value))
+}
+
+fn required_config_object<'a>(
+    root: &'a mut serde_json::Value,
+    key: &str,
+) -> Result<&'a mut serde_json::Map<String, serde_json::Value>> {
+    let root = root
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Forgra config root must be a JSON object"))?;
+    root.entry(key.to_owned())
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Forgra config {key} must be a JSON object"))
+}
+
+fn normalized_config_object(
+    value: &mut serde_json::Value,
+) -> &mut serde_json::Map<String, serde_json::Value> {
+    if !value.is_object() {
+        *value = serde_json::json!({});
+    }
+    value
+        .as_object_mut()
+        .expect("config value was normalized to an object")
+}
+
+fn remove_config_object_field(root: &mut serde_json::Value, key: &str, field: &str) -> Result<()> {
+    let root = root
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Forgra config root must be a JSON object"))?;
+    let remove_object = match root.get_mut(key) {
+        Some(value) => match value.as_object_mut() {
+            Some(object) => {
+                object.remove(field);
+                object.is_empty()
+            }
+            None => true,
+        },
+        None => false,
+    };
+    if remove_object {
+        root.remove(key);
+    }
+    Ok(())
+}
+
+fn set_optional_profile_field(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: Option<&str>,
+) {
+    if let Some(value) = normalized_optional_value(value) {
+        object.insert(key.to_owned(), serde_json::Value::String(value));
+    } else {
+        object.remove(key);
+    }
+}
+
+fn set_optional_json_field(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: Option<serde_json::Value>,
+) {
+    match value {
+        Some(value) => {
+            object.insert(key.to_owned(), value);
+        }
+        None => {
+            object.remove(key);
+        }
+    }
+}
+
+pub fn profile_for_role(config: &ForgraConfig, role: HarnessRole) -> Option<&HarnessProfile> {
+    let profile_name = config.roles.get(&role)?;
+    config.harness_profiles.get(profile_name)
+}
+
+pub fn profile_name_for_role_or_default(config: &ForgraConfig, role: HarnessRole) -> String {
+    config
+        .roles
+        .get(&role)
+        .cloned()
+        .unwrap_or_else(|| role_id(role).to_owned())
+}
+
+pub fn profile_for_role_or_default(config: &ForgraConfig, role: HarnessRole) -> HarnessProfile {
+    profile_for_role(config, role)
+        .cloned()
+        .unwrap_or_else(|| default_profile_for_role(role))
+}
+
+pub fn effective_profile_for_role(
+    config: &ForgraConfig,
+    catalog: &HarnessCatalog,
+    role: HarnessRole,
+) -> HarnessProfile {
+    effective_profile_from_base(catalog, role, profile_for_role_or_default(config, role))
+}
+
+pub fn effective_profile_from_base(
+    catalog: &HarnessCatalog,
+    role: HarnessRole,
+    profile: HarnessProfile,
+) -> HarnessProfile {
+    let preferred_effort = default_effort_for_harness_role(profile.harness, role);
+    effective_profile_with_effort(catalog, profile, preferred_effort)
+}
+
+pub fn effective_profile_with_effort(
+    catalog: &HarnessCatalog,
+    mut profile: HarnessProfile,
+    preferred_effort: &str,
+) -> HarnessProfile {
+    let explicit_effort = normalized_optional_value(profile.effort.as_deref());
+    profile.model = normalized_optional_value(profile.model.as_deref())
+        .or_else(|| catalog.default_model_for_harness(profile.harness));
+    profile.effort = match profile.harness.real_kind() {
+        HarnessKind::Antigravity => explicit_effort
+            .or_else(|| antigravity_default_effort(catalog, profile.model.as_deref())),
+        HarnessKind::Codex => explicit_effort.or_else(|| {
+            Some(catalog.codex_default_effort_for_model(profile.model.as_deref(), preferred_effort))
+        }),
+        _ => explicit_effort.or_else(|| {
+            Some(catalog.default_effort_for_model(
+                profile.harness,
+                profile.model.as_deref(),
+                preferred_effort,
+            ))
+        }),
+    };
+    profile
+}
+
+pub fn antigravity_default_effort(catalog: &HarnessCatalog, model: Option<&str>) -> Option<String> {
+    model.and_then(|model| {
+        catalog
+            .efforts_for_model(HarnessKind::Antigravity, model)
+            .and_then(|efforts| efforts.into_iter().next())
+    })
+}
+
+pub fn default_effort_for_role(role: HarnessRole) -> &'static str {
+    match role {
+        HarnessRole::ConflictResolution => GIT_CONFLICT_REASONING_EFFORT,
+        HarnessRole::Git
+        | HarnessRole::LegacyTriage
+        | HarnessRole::WorkflowPlan
+        | HarnessRole::WorkflowImplement
+        | HarnessRole::WorkflowReview => DEFAULT_REASONING_EFFORT,
+    }
+}
+
+pub fn codex_default_effort_for_role(role: HarnessRole) -> &'static str {
+    match role {
+        HarnessRole::WorkflowPlan | HarnessRole::WorkflowReview => {
+            CODEX_WORKFLOW_DEEP_REASONING_EFFORT
+        }
+        HarnessRole::WorkflowImplement => CODEX_WORKFLOW_IMPLEMENT_REASONING_EFFORT,
+        HarnessRole::ConflictResolution => GIT_CONFLICT_REASONING_EFFORT,
+        HarnessRole::Git | HarnessRole::LegacyTriage => DEFAULT_REASONING_EFFORT,
+    }
+}
+
+pub fn default_effort_for_harness_role(harness: HarnessKind, role: HarnessRole) -> &'static str {
+    if harness.real_kind() == HarnessKind::Codex {
+        codex_default_effort_for_role(role)
+    } else {
+        default_effort_for_role(role)
+    }
+}
+
+pub fn default_profile_for_role(role: HarnessRole) -> HarnessProfile {
+    HarnessProfile {
+        harness: if role == HarnessRole::LegacyTriage {
+            DEFAULT_ROLE_HARNESS
+        } else {
+            harness_role_info(role).default_harness
+        },
+        model: None,
+        effort: None,
+        codex_sandbox: None,
+        approval_policy: None,
+    }
+}
+
+pub fn parse_harness_role(value: &str) -> Result<HarnessRole> {
+    HARNESS_ROLE_INFOS
+        .iter()
+        .find_map(|info| (info.id == value).then_some(info.role))
+        .ok_or_else(|| anyhow!("unknown harness role '{value}'"))
+}
+
+pub fn role_id(role: HarnessRole) -> &'static str {
+    if role == HarnessRole::LegacyTriage {
+        "triage"
+    } else {
+        harness_role_info(role).id
+    }
+}
+
+fn harness_role_info(role: HarnessRole) -> &'static HarnessRoleInfo {
+    HARNESS_ROLE_INFOS
+        .iter()
+        .find(|info| info.role == role)
+        .expect("all harness roles have metadata")
+}
+
+pub fn validate_queue_checks(config: &ForgraConfig) -> Result<()> {
+    validate_queue_check_commands(&config.queue.checks)
+}
+
+fn validate_queue_check_commands(commands: &[Vec<String>]) -> Result<()> {
+    for command in commands {
+        if command.is_empty() {
+            bail!("queue checks cannot contain an empty command");
+        }
+        if command.iter().any(|part| part.trim().is_empty()) {
+            bail!("queue checks cannot contain empty arguments");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn normalized_optional_value(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_owned())
+    }
+}
+
+pub fn harness_supports_approval_policy(harness: HarnessKind) -> bool {
+    matches!(
+        harness.real_kind(),
+        HarnessKind::Codex | HarnessKind::Antigravity
+    )
+}
+
+fn normalize_harness_profile_fields(profile: &mut HarnessProfile) {
+    if profile.harness != HarnessKind::Codex {
+        profile.codex_sandbox = None;
+    }
+    if !harness_supports_approval_policy(profile.harness) {
+        profile.approval_policy = None;
+    }
+}
+
+pub fn load_validated_forgra_config(base: &Utf8Path) -> Result<ForgraConfig> {
+    let (config, warning) = load_forgra_config(base);
+    if let Some(warning) = warning {
+        return Err(anyhow!(warning));
+    }
+    validate_queue_checks(&config).with_context(|| "validating queue checks")?;
+    validate_automation_config(&config.automation)
+        .with_context(|| "validating automation rules")?;
+    Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::harness_catalog::{HarnessCatalogEntry, HarnessModel};
+    use crate::test_support::temp_utf8_dir;
+
+    use super::*;
+
+    #[test]
+    fn parses_profiles_roles_and_queue_checks() {
+        let text = serde_json::to_string(&json!({
+            "harnesses": {
+                "enabled": ["codex", "agy", "claude", "codex"]
+            },
+            "harness_profiles": {
+                "quick": {
+                    "harness": "codex",
+                    "model": "gpt-test",
+                    "effort": "low",
+                    "approval_policy": "auto"
+                },
+                "antigravity": {
+                    "harness": "agy",
+                    "approval_policy": "full_access"
+                },
+                "reviewer": {
+                    "harness": "opencode"
+                }
+            },
+            "roles": {
+                "git": "quick",
+                "review": "reviewer"
+            },
+            "queue": {
+                "checks": [["cargo", "test"]]
+            },
+            "project_environment": {
+                "setup": {
+                    "kind": "visual_studio_dev_shell",
+                    "installation": "latest",
+                    "host_arch": "x64",
+                    "target_arch": "x64"
+                }
+            },
+            "worktrees": {
+                "reuse": false
+            }
+        }))
+        .unwrap();
+
+        let config = parse_forgra_config(&text).unwrap();
+        assert_eq!(
+            config.harnesses.enabled,
+            vec![
+                HarnessKind::Codex,
+                HarnessKind::Antigravity,
+                HarnessKind::Claude
+            ]
+        );
+        let commit = profile_for_role(&config, HarnessRole::Git).unwrap();
+        assert_eq!(commit.harness, HarnessKind::Codex);
+        assert_eq!(commit.model.as_deref(), Some("gpt-test"));
+        assert_eq!(commit.effort.as_deref(), Some("low"));
+        assert_eq!(commit.approval_policy, Some(ApprovalPolicy::Auto));
+        assert_eq!(
+            config.harness_profiles["antigravity"].harness,
+            HarnessKind::Antigravity
+        );
+        assert_eq!(
+            config.harness_profiles["antigravity"].approval_policy,
+            Some(ApprovalPolicy::FullAccess)
+        );
+        assert_eq!(config.queue.checks, vec![vec!["cargo", "test"]]);
+        assert_eq!(
+            config.queue.check_timeout_seconds,
+            DEFAULT_QUEUE_CHECK_TIMEOUT_SECONDS
+        );
+        assert_eq!(
+            config.project_environment.setup,
+            Some(ProjectEnvironmentSetup {
+                kind: ProjectEnvironmentSetupKind::VisualStudioDevShell,
+                installation: "latest".to_owned(),
+                host_arch: "x64".to_owned(),
+                target_arch: "x64".to_owned(),
+            })
+        );
+        assert_eq!(config.worktrees, WorktreeConfig { reuse: false });
+    }
+
+    #[test]
+    fn config_parses_project_environment_setup() {
+        let config = parse_forgra_config(
+            r#"{
+                "project_environment": {
+                    "setup": {
+                        "kind": "visual_studio_dev_shell",
+                        "installation": "latest",
+                        "host_arch": "x64",
+                        "target_arch": "x64"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.project_environment.setup,
+            Some(ProjectEnvironmentSetup::visual_studio_dev_shell_latest_x64())
+        );
+    }
+
+    #[test]
+    fn unrelated_config_update_preserves_obsolete_auto_learn_value() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        let obsolete = json!({
+            "interval": "future-value",
+            "nested": [null, true, {"unknown": 7}]
+        });
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            serde_json::to_vec_pretty(&json!({
+                "automation": {"auto_learn": obsolete.clone()}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        update_role_profile(&root, HarnessRole::WorkflowPlan, |_| {}).unwrap();
+
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved["automation"]["auto_learn"], obsolete);
+    }
+
+    #[test]
+    fn config_parses_and_validates_queue_check_timeout() {
+        let config = parse_forgra_config(
+            r#"{
+                "queue": {
+                    "checks": [["cargo", "test"]],
+                    "check_timeout_seconds": 42
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(config.queue.check_timeout_seconds, 42);
+
+        let error = parse_forgra_config(r#"{"queue":{"check_timeout_seconds":0}}"#).unwrap_err();
+        assert!(format!("{error:#}").contains("queue.check_timeout_seconds must be positive"));
+    }
+
+    #[test]
+    fn parses_and_validates_automation_rules() {
+        let config = parse_forgra_config(
+            r##"{
+                "automation": {
+                    "enabled": true,
+                    "poll_interval_seconds": 30,
+                    "max_active_tasks": 2,
+                    "rules": [
+                        {
+                            "id": "nightly",
+                            "trigger": {
+                                "type": "schedule",
+                                "daily_at": "03:30"
+                            },
+                            "action": {
+                                "workflow_id": "ask",
+                                "prompt_template": "Task at {{schedule.due_at}}",
+                                "labels": ["automation"],
+                                "serial": true,
+                                "automation": "auto",
+                                "jobs": 2
+                            }
+                        },
+                        {
+                            "id": "issues",
+                            "enabled": false,
+                            "trigger": {
+                                "type": "tracker_issue",
+                                "connector_id": "github",
+                                "labels_all": ["ready"],
+                                "labels_none": ["blocked"]
+                            },
+                            "action": {
+                                "workflow_id": "plan_implement_review",
+                                "prompt_template": "{{tracker.provider}} {{issue.key}} {{issue.title}}"
+                            }
+                        }
+                    ]
+                }
+            }"##,
+        )
+        .unwrap();
+
+        assert!(config.automation.enabled);
+        assert_eq!(config.automation.poll_interval_seconds, 30);
+        assert_eq!(config.automation.max_active_tasks, 2);
+        assert_eq!(config.automation.rules.len(), 2);
+        assert!(config.automation.rules[0].action.serial);
+        assert!(!config.automation.rules[1].enabled);
+    }
+
+    #[test]
+    fn rejects_bad_automation_placeholders_and_duplicate_rule_ids() {
+        let bad_placeholder = parse_forgra_config(
+            r#"{
+                "automation": {
+                    "rules": [
+                        {
+                            "id": "nightly",
+                            "trigger": { "type": "schedule", "every": "1h" },
+                            "action": {
+                                "workflow_id": "ask",
+                                "prompt_template": "{issue.number}"
+                            }
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap_err();
+        let bad_placeholder = format!("{bad_placeholder:#}");
+        assert!(bad_placeholder.contains("must use double braces"));
+
+        let duplicate = parse_forgra_config(
+            r#"{
+                "automation": {
+                    "rules": [
+                        {
+                            "id": "same",
+                            "trigger": { "type": "schedule", "every": "1h" },
+                            "action": {
+                                "workflow_id": "ask",
+                                "prompt_template": "{{schedule.due_at}}"
+                            }
+                        },
+                        {
+                            "id": "same",
+                            "trigger": { "type": "schedule", "every": "2h" },
+                            "action": {
+                                "workflow_id": "ask",
+                                "prompt_template": "{{schedule.due_at}}"
+                            }
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(duplicate.contains("duplicate automation rule id"));
+    }
+
+    #[test]
+    fn rejects_removed_github_issue_automation_trigger() {
+        let error = parse_forgra_config(
+            r#"{
+                "automation": {
+                    "rules": [
+                        {
+                            "id": "issues",
+                            "trigger": {
+                                "type": "github_issue",
+                                "repo": "owner/repo"
+                            },
+                            "action": {
+                                "workflow_id": "ask",
+                                "prompt_template": "{issue.title}"
+                            }
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("unknown variant `github_issue`"), "{error}");
+    }
+
+    #[test]
+    fn onboarding_config_update_rejects_unknown_existing_keys() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&json!({
+                "unknown_root": true,
+                "harnesses": {
+                    "unknown_harness_key": 7
+                },
+                "harness_profiles": {
+                    "plan": {
+                        "harness": "codex",
+                        "model": "old-model",
+                        "unknown_profile_key": "keep"
+                    }
+                },
+                "roles": {
+                    "plan": "plan"
+                },
+                "queue": {
+                    "unknown_queue_key": "keep"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let before = fs::read_to_string(&path).unwrap();
+        let error = update_onboarding_forgra_config(
+            &root,
+            &[HarnessKind::Claude, HarnessKind::OpenCode],
+            HarnessKind::Claude,
+            ApprovalPolicy::Auto,
+            &[vec!["cargo".to_owned(), "test".to_owned()]],
+            None,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("unknown field"));
+        assert_eq!(fs::read_to_string(path).unwrap(), before);
+    }
+
+    #[test]
+    fn onboarding_config_update_writes_and_clears_project_environment_setup() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        let setup = ProjectEnvironmentSetup::visual_studio_dev_shell_latest_x64();
+
+        update_onboarding_forgra_config(
+            &root,
+            &[HarnessKind::Codex],
+            HarnessKind::Codex,
+            ApprovalPolicy::Auto,
+            &[vec!["msbuild".to_owned(), "demo.sln".to_owned()]],
+            Some(&setup),
+        )
+        .unwrap();
+
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            value["project_environment"]["setup"]["kind"],
+            "visual_studio_dev_shell"
+        );
+        assert_eq!(
+            load_validated_forgra_config(&root)
+                .unwrap()
+                .project_environment
+                .setup,
+            Some(setup)
+        );
+
+        update_onboarding_forgra_config(
+            &root,
+            &[HarnessKind::Codex],
+            HarnessKind::Codex,
+            ApprovalPolicy::Auto,
+            &[vec!["cargo".to_owned(), "test".to_owned()]],
+            None,
+        )
+        .unwrap();
+
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(value.get("project_environment").is_none());
+        assert_eq!(
+            load_validated_forgra_config(&root)
+                .unwrap()
+                .project_environment
+                .setup,
+            None
+        );
+    }
+
+    #[test]
+    fn onboarding_config_update_writes_approval_policy_for_supported_harnesses() {
+        for primary_harness in [HarnessKind::Codex, HarnessKind::Antigravity] {
+            for (automation, approval_policy, expected) in [
+                ("manual", ApprovalPolicy::AskUser, "ask_user"),
+                ("semi-auto", ApprovalPolicy::Auto, "auto"),
+                ("auto", ApprovalPolicy::FullAccess, "full_access"),
+            ] {
+                let (_temp, root) = temp_utf8_dir();
+                let path = config_path(&root);
+
+                update_onboarding_forgra_config(
+                    &root,
+                    &[primary_harness],
+                    primary_harness,
+                    approval_policy,
+                    &[vec!["cargo".to_owned(), "test".to_owned()]],
+                    None,
+                )
+                .unwrap();
+
+                let value: serde_json::Value =
+                    serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+                for info in HARNESS_ROLE_INFOS {
+                    let profile = &value["harness_profiles"][info.id];
+                    assert_eq!(profile["harness"], primary_harness.harness_id());
+                    assert_eq!(
+                        profile["approval_policy"], expected,
+                        "{automation} should write {expected} for {}",
+                        info.id
+                    );
+                }
+
+                let config = load_validated_forgra_config(&root).unwrap();
+                for info in HARNESS_ROLE_INFOS {
+                    assert_eq!(
+                        profile_for_role(&config, info.role)
+                            .unwrap()
+                            .approval_policy,
+                        Some(approval_policy),
+                        "{automation} should load {approval_policy:?} for {}",
+                        info.id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn onboarding_config_update_clears_approval_policy_for_unsupported_harnesses() {
+        for primary_harness in [HarnessKind::Claude, HarnessKind::OpenCode] {
+            let (_temp, root) = temp_utf8_dir();
+            let path = config_path(&root);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                &path,
+                serde_json::to_string_pretty(&json!({
+                    "harness_profiles": {
+                        "plan": {
+                            "harness": "codex",
+                            "approval_policy": "auto",
+                            "codex_sandbox": "danger_full_access"
+                        }
+                    },
+                    "roles": {
+                        "plan": "plan"
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            update_onboarding_forgra_config(
+                &root,
+                &[primary_harness],
+                primary_harness,
+                ApprovalPolicy::FullAccess,
+                &[vec!["cargo".to_owned(), "test".to_owned()]],
+                None,
+            )
+            .unwrap();
+
+            let value: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            for info in HARNESS_ROLE_INFOS {
+                let profile = &value["harness_profiles"][info.id];
+                assert_eq!(profile["harness"], primary_harness.harness_id());
+                assert!(
+                    profile.get("approval_policy").is_none(),
+                    "{} should not retain approval_policy for {}",
+                    info.id,
+                    primary_harness.display_name()
+                );
+                assert!(
+                    profile.get("codex_sandbox").is_none(),
+                    "{} should not retain codex_sandbox for {}",
+                    info.id,
+                    primary_harness.display_name()
+                );
+            }
+
+            let config = load_validated_forgra_config(&root).unwrap();
+            for info in HARNESS_ROLE_INFOS {
+                let profile = profile_for_role(&config, info.role).unwrap();
+                assert_eq!(profile.approval_policy, None);
+                assert_eq!(profile.codex_sandbox, None);
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_config_keys_are_rejected_recursively() {
+        let error = parse_forgra_config(
+            r#"{
+                "unknown": true,
+                "harness_profiles": {
+                    "reviewer": {
+                        "harness": "claude",
+                        "model": "sonnet",
+                        "unknown": "ignored"
+                    }
+                },
+                "roles": {
+                    "review": "reviewer"
+                }
+            }"#,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unknown field `unknown`"));
+    }
+
+    #[test]
+    fn unknown_forgra_config_keys_are_rejected_at_each_nesting_level() {
+        let base = json!({
+            "harnesses": {"enabled": ["codex"]},
+            "harness_profiles": {"plan": {"harness": "codex"}},
+            "roles": {"plan": "plan"},
+            "queue": {"checks": [], "check_timeout_seconds": 60},
+            "automation": {
+                "auto_learn": {"interval": "none"},
+                "rules": [{
+                    "id": "hourly",
+                    "trigger": {"type": "schedule", "every": "1h"},
+                    "action": {"workflow_id": "ask", "prompt_template": "At {{schedule.due_at}}"}
+                }]
+            },
+            "project_environment": {"setup": {
+                "kind": "visual_studio_dev_shell",
+                "installation": "latest",
+                "host_arch": "x64",
+                "target_arch": "x64"
+            }},
+            "worktrees": {"reuse": true}
+        });
+        parse_forgra_config(&serde_json::to_string(&base).unwrap()).unwrap();
+
+        for pointer in [
+            "",
+            "/harnesses",
+            "/harness_profiles/plan",
+            "/queue",
+            "/automation",
+            "/automation/rules/0",
+            "/automation/rules/0/trigger",
+            "/automation/rules/0/action",
+            "/project_environment",
+            "/project_environment/setup",
+            "/worktrees",
+        ] {
+            let mut value = base.clone();
+            let object = if pointer.is_empty() {
+                value.as_object_mut().unwrap()
+            } else {
+                value.pointer_mut(pointer).unwrap().as_object_mut().unwrap()
+            };
+            object.insert("unknown_key".to_owned(), serde_json::Value::Bool(true));
+            assert!(
+                parse_forgra_config(&serde_json::to_string(&value).unwrap()).is_err(),
+                "unknown field at {pointer} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn removed_legacy_config_keys_are_rejected() {
+        let max_idle =
+            parse_forgra_config(r#"{"worktrees":{"reuse":false,"max_idle":2}}"#).unwrap_err();
+        assert!(max_idle.to_string().contains("unknown field `max_idle`"));
+
+        let github = parse_forgra_config(r#"{"github":{"repo":"owner/repo"}}"#).unwrap_err();
+        assert!(github.to_string().contains("unknown field `github`"));
+
+        let agent = parse_forgra_config(
+            r#"{"harness_profiles":{"reviewer":{"agent":"opencode","harness":"claude"}}}"#,
+        )
+        .unwrap_err();
+        assert!(agent.to_string().contains("unknown field `agent`"));
+    }
+
+    #[test]
+    fn config_defaults_enable_worktree_pooling() {
+        let config = parse_forgra_config("{}").unwrap();
+
+        assert_eq!(config.worktrees, WorktreeConfig { reuse: true });
+    }
+
+    #[test]
+    fn rejects_missing_role_profile() {
+        let error = parse_forgra_config(r#"{"harness_profiles":{},"roles":{"git":"missing"}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("missing harness profile"));
+    }
+
+    #[test]
+    fn legacy_triage_role_is_rejected_without_rewrite() {
+        let error = parse_forgra_config(
+            r#"{
+                "harness_profiles": {
+                    "triage": { "harness": "claude", "model": "sonnet" }
+                },
+                "roles": { "triage": "missing-profile-is-ignored" }
+            }"#,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unknown harness role 'triage'"));
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{
+                "harness_profiles": { "triage": { "harness": "claude" } },
+                "roles": { "triage": "triage" }
+            }"#,
+        )
+        .unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(load_validated_forgra_config(&root).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), before);
+    }
+
+    #[test]
+    fn rejects_legacy_commit_message_role_key() {
+        let error = parse_forgra_config(
+            r#"{
+                "harness_profiles": {
+                    "quick": { "harness": "codex" }
+                },
+                "roles": { "commit_message": "quick" }
+            }"#,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("unknown harness role 'commit_message'"));
+    }
+
+    #[test]
+    fn rejects_old_harness_role_ids() {
+        for old_role in [
+            "fast_planning",
+            "conflict_resolution",
+            "workflow_plan",
+            "workflow_implement",
+            "workflow_review",
+        ] {
+            let error = parse_harness_role(old_role).unwrap_err().to_string();
+            assert!(error.contains(&format!("unknown harness role '{old_role}'")));
+        }
+    }
+
+    #[test]
+    fn harness_role_metadata_drives_ids_and_defaults() {
+        assert_eq!(
+            HARNESS_ROLE_INFOS.map(|info| info.id),
+            [
+                "git",
+                "git_conflict_resolution",
+                "plan",
+                "implement",
+                "review"
+            ]
+        );
+        for info in HARNESS_ROLE_INFOS {
+            assert_eq!(role_id(info.role), info.id);
+            assert_eq!(parse_harness_role(info.id).unwrap(), info.role);
+            assert_eq!(
+                default_profile_for_role(info.role).harness,
+                info.default_harness
+            );
+        }
+    }
+
+    #[test]
+    fn default_roles_preserve_built_in_harnesses() {
+        assert_eq!(
+            default_profile_for_role(HarnessRole::WorkflowPlan).harness,
+            HarnessKind::Codex
+        );
+        assert_eq!(
+            default_profile_for_role(HarnessRole::WorkflowReview).harness,
+            HarnessKind::Codex
+        );
+    }
+
+    #[test]
+    fn harness_options_trim_empty_model_and_effort_values() {
+        let profile = HarnessProfile {
+            harness: HarnessKind::Codex,
+            model: Some("   ".to_owned()),
+            effort: Some(" high ".to_owned()),
+            codex_sandbox: None,
+            approval_policy: None,
+        };
+
+        let options = profile.harness_options();
+
+        assert_eq!(options.model, None);
+        assert_eq!(options.effort.as_deref(), Some("high"));
+        assert_eq!(options.codex_sandbox, None);
+    }
+
+    #[test]
+    fn default_model_and_effort_sentinels_are_rejected_without_rewrite() {
+        for (field, value) in [("model", "default"), ("effort", " DEFAULT ")] {
+            let text = serde_json::json!({
+                "harness_profiles": {
+                    "current": {
+                        "harness": "codex",
+                        field: value
+                    }
+                },
+                "roles": { "git": "current" }
+            })
+            .to_string();
+            let error = parse_forgra_config(&text).unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains("removed 'default' sentinel"), "{error}");
+            assert!(error.contains(field), "{error}");
+        }
+
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let before = r#"{"harness_profiles":{"current":{"harness":"codex","model":"default"}},"roles":{"git":"current"}}"#;
+        fs::write(&path, before).unwrap();
+
+        let error = update_role_profile(&root, HarnessRole::Git, |profile| {
+            profile.effort = Some("high".to_owned());
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("removed 'default' sentinel"));
+        assert_eq!(fs::read_to_string(path).unwrap(), before);
+    }
+
+    #[test]
+    fn parses_approval_policy_and_codex_sandbox_profile_values() {
+        let config = parse_forgra_config(
+            r#"{
+                "harness_profiles": {
+                    "ask": { "harness": "codex", "approval_policy": "ask_user" },
+                    "auto": { "harness": "codex", "approval_policy": "auto" },
+                    "full": { "harness": "codex", "approval_policy": "full_access" },
+                    "agy": { "harness": "agy", "approval_policy": "ask_user" },
+                    "sandboxed": { "harness": "codex", "codex_sandbox": "danger_full_access" },
+                    "defaulted": { "harness": "codex" }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.harness_profiles["ask"].approval_policy,
+            Some(ApprovalPolicy::AskUser)
+        );
+        assert_eq!(
+            config.harness_profiles["auto"].approval_policy,
+            Some(ApprovalPolicy::Auto)
+        );
+        assert_eq!(
+            config.harness_profiles["full"].approval_policy,
+            Some(ApprovalPolicy::FullAccess)
+        );
+        assert_eq!(
+            config.harness_profiles["agy"].harness,
+            HarnessKind::Antigravity
+        );
+        assert_eq!(
+            config.harness_profiles["agy"].approval_policy,
+            Some(ApprovalPolicy::AskUser)
+        );
+        assert_eq!(
+            config.harness_profiles["sandboxed"].codex_sandbox,
+            Some(CodexSandboxMode::DangerFullAccess)
+        );
+        assert_eq!(config.harness_profiles["defaulted"].approval_policy, None);
+    }
+
+    #[test]
+    fn rejects_invalid_approval_policy_values_and_unsupported_profile_fields() {
+        let invalid_value = parse_forgra_config(
+            r#"{"harness_profiles":{"bad":{"harness":"codex","approval_policy":"none"}}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(invalid_value.contains("unknown variant"));
+        assert!(invalid_value.contains("ask_user"));
+
+        let non_codex = parse_forgra_config(
+            r#"{"harness_profiles":{"bad":{"harness":"claude","approval_policy":"full_access"}}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(non_codex.contains("approval_policy"));
+        assert!(non_codex.contains("only valid for codex or antigravity profiles"));
+
+        let non_codex_sandbox = parse_forgra_config(
+            r#"{"harness_profiles":{"bad":{"harness":"claude","codex_sandbox":"danger_full_access"}}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(non_codex_sandbox.contains("codex_sandbox"));
+        assert!(non_codex_sandbox.contains("only valid for codex profiles"));
+    }
+
+    #[test]
+    fn profile_for_role_or_default_falls_back_when_role_is_unconfigured() {
+        let config = ForgraConfig::default();
+
+        let profile = profile_for_role_or_default(&config, HarnessRole::WorkflowImplement);
+
+        assert_eq!(profile.harness, HarnessKind::Codex);
+        assert!(profile.model.is_none());
+        assert!(profile.effort.is_none());
+        assert!(profile.codex_sandbox.is_none());
+        assert!(profile.approval_policy.is_none());
+    }
+
+    #[test]
+    fn effective_profiles_fill_missing_codex_defaults_by_role() {
+        let config = ForgraConfig::default();
+        let catalog = HarnessCatalog::with_static_fallbacks();
+
+        assert_effective_role(
+            &config,
+            &catalog,
+            HarnessRole::Git,
+            Some("gpt-5.6-sol"),
+            Some("medium"),
+        );
+        assert_effective_role(
+            &config,
+            &catalog,
+            HarnessRole::ConflictResolution,
+            Some("gpt-5.6-sol"),
+            Some("xhigh"),
+        );
+        assert_effective_role(
+            &config,
+            &catalog,
+            HarnessRole::LegacyTriage,
+            Some("gpt-5.6-sol"),
+            Some("medium"),
+        );
+        assert_effective_role(
+            &config,
+            &catalog,
+            HarnessRole::WorkflowPlan,
+            Some("gpt-5.6-sol"),
+            Some("xhigh"),
+        );
+        assert_effective_role(
+            &config,
+            &catalog,
+            HarnessRole::WorkflowImplement,
+            Some("gpt-5.6-sol"),
+            Some("high"),
+        );
+        assert_effective_role(
+            &config,
+            &catalog,
+            HarnessRole::WorkflowReview,
+            Some("gpt-5.6-sol"),
+            Some("xhigh"),
+        );
+    }
+
+    #[test]
+    fn codex_role_effort_helpers_keep_non_codex_defaults_unchanged() {
+        assert_eq!(
+            codex_default_effort_for_role(HarnessRole::WorkflowPlan),
+            "xhigh"
+        );
+        assert_eq!(
+            codex_default_effort_for_role(HarnessRole::WorkflowReview),
+            "xhigh"
+        );
+        assert_eq!(
+            codex_default_effort_for_role(HarnessRole::WorkflowImplement),
+            "high"
+        );
+        assert_eq!(
+            codex_default_effort_for_role(HarnessRole::LegacyTriage),
+            "medium"
+        );
+        assert_eq!(codex_default_effort_for_role(HarnessRole::Git), "medium");
+        assert_eq!(
+            codex_default_effort_for_role(HarnessRole::ConflictResolution),
+            "xhigh"
+        );
+        assert_eq!(
+            default_effort_for_harness_role(HarnessKind::Claude, HarnessRole::WorkflowPlan),
+            "medium"
+        );
+    }
+
+    #[test]
+    fn effective_profile_uses_catalog_codex_default_when_preferred_is_absent() {
+        let config = ForgraConfig::default();
+        let catalog = HarnessCatalog {
+            harnesses: BTreeMap::from([(
+                HarnessKind::Codex,
+                HarnessCatalogEntry {
+                    models: vec![HarnessModel {
+                        value: "gpt-probe".to_owned(),
+                        display: Some("GPT Probe".to_owned()),
+                        is_default: true,
+                        context_window_tokens: None,
+                        input_modalities: Vec::new(),
+                        efforts: vec!["low".to_owned(), "medium".to_owned()],
+                        default_effort: Some("low".to_owned()),
+                    }],
+                    fallback_efforts: vec!["low".to_owned(), "medium".to_owned()],
+                },
+            )]),
+        };
+
+        let profile = effective_profile_for_role(&config, &catalog, HarnessRole::Git);
+
+        assert_eq!(profile.model.as_deref(), Some("gpt-probe"));
+        assert_eq!(profile.effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn effective_profile_keeps_explicit_config_values() {
+        let config = parse_forgra_config(
+            r#"{
+                "harness_profiles": {
+                    "reviewer": {
+                        "harness": "codex",
+                        "model": "configured-model",
+                        "effort": "max"
+                    }
+                },
+                "roles": { "review": "reviewer" }
+            }"#,
+        )
+        .unwrap();
+        let catalog = HarnessCatalog::with_static_fallbacks();
+
+        let profile = effective_profile_for_role(&config, &catalog, HarnessRole::WorkflowReview);
+
+        assert_eq!(profile.model.as_deref(), Some("configured-model"));
+        assert_eq!(profile.effort.as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn effective_codex_profile_downgrades_unsupported_implicit_role_default() {
+        let config = parse_forgra_config(
+            r#"{
+                "harness_profiles": {
+                    "planner": { "harness": "codex", "model": "compact-codex" },
+                    "reviewer": { "harness": "codex", "model": "basic-codex" }
+                },
+                "roles": {
+                    "plan": "planner",
+                    "review": "reviewer"
+                }
+            }"#,
+        )
+        .unwrap();
+        let catalog = HarnessCatalog {
+            harnesses: BTreeMap::from([(
+                HarnessKind::Codex,
+                HarnessCatalogEntry {
+                    models: vec![
+                        HarnessModel {
+                            value: "compact-codex".to_owned(),
+                            display: None,
+                            is_default: false,
+                            context_window_tokens: None,
+                            input_modalities: Vec::new(),
+                            efforts: vec!["low".to_owned(), "medium".to_owned()],
+                            default_effort: Some("low".to_owned()),
+                        },
+                        HarnessModel {
+                            value: "basic-codex".to_owned(),
+                            display: None,
+                            is_default: false,
+                            context_window_tokens: None,
+                            input_modalities: Vec::new(),
+                            efforts: vec!["low".to_owned(), "medium".to_owned()],
+                            default_effort: None,
+                        },
+                    ],
+                    fallback_efforts: vec![
+                        "low".to_owned(),
+                        "medium".to_owned(),
+                        "high".to_owned(),
+                        "xhigh".to_owned(),
+                    ],
+                },
+            )]),
+        };
+
+        let plan = effective_profile_for_role(&config, &catalog, HarnessRole::WorkflowPlan);
+        let review = effective_profile_for_role(&config, &catalog, HarnessRole::WorkflowReview);
+
+        assert_eq!(plan.effort.as_deref(), Some("low"));
+        assert_eq!(review.effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn effective_codex_profile_keeps_explicit_unsupported_effort() {
+        let config = parse_forgra_config(
+            r#"{
+                "harness_profiles": {
+                    "reviewer": {
+                        "harness": "codex",
+                        "model": "basic-codex",
+                        "effort": "max"
+                    }
+                },
+                "roles": { "review": "reviewer" }
+            }"#,
+        )
+        .unwrap();
+        let catalog = HarnessCatalog {
+            harnesses: BTreeMap::from([(
+                HarnessKind::Codex,
+                HarnessCatalogEntry {
+                    models: vec![HarnessModel {
+                        value: "basic-codex".to_owned(),
+                        display: None,
+                        is_default: false,
+                        context_window_tokens: None,
+                        input_modalities: Vec::new(),
+                        efforts: vec!["low".to_owned(), "medium".to_owned()],
+                        default_effort: Some("low".to_owned()),
+                    }],
+                    fallback_efforts: vec!["low".to_owned(), "medium".to_owned()],
+                },
+            )]),
+        };
+
+        let profile = effective_profile_for_role(&config, &catalog, HarnessRole::WorkflowReview);
+
+        assert_eq!(profile.effort.as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn effective_profile_does_not_invent_non_codex_model_without_catalog_model() {
+        let config = parse_forgra_config(
+            r#"{
+                "harness_profiles": {
+                    "opencode": { "harness": "opencode" }
+                },
+                "roles": { "implement": "opencode" }
+            }"#,
+        )
+        .unwrap();
+        let catalog = HarnessCatalog::with_static_fallbacks();
+
+        let profile = effective_profile_for_role(&config, &catalog, HarnessRole::WorkflowImplement);
+
+        assert_eq!(profile.harness, HarnessKind::OpenCode);
+        assert_eq!(profile.model, None);
+        assert_eq!(profile.effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn effective_profile_uses_antigravity_static_default_and_model_effort() {
+        let empty_config = parse_forgra_config(
+            r#"{
+                "harness_profiles": {
+                    "agy": { "harness": "antigravity" }
+                },
+                "roles": { "plan": "agy" }
+            }"#,
+        )
+        .unwrap();
+        let empty_catalog = HarnessCatalog::with_static_fallbacks();
+
+        let profile =
+            effective_profile_for_role(&empty_config, &empty_catalog, HarnessRole::WorkflowPlan);
+
+        assert_eq!(profile.harness, HarnessKind::Antigravity);
+        assert_eq!(profile.model.as_deref(), Some("Gemini 3.5 Flash"));
+        assert_eq!(profile.effort.as_deref(), Some("Medium"));
+
+        let configured = parse_forgra_config(
+            r#"{
+                "harness_profiles": {
+                    "agy": { "harness": "antigravity", "model": "Gemini 3.5 Flash" }
+                },
+                "roles": { "plan": "agy" }
+            }"#,
+        )
+        .unwrap();
+        let catalog = HarnessCatalog {
+            harnesses: BTreeMap::from([(
+                HarnessKind::Antigravity,
+                HarnessCatalogEntry {
+                    models: vec![HarnessModel {
+                        value: "Gemini 3.5 Flash".to_owned(),
+                        display: None,
+                        is_default: false,
+                        context_window_tokens: None,
+                        input_modalities: Vec::new(),
+                        efforts: vec!["High".to_owned(), "Low".to_owned()],
+                        default_effort: None,
+                    }],
+                    fallback_efforts: Vec::new(),
+                },
+            )]),
+        };
+
+        let profile = effective_profile_for_role(&configured, &catalog, HarnessRole::WorkflowPlan);
+
+        assert_eq!(profile.harness, HarnessKind::Antigravity);
+        assert_eq!(profile.model.as_deref(), Some("Gemini 3.5 Flash"));
+        assert_eq!(profile.effort.as_deref(), Some("High"));
+    }
+
+    fn assert_effective_role(
+        config: &ForgraConfig,
+        catalog: &HarnessCatalog,
+        role: HarnessRole,
+        expected_model: Option<&str>,
+        expected_effort: Option<&str>,
+    ) {
+        let profile = effective_profile_for_role(config, catalog, role);
+        assert_eq!(profile.harness, HarnessKind::Codex);
+        assert_eq!(profile.model.as_deref(), expected_model);
+        assert_eq!(profile.effort.as_deref(), expected_effort);
+    }
+
+    #[test]
+    fn update_role_profile_rejects_unknown_existing_keys() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{
+                "queue": { "checks": [["cargo", "test"]] },
+                "worktrees": { "reuse": false },
+                "unknown": { "keep": true },
+                "harness_profiles": {
+                    "plan": { "harness": "codex", "unknown_profile_key": 7 }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let before = fs::read_to_string(&path).unwrap();
+        let error = update_role_profile(&root, HarnessRole::WorkflowPlan, |profile| {
+            profile.harness = HarnessKind::Claude;
+            profile.model = Some("sonnet".to_owned());
+        })
+        .unwrap_err();
+
+        assert!(format!("{error:#}").contains("unknown field"));
+        assert_eq!(fs::read_to_string(path).unwrap(), before);
+    }
+
+    #[test]
+    fn update_role_profile_mutates_shared_profile_in_place() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{
+                "harness_profiles": {
+                    "shared": { "harness": "codex", "model": "old" }
+                },
+                "roles": {
+                    "git": "shared",
+                    "review": "shared"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        update_role_profile(&root, HarnessRole::WorkflowReview, |profile| {
+            profile.model = Some("new".to_owned());
+        })
+        .unwrap();
+
+        let config = load_validated_forgra_config(&root).unwrap();
+        assert_eq!(
+            profile_for_role(&config, HarnessRole::Git)
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("new")
+        );
+        assert_eq!(
+            profile_for_role(&config, HarnessRole::WorkflowReview)
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("new")
+        );
+    }
+
+    #[test]
+    fn update_role_profile_clears_codex_only_fields_when_harness_does_not_support_them() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{
+                "harness_profiles": {
+                    "commit": {
+                        "harness": "codex",
+                        "approval_policy": "full_access",
+                        "codex_sandbox": "danger_full_access"
+                    }
+                },
+                "roles": { "git": "commit" }
+            }"#,
+        )
+        .unwrap();
+
+        update_role_profile(&root, HarnessRole::Git, |profile| {
+            profile.harness = HarnessKind::Antigravity;
+        })
+        .unwrap();
+
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            value["harness_profiles"]["commit"]["harness"],
+            "antigravity"
+        );
+        assert!(
+            value["harness_profiles"]["commit"]
+                .get("codex_sandbox")
+                .is_none()
+        );
+        assert_eq!(
+            value["harness_profiles"]["commit"]["approval_policy"],
+            "full_access"
+        );
+
+        update_role_profile(&root, HarnessRole::Git, |profile| {
+            profile.harness = HarnessKind::Claude;
+        })
+        .unwrap();
+
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["harness_profiles"]["commit"]["harness"], "claude");
+        assert!(
+            value["harness_profiles"]["commit"]
+                .get("approval_policy")
+                .is_none()
+        );
+
+        update_role_profile(&root, HarnessRole::Git, |profile| {
+            profile.harness = HarnessKind::Codex;
+        })
+        .unwrap();
+        let config = load_validated_forgra_config(&root).unwrap();
+        assert_eq!(
+            profile_for_role(&config, HarnessRole::Git)
+                .unwrap()
+                .approval_policy,
+            None
+        );
+    }
+
+    #[test]
+    fn update_role_profile_preserves_codex_sandbox_for_codex_profiles() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+
+        let profile = update_role_profile(&root, HarnessRole::WorkflowImplement, |profile| {
+            profile.harness = HarnessKind::Codex;
+            profile.codex_sandbox = Some(CodexSandboxMode::WorkspaceWrite);
+        })
+        .unwrap();
+
+        assert_eq!(
+            profile.codex_sandbox,
+            Some(CodexSandboxMode::WorkspaceWrite)
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            value["harness_profiles"]["implement"]["codex_sandbox"],
+            "workspace_write"
+        );
+
+        let config = load_validated_forgra_config(&root).unwrap();
+        assert_eq!(
+            profile_for_role(&config, HarnessRole::WorkflowImplement)
+                .unwrap()
+                .harness_options()
+                .codex_sandbox,
+            Some(CodexSandboxMode::WorkspaceWrite)
+        );
+    }
+
+    #[test]
+    fn update_role_profile_blocks_invalid_existing_config() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{not json").unwrap();
+
+        let error = update_role_profile(&root, HarnessRole::Git, |profile| {
+            profile.model = Some("ignored".to_owned());
+        })
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("reading existing Forgra config"));
+        assert_eq!(fs::read_to_string(path).unwrap(), "{not json");
+    }
+
+    #[test]
+    fn rejects_unknown_harness_and_unknown_role_ids() {
+        let harness_error =
+            parse_forgra_config(r#"{"harness_profiles":{"bad":{"harness":"missing-harness"}}}"#)
+                .unwrap_err()
+                .to_string();
+        assert!(harness_error.contains("unknown harness"));
+
+        let role_error = parse_harness_role("not_a_role").unwrap_err().to_string();
+        assert!(role_error.contains("unknown harness role"));
+    }
+
+    #[test]
+    fn load_config_handles_missing_invalid_unreadable_and_validated_paths() {
+        let (_temp, root) = temp_utf8_dir();
+
+        let (missing, warning) = load_forgra_config(&root);
+        assert_eq!(missing, ForgraConfig::default());
+        assert!(warning.is_none());
+
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{").unwrap();
+        let (invalid, warning) = load_forgra_config(&root);
+        assert_eq!(invalid, ForgraConfig::default());
+        assert!(warning.unwrap().contains("Forgra config ignored"));
+        assert!(load_validated_forgra_config(&root).is_err());
+
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let (_unreadable, warning) = load_forgra_config(&root);
+        assert!(warning.unwrap().contains("Forgra config ignored"));
+
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, r#"{"queue":{"checks":[["cargo","test"]]}}"#).unwrap();
+        let validated = load_validated_forgra_config(&root).unwrap();
+        assert_eq!(validated.queue.checks, vec![vec!["cargo", "test"]]);
+    }
+
+    #[test]
+    fn queue_check_validation_rejects_empty_commands_and_arguments() {
+        let mut config = ForgraConfig::default();
+        config.queue.checks = vec![vec![]];
+        assert!(
+            validate_queue_checks(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("empty command")
+        );
+
+        config.queue.checks = vec![vec!["cargo".to_owned(), " ".to_owned()]];
+        assert!(
+            validate_queue_checks(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("empty arguments")
+        );
+    }
+}

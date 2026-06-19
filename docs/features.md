@@ -1,0 +1,45 @@
+# Forgra Capabilities
+
+Forgra orchestrates typed Rust workflows over harness CLIs while keeping execution, review, and repository mutation separate. This page is the maintainer landing page, not an exhaustive feature inventory.
+
+## Capability map
+
+| Capability | Contract | Guide |
+| --- | --- | --- |
+| Workflow orchestration | Compiled DAGs, typed artifacts, checkpoints, durable task state, dependencies, resume, and retry | [Workflows](workflows.md) |
+| Repository isolation | One task worktree, patch capture, refresh/replay, pooling, explicit delivery, and retained failure state | [Worktrees](worktrees.md) |
+| Harness integration | Codex app-server plus Claude Code, Antigravity, opencode, and deterministic fakes | [Workflows](workflows.md), [Codex workflow harness](codex-workflow-harness.md) |
+| Terminal workspace | Restorable panes and tabs, bounded task scheduling, composer workflows, repository views, Backlog, and Charts | [TUI](tui.md) |
+| Editable prompt catalog | Project-scoped strict templates for workflow, lifecycle, queue, context, transport, automation, and TUI prompts, with independent fallback and reproducible snapshots | [TUI](tui.md), [Workflows](workflows.md) |
+| Tracker and code-host integration | GitHub, Linear, and Jira issue sync; trusted task preparation; GitHub branch and pull-request publication | [Connectors](connectors.md) |
+| Non-interactive operation | Schedule and tracker triggers with durable locks, state, recovery, concurrency, and queue draining | [Automation](automation.md) |
+| Diagnostics and operations | Doctor checks, crash reports, repository-local trust, cleanup, queue recovery, and profiling | [CLI](cli.md), [Profiling](profiling.md) |
+
+## Durable system boundaries
+
+- Workflow graphs come from Rust source; configuration selects harness/runtime policy without replacing the graph.
+- All workflow tasks require a git repository and run away from the target checkout.
+- Harness output becomes validated artifacts and, for mutating work, an inspectable root `final.patch`.
+- Task records use the execution-v1 layout: required root metadata plus flat execution-ordered directories such as `01-plan/` and `02-implement/`. Execution, attachment, and history directories appear only when their first non-empty file is written; mutating executions retain cumulative `patch.patch` snapshots.
+- The task runner enqueues normal delivery; queue workers own normal target apply and branch or pull-request publication.
+- Direct-target paths are explicit: TUI Git actions and target-rooted terminal sessions use the interaction safeguards described in [TUI](tui.md).
+- `.forgra/` contains runtime state and is excluded locally through `.git/info/exclude`, not tracked ignore files.
+- Failed and waiting work remains inspectable and resumable.
+- Automation action templates and `/for-each` use the shared strict prompt renderer and require canonical `{{name}}` placeholders.
+
+## Maintainer references
+
+| Need | Start here |
+| --- | --- |
+| Find the owning module or choose validation | [Repository guide](../AGENTS.md) |
+| Inspect every public command and its side effects | [CLI](cli.md) |
+| Change task execution or artifact semantics | [Workflows](workflows.md) |
+| Change git isolation, delivery, or cleanup | [Worktrees](worktrees.md) |
+| Change workspace persistence or UI scheduling | [TUI](tui.md) |
+| Change tracker sync, trust, labels, or PR publication | [Connectors](connectors.md) |
+| Change the automation operator | [Automation](automation.md) |
+| Reproduce a Codex integration regression | [Codex workflow harness](codex-workflow-harness.md) |
+| Plan a behavior-preserving simplification | [Simplification](simplify.md) |
+| Investigate Windows TUI latency | [Profiling](profiling.md) |
+
+Use `forgra --help` and subcommand help for routine flags. Use `forgra workflow list --json` for the current public workflow registry.

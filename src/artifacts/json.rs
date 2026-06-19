@@ -1,0 +1,151 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::TaskMetadata;
+use super::persistence::{
+    sync_parent_dir_best_effort, write_atomic_text, write_atomic_text_noclobber,
+};
+
+pub fn read_json<T: DeserializeOwned>(path: impl AsRef<Path>) -> Result<T> {
+    let path = path.as_ref();
+    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+pub fn write_json<T: Serialize>(path: impl AsRef<Path>, value: &T) -> Result<()> {
+    let path = path.as_ref();
+    let text = serde_json::to_string_pretty(value)?;
+    write_atomic_text(path, &text).with_context(|| format!("writing JSON file {}", path.display()))
+}
+
+pub(crate) fn write_json_noclobber<T: Serialize>(
+    path: impl AsRef<Path>,
+    value: &T,
+) -> Result<bool> {
+    let path = path.as_ref();
+    let text = serde_json::to_string_pretty(value)?;
+    write_atomic_text_noclobber(path, &text)
+        .with_context(|| format!("writing JSON file {}", path.display()))
+}
+
+pub(crate) fn read_json_or_quarantine<T: DeserializeOwned>(
+    path: impl AsRef<Path>,
+    label: &str,
+) -> Option<T> {
+    let path = path.as_ref();
+    match read_json(path) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            quarantine_corrupt_json(path, label, &error);
+            None
+        }
+    }
+}
+
+pub(crate) fn read_execution_task_metadata_or_quarantine(
+    path: impl AsRef<Path>,
+    label: &str,
+) -> Option<TaskMetadata> {
+    let path = path.as_ref();
+    let value = read_json_or_quarantine::<Value>(path, label)?;
+    if value.get("storage_layout").and_then(Value::as_str) != Some("execution_v1") {
+        return None;
+    }
+    match serde_json::from_value(value) {
+        Ok(metadata) => Some(metadata),
+        Err(error) => {
+            quarantine_corrupt_json(path, label, &error);
+            None
+        }
+    }
+}
+
+pub(crate) fn quarantine_corrupt_json(
+    path: impl AsRef<Path>,
+    label: &str,
+    error: &dyn std::fmt::Display,
+) -> Option<PathBuf> {
+    let path = path.as_ref();
+    let result = move_corrupt_json_to_quarantine(path);
+    match result {
+        Ok(quarantine_path) => {
+            tracing::warn!(
+                "quarantined corrupt {label} JSON {} to {}: {error}",
+                path.display(),
+                quarantine_path.display()
+            );
+            Some(quarantine_path)
+        }
+        Err(quarantine_error) => {
+            tracing::warn!(
+                "failed to quarantine corrupt {label} JSON {} after read error ({error}): {quarantine_error:#}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+fn move_corrupt_json_to_quarantine(path: &Path) -> Result<PathBuf> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let corrupt_dir = parent
+        .map(|parent| parent.join(".corrupt"))
+        .unwrap_or_else(|| PathBuf::from(".corrupt"));
+    fs::create_dir_all(&corrupt_dir)
+        .with_context(|| format!("creating corrupt JSON quarantine {}", corrupt_dir.display()))?;
+    let original = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("json");
+    let timestamp = OffsetDateTime::now_utc().unix_timestamp_nanos();
+    let candidate = corrupt_dir.join(format!("{original}.{timestamp}.{}.corrupt", Uuid::new_v4()));
+    fs::rename(path, &candidate).with_context(|| {
+        format!(
+            "moving corrupt JSON {} to {}",
+            path.display(),
+            candidate.display()
+        )
+    })?;
+    sync_parent_dir_best_effort(&candidate);
+    sync_parent_dir_best_effort(path);
+    Ok(candidate)
+}
+
+pub fn validate_json(value: &Value, schema: &Value) -> Result<()> {
+    let validator = jsonschema::validator_for(schema)?;
+    if validator.is_valid(value) {
+        return Ok(());
+    }
+
+    let errors = validator
+        .iter_errors(value)
+        .map(|error| format!("{} at {}", error, error.instance_path))
+        .collect::<Vec<_>>()
+        .join("; ");
+    bail!("{errors}");
+}
+
+pub fn insert_patch_output_fields(
+    value: &mut Value,
+    changed_files: Vec<String>,
+    patch_rel: Option<&str>,
+) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+
+    object.insert("changed_files".to_owned(), Value::from(changed_files));
+    object.insert("patch_artifact".to_owned(), Value::from(patch_rel));
+}
+
+#[cfg(test)]
+#[path = "tests/json.rs"]
+mod ownership_tests;

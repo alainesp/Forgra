@@ -1,0 +1,55 @@
+#[allow(unused_imports)]
+use super::*;
+
+mod close;
+mod open;
+mod panes;
+mod state;
+
+impl TuiApp {
+    fn clear_transient_tab_pickers(&mut self) {
+        self.command_palette = None;
+        self.interactive_picker = None;
+    }
+
+    fn finish_tab_activation(&mut self, pane_id: u64, tab_id: u64, index: usize) {
+        self.active_pane_id = pane_id;
+        self.pane_tree
+            .set_active_tab_for_pane(pane_id, Some(tab_id));
+        self.active_tab = index;
+        self.focus_pane = FocusPane::Main;
+        self.sync_context_from_active_tab();
+    }
+
+    fn cleanup_removed_tab(&mut self, tab_id: u64, index: usize) {
+        let removed_session_id = match &self.tabs[index].kind {
+            MainTabKind::Interactive(session) => Some(session.session_id),
+            MainTabKind::CodexSession(session) => Some(session.session_id),
+            _ => None,
+        };
+        if let MainTabKind::ActiveTask(active_tab) = &self.tabs[index].kind
+            && let Some(task_key) = active_tab.task_key
+            && let Some(active) = self.active_tasks.get_mut(&task_key)
+            && active.tab_id == Some(tab_id)
+        {
+            active.tab_id = None;
+            active.detached = true;
+        }
+        if let Some(session_id) = removed_session_id {
+            self.detach_interactive_session_live_tab(session_id);
+        }
+        self.clear_task_output_caches_for_tab(tab_id);
+        self.task_transcript_replay_cache.remove(&tab_id);
+        self.transcript_fold_states.remove(&tab_id);
+    }
+
+    fn collapse_empty_pane(&mut self, pane_id: u64) {
+        if self.pane_tree.leaf_count() > 1
+            && self.pane_tree.pane_is_empty(pane_id)
+            && let Some(removal) = self.pane_tree.remove_pane(pane_id)
+            && !self.pane_tree.contains_pane(self.active_pane_id)
+        {
+            self.active_pane_id = removal.next_focus_pane_id;
+        }
+    }
+}

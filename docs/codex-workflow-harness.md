@@ -1,0 +1,106 @@
+# Codex Workflow Harness
+
+This runbook covers Forgra's Codex app-server boundary. General workflow, artifact, and resume contracts live in [Workflows](workflows.md).
+
+## Module map
+
+The integration has two ownership levels.
+
+### Protocol and process layer
+
+| Module | Owns |
+| --- | --- |
+| `src/codex_app_server.rs` | `codex app-server --stdio` spawn, newline JSON-RPC framing, request/response matching, notifications, server-request replies, account/model/rate-limit calls, thread methods, and turn methods. |
+| `src/codex_process_pool.rs` | Reusable workers, checkout serialization, owner/borrower references, environment-sensitive keys, fatal eviction, process logs, and shutdown. |
+| `src/codex_semantic.rs` | Conversion of app-server notifications and requests into semantic transcript events. |
+| `src/project_environment.rs` | Project environment resolution and fingerprints used in app-server worker keys. |
+
+### Consumer and policy layer
+
+| Module | Owns |
+| --- | --- |
+| `src/harness_adapters/codex_app.rs` | Workflow turns, native plan collaboration, output schemas, streaming, user input, approvals, sandbox/policy projection, usage, transcripts, and final artifact extraction. |
+| `src/harness_adapters/codex_approval.rs` | Decisions for command, file-change, and permission approval requests. |
+| `src/tui/codex_session.rs` | Interactive Codex tabs, resumed turns, questions, approvals, environment injection, and semantic rendering. |
+| `src/harness_adapters/fake.rs` | Deterministic task-runner fake behavior. |
+| `src/bin/tui_status_probe.rs`, `src/bin/tui_status_probe/` | Fake app-server protocol and end-to-end TUI scenarios. |
+| `src/harness_adapters/stream_display.rs` | Presentation-only normalization of streamed JSONL/log chunks. |
+| `src/harness_adapters/types/` | Shared requests, responses, streams, terminal size, and live-answer types. |
+
+Keep a fix at the observed boundary. Protocol framing or method support belongs in `codex_app_server.rs`; worker reuse in `codex_process_pool.rs`; workflow-turn semantics in `codex_app.rs`; approval classification in `codex_approval.rs`; interactive-only behavior in `tui/codex_session.rs`; display cleanup in `stream_display.rs`.
+
+Claude Code, Antigravity, and opencode are not alternate Codex paths. Their native/headless routing is owned by `src/harness_adapters/headless.rs`, `pty.rs`, and `routing.rs`.
+
+## Real Codex first
+
+When a regression involves planning, turn output, user-input requests, approvals, account/model/rate-limit methods, or app-server message order, reproduce it with real credentialed Codex before changing production behavior or fakes. Do not use real credentials in automated tests.
+
+Use a disposable branch/worktree and exercise the full boundary:
+
+1. Start `plan_implement_review` from the TUI.
+2. Confirm the plan thread uses native `collaborationMode: plan`.
+3. Answer any app-server user-input request through Forgra.
+4. Exercise the relevant plan/review/checkpoint path.
+5. Complete implementation, checks, review, and commit-message generation.
+6. Deliver through the queue.
+7. Verify applied task state, succeeded queue items, the expected commit, and clean `git status --short`.
+
+After observation, encode the smallest deterministic protocol fixture and focused tests, then update the probe if the scenario is user-visible.
+
+## App-server invariants
+
+- All Forgra-owned Codex workflow and TUI launches use `codex app-server --stdio`. There is no alternate Codex CLI fallback.
+- Messages are newline-delimited JSON-RPC 2.0. Responses, notifications, and server requests may interleave. Unknown notifications are retained as raw JSONL and ignored; unsupported server requests receive an explicit unsupported-method error.
+- Plan steps use native plan collaboration mode and save completed turn text as the plan artifact.
+- Structured steps send `outputSchema` and still pass local schema validation plus normal repair retry. Stream formatting never becomes the validation or extraction source.
+- `item/tool/requestUserInput` batches become one Forgra live question and are answered once with every requested question ID.
+- Supported approvals include current command-execution, file-change, and permission requests. App-server launches request on-demand user-reviewed approvals; Forgra answers according to the resolved profile policy. Unsupported request methods receive the normal JSON-RPC unsupported-method response.
+- `ask_user` surfaces approval. `auto` approves direct read-only inspection, `cargo fmt --check`, and request-scoped writes that stay inside the workspace without sensitive paths or existing symlink ancestors. Build/test/package scripts, network, broad/session grants, full access, or ambiguous writes ask; escaping, dangerous, or sensitive requests are rejected. `full_access` approves supported requests.
+- Context compaction is counted only from exact completion signals: `thread/compacted`, completed `contextCompaction` items, and completed `context_compaction` raw response items. Deduplicate by thread plus turn and emit one semantic `Context compacted` notice.
+- Project environment resolution happens before worker launch. Resolution failure warns and continues without injection. A resolved environment fingerprint is part of the pool key, so incompatible environments cannot share a worker.
+- Pooling is an implementation detail. Reuse must preserve request handling, approval decisions, semantic/raw transcripts, account/model/rate-limit operations, fatal-error eviction, and shutdown. Checkout access serializes use of one worker.
+- Every app-server is attached to the kill-on-close process-tree container at spawn. Explicit worker shutdown terminates the entire descendant tree, waits for process exit and stderr closure, and reports failure if app-server shutdown does not complete within five seconds. The worker wrapper allows five additional seconds only for the app-server shutdown result to reach the caller. Bounded command timeout and cancellation likewise wait for termination before a retry can begin, so validation descendants cannot retain executable or artifact locks.
+- Task dependencies, labels, tracker source, and subtask state belong to task metadata, not the Codex adapter.
+
+## Overrides and resume
+
+`.forgra/config.json` Codex profiles may set `codex_sandbox` to `read_only`, `workspace_write`, or `danger_full_access`. The field is rejected on non-Codex profiles. When omitted, Forgra derives sandbox policy from step permissions.
+
+Profiles also select ask/auto/full-access approval behavior. Regardless of that selection, the app-server request uses `approvalPolicy: on-request` and `approvalsReviewer: user`; Forgra's approval module decides each server request.
+
+TUI and CLI resume/retry must restore step harness, model, effort, Codex sandbox, automation, skill, check-command, bypass, role-profile, serial, dependency, label, and tracker-source options. The stored graph remains the source shape, so verify effective behavior from invocation and step metadata rather than expecting runtime overrides to rewrite the graph snapshot.
+
+Answering a harness question persists the answer beside the owning execution and freezes that execution's prompt, logs, transcript, audit, question, and any partial output as prior evidence. The reset step continues in a later execution whose prompt includes a `User answers to harness questions` section.
+
+## Fake and probe expectations
+
+The probe fake models the observed app-server boundary, including:
+
+- `initialize`, account/rate-limit/model reads, thread start/resume/unsubscribe, and turn start/interrupt;
+- interleaved turn notifications, completion, user-input requests, and approval requests;
+- schema-matching JSON for structured steps and Markdown text completion;
+- implementation-only fixture mutation;
+- captured argv, thread/turn parameters, collaboration mode, sandbox, approval policy, model, effort, and prompt excerpts; and
+- response-shape validation for command, file-change, permission, and question answers.
+
+Run broad validation with:
+
+```powershell
+cargo run --bin tui_status_probe -- --all --timeout 300
+```
+
+A passing report has `status: pass`, `required_failures: 0`, and no failed scenario in the exit summary. The smaller fake adapter remains preferred for task-runner unit tests.
+
+## Failure triage
+
+Inspect evidence in this order:
+
+1. `.forgra/tasks/<task-id>/task.json` for task/step state, attempts, effective invocation, worktree, execution directories, and artifact paths.
+2. The relevant `<sequence>-<step>/` directory for evidence from that exact execution.
+3. `stdout.log` and `stderr.log` there for raw method failures, unsupported requests, or process exit, and `transcript.md` for semantic message order and compaction/approval events.
+4. `harness-invocations.json` for the effective request and invocation audit.
+5. `question-NNNN.json` and numbered `answer-NNNN.json` records for pending and applied user input.
+6. Numbered `revision-NNNN.json`, `rework-NNNN.json`, `check-rework-NNNN.json`, `retry-NNNN.json`, and `retry-feedback-NNNN.json` records for checkpoint and retry routing.
+7. Probe snapshots and fake records for the actual rendered screen, argv, prompt, and policy.
+
+Do not fix only the fake. When fake and real Codex differ, first make the production path correctly handle observed output, then align deterministic fixtures.

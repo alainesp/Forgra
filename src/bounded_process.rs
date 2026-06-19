@@ -1,0 +1,1109 @@
+use std::fmt;
+use std::future;
+use std::io::{self, Read};
+use std::process::{Child as StdChild, Command as StdCommand, ExitStatus, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant as StdInstant};
+
+use anyhow::{Context, Result, anyhow};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child as TokioChild, Command as TokioCommand};
+use tokio::time::Instant as TokioInstant;
+use tokio_util::sync::CancellationToken;
+
+pub(crate) const DOCTOR_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const VSWHERE_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const VSDEVCMD_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const LOCAL_GIT_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const REMOTE_GIT_TIMEOUT: Duration = Duration::from_secs(300);
+const KILLED_BLOCKING_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone)]
+pub(crate) struct BoundedProcessTimeout {
+    pub label: String,
+    pub timeout: Duration,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl BoundedProcessTimeout {
+    fn new(label: impl Into<String>, timeout: Duration, stdout: Vec<u8>, stderr: Vec<u8>) -> Self {
+        Self {
+            label: label.into(),
+            timeout,
+            stdout,
+            stderr,
+        }
+    }
+}
+
+impl fmt::Display for BoundedProcessTimeout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} timed out after {} seconds",
+            self.label,
+            self.timeout.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for BoundedProcessTimeout {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcessTermination {
+    ChildOnly,
+    ProcessTree,
+}
+
+impl ProcessTermination {
+    fn should_wait_for_output_after_termination(self) -> bool {
+        matches!(self, Self::ProcessTree)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProcessOptions<I> {
+    pub deadline: I,
+    pub timeout: Duration,
+    pub termination: ProcessTermination,
+}
+
+pub(crate) fn run_blocking_command(
+    mut command: StdCommand,
+    label: impl Into<String>,
+    options: ProcessOptions<StdInstant>,
+) -> Result<Output> {
+    let label = label.into();
+    configure_blocking_command(&mut command);
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("running {label}"))?;
+    let mut process_tree = BlockingProcessTree::attach(&child, &label, options.termination);
+    let mut readers = BlockingOutputReaders::spawn(child.stdout.take(), child.stderr.take());
+
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .with_context(|| format!("waiting for {label}"))?
+        {
+            process_tree.root_exited();
+            break status;
+        }
+        if StdInstant::now() >= options.deadline {
+            let _ = process_tree.terminate(&mut child, &label);
+            let _ = child.wait();
+            let (stdout, stderr) = readers.collect_after_termination(options.termination);
+            return Err(BoundedProcessTimeout::new(label, options.timeout, stdout, stderr).into());
+        }
+        thread::sleep(
+            options
+                .deadline
+                .saturating_duration_since(StdInstant::now())
+                .min(Duration::from_millis(20)),
+        );
+    };
+
+    let (stdout, stderr) = readers.read_after_exit(&label, options.deadline, options.timeout)?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+pub(crate) async fn run_async_command(
+    mut command: TokioCommand,
+    label: impl Into<String>,
+    options: ProcessOptions<TokioInstant>,
+    cancellation_token: Option<&CancellationToken>,
+) -> Result<Output> {
+    let label = label.into();
+    configure_async_command(&mut command);
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("running {label}"))?;
+    let mut process_tree = AsyncProcessTree::attach(&child, &label, options.termination);
+    let mut readers = AsyncOutputReaders::spawn(child.stdout.take(), child.stderr.take());
+
+    let status_result = wait_for_async_status(
+        &mut child,
+        &mut process_tree,
+        &label,
+        options,
+        cancellation_token,
+    )
+    .await;
+
+    let status = match status_result {
+        Ok(status) => status,
+        Err(error) => {
+            // A retry must not race the process that just timed out or was
+            // cancelled. In particular, Windows can keep built executables
+            // locked until the process handle has observed termination.
+            let _ = child.wait().await;
+            process_tree.root_exited();
+            readers.abort();
+            return Err(error);
+        }
+    };
+    process_tree.root_exited();
+
+    let (stdout, stderr) = readers
+        .read_after_exit(
+            cancellation_token,
+            &label,
+            options.deadline,
+            options.timeout,
+        )
+        .await?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn configure_blocking_command(command: &mut StdCommand) {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+}
+
+fn configure_async_command(command: &mut TokioCommand) {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+}
+
+struct BlockingOutputReaders {
+    stdout: Option<mpsc::Receiver<io::Result<Vec<u8>>>>,
+    stderr: Option<mpsc::Receiver<io::Result<Vec<u8>>>>,
+}
+
+impl BlockingOutputReaders {
+    fn spawn<Stdout, Stderr>(stdout: Option<Stdout>, stderr: Option<Stderr>) -> Self
+    where
+        Stdout: Read + Send + 'static,
+        Stderr: Read + Send + 'static,
+    {
+        Self {
+            stdout: stdout.map(spawn_blocking_reader),
+            stderr: stderr.map(spawn_blocking_reader),
+        }
+    }
+
+    fn read_after_exit(
+        &mut self,
+        label: &str,
+        deadline: StdInstant,
+        timeout: Duration,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let stdout = read_blocking_stream(
+            self.stdout.take(),
+            &mut self.stderr,
+            label,
+            deadline,
+            timeout,
+        )?;
+        let mut no_rx = None;
+        let stderr =
+            match read_blocking_stream(self.stderr.take(), &mut no_rx, label, deadline, timeout) {
+                Ok(stderr) => stderr,
+                Err(error) => match error.downcast::<BoundedProcessTimeout>() {
+                    Ok(timeout_error) => {
+                        return Err(BoundedProcessTimeout::new(
+                            timeout_error.label,
+                            timeout_error.timeout,
+                            stdout,
+                            timeout_error.stderr,
+                        )
+                        .into());
+                    }
+                    Err(error) => return Err(error),
+                },
+            };
+        Ok((stdout, stderr))
+    }
+
+    fn collect_after_termination(&mut self, termination: ProcessTermination) -> (Vec<u8>, Vec<u8>) {
+        if termination.should_wait_for_output_after_termination() {
+            (
+                collect_killed_blocking_stream(&self.stdout),
+                collect_killed_blocking_stream(&self.stderr),
+            )
+        } else {
+            (
+                try_collect_blocking_stream(&self.stdout),
+                try_collect_blocking_stream(&self.stderr),
+            )
+        }
+    }
+}
+
+fn spawn_blocking_reader<R>(mut reader: R) -> mpsc::Receiver<io::Result<Vec<u8>>>
+where
+    R: Read + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut output = Vec::new();
+        let result = reader.read_to_end(&mut output).map(|_| output);
+        let _ = tx.send(result);
+    });
+    rx
+}
+
+fn read_blocking_stream(
+    rx: Option<mpsc::Receiver<io::Result<Vec<u8>>>>,
+    other_rx: &mut Option<mpsc::Receiver<io::Result<Vec<u8>>>>,
+    label: &str,
+    deadline: StdInstant,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let Some(rx) = rx else {
+        return Ok(Vec::new());
+    };
+    let remaining = deadline.saturating_duration_since(StdInstant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(error)) => Err(error).with_context(|| format!("reading {label} output")),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let stderr = try_collect_blocking_stream(other_rx);
+            Err(BoundedProcessTimeout::new(label, timeout, Vec::new(), stderr).into())
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(anyhow!("reading {label} output failed")),
+    }
+}
+
+fn try_collect_blocking_stream(rx: &Option<mpsc::Receiver<io::Result<Vec<u8>>>>) -> Vec<u8> {
+    match rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        Some(Ok(output)) => output,
+        _ => Vec::new(),
+    }
+}
+
+fn collect_killed_blocking_stream(rx: &Option<mpsc::Receiver<io::Result<Vec<u8>>>>) -> Vec<u8> {
+    match rx
+        .as_ref()
+        .and_then(|rx| rx.recv_timeout(KILLED_BLOCKING_OUTPUT_DRAIN_TIMEOUT).ok())
+    {
+        Some(Ok(output)) => output,
+        _ => Vec::new(),
+    }
+}
+
+type AsyncReaderTask = tokio::task::JoinHandle<io::Result<Vec<u8>>>;
+
+struct AsyncOutputReaders {
+    stdout: Option<AsyncReaderTask>,
+    stderr: Option<AsyncReaderTask>,
+}
+
+impl AsyncOutputReaders {
+    fn spawn<Stdout, Stderr>(stdout: Option<Stdout>, stderr: Option<Stderr>) -> Self
+    where
+        Stdout: AsyncRead + Unpin + Send + 'static,
+        Stderr: AsyncRead + Unpin + Send + 'static,
+    {
+        Self {
+            stdout: stdout.map(spawn_async_reader),
+            stderr: stderr.map(spawn_async_reader),
+        }
+    }
+
+    async fn read_after_exit(
+        &mut self,
+        cancellation_token: Option<&CancellationToken>,
+        label: &str,
+        deadline: TokioInstant,
+        timeout: Duration,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let stdout = read_async_stream(
+            &mut self.stdout,
+            &mut self.stderr,
+            cancellation_token,
+            label,
+            deadline,
+            timeout,
+        )
+        .await?;
+        let stderr = match read_async_stream(
+            &mut self.stderr,
+            &mut self.stdout,
+            cancellation_token,
+            label,
+            deadline,
+            timeout,
+        )
+        .await
+        {
+            Ok(stderr) => stderr,
+            Err(error) => match error.downcast::<BoundedProcessTimeout>() {
+                Ok(timeout_error) => {
+                    return Err(BoundedProcessTimeout::new(
+                        timeout_error.label,
+                        timeout_error.timeout,
+                        stdout,
+                        timeout_error.stderr,
+                    )
+                    .into());
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        Ok((stdout, stderr))
+    }
+
+    fn abort(&mut self) {
+        abort_async_stream(&mut self.stdout);
+        abort_async_stream(&mut self.stderr);
+    }
+}
+
+fn spawn_async_reader<R>(mut reader: R) -> AsyncReaderTask
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut output = Vec::new();
+        reader.read_to_end(&mut output).await.map(|_| output)
+    })
+}
+
+async fn wait_for_async_status(
+    child: &mut TokioChild,
+    process_tree: &mut AsyncProcessTree,
+    label: &str,
+    options: ProcessOptions<TokioInstant>,
+    cancellation_token: Option<&CancellationToken>,
+) -> Result<ExitStatus> {
+    let timeout_sleep = tokio::time::sleep_until(options.deadline);
+    let cancellation = pending_cancellation(cancellation_token);
+    tokio::pin!(timeout_sleep);
+    tokio::pin!(cancellation);
+
+    tokio::select! {
+        _ = &mut cancellation => {
+            let _ = process_tree.terminate(child, label);
+            Err(anyhow!("aborted by user"))
+        }
+        _ = &mut timeout_sleep => {
+            let _ = process_tree.terminate(child, label);
+            Err(BoundedProcessTimeout::new(
+                label,
+                options.timeout,
+                Vec::new(),
+                Vec::new(),
+            ).into())
+        }
+        status = child.wait() => {
+            status.with_context(|| format!("running {label}"))
+        }
+    }
+}
+
+async fn pending_cancellation(cancellation_token: Option<&CancellationToken>) {
+    match cancellation_token {
+        Some(cancellation_token) => cancellation_token.cancelled().await,
+        None => future::pending::<()>().await,
+    }
+}
+
+async fn read_async_stream(
+    task: &mut Option<tokio::task::JoinHandle<io::Result<Vec<u8>>>>,
+    other_task: &mut Option<tokio::task::JoinHandle<io::Result<Vec<u8>>>>,
+    cancellation_token: Option<&CancellationToken>,
+    label: &str,
+    deadline: TokioInstant,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let Some(mut task) = task.take() else {
+        return Ok(Vec::new());
+    };
+    let timeout_sleep = tokio::time::sleep_until(deadline);
+    let cancellation = pending_cancellation(cancellation_token);
+    tokio::pin!(timeout_sleep);
+    tokio::pin!(cancellation);
+    let result = tokio::select! {
+        _ = &mut cancellation => {
+            task.abort();
+            abort_async_stream(other_task);
+            Err(anyhow!("aborted by user"))
+        }
+        _ = &mut timeout_sleep => {
+            task.abort();
+            abort_async_stream(other_task);
+            Err(BoundedProcessTimeout::new(
+                label,
+                timeout,
+                Vec::new(),
+                Vec::new(),
+            ).into())
+        }
+        result = &mut task => {
+            result
+                .context("joining process output reader")?
+                .with_context(|| format!("reading {label} output"))
+        }
+    };
+    if result.is_err() {
+        abort_async_stream(other_task);
+    }
+    result
+}
+
+fn abort_async_stream(task: &mut Option<tokio::task::JoinHandle<io::Result<Vec<u8>>>>) {
+    if let Some(task) = task.take() {
+        task.abort();
+    }
+}
+
+enum ProcessRoot<'a> {
+    Blocking(&'a StdChild),
+    Async(&'a TokioChild),
+    Pty(&'a dyn portable_pty::Child),
+}
+
+struct ProcessTreeCore {
+    #[cfg(windows)]
+    job: Option<WindowsProcessJob>,
+}
+
+impl ProcessTreeCore {
+    fn attach(root: ProcessRoot<'_>, label: &str, termination: ProcessTermination) -> Self {
+        #[cfg(windows)]
+        {
+            let job = attach_windows_job(label, termination, |job| match root {
+                ProcessRoot::Blocking(child) => job.assign_std(child),
+                ProcessRoot::Async(child) => job.assign_tokio(child),
+                ProcessRoot::Pty(child) => {
+                    let handle = child.as_raw_handle().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "process exited before Windows job assignment",
+                        )
+                    })?;
+                    job.assign_raw_handle(handle)
+                }
+            });
+            Self { job }
+        }
+
+        #[cfg(not(windows))]
+        {
+            match root {
+                ProcessRoot::Blocking(child) => {
+                    let _ = child;
+                }
+                ProcessRoot::Async(child) => {
+                    let _ = child;
+                }
+                ProcessRoot::Pty(child) => {
+                    let _ = child;
+                }
+            }
+            let _ = (label, termination);
+            Self {}
+        }
+    }
+
+    fn terminate(
+        &mut self,
+        label: &str,
+        fallback: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            let Some(job) = self.job.as_mut() else {
+                return fallback();
+            };
+            if let Err(error) = job.terminate() {
+                tracing::warn!(
+                    command = %label,
+                    error = %error,
+                    "failed to terminate Windows job object; falling back to child-only termination"
+                );
+                let _ = fallback();
+                job.close();
+                return Err(error);
+            }
+            if let Err(error) = job.wait_for_exit() {
+                job.close();
+                return Err(error);
+            }
+            job.close();
+            Ok(())
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = label;
+            fallback()
+        }
+    }
+
+    fn root_exited(&mut self) {
+        #[cfg(windows)]
+        if let Some(job) = self.job.as_mut() {
+            job.close();
+        }
+    }
+}
+
+pub(crate) struct BlockingProcessTree {
+    core: ProcessTreeCore,
+}
+
+impl BlockingProcessTree {
+    pub(crate) fn attach(child: &StdChild, label: &str, termination: ProcessTermination) -> Self {
+        Self {
+            core: ProcessTreeCore::attach(ProcessRoot::Blocking(child), label, termination),
+        }
+    }
+
+    pub(crate) fn terminate(&mut self, child: &mut StdChild, label: &str) -> io::Result<()> {
+        self.core.terminate(label, || child.kill())
+    }
+
+    pub(crate) fn root_exited(&mut self) {
+        self.core.root_exited();
+    }
+}
+
+pub(crate) struct AsyncProcessTree {
+    core: ProcessTreeCore,
+}
+
+impl AsyncProcessTree {
+    pub(crate) fn attach(child: &TokioChild, label: &str, termination: ProcessTermination) -> Self {
+        Self {
+            core: ProcessTreeCore::attach(ProcessRoot::Async(child), label, termination),
+        }
+    }
+
+    pub(crate) fn terminate(&mut self, child: &mut TokioChild, label: &str) -> io::Result<()> {
+        self.core.terminate(label, || terminate_tokio_child(child))
+    }
+
+    pub(crate) fn root_exited(&mut self) {
+        self.core.root_exited();
+    }
+}
+
+fn terminate_tokio_child(child: &mut TokioChild) -> io::Result<()> {
+    if child.id().is_some() {
+        child.start_kill()
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) struct PtyProcessTree {
+    core: ProcessTreeCore,
+}
+
+impl PtyProcessTree {
+    pub(crate) fn attach(
+        child: &dyn portable_pty::Child,
+        label: &str,
+        termination: ProcessTermination,
+    ) -> Self {
+        Self {
+            core: ProcessTreeCore::attach(ProcessRoot::Pty(child), label, termination),
+        }
+    }
+
+    pub(crate) fn terminate(
+        &mut self,
+        killer: &mut dyn portable_pty::ChildKiller,
+        label: &str,
+    ) -> io::Result<()> {
+        self.core.terminate(label, || killer.kill())
+    }
+
+    pub(crate) fn root_exited(&mut self) {
+        self.core.root_exited();
+    }
+}
+
+#[cfg(windows)]
+fn attach_windows_job(
+    label: &str,
+    termination: ProcessTermination,
+    assign: impl FnOnce(&WindowsProcessJob) -> io::Result<()>,
+) -> Option<WindowsProcessJob> {
+    if !matches!(termination, ProcessTermination::ProcessTree) {
+        return None;
+    }
+
+    match WindowsProcessJob::create_kill_on_close().and_then(|job| {
+        assign(&job)?;
+        Ok(job)
+    }) {
+        Ok(job) => Some(job),
+        Err(error) => {
+            tracing::warn!(
+                command = %label,
+                error = %error,
+                "failed to assign process to Windows job object; falling back to child-only termination"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+struct WindowsProcessJob {
+    handle: Option<std::os::windows::io::OwnedHandle>,
+}
+
+#[cfg(windows)]
+impl WindowsProcessJob {
+    fn create_kill_on_close() -> io::Result<Self> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        let raw_handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if raw_handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut job = Self {
+            handle: Some(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(raw_handle) }),
+        };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+        let set_result = unsafe {
+            SetInformationJobObject(
+                job.raw_handle(),
+                JobObjectExtendedLimitInformation,
+                std::ptr::addr_of!(limits).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if set_result == 0 {
+            let error = io::Error::last_os_error();
+            job.close();
+            return Err(error);
+        }
+
+        Ok(job)
+    }
+
+    fn assign_std(&self, child: &StdChild) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        self.assign_raw_handle(child.as_raw_handle())
+    }
+
+    fn assign_tokio(&self, child: &TokioChild) -> io::Result<()> {
+        let child_handle = child.raw_handle().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "process exited before Windows job assignment",
+            )
+        })?;
+        self.assign_raw_handle(child_handle)
+    }
+
+    fn assign_raw_handle(&self, handle: std::os::windows::io::RawHandle) -> io::Result<()> {
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+
+        if handle.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "process handle is null",
+            ));
+        }
+        let assign_result = unsafe { AssignProcessToJobObject(self.raw_handle(), handle) };
+        if assign_result == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn terminate(&self) -> io::Result<()> {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+
+        let terminate_result = unsafe { TerminateJobObject(self.raw_handle(), 1) };
+        if terminate_result == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn wait_for_exit(&self) -> io::Result<()> {
+        use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+
+        let wait_result = unsafe { WaitForSingleObject(self.raw_handle(), INFINITE) };
+        match wait_result {
+            WAIT_OBJECT_0 => Ok(()),
+            WAIT_FAILED => Err(io::Error::last_os_error()),
+            result => Err(io::Error::other(format!(
+                "unexpected Windows job wait result {result}"
+            ))),
+        }
+    }
+
+    fn close(&mut self) {
+        self.handle.take();
+    }
+
+    fn raw_handle(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        use std::os::windows::io::AsRawHandle;
+
+        self.handle
+            .as_ref()
+            .expect("Windows job handle is closed")
+            .as_raw_handle()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STDOUT_MARKER: &str = "forgra-bounded-stdout";
+    const STDERR_MARKER: &str = "forgra-bounded-stderr";
+
+    #[test]
+    fn blocking_timeout_includes_partial_stdout_stderr() {
+        let timeout = Duration::from_millis(500);
+        let error = run_blocking_command(
+            blocking_shell_command(output_then_wait_script()),
+            "blocking timeout test",
+            ProcessOptions {
+                deadline: StdInstant::now() + timeout,
+                timeout,
+                termination: ProcessTermination::ProcessTree,
+            },
+        )
+        .expect_err("command should time out");
+        let timeout = error
+            .downcast::<BoundedProcessTimeout>()
+            .expect("error should be a bounded process timeout");
+
+        let stdout = String::from_utf8_lossy(&timeout.stdout);
+        let stderr = String::from_utf8_lossy(&timeout.stderr);
+        assert!(stdout.contains(STDOUT_MARKER), "stdout was {stdout:?}");
+        assert!(stderr.contains(STDERR_MARKER), "stderr was {stderr:?}");
+    }
+
+    #[tokio::test]
+    async fn async_timeout_returns_bounded_process_timeout() {
+        let timeout = Duration::from_millis(200);
+        let error = run_async_command(
+            async_shell_command(wait_script()),
+            "async timeout test",
+            ProcessOptions {
+                deadline: TokioInstant::now() + timeout,
+                timeout,
+                termination: ProcessTermination::ProcessTree,
+            },
+            None,
+        )
+        .await
+        .expect_err("command should time out");
+
+        assert!(
+            error.downcast_ref::<BoundedProcessTimeout>().is_some(),
+            "error was {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn async_cancellation_returns_aborted_by_user() {
+        let timeout = Duration::from_secs(30);
+        let cancellation_token = CancellationToken::new();
+        cancellation_token.cancel();
+
+        let error = run_async_command(
+            async_shell_command(wait_script()),
+            "async cancellation test",
+            ProcessOptions {
+                deadline: TokioInstant::now() + timeout,
+                timeout,
+                termination: ProcessTermination::ProcessTree,
+            },
+            Some(&cancellation_token),
+        )
+        .await
+        .expect_err("command should be cancelled");
+
+        assert!(format!("{error:#}").contains("aborted by user"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn async_timeout_waits_for_descendant_lock_release() {
+        assert_async_tree_lock_released(false).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn async_cancellation_waits_for_descendant_lock_release() {
+        assert_async_tree_lock_released(true).await;
+    }
+
+    #[cfg(windows)]
+    async fn assert_async_tree_lock_released(cancel: bool) {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let lock_path = temp.path().join("descendant.lock");
+        let ready_path = temp.path().join("ready.txt");
+        let mut command = TokioCommand::new(std::env::current_exe().unwrap());
+        command.args([
+            "--ignored",
+            "--exact",
+            "bounded_process::tests::windows_lock_parent_helper",
+        ]);
+        command.env("FORGRA_BOUNDED_LOCK_PATH", &lock_path);
+        command.env("FORGRA_BOUNDED_LOCK_READY", &ready_path);
+        let token = CancellationToken::new();
+        let task_token = token.clone();
+        let timeout = if cancel {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(2)
+        };
+        let task = tokio::spawn(async move {
+            run_async_command(
+                command,
+                "Windows async descendant lock test",
+                ProcessOptions {
+                    deadline: TokioInstant::now() + timeout,
+                    timeout,
+                    termination: ProcessTermination::ProcessTree,
+                },
+                Some(&task_token),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !ready_path.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("descendant should acquire lock");
+        if cancel {
+            token.cancel();
+        }
+        task.await.unwrap().expect_err("command should terminate");
+
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(lock_path)
+            .expect("descendant lock should be released before bounded command returns");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_process_tree_termination_kills_descendants() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let ready_path = temp.path().join("ready.txt");
+        let marker_path = temp.path().join("descendant-alive.txt");
+        let timeout = Duration::from_secs(2);
+        let mut command =
+            test_binary_command("bounded_process::tests::windows_process_tree_parent_helper");
+        command.env("FORGRA_BOUNDED_PROCESS_READY", &ready_path);
+        command.env("FORGRA_BOUNDED_PROCESS_MARKER", &marker_path);
+
+        let error = run_blocking_command(
+            command,
+            "windows process tree test",
+            ProcessOptions {
+                deadline: StdInstant::now() + timeout,
+                timeout,
+                termination: ProcessTermination::ProcessTree,
+            },
+        )
+        .expect_err("parent helper should time out");
+        error
+            .downcast::<BoundedProcessTimeout>()
+            .expect("error should be a bounded process timeout");
+
+        assert!(
+            ready_path.exists(),
+            "parent helper did not start descendant before timeout"
+        );
+        thread::sleep(Duration::from_secs(4));
+        assert!(
+            !marker_path.exists(),
+            "descendant survived process-tree termination"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_assigns_raw_process_handle() {
+        use std::os::windows::io::AsRawHandle;
+
+        let mut child = StdCommand::new("cmd")
+            .args(["/C", "timeout", "/T", "30", "/NOBREAK", ">NUL"])
+            .spawn()
+            .expect("spawn test child");
+        let job = WindowsProcessJob::create_kill_on_close().expect("create job");
+        let assign_result = job.assign_raw_handle(child.as_raw_handle());
+        if let Err(error) = assign_result {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("assign raw process handle to job: {error}");
+        }
+
+        job.terminate().expect("terminate job");
+        let _ = child.wait();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn windows_process_tree_parent_helper() {
+        let Some(ready_path) = std::env::var_os("FORGRA_BOUNDED_PROCESS_READY") else {
+            return;
+        };
+        let Some(marker_path) = std::env::var_os("FORGRA_BOUNDED_PROCESS_MARKER") else {
+            return;
+        };
+        let mut command =
+            test_binary_command("bounded_process::tests::windows_process_tree_descendant_helper");
+        command.env("FORGRA_BOUNDED_PROCESS_MARKER", marker_path);
+        let mut child = command.spawn().expect("spawn descendant helper");
+        std::fs::write(ready_path, b"ready").expect("write ready marker");
+        thread::sleep(Duration::from_secs(30));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn windows_process_tree_descendant_helper() {
+        let Some(marker_path) = std::env::var_os("FORGRA_BOUNDED_PROCESS_MARKER") else {
+            return;
+        };
+        thread::sleep(Duration::from_secs(4));
+        std::fs::write(marker_path, b"alive").expect("write descendant marker");
+        thread::sleep(Duration::from_secs(30));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn windows_lock_parent_helper() {
+        let Some(lock_path) = std::env::var_os("FORGRA_BOUNDED_LOCK_PATH") else {
+            return;
+        };
+        let Some(ready_path) = std::env::var_os("FORGRA_BOUNDED_LOCK_READY") else {
+            return;
+        };
+        let mut command =
+            test_binary_command("bounded_process::tests::windows_lock_descendant_helper");
+        command.env("FORGRA_BOUNDED_LOCK_PATH", lock_path);
+        command.env("FORGRA_BOUNDED_LOCK_READY", ready_path);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().unwrap();
+        thread::sleep(Duration::from_secs(30));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn windows_lock_descendant_helper() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let Some(lock_path) = std::env::var_os("FORGRA_BOUNDED_LOCK_PATH") else {
+            return;
+        };
+        let Some(ready_path) = std::env::var_os("FORGRA_BOUNDED_LOCK_READY") else {
+            return;
+        };
+        let _lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(lock_path)
+            .unwrap();
+        std::fs::write(ready_path, b"ready").unwrap();
+        thread::sleep(Duration::from_secs(30));
+    }
+
+    fn blocking_shell_command(script: &str) -> StdCommand {
+        let mut command = StdCommand::new(shell_program());
+        command.args(shell_args(script));
+        command
+    }
+
+    fn async_shell_command(script: &str) -> TokioCommand {
+        let mut command = TokioCommand::new(shell_program());
+        command.args(shell_args(script));
+        command
+    }
+
+    #[cfg(windows)]
+    fn shell_program() -> &'static str {
+        "cmd"
+    }
+
+    #[cfg(windows)]
+    fn shell_args(script: &str) -> Vec<&str> {
+        vec!["/D", "/C", script]
+    }
+
+    #[cfg(not(windows))]
+    fn shell_program() -> &'static str {
+        "sh"
+    }
+
+    #[cfg(not(windows))]
+    fn shell_args(script: &str) -> Vec<&str> {
+        vec!["-c", script]
+    }
+
+    #[cfg(windows)]
+    fn output_then_wait_script() -> &'static str {
+        "echo forgra-bounded-stdout& echo forgra-bounded-stderr 1>&2& ping -n 30 127.0.0.1 >NUL"
+    }
+
+    #[cfg(not(windows))]
+    fn output_then_wait_script() -> &'static str {
+        "printf 'forgra-bounded-stdout\\n'; printf 'forgra-bounded-stderr\\n' >&2; sleep 30"
+    }
+
+    #[cfg(windows)]
+    fn wait_script() -> &'static str {
+        "ping -n 30 127.0.0.1 >NUL"
+    }
+
+    #[cfg(not(windows))]
+    fn wait_script() -> &'static str {
+        "sleep 30"
+    }
+
+    #[cfg(windows)]
+    fn test_binary_command(test_name: &str) -> StdCommand {
+        let mut command = StdCommand::new(std::env::current_exe().expect("test binary path"));
+        command.args(["--ignored", "--exact", test_name]);
+        command
+    }
+}

@@ -1,0 +1,129 @@
+# Connectors
+
+Forgra uses tracker connectors for Backlog synchronization and a code-host connector for publication. Connector configuration lives in `.forgra/tui.json`; runtime state lives under `.forgra/connectors/<connector-id>/`. `src/connectors.rs`, `src/connectors/`, and `src/github.rs` own the behavior.
+
+## Configuration
+
+Configure providers under `connectors`:
+
+```json
+{
+  "connectors": {
+    "default_tracker": "github",
+    "default_code_host": "github",
+    "trackers": {
+      "github": {
+        "enabled": true,
+        "provider": "github",
+        "repo": "owner/repo",
+        "sync_interval_minutes": 15,
+        "auto_start_label": "ready",
+        "default_workflow_id": "plan_implement_review",
+        "default_issue_create_labels": ["triage"]
+      }
+    },
+    "code_hosts": {
+      "github": {
+        "enabled": true,
+        "provider": "github",
+        "repo": "owner/repo",
+        "pr_mode": "pull_request",
+        "base_branch": "main"
+      }
+    },
+    "chat": {}
+  }
+}
+```
+
+`default_tracker` is used when a local Backlog item is published with `g`. `default_code_host` selects GitHub publication even when a task originated in Linear or Jira.
+
+Connector IDs are case-sensitive. Forgra trims surrounding whitespace and accepts only nonempty IDs made from ASCII letters, digits, `.`, `_`, and `-`; `..` is not allowed. Configuration is rejected when an ID is unsafe or when two map keys trim to the same ID. Defaults use the same grammar. An absent or whitespace-only default selects the first enabled connector in deterministic ID order, while a valid explicit default remains selected even when that connector is missing or disabled.
+
+Common tracker fields are `enabled`, `provider`, `sync_interval_minutes`, `default_workflow_id`, `auto_start_label`, and provider-specific create labels. A zero sync interval normalizes to 15 minutes; a blank workflow ID normalizes to `plan_implement_review`.
+
+| Provider | Locator and provider fields | Authentication |
+| --- | --- | --- |
+| GitHub tracker | Optional `repo: "owner/name"`; otherwise infer common SSH/HTTPS GitHub `origin` URLs. Issue creation uses `default_issue_create_labels`. | `FORGRA_GITHUB_TOKEN`, then `GITHUB_TOKEN`. |
+| Linear tracker | `team` key/name or `team_id`; creation labels use `default_create_labels`. | `FORGRA_LINEAR_TOKEN`, then `LINEAR_API_KEY`. |
+| Jira tracker | Enabled connectors require `site_url` and `project_key`; optional `sync_jql`, `issue_type`, `default_create_labels`, and `create_fields`. | Both `FORGRA_JIRA_EMAIL` and `FORGRA_JIRA_API_TOKEN`, read only after host trust succeeds. |
+| GitHub code host | Optional `repo`, `pr_mode` (`pull_request` or `direct_apply`), and `base_branch`. | GitHub token variables above. |
+
+When Jira `sync_jql` is absent, the default is `project = <KEY> AND statusCategory != Done ORDER BY updated DESC`; `issue_type` defaults to `Task`. `create_fields` is merged first, then Forgra writes core project, type, summary, description, and label fields, so custom values cannot replace those fields.
+
+Jira `site_url` must be HTTPS with no userinfo, query, or fragment; HTTPS base paths are allowed. Atlassian Cloud tenant origins are trusted automatically. A custom origin must be acknowledged per repository with `forgra trust jira-host <site-url>`, which writes `.git/info/forgra-jira-host-trust.json`. Trust evaluation happens before credentials are read.
+
+The TUI Settings Git panel edits the GitHub tracker/code-host projection. Linear and Jira are configured directly in `.forgra/tui.json`.
+
+## HTTP bounds
+
+Provider clients use shared bounded HTTP defaults: 10-second connect timeout, 30-second read budget, 60-second total request attempt, 10 MiB maximum response body, and 8 KiB retained error body. Idempotent reads receive up to three attempts with exponential backoff starting at 250 ms, honoring bounded `Retry-After` up to 30 seconds. Connect/timeout failures and HTTP `408`, `429`, and `5xx` are retryable.
+
+Create and update mutations are not retried. This prevents duplicate issues or pull requests when a provider accepted a request but its response was lost.
+
+## Synchronization
+
+`forgra github sync` operates only on the configured GitHub tracker. TUI manual and periodic sync operate on every enabled tracker and continue after a connector failure, preserving per-connector reports and warnings.
+
+Each connector fetches open work in provider pages, then:
+
+- imports new remote issues as pending Backlog task records;
+- updates existing source-backed items with current title, prompt, workflow, labels, and source metadata;
+- removes source-backed pending items no longer returned by the provider;
+- skips IDs recorded in `ignored_remote_ids`; and
+- persists counts, timestamps, warnings, and failure details in connector state.
+
+GitHub ignores pull requests returned by the issues endpoint. Linear imports core text, labels, URL, key, and ID but not remote assets. Jira uses REST v3 enhanced JQL pagination and converts created Backlog descriptions to simple Atlassian Document Format.
+
+Remote issue content is untrusted. Forgra places trusted task instructions first and renders remote title, body, labels, key, and URL in a clearly marked quoted context. Tracker text cannot override the workflow goal, accepted plan, or Forgra safety policy. Imported items have no image attachments or dependencies.
+
+## Labels and source metadata
+
+Provider label names are preserved in `original_labels`. Task-safe copies are stored separately in `labels`:
+
+1. Trim whitespace and a leading `#`.
+2. Keep ASCII letters, digits, `_`, `-`, and `.`; replace other characters with `-`.
+3. Collapse repeated dashes and trim leading/trailing `-`, `.`, and `_`.
+4. Fall back to `github-label`, `linear-label`, or `jira-label` if nothing remains.
+5. Normalize and deduplicate case-insensitively.
+
+Started tracker tasks persist provider, connector ID, remote ID/key, URL, original labels, and sanitized labels in generic `tracker_source` metadata.
+
+## Backlog behavior
+
+Backlog is a filtered view of pending task records under `.forgra/tasks/`; attachments are under `.forgra/backlog/attachments/<task-id>/`.
+
+- Removing a source-backed item records its remote ID as ignored before deleting local task/attachment state, preventing re-import.
+- Starting an item prepares a normal workflow task, copies tracker source and sanitized labels, and removes the Backlog record only after queueing succeeds.
+- Pressing `g` on a local item creates an issue through `default_tracker`, links the returned issue, and records the mapping. Pressing `g` on an already linked item returns the existing URL.
+- `auto_start_label` is compared to original provider labels case-insensitively. Matching open items may be prepared as detached TUI launches, bounded by the TUI scheduler. Use a label controlled only by trusted maintainers or trusted project automation.
+
+Automatic start never grants remote text authority: prepared prompts retain the untrusted issue framing. Ignored and already-started remote IDs are skipped; preparation failures are recorded in connector state.
+
+## Connector state
+
+`.forgra/connectors/<connector-id>/state.json` contains:
+
+| Field | Purpose |
+| --- | --- |
+| `ignored_remote_ids` | Source items removed locally and excluded from later sync. |
+| `started_item_links` | Auto-started remote items and their task IDs or failures. |
+| `created_item_links` | Local Backlog IDs mapped to created issues. |
+| `created_pr_links` | Task IDs mapped to created or updated GitHub PRs. |
+| `last_sync` | Last provider status, counts, timestamp, target/repo, and error. |
+| `warnings` | Durable connector warnings. |
+
+State writes are local runtime data. Tokens and Jira credentials are never stored there.
+
+## GitHub publication
+
+`TaskDelivery` owns current-branch, task-branch, and pull-request destinations. All three share the isolation and rehearsal described in [Worktrees](worktrees.md); this section defines only code-host selection and publication.
+
+- `forgra task pr create` always queues pull-request delivery. Tracker-aware branches use provider, remote key, and title; otherwise the branch is `forgra/task-<short-id>`.
+- The PR API repository is the enabled default GitHub code host, then a compatible GitHub task source, then inferred `origin`.
+- Base branch precedence is the queued request, code-host `base_branch`, then the repository default branch from GitHub.
+- Branch pushes always use git remote `origin`. If its effective GitHub push URL names a different repository from the selected PR API repository, publication blocks before pushing. Non-GitHub or unparseable push URLs remain allowed for local/fake/offline remotes.
+- Pull-request delivery commits in the isolated resolver worktree, pushes with `--force-with-lease`, and creates or updates the open PR for that branch without mutating the target checkout.
+- PR bodies include the workflow commit-message body when present, Forgra task ID, and tracker URL. `Closes #<issue>` is included only for a known GitHub source repository matching the PR target.
+
+TUI workflow delivery settings snapshot branching, push, and PR choices into task metadata. PR implies task-branch delivery and push; selecting current-branch delivery or disabling push disables PR. The separate TUI remote-push setting affects eligible current-branch delivery only.

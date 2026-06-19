@@ -1,0 +1,481 @@
+use super::deps::*;
+use super::*;
+use crate::harness_output::append_bytes_lossless;
+use crate::skills::PinnedSkillSource;
+
+#[derive(Debug, Clone)]
+pub struct FakeAction {
+    outcome: FakeOutcome,
+    effects: Vec<FakeEffect>,
+}
+
+#[derive(Debug, Clone)]
+enum FakeOutcome {
+    Json(Value),
+    Text(String),
+    AskUser(HarnessUserQuestion),
+    Stream {
+        stdout: Vec<String>,
+        stderr: Vec<String>,
+        response: Value,
+    },
+    InvalidJson(String),
+    Fail(String),
+    WaitUntilCancelled,
+}
+
+#[derive(Debug, Clone)]
+pub struct FakeEffect {
+    kind: FakeEffectKind,
+}
+
+#[derive(Debug, Clone)]
+enum FakeEffectKind {
+    WriteFile {
+        path: String,
+        contents: String,
+        stage: bool,
+    },
+    RunGit {
+        args: Vec<String>,
+    },
+    LockGitIndex,
+    IdleRecoveryNote {
+        note: String,
+    },
+}
+
+impl FakeAction {
+    pub fn json(value: Value) -> Self {
+        Self::new(FakeOutcome::Json(value))
+    }
+
+    pub fn json_with_effects(value: Value, effects: impl IntoIterator<Item = FakeEffect>) -> Self {
+        Self {
+            outcome: FakeOutcome::Json(value),
+            effects: effects.into_iter().collect(),
+        }
+    }
+
+    pub fn text(text: String) -> Self {
+        Self::new(FakeOutcome::Text(text))
+    }
+
+    pub fn ask_user(question: HarnessUserQuestion) -> Self {
+        Self::new(FakeOutcome::AskUser(question))
+    }
+
+    pub fn stream(stdout: Vec<String>, stderr: Vec<String>, response: Value) -> Self {
+        Self::new(FakeOutcome::Stream {
+            stdout,
+            stderr,
+            response,
+        })
+    }
+
+    pub fn invalid_json(text: String) -> Self {
+        Self::new(FakeOutcome::InvalidJson(text))
+    }
+
+    pub fn fail(message: String) -> Self {
+        Self::new(FakeOutcome::Fail(message))
+    }
+
+    pub fn wait_until_cancelled() -> Self {
+        Self::new(FakeOutcome::WaitUntilCancelled)
+    }
+
+    fn new(outcome: FakeOutcome) -> Self {
+        Self {
+            outcome,
+            effects: Vec::new(),
+        }
+    }
+}
+
+impl FakeEffect {
+    pub fn write_file(path: String, contents: String) -> Self {
+        Self {
+            kind: FakeEffectKind::WriteFile {
+                path,
+                contents,
+                stage: false,
+            },
+        }
+    }
+
+    pub fn write_file_and_stage(path: String, contents: String) -> Self {
+        Self {
+            kind: FakeEffectKind::WriteFile {
+                path,
+                contents,
+                stage: true,
+            },
+        }
+    }
+
+    pub fn run_git<I, S>(args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            kind: FakeEffectKind::RunGit {
+                args: args.into_iter().map(Into::into).collect(),
+            },
+        }
+    }
+
+    pub fn lock_git_index() -> Self {
+        Self {
+            kind: FakeEffectKind::LockGitIndex,
+        }
+    }
+
+    pub fn idle_recovery_note(note: String) -> Self {
+        Self {
+            kind: FakeEffectKind::IdleRecoveryNote { note },
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct FakeHarnessAdapter {
+    actions: Mutex<BTreeMap<String, VecDeque<FakeAction>>>,
+    calls: Mutex<Vec<String>>,
+    requests: Mutex<Vec<FakeHarnessCall>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeHarnessCall {
+    pub step_id: String,
+    pub harness: HarnessKind,
+    pub harness_role: Option<HarnessRole>,
+    pub skill: Option<String>,
+    pub skill_source: Option<PinnedSkillSource>,
+    pub cwd: Utf8PathBuf,
+    pub workspace_writable_root: Option<Utf8PathBuf>,
+    pub prompt: String,
+    pub timeout: Duration,
+    pub permission: PermissionPosture,
+    pub options: HarnessOptions,
+    pub terminal_size: HarnessTerminalSize,
+    pub image_attachments: Vec<HarnessImageAttachment>,
+}
+
+impl FakeHarnessAdapter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_actions(actions: impl IntoIterator<Item = (String, Vec<FakeAction>)>) -> Self {
+        let adapter = Self::new();
+        {
+            let mut guard = adapter.actions.lock().expect("fake actions lock");
+            for (step, actions) in actions {
+                guard.insert(step, actions.into());
+            }
+        }
+        adapter
+    }
+
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("fake calls lock").clone()
+    }
+
+    pub fn requests(&self) -> Vec<FakeHarnessCall> {
+        self.requests.lock().expect("fake requests lock").clone()
+    }
+}
+
+#[async_trait]
+impl HarnessAdapter for FakeHarnessAdapter {
+    async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+        self.calls
+            .lock()
+            .expect("fake calls lock")
+            .push(request.step_id.clone());
+        let final_prompt = effective_fake_prompt(&request)?;
+        self.requests
+            .lock()
+            .expect("fake requests lock")
+            .push(FakeHarnessCall {
+                step_id: request.step_id.clone(),
+                harness: request.harness,
+                harness_role: request.harness_role,
+                skill: request.skill.clone(),
+                skill_source: request.skill_source.clone(),
+                cwd: request.cwd.clone(),
+                workspace_writable_root: request
+                    .execution
+                    .workspace
+                    .workspace_writable_root
+                    .clone(),
+                prompt: final_prompt.clone(),
+                timeout: request.timeout,
+                permission: request.permission,
+                options: request.options.clone(),
+                terminal_size: request.execution.terminal.terminal_size,
+                image_attachments: request.image_attachments.clone(),
+            });
+        let action = {
+            let mut guard = self.actions.lock().expect("fake actions lock");
+            guard
+                .get_mut(&request.step_id)
+                .and_then(VecDeque::pop_front)
+                .ok_or_else(|| {
+                    anyhow!("no fake action configured for step '{}'", request.step_id)
+                })?
+        };
+
+        let FakeAction { outcome, effects } = action;
+        execute_fake_effects(&request, effects).await?;
+        fake_response(&request, final_prompt, outcome).await
+    }
+}
+
+async fn fake_response(
+    request: &HarnessRequest,
+    final_prompt: String,
+    outcome: FakeOutcome,
+) -> Result<HarnessResponse> {
+    match outcome {
+        FakeOutcome::Json(value) => fake_json_response(request, final_prompt, value).await,
+        FakeOutcome::Text(text) => fake_text_response(request, final_prompt, text).await,
+        FakeOutcome::AskUser(user_question) => {
+            let stdout = format!("Question: {}\n", user_question.question);
+            emit_fake_output(request, &stdout, "").await?;
+            Ok(build_fake_response(
+                final_prompt,
+                stdout,
+                String::new(),
+                None,
+                Some(user_question),
+            ))
+        }
+        FakeOutcome::Stream {
+            stdout,
+            stderr,
+            response,
+        } => {
+            let mut stdout_text = emit_fake_chunks(request, stdout, StreamKind::Stdout).await?;
+            let stderr_text = emit_fake_chunks(request, stderr, StreamKind::Stderr).await?;
+            let json = serde_json::to_string(&response)?;
+            emit_fake_output(request, &json, "").await?;
+            stdout_text.push_str(&json);
+            Ok(build_fake_response(
+                final_prompt,
+                stdout_text,
+                stderr_text,
+                Some(HarnessOutput::Json(response)),
+                None,
+            ))
+        }
+        FakeOutcome::InvalidJson(text) => {
+            emit_fake_output(request, &text, "").await?;
+            Ok(build_fake_response(
+                final_prompt,
+                text,
+                String::new(),
+                None,
+                None,
+            ))
+        }
+        FakeOutcome::Fail(message) => bail!("{message}"),
+        FakeOutcome::WaitUntilCancelled => {
+            request
+                .execution
+                .control
+                .cancellation_token
+                .cancelled()
+                .await;
+            emit_fake_output(request, "", "aborted by user").await?;
+            bail!("aborted by user")
+        }
+    }
+}
+
+async fn fake_text_response(
+    request: &HarnessRequest,
+    final_prompt: String,
+    text: String,
+) -> Result<HarnessResponse> {
+    emit_fake_output(request, &text, "").await?;
+    Ok(build_fake_response(
+        final_prompt,
+        text.clone(),
+        String::new(),
+        Some(HarnessOutput::Markdown(text)),
+        None,
+    ))
+}
+
+async fn fake_json_response(
+    request: &HarnessRequest,
+    final_prompt: String,
+    value: Value,
+) -> Result<HarnessResponse> {
+    let stdout = serde_json::to_string(&value)?;
+    emit_fake_output(request, &stdout, "").await?;
+    Ok(build_fake_response(
+        final_prompt,
+        stdout,
+        String::new(),
+        Some(HarnessOutput::Json(value)),
+        None,
+    ))
+}
+
+fn build_fake_response(
+    final_prompt: String,
+    stdout: String,
+    stderr: String,
+    output: Option<HarnessOutput>,
+    user_question: Option<HarnessUserQuestion>,
+) -> HarnessResponse {
+    HarnessResponse {
+        stdout,
+        stderr,
+        final_prompt: Some(final_prompt),
+        output,
+        user_question,
+        actual_invocation: None,
+        usage: crate::artifacts::StepUsageMetrics::default(),
+    }
+}
+
+async fn execute_fake_effects(
+    request: &HarnessRequest,
+    effects: impl IntoIterator<Item = FakeEffect>,
+) -> Result<()> {
+    for effect in effects {
+        execute_fake_effect(request, effect).await?;
+    }
+    Ok(())
+}
+
+async fn execute_fake_effect(request: &HarnessRequest, effect: FakeEffect) -> Result<()> {
+    match effect.kind {
+        FakeEffectKind::WriteFile {
+            path,
+            contents,
+            stage,
+        } => {
+            write_fake_file(request, &path, contents)?;
+            if stage {
+                stage_fake_path(request, &path)?;
+            }
+        }
+        FakeEffectKind::RunGit { args } => {
+            run_fake_git(request, args)?;
+        }
+        FakeEffectKind::LockGitIndex => {
+            lock_fake_git_index(request)?;
+        }
+        FakeEffectKind::IdleRecoveryNote { note } => {
+            record_fake_idle_recovery_note(request, note).await?;
+        }
+    }
+    Ok(())
+}
+
+fn write_fake_file(request: &HarnessRequest, path: &str, contents: String) -> Result<()> {
+    let path = request.cwd.join(path);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&path, contents)?;
+    Ok(())
+}
+
+fn stage_fake_path(request: &HarnessRequest, path: &str) -> Result<()> {
+    crate::git::run_git_status_at(&request.cwd, ["add", "--", path])
+}
+
+fn run_fake_git(request: &HarnessRequest, args: Vec<String>) -> Result<()> {
+    crate::git::run_git_checked_at(&request.cwd, args.iter().map(String::as_str))?;
+    Ok(())
+}
+
+fn lock_fake_git_index(request: &HarnessRequest) -> Result<()> {
+    fs::write(request.cwd.join(".git").join("index.lock"), "locked")?;
+    Ok(())
+}
+
+async fn record_fake_idle_recovery_note(request: &HarnessRequest, note: String) -> Result<()> {
+    let note = if note.ends_with('\n') {
+        note
+    } else {
+        format!("{note}\n")
+    };
+    request.execution.record_idle_recovery_note(note.trim());
+    emit_fake_output(request, "", &note).await
+}
+
+fn effective_fake_prompt(request: &HarnessRequest) -> Result<String> {
+    let prompt = prompt_for_non_codex_harness(request)?;
+    catalog_headless_prompt(request, &prompt)
+}
+
+async fn emit_fake_output(request: &HarnessRequest, stdout: &str, stderr: &str) -> Result<()> {
+    emit_fake_stream(
+        request,
+        StreamKind::Stdout,
+        HarnessStreamEvent::Stdout {
+            step_id: request.step_id.clone(),
+            chunk: stdout.to_owned(),
+        },
+        stdout,
+    )
+    .await?;
+    emit_fake_stream(
+        request,
+        StreamKind::Stderr,
+        HarnessStreamEvent::Stderr {
+            step_id: request.step_id.clone(),
+            chunk: stderr.to_owned(),
+        },
+        stderr,
+    )
+    .await
+}
+
+async fn emit_fake_chunks(
+    request: &HarnessRequest,
+    chunks: Vec<String>,
+    kind: StreamKind,
+) -> Result<String> {
+    let mut text = String::new();
+    for chunk in chunks {
+        match kind {
+            StreamKind::Stdout => emit_fake_output(request, &chunk, "").await?,
+            StreamKind::Stderr => emit_fake_output(request, "", &chunk).await?,
+        }
+        text.push_str(&chunk);
+    }
+    Ok(text)
+}
+
+async fn emit_fake_stream(
+    request: &HarnessRequest,
+    kind: StreamKind,
+    event: HarnessStreamEvent,
+    text: &str,
+) -> Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let log_path = match kind {
+        StreamKind::Stdout => request.execution.output.stdout_log_path.as_ref(),
+        StreamKind::Stderr => request.execution.output.stderr_log_path.as_ref(),
+    };
+    if let Some(path) = log_path {
+        append_bytes_lossless(path, text.as_bytes()).await?;
+    }
+    if let Some(sender) = request.execution.output.event_sender.as_ref() {
+        let _ = sender.send(event);
+    } else if let Some(path) = request.execution.output.transcript_log_path.as_ref() {
+        append_bytes_lossless(path, text.as_bytes()).await?;
+    }
+    Ok(())
+}

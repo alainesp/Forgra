@@ -1,0 +1,298 @@
+use std::time::Duration;
+
+use anyhow::Result;
+
+use super::types::{
+    HarnessKind, HarnessRole, ImplementationResult, PermissionPosture, ReviewResult,
+    RunChecksResult, Step, StepAutomationMode, StepMode, ToolSpec, Workflow, WorkflowGraph,
+    WorkflowInput,
+};
+
+pub struct PlanImplementReviewWorkflow;
+
+pub const PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID: &str = "plan_implement_review";
+
+const PLAN_STEP: &str = "plan";
+const IMPLEMENT_STEP: &str = "implement";
+const CHECKS_STEP: &str = "checks";
+const REVIEW_STEP: &str = "review";
+const GIT_STEP: &str = "git";
+const HARNESS_STEP_TIMEOUT: Duration = Duration::ZERO;
+const CHECKS_STEP_TIMEOUT: Duration = Duration::from_secs(60 * 30);
+
+impl Workflow for PlanImplementReviewWorkflow {
+    fn id(&self) -> &'static str {
+        PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+    }
+
+    fn description(&self) -> &'static str {
+        "Codex plans, implements in an isolated worktree, then reviews the result."
+    }
+
+    fn graph(&self, _input: &WorkflowInput) -> Result<WorkflowGraph> {
+        WorkflowGraph::builder()
+            .steps([
+                plan_step(),
+                implement_step(),
+                checks_step(),
+                review_step(),
+                git_step(),
+            ])
+            .final_step(GIT_STEP)
+            .build()
+    }
+}
+
+fn plan_step() -> Step {
+    static_step(Step::harness_markdown(
+        PLAN_STEP,
+        HarnessKind::Codex,
+        "workflow.plan_implement_review.plan",
+        Vec::new(),
+        StepMode::ReadOnly,
+        HARNESS_STEP_TIMEOUT,
+        PermissionPosture::ReadOnly,
+    ))
+    .with_description("Create the implementation plan for approval")
+    .with_harness_role(HarnessRole::WorkflowPlan)
+    .with_skill("grill-me")
+    .with_automation(StepAutomationMode::Manual)
+}
+
+fn implement_step() -> Step {
+    static_step(Step::harness::<ImplementationResult>(
+        IMPLEMENT_STEP,
+        HarnessKind::Codex,
+        "workflow.plan_implement_review.implement",
+        deps(&[PLAN_STEP]),
+        StepMode::Mutating,
+        HARNESS_STEP_TIMEOUT,
+        PermissionPosture::WorkspaceWrite,
+    ))
+    .with_description("Apply the approved plan in an isolated worktree")
+    .with_harness_role(HarnessRole::WorkflowImplement)
+    .with_automation(StepAutomationMode::Manual)
+}
+
+fn checks_step() -> Step {
+    static_step(Step::tool::<RunChecksResult>(
+        CHECKS_STEP,
+        ToolSpec::RunChecks {
+            commands: Vec::new(),
+        },
+        deps(&[IMPLEMENT_STEP]),
+        StepMode::ReadOnly,
+    ))
+    .with_timeout(CHECKS_STEP_TIMEOUT)
+    .with_description("Run the required verification commands")
+}
+
+fn review_step() -> Step {
+    static_step(Step::harness::<ReviewResult>(
+        REVIEW_STEP,
+        HarnessKind::Codex,
+        "workflow.plan_implement_review.review",
+        deps(&[PLAN_STEP, IMPLEMENT_STEP, CHECKS_STEP]),
+        StepMode::ReadOnly,
+        HARNESS_STEP_TIMEOUT,
+        PermissionPosture::ReadOnly,
+    ))
+    .with_description("Review the finished patch for blocking issues")
+    .with_harness_role(HarnessRole::WorkflowReview)
+    .with_automation(StepAutomationMode::Manual)
+}
+
+fn static_step(step: Result<Step>) -> Step {
+    step.expect("built-in workflow step definition is valid")
+}
+
+fn deps(step_ids: &[&str]) -> Vec<String> {
+    step_ids.iter().map(|id| (*id).to_owned()).collect()
+}
+
+fn git_step() -> Step {
+    static_step(Step::git_tool(
+        GIT_STEP,
+        CHECKS_STEP,
+        Vec::new(),
+        "workflow.plan_implement_review.git",
+        deps(&[IMPLEMENT_STEP, CHECKS_STEP, REVIEW_STEP]),
+        HARNESS_STEP_TIMEOUT,
+    ))
+    .with_description("Prepare the final patch and commit message")
+}
+
+#[cfg(test)]
+mod tests {
+    use camino::Utf8PathBuf;
+
+    use super::*;
+    use crate::workflows::types::{StepArtifactFormat, StepKind};
+
+    fn workflow_graph() -> WorkflowGraph {
+        PlanImplementReviewWorkflow
+            .graph(&WorkflowInput {
+                user_prompt: "implement feature".to_owned(),
+                target: Utf8PathBuf::from("."),
+                input: None,
+                image_attachments: Vec::new(),
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn graph_exposes_only_real_workflow_steps() {
+        assert_eq!(
+            PlanImplementReviewWorkflow.id(),
+            PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+        );
+
+        let graph = workflow_graph();
+        assert_eq!(
+            graph
+                .steps()
+                .iter()
+                .map(|step| step.id.as_str())
+                .collect::<Vec<_>>(),
+            ["plan", "implement", "checks", "review", "git"]
+        );
+        assert_eq!(graph.final_step_id(), Some("git"));
+        for removed in ["approve_plan", "collect_patch", "gate", "finalize"] {
+            assert!(graph.step(removed).is_none());
+        }
+    }
+
+    #[test]
+    fn plan_step_contract_is_stable() {
+        let graph = workflow_graph();
+        let step = graph.step("plan").unwrap();
+
+        assert_eq!(
+            step.description,
+            "Create the implementation plan for approval"
+        );
+        assert_eq!(step.kind, StepKind::Harness);
+        assert_eq!(step.harness, HarnessKind::Codex);
+        assert_eq!(step.harness_role, Some(HarnessRole::WorkflowPlan));
+        assert_eq!(step.skill.as_deref(), Some("grill-me"));
+        assert_eq!(
+            step.prompt_catalog_id,
+            "workflow.plan_implement_review.plan"
+        );
+        assert!(step.required_artifacts.is_empty());
+        assert_eq!(step.artifact_format, StepArtifactFormat::Markdown);
+        assert_eq!(step.mode, StepMode::ReadOnly);
+        assert!(step.timeout().is_zero());
+        assert_eq!(step.permission, PermissionPosture::ReadOnly);
+        assert_eq!(step.automation, StepAutomationMode::Manual);
+    }
+
+    #[test]
+    fn implement_step_contract_is_stable() {
+        let graph = workflow_graph();
+        let step = graph.step("implement").unwrap();
+
+        assert_eq!(
+            step.description,
+            "Apply the approved plan in an isolated worktree"
+        );
+        assert_eq!(step.kind, StepKind::Harness);
+        assert_eq!(step.harness, HarnessKind::Codex);
+        assert_eq!(step.harness_role, Some(HarnessRole::WorkflowImplement));
+        assert_eq!(step.required_artifacts, ["plan"].map(str::to_owned));
+        assert_eq!(step.artifact_format, StepArtifactFormat::Json);
+        assert_eq!(step.mode, StepMode::Mutating);
+        assert!(step.timeout().is_zero());
+        assert_eq!(step.permission, PermissionPosture::WorkspaceWrite);
+        assert_eq!(step.automation, StepAutomationMode::Manual);
+        assert_eq!(step.output_type_title(), Some("ImplementationResult"));
+        assert_eq!(
+            step.prompt_catalog_id,
+            "workflow.plan_implement_review.implement"
+        );
+    }
+
+    #[test]
+    fn checks_step_contract_is_stable() {
+        let graph = workflow_graph();
+        let step = graph.step("checks").unwrap();
+
+        assert_eq!(step.description, "Run the required verification commands");
+        assert_eq!(step.required_artifacts, ["implement"].map(str::to_owned));
+        assert_eq!(step.mode, StepMode::ReadOnly);
+        assert_eq!(step.timeout(), CHECKS_STEP_TIMEOUT);
+        assert_eq!(step.permission, PermissionPosture::ReadOnly);
+        assert_eq!(step.automation, StepAutomationMode::Automatic);
+        assert_eq!(step.output_type_title(), Some("RunChecksResult"));
+        match &step.kind {
+            StepKind::Tool {
+                tool: ToolSpec::RunChecks { commands },
+            } => assert!(commands.is_empty()),
+            other => panic!("checks should be a run-check tool, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn review_step_contract_is_stable() {
+        let graph = workflow_graph();
+        let step = graph.step("review").unwrap();
+
+        assert_eq!(
+            step.description,
+            "Review the finished patch for blocking issues"
+        );
+        assert_eq!(step.kind, StepKind::Harness);
+        assert_eq!(step.harness, HarnessKind::Codex);
+        assert_eq!(step.harness_role, Some(HarnessRole::WorkflowReview));
+        assert_eq!(
+            step.required_artifacts,
+            ["plan", "implement", "checks"].map(str::to_owned)
+        );
+        assert_eq!(step.artifact_format, StepArtifactFormat::Json);
+        assert_eq!(step.mode, StepMode::ReadOnly);
+        assert!(step.timeout().is_zero());
+        assert_eq!(step.permission, PermissionPosture::ReadOnly);
+        assert_eq!(step.automation, StepAutomationMode::Manual);
+        assert_eq!(step.output_type_title(), Some("ReviewResult"));
+        assert_eq!(
+            step.prompt_catalog_id,
+            "workflow.plan_implement_review.review"
+        );
+    }
+
+    #[test]
+    fn git_step_contract_is_stable() {
+        let graph = workflow_graph();
+        let step = graph.step("git").unwrap();
+
+        assert_eq!(
+            step.description,
+            "Prepare the final patch and commit message"
+        );
+        assert_eq!(
+            step.required_artifacts,
+            ["implement", "checks", "review"].map(str::to_owned)
+        );
+        assert_eq!(step.harness_role, Some(HarnessRole::Git));
+        assert_eq!(step.mode, StepMode::Mutating);
+        assert!(step.timeout().is_zero());
+        assert_eq!(step.permission, PermissionPosture::WorkspaceWrite);
+        assert_eq!(step.automation, StepAutomationMode::Automatic);
+        assert_eq!(step.retries, Default::default());
+        assert_eq!(step.output_type_title(), Some("CommitMessage"));
+        assert_eq!(step.prompt_catalog_id, "workflow.plan_implement_review.git");
+        match &step.kind {
+            StepKind::Tool {
+                tool:
+                    ToolSpec::Git {
+                        checks_step,
+                        commands,
+                    },
+            } => {
+                assert_eq!(checks_step, CHECKS_STEP);
+                assert!(commands.is_empty());
+            }
+            other => panic!("git should be a git tool, got {other:?}"),
+        }
+    }
+}

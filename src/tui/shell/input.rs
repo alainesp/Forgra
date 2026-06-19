@@ -1,0 +1,2021 @@
+use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellShortcutContext {
+    Normal,
+    RunningTerminal,
+}
+
+fn dashboard_card_scope_for_view(view: MainView) -> Option<TaskDetailHitScope> {
+    match view {
+        MainView::Dashboard => Some(TaskDetailHitScope::Dashboard),
+        MainView::ArchivedTasks => Some(TaskDetailHitScope::ArchivedTasks),
+        MainView::Charts | MainView::Queue | MainView::Settings | MainView::Doctor => None,
+    }
+}
+
+impl TuiApp {
+    pub(in crate::tui) fn handle_key(
+        &mut self,
+        key: KeyEvent,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<bool> {
+        if self.pending_quit.is_some() {
+            return Ok(false);
+        }
+        self.error_message = None;
+        if self.handle_modal_dialog_notice_key(key) {
+            return Ok(false);
+        }
+        if let Some(visible_modal_dialog) = self.select_visible_modal_dialog() {
+            match visible_modal_dialog {
+                VisibleModalDialog::ProtectedUserQuestion | VisibleModalDialog::UserQuestion => {
+                    self.clear_transient_overlays();
+                    self.handle_user_question_key(key, app_tx, log_tx)?;
+                    self.sync_modal_dialog_reveal_override();
+                    return Ok(false);
+                }
+                VisibleModalDialog::Confirmation => {
+                    let should_quit = self.handle_confirmation_key(key, app_tx, log_tx)?;
+                    self.sync_modal_dialog_reveal_override();
+                    return Ok(should_quit);
+                }
+                VisibleModalDialog::StepFailure => {
+                    self.clear_transient_overlays();
+                    self.handle_step_failure_dialog_key(key);
+                    self.sync_modal_dialog_reveal_override();
+                    return Ok(false);
+                }
+                VisibleModalDialog::CompletionResult => {
+                    self.clear_transient_overlays();
+                    self.handle_completion_result_dialog_key(key);
+                    self.sync_modal_dialog_reveal_override();
+                    return Ok(false);
+                }
+                VisibleModalDialog::FeatureSuggestions => {
+                    self.clear_transient_overlays();
+                    self.handle_feature_suggestions_dialog_key(key, app_tx);
+                    self.sync_modal_dialog_reveal_override();
+                    return Ok(false);
+                }
+                VisibleModalDialog::AuditFindings => {
+                    self.clear_transient_overlays();
+                    self.handle_audit_findings_dialog_key(key, app_tx);
+                    self.sync_modal_dialog_reveal_override();
+                    return Ok(false);
+                }
+            }
+        }
+        if self.onboarding.is_some() {
+            self.clear_transient_overlays();
+            self.handle_onboarding_key(key, app_tx)?;
+            return Ok(false);
+        }
+        if self.task_label_editor.is_some() {
+            self.clear_transient_overlays();
+            self.handle_task_label_editor_key(key);
+            return Ok(false);
+        }
+        if self.command_palette.is_some() {
+            self.handle_command_palette_key(key, app_tx);
+            return Ok(false);
+        }
+        if self.interactive_picker.is_some() {
+            self.handle_interactive_picker_key(key, app_tx);
+            return Ok(false);
+        }
+        if self.branch_picker.is_some() {
+            self.handle_branch_picker_key(key, app_tx);
+            return Ok(false);
+        }
+        if self.handle_harness_limits_overlay_key(key) {
+            return Ok(false);
+        }
+        let shortcut_context = if self.active_terminal_tab_is_running() {
+            ShellShortcutContext::RunningTerminal
+        } else {
+            ShellShortcutContext::Normal
+        };
+        if self.handle_shell_shortcut_key(key, app_tx, shortcut_context) {
+            return Ok(false);
+        }
+        if shortcut_context == ShellShortcutContext::RunningTerminal {
+            if self.focus_pane == FocusPane::Composer && self.composer_visible() {
+                return self.handle_composer_key(key, app_tx, log_tx);
+            }
+            if self.focus_pane == FocusPane::Side && self.side_panel_visible {
+                self.handle_side_panel_key(key, app_tx);
+                return Ok(false);
+            }
+            if self.focus_pane == FocusPane::Main {
+                self.handle_active_tab_key(key, app_tx, log_tx)?;
+            }
+            return Ok(false);
+        }
+
+        if self.focus_pane == FocusPane::Composer && self.composer_visible() {
+            return self.handle_composer_key(key, app_tx, log_tx);
+        }
+
+        match key.code {
+            KeyCode::Char('q') => Ok(self.request_quit()),
+            KeyCode::Esc => {
+                if matches!(self.focus_pane, FocusPane::Side | FocusPane::Composer) {
+                    self.focus_pane = FocusPane::Main;
+                } else {
+                    self.handle_active_tab_key(key, app_tx, log_tx)?;
+                }
+                Ok(false)
+            }
+            _ => {
+                if self.focus_pane == FocusPane::Side && self.side_panel_visible {
+                    self.handle_side_panel_key(key, app_tx);
+                } else {
+                    self.handle_active_tab_key(key, app_tx, log_tx)?;
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    pub(in crate::tui) fn handle_paste(&mut self, text: &str) -> Result<()> {
+        if self.pending_quit.is_some() {
+            return Ok(());
+        }
+        self.error_message = None;
+        if let Some(visible_modal_dialog) = self.select_visible_modal_dialog() {
+            match visible_modal_dialog {
+                VisibleModalDialog::ProtectedUserQuestion | VisibleModalDialog::UserQuestion => {
+                    self.clear_transient_overlays();
+                    self.handle_user_question_paste(text);
+                    self.sync_modal_dialog_reveal_override();
+                    return Ok(());
+                }
+                VisibleModalDialog::Confirmation
+                | VisibleModalDialog::StepFailure
+                | VisibleModalDialog::CompletionResult
+                | VisibleModalDialog::FeatureSuggestions
+                | VisibleModalDialog::AuditFindings => {
+                    self.sync_modal_dialog_reveal_override();
+                    return Ok(());
+                }
+            }
+        }
+        if self.onboarding.is_some() {
+            self.clear_transient_overlays();
+            self.handle_onboarding_paste(text);
+            return Ok(());
+        }
+        if self.task_label_editor.is_some() {
+            self.clear_transient_overlays();
+            self.handle_task_label_editor_paste(text);
+            return Ok(());
+        }
+        if self.command_palette.is_some() {
+            self.handle_command_palette_paste(text);
+            return Ok(());
+        }
+        if self.interactive_picker.is_some() {
+            return Ok(());
+        }
+        self.handle_focused_surface_paste(text);
+        Ok(())
+    }
+
+    fn handle_focused_surface_paste(&mut self, text: &str) {
+        if self.focus_pane == FocusPane::Composer && self.composer_visible() {
+            self.handle_composer_paste(text);
+        } else if self.focus_pane == FocusPane::Main {
+            self.handle_active_tab_paste(text);
+        }
+    }
+
+    pub(in crate::tui) fn request_quit(&mut self) -> bool {
+        if !self.active_tasks.is_empty() {
+            self.composer.caret_epoch = Instant::now();
+            self.confirmation = Some((
+                self.active_task_quit_confirmation_message(),
+                ConfirmAction::QuitAfterAbortAllTasks,
+            ));
+            false
+        } else if self.live_process_count() > 0 {
+            self.composer.caret_epoch = Instant::now();
+            self.confirmation = Some((
+                "Kill all live terminal sessions and quit?".to_owned(),
+                ConfirmAction::QuitWithLiveTerminals,
+            ));
+            false
+        } else if self.live_interactive_count() > 0 || self.live_codex_session_count() > 0 {
+            self.composer.caret_epoch = Instant::now();
+            self.confirmation = Some((
+                "Kill all live interactive sessions and quit?".to_owned(),
+                ConfirmAction::QuitWithLiveInteractive,
+            ));
+            false
+        } else {
+            true
+        }
+    }
+
+    fn active_task_quit_confirmation_message(&self) -> String {
+        let live_session_description = self.live_quit_session_description();
+        if live_session_description.is_empty() {
+            return "Abort all active workflow tasks and quit? Metadata, logs, artifacts, patches, and worktrees will remain."
+                .to_owned();
+        }
+
+        format!(
+            "Abort all active workflow tasks, kill all live {live_session_description}, and quit? Metadata, logs, artifacts, patches, and worktrees will remain."
+        )
+    }
+
+    fn live_quit_session_description(&self) -> String {
+        let mut sessions = Vec::new();
+        if self.live_process_count() > 0 {
+            sessions.push("terminal");
+        }
+        if self.live_interactive_count() > 0 {
+            sessions.push("interactive");
+        }
+        if self.live_codex_session_count() > 0 {
+            sessions.push("Codex");
+        }
+
+        match sessions.as_slice() {
+            [] => String::new(),
+            [session] => format!("{session} sessions"),
+            [first, second] => format!("{first} and {second} sessions"),
+            _ => format!(
+                "{}, {}, and {} sessions",
+                sessions[0], sessions[1], sessions[2]
+            ),
+        }
+    }
+
+    fn handle_shell_shortcut_key(
+        &mut self,
+        key: KeyEvent,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        context: ShellShortcutContext,
+    ) -> bool {
+        let normal = context == ShellShortcutContext::Normal;
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            match key.code {
+                KeyCode::Char('\\') if normal => {
+                    self.split_active_pane_right();
+                    return true;
+                }
+                KeyCode::Char('-') if normal => {
+                    self.split_active_pane_down();
+                    return true;
+                }
+                KeyCode::Char('w' | 'W') => {
+                    self.close_active_pane();
+                    return true;
+                }
+                KeyCode::Left => {
+                    self.focus_neighbor_pane(PaneFocusDirection::Left);
+                    return true;
+                }
+                KeyCode::Right => {
+                    self.focus_neighbor_pane(PaneFocusDirection::Right);
+                    return true;
+                }
+                KeyCode::Up => {
+                    self.focus_neighbor_pane(PaneFocusDirection::Up);
+                    return true;
+                }
+                KeyCode::Down => {
+                    self.focus_neighbor_pane(PaneFocusDirection::Down);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if normal && is_ctrl_char(key, 'p') {
+            self.command_palette = Some(CommandPalette {
+                query: String::new(),
+                selected: 0,
+            });
+            return true;
+        }
+        if is_ctrl_char(key, 'i') {
+            if self.composer_visible() {
+                self.focus_pane = FocusPane::Composer;
+                self.composer.focus = ComposerFocus::Prompt;
+            }
+            return true;
+        }
+        if is_ctrl_char(key, 'w') {
+            self.close_active_tab();
+            return true;
+        }
+        if key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if key.modifiers.contains(KeyModifiers::SHIFT) {
+                self.switch_tab_previous();
+            } else {
+                self.switch_tab_next();
+            }
+            return true;
+        }
+        if key.code == KeyCode::BackTab && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.switch_tab_previous();
+            return true;
+        }
+        if is_ctrl_char(key, 'b') {
+            self.side_panel_auto_hidden = false;
+            self.side_panel_visible = !self.side_panel_visible;
+            if !self.side_panel_visible {
+                self.focus_pane = FocusPane::Main;
+            }
+            return true;
+        }
+        if is_ctrl_char(key, 'e') {
+            self.reveal_side_panel(SidePanel::Explorer);
+            return true;
+        }
+        if is_ctrl_char(key, 'g') {
+            self.reveal_side_panel(SidePanel::Git);
+            return true;
+        }
+        if key.code == KeyCode::F(6) {
+            if self.side_panel_visible {
+                self.focus_pane = match self.focus_pane {
+                    FocusPane::Side => FocusPane::Main,
+                    FocusPane::Main | FocusPane::Composer => FocusPane::Side,
+                };
+            }
+            return true;
+        }
+        if normal
+            && key.code == KeyCode::Char('r')
+            && key.modifiers.is_empty()
+            && self.refresh_key_allowed()
+        {
+            if self.active_core_view() == Some(MainView::Queue) {
+                self.refresh_queue();
+                self.status_message = Some("queue refreshed".to_owned());
+                return true;
+            }
+            self.reload_tui_config();
+            self.refresh_project_state();
+            self.start_model_catalog_refresh(app_tx);
+            self.status_message = Some("project state refreshed".to_owned());
+            return true;
+        }
+        false
+    }
+
+    fn active_terminal_tab_is_running(&self) -> bool {
+        matches!(
+            self.active_pane_tab().map(|tab| &tab.kind),
+            Some(MainTabKind::Interactive(tab)) if tab.is_running()
+        ) || matches!(
+            self.active_pane_tab().map(|tab| &tab.kind),
+            Some(MainTabKind::Process(tab)) if tab.is_running()
+        )
+    }
+
+    fn handle_modal_dialog_notice_key(&mut self, key: KeyEvent) -> bool {
+        if is_ctrl_char(key, 'd') && self.pending_modal_dialog_count() > 0 {
+            self.reveal_pending_modal_dialogs();
+            return true;
+        }
+        false
+    }
+
+    fn refresh_key_allowed(&self) -> bool {
+        self.focus_pane != FocusPane::Composer
+    }
+
+    pub(in crate::tui) fn reveal_side_panel(&mut self, panel: SidePanel) {
+        self.side_panel_auto_hidden = false;
+        self.side_panel_visible = true;
+        self.active_side_panel = panel;
+        self.focus_pane = FocusPane::Side;
+    }
+
+    fn scroll_tab_strip(&mut self, pane_id: u64, delta: isize) {
+        self.pane_tree.scroll_tab_strip(pane_id, delta);
+    }
+
+    fn handle_side_panel_key(&mut self, key: KeyEvent, app_tx: &mpsc::UnboundedSender<TuiMessage>) {
+        match self.active_side_panel {
+            SidePanel::Explorer => self.handle_explorer_key(key),
+            SidePanel::Git => self.handle_git_panel_key(key, app_tx),
+            SidePanel::Backlog => self.handle_backlog_key(key, app_tx),
+        }
+    }
+
+    fn handle_active_tab_key(
+        &mut self,
+        key: KeyEvent,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        _log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<()> {
+        let Some(tab_id) = self.active_pane_tab_id() else {
+            return Ok(());
+        };
+        let Some(index) = self.tab_index_by_id(tab_id) else {
+            return Ok(());
+        };
+        self.active_tab = index;
+        match self.tabs.get(index).map(|tab| &tab.kind) {
+            Some(MainTabKind::Core(view)) => self.handle_core_tab_key(*view, key, app_tx),
+            Some(MainTabKind::File(_)) => self.handle_file_tab_key(key),
+            Some(MainTabKind::BacklogDetail(_)) => self.handle_backlog_detail_tab_key(key),
+            Some(MainTabKind::GitDiff(_)) => self.handle_git_diff_tab_key(key),
+            Some(MainTabKind::Task(_) | MainTabKind::ActiveTask(_)) => {
+                self.handle_tabbed_task_details_key(key, app_tx)
+            }
+            Some(MainTabKind::Interactive(_)) => self.handle_interactive_tab_key(key),
+            Some(MainTabKind::CodexSession(_)) => self.handle_codex_session_tab_key(key),
+            Some(MainTabKind::Process(_)) => self.handle_process_tab_key(key),
+            None => {}
+        }
+        Ok(())
+    }
+
+    fn handle_active_tab_paste(&mut self, text: &str) {
+        let Some(tab_id) = self.active_pane_tab_id() else {
+            return;
+        };
+        let Some(index) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
+        self.active_tab = index;
+        match self.tabs.get(index).map(|tab| &tab.kind) {
+            Some(MainTabKind::Core(view)) => self.handle_core_tab_paste(*view, text),
+            Some(MainTabKind::Interactive(_)) => self.handle_interactive_tab_paste(text),
+            Some(MainTabKind::Process(_)) => self.handle_process_tab_paste(text),
+            Some(
+                MainTabKind::File(_)
+                | MainTabKind::BacklogDetail(_)
+                | MainTabKind::GitDiff(_)
+                | MainTabKind::Task(_)
+                | MainTabKind::ActiveTask(_)
+                | MainTabKind::CodexSession(_),
+            )
+            | None => {}
+        }
+    }
+
+    fn handle_core_tab_paste(&mut self, view: MainView, text: &str) {
+        match view {
+            MainView::Settings => self.handle_settings_paste(text),
+            MainView::Dashboard
+            | MainView::ArchivedTasks
+            | MainView::Charts
+            | MainView::Queue
+            | MainView::Doctor => {}
+        }
+    }
+
+    fn handle_core_tab_key(
+        &mut self,
+        view: MainView,
+        key: KeyEvent,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        if let Some(scope) = dashboard_card_scope_for_view(view) {
+            if is_ctrl_char(key, 'a') {
+                self.select_all_dashboard_card_text_for_scope(scope);
+                return;
+            }
+            if is_ctrl_char(key, 'c') {
+                self.copy_dashboard_card_text_selection_for_scope(scope);
+                return;
+            }
+        }
+        match (view, key.code) {
+            (MainView::Dashboard, KeyCode::Down) => self.move_dashboard_selection(1),
+            (MainView::Dashboard, KeyCode::Up) => self.move_dashboard_selection(-1),
+            (MainView::Dashboard, KeyCode::Right) => self.move_dashboard_selection_horizontal(1),
+            (MainView::Dashboard, KeyCode::Left) => self.move_dashboard_selection_horizontal(-1),
+            (MainView::Dashboard, KeyCode::Tab) => {
+                self.dashboard_focus = self.dashboard_focus.next();
+            }
+            (MainView::Dashboard, KeyCode::BackTab) => {
+                self.dashboard_focus = self.dashboard_focus.previous();
+            }
+            (MainView::Dashboard, KeyCode::Enter) => self.open_selected_dashboard_task(),
+            (MainView::Dashboard, KeyCode::Char('t')) => self.open_selected_dashboard_terminal(),
+            (MainView::Dashboard, KeyCode::Char('a')) => {
+                self.confirm_abort_selected_dashboard_task();
+            }
+            (MainView::Dashboard, KeyCode::Char('f')) => self.toggle_selected_dashboard_favorite(),
+            (MainView::Dashboard, KeyCode::Char('r')) => {
+                self.resume_selected_dashboard_task(app_tx)
+            }
+            (MainView::Dashboard, KeyCode::Char('p')) => self.confirm_apply_selected_run(),
+            (MainView::Dashboard, KeyCode::Char('o')) => {
+                self.open_queue_for_selected_dashboard_task()
+            }
+            (MainView::Dashboard, KeyCode::Char('c')) => self.confirm_cleanup_selected_run(),
+            (MainView::Dashboard, KeyCode::Char('d')) => self.open_core_tab(MainView::Doctor),
+            (MainView::ArchivedTasks, KeyCode::Down) => self.move_archived_tasks_selection(1),
+            (MainView::ArchivedTasks, KeyCode::Up) => self.move_archived_tasks_selection(-1),
+            (MainView::ArchivedTasks, KeyCode::Right) => {
+                self.move_archived_tasks_selection_horizontal(1)
+            }
+            (MainView::ArchivedTasks, KeyCode::Left) => {
+                self.move_archived_tasks_selection_horizontal(-1)
+            }
+            (MainView::ArchivedTasks, KeyCode::Enter) => self.open_selected_archived_task(),
+            (MainView::ArchivedTasks, KeyCode::Char('t')) => self.open_selected_archived_terminal(),
+            (MainView::ArchivedTasks, KeyCode::Char('f')) => {
+                self.toggle_selected_archived_task_favorite()
+            }
+            (MainView::ArchivedTasks, KeyCode::Char('r')) => {
+                self.resume_selected_archived_task(app_tx)
+            }
+            (MainView::ArchivedTasks, KeyCode::Char('p')) => {
+                self.confirm_apply_selected_archived_task()
+            }
+            (MainView::ArchivedTasks, KeyCode::Char('o')) => {
+                self.open_queue_for_selected_archived_task()
+            }
+            (MainView::ArchivedTasks, KeyCode::Char('c')) => {
+                self.confirm_cleanup_selected_archived_task()
+            }
+            (MainView::Charts, _) => self.handle_charts_key(key),
+            (MainView::Queue, KeyCode::Down) => self.move_queue_selection(1),
+            (MainView::Queue, KeyCode::Up) => self.move_queue_selection(-1),
+            (MainView::Queue, KeyCode::Char('r')) => {
+                self.refresh_queue();
+                self.status_message = Some("queue refreshed".to_owned());
+            }
+            (MainView::Queue, KeyCode::Enter) | (MainView::Queue, KeyCode::Char('t')) => {
+                self.retry_selected_queue_item(app_tx)
+            }
+            (MainView::Queue, KeyCode::Char('y')) => {
+                self.confirm_selected_queue_item();
+                self.start_queue_worker_if_needed(app_tx);
+            }
+            (MainView::Queue, KeyCode::Char('c')) => self.cancel_selected_queue_item(),
+            (MainView::Settings, _) => self.handle_settings_key_with_tx(key, app_tx),
+            _ => {}
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn handle_mouse_event(&mut self, mouse: MouseEvent) {
+        let (app_tx, _) = mpsc::unbounded_channel();
+        let (log_tx, _) = mpsc::unbounded_channel();
+        let _ = self.handle_mouse_event_with_channels(mouse, &app_tx, &log_tx);
+    }
+
+    pub(in crate::tui) fn handle_mouse_event_with_channels(
+        &mut self,
+        mouse: MouseEvent,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<bool> {
+        if self.pending_quit.is_some() {
+            return Ok(false);
+        }
+        if self
+            .pending_user_question_dialog()
+            .is_some_and(|question| self.user_question_submission_pending_for(&question.key))
+        {
+            return Ok(false);
+        }
+        if self.onboarding.is_some() {
+            let over_body = self
+                .layout
+                .onboarding_body_hit
+                .is_some_and(|hit| point_in_rect(mouse.column, mouse.row, hit.body_area));
+            match mouse.kind {
+                MouseEventKind::ScrollDown if over_body => {
+                    self.scroll_onboarding_body_by_mouse(1);
+                }
+                MouseEventKind::ScrollUp if over_body => {
+                    self.scroll_onboarding_body_by_mouse(-1);
+                }
+                _ => {}
+            }
+            return Ok(false);
+        }
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.error_message = None;
+                self.handle_mouse_down(mouse.column, mouse.row, app_tx, log_tx)
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let was_resizing =
+                    self.mouse.resizing_side_panel || self.mouse.resizing_git_history;
+                self.handle_pending_dashboard_card_click(mouse.column, mouse.row, app_tx, log_tx)?;
+                self.finish_dialog_body_selection_drag();
+                self.finish_dashboard_card_text_selection_drag();
+                self.finish_codex_session_transcript_selection_drag();
+                self.finish_composer_selection_drag();
+                self.mouse.dragging_tab_id = None;
+                self.mouse.resizing_side_panel = false;
+                self.mouse.resizing_git_history = false;
+                if was_resizing {
+                    self.persist_tui_state();
+                }
+                Ok(false)
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                self.handle_mouse_drag(mouse.column, mouse.row);
+                Ok(false)
+            }
+            MouseEventKind::ScrollDown => {
+                self.handle_mouse_wheel(mouse.column, mouse.row, 1);
+                Ok(false)
+            }
+            MouseEventKind::ScrollUp => {
+                self.handle_mouse_wheel(mouse.column, mouse.row, -1);
+                Ok(false)
+            }
+            MouseEventKind::ScrollRight => {
+                if self
+                    .layout
+                    .composer_workflow_preview_area
+                    .is_some_and(|area| point_in_rect(mouse.column, mouse.row, area))
+                {
+                    self.scroll_composer_workflow_preview(1);
+                } else if let Some(pane) = self.pane_tab_strip_at(mouse.column, mouse.row) {
+                    self.scroll_tab_strip(pane.id, 1);
+                }
+                Ok(false)
+            }
+            MouseEventKind::ScrollLeft => {
+                if self
+                    .layout
+                    .composer_workflow_preview_area
+                    .is_some_and(|area| point_in_rect(mouse.column, mouse.row, area))
+                {
+                    self.scroll_composer_workflow_preview(-1);
+                } else if let Some(pane) = self.pane_tab_strip_at(mouse.column, mouse.row) {
+                    self.scroll_tab_strip(pane.id, -1);
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn handle_mouse_down(
+        &mut self,
+        column: u16,
+        row: u16,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<bool> {
+        if self.pending_quit.is_some() {
+            return Ok(false);
+        }
+        if self
+            .layout
+            .composer_dialog_notice_hit
+            .is_some_and(|area| point_in_rect(column, row, area))
+        {
+            self.reveal_pending_modal_dialogs();
+            return Ok(false);
+        }
+        if let Some(should_quit) =
+            self.handle_visible_modal_mouse_down(column, row, app_tx, log_tx)?
+        {
+            return Ok(should_quit);
+        }
+        self.clear_codex_session_transcript_selection_on_outside_mouse_down(column, row);
+        self.clear_dashboard_card_text_selection_on_outside_mouse_down(column, row);
+
+        if self.branch_picker.is_some() {
+            self.handle_branch_picker_mouse_down(column, row, app_tx);
+            return Ok(false);
+        }
+
+        if self.handle_footer_field_mouse_down(column, row) {
+            return Ok(false);
+        }
+
+        match self.handle_popover_mouse_down(column, row, app_tx) {
+            PopoverMouseResult::Consumed => return Ok(false),
+            PopoverMouseResult::Dismissed | PopoverMouseResult::None => {}
+        }
+
+        if self.handle_composer_control_mouse_down(column, row) {
+            return Ok(false);
+        }
+
+        if self.handle_resize_mouse_down(column, row) {
+            return Ok(false);
+        }
+
+        if self.handle_activity_rail_mouse_down(column, row) {
+            return Ok(false);
+        }
+
+        if self.handle_tab_strip_mouse_down(column, row) {
+            return Ok(false);
+        }
+
+        if self.handle_side_panel_mouse_down(column, row, app_tx) {
+            return Ok(false);
+        }
+
+        self.handle_main_content_mouse_down(column, row, app_tx, log_tx)
+    }
+
+    fn clear_dashboard_card_text_selection_on_outside_mouse_down(&mut self, column: u16, row: u16) {
+        let Some(selection) = self.dashboard_card_text_selection.as_ref() else {
+            self.mouse.pending_dashboard_card_click = None;
+            return;
+        };
+        let target = selection.target;
+        let plain_selected_card_hit = self.main_content_hit_at(column, row).is_some_and(|hit| {
+            matches!(
+                hit.kind,
+                MainContentHitKind::DashboardCard(selection)
+                    if hit.pane_id == target.pane_id
+                        && hit.tab_id == target.tab_id
+                        && hit.scope == target.scope
+                        && selection == target.selection
+            )
+        });
+        let inside_selected_body = plain_selected_card_hit
+            && self
+                .dashboard_card_text_body_hit_at(column, row)
+                .is_some_and(|hit| hit.target == target);
+        if !inside_selected_body {
+            self.dashboard_card_text_selection = None;
+            self.mouse.pending_dashboard_card_click = None;
+        }
+    }
+
+    fn handle_pending_dashboard_card_click(
+        &mut self,
+        column: u16,
+        row: u16,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<()> {
+        let Some(target) = self.mouse.pending_dashboard_card_click else {
+            return Ok(());
+        };
+        let Some(hit) = self.main_content_hit_at(column, row) else {
+            self.mouse.pending_dashboard_card_click = None;
+            return Ok(());
+        };
+        let same_plain_card = matches!(
+            hit.kind,
+            MainContentHitKind::DashboardCard(selection)
+                if hit.pane_id == target.pane_id
+                    && hit.tab_id == target.tab_id
+                    && hit.scope == target.scope
+                    && selection == target.selection
+        );
+        if same_plain_card {
+            self.handle_main_content_click(hit, app_tx, log_tx)?;
+        }
+        self.mouse.pending_dashboard_card_click = None;
+        Ok(())
+    }
+
+    fn handle_visible_modal_mouse_down(
+        &mut self,
+        column: u16,
+        row: u16,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<Option<bool>> {
+        let Some(visible_modal_dialog) = self.select_visible_modal_dialog() else {
+            return Ok(None);
+        };
+        match visible_modal_dialog {
+            VisibleModalDialog::ProtectedUserQuestion | VisibleModalDialog::UserQuestion => {
+                self.clear_transient_overlays();
+                if self.handle_review_card_mouse_down(column, row) {
+                    self.sync_modal_dialog_reveal_override();
+                    return Ok(Some(false));
+                }
+                if self.handle_dialog_body_selection_mouse_down(column, row) {
+                    self.sync_modal_dialog_reveal_override();
+                    return Ok(Some(false));
+                }
+                if self.handle_approval_button_mouse_down(column, row, app_tx, log_tx)?
+                    || self.handle_user_question_option_mouse_down(column, row, app_tx, log_tx)?
+                {
+                    self.sync_modal_dialog_reveal_override();
+                    return Ok(Some(false));
+                }
+                self.sync_modal_dialog_reveal_override();
+                Ok(Some(false))
+            }
+            VisibleModalDialog::Confirmation => {
+                let should_quit =
+                    self.handle_confirmation_mouse_down(column, row, app_tx, log_tx)?;
+                self.sync_modal_dialog_reveal_override();
+                Ok(Some(should_quit))
+            }
+            VisibleModalDialog::StepFailure => {
+                self.clear_transient_overlays();
+                if self.handle_dialog_body_selection_mouse_down(column, row) {
+                    self.sync_modal_dialog_reveal_override();
+                    return Ok(Some(false));
+                }
+                self.handle_step_failure_dialog_mouse_down(column, row);
+                self.sync_modal_dialog_reveal_override();
+                Ok(Some(false))
+            }
+            VisibleModalDialog::CompletionResult => {
+                self.clear_transient_overlays();
+                if self.handle_dialog_body_selection_mouse_down(column, row) {
+                    self.sync_modal_dialog_reveal_override();
+                    return Ok(Some(false));
+                }
+                self.handle_completion_result_dialog_mouse_down(column, row);
+                self.sync_modal_dialog_reveal_override();
+                Ok(Some(false))
+            }
+            VisibleModalDialog::FeatureSuggestions => {
+                self.clear_transient_overlays();
+                self.handle_feature_suggestions_dialog_mouse_down(column, row, app_tx);
+                self.sync_modal_dialog_reveal_override();
+                Ok(Some(false))
+            }
+            VisibleModalDialog::AuditFindings => {
+                self.clear_transient_overlays();
+                self.handle_audit_findings_dialog_mouse_down(column, row, app_tx);
+                self.sync_modal_dialog_reveal_override();
+                Ok(Some(false))
+            }
+        }
+    }
+
+    fn handle_footer_field_mouse_down(&mut self, column: u16, row: u16) -> bool {
+        if self.active_codex_session_has_pending_request() {
+            self.harness_limits_overlay = None;
+        } else if let Some(hit) = self.footer_field_hit_at(column, row)
+            && hit.field == FooterField::HarnessLimits
+        {
+            self.clear_transient_overlays();
+            self.harness_limits_overlay = Some(HarnessLimitsOverlay {
+                anchor: hit.area,
+                area: None,
+                scroll: 0,
+                viewport_rows: 0,
+                max_scroll: 0,
+            });
+            return true;
+        } else if let Some(hit) = self.footer_field_hit_at(column, row)
+            && hit.field == FooterField::GitBranch
+        {
+            self.open_branch_picker(hit.area);
+            return true;
+        } else if let Some(hit) = self.footer_field_hit_at(column, row)
+            && hit.field == FooterField::Worktrees
+        {
+            self.worktree_prune_confirmation_anchor = Some(hit.area);
+            self.confirm_prune_idle_worktrees();
+            return true;
+        }
+        if let Some(overlay) = self.harness_limits_overlay {
+            if overlay
+                .area
+                .is_some_and(|area| point_in_rect(column, row, area))
+            {
+                return true;
+            }
+            self.harness_limits_overlay = None;
+            return true;
+        }
+        false
+    }
+
+    fn handle_harness_limits_overlay_key(&mut self, key: KeyEvent) -> bool {
+        let Some(overlay) = self.harness_limits_overlay.as_mut() else {
+            return false;
+        };
+        match key.code {
+            KeyCode::Esc => self.harness_limits_overlay = None,
+            KeyCode::Up => overlay.scroll = overlay.scroll.saturating_sub(1),
+            KeyCode::Down => {
+                overlay.scroll = overlay.scroll.saturating_add(1).min(overlay.max_scroll);
+            }
+            KeyCode::PageUp => {
+                overlay.scroll = overlay.scroll.saturating_sub(overlay.viewport_rows.max(1));
+            }
+            KeyCode::PageDown => {
+                overlay.scroll = overlay
+                    .scroll
+                    .saturating_add(overlay.viewport_rows.max(1))
+                    .min(overlay.max_scroll);
+            }
+            KeyCode::Home => overlay.scroll = 0,
+            KeyCode::End => overlay.scroll = overlay.max_scroll,
+            _ => return false,
+        }
+        true
+    }
+
+    fn scroll_harness_limits_overlay_by_rows(&mut self, delta: isize) {
+        let Some(overlay) = self.harness_limits_overlay.as_mut() else {
+            return;
+        };
+        if delta < 0 {
+            overlay.scroll = overlay.scroll.saturating_sub(delta.unsigned_abs());
+        } else {
+            overlay.scroll = overlay
+                .scroll
+                .saturating_add(usize::try_from(delta).unwrap_or(usize::MAX))
+                .min(overlay.max_scroll);
+        }
+    }
+
+    fn handle_composer_control_mouse_down(&mut self, column: u16, row: u16) -> bool {
+        if let Some(hit) = self.codex_composer_control_hit_at(column, row) {
+            self.activate_tab_by_id(hit.tab_id);
+            if hit.enabled {
+                self.stop_codex_session_turn(hit.tab_id);
+            }
+            return true;
+        }
+
+        if point_in_area(self.layout.composer, column, row) {
+            self.handle_composer_mouse_down(column, row);
+            return true;
+        }
+        self.composer.clear_selection();
+        false
+    }
+
+    fn handle_resize_mouse_down(&mut self, column: u16, row: u16) -> bool {
+        if self.layout.side_splitter_x == Some(column) {
+            self.mouse.resizing_side_panel = true;
+            return true;
+        }
+        if self.active_side_panel == SidePanel::Git
+            && point_in_area(self.layout.side_panel, column, row)
+            && self.layout.git_history_splitter_y == Some(row)
+        {
+            self.mouse.resizing_git_history = true;
+            return true;
+        }
+        false
+    }
+
+    fn handle_activity_rail_mouse_down(&mut self, column: u16, row: u16) -> bool {
+        if point_in_area(self.layout.activity_rail, column, row) {
+            if let Some(hit) = self
+                .layout
+                .activity_rail_hits
+                .iter()
+                .find(|hit| hit.y == row)
+                .cloned()
+            {
+                self.activate_activity_rail_item(hit.item);
+            }
+            return true;
+        }
+        false
+    }
+
+    pub(in crate::tui) fn handle_tab_strip_mouse_down(&mut self, column: u16, row: u16) -> bool {
+        if let Some(pane) = self.pane_tab_strip_at(column, row) {
+            if let Some(hit) = self.tab_hit_at(column, row) {
+                if column == hit.close_x {
+                    self.close_tab_by_id(hit.id);
+                    return true;
+                }
+                self.activate_tab_by_id(hit.id);
+                self.mouse.dragging_tab_id = Some(hit.id);
+            } else {
+                self.focus_pane(pane.id);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn handle_side_panel_mouse_down(
+        &mut self,
+        column: u16,
+        row: u16,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> bool {
+        if point_in_area(self.layout.side_panel, column, row) {
+            self.focus_pane = FocusPane::Side;
+            match self.active_side_panel {
+                SidePanel::Explorer => self.handle_explorer_row_click(row),
+                SidePanel::Backlog => {
+                    if let Some(hit) = self.backlog_action_hit_at(column, row) {
+                        self.run_backlog_action_hit(hit, app_tx);
+                    } else {
+                        self.handle_backlog_row_click(row);
+                    }
+                }
+                SidePanel::Git => {
+                    if let Some(hit) = self.git_action_hit_at(column, row) {
+                        self.run_git_action_hit(hit, app_tx);
+                    } else if self
+                        .layout
+                        .git_history_row_hits
+                        .iter()
+                        .any(|hit| hit.y == row)
+                    {
+                        self.handle_git_history_row_click(row);
+                    } else {
+                        self.handle_git_row_click(row);
+                    }
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn handle_main_content_mouse_down(
+        &mut self,
+        column: u16,
+        row: u16,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<bool> {
+        if point_in_area(self.layout.main_content, column, row) {
+            if let Some(hit) = self.git_diff_control_hit_at(column, row) {
+                self.activate_tab_by_id(hit.tab_id);
+                if hit.enabled {
+                    match hit.action {
+                        GitDiffControlAction::LayoutAuto => {
+                            self.set_git_diff_tab_layout(hit.tab_id, GitDiffLayoutMode::Auto)
+                        }
+                        GitDiffControlAction::LayoutSplit => {
+                            self.set_git_diff_tab_layout(hit.tab_id, GitDiffLayoutMode::Split)
+                        }
+                        GitDiffControlAction::LayoutUnified => {
+                            self.set_git_diff_tab_layout(hit.tab_id, GitDiffLayoutMode::Unified)
+                        }
+                        GitDiffControlAction::ToggleCollapse => {
+                            self.toggle_git_diff_tab_collapse(hit.tab_id)
+                        }
+                        GitDiffControlAction::PreviousHunk => {
+                            self.navigate_git_diff_tab_hunk(hit.tab_id, -1)
+                        }
+                        GitDiffControlAction::NextHunk => {
+                            self.navigate_git_diff_tab_hunk(hit.tab_id, 1)
+                        }
+                    }
+                }
+                return Ok(false);
+            }
+            if let Some(hit) = self.git_diff_fold_hit_at(column, row) {
+                self.activate_tab_by_id(hit.tab_id);
+                self.reveal_git_diff_tab_fold(hit.tab_id, hit.display_index, hit.direction);
+                return Ok(false);
+            }
+            if let Some(hit) = self.git_diff_rail_marker_hit_at(column, row) {
+                self.activate_tab_by_id(hit.tab_id);
+                self.jump_git_diff_tab_to_hunk(hit.tab_id, hit.hunk_index);
+                return Ok(false);
+            }
+            if let Some(hit) = self.git_diff_row_hit_at(column, row) {
+                self.activate_tab_by_id(hit.tab_id);
+                self.select_git_diff_tab_row(hit.tab_id, hit.display_index);
+                return Ok(false);
+            }
+            if let Some(hit) = self.git_diff_rail_hit_at(column, row) {
+                self.activate_tab_by_id(hit.tab_id);
+                self.scroll_git_diff_tab_to_rail_position(hit.tab_id, row, hit.area);
+                return Ok(false);
+            }
+            if self.handle_codex_session_transcript_mouse_down(column, row) {
+                return Ok(false);
+            }
+            if let Some(hit) = self.task_output_action_hit_at(column, row) {
+                self.activate_tab_by_id(hit.tab_id);
+                if hit.enabled {
+                    match hit.action {
+                        TaskOutputAction::OpenArtifactsFolder => {
+                            self.open_task_artifacts_folder(hit.tab_id)
+                        }
+                        TaskOutputAction::CopySelectedArtifactFile => {
+                            self.copy_selected_artifact_file(hit.tab_id)
+                        }
+                    }
+                }
+                return Ok(false);
+            }
+            if let Some(hit) = self.prompt_hit_at(column, row) {
+                self.handle_prompt_mouse_down(hit, column, row);
+                return Ok(false);
+            }
+            if let Some(hit) = self.main_content_hit_at(column, row) {
+                if matches!(hit.kind, MainContentHitKind::DashboardCard(_)) {
+                    self.activate_tab_by_id(hit.tab_id);
+                    self.handle_dashboard_card_text_mouse_down(&hit, column, row);
+                    return Ok(false);
+                }
+                self.handle_main_content_click(hit, app_tx, log_tx)?;
+                return Ok(false);
+            }
+            if let Some(pane) = self.pane_hit_at(column, row) {
+                self.focus_pane(pane.id);
+            } else {
+                self.focus_pane = FocusPane::Main;
+            }
+        }
+        Ok(false)
+    }
+
+    fn activate_activity_rail_item(&mut self, item: ActivityRailItem) {
+        if let Some(panel) = item.side_panel() {
+            if self.side_panel_visible && self.active_side_panel == panel {
+                self.side_panel_auto_hidden = false;
+                self.side_panel_visible = false;
+                self.focus_pane = FocusPane::Main;
+            } else {
+                self.reveal_side_panel(panel);
+            }
+        } else if let Some(view) = item.main_view() {
+            self.open_core_tab(view);
+        }
+    }
+
+    fn handle_mouse_drag(&mut self, column: u16, row: u16) {
+        if self.handle_dialog_body_selection_mouse_drag(column, row) {
+            return;
+        }
+        if self.handle_dashboard_card_text_mouse_drag(column, row) {
+            return;
+        }
+        if self.handle_codex_session_transcript_mouse_drag(column, row) {
+            return;
+        }
+        if self.handle_composer_mouse_drag(column, row) {
+            return;
+        }
+        if self.mouse.resizing_side_panel {
+            let width = self
+                .layout
+                .side_panel
+                .map_or(column.saturating_sub(ACTIVITY_RAIL_WIDTH), |area| {
+                    column.saturating_sub(area.x)
+                });
+            self.side_panel_width = sanitize_side_panel_width(Some(width));
+            return;
+        }
+        if self.mouse.resizing_git_history {
+            self.resize_git_history_splitter(row);
+            return;
+        }
+        let Some(dragged_id) = self.mouse.dragging_tab_id else {
+            return;
+        };
+        let Some(pane) = self.pane_tab_strip_at(column, row) else {
+            return;
+        };
+        if let Some(hit) = self.tab_hit_at(column, row) {
+            self.move_tab_to_pane(dragged_id, hit.pane_id, Some(hit.index));
+        } else {
+            self.move_tab_to_pane(dragged_id, pane.id, None);
+        }
+    }
+
+    fn handle_mouse_wheel(&mut self, column: u16, row: u16, delta: isize) {
+        if let Some(visible_modal_dialog) = self.select_visible_modal_dialog() {
+            match visible_modal_dialog {
+                VisibleModalDialog::ProtectedUserQuestion | VisibleModalDialog::UserQuestion => {
+                    if self.approval_body_hit_at(column, row).is_some() {
+                        self.scroll_approval_body_by_mouse(delta);
+                        return;
+                    }
+                    if self.approval_dialog_hit_at(column, row).is_some() {
+                        return;
+                    }
+                }
+                VisibleModalDialog::StepFailure => {
+                    self.clear_transient_overlays();
+                    if self.scroll_step_failure_dialog_by_mouse(column, row, delta) {
+                        return;
+                    }
+                }
+                VisibleModalDialog::CompletionResult => {
+                    self.clear_transient_overlays();
+                    if self.scroll_completion_result_dialog_by_mouse(column, row, delta) {
+                        return;
+                    }
+                }
+                VisibleModalDialog::FeatureSuggestions => {
+                    self.clear_transient_overlays();
+                    if self.scroll_feature_suggestions_dialog_by_mouse(column, row, delta) {
+                        return;
+                    }
+                }
+                VisibleModalDialog::AuditFindings => {
+                    self.clear_transient_overlays();
+                    if self.scroll_audit_findings_dialog_by_mouse(column, row, delta) {
+                        return;
+                    }
+                }
+                VisibleModalDialog::Confirmation => {}
+            }
+        }
+        if self.harness_limits_overlay.is_some_and(|overlay| {
+            overlay
+                .area
+                .is_some_and(|area| point_in_rect(column, row, area))
+        }) {
+            self.scroll_harness_limits_overlay_by_rows(delta.saturating_mul(3));
+            return;
+        }
+        if self.handle_branch_picker_scroll(delta) {
+            return;
+        }
+        if let Some(pane) = self.pane_tab_strip_at(column, row) {
+            self.scroll_tab_strip(pane.id, delta);
+            return;
+        }
+        if self
+            .layout
+            .composer_workflow_preview_area
+            .is_some_and(|area| point_in_rect(column, row, area))
+        {
+            self.scroll_composer_workflow_preview(delta);
+            return;
+        }
+        if let Some(hit) = self.prompt_hit_at(column, row)
+            && self.handle_prompt_mouse_wheel(hit, delta)
+        {
+            return;
+        }
+        if point_in_area(self.layout.side_panel, column, row) {
+            match self.active_side_panel {
+                SidePanel::Explorer => {
+                    if delta > 0 {
+                        self.explorer.select_next();
+                    } else {
+                        self.explorer.select_previous();
+                    }
+                }
+                SidePanel::Git => {
+                    if self
+                        .layout
+                        .git_history_row_hits
+                        .iter()
+                        .any(|hit| hit.y == row)
+                    {
+                        self.git_panel_focus = GitPanelFocus::History;
+                        self.move_git_history_selection(delta);
+                    } else {
+                        self.git_panel_focus = GitPanelFocus::Status;
+                        let count = git_panel_row_count(&self.git_status);
+                        self.git_selected_line = move_index(self.git_selected_line, count, delta);
+                    }
+                }
+                SidePanel::Backlog => self.move_backlog_selection(delta),
+            }
+            return;
+        }
+        if point_in_area(self.layout.main_content, column, row)
+            && let Some(pane) = self.pane_hit_at(column, row)
+            && let Some(tab_id) = pane.tab_id
+        {
+            if self
+                .task_artifact_preview_area_for_tab(tab_id)
+                .is_some_and(|area| point_in_rect(column, row, area))
+            {
+                if self.task_selected_output_is_transcript(tab_id) {
+                    self.scroll_task_transcript_by_id(tab_id, delta, 3);
+                } else {
+                    self.scroll_task_output_content_by_id(tab_id, delta, 3);
+                }
+                return;
+            }
+            self.scroll_tab_by_id(tab_id, delta);
+        }
+    }
+
+    fn tab_hit_at(&self, column: u16, row: u16) -> Option<TabHit> {
+        self.layout
+            .tab_hits
+            .iter()
+            .find(|hit| {
+                column >= hit.x_start
+                    && column <= hit.x_end
+                    && self.layout.pane_hits.iter().any(|pane| {
+                        pane.id == hit.pane_id && point_in_rect(column, row, pane.tab_strip)
+                    })
+            })
+            .cloned()
+    }
+
+    fn pane_tab_strip_at(&self, column: u16, row: u16) -> Option<PaneHit> {
+        self.layout
+            .pane_hits
+            .iter()
+            .find(|pane| point_in_rect(column, row, pane.tab_strip))
+            .cloned()
+    }
+
+    fn pane_hit_at(&self, column: u16, row: u16) -> Option<PaneHit> {
+        self.layout
+            .pane_hits
+            .iter()
+            .find(|pane| {
+                point_in_rect(column, row, pane.content) || point_in_rect(column, row, pane.area)
+            })
+            .cloned()
+    }
+
+    fn git_diff_control_hit_at(&self, column: u16, row: u16) -> Option<GitDiffControlHit> {
+        self.layout
+            .git_diff_control_hits
+            .iter()
+            .find(|hit| hit.y == row && column >= hit.x_start && column <= hit.x_end)
+            .cloned()
+    }
+
+    fn git_diff_fold_hit_at(&self, column: u16, row: u16) -> Option<GitDiffFoldHit> {
+        self.layout
+            .git_diff_fold_hits
+            .iter()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .copied()
+    }
+
+    fn git_diff_row_hit_at(&self, column: u16, row: u16) -> Option<GitDiffRowHit> {
+        self.layout
+            .git_diff_row_hits
+            .iter()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .copied()
+    }
+
+    fn git_action_hit_at(&self, column: u16, row: u16) -> Option<GitActionHit> {
+        self.layout
+            .git_action_hits
+            .iter()
+            .find(|hit| hit.y == row && column >= hit.x_start && column <= hit.x_end)
+            .copied()
+    }
+
+    fn task_output_action_hit_at(&self, column: u16, row: u16) -> Option<TaskOutputActionHit> {
+        self.layout
+            .task_output_action_hits
+            .iter()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .copied()
+    }
+
+    fn git_diff_rail_marker_hit_at(&self, column: u16, row: u16) -> Option<GitDiffRailMarkerHit> {
+        self.layout
+            .git_diff_rail_marker_hits
+            .iter()
+            .find(|hit| column == hit.x && row >= hit.y_start && row < hit.y_end)
+            .cloned()
+    }
+
+    fn git_diff_rail_hit_at(&self, column: u16, row: u16) -> Option<GitDiffRailHit> {
+        self.layout
+            .git_diff_rail_hits
+            .iter()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .cloned()
+    }
+
+    fn main_content_hit_at(&self, column: u16, row: u16) -> Option<MainContentHit> {
+        self.layout
+            .main_content_hits
+            .iter()
+            .rev()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .cloned()
+    }
+
+    fn prompt_hit_at(&self, column: u16, row: u16) -> Option<PromptHit> {
+        self.layout
+            .prompt_hits
+            .iter()
+            .rev()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .copied()
+    }
+
+    fn popover_hit_at(&self, column: u16, row: u16) -> Option<PopoverHit> {
+        self.layout
+            .popover_hits
+            .iter()
+            .rev()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .cloned()
+    }
+
+    fn footer_field_hit_at(&self, column: u16, row: u16) -> Option<FooterFieldHit> {
+        self.layout
+            .footer_field_hits
+            .iter()
+            .rev()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .copied()
+    }
+
+    fn codex_composer_control_hit_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<CodexComposerControlHit> {
+        self.layout
+            .codex_composer_control_hits
+            .iter()
+            .rev()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .copied()
+    }
+
+    pub(in crate::tui) fn confirmation_button_hit_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<ConfirmationButtonHit> {
+        self.layout
+            .confirmation_button_hits
+            .iter()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .copied()
+    }
+
+    pub(in crate::tui) fn approval_button_hit_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<ApprovalButtonHit> {
+        self.layout
+            .approval_button_hits
+            .iter()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .copied()
+    }
+
+    pub(in crate::tui) fn approval_body_hit_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<ApprovalBodyHit> {
+        self.layout
+            .approval_body_hit
+            .as_ref()
+            .filter(|hit| point_in_rect(column, row, hit.body_area))
+            .cloned()
+    }
+
+    fn approval_dialog_hit_at(&self, column: u16, row: u16) -> Option<ApprovalBodyHit> {
+        self.layout
+            .approval_body_hit
+            .as_ref()
+            .filter(|hit| point_in_rect(column, row, hit.dialog_area))
+            .cloned()
+    }
+
+    pub(in crate::tui) fn user_question_option_hit_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<UserQuestionOptionHit> {
+        self.layout
+            .user_question_option_hits
+            .iter()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .cloned()
+    }
+
+    fn handle_popover_mouse_down(
+        &mut self,
+        column: u16,
+        row: u16,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> PopoverMouseResult {
+        let Some(hit) = self.popover_hit_at(column, row) else {
+            if self.dismiss_picker_popovers() {
+                return PopoverMouseResult::Dismissed;
+            }
+            return PopoverMouseResult::None;
+        };
+        match hit.kind {
+            PopoverHitKind::CommandPaletteEntry(index) => {
+                if let Some(palette) = self.command_palette.clone() {
+                    let entries = self.palette_entries(&palette.query);
+                    if let Some(entry) = entries.get(index).cloned() {
+                        if let Some(palette) = self.command_palette.as_mut() {
+                            palette.selected = index;
+                        }
+                        self.execute_palette_entry(entry, app_tx);
+                    }
+                }
+            }
+            PopoverHitKind::InteractivePickerEntry(index) => {
+                self.commit_interactive_picker_entry(index, app_tx);
+            }
+            PopoverHitKind::SettingsHarnessEntry(index) => {
+                self.settings.popover = Some(SettingsPopover::Harness { selected: index });
+                self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
+            PopoverHitKind::SettingsModelEntry(index) => {
+                if let Some(SettingsPopover::Model { value, .. }) = self.settings.popover.clone() {
+                    self.settings.popover = Some(SettingsPopover::Model {
+                        value,
+                        selected_entry: Some(index),
+                    });
+                    self.handle_settings_popover_key(KeyEvent::new(
+                        KeyCode::Enter,
+                        KeyModifiers::NONE,
+                    ));
+                }
+            }
+            PopoverHitKind::SettingsEffortEntry(index) => {
+                if let Some(SettingsPopover::Effort { value, .. }) = self.settings.popover.clone() {
+                    self.settings.popover = Some(SettingsPopover::Effort {
+                        value,
+                        selected_entry: Some(index),
+                    });
+                    self.handle_settings_popover_key(KeyEvent::new(
+                        KeyCode::Enter,
+                        KeyModifiers::NONE,
+                    ));
+                }
+            }
+            PopoverHitKind::SettingsApprovalEntry(index) => {
+                self.settings.popover = Some(SettingsPopover::Approval { selected: index });
+                self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
+            PopoverHitKind::ChartsPickerEntry(index) => {
+                self.toggle_chart_picker_row(index);
+            }
+            PopoverHitKind::ComposerModeEntry(index) => {
+                self.composer.popover = Some(ComposerPopover::Mode { selected: index });
+                self.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
+            PopoverHitKind::ComposerTargetEntry(index) => {
+                self.composer.popover = Some(ComposerPopover::Target { selected: index });
+                self.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
+            PopoverHitKind::ComposerPresetEntry(index) => {
+                self.composer.popover = Some(ComposerPopover::Preset { selected: index });
+                self.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
+            PopoverHitKind::ComposerModelPreset(index) => {
+                if let Some(ComposerPopover::Model { value, .. }) = self.composer.popover.clone() {
+                    self.composer.popover = Some(ComposerPopover::Model {
+                        value,
+                        selected_preset: Some(index),
+                    });
+                    self.handle_composer_popover_key(KeyEvent::new(
+                        KeyCode::Enter,
+                        KeyModifiers::NONE,
+                    ));
+                }
+            }
+            PopoverHitKind::ComposerEffortEntry(index) => {
+                if let Some(ComposerPopover::Effort { value, .. }) = self.composer.popover.clone() {
+                    self.composer.popover = Some(ComposerPopover::Effort {
+                        value,
+                        selected_entry: Some(index),
+                    });
+                    self.handle_composer_popover_key(KeyEvent::new(
+                        KeyCode::Enter,
+                        KeyModifiers::NONE,
+                    ));
+                }
+            }
+            kind @ (PopoverHitKind::ComposerWorkflowHarnessEntry(_)
+            | PopoverHitKind::ComposerWorkflowModelEntry(_)
+            | PopoverHitKind::ComposerWorkflowEffortEntry(_)
+            | PopoverHitKind::ComposerWorkflowApprovalEntry(_)
+            | PopoverHitKind::ComposerWorkflowTitleMenuEntry(_)
+            | PopoverHitKind::ComposerWorkflowTitleMenuTrailingAction(_)
+            | PopoverHitKind::ComposerWorkflowSkillEntry(_)) => {
+                self.handle_composer_workflow_popover_mouse_commit(kind);
+            }
+            PopoverHitKind::ComposerSlashCommand(index) => {
+                if let Some(command) = self.composer_slash_command_matches().get(index)
+                    && !self.apply_slash_selector_command(command)
+                {
+                    self.complete_slash_command(command);
+                }
+            }
+            PopoverHitKind::ComposerFileMention(index) => {
+                self.accept_file_mention_completion(index);
+            }
+        }
+        PopoverMouseResult::Consumed
+    }
+
+    fn dismiss_picker_popovers(&mut self) -> bool {
+        let dismissed = self.command_palette.is_some()
+            || self.interactive_picker.is_some()
+            || self.settings.popover.is_some()
+            || self.charts.picker.is_some()
+            || self.composer.popover.is_some()
+            || self.composer.slash_completion.is_some()
+            || self.composer.file_completion.is_some();
+        self.command_palette = None;
+        self.interactive_picker = None;
+        self.settings.popover = None;
+        self.charts.picker = None;
+        self.composer.popover = None;
+        self.composer.slash_completion = None;
+        self.composer.file_completion = None;
+        dismissed
+    }
+
+    fn commit_interactive_picker_entry(
+        &mut self,
+        index: usize,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        let Some(mut picker) = self.interactive_picker.take() else {
+            return;
+        };
+        picker.selected = index.min(picker.harnesses.len().saturating_sub(1));
+        if let Some(harness) = picker.harnesses.get(picker.selected).cloned() {
+            let command = harness.harness.command();
+            let selected_harness = harness.harness;
+            match self.open_interactive_tab(
+                harness,
+                InteractiveLaunchOptions {
+                    prompt: String::new(),
+                    skill: None,
+                    preset: InteractivePreset::Default,
+                    harness_options: self
+                        .interactive_harness_options(selected_harness, InteractivePreset::Default),
+                    image_attachments: Vec::new(),
+                },
+                app_tx,
+            ) {
+                Ok(()) => return,
+                Err(error) => {
+                    self.error_message = Some(format!("{command} launch failed: {error:#}"));
+                }
+            }
+        }
+        self.interactive_picker = Some(picker);
+    }
+
+    fn handle_main_content_click(
+        &mut self,
+        hit: MainContentHit,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        _log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<()> {
+        self.activate_tab_by_id(hit.tab_id);
+        let double_click = self.record_click(ClickTarget::MainContent {
+            pane_id: hit.pane_id,
+            tab_id: hit.tab_id,
+            kind: hit.kind,
+        });
+        match hit.kind {
+            MainContentHitKind::WarningOpenQueue => {
+                self.open_queue_tab_for_first_blocker();
+            }
+            MainContentHitKind::WarningOpenDoctor => {
+                self.open_core_tab(MainView::Doctor);
+            }
+            MainContentHitKind::QueueItem(index) => {
+                self.selected_queue_item = index.min(self.queue_items.len().saturating_sub(1));
+            }
+            MainContentHitKind::QueueAction(action) => match action {
+                QueueAction::Retry => self.retry_selected_queue_item(app_tx),
+                QueueAction::Confirm => {
+                    self.confirm_selected_queue_item();
+                    self.start_queue_worker_if_needed(app_tx);
+                }
+                QueueAction::Cancel => self.cancel_selected_queue_item(),
+                QueueAction::Refresh => {
+                    self.refresh_queue();
+                    self.status_message = Some("queue refreshed".to_owned());
+                }
+            },
+            MainContentHitKind::DashboardCard(selection) => {
+                if hit.scope == TaskDetailHitScope::ArchivedTasks {
+                    self.select_archived_task_card(selection);
+                    if double_click {
+                        self.open_selected_archived_task();
+                    }
+                } else {
+                    self.dashboard_focus = DashboardFocus::Timeline;
+                    self.select_dashboard_card(selection);
+                    if double_click {
+                        self.open_selected_dashboard_task();
+                    }
+                }
+            }
+            MainContentHitKind::DashboardAction { selection, action } => {
+                if hit.scope == TaskDetailHitScope::ArchivedTasks {
+                    self.activate_archived_task_card_action(selection, action, app_tx);
+                } else {
+                    self.dashboard_focus = DashboardFocus::Timeline;
+                    self.activate_dashboard_card_action(selection, action, app_tx);
+                }
+            }
+            MainContentHitKind::DashboardStepOutput {
+                selection,
+                step_index,
+            } => {
+                if hit.scope == TaskDetailHitScope::ArchivedTasks {
+                    self.open_archived_step_output(selection, step_index);
+                } else {
+                    self.dashboard_focus = DashboardFocus::Timeline;
+                    self.open_dashboard_step_output(selection, step_index);
+                }
+            }
+            MainContentHitKind::ChartsFilter(kind) => {
+                self.activate_charts_filter(kind);
+            }
+            MainContentHitKind::DoctorCrashDelete(index) => {
+                self.delete_doctor_crash_report(index);
+            }
+            MainContentHitKind::TaskOutputArtifact(index) => {
+                self.activate_task_output_index(hit.tab_id, index);
+            }
+            MainContentHitKind::TaskOutputContent => {
+                self.pin_active_task_output_selection(hit.tab_id);
+                self.set_task_output_focus(hit.tab_id, TaskOutputFocus::Content);
+            }
+            MainContentHitKind::TranscriptFold(event_index) => {
+                self.toggle_transcript_fold(hit.tab_id, event_index);
+            }
+            MainContentHitKind::SettingsCell { role_index, column } => {
+                self.settings.selection = SettingsSelection::Role(
+                    role_index.min(settings_roles().len().saturating_sub(1)),
+                );
+                self.settings.selected_column = column;
+                self.open_settings_popover_for_column();
+            }
+            MainContentHitKind::SettingsAction(action) => {
+                self.dispatch_settings_action(action, app_tx, SettingsActionTrigger::Mouse);
+            }
+            MainContentHitKind::RunStep(index) => match hit.scope {
+                TaskDetailHitScope::Dashboard => {
+                    self.set_dashboard_task_detail_step(index);
+                }
+                TaskDetailHitScope::ArchivedTasks => {}
+                TaskDetailHitScope::Tab => {
+                    self.set_task_detail_step_for_tab(hit.tab_id, index);
+                }
+            },
+            MainContentHitKind::RunAction(focus) => match hit.scope {
+                TaskDetailHitScope::Dashboard => {
+                    self.set_dashboard_task_detail_focus(focus);
+                    if double_click {
+                        self.activate_dashboard_task_action(focus, app_tx);
+                    }
+                }
+                TaskDetailHitScope::ArchivedTasks => {}
+                TaskDetailHitScope::Tab => {
+                    self.set_task_detail_focus_for_tab(hit.tab_id, focus);
+                    if double_click {
+                        self.handle_tabbed_task_details_key(
+                            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                            app_tx,
+                        );
+                    }
+                }
+            },
+        }
+        Ok(())
+    }
+
+    fn delete_doctor_crash_report(&mut self, index: usize) {
+        if !self.ensure_workspace_owner("delete crash reports") {
+            return;
+        }
+        let Some(path) = self
+            .doctor_report
+            .as_ref()
+            .and_then(|report| report.recent_crashes.get(index))
+            .map(|crash| crash.path.clone())
+        else {
+            self.error_message = Some("Crash report row is no longer available.".to_owned());
+            return;
+        };
+
+        match crate::crash::delete_crash_report(&self.state_dir, &path) {
+            Ok(outcome) => {
+                if let Some(report) = &mut self.doctor_report {
+                    if report
+                        .recent_crashes
+                        .get(index)
+                        .is_some_and(|crash| crash.path == path)
+                    {
+                        report.recent_crashes.remove(index);
+                    } else {
+                        report.recent_crashes.retain(|crash| crash.path != path);
+                    }
+                }
+                self.crash_warning = crate::crash::tui_recent_crash_warning(&self.state_dir);
+                self.status_message = Some(match outcome {
+                    crate::crash::CrashDeleteOutcome::Deleted => "crash report deleted".to_owned(),
+                    crate::crash::CrashDeleteOutcome::AlreadyRemoved => {
+                        "crash report already removed".to_owned()
+                    }
+                });
+                self.error_message = None;
+            }
+            Err(error) => {
+                self.status_message = None;
+                self.error_message = Some(format!("Crash report delete failed: {error:#}"));
+            }
+        }
+    }
+
+    fn select_dashboard_card(&mut self, selection: TaskCardSelection) {
+        self.selected_task_card = Some(selection);
+    }
+
+    fn select_archived_task_card(&mut self, selection: TaskCardSelection) {
+        self.archived_task_card = Some(selection);
+    }
+
+    fn set_dashboard_task_detail_step(&mut self, selected_step: usize) {
+        if let Some(TaskCardSelection::Active(task_key)) = self.resolved_task_card_selection()
+            && let Some(active) = self.active_tasks.get_mut(&task_key)
+        {
+            active.selected_step = selected_step;
+            active.detail_focus = DetailFocus::Steps;
+        }
+    }
+
+    fn set_dashboard_task_detail_focus(&mut self, focus: DetailFocus) {
+        if let Some(TaskCardSelection::Active(task_key)) = self.resolved_task_card_selection()
+            && let Some(active) = self.active_tasks.get_mut(&task_key)
+        {
+            active.detail_focus = focus;
+        }
+    }
+
+    fn activate_dashboard_task_action(
+        &mut self,
+        focus: DetailFocus,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        match focus {
+            DetailFocus::Steps => {}
+            DetailFocus::Label => {
+                if let Some(selection) = self.resolved_task_card_selection() {
+                    self.open_label_editor_for_task_selection(selection);
+                }
+            }
+            DetailFocus::Abort => self.confirm_abort_selected_dashboard_task(),
+            DetailFocus::Resume => self.resume_selected_dashboard_task(app_tx),
+            DetailFocus::Apply => self.confirm_apply_selected_run(),
+            DetailFocus::Queue => self.open_queue_for_selected_dashboard_task(),
+            DetailFocus::Cleanup => self.confirm_cleanup_selected_run(),
+        }
+        let _ = app_tx;
+    }
+
+    fn set_task_detail_step_for_tab(&mut self, tab_id: u64, selected_step: usize) {
+        if let Some(tab) = self.tab_mut_by_id(tab_id)
+            && let MainTabKind::ActiveTask(run) = &mut tab.kind
+        {
+            run.selected_step = selected_step;
+            run.detail_focus = DetailFocus::Steps;
+        }
+    }
+
+    fn set_task_detail_focus_for_tab(&mut self, tab_id: u64, focus: DetailFocus) {
+        if let Some(tab) = self.tab_mut_by_id(tab_id)
+            && let MainTabKind::ActiveTask(run) = &mut tab.kind
+        {
+            run.detail_focus = focus;
+        }
+    }
+
+    fn scroll_tab_by_id(&mut self, tab_id: u64, delta: isize) {
+        let Some(index) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
+        if matches!(
+            self.tabs.get(index).map(|tab| &tab.kind),
+            Some(MainTabKind::BacklogDetail(_))
+        ) {
+            self.scroll_backlog_detail_tab_by_id(tab_id, delta, 3);
+            return;
+        }
+        let options = self.markdown_preview_options_for_tab(tab_id);
+        let visible_width = self
+            .layout
+            .pane_hits
+            .iter()
+            .find(|pane| pane.tab_id == Some(tab_id))
+            .map(|pane| pane.content.width.saturating_sub(2) as usize)
+            .unwrap_or_default();
+        let diff_widths = self.git_diff_pane_widths_for_tab(tab_id);
+        match self.tabs.get_mut(index).map(|tab| &mut tab.kind) {
+            Some(MainTabKind::File(file)) => {
+                scroll_file_tab(file, delta, 3, self.palette, options, visible_width);
+            }
+            Some(MainTabKind::GitDiff(diff)) => {
+                scroll_git_diff_tab_for_widths(diff, delta, 3, diff_widths);
+            }
+            Some(MainTabKind::Core(view)) => match view {
+                MainView::Dashboard => {
+                    self.move_dashboard_selection(delta);
+                }
+                MainView::ArchivedTasks => {
+                    self.move_archived_tasks_selection(delta);
+                }
+                MainView::Charts => {
+                    if self.charts.focus == ChartsFocusRegion::TaskTable {
+                        self.charts.task_scroll =
+                            move_index(self.charts.task_scroll, self.recent_tasks.len(), delta);
+                    }
+                }
+                MainView::Queue => {
+                    self.move_queue_selection(delta);
+                }
+                MainView::Doctor | MainView::Settings => {}
+            },
+            Some(MainTabKind::Interactive(_)) => {
+                self.scroll_interactive_by_id(tab_id, if delta > 0 { 3 } else { -3 });
+            }
+            Some(MainTabKind::CodexSession(_)) => {
+                self.scroll_codex_session_by_id(tab_id, if delta > 0 { 3 } else { -3 });
+            }
+            Some(MainTabKind::Process(_)) => {
+                self.scroll_process_by_id(tab_id, if delta > 0 { 3 } else { -3 });
+            }
+            Some(MainTabKind::Task(_) | MainTabKind::ActiveTask(_)) => {
+                self.scroll_task_transcript_by_id(tab_id, delta, 3);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_explorer_row_click(&mut self, row: u16) {
+        let Some(row_hit) = self
+            .layout
+            .explorer_row_hits
+            .iter()
+            .find(|hit| hit.y == row)
+            .cloned()
+        else {
+            return;
+        };
+        self.explorer.selected = row_hit
+            .index
+            .min(self.explorer.rows.len().saturating_sub(1));
+        if self.record_click(ClickTarget::ExplorerRow(self.explorer.selected)) {
+            self.activate_selected_explorer_row();
+        }
+    }
+
+    fn handle_git_row_click(&mut self, row: u16) {
+        let Some(row_hit) = self
+            .layout
+            .git_row_hits
+            .iter()
+            .find(|hit| hit.y == row)
+            .cloned()
+        else {
+            return;
+        };
+        let line_count = git_panel_row_count(&self.git_status);
+        self.git_selected_line = row_hit.index.min(line_count.saturating_sub(1));
+        self.git_panel_focus = GitPanelFocus::Status;
+        if self.record_click(ClickTarget::GitRow(self.git_selected_line)) {
+            self.activate_selected_git_row();
+        }
+    }
+
+    fn handle_git_history_row_click(&mut self, row: u16) {
+        let Some(row_hit) = self
+            .layout
+            .git_history_row_hits
+            .iter()
+            .find(|hit| hit.y == row)
+            .cloned()
+        else {
+            return;
+        };
+        let line_count = git_history_rows(
+            &self.git_history,
+            self.git_history_expanded_commit.as_deref(),
+            &self.git_history_file_cache,
+            self.icon_mode,
+        )
+        .len();
+        self.git_history_selected_line = row_hit.index.min(line_count.saturating_sub(1));
+        self.git_panel_focus = GitPanelFocus::History;
+        let double_click = self.record_click(ClickTarget::GitRow(
+            git_panel_lines(&self.git_status)
+                .len()
+                .saturating_add(1)
+                .saturating_add(self.git_history_selected_line),
+        ));
+        self.activate_selected_git_history_row(double_click);
+    }
+
+    pub(in crate::tui) fn record_click(&mut self, target: ClickTarget) -> bool {
+        let now = Instant::now();
+        let double_click = self.mouse.last_click.is_some_and(|(last, last_target)| {
+            last_target == target && now.saturating_duration_since(last) <= DOUBLE_CLICK_WINDOW
+        });
+        self.mouse.last_click = Some((now, target));
+        double_click
+    }
+}

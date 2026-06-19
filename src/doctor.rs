@@ -1,0 +1,734 @@
+use std::fmt::Write as _;
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+use crate::artifacts::current_utf8_dir;
+use crate::bounded_process::{
+    DOCTOR_PROBE_TIMEOUT, ProcessOptions, ProcessTermination, run_blocking_command,
+};
+use crate::codex_process_pool::CodexProcessPool;
+use crate::codex_trust::evaluate_codex_trust;
+use crate::commands::resolve_command;
+use crate::connectors::collect_jira_host_trust_warnings;
+use crate::crash::{CrashSummary, recent_crashes_for_current_dir};
+use crate::git::GitRepo;
+use crate::harness_config::load_validated_forgra_config;
+use crate::workflows::types::HarnessKind;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolCheck {
+    pub name: String,
+    pub path: Option<String>,
+    pub available: bool,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HarnessCapability {
+    pub name: String,
+    pub path: Option<String>,
+    pub available: bool,
+    pub version: Option<String>,
+    pub auth: String,
+    pub adapter: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorReport {
+    pub tools: Vec<ToolCheck>,
+    pub harnesses: Vec<HarnessCapability>,
+    pub config_trust_warnings: Vec<String>,
+    pub recent_crashes: Vec<CrashSummary>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DoctorOptions {
+    pub verbose_identity: bool,
+}
+
+struct CommandSpec<'a> {
+    name: &'a str,
+    args: &'a [&'a str],
+}
+
+const VERSION_ARGS: &[&str] = &["--version"];
+const CARGO_CLIPPY_VERSION_ARGS: &[&str] = &["clippy", "--version"];
+
+const TOOL_SPECS: &[CommandSpec<'_>] = &[
+    CommandSpec {
+        name: "cargo",
+        args: VERSION_ARGS,
+    },
+    CommandSpec {
+        name: "rustc",
+        args: VERSION_ARGS,
+    },
+    CommandSpec {
+        name: "rustfmt",
+        args: VERSION_ARGS,
+    },
+    CommandSpec {
+        name: "cargo",
+        args: CARGO_CLIPPY_VERSION_ARGS,
+    },
+    CommandSpec {
+        name: "git",
+        args: VERSION_ARGS,
+    },
+];
+
+pub fn run_doctor() -> DoctorReport {
+    run_doctor_with_options(DoctorOptions::default())
+}
+
+pub fn run_doctor_with_options(options: DoctorOptions) -> DoctorReport {
+    DoctorReport {
+        tools: TOOL_SPECS.iter().map(check_tool).collect(),
+        harnesses: HarnessKind::REAL_HARNESSES
+            .iter()
+            .copied()
+            .map(|harness| check_harness(harness, options))
+            .collect(),
+        config_trust_warnings: collect_config_trust_warnings(),
+        recent_crashes: recent_crashes_for_current_dir(),
+    }
+}
+
+pub fn format_report(report: &DoctorReport) -> String {
+    let mut out = String::new();
+    out.push_str("Tools\n");
+    for tool in &report.tools {
+        push_command_status(
+            &mut out,
+            &tool.name,
+            tool.available,
+            tool.version.as_deref(),
+            tool.path.as_deref(),
+        );
+    }
+    out.push_str("\nHarnesses\n");
+    for harness in &report.harnesses {
+        push_command_status(
+            &mut out,
+            &harness.name,
+            harness.available,
+            harness.version.as_deref(),
+            harness.path.as_deref(),
+        );
+        let _ = write!(
+            out,
+            "           auth: {}\n           adapter: {}\n",
+            harness.auth, harness.adapter
+        );
+    }
+    out.push_str("\nConfig Trust\n");
+    if report.config_trust_warnings.is_empty() {
+        out.push_str("  ok\n");
+    } else {
+        for warning in &report.config_trust_warnings {
+            let _ = writeln!(out, "  warning {warning}");
+        }
+    }
+    out.push_str("\nRecent Crashes\n");
+    if report.recent_crashes.is_empty() {
+        out.push_str("  none\n");
+    } else {
+        for crash in &report.recent_crashes {
+            let _ = writeln!(
+                out,
+                "  {} {} pid={} {}",
+                crash.timestamp_utc, crash.kind, crash.pid, crash.summary
+            );
+            let _ = writeln!(out, "           path: {}", crash.path);
+        }
+    }
+    out
+}
+
+fn collect_config_trust_warnings() -> Vec<String> {
+    let Ok(cwd) = current_utf8_dir() else {
+        return Vec::new();
+    };
+    let Ok(Some(repo)) = GitRepo::discover(&cwd) else {
+        return Vec::new();
+    };
+    let mut warnings = load_validated_forgra_config(&repo.root)
+        .ok()
+        .and_then(|config| {
+            evaluate_codex_trust(&repo.root, &config)
+                .map(|evaluation| evaluation.warnings)
+                .ok()
+        })
+        .unwrap_or_default();
+    warnings.extend(collect_jira_host_trust_warnings(&repo.root));
+    warnings
+}
+
+fn push_command_status(
+    out: &mut String,
+    name: &str,
+    available: bool,
+    version: Option<&str>,
+    path: Option<&str>,
+) {
+    let status = if available { "ok" } else { "missing" };
+    let _ = writeln!(out, "  {status:7} {name:8} {}", version.unwrap_or("-"));
+    if let Some(path) = path {
+        let _ = writeln!(out, "           path: {path}");
+    }
+}
+
+fn check_tool(spec: &CommandSpec<'_>) -> ToolCheck {
+    let status = command_status(spec.name, spec.args);
+    ToolCheck {
+        name: spec.name.to_owned(),
+        available: status.version.is_some(),
+        path: status.path,
+        version: status.version,
+    }
+}
+
+fn check_harness(harness: HarnessKind, options: DoctorOptions) -> HarnessCapability {
+    if harness == HarnessKind::Codex {
+        return check_codex_harness(options);
+    }
+    let name = harness.harness_id();
+    let status = command_status(harness.command_name(), VERSION_ARGS);
+    HarnessCapability {
+        name: name.to_owned(),
+        available: status.version.is_some(),
+        path: status.path,
+        version: status.version,
+        auth: "managed by the harness CLI; Forgra only checks command availability".into(),
+        adapter: harness_adapter_detail(harness)
+            .expect("real harnesses have adapter metadata")
+            .to_owned(),
+    }
+}
+
+fn check_codex_harness(options: DoctorOptions) -> HarnessCapability {
+    let name = HarnessKind::Codex.harness_id();
+    let status = command_status(name, VERSION_ARGS);
+    let probe = status
+        .path
+        .as_ref()
+        .map(|_| run_codex_app_server_probe(options).map_err(|error| format!("{error:#}")));
+    codex_harness_capability_from_probe(name, status, probe)
+}
+
+fn codex_harness_capability_from_probe(
+    name: &str,
+    status: CommandStatus,
+    probe: Option<Result<String, String>>,
+) -> HarnessCapability {
+    let (available, auth) = match probe {
+        Some(Ok(auth)) => (true, format!("app-server account/read: {auth}")),
+        Some(Err(error)) => (false, format!("codex app-server unavailable: {error}")),
+        None => (false, "codex command not found on PATH".to_owned()),
+    };
+    HarnessCapability {
+        name: name.to_owned(),
+        available,
+        path: status.path,
+        version: status.version,
+        auth,
+        adapter: harness_adapter_detail(HarnessKind::Codex)
+            .expect("real harnesses have adapter metadata")
+            .to_owned(),
+    }
+}
+
+fn harness_adapter_detail(harness: HarnessKind) -> Option<&'static str> {
+    match harness {
+        HarnessKind::Codex => Some(
+            "codex app-server --stdio; sandbox read-only/workspace-write/danger-full-access; reasoning effort medium/high/xhigh",
+        ),
+        HarnessKind::Claude => Some("claude -p --output-format json"),
+        HarnessKind::Antigravity => Some(
+            "agy headless PTY; --sandbox for read-only roles; --dangerously-skip-permissions only for Full Access",
+        ),
+        HarnessKind::OpenCode => Some(
+            "opencode run --format json --dir <worktree>; no dangerous permission bypass by default",
+        ),
+        HarnessKind::FakeCodex
+        | HarnessKind::FakeClaude
+        | HarnessKind::FakeAntigravity
+        | HarnessKind::FakeOpenCode => None,
+    }
+}
+
+struct CommandStatus {
+    path: Option<String>,
+    version: Option<String>,
+}
+
+fn command_status(name: &str, args: &[&str]) -> CommandStatus {
+    let path = resolve_command(name).ok();
+    let version = path
+        .as_deref()
+        .and_then(|executable| command_version(executable, args));
+    CommandStatus {
+        path: path.map(|path| path.to_string_lossy().into_owned()),
+        version,
+    }
+}
+
+fn command_version(executable: &Path, args: &[&str]) -> Option<String> {
+    command_version_with_timeout(executable, args, DOCTOR_PROBE_TIMEOUT)
+}
+
+fn command_version_with_timeout(
+    executable: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
+    let mut command = Command::new(executable);
+    command.args(args);
+    let label = format!("{} {}", executable.display(), args.join(" "));
+    let output = run_blocking_command(
+        command,
+        label,
+        ProcessOptions {
+            deadline: Instant::now() + timeout,
+            timeout,
+            termination: ProcessTermination::ChildOnly,
+        },
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let line = stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    Some(line.to_owned())
+}
+
+fn run_codex_app_server_probe(options: DoctorOptions) -> Result<String, anyhow::Error> {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        tokio::task::block_in_place(|| handle.block_on(run_codex_app_server_probe_async(options)))
+    } else {
+        tokio::runtime::Runtime::new()?.block_on(run_codex_app_server_probe_async(options))
+    }
+}
+
+async fn run_codex_app_server_probe_async(options: DoctorOptions) -> Result<String, anyhow::Error> {
+    let cwd = crate::artifacts::current_utf8_dir()?;
+    let mut client = CodexProcessPool::global().borrow(&cwd).await?;
+    client.initialize().await?;
+    let account = client
+        .read_account(false, std::time::Duration::from_secs(10))
+        .await?;
+    Ok(codex_account_auth_summary(&account, options))
+}
+
+fn codex_account_auth_summary(value: &serde_json::Value, options: DoctorOptions) -> String {
+    let Some(account) = value.get("account") else {
+        return "no account".to_owned();
+    };
+    if account.is_null() {
+        return "no account".to_owned();
+    }
+    match account.get("type").and_then(serde_json::Value::as_str) {
+        Some("chatgpt") => {
+            if !options.verbose_identity {
+                return "signed in (ChatGPT)".to_owned();
+            }
+            let email = account
+                .get("email")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown email");
+            let plan = account
+                .get("planType")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown plan");
+            format!("ChatGPT {email} ({plan})")
+        }
+        Some("apiKey") => {
+            if options.verbose_identity {
+                "API key".to_owned()
+            } else {
+                "signed in (API key)".to_owned()
+            }
+        }
+        Some("amazonBedrock") => {
+            if options.verbose_identity {
+                "Amazon Bedrock".to_owned()
+            } else {
+                "signed in (Amazon Bedrock)".to_owned()
+            }
+        }
+        Some(other) => {
+            if options.verbose_identity {
+                other.to_owned()
+            } else {
+                "signed in (unknown account type)".to_owned()
+            }
+        }
+        None => "signed in (unknown account type)".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use tempfile::tempdir;
+
+    use crate::artifacts::forgra_root;
+    use crate::test_support::{ENV_LOCK, temp_git_repo};
+
+    use super::*;
+
+    #[test]
+    fn check_tool_reports_resolved_path_for_available_command() {
+        let _env = ENV_LOCK.lock().expect("environment lock");
+        let spec = CommandSpec {
+            name: "cargo",
+            args: &["--version"],
+        };
+        let tool = check_tool(&spec);
+
+        assert!(tool.available);
+        assert!(
+            tool.version
+                .as_deref()
+                .is_some_and(|text| text.contains("cargo"))
+        );
+        assert!(tool.path.is_some());
+    }
+
+    #[test]
+    fn doctor_harness_details_follow_real_harnesses_without_command_probe() {
+        assert_eq!(
+            HarnessKind::REAL_HARNESSES
+                .iter()
+                .map(|harness| {
+                    (
+                        *harness,
+                        harness.harness_id(),
+                        harness_adapter_detail(*harness).unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    HarnessKind::Codex,
+                    "codex",
+                    "codex app-server --stdio; sandbox read-only/workspace-write/danger-full-access; reasoning effort medium/high/xhigh",
+                ),
+                (
+                    HarnessKind::Claude,
+                    "claude",
+                    "claude -p --output-format json",
+                ),
+                (
+                    HarnessKind::Antigravity,
+                    "antigravity",
+                    "agy headless PTY; --sandbox for read-only roles; --dangerously-skip-permissions only for Full Access",
+                ),
+                (
+                    HarnessKind::OpenCode,
+                    "opencode",
+                    "opencode run --format json --dir <worktree>; no dangerous permission bypass by default",
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn codex_harness_version_uses_cli_version_not_app_server_user_agent() {
+        let capability = codex_harness_capability_from_probe(
+            "codex",
+            CommandStatus {
+                path: Some("codex".to_owned()),
+                version: Some("codex-cli 0.142.4".to_owned()),
+            },
+            Some(Ok("signed in (ChatGPT)".to_owned())),
+        );
+
+        assert!(capability.available);
+        assert_eq!(capability.version.as_deref(), Some("codex-cli 0.142.4"));
+        assert!(
+            !capability
+                .version
+                .as_deref()
+                .unwrap_or_default()
+                .contains("forgra")
+        );
+        assert!(capability.auth.contains("app-server account/read"));
+    }
+
+    #[test]
+    fn codex_chatgpt_auth_summary_is_redacted_by_default() {
+        let account = serde_json::json!({
+            "account": {
+                "type": "chatgpt",
+                "email": "user@example.com",
+                "planType": "pro"
+            }
+        });
+
+        let summary = codex_account_auth_summary(&account, DoctorOptions::default());
+
+        assert_eq!(summary, "signed in (ChatGPT)");
+        assert!(!summary.contains("user@example.com"));
+        assert!(!summary.contains("pro"));
+    }
+
+    #[test]
+    fn codex_chatgpt_auth_summary_includes_identity_when_verbose() {
+        let account = serde_json::json!({
+            "account": {
+                "type": "chatgpt",
+                "email": "user@example.com",
+                "planType": "pro"
+            }
+        });
+
+        let summary = codex_account_auth_summary(
+            &account,
+            DoctorOptions {
+                verbose_identity: true,
+            },
+        );
+
+        assert_eq!(summary, "ChatGPT user@example.com (pro)");
+    }
+
+    #[test]
+    fn codex_unknown_auth_summary_is_redacted_by_default() {
+        let account = serde_json::json!({
+            "account": {
+                "type": "internal-secret-account-type",
+                "email": "user@example.com",
+                "planType": "secret-plan"
+            }
+        });
+
+        let summary = codex_account_auth_summary(&account, DoctorOptions::default());
+
+        assert_eq!(summary, "signed in (unknown account type)");
+        assert!(!summary.contains("internal-secret-account-type"));
+        assert!(!summary.contains("user@example.com"));
+        assert!(!summary.contains("secret-plan"));
+    }
+
+    #[test]
+    fn harness_adapter_detail_rejects_fake_harnesses() {
+        for harness in [
+            HarnessKind::FakeCodex,
+            HarnessKind::FakeClaude,
+            HarnessKind::FakeAntigravity,
+            HarnessKind::FakeOpenCode,
+        ] {
+            assert_eq!(harness_adapter_detail(harness), None);
+        }
+    }
+
+    #[test]
+    fn command_status_reports_missing_command_without_path() {
+        let _env = ENV_LOCK.lock().expect("environment lock");
+        let status = command_status("definitely-not-a-forgra-harness", &["--version"]);
+
+        assert!(status.version.is_none());
+        assert!(status.path.is_none());
+    }
+
+    #[test]
+    fn doctor_report_and_text_format_include_tools_and_harnesses() {
+        let _env = ENV_LOCK.lock().expect("environment lock");
+        let report = run_doctor();
+        assert_eq!(report.tools.len(), TOOL_SPECS.len());
+        assert_eq!(report.harnesses.len(), HarnessKind::REAL_HARNESSES.len());
+
+        let text = format_report(&DoctorReport {
+            tools: vec![ToolCheck {
+                name: "tool".to_owned(),
+                path: Some("C:/tool".to_owned()),
+                available: true,
+                version: Some("tool 1.0".to_owned()),
+            }],
+            harnesses: vec![HarnessCapability {
+                name: "codex".to_owned(),
+                path: None,
+                available: false,
+                version: None,
+                auth: "auth text".to_owned(),
+                adapter: "adapter text".to_owned(),
+            }],
+            config_trust_warnings: vec!["untrusted repo Codex dangerous config ignored".to_owned()],
+            recent_crashes: vec![CrashSummary {
+                path: ".forgra/crashes/1-2.md".to_owned(),
+                timestamp_utc: "1970-01-01T00:00:00Z".to_owned(),
+                unix_ms: 1,
+                pid: 2,
+                kind: "panic".to_owned(),
+                summary: "boom".to_owned(),
+            }],
+        });
+
+        assert!(text.contains("Tools"));
+        assert!(text.contains("ok      "));
+        assert!(text.contains("path: C:/tool"));
+        assert!(text.contains("Harnesses"));
+        assert!(text.contains("missing"));
+        assert!(text.contains("auth: auth text"));
+        assert!(text.contains("adapter: adapter text"));
+        assert!(text.contains("Config Trust"));
+        assert!(text.contains("untrusted repo Codex dangerous config ignored"));
+        assert!(text.contains("Recent Crashes"));
+        assert!(text.contains("panic pid=2 boom"));
+        assert!(text.contains(".forgra/crashes/1-2.md"));
+    }
+
+    #[test]
+    fn doctor_config_trust_warns_for_untrusted_jira_custom_host_until_trusted() {
+        let _env = ENV_LOCK.lock().expect("environment lock");
+        let (_temp, root) = temp_git_repo();
+        fs::create_dir_all(forgra_root(&root)).unwrap();
+        fs::write(
+            forgra_root(&root).join("tui.json"),
+            r#"{
+  "connectors": {
+    "trackers": {
+      "jira-main": {
+        "enabled": true,
+        "provider": "jira",
+        "site_url": "https://jira.example.test",
+        "project_key": "FGR"
+      }
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        let _cwd = CurrentDirGuard::enter(&root);
+
+        let warnings = collect_config_trust_warnings();
+        assert!(warnings.iter().any(|warning| {
+            warning.contains("jira-main") && warning.contains("forgra trust jira-host")
+        }));
+
+        crate::connectors::trust_jira_host(&root, "https://jira.example.test").unwrap();
+        let warnings = collect_config_trust_warnings();
+        assert!(!warnings.iter().any(|warning| warning.contains("jira-main")));
+    }
+
+    #[test]
+    fn command_version_reads_stdout_stderr_and_ignores_failures() {
+        let temp = tempdir().unwrap();
+        let stdout = write_version_script(temp.path(), "stdout-version", ScriptMode::Stdout);
+        let stderr = write_version_script(temp.path(), "stderr-version", ScriptMode::Stderr);
+        let empty = write_version_script(temp.path(), "empty-version", ScriptMode::Empty);
+        let failure = write_version_script(temp.path(), "failed-version", ScriptMode::Failure);
+
+        assert_eq!(
+            command_version(&stdout, &["--version"]).as_deref(),
+            Some("stdout-version 1.0")
+        );
+        assert_eq!(
+            command_version(&stderr, &["--version"]).as_deref(),
+            Some("stderr-version 1.0")
+        );
+        assert!(command_version(&empty, &["--version"]).is_none());
+        assert!(command_version(&failure, &["--version"]).is_none());
+    }
+
+    #[test]
+    fn command_version_timeout_returns_promptly() {
+        let temp = tempdir().unwrap();
+        let hanging = write_hanging_version_script(temp.path(), "hanging-version");
+        let started = Instant::now();
+
+        assert!(
+            command_version_with_timeout(&hanging, &["--version"], Duration::from_millis(100))
+                .is_none()
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    enum ScriptMode {
+        Stdout,
+        Stderr,
+        Empty,
+        Failure,
+    }
+
+    struct CurrentDirGuard {
+        previous: PathBuf,
+    }
+
+    impl CurrentDirGuard {
+        fn enter(path: &camino::Utf8Path) -> Self {
+            let previous = std::env::current_dir().unwrap();
+            std::env::set_current_dir(path.as_std_path()).unwrap();
+            Self { previous }
+        }
+    }
+
+    impl Drop for CurrentDirGuard {
+        fn drop(&mut self) {
+            std::env::set_current_dir(&self.previous).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    fn write_hanging_version_script(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(format!("{name}.cmd"));
+        fs::write(&path, "@echo off\r\nping -n 6 127.0.0.1 >nul\r\n").unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn write_hanging_version_script(dir: &Path, name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        fs::write(&path, "#!/bin/sh\nsleep 5\n").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+        path
+    }
+
+    #[cfg(windows)]
+    fn write_version_script(dir: &Path, name: &str, mode: ScriptMode) -> PathBuf {
+        let path = dir.join(format!("{name}.cmd"));
+        let body = match mode {
+            ScriptMode::Stdout => format!("@echo off\r\necho {name} 1.0\r\n"),
+            ScriptMode::Stderr => format!("@echo off\r\necho {name} 1.0 1>&2\r\n"),
+            ScriptMode::Empty => "@echo off\r\nexit /b 0\r\n".to_owned(),
+            ScriptMode::Failure => "@echo off\r\necho failed 1>&2\r\nexit /b 7\r\n".to_owned(),
+        };
+        fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn write_version_script(dir: &Path, name: &str, mode: ScriptMode) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        let body = match mode {
+            ScriptMode::Stdout => format!("#!/bin/sh\nprintf '%s\\n' '{name} 1.0'\n"),
+            ScriptMode::Stderr => format!("#!/bin/sh\nprintf '%s\\n' '{name} 1.0' >&2\n"),
+            ScriptMode::Empty => "#!/bin/sh\nexit 0\n".to_owned(),
+            ScriptMode::Failure => "#!/bin/sh\necho failed >&2\nexit 7\n".to_owned(),
+        };
+        fs::write(&path, body).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+        path
+    }
+}

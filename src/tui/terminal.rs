@@ -1,0 +1,1549 @@
+use super::*;
+
+#[cfg(any(windows, test))]
+use termwiz::input::{
+    InputEvent as TermwizInputEvent, KeyCode as TermwizKeyCode, KeyEvent as TermwizKeyEvent,
+    Modifiers as TermwizModifiers, MouseButtons as TermwizMouseButtons,
+    MouseEvent as TermwizMouseEvent,
+};
+
+const TERMINAL_MOUSE_CAPTURE_ENABLE_SEQUENCE: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+const TERMINAL_MOUSE_CAPTURE_DISABLE_SEQUENCE: &str =
+    "\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
+const SGR_MOUSE_REPORT_PREFIX: &[u8] = b"\x1b[<";
+const MAX_SGR_MOUSE_REPORT_LEN: usize = 64;
+const FOCUS_LOST_REPORT: &[u8] = b"\x1b[O";
+const FOCUS_GAINED_REPORT: &[u8] = b"\x1b[I";
+const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
+const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
+
+pub(super) type TuiTerminal = Terminal<CrosstermBackend<io::Stdout>>;
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TerminalRestoreState {
+    original_input_mode: u32,
+    original_output_mode: u32,
+}
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TerminalRestoreState;
+
+impl TerminalRestoreState {
+    fn capture() -> Result<Self> {
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                original_input_mode: windows_terminal_mode::input_mode()
+                    .context("read original console input mode")?,
+                original_output_mode: windows_terminal_mode::output_mode()
+                    .context("read original console output mode")?,
+            })
+        }
+
+        #[cfg(not(windows))]
+        {
+            Ok(Self)
+        }
+    }
+
+    fn restore(self) -> Result<()> {
+        #[cfg(windows)]
+        {
+            let mut first_error = None;
+            record_restore_error(
+                &mut first_error,
+                windows_terminal_mode::set_input_mode(self.original_input_mode)
+                    .context("restore original console input mode"),
+            );
+            record_restore_error(
+                &mut first_error,
+                windows_terminal_mode::set_output_mode(self.original_output_mode)
+                    .context("restore original console output mode"),
+            );
+            match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            crossterm::terminal::disable_raw_mode().context("disable terminal raw mode")?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+const WINDOWS_ENABLE_PROCESSED_INPUT: u32 = 0x0001;
+#[cfg(any(windows, test))]
+const WINDOWS_ENABLE_WINDOW_INPUT: u32 = 0x0008;
+#[cfg(any(windows, test))]
+const WINDOWS_ENABLE_MOUSE_INPUT: u32 = 0x0010;
+#[cfg(any(windows, test))]
+const WINDOWS_ENABLE_QUICK_EDIT_MODE: u32 = 0x0040;
+#[cfg(any(windows, test))]
+const WINDOWS_ENABLE_EXTENDED_FLAGS: u32 = 0x0080;
+#[cfg(any(windows, test))]
+const WINDOWS_ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+#[cfg(any(windows, test))]
+const WINDOWS_ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+
+#[cfg(any(windows, test))]
+fn windows_terminal_input_mode(mode: u32) -> u32 {
+    (mode
+        | WINDOWS_ENABLE_MOUSE_INPUT
+        | WINDOWS_ENABLE_WINDOW_INPUT
+        | WINDOWS_ENABLE_EXTENDED_FLAGS
+        | WINDOWS_ENABLE_VIRTUAL_TERMINAL_INPUT)
+        & !(WINDOWS_ENABLE_PROCESSED_INPUT | WINDOWS_ENABLE_QUICK_EDIT_MODE)
+}
+
+#[cfg(any(windows, test))]
+fn windows_virtual_terminal_output_mode(mode: u32) -> u32 {
+    mode | WINDOWS_ENABLE_VIRTUAL_TERMINAL_PROCESSING
+}
+
+#[cfg(windows)]
+mod windows_terminal_mode {
+    use super::*;
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        SetConsoleMode,
+    };
+
+    pub(super) fn input_mode() -> Result<u32> {
+        console_mode(STD_INPUT_HANDLE).context("get console input mode")
+    }
+
+    pub(super) fn output_mode() -> Result<u32> {
+        console_mode(STD_OUTPUT_HANDLE).context("get console output mode")
+    }
+
+    pub(super) fn set_input_mode(mode: u32) -> Result<()> {
+        set_console_mode(STD_INPUT_HANDLE, mode).context("set console input mode")
+    }
+
+    pub(super) fn set_output_mode(mode: u32) -> Result<()> {
+        set_console_mode(STD_OUTPUT_HANDLE, mode).context("set console output mode")
+    }
+
+    pub(super) fn enable_virtual_terminal_input() -> Result<()> {
+        let mode = input_mode()?;
+        set_input_mode(windows_terminal_input_mode(mode))
+    }
+
+    pub(super) fn repair_virtual_terminal_input() -> Result<()> {
+        let mode = input_mode().context("inspect console virtual terminal input mode")?;
+        let safe_mode = windows_terminal_input_mode(mode);
+        if mode != safe_mode {
+            set_input_mode(safe_mode).context("repair console virtual terminal input mode")?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn enable_virtual_terminal_output() -> Result<()> {
+        let mode = output_mode()?;
+        set_output_mode(windows_virtual_terminal_output_mode(mode))
+    }
+
+    fn console_mode(std_handle: STD_HANDLE) -> Result<u32> {
+        let handle = console_handle(std_handle)?;
+        let mut mode = 0;
+        if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
+            return Err(io::Error::last_os_error()).context("get console mode");
+        }
+        Ok(mode)
+    }
+
+    fn set_console_mode(std_handle: STD_HANDLE, mode: u32) -> Result<()> {
+        let handle = console_handle(std_handle)?;
+        if unsafe { SetConsoleMode(handle, mode) } == 0 {
+            return Err(io::Error::last_os_error()).context("set console mode");
+        }
+        Ok(())
+    }
+
+    fn console_handle(std_handle: STD_HANDLE) -> Result<HANDLE> {
+        let handle = unsafe { GetStdHandle(std_handle) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            bail!("standard console handle unavailable");
+        }
+        Ok(handle)
+    }
+}
+
+#[cfg(windows)]
+fn force_ansi_command(writer: &mut impl Write, command: impl crossterm::Command) -> Result<()> {
+    let mut sequence = String::new();
+    command
+        .write_ansi(&mut sequence)
+        .map_err(|_| anyhow!("failed to build terminal escape sequence"))?;
+    writer.write_all(sequence.as_bytes())?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn keyboard_enhancement_flags() -> KeyboardEnhancementFlags {
+    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+}
+
+fn push_keyboard_enhancement(writer: &mut impl Write) -> Result<()> {
+    let command = PushKeyboardEnhancementFlags(keyboard_enhancement_flags());
+    #[cfg(windows)]
+    {
+        force_ansi_command(writer, command).context("enable terminal keyboard enhancement")
+    }
+    #[cfg(not(windows))]
+    {
+        execute!(writer, command).context("enable terminal keyboard enhancement")
+    }
+}
+
+fn pop_keyboard_enhancement(writer: &mut impl Write) -> Result<()> {
+    #[cfg(windows)]
+    {
+        force_ansi_command(writer, PopKeyboardEnhancementFlags)
+            .context("disable terminal keyboard enhancement")
+    }
+    #[cfg(not(windows))]
+    {
+        execute!(writer, PopKeyboardEnhancementFlags)
+            .context("disable terminal keyboard enhancement")
+    }
+}
+
+fn enable_bracketed_paste(writer: &mut impl Write) -> Result<()> {
+    #[cfg(windows)]
+    {
+        force_ansi_command(writer, EnableBracketedPaste).context("enable bracketed paste")
+    }
+    #[cfg(not(windows))]
+    {
+        execute!(writer, EnableBracketedPaste).context("enable bracketed paste")
+    }
+}
+
+fn disable_bracketed_paste(writer: &mut impl Write) -> Result<()> {
+    #[cfg(windows)]
+    {
+        force_ansi_command(writer, DisableBracketedPaste).context("disable bracketed paste")
+    }
+    #[cfg(not(windows))]
+    {
+        execute!(writer, DisableBracketedPaste).context("disable bracketed paste")
+    }
+}
+
+fn enable_terminal_mouse_capture(writer: &mut impl Write) -> Result<()> {
+    write_terminal_sequence(writer, TERMINAL_MOUSE_CAPTURE_ENABLE_SEQUENCE)
+        .context("enable terminal mouse capture")
+}
+
+fn disable_terminal_mouse_capture(writer: &mut impl Write) -> Result<()> {
+    write_terminal_sequence(writer, TERMINAL_MOUSE_CAPTURE_DISABLE_SEQUENCE)
+        .context("disable terminal mouse capture")
+}
+
+fn write_terminal_sequence(writer: &mut impl Write, sequence: &str) -> Result<()> {
+    writer.write_all(sequence.as_bytes())?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn record_restore_error(first_error: &mut Option<anyhow::Error>, result: Result<()>) {
+    if let Err(error) = result
+        && first_error.is_none()
+    {
+        *first_error = Some(error);
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+pub(in crate::tui) struct WindowsVtInputConverter {
+    parser: termwiz::input::InputParser,
+    mouse: WindowsVtMouseState,
+    pending_utf16_surrogate: Option<u16>,
+    pending_sgr_mouse_report: Vec<u8>,
+    pending_focus_report: Vec<u8>,
+    bracketed_paste_active: bool,
+    bracketed_paste_marker_match: usize,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+struct WindowsVtMouseState {
+    pressed: Option<MouseButton>,
+}
+
+#[cfg(any(windows, test))]
+impl WindowsVtInputConverter {
+    pub(in crate::tui) fn new() -> Self {
+        Self {
+            parser: termwiz::input::InputParser::new(),
+            mouse: WindowsVtMouseState::default(),
+            pending_utf16_surrogate: None,
+            pending_sgr_mouse_report: Vec::new(),
+            pending_focus_report: Vec::new(),
+            bracketed_paste_active: false,
+            bracketed_paste_marker_match: 0,
+        }
+    }
+
+    pub(in crate::tui) fn parse_bytes(&mut self, bytes: &[u8], maybe_more: bool) -> Vec<Event> {
+        if !bytes.is_empty() {
+            self.pending_utf16_surrogate = None;
+        }
+        let mut events = if !bytes.is_empty() && !self.pending_sgr_mouse_report.is_empty() {
+            self.flush_pending_sgr_mouse_report(true, KeyModifiers::NONE)
+        } else {
+            Vec::new()
+        };
+        events.extend(self.parse_bytes_with_key_modifiers(bytes, maybe_more, KeyModifiers::NONE));
+        events
+    }
+
+    pub(in crate::tui) fn parse_utf16_unit(
+        &mut self,
+        unit: u16,
+        modifiers: KeyModifiers,
+        maybe_more: bool,
+    ) -> Vec<Event> {
+        match unit {
+            0xD800..=0xDBFF => {
+                self.pending_utf16_surrogate = Some(unit);
+                Vec::new()
+            }
+            0xDC00..=0xDFFF => {
+                let Some(high) = self.pending_utf16_surrogate.take() else {
+                    return Vec::new();
+                };
+                let Some(ch) = std::char::decode_utf16([high, unit])
+                    .next()
+                    .and_then(|result| result.ok())
+                else {
+                    return Vec::new();
+                };
+                self.parse_decoded_char_with_key_modifiers(ch, maybe_more, modifiers)
+            }
+            scalar => {
+                self.pending_utf16_surrogate = None;
+                let Some(ch) = char::from_u32(scalar as u32) else {
+                    return Vec::new();
+                };
+                self.parse_decoded_char_with_key_modifiers(ch, maybe_more, modifiers)
+            }
+        }
+    }
+
+    pub(in crate::tui) fn flush(&mut self) -> Vec<Event> {
+        let mut events = self.flush_pending_sgr_mouse_report(false, KeyModifiers::NONE);
+        events.extend(self.parse_bytes(&[], false));
+        events
+    }
+
+    fn clear_pending_utf16_surrogate(&mut self) {
+        self.pending_utf16_surrogate = None;
+    }
+
+    fn parse_decoded_char_with_key_modifiers(
+        &mut self,
+        ch: char,
+        maybe_more: bool,
+        modifiers: KeyModifiers,
+    ) -> Vec<Event> {
+        if let Some(events) = self.parse_sgr_mouse_report_char(ch, maybe_more, modifiers) {
+            return events;
+        }
+        self.parse_char_with_key_modifiers(ch, maybe_more, modifiers)
+    }
+
+    fn parse_char_with_key_modifiers(
+        &mut self,
+        ch: char,
+        maybe_more: bool,
+        modifiers: KeyModifiers,
+    ) -> Vec<Event> {
+        let mut buffer = [0_u8; 4];
+        let bytes = ch.encode_utf8(&mut buffer).as_bytes();
+        self.parse_bytes_with_key_modifiers(bytes, maybe_more, modifiers)
+    }
+
+    fn parse_bytes_with_key_modifiers(
+        &mut self,
+        bytes: &[u8],
+        maybe_more: bool,
+        modifiers: KeyModifiers,
+    ) -> Vec<Event> {
+        let mut events = Vec::new();
+        let mut termwiz_bytes = Vec::new();
+
+        for &byte in bytes {
+            let in_bracketed_paste = self.bracketed_paste_active;
+            self.update_bracketed_paste_state(byte);
+
+            if in_bracketed_paste {
+                termwiz_bytes.push(byte);
+                continue;
+            }
+
+            if self.pending_focus_report.is_empty() {
+                if byte == b'\x1b' {
+                    self.pending_focus_report.push(byte);
+                } else {
+                    termwiz_bytes.push(byte);
+                }
+                continue;
+            }
+
+            self.pending_focus_report.push(byte);
+            if self.pending_focus_report == FOCUS_LOST_REPORT {
+                events.extend(self.parse_termwiz_bytes(&termwiz_bytes, false, modifiers));
+                self.reset_inactive_bracketed_paste_marker();
+                termwiz_bytes.clear();
+                self.pending_focus_report.clear();
+                events.push(Event::FocusLost);
+            } else if self.pending_focus_report == FOCUS_GAINED_REPORT {
+                events.extend(self.parse_termwiz_bytes(&termwiz_bytes, false, modifiers));
+                self.reset_inactive_bracketed_paste_marker();
+                termwiz_bytes.clear();
+                self.pending_focus_report.clear();
+                events.push(Event::FocusGained);
+            } else if focus_report_starts_with(&self.pending_focus_report) {
+                continue;
+            } else {
+                let report = std::mem::take(&mut self.pending_focus_report);
+                if byte == b'\x1b' {
+                    termwiz_bytes.extend_from_slice(&report[..report.len().saturating_sub(1)]);
+                    self.pending_focus_report.push(byte);
+                } else {
+                    termwiz_bytes.extend_from_slice(&report);
+                }
+            }
+        }
+
+        if !self.pending_focus_report.is_empty() && !maybe_more {
+            termwiz_bytes.extend(std::mem::take(&mut self.pending_focus_report));
+        }
+
+        events.extend(self.parse_termwiz_bytes(&termwiz_bytes, maybe_more, modifiers));
+        if !maybe_more {
+            self.reset_inactive_bracketed_paste_marker();
+        }
+        events
+    }
+
+    fn parse_termwiz_bytes(
+        &mut self,
+        bytes: &[u8],
+        maybe_more: bool,
+        modifiers: KeyModifiers,
+    ) -> Vec<Event> {
+        let events = self.parser.parse_as_vec(bytes, maybe_more);
+        self.convert_events(events, modifiers)
+    }
+
+    fn update_bracketed_paste_state(&mut self, byte: u8) {
+        let marker = if self.bracketed_paste_active {
+            BRACKETED_PASTE_END
+        } else {
+            BRACKETED_PASTE_START
+        };
+
+        if byte == marker[self.bracketed_paste_marker_match] {
+            self.bracketed_paste_marker_match += 1;
+        } else if byte == marker[0] {
+            self.bracketed_paste_marker_match = 1;
+        } else {
+            self.bracketed_paste_marker_match = 0;
+        }
+
+        if self.bracketed_paste_marker_match == marker.len() {
+            self.bracketed_paste_active = !self.bracketed_paste_active;
+            self.bracketed_paste_marker_match = 0;
+        }
+    }
+
+    fn reset_inactive_bracketed_paste_marker(&mut self) {
+        if !self.bracketed_paste_active {
+            self.bracketed_paste_marker_match = 0;
+        }
+    }
+
+    fn convert_events(
+        &mut self,
+        events: Vec<TermwizInputEvent>,
+        key_modifiers: KeyModifiers,
+    ) -> Vec<Event> {
+        events
+            .into_iter()
+            .filter_map(|event| self.convert_event(event, key_modifiers))
+            .collect()
+    }
+
+    fn parse_sgr_mouse_report_char(
+        &mut self,
+        ch: char,
+        maybe_more: bool,
+        modifiers: KeyModifiers,
+    ) -> Option<Vec<Event>> {
+        if self.pending_sgr_mouse_report.is_empty() && ch != '\x1b' {
+            return None;
+        }
+
+        if ch.is_ascii() {
+            self.pending_sgr_mouse_report.push(ch as u8);
+        } else {
+            let mut buffer = [0_u8; 4];
+            self.pending_sgr_mouse_report
+                .extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+        }
+
+        let pending = self.pending_sgr_mouse_report.as_slice();
+        if SGR_MOUSE_REPORT_PREFIX.starts_with(pending) {
+            return Some(Vec::new());
+        }
+
+        if pending.starts_with(SGR_MOUSE_REPORT_PREFIX) && pending.len() <= MAX_SGR_MOUSE_REPORT_LEN
+        {
+            if matches!(pending.last(), Some(b'M' | b'm')) {
+                let report = std::mem::take(&mut self.pending_sgr_mouse_report);
+                return Some(self.parse_bytes_with_key_modifiers(&report, false, modifiers));
+            }
+
+            if pending
+                .last()
+                .is_some_and(|byte| byte.is_ascii_digit() || *byte == b';')
+            {
+                return Some(Vec::new());
+            }
+        }
+
+        Some(self.flush_pending_sgr_mouse_report(maybe_more, modifiers))
+    }
+
+    fn flush_pending_sgr_mouse_report(
+        &mut self,
+        maybe_more: bool,
+        modifiers: KeyModifiers,
+    ) -> Vec<Event> {
+        if self.pending_sgr_mouse_report.is_empty() {
+            return Vec::new();
+        }
+        let report = std::mem::take(&mut self.pending_sgr_mouse_report);
+        self.parse_bytes_with_key_modifiers(&report, maybe_more, modifiers)
+    }
+
+    fn convert_event(
+        &mut self,
+        event: TermwizInputEvent,
+        key_modifiers: KeyModifiers,
+    ) -> Option<Event> {
+        match event {
+            TermwizInputEvent::Key(key) => convert_termwiz_key(key)
+                .map(|key| apply_native_key_modifiers(key, key_modifiers))
+                .map(Event::Key),
+            TermwizInputEvent::Mouse(mouse) => self.convert_sgr_mouse(mouse).map(Event::Mouse),
+            TermwizInputEvent::Resized { cols, rows } => Some(Event::Resize(
+                usize_to_terminal_coord(cols),
+                usize_to_terminal_coord(rows),
+            )),
+            TermwizInputEvent::Paste(text) => Some(Event::Paste(text)),
+            TermwizInputEvent::PixelMouse(_) | TermwizInputEvent::Wake => None,
+        }
+    }
+
+    fn convert_sgr_mouse(&mut self, mouse: TermwizMouseEvent) -> Option<MouseEvent> {
+        let kind = self.mouse.event_kind(mouse.mouse_buttons)?;
+        Some(MouseEvent {
+            kind,
+            column: mouse.x.saturating_sub(1),
+            row: mouse.y.saturating_sub(1),
+            modifiers: convert_termwiz_modifiers(mouse.modifiers),
+        })
+    }
+}
+
+#[cfg(any(windows, test))]
+fn focus_report_starts_with(pending: &[u8]) -> bool {
+    FOCUS_LOST_REPORT.starts_with(pending) || FOCUS_GAINED_REPORT.starts_with(pending)
+}
+
+#[cfg(any(windows, test))]
+impl WindowsVtMouseState {
+    fn event_kind(&mut self, buttons: TermwizMouseButtons) -> Option<MouseEventKind> {
+        if buttons.contains(TermwizMouseButtons::VERT_WHEEL) {
+            return Some(if buttons.contains(TermwizMouseButtons::WHEEL_POSITIVE) {
+                MouseEventKind::ScrollUp
+            } else {
+                MouseEventKind::ScrollDown
+            });
+        }
+        if buttons.contains(TermwizMouseButtons::HORZ_WHEEL) {
+            return Some(if buttons.contains(TermwizMouseButtons::WHEEL_POSITIVE) {
+                MouseEventKind::ScrollLeft
+            } else {
+                MouseEventKind::ScrollRight
+            });
+        }
+
+        let current = termwiz_mouse_button(buttons);
+        match (self.pressed, current) {
+            (None, None) => Some(MouseEventKind::Moved),
+            (None, Some(button)) => {
+                self.pressed = Some(button);
+                Some(MouseEventKind::Down(button))
+            }
+            (Some(button), None) => {
+                self.pressed = None;
+                Some(MouseEventKind::Up(button))
+            }
+            (Some(previous), Some(button)) if previous == button => {
+                Some(MouseEventKind::Drag(button))
+            }
+            (Some(_), Some(button)) => {
+                self.pressed = Some(button);
+                Some(MouseEventKind::Down(button))
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn termwiz_mouse_button(buttons: TermwizMouseButtons) -> Option<MouseButton> {
+    if buttons.contains(TermwizMouseButtons::LEFT) {
+        Some(MouseButton::Left)
+    } else if buttons.contains(TermwizMouseButtons::MIDDLE) {
+        Some(MouseButton::Middle)
+    } else if buttons.contains(TermwizMouseButtons::RIGHT) {
+        Some(MouseButton::Right)
+    } else {
+        None
+    }
+}
+
+#[cfg(any(windows, test))]
+fn convert_termwiz_key(key: TermwizKeyEvent) -> Option<KeyEvent> {
+    let modifiers = convert_termwiz_modifiers(key.modifiers);
+    let code = match key.key {
+        TermwizKeyCode::Char('\r') | TermwizKeyCode::Char('\n') | TermwizKeyCode::Enter => {
+            KeyCode::Enter
+        }
+        TermwizKeyCode::Char('\t') | TermwizKeyCode::Tab
+            if modifiers.contains(KeyModifiers::SHIFT) =>
+        {
+            KeyCode::BackTab
+        }
+        TermwizKeyCode::Char('\t') | TermwizKeyCode::Tab => KeyCode::Tab,
+        TermwizKeyCode::Char('\x08') | TermwizKeyCode::Backspace => KeyCode::Backspace,
+        TermwizKeyCode::Char('\x1b') | TermwizKeyCode::Escape => KeyCode::Esc,
+        TermwizKeyCode::Char('\x7f') | TermwizKeyCode::Delete => KeyCode::Delete,
+        TermwizKeyCode::Char(ch) => KeyCode::Char(ch),
+        TermwizKeyCode::LeftArrow | TermwizKeyCode::ApplicationLeftArrow => KeyCode::Left,
+        TermwizKeyCode::RightArrow | TermwizKeyCode::ApplicationRightArrow => KeyCode::Right,
+        TermwizKeyCode::UpArrow | TermwizKeyCode::ApplicationUpArrow => KeyCode::Up,
+        TermwizKeyCode::DownArrow | TermwizKeyCode::ApplicationDownArrow => KeyCode::Down,
+        TermwizKeyCode::Home | TermwizKeyCode::KeyPadHome => KeyCode::Home,
+        TermwizKeyCode::End | TermwizKeyCode::KeyPadEnd => KeyCode::End,
+        TermwizKeyCode::PageUp | TermwizKeyCode::KeyPadPageUp => KeyCode::PageUp,
+        TermwizKeyCode::PageDown | TermwizKeyCode::KeyPadPageDown => KeyCode::PageDown,
+        TermwizKeyCode::Insert => KeyCode::Insert,
+        TermwizKeyCode::Function(number) => KeyCode::F(number),
+        TermwizKeyCode::CapsLock => KeyCode::CapsLock,
+        TermwizKeyCode::ScrollLock => KeyCode::ScrollLock,
+        TermwizKeyCode::NumLock => KeyCode::NumLock,
+        TermwizKeyCode::PrintScreen => KeyCode::PrintScreen,
+        TermwizKeyCode::Pause => KeyCode::Pause,
+        TermwizKeyCode::Applications | TermwizKeyCode::Menu => KeyCode::Menu,
+        TermwizKeyCode::KeyPadBegin => KeyCode::KeypadBegin,
+        _ => return None,
+    };
+
+    Some(KeyEvent::new_with_kind(
+        code,
+        modifiers,
+        KeyEventKind::Press,
+    ))
+}
+
+#[cfg(any(windows, test))]
+fn apply_native_key_modifiers(mut key: KeyEvent, modifiers: KeyModifiers) -> KeyEvent {
+    key.modifiers |= modifiers;
+    if key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT) {
+        key.code = KeyCode::BackTab;
+    }
+    key
+}
+
+#[cfg(any(windows, test))]
+fn convert_termwiz_modifiers(modifiers: TermwizModifiers) -> KeyModifiers {
+    let mut converted = KeyModifiers::empty();
+    if modifiers.intersects(
+        TermwizModifiers::SHIFT | TermwizModifiers::LEFT_SHIFT | TermwizModifiers::RIGHT_SHIFT,
+    ) {
+        converted |= KeyModifiers::SHIFT;
+    }
+    if modifiers.intersects(
+        TermwizModifiers::ALT | TermwizModifiers::LEFT_ALT | TermwizModifiers::RIGHT_ALT,
+    ) {
+        converted |= KeyModifiers::ALT;
+    }
+    if modifiers.intersects(
+        TermwizModifiers::CTRL | TermwizModifiers::LEFT_CTRL | TermwizModifiers::RIGHT_CTRL,
+    ) {
+        converted |= KeyModifiers::CONTROL;
+    }
+    if modifiers.contains(TermwizModifiers::SUPER) {
+        converted |= KeyModifiers::SUPER;
+    }
+    converted
+}
+
+#[cfg(any(windows, test))]
+fn usize_to_terminal_coord(value: usize) -> u16 {
+    value.min(u16::MAX as usize) as u16
+}
+
+pub(super) fn draw_tui_frame<B>(
+    terminal: &mut Terminal<B>,
+    app: &mut TuiApp,
+) -> std::result::Result<(), B::Error>
+where
+    B: ratatui::backend::Backend,
+{
+    terminal.hide_cursor()?;
+    terminal.draw(|frame| app.render(frame))?;
+    if let Some(target) = app.cursor_target() {
+        terminal.set_cursor_position(target)?;
+        terminal.show_cursor()?;
+        terminal.backend_mut().flush()?;
+    }
+    Ok(())
+}
+
+pub(super) trait TerminalEventSource {
+    fn poll(&mut self, timeout: Duration) -> Result<bool>;
+    fn read_available(&mut self) -> Result<Vec<Event>>;
+}
+
+#[cfg(windows)]
+pub(super) struct TerminalEventReader {
+    inner: windows_terminal_events::WindowsTerminalEventReader,
+}
+
+#[cfg(windows)]
+impl TerminalEventReader {
+    pub(super) fn new() -> Result<Self> {
+        Ok(Self {
+            inner: windows_terminal_events::WindowsTerminalEventReader::new()?,
+        })
+    }
+
+    fn poll(&mut self, timeout: Duration) -> Result<bool> {
+        self.inner.poll(timeout)
+    }
+
+    fn read_available(&mut self) -> Result<Vec<Event>> {
+        self.inner.read_available()
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) struct TerminalEventReader;
+
+#[cfg(not(windows))]
+impl TerminalEventReader {
+    pub(super) fn new() -> Result<Self> {
+        Ok(Self)
+    }
+
+    fn poll(&mut self, timeout: Duration) -> Result<bool> {
+        event::poll(timeout).context("poll terminal input")
+    }
+
+    fn read_available(&mut self) -> Result<Vec<Event>> {
+        let mut events = vec![event::read().context("read terminal input")?];
+        while event::poll(Duration::ZERO).context("poll terminal input")? {
+            events.push(event::read().context("read terminal input")?);
+        }
+        Ok(events)
+    }
+}
+
+impl TerminalEventSource for TerminalEventReader {
+    fn poll(&mut self, timeout: Duration) -> Result<bool> {
+        TerminalEventReader::poll(self, timeout)
+    }
+
+    fn read_available(&mut self) -> Result<Vec<Event>> {
+        TerminalEventReader::read_available(self)
+    }
+}
+
+#[cfg(windows)]
+mod windows_terminal_events {
+    use super::*;
+    use std::io;
+    use std::mem::MaybeUninit;
+
+    use winapi::shared::minwindef::{DWORD, FALSE};
+    use winapi::shared::winerror::WAIT_TIMEOUT;
+    use winapi::um::consoleapi::{GetNumberOfConsoleInputEvents, ReadConsoleInputW};
+    use winapi::um::handleapi::INVALID_HANDLE_VALUE;
+    use winapi::um::processenv::GetStdHandle;
+    use winapi::um::synchapi::WaitForSingleObject;
+    use winapi::um::winbase::{STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
+    use winapi::um::wincon::{
+        CONSOLE_SCREEN_BUFFER_INFO, DOUBLE_CLICK, FOCUS_EVENT, FROM_LEFT_1ST_BUTTON_PRESSED,
+        FROM_LEFT_2ND_BUTTON_PRESSED, FROM_LEFT_3RD_BUTTON_PRESSED, FROM_LEFT_4TH_BUTTON_PRESSED,
+        GetConsoleScreenBufferInfo, INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD, MOUSE_EVENT,
+        MOUSE_EVENT_RECORD, MOUSE_HWHEELED, MOUSE_MOVED, MOUSE_WHEELED, RIGHTMOST_BUTTON_PRESSED,
+        WINDOW_BUFFER_SIZE_EVENT,
+    };
+    use winapi::um::winnt::HANDLE;
+    use winapi::um::winuser;
+
+    pub(super) struct WindowsTerminalEventReader {
+        input: HANDLE,
+        output: HANDLE,
+        converter: WindowsVtInputConverter,
+        native_mouse: NativeMouseButtons,
+        pending: VecDeque<Event>,
+    }
+
+    impl WindowsTerminalEventReader {
+        pub(super) fn new() -> Result<Self> {
+            Ok(Self {
+                input: console_handle(STD_INPUT_HANDLE).context("get console input handle")?,
+                output: console_handle(STD_OUTPUT_HANDLE).context("get console output handle")?,
+                converter: WindowsVtInputConverter::new(),
+                native_mouse: NativeMouseButtons::default(),
+                pending: VecDeque::new(),
+            })
+        }
+
+        pub(super) fn poll(&mut self, timeout: Duration) -> Result<bool> {
+            windows_terminal_mode::repair_virtual_terminal_input()?;
+            if !self.pending.is_empty() {
+                return Ok(true);
+            }
+
+            match unsafe { WaitForSingleObject(self.input, duration_to_wait_ms(timeout)) } {
+                WAIT_OBJECT_0 => Ok(true),
+                WAIT_TIMEOUT => {
+                    self.pending.extend(self.converter.flush());
+                    Ok(!self.pending.is_empty())
+                }
+                WAIT_FAILED => Err(io::Error::last_os_error()).context("poll console input"),
+                other => bail!("unexpected console input wait status {other}"),
+            }
+        }
+
+        pub(super) fn read_available(&mut self) -> Result<Vec<Event>> {
+            let mut events = self.pending.drain(..).collect::<Vec<_>>();
+            loop {
+                let available = self.available_records()?;
+                if available == 0 {
+                    break;
+                }
+                let records = self.read_records(available.min(128))?;
+                if records.is_empty() {
+                    break;
+                }
+                for record in records {
+                    self.convert_record(&record, &mut events)?;
+                }
+            }
+            Ok(events)
+        }
+
+        fn available_records(&self) -> Result<DWORD> {
+            let mut count = 0;
+            if unsafe { GetNumberOfConsoleInputEvents(self.input, &mut count) } == 0 {
+                return Err(io::Error::last_os_error()).context("get console input event count");
+            }
+            Ok(count)
+        }
+
+        fn read_records(&self, count: DWORD) -> Result<Vec<INPUT_RECORD>> {
+            let mut records = Vec::<INPUT_RECORD>::with_capacity(count as usize);
+            let mut read = 0;
+            if unsafe { ReadConsoleInputW(self.input, records.as_mut_ptr(), count, &mut read) } == 0
+            {
+                return Err(io::Error::last_os_error()).context("read console input records");
+            }
+            unsafe {
+                records.set_len(read as usize);
+            }
+            Ok(records)
+        }
+
+        fn convert_record(&mut self, record: &INPUT_RECORD, events: &mut Vec<Event>) -> Result<()> {
+            match record.EventType {
+                KEY_EVENT => {
+                    let key = unsafe { record.Event.KeyEvent() };
+                    self.convert_key_record(key, events);
+                }
+                MOUSE_EVENT => {
+                    let mouse = unsafe { record.Event.MouseEvent() };
+                    if let Some(event) = self.convert_mouse_record(mouse) {
+                        events.push(Event::Mouse(event));
+                    }
+                }
+                WINDOW_BUFFER_SIZE_EVENT => {
+                    let resize = unsafe { record.Event.WindowBufferSizeEvent() };
+                    events.push(Event::Resize(
+                        windows_resize_coord(resize.dwSize.X),
+                        windows_resize_coord(resize.dwSize.Y),
+                    ));
+                }
+                FOCUS_EVENT => {
+                    let focus = unsafe { record.Event.FocusEvent() };
+                    events.push(if focus.bSetFocus != FALSE {
+                        Event::FocusGained
+                    } else {
+                        Event::FocusLost
+                    });
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn convert_key_record(&mut self, key: &KEY_EVENT_RECORD, events: &mut Vec<Event>) {
+            if key.bKeyDown == 0 {
+                return;
+            }
+
+            let repeat_count = key.wRepeatCount.max(1);
+            let unicode = unsafe { *key.uChar.UnicodeChar() };
+            if unicode != 0 {
+                let modifiers = windows_control_key_modifiers(key.dwControlKeyState);
+                for _ in 0..repeat_count {
+                    events.extend(self.converter.parse_utf16_unit(unicode, modifiers, true));
+                }
+                return;
+            }
+
+            self.converter.clear_pending_utf16_surrogate();
+            if let Some(event) = native_key_event(key) {
+                events.extend(std::iter::repeat_n(
+                    Event::Key(event),
+                    repeat_count as usize,
+                ));
+            }
+        }
+
+        fn convert_mouse_record(&mut self, mouse: &MOUSE_EVENT_RECORD) -> Option<MouseEvent> {
+            let modifiers = windows_control_key_modifiers(mouse.dwControlKeyState);
+            let current = NativeMouseButtons::from_state(mouse.dwButtonState);
+            let kind = match mouse.dwEventFlags {
+                0 | DOUBLE_CLICK => self.native_mouse.press_release_kind(current),
+                MOUSE_MOVED => Some(if let Some(button) = current.pressed_button() {
+                    MouseEventKind::Drag(button)
+                } else {
+                    MouseEventKind::Moved
+                }),
+                MOUSE_WHEELED => mouse_wheel_delta(mouse.dwButtonState).map(|delta| {
+                    if delta < 0 {
+                        MouseEventKind::ScrollDown
+                    } else {
+                        MouseEventKind::ScrollUp
+                    }
+                }),
+                MOUSE_HWHEELED => mouse_wheel_delta(mouse.dwButtonState).map(|delta| {
+                    if delta < 0 {
+                        MouseEventKind::ScrollLeft
+                    } else {
+                        MouseEventKind::ScrollRight
+                    }
+                }),
+                _ => None,
+            };
+            self.native_mouse = current;
+            kind.map(|kind| MouseEvent {
+                kind,
+                column: mouse.dwMousePosition.X.max(0) as u16,
+                row: self.relative_mouse_row(mouse.dwMousePosition.Y),
+                modifiers,
+            })
+        }
+
+        fn relative_mouse_row(&self, row: i16) -> u16 {
+            let mut info = MaybeUninit::<CONSOLE_SCREEN_BUFFER_INFO>::uninit();
+            if unsafe { GetConsoleScreenBufferInfo(self.output, info.as_mut_ptr()) } == 0 {
+                return row.max(0) as u16;
+            }
+            let info = unsafe { info.assume_init() };
+            row.saturating_sub(info.srWindow.Top).max(0) as u16
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, Default)]
+    struct NativeMouseButtons {
+        left: bool,
+        right: bool,
+        middle: bool,
+    }
+
+    impl NativeMouseButtons {
+        fn from_state(state: DWORD) -> Self {
+            Self {
+                left: state & FROM_LEFT_1ST_BUTTON_PRESSED != 0,
+                right: state
+                    & (RIGHTMOST_BUTTON_PRESSED
+                        | FROM_LEFT_3RD_BUTTON_PRESSED
+                        | FROM_LEFT_4TH_BUTTON_PRESSED)
+                    != 0,
+                middle: state & FROM_LEFT_2ND_BUTTON_PRESSED != 0,
+            }
+        }
+
+        fn pressed_button(self) -> Option<MouseButton> {
+            if self.right {
+                Some(MouseButton::Right)
+            } else if self.middle {
+                Some(MouseButton::Middle)
+            } else if self.left {
+                Some(MouseButton::Left)
+            } else {
+                None
+            }
+        }
+
+        fn press_release_kind(&self, current: Self) -> Option<MouseEventKind> {
+            if current.left && !self.left {
+                Some(MouseEventKind::Down(MouseButton::Left))
+            } else if !current.left && self.left {
+                Some(MouseEventKind::Up(MouseButton::Left))
+            } else if current.right && !self.right {
+                Some(MouseEventKind::Down(MouseButton::Right))
+            } else if !current.right && self.right {
+                Some(MouseEventKind::Up(MouseButton::Right))
+            } else if current.middle && !self.middle {
+                Some(MouseEventKind::Down(MouseButton::Middle))
+            } else if !current.middle && self.middle {
+                Some(MouseEventKind::Up(MouseButton::Middle))
+            } else {
+                None
+            }
+        }
+    }
+
+    fn console_handle(handle: DWORD) -> Result<HANDLE> {
+        let handle = unsafe { GetStdHandle(handle) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            bail!("standard console handle unavailable");
+        }
+        Ok(handle)
+    }
+
+    fn duration_to_wait_ms(timeout: Duration) -> DWORD {
+        timeout.as_millis().min(DWORD::MAX as u128) as DWORD
+    }
+
+    fn native_key_event(key: &KEY_EVENT_RECORD) -> Option<KeyEvent> {
+        let mut code = native_key_code(key.wVirtualKeyCode)?;
+        let modifiers = windows_control_key_modifiers(key.dwControlKeyState);
+        if code == KeyCode::Tab && modifiers.contains(KeyModifiers::SHIFT) {
+            code = KeyCode::BackTab;
+        }
+        Some(KeyEvent::new_with_kind(
+            code,
+            modifiers,
+            KeyEventKind::Press,
+        ))
+    }
+
+    fn native_key_code(virtual_key: u16) -> Option<KeyCode> {
+        let key = virtual_key as i32;
+        if (winuser::VK_F1..=winuser::VK_F24).contains(&key) {
+            return Some(KeyCode::F((key - winuser::VK_F1 + 1) as u8));
+        }
+        match key {
+            winuser::VK_BACK => Some(KeyCode::Backspace),
+            winuser::VK_TAB => Some(KeyCode::Tab),
+            winuser::VK_RETURN => Some(KeyCode::Enter),
+            winuser::VK_ESCAPE => Some(KeyCode::Esc),
+            winuser::VK_PRIOR => Some(KeyCode::PageUp),
+            winuser::VK_NEXT => Some(KeyCode::PageDown),
+            winuser::VK_END => Some(KeyCode::End),
+            winuser::VK_HOME => Some(KeyCode::Home),
+            winuser::VK_LEFT => Some(KeyCode::Left),
+            winuser::VK_UP => Some(KeyCode::Up),
+            winuser::VK_RIGHT => Some(KeyCode::Right),
+            winuser::VK_DOWN => Some(KeyCode::Down),
+            winuser::VK_INSERT => Some(KeyCode::Insert),
+            winuser::VK_DELETE => Some(KeyCode::Delete),
+            winuser::VK_CAPITAL => Some(KeyCode::CapsLock),
+            winuser::VK_SCROLL => Some(KeyCode::ScrollLock),
+            winuser::VK_NUMLOCK => Some(KeyCode::NumLock),
+            winuser::VK_SNAPSHOT => Some(KeyCode::PrintScreen),
+            winuser::VK_PAUSE => Some(KeyCode::Pause),
+            winuser::VK_APPS => Some(KeyCode::Menu),
+            _ => None,
+        }
+    }
+
+    fn windows_control_key_modifiers(state: DWORD) -> KeyModifiers {
+        use winapi::um::wincon::{
+            LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED,
+            SHIFT_PRESSED,
+        };
+
+        let mut modifiers = KeyModifiers::empty();
+        if state & SHIFT_PRESSED != 0 {
+            modifiers |= KeyModifiers::SHIFT;
+        }
+        if state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) != 0 {
+            modifiers |= KeyModifiers::CONTROL;
+        }
+        if state & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED) != 0 {
+            modifiers |= KeyModifiers::ALT;
+        }
+        modifiers
+    }
+
+    fn windows_resize_coord(value: i16) -> u16 {
+        i32::from(value).saturating_add(1).clamp(0, u16::MAX as i32) as u16
+    }
+
+    fn mouse_wheel_delta(button_state: DWORD) -> Option<i16> {
+        let delta = ((button_state >> 16) & 0xffff) as u16 as i16;
+        (delta != 0).then_some(delta)
+    }
+}
+
+pub(super) fn setup_terminal() -> Result<(TuiTerminal, TerminalRestoreState)> {
+    let restore_state = TerminalRestoreState::capture()?;
+    let setup_result = (|| -> Result<TuiTerminal> {
+        #[cfg(windows)]
+        {
+            windows_terminal_mode::enable_virtual_terminal_output()
+                .context("enable console virtual terminal output")?;
+        }
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen, EnableFocusChange)?;
+        push_keyboard_enhancement(&mut stdout)?;
+        enable_bracketed_paste(&mut stdout)?;
+        #[cfg(windows)]
+        {
+            windows_terminal_mode::enable_virtual_terminal_input()
+                .context("enable console virtual terminal input")?;
+        }
+        enable_terminal_mouse_capture(&mut stdout)?;
+        let backend = CrosstermBackend::new(stdout);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.clear()?;
+        Ok(terminal)
+    })();
+
+    match setup_result {
+        Ok(terminal) => Ok((terminal, restore_state)),
+        Err(error) => {
+            let _ = restore_state.restore();
+            Err(error)
+        }
+    }
+}
+
+pub(super) fn restore_terminal(
+    terminal: &mut TuiTerminal,
+    restore_state: TerminalRestoreState,
+) -> Result<()> {
+    let mut first_error = None;
+
+    record_restore_error(
+        &mut first_error,
+        disable_terminal_mouse_capture(terminal.backend_mut()),
+    );
+    record_restore_error(
+        &mut first_error,
+        disable_bracketed_paste(terminal.backend_mut()),
+    );
+    record_restore_error(
+        &mut first_error,
+        pop_keyboard_enhancement(terminal.backend_mut()),
+    );
+    record_restore_error(
+        &mut first_error,
+        execute!(
+            terminal.backend_mut(),
+            DisableFocusChange,
+            LeaveAlternateScreen
+        )
+        .context("restore terminal screen"),
+    );
+    record_restore_error(
+        &mut first_error,
+        terminal.show_cursor().context("show terminal cursor"),
+    );
+    record_restore_error(&mut first_error, restore_state.restore());
+
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn restore_terminal_after_panic() {
+    let mut stdout = io::stdout();
+    let _ = disable_terminal_mouse_capture(&mut stdout);
+    let _ = disable_bracketed_paste(&mut stdout);
+    let _ = pop_keyboard_enhancement(&mut stdout);
+    let _ = execute!(stdout, DisableFocusChange, LeaveAlternateScreen);
+    let _ = crossterm::terminal::disable_raw_mode();
+    let _ = stdout.flush();
+}
+
+pub(super) struct TerminalRestoreGuard {
+    terminal: Option<TuiTerminal>,
+    restore_state: Option<TerminalRestoreState>,
+}
+
+impl TerminalRestoreGuard {
+    pub(super) fn new(terminal: TuiTerminal, restore_state: TerminalRestoreState) -> Self {
+        Self {
+            terminal: Some(terminal),
+            restore_state: Some(restore_state),
+        }
+    }
+
+    pub(super) fn terminal_mut(&mut self) -> &mut TuiTerminal {
+        self.terminal
+            .as_mut()
+            .expect("terminal guard always owns terminal before restore")
+    }
+
+    pub(super) fn restore(mut self) -> Result<()> {
+        let mut terminal = self
+            .terminal
+            .take()
+            .expect("terminal guard restore called once");
+        let restore_state = self
+            .restore_state
+            .take()
+            .expect("terminal guard restore called once");
+        restore_terminal(&mut terminal, restore_state)
+    }
+}
+
+impl Drop for TerminalRestoreGuard {
+    fn drop(&mut self) {
+        if let (Some(mut terminal), Some(restore_state)) =
+            (self.terminal.take(), self.restore_state.take())
+        {
+            let _ = restore_terminal(&mut terminal, restore_state);
+        }
+    }
+}
+
+#[cfg(test)]
+mod terminal_mode_tests {
+    use super::*;
+
+    #[test]
+    fn windows_terminal_input_mode_preserves_existing_bits() {
+        let existing = 0x0020 | 0x0400 | 0x4000;
+
+        let mode = windows_terminal_input_mode(existing);
+
+        assert_eq!(mode & existing, existing);
+    }
+
+    #[test]
+    fn windows_terminal_input_mode_clears_processed_input() {
+        let mode = windows_terminal_input_mode(WINDOWS_ENABLE_PROCESSED_INPUT | 0x4000);
+
+        assert_eq!(mode & WINDOWS_ENABLE_PROCESSED_INPUT, 0);
+        assert_ne!(mode & 0x4000, 0);
+    }
+
+    #[test]
+    fn windows_terminal_input_mode_enables_vt_mouse_and_window_input() {
+        let mode = windows_terminal_input_mode(0);
+
+        assert_ne!(mode & WINDOWS_ENABLE_MOUSE_INPUT, 0);
+        assert_ne!(mode & WINDOWS_ENABLE_WINDOW_INPUT, 0);
+        assert_ne!(mode & WINDOWS_ENABLE_EXTENDED_FLAGS, 0);
+        assert_ne!(mode & WINDOWS_ENABLE_VIRTUAL_TERMINAL_INPUT, 0);
+    }
+
+    #[test]
+    fn windows_terminal_input_mode_clears_quick_edit() {
+        let mode = windows_terminal_input_mode(
+            WINDOWS_ENABLE_MOUSE_INPUT | WINDOWS_ENABLE_QUICK_EDIT_MODE | 0x4000,
+        );
+
+        assert_eq!(mode & WINDOWS_ENABLE_QUICK_EDIT_MODE, 0);
+        assert_ne!(mode & 0x4000, 0);
+    }
+
+    #[test]
+    fn windows_terminal_input_mode_preserves_virtual_terminal_input() {
+        let mode = windows_terminal_input_mode(WINDOWS_ENABLE_VIRTUAL_TERMINAL_INPUT | 0x4000);
+
+        assert_ne!(mode & WINDOWS_ENABLE_VIRTUAL_TERMINAL_INPUT, 0);
+        assert_ne!(mode & 0x4000, 0);
+    }
+
+    #[test]
+    fn windows_virtual_terminal_output_mode_enables_processing() {
+        let existing = 0x0001 | 0x0002 | 0x0100;
+
+        let mode = windows_virtual_terminal_output_mode(existing);
+
+        assert_eq!(mode & existing, existing);
+        assert_ne!(mode & WINDOWS_ENABLE_VIRTUAL_TERMINAL_PROCESSING, 0);
+    }
+
+    #[test]
+    fn windows_vt_bracketed_paste_emits_single_paste_event() {
+        let mut converter = WindowsVtInputConverter::new();
+
+        let events = converter.parse_bytes(b"\x1b[200~first\nsecond\x1b[201~", false);
+
+        assert_eq!(events, vec![Event::Paste("first\nsecond".to_owned())]);
+    }
+
+    #[test]
+    fn windows_vt_bracketed_paste_can_span_reads() {
+        let mut converter = WindowsVtInputConverter::new();
+
+        assert!(
+            converter
+                .parse_bytes(b"\x1b[20", true)
+                .into_iter()
+                .chain(converter.parse_bytes(b"0~first\n", true))
+                .collect::<Vec<_>>()
+                .is_empty()
+        );
+        let events = converter.parse_bytes(b"second\x1b[201~", false);
+
+        assert_eq!(events, vec![Event::Paste("first\nsecond".to_owned())]);
+    }
+
+    #[test]
+    fn windows_vt_focus_reports_emit_focus_events() {
+        let mut converter = WindowsVtInputConverter::new();
+
+        let events = converter.parse_bytes(b"\x1b[O\x1b[I", false);
+
+        assert_eq!(events, vec![Event::FocusLost, Event::FocusGained]);
+    }
+
+    #[test]
+    fn windows_vt_focus_reports_can_span_utf16_key_records() {
+        let mut converter = WindowsVtInputConverter::new();
+        let mut events = Vec::new();
+
+        for unit in "\x1b[O\x1b[I".encode_utf16() {
+            events.extend(converter.parse_utf16_unit(unit, KeyModifiers::NONE, true));
+        }
+        events.extend(converter.flush());
+
+        assert_eq!(events, vec![Event::FocusLost, Event::FocusGained]);
+    }
+
+    #[test]
+    fn windows_vt_bracketed_paste_keeps_focus_reports_as_text() {
+        let mut converter = WindowsVtInputConverter::new();
+        let payload = "first\x1b[Osecond\x1b[I";
+        let input = format!("\x1b[200~{payload}\x1b[201~");
+
+        let events = converter.parse_bytes(input.as_bytes(), false);
+
+        assert_eq!(events, vec![Event::Paste(payload.to_owned())]);
+    }
+
+    #[test]
+    fn windows_vt_literal_focus_text_without_escape_stays_text() {
+        let mut converter = WindowsVtInputConverter::new();
+
+        let events = converter.parse_bytes(b"[O[I", false);
+
+        assert_eq!(
+            events,
+            vec![
+                Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Char('['),
+                    KeyModifiers::NONE,
+                    KeyEventKind::Press,
+                )),
+                Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Char('O'),
+                    KeyModifiers::NONE,
+                    KeyEventKind::Press,
+                )),
+                Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Char('['),
+                    KeyModifiers::NONE,
+                    KeyEventKind::Press,
+                )),
+                Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Char('I'),
+                    KeyModifiers::NONE,
+                    KeyEventKind::Press,
+                )),
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_vt_unicode_control_keys_keep_native_modifiers() {
+        for modifiers in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
+            let mut converter = WindowsVtInputConverter::new();
+
+            let events = converter.parse_utf16_unit('\r' as u16, modifiers, false);
+
+            assert_eq!(
+                events,
+                vec![Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Enter,
+                    modifiers,
+                    KeyEventKind::Press,
+                ))]
+            );
+        }
+    }
+
+    #[test]
+    fn windows_vt_control_character_uses_native_control_modifier() {
+        let mut converter = WindowsVtInputConverter::new();
+
+        let events = converter.parse_utf16_unit('\x03' as u16, KeyModifiers::CONTROL, false);
+
+        assert_eq!(
+            events,
+            vec![Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+                KeyEventKind::Press,
+            ))]
+        );
+    }
+
+    #[test]
+    fn windows_vt_bracketed_paste_preserves_utf16_surrogate_pair() {
+        let mut converter = WindowsVtInputConverter::new();
+        let ch = char::from_u32(0x1f600).unwrap();
+        let mut units = [0_u16; 2];
+        let units = ch.encode_utf16(&mut units);
+
+        let mut events = converter.parse_bytes(b"\x1b[200~", true);
+        events.extend(converter.parse_utf16_unit(units[0], KeyModifiers::NONE, true));
+        events.extend(converter.parse_utf16_unit(units[1], KeyModifiers::NONE, true));
+        events.extend(converter.parse_bytes(b"\x1b[201~", false));
+
+        assert_eq!(events, vec![Event::Paste(ch.to_string())]);
+    }
+
+    #[test]
+    fn windows_vt_bracketed_paste_preserves_pending_escape_before_surrogate_pair() {
+        let mut converter = WindowsVtInputConverter::new();
+        let ch = char::from_u32(0x1f600).unwrap();
+        let mut units = [0_u16; 2];
+        let units = ch.encode_utf16(&mut units);
+
+        let mut events = converter.parse_bytes(b"\x1b[200~", true);
+        events.extend(converter.parse_utf16_unit('\x1b' as u16, KeyModifiers::NONE, true));
+        events.extend(converter.parse_utf16_unit(units[0], KeyModifiers::NONE, true));
+        events.extend(converter.parse_utf16_unit(units[1], KeyModifiers::NONE, true));
+        events.extend(converter.parse_bytes(b"\x1b[201~", false));
+
+        assert_eq!(events, vec![Event::Paste(format!("\x1b{ch}"))]);
+    }
+
+    #[test]
+    fn windows_vt_sgr_mouse_coordinates_are_zero_based() {
+        let mut converter = WindowsVtInputConverter::new();
+
+        let events = converter.parse_bytes(b"\x1b[<0;11;6M", false);
+
+        assert_eq!(
+            events,
+            vec![Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            })]
+        );
+    }
+
+    #[test]
+    fn windows_vt_sgr_mouse_report_can_span_utf16_key_records() {
+        let mut converter = WindowsVtInputConverter::new();
+        let mut events = Vec::new();
+
+        for unit in "\x1b[<35;10;5M".encode_utf16() {
+            events.extend(converter.parse_utf16_unit(unit, KeyModifiers::NONE, true));
+        }
+        events.extend(converter.flush());
+
+        assert_eq!(
+            events,
+            vec![Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 9,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            })]
+        );
+    }
+
+    #[test]
+    fn mouse_capture_enable_sequence_uses_button_drag_and_sgr_modes() {
+        let enable = TERMINAL_MOUSE_CAPTURE_ENABLE_SEQUENCE;
+
+        assert!(enable.contains("\x1b[?1000h"));
+        assert!(enable.contains("\x1b[?1002h"));
+        assert!(enable.contains("\x1b[?1006h"));
+        assert!(!enable.contains("\x1b[?1003h"));
+        assert!(!enable.contains("\x1b[?1015h"));
+    }
+
+    #[test]
+    fn mouse_capture_disable_sequence_clears_known_mouse_modes() {
+        let disable = TERMINAL_MOUSE_CAPTURE_DISABLE_SEQUENCE;
+
+        assert!(disable.contains("\x1b[?1006l"));
+        assert!(disable.contains("\x1b[?1015l"));
+        assert!(disable.contains("\x1b[?1003l"));
+        assert!(disable.contains("\x1b[?1002l"));
+        assert!(disable.contains("\x1b[?1000l"));
+    }
+
+    #[test]
+    fn bracketed_paste_ansi_sequences_use_terminal_mode_2004() {
+        use crossterm::Command;
+
+        let mut enable = String::new();
+        EnableBracketedPaste.write_ansi(&mut enable).unwrap();
+        assert_eq!(enable, "\x1b[?2004h");
+
+        let mut disable = String::new();
+        DisableBracketedPaste.write_ansi(&mut disable).unwrap();
+        assert_eq!(disable, "\x1b[?2004l");
+    }
+
+    #[test]
+    fn keyboard_enhancement_ansi_sequences_push_and_pop() {
+        use crossterm::Command;
+
+        let mut push = String::new();
+        PushKeyboardEnhancementFlags(keyboard_enhancement_flags())
+            .write_ansi(&mut push)
+            .unwrap();
+        assert_eq!(push, "\x1b[>1u");
+
+        let mut pop = String::new();
+        PopKeyboardEnhancementFlags.write_ansi(&mut pop).unwrap();
+        assert_eq!(pop, "\x1b[<1u");
+    }
+}

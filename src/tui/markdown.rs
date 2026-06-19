@@ -1,0 +1,135 @@
+use super::*;
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+mod ansi;
+mod mermaid;
+mod renderer;
+mod table;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MarkdownPreviewOptions {
+    pub(super) max_width: Option<usize>,
+    pub(super) ascii: bool,
+    pub(super) color: bool,
+}
+
+impl Default for MarkdownPreviewOptions {
+    fn default() -> Self {
+        Self {
+            max_width: None,
+            ascii: false,
+            color: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MarkdownPreviewCacheKey {
+    pub(super) source_hash: u64,
+    pub(super) max_width: Option<usize>,
+    pub(super) ascii: bool,
+    pub(super) color: bool,
+    pub(super) palette: ThemePalette,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct MarkdownPreviewCache {
+    pub(super) key: MarkdownPreviewCacheKey,
+    pub(super) text: Text<'static>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct MarkdownPreviewText {
+    pub(super) text: Text<'static>,
+    pub(super) source_lines: Vec<String>,
+    pub(super) line_source_spans: Vec<Option<MarkdownSourceLineSpan>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MarkdownSourceLineSpan {
+    pub(super) start: usize,
+    pub(super) end: usize,
+}
+
+impl MarkdownSourceLineSpan {
+    fn merge(self, other: Self) -> Self {
+        Self {
+            start: self.start.min(other.start),
+            end: self.end.max(other.end),
+        }
+    }
+}
+
+pub(super) fn markdown_preview_text(
+    lines: &[String],
+    palette: ThemePalette,
+    options: MarkdownPreviewOptions,
+) -> Text<'static> {
+    let source = markdown_source(lines);
+    renderer::MarkdownRenderer::new(palette, options).render(&source)
+}
+
+pub(super) fn markdown_preview_text_with_source_map(
+    lines: &[String],
+    palette: ThemePalette,
+    options: MarkdownPreviewOptions,
+) -> MarkdownPreviewText {
+    let source = markdown_source(lines);
+    renderer::MarkdownRenderer::new(palette, options).render_with_source_spans(&source)
+}
+
+pub(super) fn markdown_preview_cache_key(
+    lines: &[String],
+    palette: ThemePalette,
+    options: MarkdownPreviewOptions,
+) -> MarkdownPreviewCacheKey {
+    let mut hasher = DefaultHasher::new();
+    lines.hash(&mut hasher);
+    MarkdownPreviewCacheKey {
+        source_hash: hasher.finish(),
+        max_width: options.max_width,
+        ascii: options.ascii,
+        color: options.color,
+        palette,
+    }
+}
+
+pub(super) fn is_markdown_path(path: &Utf8Path) -> bool {
+    matches!(
+        path.extension().map(str::to_ascii_lowercase).as_deref(),
+        Some("md" | "markdown")
+    )
+}
+
+pub(super) fn render_mermaid_lines(
+    source: &str,
+    palette: ThemePalette,
+    options: MarkdownPreviewOptions,
+) -> std::result::Result<Vec<Line<'static>>, mermaid_text::Error> {
+    mermaid::render_mermaid_lines(source, palette, options)
+}
+
+pub(super) fn ansi_sgr_lines(source: &str, base_style: Style) -> Vec<Line<'static>> {
+    ansi::ansi_sgr_lines(source, base_style)
+}
+
+fn markdown_source(lines: &[String]) -> String {
+    lines.join("\n")
+}
+
+fn merge_optional_source_span(
+    current: Option<MarkdownSourceLineSpan>,
+    next: Option<MarkdownSourceLineSpan>,
+) -> Option<MarkdownSourceLineSpan> {
+    match (current, next) {
+        (Some(current), Some(next)) => Some(current.merge(next)),
+        (Some(current), None) => Some(current),
+        (None, Some(next)) => Some(next),
+        (None, None) => None,
+    }
+}

@@ -1,0 +1,142 @@
+# Workflows
+
+Forgra workflows are compiled Rust implementations registered in the built-in registry. Configuration selects harness and runtime policy; it does not define the workflow graph. `src/workflows/types.rs` is the public type facade, with focused definitions under `src/workflows/types/`.
+
+Built-in steps, prompt snapshots, structured artifacts, and persisted prompt state use Prompt Contract V2. Each step has a stable catalog prompt, an explicit version-2 output contract, and either schema-backed JSON or non-empty Markdown output.
+
+## Graph contract
+
+A workflow builds a validated `WorkflowGraph` for `WorkflowInput`. The graph is a DAG of typed steps, with an optional explicit final step.
+
+| Step field | Contract |
+| --- | --- |
+| Identity | Stable step ID and a non-empty single-line description. |
+| Kind | Harness, built-in tool, or ask-user. |
+| Dependencies | `required_artifacts` IDs form graph edges and are supplied to the step prompt/tool. `run_after` IDs are ordering-only edges: they are not rendered into prompts and do not contribute mutating lineage. |
+| Mode | Read-only or mutating. |
+| Output | Schema-backed JSON or non-empty Markdown. |
+| Prompt | Required stable `prompt_catalog_id`; execution renders current runtime values from the catalog. |
+| Contract | Required `output_contract_version = 2`. Missing or different versions are rejected. |
+| Harness policy | Harness kind, role/profile lookup, permission posture, optional model/effort and skill selection. |
+| Runtime policy | Timeout, retries, checkpoint behavior, automation mode, change scope, and any explicit no-change allowance. |
+
+`timeout_seconds = 0` removes the wall-clock deadline for a harness step. Check/tool timeouts remain separately bounded; a zero check timeout selects the task-runner default.
+
+Graph construction rejects empty graphs, invalid or duplicate IDs, missing artifact or ordering references, duplicate/mixed dependency declarations, cycles across either edge kind, invalid final steps, malformed tool/question definitions, bad checkpoint references, invalid change scopes, and ambiguous mutating lineage. Multiple mutating parents require an explicit merge tool rather than an implicit choice of state.
+
+## Built-in workflows
+
+`forgra workflow list --json` exposes only public workflows.
+
+| ID | Shape and result |
+| --- | --- |
+| `ask` | One read-only Markdown step writing `output.md` in its execution directory. It looks up the `plan` profile but has no workflow role on the invocation and no checkpoint. |
+| `plan_implement_review` | `plan` -> `implement` -> `checks` -> `review` -> `git`. The plan writes execution `plan.md`; plan and review are manual checkpoints by default; implementation is mutating; checks and review inspect the same worktree; `git` replays onto current target `HEAD` and produces commit-message JSON as the final artifact. |
+
+Hidden workflows are registered support mechanisms, not public launch choices:
+
+| ID | Owner and purpose |
+| --- | --- |
+| `__for_each_items` | TUI prompt-to-item extraction for `/for-each --from-prompt`. |
+| `__suggest_features` | TUI structured feature suggestions. |
+| `__audit_codebase_modules` | TUI subsystem extraction for codebase audits. |
+| `__audit_codebase_prompt` | Deep-audit prompt refinement. |
+| `__audit_codebase_summary` | Structured audit finding aggregation. |
+
+The hidden workflows remain ordinary validated workflow graphs. Deep-audit prompt refinement writes execution `output.json`, paired audits consume that structured output, and audit summary tasks resolve each child's latest execution `output.md`. Their fanout, modal, and follow-up behavior belongs to the [TUI guide](tui.md).
+
+## Harness and runtime resolution
+
+Harness profiles in `.forgra/config.json` can select `codex`, `claude`, `antigravity`, or `opencode`. The parser accepts `agy` as an Antigravity alias but writes and displays `antigravity`.
+
+- Codex workflow steps always use `codex app-server --stdio`.
+- Claude Code, Antigravity, and opencode route automatically to supported native or headless PTY execution. Antigravity executes through `agy`; Forgra does not use `agy --print` or the Python SDK.
+- Antigravity profiles preserve `approval_policy: full_access` and pass `--dangerously-skip-permissions` to both headless workflow and interactive TUI launches. This flag takes precedence over the read-only posture's `--sandbox` flag.
+- Project environment setup is resolved before project-facing checks, harnesses, and Codex app-server processes. Internal git plumbing does not inherit it.
+- Skills are resolved from project and global skill roots, validated, and converted to a harness-specific prompt/command prefix.
+
+`TaskOptions` can override a single task's step harness, model, effort, Codex sandbox, automation mode, skill, checks, bypass state, and role profile. It also carries dependencies, labels, serial/subtask state, tracker source, images, and delivery settings. The durable options snapshot is restored for start, resume, retry, checkpoint answers, and harness-question answers. Effective invocation metadata records runtime overrides.
+
+The retired `__subtask_planner` workflow is likewise absent from the registry. Historical planner tasks may resume from their embedded graph and render `workflow.__subtask_planner.plan_subtasks` only from their persisted prompt snapshot. The current prompt catalog has no active definition for that ID, so old configured overrides are inert orphan entries. Planner completion has no review or group-creation follow-up.
+
+Structured schemas are normalized once when a structured step or direct contract is built: local references are inlined, unsupported annotations/defaults are removed, every object is closed, every property is required, and optional values are represented by required nullable keys. Every adapter receives that identical schema, and Forgra validates the response with it before typed parsing and semantic validation. One repair attempt is allowed; it repeats the authoritative objective and includes a bounded head/tail excerpt of the rejected output as untrusted evidence. Non-Codex headless PTY JSON scanning continues after `FORGRA_JSON_RESPONSE_BEGIN`, ignoring terminal noise and invalid candidates until schema-valid JSON appears or the process exits/times out. Markdown output must be inside the expected markers and non-empty.
+
+## Task lifecycle
+
+1. Preparation resolves the workflow, normalizes the target, requires git, validates task dependencies, builds the graph, and writes root `task.json` with required `storage_layout = execution_v1`, plus graph, runtime-option, and effective prompt-dependency snapshots. Discovery silently skips unmarked task directories; direct resume, retry, cleanup, and delivery treat them as unknown tasks.
+2. A prepared task remains `Queued` without a worktree or empty category/execution directories. `TaskEvent::Started` is emitted once metadata exists so the TUI can attach early.
+3. Unsatisfied dependencies place the task in `WaitingForDependencies`. Runnable work acquires one task-scoped worktree shared by every executable step.
+4. On start or resume, Forgra refreshes the retained worktree once immediately before the first runnable harness or non-git tool step. A resume that is still waiting does not touch it. Refresh/replay details are canonical in [Worktrees](worktrees.md).
+5. Steps run in topological order. Before its first persisted output, each attempt records an immutable relative execution directory such as `01-plan/`, `02-implement/`, `03-checks/`, or `04-implement/`. Normal retries create later directories; resuming an execution that is still running or waiting reuses its directory. Required JSON artifacts are rendered as pretty JSON; Markdown remains raw text. Ask-user steps and manual checkpoints persist numbered question/answer records and pause without discarding the worktree.
+6. Mutating steps are patch-captured. Read-only steps are compared before and after; a git-visible mutation is a policy failure unless the source step sets `allow_read_only_mutations = true`, which keeps the edits and records a delivery-visible warning. Disallowed changes are reverted to the pre-step baseline before the task stops.
+7. Completion writes final metadata. A non-empty mutating result writes a cumulative `patch.patch` in that execution and root `final.patch`, then produces a delivery queue item. The runner never applies that patch to the target checkout.
+
+Failures, stops, dependency waits, questions, and blocked conflict/checkpoint states retain the task record and leased worktree for inspection and recovery. Successful completed pooled worktrees are released only after artifacts and patches are durable.
+
+## Dependencies and grouped work
+
+Dependencies are task IDs, not graph edges. Validation rejects duplicates, self-dependencies, cycles, unreadable/missing tasks, and targets that differ from the new task.
+
+A dependency is satisfied when:
+
+- a completed non-mutating task needs no delivery; or
+- mutating work has completed its required delivery state, including the latest applicable `TaskDelivery` item; or
+- a direct target-branch commit is already recorded where that is the applicable completion contract.
+
+Failed, stopped, blocked, target-mismatched, or missing dependencies block the dependent task. Failed, blocked, conflicted, or cancelled required delivery also blocks it. Dependency checks and outcomes are written to an append-only audit history.
+
+Subtask groups use a `__subtask_group` parent plus normal child tasks. Ordered groups add previous-sibling dependencies; parallel groups do not. The parent aggregates the final patch and delivery state, so direct delivery of an individual child is rejected. Persisted `subtask_planner` metadata remains a read-only compatibility field on historical groups and children; it does not activate planner behavior. TUI audit fanout is deliberately not a subtask group: its visible audit tasks are independent and its structured summary depends on them directly.
+
+## Artifacts and persistence
+
+Task state lives under `.forgra/tasks/<task_id>/` in the execution-v1 layout.
+
+| Path | Contents |
+| --- | --- |
+| `task.json` | Required current task metadata, including the layout marker, graph and prompt snapshots, execution records, statuses, options projection, source metadata, usage, and delivery state. |
+| `final.patch` | Optional stable cumulative delivery selector for a non-empty mutating result. |
+| `tui-launch.json` | Optional durable launch metadata. |
+| `<sequence>-<label>/` | One flat execution directory, created by its first non-empty write. Canonical names are `prompt.md`, plan `plan.md`, other Markdown `output.md`, structured `output.json`, `transcript.md`, `patch.patch`, `stdout.log`, `stderr.log`, and `harness-invocations.json`. Descriptive numbered questions, answers, revisions, reworks, retry feedback, and diagnostics stay with that execution. |
+| `attachments/` | Optional task attachments, created by the first attachment write. |
+| `history/` | Optional dependency audits, queue/recovery activity, and other records outside an execution, created by the first such write. |
+
+Empty optional files are omitted. The current pending-question path in step metadata identifies pending input. Earlier execution directories remain frozen after a retry, and saved rendering reads each execution's own transcript.
+
+Newly prepared tasks write `transcript_format = readable_v3` in `task.json`. Resume and retry preserve the task's recorded format so one task never mixes semantic record formats.
+
+Readable v3 semantic transcript records use a compact JSON header followed by the verbatim UTF-8 body:
+
+```md
+<!-- forgra:transcript-v3 {"type":"agent","body_bytes":21} -->
+I updated the parser.
+```
+
+The header retains the event's tool metadata and uses `body_bytes` to delimit the exact body, including trailing newlines and marker-like text. Comment-unsafe metadata sequences are JSON-escaped. A framing newline is added only when a body does not already end at a line boundary, and that newline is not part of the body. Transcript-aware TUI preview, replay, and copy decode the stored semantic records.
+
+JSON, patch, and state writes use same-directory atomic persistence with flush/sync semantics and bounded retries for transient Windows replace/share failures. Parents are created on the first non-empty write; an ordinary failed first write removes its newly created parent if it remains empty, without removing existing non-empty directories. Execution `patch.patch` and root `final.patch` retain the crash-safe paired-write guarantee. Exhausted writes fail the operation; they are not best-effort. Retained command and harness output is redacted before new logs are written.
+
+Labels are normalized once and stored without a leading `#`; matching and deduplication are case-insensitive. Tracker-backed tasks preserve both original provider labels and sanitized task labels together with provider, connector ID, remote ID/key, and source URL. See [Connectors](connectors.md).
+
+Task preparation snapshots the version-2 effective prompt dependency closure into `prompt_snapshot` metadata. The closure contains the selected workflow step prompts and the task lifecycle, context, transport, conflict, and queue templates that later attempts or delivery can consume. Resume and retry keep using that snapshot even if `.forgra/prompts.json` changes. Standalone queue items capture their queue/transport closure when first persisted. Immediate TUI utilities intentionally resolve the current catalog at dispatch. The exact final prompt for every attempt is stored as that execution's `prompt.md`.
+
+Every model-facing workflow step resolves a stable catalog ID of the form `workflow.<workflow_id>.<step_id>`; there is no literal prompt fallback. Semantic prompts use ordered, non-empty sections: Objective, Authoritative Context, Evidence/Data Context, Constraints, Uncertainty, and Output Contract. Lifecycle revision, review/check rework, retry feedback, clarification answers, and structured-output validation use complete registered templates. Skills, semantic prompts, attachments, optional idle recovery, and output/schema envelopes are assembled through one transport path in that order, with output markers last.
+
+## Approvals, resume, and retry
+
+Manual checkpoints are attached to completed steps, after the artifact is durable. Plan, review, checks/failure, conflict-resolution, and generic checkpoints use distinct presentations but the same durable question mechanism.
+
+- Accept records approval and resumes downstream work.
+- Reject or rework appends feedback beside the owning execution, freezes it, resets latest metadata pointers for the owning step range, and resumes in a later execution.
+- Dismiss leaves the task blocked.
+- Harness user-input answers remain numbered beside the execution; metadata clears the pending pointer, and a retried prompt includes prior answers without deleting earlier files.
+- `task retry-step` resets the requested step and dependent incomplete state while restoring the task's original runtime options. An explicit git-step retry replays the latest durable `original.patch`, including after a completed task released its pooled worktree, before applying the normal stale-HEAD, conflict, path-scope, check, and delivery safeguards.
+
+Continuing from a failed step marks that step skipped. Downstream model prompts render a visible `Step skipped; no artifact produced.` marker for a skipped required artifact instead of opening a nonexistent file; a missing artifact from any completed or otherwise non-skipped prerequisite remains an error.
+
+Lifecycle replay conflicts, stale-target races, failed checks, and policy violations become inspectable blocked or failed states rather than silent patch loss. The [Worktrees guide](worktrees.md) defines replay and delivery recovery; the [CLI guide](cli.md) lists the public answer, resume, retry, and queue commands.
+
+## Automation boundary
+
+Step automation (`manual` or `auto`) controls checkpoints inside a workflow. The automation operator is a separate launcher.
+
+For each automation fire, the operator prepares a normal durable task, writes its launch manifest and automation source metadata, and then invokes the same task runner. Task execution still ends at the queue boundary. After launch evaluation, the operator reconciles task delivery and drains the shared queue through the normal safety path; trigger evaluation never writes the target checkout directly. Locks, fire keys, prepared-launch recovery, concurrency, and reset behavior are canonical in [Automation](automation.md).

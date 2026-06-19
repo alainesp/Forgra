@@ -1,0 +1,18 @@
+#[allow(unused_imports)]
+use super::*;
+
+// Impl-only shell behavior.
+mod actions;
+mod input;
+mod render;
+mod tabs;
+
+// Shared shell types and helpers exported through the facade.
+mod dialogs;
+mod palette;
+mod settings;
+mod types;
+mod ui_util;
+mod worktrees;
+
+pub(in crate::tui) use {dialogs::*, palette::*, settings::*, types::*, ui_util::*, worktrees::*};

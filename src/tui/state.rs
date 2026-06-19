@@ -1,0 +1,611 @@
+use super::*;
+
+pub(super) const LOG_TAIL_LIMIT: usize = 200;
+pub(super) const ACTIVE_TASK_SCROLLBACK_LIMIT: usize = 10_000;
+pub(super) const SAVED_TASK_SCROLLBACK_LIMIT: usize = 10_000;
+pub(super) const ACTIVE_TASK_RAW_BUFFER_LIMIT: usize = 1_000_000;
+pub(super) const ACTIVE_TASK_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+pub(super) const PROJECT_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+pub(super) const QUIT_AFTER_ABORT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const USER_QUESTION_SUBMISSION_FEEDBACK: Duration = Duration::from_millis(400);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MainView {
+    Dashboard,
+    ArchivedTasks,
+    Charts,
+    Queue,
+    Doctor,
+    Settings,
+}
+
+impl MainView {
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Dashboard => "Dashboard",
+            Self::ArchivedTasks => "Archived Tasks",
+            Self::Charts => "Charts",
+            Self::Queue => "Queue",
+            Self::Doctor => "Doctor",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SidePanel {
+    Explorer,
+    Git,
+    Backlog,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FocusPane {
+    Side,
+    Main,
+    Composer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) enum DetailFocus {
+    Steps,
+    Label,
+    Abort,
+    Resume,
+    Apply,
+    Queue,
+    Cleanup,
+}
+
+pub(super) type TaskKey = u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DashboardFocus {
+    Timeline,
+}
+
+impl DashboardFocus {
+    pub(super) fn next(self) -> Self {
+        self
+    }
+
+    pub(super) fn previous(self) -> Self {
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TaskCardSelection {
+    Active(TaskKey),
+    Recent(Uuid),
+    Session(Uuid),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum WorkflowQuestionKind {
+    Question,
+    Checkpoint,
+    PlanApproval,
+    ReviewApproval,
+    Failure,
+    GitConflictResolution,
+}
+
+impl From<&UserQuestionPresentation> for WorkflowQuestionKind {
+    fn from(presentation: &UserQuestionPresentation) -> Self {
+        match presentation {
+            UserQuestionPresentation::Question => Self::Question,
+            UserQuestionPresentation::Checkpoint { .. } => Self::Checkpoint,
+            UserQuestionPresentation::PlanApproval { .. } => Self::PlanApproval,
+            UserQuestionPresentation::ReviewApproval { .. } => Self::ReviewApproval,
+            UserQuestionPresentation::Failure { .. } => Self::Failure,
+            UserQuestionPresentation::GitConflictResolution { .. } => Self::GitConflictResolution,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum UserQuestionKey {
+    Workflow {
+        task_id: Uuid,
+        step_id: String,
+        kind: WorkflowQuestionKind,
+    },
+    CodexSession {
+        tab_id: u64,
+        turn_generation: u64,
+    },
+}
+
+impl UserQuestionKey {
+    pub(super) fn workflow(
+        task_id: Uuid,
+        step_id: impl Into<String>,
+        kind: WorkflowQuestionKind,
+    ) -> Self {
+        Self::Workflow {
+            task_id,
+            step_id: step_id.into(),
+            kind,
+        }
+    }
+
+    pub(super) fn workflow_presentation(
+        task_id: Uuid,
+        step_id: impl Into<String>,
+        presentation: &UserQuestionPresentation,
+    ) -> Self {
+        Self::workflow(task_id, step_id, WorkflowQuestionKind::from(presentation))
+    }
+
+    pub(super) fn new(
+        task_id: Uuid,
+        step_id: impl Into<String>,
+        presentation: &UserQuestionPresentation,
+    ) -> Self {
+        Self::workflow_presentation(task_id, step_id, presentation)
+    }
+
+    pub(super) fn workflow_question(task_id: Uuid, step_id: impl Into<String>) -> Self {
+        Self::workflow(task_id, step_id, WorkflowQuestionKind::Question)
+    }
+
+    pub(super) fn question(task_id: Uuid, step_id: impl Into<String>) -> Self {
+        Self::workflow_question(task_id, step_id)
+    }
+
+    pub(super) fn codex_session(tab_id: u64, turn_generation: u64) -> Self {
+        Self::CodexSession {
+            tab_id,
+            turn_generation,
+        }
+    }
+
+    pub(super) fn workflow_task_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Workflow { task_id, .. } => Some(*task_id),
+            Self::CodexSession { .. } => None,
+        }
+    }
+
+    pub(super) fn workflow_identity(&self) -> Option<(Uuid, &str, WorkflowQuestionKind)> {
+        match self {
+            Self::Workflow {
+                task_id,
+                step_id,
+                kind,
+            } => Some((*task_id, step_id.as_str(), *kind)),
+            Self::CodexSession { .. } => None,
+        }
+    }
+
+    pub(super) fn codex_session_identity(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Workflow { .. } => None,
+            Self::CodexSession {
+                tab_id,
+                turn_generation,
+            } => Some((*tab_id, *turn_generation)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DialogButtonFocusTarget {
+    Confirmation(String),
+    StepFailure { task_id: Uuid, step_id: String },
+    CompletionResult { task_id: Uuid, step_id: String },
+    UserQuestion(UserQuestionKey),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DialogButtonFocus {
+    pub(super) target: DialogButtonFocusTarget,
+    pub(super) button_index: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct RecentTask {
+    pub(super) metadata: TaskMetadata,
+    pub(super) task_dir: Utf8PathBuf,
+}
+
+pub(super) type ProjectRefreshResult = std::result::Result<ProjectRefreshSnapshot, String>;
+
+pub(super) struct ProjectRefreshPending {
+    pub(super) request_id: u64,
+    pub(super) started_at: Instant,
+    pub(super) warned_stale: bool,
+    pub(super) invalidated: bool,
+}
+
+pub(super) struct ProjectRefreshSnapshot {
+    pub(super) explorer_rows: std::result::Result<Vec<ExplorerRow>, String>,
+    pub(super) git_status: std::result::Result<GitStatusSnapshot, String>,
+    pub(super) git_history: std::result::Result<GitHistorySnapshot, String>,
+    pub(super) backlog_items: std::result::Result<Vec<BacklogItem>, String>,
+    pub(super) skill_names: std::result::Result<Vec<String>, String>,
+    pub(super) worktrees: std::result::Result<WorktreeSnapshot, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PendingQuit {
+    pub(super) deadline: Instant,
+}
+
+pub(super) enum ConfirmAction {
+    ApplyFinal {
+        task_id: Uuid,
+    },
+    CleanupSelected {
+        task_id: Uuid,
+    },
+    AbortInteractiveSession {
+        session_id: Uuid,
+    },
+    CleanupInteractiveSession {
+        session_id: Uuid,
+    },
+    KillInteractive {
+        tab_id: u64,
+    },
+    KillCodexSession {
+        tab_id: u64,
+    },
+    KillProcess {
+        tab_id: u64,
+    },
+    ClosePane {
+        pane_id: u64,
+    },
+    QuitWithLiveInteractive,
+    QuitWithLiveTerminals,
+    AbortTask {
+        task_key: TaskKey,
+        suppress_step_failure_dialog_on_finish: bool,
+    },
+    ViewImplementationDiffs {
+        task_id: Uuid,
+        step_id: String,
+        question_key: UserQuestionKey,
+    },
+    OverrideBlockingReview {
+        task_id: Uuid,
+        step_id: String,
+        question_key: UserQuestionKey,
+    },
+    AddVisibleFeatureSuggestions {
+        task_id: Uuid,
+    },
+    BatchAuditFindings {
+        summary_task_id: Uuid,
+        action: AuditFindingAction,
+    },
+    RunForEachBatch {
+        batch: Box<ForEachResolvedBatch>,
+    },
+    RunAuditCodebaseFanout {
+        batch: Box<AuditCodebaseBatch>,
+    },
+    DeleteUntrackedPaths {
+        paths: Vec<String>,
+    },
+    PruneIdleWorktrees,
+    ContinueLimitRisk {
+        task_key: TaskKey,
+    },
+    #[allow(dead_code)]
+    AbortAllTasks,
+    QuitAfterAbortAllTasks,
+}
+
+impl ConfirmAction {
+    pub(super) fn task_id_target(&self) -> Option<Uuid> {
+        match self {
+            Self::ApplyFinal { task_id } | Self::CleanupSelected { task_id } => Some(*task_id),
+            Self::AbortInteractiveSession { .. } | Self::CleanupInteractiveSession { .. } => None,
+            Self::KillInteractive { .. }
+            | Self::KillCodexSession { .. }
+            | Self::KillProcess { .. }
+            | Self::ClosePane { .. }
+            | Self::QuitWithLiveInteractive
+            | Self::QuitWithLiveTerminals
+            | Self::AbortTask { .. }
+            | Self::ViewImplementationDiffs { .. }
+            | Self::OverrideBlockingReview { .. }
+            | Self::AddVisibleFeatureSuggestions { .. }
+            | Self::BatchAuditFindings { .. }
+            | Self::RunForEachBatch { .. }
+            | Self::RunAuditCodebaseFanout { .. }
+            | Self::DeleteUntrackedPaths { .. }
+            | Self::PruneIdleWorktrees
+            | Self::ContinueLimitRisk { .. }
+            | Self::AbortAllTasks
+            | Self::QuitAfterAbortAllTasks => None,
+        }
+    }
+
+    pub(super) fn task_key_target(&self) -> Option<TaskKey> {
+        match self {
+            Self::AbortTask { task_key, .. } | Self::ContinueLimitRisk { task_key } => {
+                Some(*task_key)
+            }
+            Self::ApplyFinal { .. }
+            | Self::CleanupSelected { .. }
+            | Self::AbortInteractiveSession { .. }
+            | Self::CleanupInteractiveSession { .. }
+            | Self::KillInteractive { .. }
+            | Self::KillCodexSession { .. }
+            | Self::KillProcess { .. }
+            | Self::ClosePane { .. }
+            | Self::QuitWithLiveInteractive
+            | Self::QuitWithLiveTerminals
+            | Self::ViewImplementationDiffs { .. }
+            | Self::OverrideBlockingReview { .. }
+            | Self::AddVisibleFeatureSuggestions { .. }
+            | Self::BatchAuditFindings { .. }
+            | Self::RunForEachBatch { .. }
+            | Self::RunAuditCodebaseFanout { .. }
+            | Self::DeleteUntrackedPaths { .. }
+            | Self::PruneIdleWorktrees
+            | Self::AbortAllTasks
+            | Self::QuitAfterAbortAllTasks => None,
+        }
+    }
+
+    pub(super) fn session_id_target(&self) -> Option<Uuid> {
+        match self {
+            Self::AbortInteractiveSession { session_id }
+            | Self::CleanupInteractiveSession { session_id } => Some(*session_id),
+            Self::ApplyFinal { .. }
+            | Self::CleanupSelected { .. }
+            | Self::KillInteractive { .. }
+            | Self::KillCodexSession { .. }
+            | Self::KillProcess { .. }
+            | Self::ClosePane { .. }
+            | Self::QuitWithLiveInteractive
+            | Self::QuitWithLiveTerminals
+            | Self::AbortTask { .. }
+            | Self::ViewImplementationDiffs { .. }
+            | Self::OverrideBlockingReview { .. }
+            | Self::AddVisibleFeatureSuggestions { .. }
+            | Self::BatchAuditFindings { .. }
+            | Self::RunForEachBatch { .. }
+            | Self::RunAuditCodebaseFanout { .. }
+            | Self::DeleteUntrackedPaths { .. }
+            | Self::PruneIdleWorktrees
+            | Self::ContinueLimitRisk { .. }
+            | Self::AbortAllTasks
+            | Self::QuitAfterAbortAllTasks => None,
+        }
+    }
+
+    pub(super) fn is_quit_action(&self) -> bool {
+        matches!(
+            self,
+            Self::QuitWithLiveInteractive
+                | Self::QuitWithLiveTerminals
+                | Self::QuitAfterAbortAllTasks
+        )
+    }
+
+    pub(super) fn workspace_owner_action_label(&self) -> Option<&'static str> {
+        match self {
+            Self::ApplyFinal { .. } => Some("queue final patch application"),
+            Self::CleanupSelected { .. } => Some("clean up tasks"),
+            Self::AbortInteractiveSession { .. } => Some("abort interactive sessions"),
+            Self::CleanupInteractiveSession { .. } => Some("clean up interactive sessions"),
+            Self::AbortTask { .. } | Self::AbortAllTasks => Some("abort tasks"),
+            Self::RunForEachBatch { .. } => Some("run /for-each batches"),
+            Self::RunAuditCodebaseFanout { .. } => Some("run /audit-codebase fanout"),
+            Self::OverrideBlockingReview { .. } => Some("override blocking reviews"),
+            Self::AddVisibleFeatureSuggestions { .. } => Some("add feature suggestions to backlog"),
+            Self::BatchAuditFindings { action, .. } => Some(match action {
+                AuditFindingAction::Backlog => "add audit findings to backlog",
+                AuditFindingAction::Enqueue => "queue audit finding fix tasks",
+            }),
+            Self::DeleteUntrackedPaths { .. } => Some("delete untracked paths"),
+            Self::PruneIdleWorktrees => Some("prune worktrees"),
+            Self::ContinueLimitRisk { .. } => Some("continue queued tasks"),
+            Self::QuitAfterAbortAllTasks => Some("abort tasks before quit"),
+            Self::KillInteractive { .. }
+            | Self::KillCodexSession { .. }
+            | Self::KillProcess { .. }
+            | Self::ClosePane { .. }
+            | Self::QuitWithLiveInteractive
+            | Self::QuitWithLiveTerminals
+            | Self::ViewImplementationDiffs { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PlanApprovalFeedback {
+    pub(super) task_id: Uuid,
+    pub(super) step_id: String,
+    pub(super) edit: DialogTextEditState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TaskLabelEditorState {
+    pub(super) task_id: Uuid,
+    pub(super) edit: DialogTextEditState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DialogTextEditState {
+    pub(super) text: String,
+    pub(super) cursor: usize,
+    pub(super) caret_epoch: Instant,
+}
+
+impl DialogTextEditState {
+    pub(super) fn new() -> Self {
+        Self {
+            text: String::new(),
+            cursor: 0,
+            caret_epoch: Instant::now(),
+        }
+    }
+
+    pub(super) fn trimmed_text(&self) -> String {
+        self.text.trim().to_owned()
+    }
+
+    pub(super) fn insert_char_at_cursor(&mut self, ch: char) {
+        self.clamp_cursor();
+        self.text.insert(self.cursor, ch);
+        self.cursor = self.cursor.saturating_add(ch.len_utf8());
+        self.reset_caret();
+    }
+
+    pub(super) fn insert_str_at_cursor(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.clamp_cursor();
+        self.text.insert_str(self.cursor, text);
+        self.cursor = self.cursor.saturating_add(text.len());
+        self.reset_caret();
+    }
+
+    pub(super) fn insert_newline_at_cursor(&mut self) {
+        self.insert_char_at_cursor('\n');
+    }
+
+    pub(super) fn backspace_at_cursor(&mut self) {
+        self.clamp_cursor();
+        let Some(previous) = previous_char_boundary(&self.text, self.cursor) else {
+            return;
+        };
+        self.text.drain(previous..self.cursor);
+        self.cursor = previous;
+        self.reset_caret();
+    }
+
+    pub(super) fn move_cursor_left(&mut self) {
+        self.clamp_cursor();
+        if let Some(previous) = previous_char_boundary(&self.text, self.cursor) {
+            self.cursor = previous;
+            self.reset_caret();
+        }
+    }
+
+    pub(super) fn move_cursor_right(&mut self) {
+        self.clamp_cursor();
+        if self.cursor < self.text.len()
+            && let Some(ch) = self.text[self.cursor..].chars().next()
+        {
+            self.cursor = self.cursor.saturating_add(ch.len_utf8());
+            self.reset_caret();
+        }
+    }
+
+    pub(super) fn move_cursor_home(&mut self) {
+        self.cursor = 0;
+        self.reset_caret();
+    }
+
+    pub(super) fn move_cursor_end(&mut self) {
+        self.cursor = self.text.len();
+        self.reset_caret();
+    }
+
+    fn clamp_cursor(&mut self) {
+        self.cursor = clamp_to_char_boundary(&self.text, self.cursor);
+    }
+
+    fn reset_caret(&mut self) {
+        self.caret_epoch = Instant::now();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UserQuestionDraftState {
+    pub(super) selected_option: usize,
+    pub(super) approval_body_scroll: usize,
+    pub(super) editing_notes: bool,
+    pub(super) notes: DialogTextEditState,
+    pub(super) review_filter: ReviewFindingFilter,
+    pub(super) review_selected: usize,
+    pub(super) review_selected_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum ReviewFindingFilter {
+    MustFix,
+    #[default]
+    All,
+}
+
+impl ReviewFindingFilter {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::MustFix => "must-fix",
+            Self::All => "all",
+        }
+    }
+}
+
+impl UserQuestionDraftState {
+    pub(super) fn new() -> Self {
+        Self {
+            selected_option: 0,
+            approval_body_scroll: 0,
+            editing_notes: false,
+            notes: DialogTextEditState::new(),
+            review_filter: ReviewFindingFilter::All,
+            review_selected: 0,
+            review_selected_key: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UserQuestionUiState {
+    pub(super) key: UserQuestionKey,
+    pub(super) initial_selected_option: usize,
+    pub(super) draft: UserQuestionDraftState,
+}
+
+impl UserQuestionUiState {
+    pub(super) fn new(key: UserQuestionKey, draft: UserQuestionDraftState) -> Self {
+        Self {
+            key,
+            initial_selected_option: draft.selected_option,
+            draft,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PendingUserQuestionSubmission {
+    pub(super) key: UserQuestionKey,
+    pub(super) selected_option: usize,
+    pub(super) deadline: Instant,
+}
+
+impl std::ops::Deref for UserQuestionUiState {
+    type Target = UserQuestionDraftState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.draft
+    }
+}
+
+impl std::ops::DerefMut for UserQuestionUiState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.draft
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StepFailureDialog {
+    pub(super) task_id: Uuid,
+    pub(super) task_title: String,
+    pub(super) step_id: String,
+    pub(super) reason: String,
+    pub(super) additional_error_count: usize,
+    pub(super) body_scroll: usize,
+}

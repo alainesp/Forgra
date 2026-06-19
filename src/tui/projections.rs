@@ -1,0 +1,798 @@
+use super::*;
+use crate::task_delivery::final_patch_path_is_real;
+#[cfg(test)]
+use std::cell::Cell;
+
+#[cfg(test)]
+thread_local! {
+    static PROJECTION_LOAD_COUNT: Cell<usize> = const { Cell::new(0) };
+    static DASHBOARD_AUDIT_LOAD_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::tui) fn reset_projection_load_counts() {
+    PROJECTION_LOAD_COUNT.with(|count| count.set(0));
+    DASHBOARD_AUDIT_LOAD_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(in crate::tui) fn projection_load_count() -> usize {
+    PROJECTION_LOAD_COUNT.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(in crate::tui) fn dashboard_audit_load_count() -> usize {
+    DASHBOARD_AUDIT_LOAD_COUNT.with(Cell::get)
+}
+
+fn record_projection_load() {
+    #[cfg(test)]
+    PROJECTION_LOAD_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+}
+
+/// Runtime-only state for an immutable TUI projection.
+///
+/// Generations deliberately are not persisted: they only order worker results for the
+/// lifetime of one TUI process.
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct ProjectionStore<T> {
+    generation: u64,
+    published_generation: u64,
+    snapshot: Arc<T>,
+    loading: bool,
+    refresh_again: bool,
+    loaded: bool,
+    warning: Option<String>,
+}
+
+impl<T: Default> Default for ProjectionStore<T> {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            published_generation: 0,
+            snapshot: Arc::new(T::default()),
+            loading: false,
+            refresh_again: false,
+            loaded: false,
+            warning: None,
+        }
+    }
+}
+
+impl<T> ProjectionStore<T> {
+    pub(in crate::tui) fn from_snapshot(snapshot: T) -> Self {
+        Self {
+            generation: 0,
+            published_generation: 0,
+            snapshot: Arc::new(snapshot),
+            loading: false,
+            refresh_again: false,
+            loaded: true,
+            warning: None,
+        }
+    }
+
+    pub(in crate::tui) fn published_generation(&self) -> u64 {
+        self.published_generation
+    }
+
+    pub(in crate::tui) fn requested_generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(in crate::tui) fn snapshot(&self) -> Arc<T> {
+        Arc::clone(&self.snapshot)
+    }
+
+    pub(in crate::tui) fn warning(&self) -> Option<&str> {
+        self.warning.as_deref()
+    }
+
+    pub(in crate::tui) fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub(in crate::tui) fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.loading {
+            self.refresh_again = true;
+        }
+    }
+
+    pub(in crate::tui) fn publish_now(&mut self, snapshot: T) {
+        self.generation = self.generation.wrapping_add(1);
+        self.published_generation = self.generation;
+        self.snapshot = Arc::new(snapshot);
+        self.loaded = true;
+        self.warning = None;
+        if self.loading {
+            self.refresh_again = true;
+        }
+    }
+
+    /// Starts one worker generation. Overlapping requests are coalesced.
+    pub(in crate::tui) fn begin_refresh(&mut self) -> Option<u64> {
+        if self.loading {
+            self.refresh_again = true;
+            return None;
+        }
+        self.loading = true;
+        self.refresh_again = false;
+        Some(self.generation)
+    }
+
+    /// Publishes a worker result if it still belongs to the current generation.
+    ///
+    /// Returns true when an invalidation arrived while the worker was running and a
+    /// follow-up refresh should be scheduled. Failures retain the last good snapshot.
+    pub(in crate::tui) fn finish_refresh(
+        &mut self,
+        generation: u64,
+        result: std::result::Result<T, String>,
+    ) -> bool {
+        if !self.loading {
+            return false;
+        }
+        self.loading = false;
+        let stale = generation != self.generation;
+        if !stale {
+            match result {
+                Ok(snapshot) => {
+                    self.snapshot = Arc::new(snapshot);
+                    self.published_generation = generation;
+                    self.loaded = true;
+                    self.warning = None;
+                }
+                Err(error) => self.warning = Some(error),
+            }
+        }
+        let refresh_again = stale || self.refresh_again;
+        self.refresh_again = false;
+        refresh_again
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(in crate::tui) struct DashboardCostProjection {
+    pub(in crate::tui) known_usd: f64,
+    pub(in crate::tui) priceable_attempts: usize,
+    pub(in crate::tui) unpriceable_attempts: usize,
+}
+
+impl DashboardCostProjection {
+    fn add_invocation(&mut self, invocation: &crate::artifacts::HarnessInvocationAudit) {
+        match estimate_harness_invocations_cost_usd(std::slice::from_ref(invocation)) {
+            Some(cost) => {
+                self.known_usd += cost;
+                self.priceable_attempts = self.priceable_attempts.saturating_add(1);
+            }
+            None => {
+                self.unpriceable_attempts = self.unpriceable_attempts.saturating_add(1);
+            }
+        }
+    }
+
+    pub(in crate::tui) fn merge(&mut self, other: &Self) {
+        self.known_usd += other.known_usd;
+        self.priceable_attempts = self
+            .priceable_attempts
+            .saturating_add(other.priceable_attempts);
+        self.unpriceable_attempts = self
+            .unpriceable_attempts
+            .saturating_add(other.unpriceable_attempts);
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(in crate::tui) struct DashboardStepProjection {
+    pub(in crate::tui) cost: DashboardCostProjection,
+    pub(in crate::tui) context_window_compactions: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(in crate::tui) struct DashboardTaskProjection {
+    pub(in crate::tui) cost: DashboardCostProjection,
+    pub(in crate::tui) context_window_compactions: u64,
+    pub(in crate::tui) steps: BTreeMap<String, DashboardStepProjection>,
+    pub(in crate::tui) final_patch_ready: bool,
+    pub(in crate::tui) blocked_recovery: Option<crate::task_runner::ActionableBlockedTaskRecovery>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuditFileSignature {
+    path: Utf8PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone)]
+struct DashboardAuditCacheEntry {
+    signature: Vec<AuditFileSignature>,
+    projection: DashboardTaskProjection,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(in crate::tui) struct DashboardAuditCache {
+    entries: BTreeMap<Uuid, DashboardAuditCacheEntry>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(in crate::tui) struct TaskDashboardSnapshot {
+    pub(in crate::tui) tasks: Vec<RecentTask>,
+    pub(in crate::tui) interactive_sessions: Vec<InteractiveSessionRecord>,
+    pub(in crate::tui) recent_cache: RecentTaskCache,
+    pub(in crate::tui) audit_cache: DashboardAuditCache,
+    pub(in crate::tui) dashboard: BTreeMap<Uuid, DashboardTaskProjection>,
+    pub(in crate::tui) tab_output_entries: BTreeMap<u64, Vec<TaskOutputEntry>>,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct TaskOutputProjectionRequest {
+    tab_id: u64,
+    task_id: Uuid,
+    expanded_steps: BTreeSet<String>,
+}
+
+pub(in crate::tui) fn load_task_dashboard_snapshot(
+    base: &Utf8Path,
+    mut recent_cache: RecentTaskCache,
+    mut audit_cache: DashboardAuditCache,
+    output_requests: Vec<TaskOutputProjectionRequest>,
+) -> Result<TaskDashboardSnapshot> {
+    record_projection_load();
+    let tasks = load_recent_tasks_cached(base, &mut recent_cache)?;
+    let interactive_sessions = load_interactive_sessions(base)?;
+    let mut dashboard = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for task in &tasks {
+        seen.insert(task.metadata.id);
+        let signature = dashboard_audit_signature(task);
+        let projection = match audit_cache.entries.get(&task.metadata.id) {
+            Some(entry) if entry.signature == signature => entry.projection.clone(),
+            _ => {
+                let projection = load_dashboard_task_projection(task, &signature);
+                audit_cache.entries.insert(
+                    task.metadata.id,
+                    DashboardAuditCacheEntry {
+                        signature,
+                        projection: projection.clone(),
+                    },
+                );
+                projection
+            }
+        };
+        dashboard.insert(task.metadata.id, projection);
+    }
+    audit_cache
+        .entries
+        .retain(|task_id, _| seen.contains(task_id));
+    let tab_output_entries = output_requests
+        .into_iter()
+        .filter_map(|request| {
+            let task = tasks
+                .iter()
+                .find(|task| task.metadata.id == request.task_id)?;
+            Some((
+                request.tab_id,
+                task_output_entries(task, &request.expanded_steps),
+            ))
+        })
+        .collect();
+    Ok(TaskDashboardSnapshot {
+        tasks,
+        interactive_sessions,
+        recent_cache,
+        audit_cache,
+        dashboard,
+        tab_output_entries,
+    })
+}
+
+fn dashboard_audit_signature(task: &RecentTask) -> Vec<AuditFileSignature> {
+    let metadata_path = task_metadata_path(&task.task_dir);
+    let metadata = fs::metadata(&metadata_path).ok();
+    let mut signature = vec![AuditFileSignature {
+        path: metadata_path,
+        len: metadata.as_ref().map_or(0, std::fs::Metadata::len),
+        modified: metadata.and_then(|metadata| metadata.modified().ok()),
+    }];
+    signature.extend(
+        task.metadata
+            .step_executions
+            .iter()
+            .map(|execution| {
+                let path = crate::artifacts::task_execution_file_path(
+                    &task.task_dir,
+                    &execution.execution_dir,
+                    "harness-invocations.json",
+                );
+                let metadata = fs::metadata(&path).ok();
+                AuditFileSignature {
+                    path,
+                    len: metadata.as_ref().map_or(0, std::fs::Metadata::len),
+                    modified: metadata.and_then(|metadata| metadata.modified().ok()),
+                }
+            })
+            .collect::<Vec<_>>(),
+    );
+    signature
+}
+
+fn load_dashboard_task_projection(
+    task: &RecentTask,
+    signature: &[AuditFileSignature],
+) -> DashboardTaskProjection {
+    let mut projection = DashboardTaskProjection {
+        final_patch_ready: final_patch_path_is_real(task.task_dir.join("final.patch")),
+        ..DashboardTaskProjection::default()
+    };
+    if task.metadata.status == TaskStatus::Blocked
+        && let Ok(base) = task_base_from_task_dir(&task.task_dir, task.metadata.id)
+        && let Ok(store) = ArtifactStore::open(&base, task.metadata.id)
+    {
+        projection.blocked_recovery = actionable_blocked_task_recovery(&store, &task.metadata);
+    }
+    let mut loaded_steps = BTreeSet::new();
+    for (execution, signature) in task
+        .metadata
+        .step_executions
+        .iter()
+        .zip(signature.iter().skip(1))
+    {
+        #[cfg(test)]
+        DASHBOARD_AUDIT_LOAD_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+        let Ok(invocations) =
+            read_json::<Vec<crate::artifacts::HarnessInvocationAudit>>(&signature.path)
+        else {
+            continue;
+        };
+        if invocations.is_empty() {
+            continue;
+        }
+        loaded_steps.insert(execution.step_id.clone());
+        let step = projection
+            .steps
+            .entry(execution.step_id.clone())
+            .or_default();
+        for invocation in &invocations {
+            step.cost.add_invocation(invocation);
+            step.context_window_compactions = step
+                .context_window_compactions
+                .saturating_add(invocation.usage.context_window_compactions);
+        }
+    }
+    for step_metadata in &task.metadata.steps {
+        let step = projection
+            .steps
+            .entry(step_metadata.id.clone())
+            .or_default();
+        if !loaded_steps.contains(&step_metadata.id) {
+            step.context_window_compactions = step_metadata.usage.context_window_compactions;
+            if (step_metadata.attempts > 0 && step_metadata.harness.is_some())
+                || step_metadata.latest_harness_invocation.is_some()
+            {
+                match estimate_step_cost_usd(step_metadata) {
+                    Some(cost) => {
+                        step.cost.known_usd += cost;
+                        step.cost.priceable_attempts = 1;
+                    }
+                    None => step.cost.unpriceable_attempts = 1,
+                }
+            }
+        }
+        projection.cost.merge(&step.cost);
+        projection.context_window_compactions = projection
+            .context_window_compactions
+            .saturating_add(step.context_window_compactions);
+    }
+    projection
+}
+
+#[derive(Debug, Clone, Default)]
+pub(in crate::tui) struct QueueProjectionSnapshot {
+    pub(in crate::tui) items: Vec<QueueItem>,
+    pub(in crate::tui) paused: bool,
+}
+
+pub(in crate::tui) fn load_queue_projection(base: &Utf8Path) -> Result<QueueProjectionSnapshot> {
+    record_projection_load();
+    let store = QueueStore::new(base.to_path_buf());
+    Ok(QueueProjectionSnapshot {
+        items: store.list_items()?,
+        paused: store.read_state().is_ok_and(|state| state.paused),
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub(in crate::tui) struct ConnectorConfigProjection {
+    pub(in crate::tui) config: crate::connectors::ConnectorConfig,
+}
+
+pub(in crate::tui) fn load_connector_config_projection(
+    base: &Utf8Path,
+) -> Result<ConnectorConfigProjection> {
+    record_projection_load();
+    Ok(ConnectorConfigProjection {
+        config: crate::connectors::load_connector_config(base)?,
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub(in crate::tui) struct RepositoryIndexProjection {
+    pub(in crate::tui) candidates: Vec<FileMentionCandidate>,
+    pub(in crate::tui) branches: Vec<BranchCandidate>,
+    pub(in crate::tui) files: Vec<RepositoryFileIndexEntry>,
+    pub(in crate::tui) branch_error: Option<String>,
+}
+
+pub(in crate::tui) fn load_repository_index_projection(
+    base: &Utf8Path,
+    allowed_root: &Utf8Path,
+    git_status: &GitStatusSnapshot,
+) -> RepositoryIndexProjection {
+    record_projection_load();
+    let branches = load_branch_candidates(allowed_root, git_status.branch.as_deref());
+    RepositoryIndexProjection {
+        candidates: load_file_mention_candidates(base, allowed_root, git_status),
+        branches: branches.as_ref().cloned().unwrap_or_default(),
+        files: load_repository_file_index(allowed_root).unwrap_or_default(),
+        branch_error: branches.err().map(|error| format!("{error:#}")),
+    }
+}
+
+impl TuiApp {
+    pub(in crate::tui) fn start_projection_hydration(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        self.start_task_dashboard_projection_worker(app_tx);
+        self.start_queue_projection_worker(app_tx);
+        self.start_connector_config_projection_worker(app_tx);
+        self.start_repository_index_projection_worker(app_tx);
+    }
+
+    pub(in crate::tui) fn invalidate_task_dashboard_projection(
+        &mut self,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) {
+        self.task_dashboard_projection.invalidate();
+        self.dashboard_frame_cache.clear();
+        if let Some(app_tx) = app_tx {
+            self.start_task_dashboard_projection_worker(app_tx);
+        }
+    }
+
+    pub(in crate::tui) fn invalidate_queue_projection(
+        &mut self,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) {
+        self.queue_projection.invalidate();
+        self.dashboard_frame_cache.clear();
+        if let Some(app_tx) = app_tx {
+            self.start_queue_projection_worker(app_tx);
+        }
+    }
+
+    pub(in crate::tui) fn invalidate_connector_config_projection(
+        &mut self,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) {
+        self.connector_config_projection.invalidate();
+        if let Some(app_tx) = app_tx {
+            self.start_connector_config_projection_worker(app_tx);
+        }
+    }
+
+    pub(in crate::tui) fn invalidate_repository_index_projection(
+        &mut self,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) {
+        self.repository_index_projection.invalidate();
+        if let Some(app_tx) = app_tx {
+            self.start_repository_index_projection_worker(app_tx);
+        }
+    }
+
+    fn start_task_dashboard_projection_worker(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> bool {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return false;
+        }
+        let Some(generation) = self.task_dashboard_projection.begin_refresh() else {
+            return false;
+        };
+        let base = self.state_dir.clone();
+        let recent_cache = self.recent_task_cache.clone();
+        let audit_cache = self.dashboard_audit_cache.clone();
+        let output_requests = self.task_output_projection_requests();
+        let tx = app_tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                load_task_dashboard_snapshot(&base, recent_cache, audit_cache, output_requests)
+                    .map(Box::new)
+                    .map_err(|error| format!("{error:#}"))
+            })
+            .await
+            .map_err(|error| format!("{error:#}"))
+            .and_then(|result| result);
+            let _ = tx.send(TuiMessage::Projection(
+                TuiProjectionMessage::TaskDashboard { generation, result },
+            ));
+        });
+        true
+    }
+
+    fn start_queue_projection_worker(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> bool {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return false;
+        }
+        let Some(generation) = self.queue_projection.begin_refresh() else {
+            return false;
+        };
+        let base = self.state_dir.clone();
+        let tx = app_tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                load_queue_projection(&base).map_err(|error| format!("{error:#}"))
+            })
+            .await
+            .map_err(|error| format!("{error:#}"))
+            .and_then(|result| result);
+            let _ = tx.send(TuiMessage::Projection(TuiProjectionMessage::Queue {
+                generation,
+                result,
+            }));
+        });
+        true
+    }
+
+    fn start_connector_config_projection_worker(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> bool {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return false;
+        }
+        let Some(generation) = self.connector_config_projection.begin_refresh() else {
+            return false;
+        };
+        let base = self.state_dir.clone();
+        let tx = app_tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                load_connector_config_projection(&base).map_err(|error| format!("{error:#}"))
+            })
+            .await
+            .map_err(|error| format!("{error:#}"))
+            .and_then(|result| result);
+            let _ = tx.send(TuiMessage::Projection(
+                TuiProjectionMessage::ConnectorConfig { generation, result },
+            ));
+        });
+        true
+    }
+
+    fn start_repository_index_projection_worker(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> bool {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return false;
+        }
+        let Some(generation) = self.repository_index_projection.begin_refresh() else {
+            return false;
+        };
+        let base = self.base_dir.clone();
+        let allowed_root = self.git_base_dir().to_path_buf();
+        let git_status = self.git_status.clone();
+        let tx = app_tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                Ok(load_repository_index_projection(
+                    &base,
+                    &allowed_root,
+                    &git_status,
+                ))
+            })
+            .await
+            .map_err(|error| format!("{error:#}"))
+            .and_then(|result: std::result::Result<RepositoryIndexProjection, String>| result);
+            let _ = tx.send(TuiMessage::Projection(
+                TuiProjectionMessage::RepositoryIndex { generation, result },
+            ));
+        });
+        true
+    }
+
+    pub(in crate::tui) fn handle_projection_message(
+        &mut self,
+        message: TuiProjectionMessage,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) {
+        match message {
+            TuiProjectionMessage::TaskDashboard { generation, result } => {
+                let follow_up = self
+                    .task_dashboard_projection
+                    .finish_refresh(generation, result.map(|snapshot| *snapshot));
+                if self.task_dashboard_projection.published_generation() == generation
+                    && self.task_dashboard_projection.warning().is_none()
+                {
+                    let snapshot = self.task_dashboard_projection.snapshot();
+                    self.recent_tasks = snapshot.tasks.clone();
+                    self.interactive_sessions = snapshot.interactive_sessions.clone();
+                    self.recent_task_cache = snapshot.recent_cache.clone();
+                    self.dashboard_audit_cache = snapshot.audit_cache.clone();
+                    self.dashboard_task_projections = snapshot.dashboard.clone();
+                    for (tab_id, entries) in &snapshot.tab_output_entries {
+                        if let Some(MainTab {
+                            kind: MainTabKind::Task(tab),
+                            ..
+                        }) = self.tabs.iter_mut().find(|tab| tab.id == *tab_id)
+                            && let Some(key) = tab.output.selected_key.as_ref()
+                            && let Some(selected) = entries
+                                .iter()
+                                .position(|entry| entry.selection_key() == *key)
+                        {
+                            tab.output.selected = selected;
+                        }
+                    }
+                    self.refresh_chart_cache();
+                    self.dashboard_frame_cache.clear();
+                }
+                if let Some(error) = self.task_dashboard_projection.warning() {
+                    self.projection_warning =
+                        Some(format!("Task projection refresh failed: {error}"));
+                } else if self.task_dashboard_projection.is_loaded() {
+                    self.projection_warning = None;
+                }
+                if follow_up && let Some(app_tx) = app_tx {
+                    self.start_task_dashboard_projection_worker(app_tx);
+                }
+            }
+            TuiProjectionMessage::Queue { generation, result } => {
+                let follow_up = self.queue_projection.finish_refresh(generation, result);
+                if self.queue_projection.published_generation() == generation
+                    && self.queue_projection.warning().is_none()
+                {
+                    let snapshot = self.queue_projection.snapshot();
+                    self.queue_items = snapshot.items.clone();
+                    self.queue_paused = snapshot.paused;
+                    self.selected_queue_item = self
+                        .selected_queue_item
+                        .min(self.queue_items.len().saturating_sub(1));
+                    self.queue_warning = first_queue_blocker(&self.queue_items)
+                        .map(|blocker| queue_blocker_warning(&blocker, self.icon_mode));
+                    self.dashboard_frame_cache.clear();
+                }
+                if let Some(error) = self.queue_projection.warning() {
+                    self.queue_warning = Some(format!("Queue projection refresh failed: {error}"));
+                }
+                if follow_up && let Some(app_tx) = app_tx {
+                    self.start_queue_projection_worker(app_tx);
+                }
+            }
+            TuiProjectionMessage::ConnectorConfig { generation, result } => {
+                let follow_up = self
+                    .connector_config_projection
+                    .finish_refresh(generation, result);
+                if follow_up && let Some(app_tx) = app_tx {
+                    self.start_connector_config_projection_worker(app_tx);
+                }
+            }
+            TuiProjectionMessage::RepositoryIndex { generation, result } => {
+                let follow_up = self
+                    .repository_index_projection
+                    .finish_refresh(generation, result);
+                if self.repository_index_projection.published_generation() == generation
+                    && self.repository_index_projection.warning().is_none()
+                {
+                    self.file_mention_candidates = self
+                        .repository_index_projection
+                        .snapshot()
+                        .candidates
+                        .clone();
+                    self.explorer.replace_repository_index(
+                        self.repository_index_projection.snapshot().files.clone(),
+                    );
+                    if file_mention_token_at(&self.composer.prompt, self.composer.cursor).is_some()
+                    {
+                        self.refresh_file_completion(true);
+                    }
+                }
+                if let Some(error) = self.repository_index_projection.warning() {
+                    self.projection_warning =
+                        Some(format!("Repository index refresh failed: {error}"));
+                } else if self.repository_index_projection.is_loaded() {
+                    self.projection_warning = None;
+                }
+                if follow_up && let Some(app_tx) = app_tx {
+                    self.start_repository_index_projection_worker(app_tx);
+                }
+            }
+            TuiProjectionMessage::RepositoryTabs {
+                generation,
+                files,
+                diffs,
+            } => {
+                if self.repository_index_projection.requested_generation() != generation {
+                    return;
+                }
+                for (tab_id, content) in files {
+                    if let Some(MainTab {
+                        kind: MainTabKind::File(file),
+                        ..
+                    }) = self.tabs.iter_mut().find(|tab| tab.id == tab_id)
+                    {
+                        file.content = content;
+                        file.markdown_preview_cache = None;
+                    }
+                }
+                for (tab_id, reloaded) in diffs {
+                    if let Some(MainTab {
+                        kind: MainTabKind::GitDiff(diff),
+                        ..
+                    }) = self.tabs.iter_mut().find(|tab| tab.id == tab_id)
+                    {
+                        apply_reloaded_git_diff_tab(diff, reloaded);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(in crate::tui) fn task_output_projection_requests(
+        &self,
+    ) -> Vec<TaskOutputProjectionRequest> {
+        self.tabs
+            .iter()
+            .filter_map(|tab| match &tab.kind {
+                MainTabKind::Task(task) => Some(TaskOutputProjectionRequest {
+                    tab_id: tab.id,
+                    task_id: task.task_id,
+                    expanded_steps: task.output.expanded_folders.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_results_are_ignored_and_invalidations_coalesce() {
+        let mut store = ProjectionStore::<Vec<u8>>::default();
+        let generation = store.begin_refresh().unwrap();
+        store.invalidate();
+        assert!(store.begin_refresh().is_none());
+        assert!(store.finish_refresh(generation, Ok(vec![1])));
+        assert!(!store.is_loaded());
+        let current = store.begin_refresh().unwrap();
+        assert!(!store.finish_refresh(current, Ok(vec![2])));
+        assert_eq!(store.snapshot().as_slice(), &[2]);
+    }
+
+    #[test]
+    fn failure_retains_last_good_snapshot_and_recovery_clears_warning() {
+        let mut store = ProjectionStore::<Vec<u8>>::default();
+        let first = store.begin_refresh().unwrap();
+        store.finish_refresh(first, Ok(vec![7]));
+        store.invalidate();
+        let failed = store.begin_refresh().unwrap();
+        store.finish_refresh(failed, Err("broken".to_owned()));
+        assert_eq!(store.snapshot().as_slice(), &[7]);
+        assert_eq!(store.warning(), Some("broken"));
+        store.invalidate();
+        let recovered = store.begin_refresh().unwrap();
+        store.finish_refresh(recovered, Ok(vec![8]));
+        assert_eq!(store.snapshot().as_slice(), &[8]);
+        assert_eq!(store.warning(), None);
+    }
+}

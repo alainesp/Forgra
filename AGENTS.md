@@ -1,0 +1,86 @@
+# Forgra Maintainer Guide
+
+Forgra is a Rust CLI and terminal workspace for source-first, typed, resumable workflows across Codex, Claude Code, Antigravity, and opencode. This file is the repository entrypoint; topic guides own detailed behavior.
+
+## Architecture
+
+These boundaries apply across the repository:
+
+- Workflows are compiled Rust modules registered in the built-in registry, not user-authored graph configuration.
+- Workflow handoffs are schema-validated JSON or non-empty Markdown artifacts.
+- Every workflow task requires a git target and executes in one isolated task worktree, including read-only tasks.
+- The task runner captures mutating results as patches and enqueues normal delivery; it does not mutate the target checkout.
+- Normal task delivery and branch or pull-request publication use the queue safety path. Explicit TUI Git actions and target-rooted terminal sessions may also change the checkout; untracked-file deletion requires confirmation, while terminal commands remain user-directed.
+- Runtime task data, worktrees, queue state, connector state, automation state, crash reports, and TUI state stay under `.forgra/` and are excluded through `.git/info/exclude`.
+
+Use the canonical guide for detail:
+
+| Topic | Canonical guide |
+| --- | --- |
+| Capabilities and documentation map | [Features](docs/features.md) |
+| Public commands and side effects | [CLI](docs/cli.md) |
+| Graphs, execution, artifacts, dependencies, and recovery | [Workflows](docs/workflows.md) |
+| Isolation, replay, patch capture, delivery, and cleanup | [Worktrees](docs/worktrees.md) |
+| Workspace state, scheduler, interaction, Backlog, and Charts | [TUI](docs/tui.md) |
+| GitHub, Linear, Jira, tracker state, and GitHub publication | [Connectors](docs/connectors.md) |
+| Non-interactive triggers, state, locks, and queue draining | [Automation](docs/automation.md) |
+| Codex app-server maintenance | [Codex workflow harness](docs/codex-workflow-harness.md) |
+| Behavior-aware simplification | [Simplification](docs/simplify.md) |
+| Windows TUI performance investigation | [Profiling](docs/profiling.md) |
+
+## Ownership map
+
+Start at these subsystem entrypoints, then follow the linked topic guide for deeper boundaries.
+
+| Subsystem | Source entrypoints |
+| --- | --- |
+| Binary and command surface | `src/main.rs`, `src/cli.rs`, `src/commands.rs` |
+| Harness and runtime configuration | `src/harness_config.rs`, `src/harness_catalog.rs`, `src/runtime_config.rs`, `src/project_environment.rs` |
+| Workflow types and built-ins | `src/workflows/types.rs`, `src/workflows/types/`, `src/workflows/` |
+| Prompt catalog and structured output | `src/prompt_catalog.rs`, `src/structured_output.rs` |
+| Registry and skills | `src/registry.rs`, `src/skills.rs` |
+| Task execution and durable options | `src/task_runner.rs`, `src/task_runner/types.rs`, `src/task_options.rs`, `src/task_dependencies.rs` |
+| User questions, task checks, and launch manifests | `src/user_questions.rs`, `src/task_checks.rs`, `src/launch_manifest.rs` |
+| Artifacts and delivery state | `src/artifacts.rs`, `src/artifacts/`, `src/task_delivery.rs` |
+| Git isolation and queue delivery | `src/git.rs`, `src/git/`, `src/queue.rs` |
+| Trackers and GitHub code hosting | `src/connectors.rs`, `src/connectors/`, `src/github.rs` |
+| Automation operator | `src/automation.rs`, `src/automation/` |
+| Harness adapter facade | `src/harness_adapters.rs`, `src/harness_adapters/types/` |
+| Codex app-server path | `src/harness_adapters/codex_app.rs`, `src/codex_app_server.rs`, `src/codex_process_pool.rs`, `src/codex_semantic.rs` |
+| Non-Codex process paths | `src/harness_adapters/headless.rs`, `src/harness_adapters/pty.rs`, `src/harness_adapters/routing.rs` |
+| TUI application and scheduler | `src/tui/app.rs`, `src/tui/mod.rs`, `src/tui/owner.rs`, `src/tui/scheduler.rs`, `src/tui/active_task.rs` |
+| TUI state and surfaces | `src/tui/config.rs`, `src/tui/state.rs`, `src/tui/workspace_state.rs`, `src/tui/composer.rs`, `src/tui/panes.rs`, `src/tui/tabs.rs` |
+| Crash reporting and diagnostics | `src/crash.rs`, `src/crash/`, `src/doctor.rs`, `src/codex_trust.rs`, `src/command_display.rs`, `src/labels.rs` |
+| Process, HTTP, redaction, and path safety | `src/bounded_process.rs`, `src/bounded_http.rs`, `src/log_redaction.rs`, `src/path_containment.rs` |
+
+## Repository-wide rules
+
+- Preserve resumability. Failed, stopped, blocked, waiting, and interrupted work keeps its metadata, logs, artifacts, histories, and retained worktree references.
+- Preserve `TaskOptions` across resume, retry, checkpoints, harness questions, dependencies, labels, tracker source, serial/subtask state, and TUI overrides.
+- Keep durable JSON, patch, and state writes atomic, flushed, and failure-reporting. Numbered histories are append-only.
+- Do not add dangerous harness permission bypasses by default. Repository-local trust gates remain explicit.
+- Do not require live harness or service credentials in automated tests. Use deterministic fake adapters and APIs. For a Codex-only regression, confirm real credentialed behavior first, then encode it in fakes.
+- Keep workflow execution git-targeted and isolated. Read-only steps may inspect task worktree state but must not change git-visible files unless the workflow source explicitly sets `allow_read_only_mutations = true`, which changes the violation to a delivery-visible warning.
+- Keep `worktrees.reuse` as the only worktree-pool setting. Idle pooled slots are removed only by the explicit prune path.
+- Keep queue delivery conservative: clean target, remote synchronization, isolated rehearsal, conflict handling, configured checks, path-scope validation, then destination-specific commit or publication.
+- Keep default `--jobs` at `1`; parallel execution is opt-in.
+- Keep the TUI scheduler bounded and serial semantics exclusive. Closing an active-task tab detaches the view; interrupting live sessions or killing processes requires confirmation.
+- Process keyboard actions only for key-press events. File and diff tabs remain read-only.
+- Do not edit tracked ignore files for `.forgra/`, revert unrelated worktree changes, or weaken secret redaction in retained output.
+
+## Validation
+
+Match validation to the change risk.
+
+| Change | Required checks |
+| --- | --- |
+| Markdown only | `git diff --check`; validate relative links, anchors, and referenced paths |
+| Focused Rust behavior | `cargo fmt --check`; `cargo clippy --all-targets -- -D warnings`; focused tests, then `cargo nextest run` |
+| Broad Rust behavior | Focused gate above, then `cargo clippy-full` and `cargo test-full` |
+| Command or registry surface | Add `cargo run --bin forgra -- workflow list --json` and `cargo run --bin forgra -- doctor --json` |
+| TUI behavior | Add `cargo run --bin tui_status_probe -- --timeout 180` |
+| Broad scheduler, PTY, process, or live-session behavior | Use `cargo run --bin tui_status_probe -- --all --timeout 300` |
+
+Run `cargo coverage` only when explicitly requested. It uses the committed `cargo llvm-cov` alias and the full test suite.
+
+For end-to-end Codex workflow validation, use a disposable branch or worktree, exercise plan through queue delivery, and finish by checking queue status and `git status --short`.

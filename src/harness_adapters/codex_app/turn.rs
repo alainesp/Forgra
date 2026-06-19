@@ -1,0 +1,762 @@
+use std::collections::VecDeque;
+
+use super::super::deps::*;
+use super::super::headless::{
+    append_harness_stderr_note, harness_idle_recovery_continuation, harness_idle_recovery_note,
+    harness_idle_recovery_prompt, harness_idle_stall_error,
+};
+use super::super::*;
+use super::messages::{
+    CodexFinalMessageTracker, append_stderr, drain_codex_app_server_raw_jsonl,
+    emit_semantic_transcript_event, ensure_turn_succeeded, handle_codex_notification,
+    reject_stale_codex_notification,
+};
+use super::params::prompt_for_codex_app_server_log;
+use super::requests::{CodexServerRequestOutcome, handle_codex_server_request};
+use super::usage::{CodexUsageTracker, emit_usage_snapshot};
+use super::{codex_thread_start_params, codex_turn_input, codex_turn_start_params};
+use crate::artifacts::{HarnessInvocationActual, StepUsageMetrics};
+use crate::codex_app_server::{CodexAppServerInterleavedError, CodexAppServerMessage};
+use crate::codex_process_pool::{
+    CodexPooledClient, CodexProcessInfo, CodexProcessPool, codex_process_log_line,
+};
+use crate::codex_semantic::{
+    CodexContextCompactionTracker, codex_request_transcript_event, codex_tool_output_event,
+};
+use crate::harness_output::{BoundedTextTail, format_harness_error_tail};
+
+const CODEX_APP_SERVER_METHOD_TIMEOUT: Duration = Duration::from_secs(20);
+
+pub(super) struct CodexAppServerTurnResult {
+    pub(super) outcome: CodexTurnOutcome,
+    pub(super) final_message_text: Option<String>,
+    pub(super) actual_invocation: Option<HarnessInvocationActual>,
+    pub(super) usage: StepUsageMetrics,
+}
+
+pub(super) enum CodexTurnOutcome {
+    Completed(Value),
+    UserQuestion(HarnessUserQuestion),
+    RestartAppServer,
+}
+
+pub(super) async fn run_codex_app_server_turn(
+    request: &mut HarnessRequest,
+    original_prompt: &str,
+    stdout: &mut BoundedTextTail,
+    stderr: &mut BoundedTextTail,
+    idle_recoveries: &mut u32,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<CodexAppServerTurnResult> {
+    let CodexStartedTurn {
+        mut client,
+        thread_id,
+        mut turn_id,
+        mut actual_invocation,
+    } = start_codex_app_server_turn(request, stderr).await?;
+    let mut final_message = CodexFinalMessageTracker::default();
+    let mut usage_tracker = CodexUsageTracker::default();
+    let mut compaction_notice_tracker = CodexContextCompactionTracker::default();
+    let wait_result = {
+        let mut runtime = CodexTurnRuntime {
+            client: &mut client,
+            request,
+            original_prompt,
+            thread_id: &thread_id,
+            turn_id: &mut turn_id,
+            actual_invocation: &mut actual_invocation,
+            stdout,
+            stderr,
+            final_message: &mut final_message,
+            usage_tracker: &mut usage_tracker,
+            compaction_notice_tracker: &mut compaction_notice_tracker,
+            idle_recoveries,
+            deadline,
+            last_activity: tokio::time::Instant::now(),
+            pending_messages: VecDeque::new(),
+        };
+        wait_for_codex_turn(&mut runtime).await
+    };
+
+    let _ = client
+        .thread_unsubscribe(&thread_id, Duration::from_secs(2))
+        .await;
+    drain_codex_app_server_raw_jsonl(
+        request,
+        stderr,
+        &thread_id,
+        turn_id.as_str(),
+        client.take_raw_jsonl().await.unwrap_or_default(),
+    )
+    .await?;
+    let app_stderr = client.take_stderr().await.unwrap_or_default();
+    if !app_stderr.is_empty() {
+        let app_stderr = app_stderr.to_log_text();
+        append_stderr(request, stderr, &app_stderr).await?;
+        if !app_stderr.ends_with('\n') {
+            append_stderr(request, stderr, "\n").await?;
+        }
+    }
+
+    let actual_invocation = (!actual_invocation.is_empty()).then_some(actual_invocation);
+    let final_message_text = final_message.text();
+    let usage = usage_tracker.snapshot();
+    let outcome = wait_result?;
+    if matches!(outcome, CodexTurnOutcome::RestartAppServer) {
+        client.evict();
+    }
+    Ok(CodexAppServerTurnResult {
+        outcome,
+        final_message_text,
+        actual_invocation,
+        usage,
+    })
+}
+
+struct CodexStartedTurn {
+    client: CodexPooledClient,
+    thread_id: String,
+    turn_id: String,
+    actual_invocation: HarnessInvocationActual,
+}
+
+async fn start_codex_app_server_turn(
+    request: &mut HarnessRequest,
+    stderr: &mut BoundedTextTail,
+) -> Result<CodexStartedTurn> {
+    let pool_owner = match request.execution.workspace.codex_process_owner.clone() {
+        Some(owner) => owner,
+        None => CodexProcessPool::global().acquire_owner_with_environment(
+            &request.cwd,
+            request.execution.workspace.project_environment.clone(),
+        )?,
+    };
+    let pool = pool_owner.pool()?;
+    let mut client = pool.checkout_owned(pool_owner).await?;
+    let initialize = client.initialize().await?;
+    let process_info = client.process_info().await?;
+    emit_semantic_transcript_event(
+        request,
+        codex_tool_output_event(
+            "initialize",
+            "codex",
+            format!("Codex app-server initialized: {}\n", initialize.user_agent),
+        ),
+    );
+    append_stderr(
+        request,
+        stderr,
+        &codex_process_log_line(client.checkout_kind(), &process_info),
+    )
+    .await?;
+    append_stderr(
+        request,
+        stderr,
+        &format!("Codex app-server initialized: {}\n", initialize.user_agent),
+    )
+    .await?;
+
+    let thread = client
+        .thread_start(
+            codex_thread_start_params(request),
+            CODEX_APP_SERVER_METHOD_TIMEOUT,
+        )
+        .await
+        .context("starting Codex app-server thread")?;
+    let thread_id = thread_id_from_start_response(&thread)?;
+    let mut actual_invocation = actual_invocation_from_thread_start(&thread);
+    actual_invocation.thread_id = Some(thread_id.clone());
+    actual_invocation.merge_missing(actual_invocation_from_process_info(&process_info));
+
+    let input = codex_turn_input(request)?;
+    request.prompt = prompt_for_codex_app_server_log(request)?;
+    let started = client
+        .turn_start(
+            codex_turn_start_params(request, &thread_id, input),
+            CODEX_APP_SERVER_METHOD_TIMEOUT,
+        )
+        .await
+        .context("starting Codex app-server turn")?;
+    let turn_id = turn_id_from_start_response(&started)?;
+    actual_invocation.turn_id = Some(turn_id.clone());
+    actual_invocation.merge_missing(actual_invocation_from_turn_start(&started));
+
+    Ok(CodexStartedTurn {
+        client,
+        thread_id,
+        turn_id,
+        actual_invocation,
+    })
+}
+
+struct PendingCodexTurnMessage {
+    message: CodexAppServerMessage,
+    deferred_heartbeat_timeout: bool,
+}
+
+struct CodexTurnRuntime<'a> {
+    client: &'a mut CodexPooledClient,
+    request: &'a mut HarnessRequest,
+    original_prompt: &'a str,
+    thread_id: &'a str,
+    turn_id: &'a mut String,
+    actual_invocation: &'a mut HarnessInvocationActual,
+    stdout: &'a mut BoundedTextTail,
+    stderr: &'a mut BoundedTextTail,
+    final_message: &'a mut CodexFinalMessageTracker,
+    usage_tracker: &'a mut CodexUsageTracker,
+    compaction_notice_tracker: &'a mut CodexContextCompactionTracker,
+    idle_recoveries: &'a mut u32,
+    deadline: Option<tokio::time::Instant>,
+    last_activity: tokio::time::Instant,
+    pending_messages: VecDeque<PendingCodexTurnMessage>,
+}
+
+async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<CodexTurnOutcome> {
+    let policy = runtime.request.execution.idle_recovery.policy;
+    loop {
+        if runtime
+            .request
+            .execution
+            .control
+            .cancellation_token
+            .is_cancelled()
+        {
+            let _ = runtime
+                .client
+                .turn_interrupt(
+                    runtime.thread_id,
+                    runtime.turn_id.as_str(),
+                    Duration::from_secs(2),
+                )
+                .await;
+            bail!("aborted by user");
+        }
+        let now = tokio::time::Instant::now();
+        if runtime.deadline.is_some_and(|deadline| now >= deadline) {
+            let _ = runtime
+                .client
+                .turn_interrupt(
+                    runtime.thread_id,
+                    runtime.turn_id.as_str(),
+                    Duration::from_secs(2),
+                )
+                .await;
+            let tail = format_harness_error_tail(&format!(
+                "{}\n{}",
+                runtime.stderr.as_str(),
+                runtime.stdout.as_str()
+            ));
+            bail!(
+                "Codex app-server turn timed out after {}s{}",
+                runtime.request.timeout.as_secs(),
+                tail
+            );
+        }
+        let pending = if let Some(pending) = runtime.pending_messages.pop_front() {
+            pending
+        } else {
+            let wall_remaining = codex_wall_remaining(runtime.deadline, now);
+            let idle_remaining = policy.enabled().then(|| {
+                (runtime.last_activity + policy.idle_timeout).saturating_duration_since(now)
+            });
+            let read_timeout = wall_remaining
+                .unwrap_or(Duration::MAX)
+                .min(idle_remaining.unwrap_or(Duration::MAX))
+                .min(Duration::from_millis(250));
+            match runtime.client.read_message(read_timeout).await? {
+                Some(message) => PendingCodexTurnMessage {
+                    message,
+                    deferred_heartbeat_timeout: false,
+                },
+                None => {
+                    let now = tokio::time::Instant::now();
+                    if policy.enabled()
+                        && now.saturating_duration_since(runtime.last_activity)
+                            >= policy.idle_timeout
+                    {
+                        let heartbeat_timeout = codex_wall_remaining(runtime.deadline, now)
+                            .unwrap_or(policy.idle_timeout)
+                            .min(policy.idle_timeout)
+                            .min(CODEX_APP_SERVER_METHOD_TIMEOUT);
+                        let heartbeat = codex_thread_heartbeat(
+                            runtime.client,
+                            runtime.thread_id,
+                            heartbeat_timeout,
+                        )
+                        .await;
+                        if !heartbeat.interleaved.is_empty() {
+                            let deferred_heartbeat_timeout =
+                                heartbeat.deferred_timeout_with_request;
+                            runtime
+                                .pending_messages
+                                .extend(heartbeat.interleaved.into_iter().map(|message| {
+                                    PendingCodexTurnMessage {
+                                        message,
+                                        deferred_heartbeat_timeout,
+                                    }
+                                }));
+                            runtime.last_activity = tokio::time::Instant::now();
+                            continue;
+                        }
+                        match heartbeat.status {
+                            CodexThreadHeartbeatStatus::Active => {
+                                runtime.last_activity = tokio::time::Instant::now();
+                            }
+                            CodexThreadHeartbeatStatus::Idle => {
+                                let action = "thread/read reported idle; starting a continuation turn on the same thread";
+                                if let Some(outcome) = recover_codex_after_idle(
+                                    runtime,
+                                    policy,
+                                    action,
+                                    CodexTurnRecoveryMode::StartContinuation,
+                                )
+                                .await?
+                                {
+                                    return Ok(outcome);
+                                }
+                                runtime.last_activity = tokio::time::Instant::now();
+                            }
+                            CodexThreadHeartbeatStatus::NeedsRecovery(reason) => {
+                                let action = format!(
+                                    "thread/read {reason}; interrupting the stalled Codex turn and starting a continuation turn"
+                                );
+                                if let Some(outcome) = recover_codex_after_idle(
+                                    runtime,
+                                    policy,
+                                    &action,
+                                    CodexTurnRecoveryMode::InterruptThenStartContinuation,
+                                )
+                                .await?
+                                {
+                                    return Ok(outcome);
+                                }
+                                runtime.last_activity = tokio::time::Instant::now();
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+        };
+
+        match handle_codex_turn_message(
+            runtime,
+            pending.message,
+            pending.deferred_heartbeat_timeout,
+        )
+        .await?
+        {
+            CodexTurnMessageOutcome::Continue => {}
+            CodexTurnMessageOutcome::Completed(turn) => {
+                return Ok(CodexTurnOutcome::Completed(turn));
+            }
+            CodexTurnMessageOutcome::UserQuestion(user_question) => {
+                return Ok(CodexTurnOutcome::UserQuestion(user_question));
+            }
+        }
+    }
+}
+
+async fn handle_codex_turn_message(
+    runtime: &mut CodexTurnRuntime<'_>,
+    message: CodexAppServerMessage,
+    deferred_heartbeat_timeout: bool,
+) -> Result<CodexTurnMessageOutcome> {
+    let received_at = tokio::time::Instant::now();
+    match message {
+        CodexAppServerMessage::Notification {
+            method,
+            params,
+            raw,
+        } => {
+            if reject_stale_codex_notification(
+                runtime.request,
+                runtime.stderr,
+                &method,
+                &params,
+                runtime.thread_id,
+                runtime.turn_id.as_str(),
+            )
+            .await?
+            {
+                return Ok(CodexTurnMessageOutcome::Continue);
+            }
+            runtime.last_activity = received_at;
+            if let Some(usage) = runtime.usage_tracker.observe_notification(&method, &params) {
+                emit_usage_snapshot(runtime.request, usage);
+            }
+            if let Some(key) = runtime
+                .compaction_notice_tracker
+                .observe_notification(&method, &params)
+            {
+                emit_semantic_transcript_event(runtime.request, key.into_transcript_notice());
+            }
+            handle_codex_notification(
+                runtime.request,
+                runtime.stdout,
+                runtime.stderr,
+                runtime.final_message,
+                &method,
+                &params,
+                &raw,
+            )
+            .await?;
+            if method == "turn/completed"
+                && let Some(turn) = params.get("turn")
+            {
+                ensure_turn_succeeded(turn)?;
+                return Ok(CodexTurnMessageOutcome::Completed(turn.clone()));
+            }
+        }
+        CodexAppServerMessage::Request {
+            id, method, params, ..
+        } => {
+            runtime.last_activity = received_at;
+            emit_semantic_transcript_event(
+                runtime.request,
+                codex_request_transcript_event(&method, &params),
+            );
+            let paused_at = tokio::time::Instant::now();
+            let result = handle_codex_server_request(
+                runtime.client,
+                runtime.request,
+                runtime.stderr,
+                &id,
+                &method,
+                &params,
+            )
+            .await;
+            let paused_for = tokio::time::Instant::now().saturating_duration_since(paused_at);
+            if let Some(current) = &mut runtime.deadline
+                && let Some(adjusted) = current.checked_add(paused_for)
+            {
+                *current = adjusted;
+            }
+            if let Some(adjusted) = runtime.last_activity.checked_add(paused_for) {
+                runtime.last_activity = adjusted;
+            } else {
+                runtime.last_activity = tokio::time::Instant::now();
+            }
+            match result {
+                Ok(CodexServerRequestOutcome::Responded) => {}
+                Ok(CodexServerRequestOutcome::UserQuestion(user_question)) => {
+                    let _ = runtime
+                        .client
+                        .turn_interrupt(
+                            runtime.thread_id,
+                            runtime.turn_id.as_str(),
+                            Duration::from_secs(2),
+                        )
+                        .await;
+                    return Ok(CodexTurnMessageOutcome::UserQuestion(user_question));
+                }
+                Err(error) => {
+                    if deferred_heartbeat_timeout {
+                        runtime.client.evict();
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        CodexAppServerMessage::Response { raw, .. } | CodexAppServerMessage::Invalid { raw } => {
+            runtime.last_activity = received_at;
+            append_stderr(runtime.request, runtime.stderr, &format!("{raw}\n")).await?;
+        }
+    }
+    Ok(CodexTurnMessageOutcome::Continue)
+}
+
+pub(super) fn codex_wall_deadline(timeout: Duration) -> Option<tokio::time::Instant> {
+    (!timeout.is_zero()).then(|| tokio::time::Instant::now() + timeout)
+}
+
+fn codex_wall_remaining(
+    deadline: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> Option<Duration> {
+    deadline.map(|deadline| deadline.saturating_duration_since(now))
+}
+
+enum CodexTurnMessageOutcome {
+    Continue,
+    Completed(Value),
+    UserQuestion(HarnessUserQuestion),
+}
+
+async fn recover_codex_after_idle(
+    runtime: &mut CodexTurnRuntime<'_>,
+    policy: HarnessIdleRecoveryPolicy,
+    action: &str,
+    recovery_mode: CodexTurnRecoveryMode,
+) -> Result<Option<CodexTurnOutcome>> {
+    if *runtime.idle_recoveries >= policy.max_recoveries {
+        let _ = runtime
+            .client
+            .turn_interrupt(
+                runtime.thread_id,
+                runtime.turn_id.as_str(),
+                Duration::from_secs(2),
+            )
+            .await;
+        bail!(
+            "{}{}",
+            harness_idle_stall_error(
+                runtime.request.harness,
+                policy.idle_timeout,
+                *runtime.idle_recoveries
+            ),
+            format_harness_error_tail(runtime.stderr.as_str())
+        );
+    }
+    *runtime.idle_recoveries += 1;
+    let note = harness_idle_recovery_note(
+        runtime.request.harness,
+        policy.idle_timeout,
+        *runtime.idle_recoveries,
+        policy.max_recoveries,
+        action,
+    );
+    runtime.stderr.push(&note);
+    append_harness_stderr_note(runtime.request, &note).await?;
+    match recover_codex_app_server_turn(runtime, recovery_mode).await {
+        Ok(()) => {
+            *runtime.final_message = CodexFinalMessageTracker::default();
+            Ok(None)
+        }
+        Err(error) => {
+            append_stderr(
+                runtime.request,
+                runtime.stderr,
+                &format!(
+                    "Codex app-server protocol idle recovery failed: {error:#}; restarting app-server with a continuation prompt.\n"
+                ),
+            )
+            .await?;
+            runtime.request.prompt =
+                harness_idle_recovery_prompt(runtime.request, runtime.original_prompt)?;
+            Ok(Some(CodexTurnOutcome::RestartAppServer))
+        }
+    }
+}
+
+struct CodexThreadHeartbeat {
+    status: CodexThreadHeartbeatStatus,
+    interleaved: Vec<CodexAppServerMessage>,
+    deferred_timeout_with_request: bool,
+}
+
+enum CodexThreadHeartbeatStatus {
+    Active,
+    Idle,
+    NeedsRecovery(String),
+}
+
+async fn codex_thread_heartbeat(
+    client: &mut CodexPooledClient,
+    thread_id: &str,
+    timeout: Duration,
+) -> CodexThreadHeartbeat {
+    match client.thread_read(thread_id, timeout).await {
+        Ok(response) => CodexThreadHeartbeat {
+            status: codex_thread_heartbeat_status(&response.result),
+            interleaved: response.interleaved.into_replay_messages(),
+            deferred_timeout_with_request: false,
+        },
+        Err(error) => {
+            let deferred_timeout_with_request = error
+                .downcast_ref::<CodexAppServerInterleavedError>()
+                .is_some_and(
+                    CodexAppServerInterleavedError::timed_out_thread_read_with_recoverable_request,
+                );
+            let interleaved = error
+                .downcast_ref::<CodexAppServerInterleavedError>()
+                .map(CodexAppServerInterleavedError::replay_interleaved)
+                .unwrap_or_default();
+            let reason = error
+                .downcast_ref::<CodexAppServerInterleavedError>()
+                .map(codex_thread_read_error_reason)
+                .unwrap_or_else(|| format!("request failed: {error:#}"));
+            CodexThreadHeartbeat {
+                status: CodexThreadHeartbeatStatus::NeedsRecovery(reason),
+                interleaved,
+                deferred_timeout_with_request,
+            }
+        }
+    }
+}
+
+fn codex_thread_read_error_reason(error: &CodexAppServerInterleavedError) -> String {
+    if error.timed_out_request() {
+        "request timed out".to_owned()
+    } else {
+        format!("request failed: {error}")
+    }
+}
+
+fn codex_thread_heartbeat_status(response: &Value) -> CodexThreadHeartbeatStatus {
+    let Some(status) = response
+        .get("thread")
+        .and_then(|thread| thread.get("status"))
+        .or_else(|| response.get("status"))
+    else {
+        return CodexThreadHeartbeatStatus::NeedsRecovery("returned no thread.status".to_owned());
+    };
+    let Some(status_type) = status
+        .as_str()
+        .or_else(|| status.get("type").and_then(Value::as_str))
+    else {
+        return CodexThreadHeartbeatStatus::NeedsRecovery(format!(
+            "returned malformed thread.status {status}"
+        ));
+    };
+    match status_type {
+        "active" => CodexThreadHeartbeatStatus::Active,
+        "idle" => CodexThreadHeartbeatStatus::Idle,
+        "systemError" | "system_error" => {
+            CodexThreadHeartbeatStatus::NeedsRecovery("reported status systemError".to_owned())
+        }
+        "notLoaded" | "not_loaded" => {
+            CodexThreadHeartbeatStatus::NeedsRecovery("reported status notLoaded".to_owned())
+        }
+        other => CodexThreadHeartbeatStatus::NeedsRecovery(format!(
+            "returned unrecognized thread.status {other}"
+        )),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CodexTurnRecoveryMode {
+    StartContinuation,
+    InterruptThenStartContinuation,
+}
+
+async fn recover_codex_app_server_turn(
+    runtime: &mut CodexTurnRuntime<'_>,
+    recovery_mode: CodexTurnRecoveryMode,
+) -> Result<()> {
+    if matches!(
+        recovery_mode,
+        CodexTurnRecoveryMode::InterruptThenStartContinuation
+    ) {
+        runtime
+            .client
+            .turn_interrupt(
+                runtime.thread_id,
+                runtime.turn_id.as_str(),
+                CODEX_APP_SERVER_METHOD_TIMEOUT,
+            )
+            .await
+            .context("interrupting stalled Codex app-server turn")?;
+    }
+    runtime.request.prompt = harness_idle_recovery_continuation(runtime.request)?;
+    let input = codex_turn_input(runtime.request)?;
+    runtime.request.prompt = prompt_for_codex_app_server_log(runtime.request)?;
+    let started = runtime
+        .client
+        .turn_start(
+            codex_turn_start_params(runtime.request, runtime.thread_id, input),
+            CODEX_APP_SERVER_METHOD_TIMEOUT,
+        )
+        .await
+        .context("starting Codex app-server continuation turn")?;
+    let next_turn_id = turn_id_from_start_response(&started)?;
+    *runtime.turn_id = next_turn_id.clone();
+    runtime.actual_invocation.turn_id = Some(next_turn_id);
+    runtime
+        .actual_invocation
+        .merge_missing(actual_invocation_from_turn_start(&started));
+    Ok(())
+}
+
+fn thread_id_from_start_response(value: &Value) -> Result<String> {
+    value
+        .get("thread")
+        .and_then(|thread| thread.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("Codex app-server thread/start response missing thread.id"))
+}
+
+fn turn_id_from_start_response(value: &Value) -> Result<String> {
+    value
+        .get("turn")
+        .and_then(|turn| turn.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("Codex app-server turn/start response missing turn.id"))
+}
+
+fn actual_invocation_from_thread_start(value: &Value) -> HarnessInvocationActual {
+    let thread = value.get("thread");
+    HarnessInvocationActual {
+        thread_id: thread
+            .and_then(|thread| thread.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        turn_id: None,
+        model: string_field(value, "model").or_else(|| nested_string_field(thread, "model")),
+        effort: string_field(value, "reasoningEffort")
+            .or_else(|| string_field(value, "effort"))
+            .or_else(|| nested_string_field(thread, "reasoningEffort"))
+            .or_else(|| nested_string_field(thread, "effort")),
+        provider: string_field(value, "modelProvider")
+            .or_else(|| string_field(value, "provider"))
+            .or_else(|| nested_string_field(thread, "modelProvider"))
+            .or_else(|| nested_string_field(thread, "provider")),
+        codex_process_key: None,
+        codex_process_cwd: None,
+        codex_process_pid: None,
+        codex_pool_instance_id: None,
+    }
+}
+
+fn actual_invocation_from_turn_start(value: &Value) -> HarnessInvocationActual {
+    let turn = value.get("turn");
+    HarnessInvocationActual {
+        thread_id: string_field(value, "threadId")
+            .or_else(|| nested_string_field(turn, "threadId")),
+        turn_id: turn
+            .and_then(|turn| turn.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        model: string_field(value, "model").or_else(|| nested_string_field(turn, "model")),
+        effort: string_field(value, "reasoningEffort")
+            .or_else(|| string_field(value, "effort"))
+            .or_else(|| nested_string_field(turn, "reasoningEffort"))
+            .or_else(|| nested_string_field(turn, "effort")),
+        provider: string_field(value, "modelProvider")
+            .or_else(|| string_field(value, "provider"))
+            .or_else(|| nested_string_field(turn, "modelProvider"))
+            .or_else(|| nested_string_field(turn, "provider")),
+        codex_process_key: None,
+        codex_process_cwd: None,
+        codex_process_pid: None,
+        codex_pool_instance_id: None,
+    }
+}
+
+fn actual_invocation_from_process_info(info: &CodexProcessInfo) -> HarnessInvocationActual {
+    HarnessInvocationActual {
+        thread_id: None,
+        turn_id: None,
+        model: None,
+        effort: None,
+        provider: None,
+        codex_process_key: Some(info.key.clone()),
+        codex_process_cwd: Some(info.cwd.clone()),
+        codex_process_pid: info.pid,
+        codex_pool_instance_id: Some(info.pool_instance_id),
+    }
+}
+
+fn string_field(value: &Value, key: &str) -> Option<String> {
+    value.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn nested_string_field(value: Option<&Value>, key: &str) -> Option<String> {
+    value
+        .and_then(|value| value.get(key))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}

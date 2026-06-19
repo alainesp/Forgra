@@ -1,0 +1,612 @@
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, anyhow, bail};
+use camino::{Utf8Path, Utf8PathBuf};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::git::GitRepo;
+use crate::workflows::types::HarnessKind;
+
+const PROJECT_SKILL_ROOTS: &[&str] = &[
+    ".agents/skills",
+    ".claude/skills",
+    ".opencode/skills",
+    ".gemini/antigravity-cli/skills",
+];
+const GLOBAL_SKILL_ROOTS: &[&str] = &[
+    ".agents/skills",
+    ".codex/skills",
+    ".claude/skills",
+    ".config/opencode/skills",
+    ".gemini/antigravity-cli/skills",
+];
+const SKILL_FILE: &str = "SKILL.md";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredSkill {
+    pub name: String,
+    pub sources: Vec<Utf8PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedSkillSource {
+    pub name: String,
+    pub path: Utf8PathBuf,
+    pub content_sha256: String,
+}
+
+impl PinnedSkillSource {
+    pub fn resolve(registry: &SkillRegistry, name: &str) -> Result<Self> {
+        let discovered = registry.require(name)?;
+        let path = discovered
+            .sources
+            .first()
+            .ok_or_else(|| anyhow!("skill '{name}' has no source path"))?;
+        Self::from_skill_file(discovered.name.clone(), path)
+    }
+
+    pub fn from_skill_file(name: String, path: &Utf8Path) -> Result<Self> {
+        let canonical = fs::canonicalize(path)
+            .with_context(|| format!("canonicalizing skill source '{path}'"))?;
+        let canonical = Utf8PathBuf::from_path_buf(canonical)
+            .map_err(|path| anyhow!("skill source path is not UTF-8: {}", path.display()))?;
+        let content_sha256 = skill_file_sha256(&canonical)?;
+        Ok(Self {
+            name,
+            path: canonical,
+            content_sha256,
+        })
+    }
+
+    pub fn verify(&self) -> Result<()> {
+        let actual = skill_file_sha256(&self.path)
+            .with_context(|| format!("verifying pinned skill source '{}'", self.path))?;
+        if actual != self.content_sha256 {
+            bail!(
+                "pinned skill source '{}' for skill '{}' changed: expected SHA-256 {}, found {}",
+                self.path,
+                self.name,
+                self.content_sha256,
+                actual
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkillRegistry {
+    skills: BTreeMap<String, DiscoveredSkill>,
+    warnings: Vec<String>,
+}
+
+impl SkillRegistry {
+    pub fn discover(base: &Utf8Path) -> Result<Self> {
+        Self::discover_with_home(base, home_dir())
+    }
+
+    pub fn discover_with_home(base: &Utf8Path, home: Option<Utf8PathBuf>) -> Result<Self> {
+        let mut registry = Self::default();
+        for root in skill_search_roots(base, home)? {
+            registry.scan_root(&root);
+        }
+        Ok(registry)
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.skills.contains_key(name)
+    }
+
+    pub fn get(&self, name: &str) -> Option<&DiscoveredSkill> {
+        self.skills.get(name)
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.skills.keys().map(String::as_str)
+    }
+
+    pub fn skills(&self) -> impl Iterator<Item = &DiscoveredSkill> {
+        self.skills.values()
+    }
+
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    pub fn require(&self, name: &str) -> Result<&DiscoveredSkill> {
+        validate_skill_name(name)?;
+        self.get(name).ok_or_else(|| {
+            let discovered = self.names().collect::<Vec<_>>().join(", ");
+            if discovered.is_empty() {
+                anyhow!("skill '{name}' was not discovered in project or global skill roots")
+            } else {
+                anyhow!(
+                    "skill '{name}' was not discovered in project or global skill roots; discovered: {discovered}"
+                )
+            }
+        })
+    }
+
+    fn scan_root(&mut self, root: &Utf8Path) {
+        let entries = match fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                self.warnings
+                    .push(format!("skill root ignored at {root}: {error}"));
+                return;
+            }
+        };
+
+        for entry in entries {
+            let path = match skill_entry_path(root, entry.map(|entry| entry.path())) {
+                Ok(path) => path,
+                Err(warning) => {
+                    self.warnings.push(warning);
+                    continue;
+                }
+            };
+            if !path.is_dir() {
+                continue;
+            }
+            match read_skill_at(&path) {
+                Ok(Some(skill)) => self.insert(skill),
+                Ok(None) => {}
+                Err(error) => self
+                    .warnings
+                    .push(format!("skill ignored at {path}: {error:#}")),
+            }
+        }
+    }
+
+    fn insert(&mut self, skill: DiscoveredSkill) {
+        match self.skills.get_mut(&skill.name) {
+            Some(existing) => existing.sources.extend(skill.sources),
+            None => {
+                self.skills.insert(skill.name.clone(), skill);
+            }
+        }
+    }
+}
+
+fn skill_entry_path(
+    root: &Utf8Path,
+    path: std::io::Result<PathBuf>,
+) -> std::result::Result<Utf8PathBuf, String> {
+    match path {
+        Ok(path) => Utf8PathBuf::from_path_buf(path)
+            .map_err(|path| format!("non-UTF-8 skill path ignored: {}", path.display())),
+        Err(error) => Err(format!("skill entry ignored under {root}: {error}")),
+    }
+}
+
+pub fn validate_skill_name(name: &str) -> Result<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        bail!("skill name cannot be empty");
+    }
+    if trimmed != name {
+        bail!("skill name '{name}' cannot contain leading or trailing whitespace");
+    }
+    let mut chars = name.chars();
+    let first = chars.next().expect("empty names returned above");
+    if !first.is_ascii_alphanumeric() {
+        bail!("skill name '{name}' must start with an ASCII letter or digit");
+    }
+    if !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
+        bail!("skill name '{name}' may contain only ASCII letters, digits, '-' and '_'");
+    }
+    Ok(())
+}
+
+pub fn apply_skill_prompt(harness: HarnessKind, skill: Option<&str>, prompt: &str) -> String {
+    let Some(skill) = skill else {
+        return prompt.to_owned();
+    };
+    let token = skill_command_token(harness, skill);
+    let prompt = prompt.trim_start();
+    if prompt.is_empty() {
+        token
+    } else {
+        format!("{token} {prompt}")
+    }
+}
+
+pub fn skill_command_token(harness: HarnessKind, skill: &str) -> String {
+    match harness.real_kind() {
+        HarnessKind::Codex | HarnessKind::FakeCodex => format!("${skill}"),
+        HarnessKind::Claude
+        | HarnessKind::FakeClaude
+        | HarnessKind::Antigravity
+        | HarnessKind::FakeAntigravity
+        | HarnessKind::OpenCode
+        | HarnessKind::FakeOpenCode => format!("/{skill}"),
+    }
+}
+
+fn read_skill_at(path: &Utf8Path) -> Result<Option<DiscoveredSkill>> {
+    let skill_file = path.join(SKILL_FILE);
+    let text = match fs::read_to_string(&skill_file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("reading {skill_file}")),
+    };
+    let name = skill_name_from_text(&text, path.file_name().unwrap_or_default())
+        .with_context(|| format!("parsing {skill_file}"))?;
+    validate_skill_name(&name)?;
+    Ok(Some(DiscoveredSkill {
+        name,
+        sources: vec![skill_file],
+    }))
+}
+
+fn skill_file_sha256(path: &Utf8Path) -> Result<String> {
+    let bytes = fs::read(path).with_context(|| format!("reading skill source '{path}'"))?;
+    let digest = Sha256::digest(&bytes);
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn skill_name_from_text(text: &str, fallback: &str) -> Result<String> {
+    let Some(frontmatter) = frontmatter(text)? else {
+        return Ok(fallback.to_owned());
+    };
+    let metadata: SkillMetadata = serde_yaml::from_str(&frontmatter)?;
+    Ok(metadata
+        .name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| fallback.to_owned()))
+}
+
+fn frontmatter(text: &str) -> Result<Option<String>> {
+    let mut lines = text.lines();
+    let Some(first) = lines.next() else {
+        return Ok(None);
+    };
+    if first.trim_end_matches('\r') != "---" {
+        return Ok(None);
+    }
+    let mut frontmatter = String::new();
+    for line in lines {
+        if line.trim_end_matches('\r') == "---" {
+            return Ok(Some(frontmatter));
+        }
+        frontmatter.push_str(line);
+        frontmatter.push('\n');
+    }
+    bail!("frontmatter starts with '---' but has no closing delimiter")
+}
+
+fn skill_search_roots(base: &Utf8Path, home: Option<Utf8PathBuf>) -> Result<Vec<Utf8PathBuf>> {
+    let mut roots = Vec::new();
+    for project_dir in project_scan_dirs(base)? {
+        for root in PROJECT_SKILL_ROOTS {
+            roots.push(project_dir.join(root));
+        }
+    }
+    if let Some(home) = home {
+        for root in GLOBAL_SKILL_ROOTS {
+            roots.push(home.join(root));
+        }
+    }
+    Ok(roots)
+}
+
+fn project_scan_dirs(base: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
+    let base = base.canonicalize_utf8().unwrap_or_else(|_| base.to_owned());
+    let Some(git_root) =
+        GitRepo::discover(&base)?.map(|repo| repo.root.canonicalize_utf8().unwrap_or(repo.root))
+    else {
+        return Ok(vec![base]);
+    };
+
+    let mut dirs = Vec::new();
+    let mut current = Some(base.as_path());
+    while let Some(dir) = current {
+        dirs.push(dir.to_path_buf());
+        if dir == git_root {
+            break;
+        }
+        current = dir.parent();
+    }
+    Ok(dirs)
+}
+
+fn home_dir() -> Option<Utf8PathBuf> {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .and_then(|value| Utf8PathBuf::from_path_buf(value.into()).ok())
+}
+
+#[derive(Debug, Deserialize)]
+struct SkillMetadata {
+    name: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use tempfile::tempdir;
+
+    use crate::test_support::temp_git_repo;
+
+    use super::*;
+
+    #[test]
+    fn validates_skill_names() {
+        validate_skill_name("grill-me").unwrap();
+        validate_skill_name("Skill_2").unwrap();
+
+        assert!(validate_skill_name("").is_err());
+        assert!(validate_skill_name(" skill").is_err());
+        assert!(validate_skill_name("bad/skill").is_err());
+        assert!(validate_skill_name("-bad").is_err());
+    }
+
+    #[test]
+    fn formats_skill_prompts_for_harnesses() {
+        assert_eq!(
+            apply_skill_prompt(HarnessKind::Codex, Some("grill-me"), "task"),
+            "$grill-me task"
+        );
+        assert_eq!(
+            apply_skill_prompt(HarnessKind::Claude, Some("grill-me"), "task"),
+            "/grill-me task"
+        );
+        assert_eq!(
+            apply_skill_prompt(HarnessKind::Antigravity, Some("grill-me"), "task"),
+            "/grill-me task"
+        );
+        assert_eq!(
+            apply_skill_prompt(HarnessKind::OpenCode, Some("grill-me"), "task"),
+            "/grill-me task"
+        );
+        assert_eq!(
+            apply_skill_prompt(HarnessKind::Codex, Some("grill-me"), "   "),
+            "$grill-me"
+        );
+        assert_eq!(apply_skill_prompt(HarnessKind::Codex, None, "task"), "task");
+    }
+
+    #[test]
+    fn discovers_project_and_global_skills_with_deduped_names() {
+        let project = tempdir().unwrap();
+        let project = Utf8PathBuf::from_path_buf(project.path().to_path_buf()).unwrap();
+        let home = tempdir().unwrap();
+        let home = Utf8PathBuf::from_path_buf(home.path().to_path_buf()).unwrap();
+
+        write_skill(
+            &project.join(".agents/skills/grill-me"),
+            "---\nname: grill-me\n---\nbody\n",
+        );
+        write_skill(
+            &project.join(".claude/skills/claude-plan"),
+            "---\ndescription: no explicit name\n---\nbody\n",
+        );
+        write_skill(
+            &home.join(".codex/skills/grill-me"),
+            "---\nname: grill-me\n---\nbody\n",
+        );
+        write_skill(
+            &home.join(".config/opencode/skills/open-skill"),
+            "---\nname: open-skill\n---\nbody\n",
+        );
+        write_skill(
+            &home.join(".gemini/antigravity-cli/skills/agy-skill"),
+            "---\nname: agy-skill\n---\nbody\n",
+        );
+
+        let registry = SkillRegistry::discover_with_home(&project, Some(home)).unwrap();
+        assert_eq!(
+            registry.names().collect::<Vec<_>>(),
+            ["agy-skill", "claude-plan", "grill-me", "open-skill"]
+        );
+        assert_eq!(registry.get("grill-me").unwrap().sources.len(), 2);
+        assert!(registry.warnings().is_empty());
+    }
+
+    #[test]
+    fn pinned_skill_source_uses_canonical_skill_file_and_sha256() {
+        let project = tempdir().unwrap();
+        let project = Utf8PathBuf::from_path_buf(project.path().to_path_buf()).unwrap();
+        let skill_file = project.join(".agents/skills/source-skill/SKILL.md");
+        write_skill(
+            &skill_file.parent().unwrap().to_path_buf(),
+            "---\nname: source-skill\n---\nbody\n",
+        );
+
+        let registry = SkillRegistry::discover_with_home(&project, None).unwrap();
+        let pin = PinnedSkillSource::resolve(&registry, "source-skill").unwrap();
+
+        assert_eq!(pin.name, "source-skill");
+        assert_eq!(pin.path, skill_file.canonicalize_utf8().unwrap());
+        assert_eq!(
+            pin.content_sha256,
+            "5b87aeb4871f58b2ca367525e36c307c9ac9262d89084ecbb87ae0017f63b306"
+        );
+        pin.verify().unwrap();
+    }
+
+    #[test]
+    fn invalid_metadata_is_reported_without_poisoning_registry() {
+        let project = tempdir().unwrap();
+        let project = Utf8PathBuf::from_path_buf(project.path().to_path_buf()).unwrap();
+        write_skill(
+            &project.join(".agents/skills/good"),
+            "---\nname: good\n---\nbody\n",
+        );
+        write_skill(
+            &project.join(".agents/skills/bad"),
+            "---\nname: bad skill\n---\nbody\n",
+        );
+
+        let registry = SkillRegistry::discover_with_home(&project, None).unwrap();
+        assert!(registry.contains("good"));
+        assert!(!registry.contains("bad skill"));
+        assert_eq!(registry.warnings().len(), 1);
+        assert!(registry.require("bad skill").is_err());
+    }
+
+    #[test]
+    fn require_reports_empty_and_discovered_skill_sets() {
+        let empty = SkillRegistry::default();
+        let empty_error = empty.require("missing").unwrap_err().to_string();
+        assert!(empty_error.contains("was not discovered"));
+        assert!(!empty_error.contains("discovered:"));
+
+        let mut registry = SkillRegistry::default();
+        registry.insert(DiscoveredSkill {
+            name: "known".to_owned(),
+            sources: vec![Utf8PathBuf::from("known/SKILL.md")],
+        });
+
+        assert_eq!(registry.skills().next().unwrap().name, "known");
+        assert_eq!(registry.require("known").unwrap().name, "known");
+        let missing_error = registry.require("missing").unwrap_err().to_string();
+        assert!(missing_error.contains("discovered: known"));
+        assert!(
+            registry
+                .require(" bad")
+                .unwrap_err()
+                .to_string()
+                .contains("whitespace")
+        );
+    }
+
+    #[test]
+    fn skill_file_parser_uses_fallbacks_and_reports_bad_frontmatter() {
+        let temp = tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let no_file = root.join("no-file");
+        fs::create_dir_all(&no_file).unwrap();
+        assert_eq!(read_skill_at(&no_file).unwrap(), None);
+
+        let fallback = root.join("fallback-name");
+        write_skill(&fallback, "plain skill body\n");
+        assert_eq!(
+            read_skill_at(&fallback).unwrap().unwrap().name,
+            "fallback-name"
+        );
+
+        let blank_name = root.join("blank-name");
+        write_skill(&blank_name, "---\nname: ' '\n---\nbody\n");
+        assert_eq!(
+            read_skill_at(&blank_name).unwrap().unwrap().name,
+            "blank-name"
+        );
+
+        let bad_yaml = root.join("bad-yaml");
+        write_skill(&bad_yaml, "---\nname: [\n---\nbody\n");
+        assert!(
+            read_skill_at(&bad_yaml)
+                .unwrap_err()
+                .to_string()
+                .contains("parsing")
+        );
+
+        assert!(frontmatter("").unwrap().is_none());
+        assert!(frontmatter("plain\r\n---\r\n").unwrap().is_none());
+        assert_eq!(
+            frontmatter("---\r\nname: crlf\r\n---\r\n")
+                .unwrap()
+                .unwrap(),
+            "name: crlf\n"
+        );
+        assert!(frontmatter("---\nname: missing close\n").is_err());
+    }
+
+    #[test]
+    fn scanner_warns_for_unreadable_roots_and_ignores_non_skill_entries() {
+        let temp = tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut registry = SkillRegistry::default();
+
+        let file_root = root.join("file-root");
+        fs::write(&file_root, "not a directory").unwrap();
+        registry.scan_root(&file_root);
+        assert_eq!(registry.warnings().len(), 1);
+        assert!(registry.warnings()[0].contains("skill root ignored"));
+
+        let scan_root = root.join("skills");
+        fs::create_dir_all(&scan_root).unwrap();
+        fs::write(scan_root.join("README.md"), "ignored").unwrap();
+        fs::create_dir_all(scan_root.join("empty-dir")).unwrap();
+        fs::create_dir_all(scan_root.join("unreadable-skill").join(SKILL_FILE)).unwrap();
+        write_skill(
+            &scan_root.join("valid-dir"),
+            "---\nname: valid\n---\nbody\n",
+        );
+        registry.scan_root(&scan_root);
+
+        assert!(registry.contains("valid"));
+        assert_eq!(registry.get("valid").unwrap().sources.len(), 1);
+        assert!(
+            registry
+                .warnings()
+                .iter()
+                .any(|warning| warning.contains("unreadable-skill"))
+        );
+    }
+
+    #[test]
+    fn skill_entry_path_reports_entry_and_encoding_errors() {
+        let root = Utf8Path::new("skills");
+        let entry_warning = skill_entry_path(
+            root,
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "blocked",
+            )),
+        )
+        .unwrap_err();
+        assert!(entry_warning.contains("skill entry ignored under skills"));
+        assert!(entry_warning.contains("blocked"));
+
+        let path_warning = skill_entry_path(root, Ok(non_utf8_path_buf())).unwrap_err();
+        assert!(path_warning.contains("non-UTF-8 skill path ignored"));
+    }
+
+    #[test]
+    fn skill_search_roots_scan_nested_paths_until_git_root() {
+        let (_repo_temp, repo) = temp_git_repo();
+        let nested = repo.join("a/b/c");
+        fs::create_dir_all(&nested).unwrap();
+        let canonical_nested = nested.canonicalize_utf8().unwrap();
+        let canonical_repo = repo.canonicalize_utf8().unwrap();
+        let home = Utf8PathBuf::from("home");
+
+        let roots = skill_search_roots(&nested, Some(home.clone())).unwrap();
+
+        assert!(roots.contains(&canonical_nested.join(".agents/skills")));
+        assert!(roots.contains(&canonical_repo.join(".agents/skills")));
+        assert!(!roots.contains(&canonical_repo.parent().unwrap().join(".agents/skills")));
+        assert!(roots.contains(&home.join(".codex/skills")));
+        assert!(roots.contains(&home.join(".gemini/antigravity-cli/skills")));
+    }
+
+    fn write_skill(dir: &Utf8Path, text: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(SKILL_FILE), text).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn non_utf8_path_buf() -> PathBuf {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        PathBuf::from(OsString::from_vec(vec![b's', b'k', b'i', b'l', b'l', 0xFF]))
+    }
+
+    #[cfg(windows)]
+    fn non_utf8_path_buf() -> PathBuf {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        PathBuf::from(OsString::from_wide(&[b's' as u16, b'k' as u16, 0xD800]))
+    }
+}

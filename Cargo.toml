@@ -1,0 +1,96 @@
+[package]
+name = "forgra"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+
+[features]
+default = []
+full-test-suite = [
+    "tui-harness-tests",
+    "cli-integration-tests",
+    "probe-tests",
+]
+tui-harness-tests = []
+cli-integration-tests = []
+probe-tests = []
+
+[[bin]]
+name = "forgra"
+path = "src/main.rs"
+
+[[bin]]
+name = "tui_status_probe"
+path = "src/bin/tui_status_probe.rs"
+test = false
+
+[[bin]]
+name = "profiler_tool"
+path = "src/bin/profiler_tool.rs"
+
+[[test]]
+name = "cli"
+path = "tests/cli.rs"
+required-features = ["cli-integration-tests"]
+
+[[test]]
+name = "coverage_probe"
+path = "tests/coverage_probe.rs"
+required-features = ["probe-tests"]
+
+[dependencies]
+anyhow = "1.0.98"
+arboard = "3"
+async-trait = "0.1.88"
+camino = { version = "1.1.10", features = ["serde1"] }
+clap = { version = "4.5.40", features = ["derive"] }
+jsonschema = "0.30.0"
+image = { version = "=0.25.10", default-features = false, features = ["png", "bmp"] }
+httpdate = "1.0.3"
+ratatui = "0.30.1"
+ratatui-textarea = "0.9.2"
+reqwest = { version = "0.12.22", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+regex = "1.11.1"
+schemars = "0.8.22"
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.140"
+serde_yaml = "0.9.34"
+sha2 = "0.10.9"
+similar = "3.1.1"
+syntect = "5.3.0"
+tempfile = "3.20.0"
+thiserror = "2.0.12"
+time = { version = "0.3.41", features = ["formatting", "local-offset", "macros", "parsing", "serde"] }
+tokio = { version = "1.45.1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "time"] }
+tokio-util = "0.7.18"
+tracing = "0.1.41"
+tracing-appender = "0.2.3"
+tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
+url = "2.5.4"
+uuid = { version = "1.17.0", features = ["serde", "v4"] }
+which = "8.0.3"
+crossterm = "0.29.0"
+portable-pty = "0.9.0"
+vt100 = "0.16.2"
+tui-term = "0.3.4"
+termwiz = "0.23.3"
+unicode-segmentation = "1.13.3"
+unicode-width = "0.2.0"
+shell-words = "1.1.1"
+pulldown-cmark = "0.13.4"
+mermaid-text = "0.56.0"
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win = { version = "5.4.1", features = ["std"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Com", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+winapi = { version = "0.3.9", features = ["consoleapi", "handleapi", "processenv", "synchapi", "winbase", "wincon", "winuser"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+assert_cmd = "2.0.17"
+predicates = "3.1.3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }

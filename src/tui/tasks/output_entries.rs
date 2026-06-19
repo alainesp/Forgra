@@ -1,0 +1,436 @@
+use super::*;
+use crate::path_containment::ContainmentRoots;
+
+const CANONICAL_VISIBLE_FILES: &[&str] = &[
+    "prompt.md",
+    "transcript.md",
+    "plan.md",
+    "output.md",
+    "output.json",
+    "patch.patch",
+];
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) enum TaskOutputEntry {
+    Folder {
+        key: String,
+        label: String,
+        expanded: bool,
+    },
+    File {
+        step_id: String,
+        label: String,
+        path: String,
+    },
+    LiveTranscript {
+        step_id: String,
+    },
+}
+
+impl TaskOutputEntry {
+    pub(in crate::tui::tasks) fn label(&self, icon_mode: IconMode) -> String {
+        match self {
+            Self::Folder {
+                label, expanded, ..
+            } => {
+                let marker = tree_expansion_marker(true, *expanded, icon_mode);
+                format!("{marker}{}", sanitize_plain_text(label))
+            }
+            Self::File { label, .. } => format!("  {}", sanitize_plain_text(label)),
+            Self::LiveTranscript { .. } => "  transcript.md".to_owned(),
+        }
+    }
+
+    pub(in crate::tui::tasks) fn title(&self) -> String {
+        match self {
+            Self::Folder { label, .. } => sanitize_plain_text(label),
+            Self::File { step_id, label, .. } => format!(
+                "{}/{}",
+                sanitize_plain_text(step_id),
+                sanitize_plain_text(label)
+            ),
+            Self::LiveTranscript { .. } => "Transcript".to_owned(),
+        }
+    }
+
+    pub(in crate::tui) fn selection_key(&self) -> TaskOutputSelectionKey {
+        match self {
+            Self::Folder { key, .. } => TaskOutputSelectionKey::Folder { key: key.clone() },
+            Self::File { path, .. } => TaskOutputSelectionKey::File { path: path.clone() },
+            Self::LiveTranscript { step_id } => TaskOutputSelectionKey::LiveTranscript {
+                step_id: step_id.clone(),
+            },
+        }
+    }
+
+    pub(in crate::tui::tasks) fn is_folder(&self) -> bool {
+        matches!(self, Self::Folder { .. })
+    }
+
+    pub(in crate::tui::tasks) fn folder_key(&self) -> Option<&str> {
+        match self {
+            Self::Folder { key, .. } => Some(key),
+            Self::File { .. } | Self::LiveTranscript { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) enum FileSignature {
+    Metadata {
+        len: u64,
+        modified: Option<SystemTime>,
+    },
+    Unavailable(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui::tasks) struct TaskOutputStepFileSignature {
+    execution_dir: String,
+    prompt: FileSignature,
+    transcript: FileSignature,
+    stdout: FileSignature,
+    stderr: FileSignature,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui::tasks) struct TaskOutputEntriesCacheKey {
+    task_id: Uuid,
+    task_dir: Utf8PathBuf,
+    metadata_hash: u64,
+    expanded_steps: BTreeSet<String>,
+    step_files: Vec<TaskOutputStepFileSignature>,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct TaskOutputEntriesCache {
+    pub(in crate::tui::tasks) key: TaskOutputEntriesCacheKey,
+    pub(in crate::tui::tasks) entries: Vec<TaskOutputEntry>,
+}
+
+pub(in crate::tui::tasks) fn live_task_output_entries() -> Vec<TaskOutputEntry> {
+    vec![
+        TaskOutputEntry::Folder {
+            key: "task".to_owned(),
+            label: "task".to_owned(),
+            expanded: true,
+        },
+        TaskOutputEntry::LiveTranscript {
+            step_id: "task".to_owned(),
+        },
+    ]
+}
+
+pub(in crate::tui::tasks) fn task_output_entries_cache_key(
+    run: &RecentTask,
+    expanded_steps: &BTreeSet<String>,
+) -> TaskOutputEntriesCacheKey {
+    let step_files = run
+        .metadata
+        .step_executions
+        .iter()
+        .map(|execution| {
+            let dir = run.task_dir.join(&execution.execution_dir);
+            TaskOutputStepFileSignature {
+                execution_dir: execution.execution_dir.clone(),
+                prompt: file_signature(&dir.join("prompt.md")),
+                transcript: file_signature(&dir.join("transcript.md")),
+                stdout: file_signature(&dir.join("stdout.log")),
+                stderr: file_signature(&dir.join("stderr.log")),
+            }
+        })
+        .collect();
+    TaskOutputEntriesCacheKey {
+        task_id: run.metadata.id,
+        task_dir: run.task_dir.clone(),
+        metadata_hash: metadata_hash(&run.metadata),
+        expanded_steps: expanded_steps.clone(),
+        step_files,
+    }
+}
+
+fn metadata_hash(metadata: &TaskMetadata) -> u64 {
+    serde_json::to_vec(metadata)
+        .map(|bytes| hash_value(&bytes))
+        .unwrap_or_else(|_| hash_value(&metadata.id))
+}
+
+pub(in crate::tui::tasks) fn file_signature(path: &Utf8Path) -> FileSignature {
+    match fs::metadata(path) {
+        Ok(metadata) => FileSignature::Metadata {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        },
+        Err(error) => FileSignature::Unavailable(error.kind().to_string()),
+    }
+}
+
+fn hash_value<T: Hash>(value: &T) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+pub(in crate::tui) fn task_output_entries(
+    run: &RecentTask,
+    expanded_steps: &BTreeSet<String>,
+) -> Vec<TaskOutputEntry> {
+    let mut entries = Vec::new();
+    for execution in &run.metadata.step_executions {
+        let files = execution_visible_files(run, execution);
+        let live = execution_is_running_or_waiting(run, execution);
+        if files.is_empty() {
+            continue;
+        }
+        let key = execution_folder_key(execution.sequence);
+        let expanded = expanded_steps.contains(&key);
+        entries.push(TaskOutputEntry::Folder {
+            key,
+            label: execution.execution_dir.clone(),
+            expanded,
+        });
+        if !expanded {
+            continue;
+        }
+        let mut live_transcript_added = false;
+        for (label, path) in files {
+            if live && label == "transcript.md" {
+                if !live_transcript_added {
+                    entries.push(TaskOutputEntry::LiveTranscript {
+                        step_id: execution.step_id.clone(),
+                    });
+                    live_transcript_added = true;
+                }
+                continue;
+            }
+            let insert_live_after_prompt = live && !live_transcript_added && label == "prompt.md";
+            entries.push(TaskOutputEntry::File {
+                step_id: execution.step_id.clone(),
+                label,
+                path,
+            });
+            if insert_live_after_prompt {
+                entries.push(TaskOutputEntry::LiveTranscript {
+                    step_id: execution.step_id.clone(),
+                });
+                live_transcript_added = true;
+            }
+        }
+        if live && !live_transcript_added {
+            entries.push(TaskOutputEntry::LiveTranscript {
+                step_id: execution.step_id.clone(),
+            });
+        }
+    }
+    entries
+}
+
+fn execution_visible_files(
+    run: &RecentTask,
+    execution: &crate::artifacts::StepExecutionRecord,
+) -> Vec<(String, String)> {
+    let dir = run.task_dir.join(&execution.execution_dir);
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    let mut seen = BTreeSet::new();
+    for file_name in CANONICAL_VISIBLE_FILES {
+        let path = dir.join(file_name);
+        if path.is_file() {
+            let relative = format!("{}/{}", execution.execution_dir, file_name);
+            seen.insert(relative.clone());
+            files.push(((*file_name).to_owned(), relative));
+        }
+    }
+    let Ok(containment) =
+        ContainmentRoots::from_existing_dirs([(run.task_dir.as_path(), "task directory")])
+    else {
+        return files;
+    };
+    for relative in &execution.artifact_paths {
+        let normalized = relative.replace('\\', "/");
+        let Some(file_name) = normalized.rsplit('/').next() else {
+            continue;
+        };
+        if is_hidden_execution_file(file_name)
+            || !normalized.starts_with(&format!("{}/", execution.execution_dir))
+            || !seen.insert(normalized.clone())
+        {
+            continue;
+        }
+        if containment
+            .resolve_existing_relative_file(
+                &run.task_dir,
+                Utf8Path::new(&normalized),
+                "execution artifact",
+            )
+            .is_err()
+        {
+            continue;
+        }
+        files.push((file_name.to_owned(), normalized));
+    }
+    files
+}
+
+fn is_hidden_execution_file(file_name: &str) -> bool {
+    matches!(
+        file_name,
+        "stdout.log" | "stderr.log" | "harness-invocations.json"
+    ) || file_name.starts_with("question-")
+        || file_name.starts_with("answer-")
+        || file_name.starts_with("revision-")
+        || file_name.starts_with("rework-")
+        || file_name.starts_with("check-rework-")
+        || file_name.starts_with("retry-")
+        || file_name.starts_with("retry-feedback-")
+}
+
+fn execution_is_running_or_waiting(
+    run: &RecentTask,
+    execution: &crate::artifacts::StepExecutionRecord,
+) -> bool {
+    run.metadata.step(&execution.step_id).is_some_and(|step| {
+        execution.attempt == step.attempts
+            && matches!(
+                step.status,
+                crate::artifacts::StepStatus::Running
+                    | crate::artifacts::StepStatus::WaitingForUser
+            )
+    })
+}
+
+pub(in crate::tui::tasks) fn task_output_entries_have_selectable_file(
+    entries: &[TaskOutputEntry],
+) -> bool {
+    entries.iter().any(|entry| {
+        matches!(
+            entry,
+            TaskOutputEntry::File { .. } | TaskOutputEntry::LiveTranscript { .. }
+        )
+    })
+}
+
+pub(in crate::tui::tasks) fn selected_output_for_key(
+    entries: &[TaskOutputEntry],
+    key: &TaskOutputSelectionKey,
+) -> Option<usize> {
+    entries
+        .iter()
+        .position(|entry| entry.selection_key() == *key)
+}
+
+pub(in crate::tui::tasks) fn default_task_output_step_id(run: &RecentTask) -> Option<String> {
+    run.metadata
+        .step_executions
+        .iter()
+        .rev()
+        .find(|execution| !execution_visible_files(run, execution).is_empty())
+        .map(|execution| execution_folder_key(execution.sequence))
+}
+
+pub(in crate::tui::tasks) fn default_active_task_output_step_id(
+    run: &RecentTask,
+) -> Option<String> {
+    run.metadata
+        .step_executions
+        .iter()
+        .rev()
+        .find(|execution| execution_is_running_or_waiting(run, execution))
+        .map(|execution| execution_folder_key(execution.sequence))
+        .or_else(|| default_task_output_step_id(run))
+}
+
+pub(in crate::tui::tasks) fn default_task_output_selection(
+    run: &RecentTask,
+    expanded_steps: &BTreeSet<String>,
+) -> usize {
+    let entries = task_output_entries(run, expanded_steps);
+    default_task_output_selection_from_entries(run, &entries)
+}
+
+pub(in crate::tui::tasks) fn default_task_output_selection_from_entries(
+    run: &RecentTask,
+    entries: &[TaskOutputEntry],
+) -> usize {
+    entries
+        .iter()
+        .position(|entry| {
+            matches!(
+                entry,
+                TaskOutputEntry::LiveTranscript { step_id }
+                    if step_id_is_running_or_waiting(run, step_id)
+            ) || matches!(
+                entry,
+                TaskOutputEntry::File { step_id, label, .. }
+                    if label == "transcript.md" && step_id_is_running_or_waiting(run, step_id)
+            )
+        })
+        .or_else(|| {
+            entries
+                .iter()
+                .rposition(|entry| matches!(entry, TaskOutputEntry::File { label, .. } if is_primary_output_label(label)))
+        })
+        .or_else(|| {
+            entries.iter().rposition(|entry| {
+                matches!(entry, TaskOutputEntry::File { label, .. } if label == "transcript.md")
+            })
+        })
+        .or_else(|| {
+            entries.iter().rposition(|entry| {
+                matches!(
+                    entry,
+                    TaskOutputEntry::File { .. } | TaskOutputEntry::LiveTranscript { .. }
+                )
+            })
+        })
+        .unwrap_or(0)
+}
+
+fn step_id_is_running_or_waiting(run: &RecentTask, step_id: &str) -> bool {
+    run.metadata.step(step_id).is_some_and(|step| {
+        matches!(
+            step.status,
+            crate::artifacts::StepStatus::Running | crate::artifacts::StepStatus::WaitingForUser
+        )
+    })
+}
+
+pub(in crate::tui::tasks) fn is_primary_output_label(label: &str) -> bool {
+    matches!(label, "output.md" | "output.json" | "plan.md")
+}
+
+pub(in crate::tui::tasks) fn execution_folder_key(sequence: u32) -> String {
+    format!("exec:{sequence}")
+}
+
+pub(in crate::tui::tasks) fn latest_execution_transcript_path(
+    run: &RecentTask,
+) -> Option<Utf8PathBuf> {
+    run.metadata
+        .step_executions
+        .iter()
+        .rev()
+        .map(|execution| {
+            run.task_dir
+                .join(&execution.execution_dir)
+                .join("transcript.md")
+        })
+        .find(|path| path.is_file())
+}
+
+pub(in crate::tui::tasks) fn cycle_task_output_focus(
+    values: &[TaskOutputFocus],
+    current: TaskOutputFocus,
+    delta: isize,
+) -> TaskOutputFocus {
+    let Some(index) = values.iter().position(|value| *value == current) else {
+        return values.first().copied().unwrap_or(TaskOutputFocus::Content);
+    };
+    if delta >= 0 {
+        values[(index + 1) % values.len()]
+    } else {
+        values[(index + values.len() - 1) % values.len()]
+    }
+}

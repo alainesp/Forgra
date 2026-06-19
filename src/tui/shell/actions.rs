@@ -1,0 +1,831 @@
+use super::*;
+
+const PROJECT_REFRESH_STALE_WARNING_AFTER: Duration = Duration::from_secs(10);
+
+impl TuiApp {
+    pub(in crate::tui) fn confirm_prune_idle_worktrees(&mut self) {
+        if !self.ensure_workspace_owner("prune worktrees") {
+            self.worktree_prune_confirmation_anchor = None;
+            return;
+        }
+        if self.worktree_prune_pending {
+            self.worktree_prune_confirmation_anchor = None;
+            self.status_message = Some("worktree prune already running".to_owned());
+            return;
+        }
+        let idle = self.worktree_snapshot.counts.idle;
+        if idle == 0 {
+            self.worktree_prune_confirmation_anchor = None;
+            self.status_message = Some("no idle pooled worktrees to prune".to_owned());
+            return;
+        }
+        let reclaimable = self
+            .worktree_snapshot
+            .idle_reclaimable_bytes
+            .map(format_byte_size)
+            .unwrap_or_else(|| "unknown size".to_owned());
+        self.confirmation = Some((
+            format!(
+                "Prune {idle} idle pooled worktree slot(s) and reclaim {reclaimable}? Active, waiting, retained, and per-task worktrees will be left untouched."
+            ),
+            ConfirmAction::PruneIdleWorktrees,
+        ));
+    }
+
+    pub(in crate::tui) fn execute_confirmed(
+        &mut self,
+        action: ConfirmAction,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        _log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<bool> {
+        if let Some(action_label) = action.workspace_owner_action_label()
+            && !self.ensure_workspace_owner(action_label)
+        {
+            return Ok(false);
+        }
+        match action {
+            ConfirmAction::ApplyFinal { task_id } => {
+                if self.task_has_outstanding_apply_item(task_id) {
+                    self.error_message = Some("task is already in the git queue".to_owned());
+                    return Ok(false);
+                }
+                let metadata = ArtifactStore::find_from(&self.state_dir, task_id)
+                    .and_then(|store| store.read_metadata());
+                let enqueue_result = if let Ok(metadata) = metadata {
+                    enqueue_task_delivery_from_metadata(
+                        &self.state_dir,
+                        &metadata,
+                        crate::artifacts::FINAL_PATCH_SELECTOR,
+                    )
+                } else {
+                    enqueue_task_commit(
+                        &self.state_dir,
+                        task_id,
+                        crate::artifacts::FINAL_PATCH_SELECTOR,
+                    )
+                };
+                match enqueue_result {
+                    Ok(item_id) => {
+                        self.status_message = Some(format!("queued apply item {item_id}"));
+                        self.refresh_queue();
+                        self.start_queue_worker_if_needed(app_tx);
+                    }
+                    Err(error) => self.error_message = Some(format!("{error:#}")),
+                }
+            }
+            ConfirmAction::CleanupSelected { task_id } => {
+                match cleanup_task(&self.state_dir, task_id) {
+                    Ok(()) => {
+                        self.remove_active_tasks_for_persisted_run(task_id);
+                        self.status_message = Some(format!("removed {task_id}"));
+                        self.refresh_tasks();
+                        self.refresh_project_state();
+                        self.main_view = MainView::Dashboard;
+                    }
+                    Err(error) => self.error_message = Some(format!("{error:#}")),
+                }
+            }
+            ConfirmAction::AbortInteractiveSession { session_id } => {
+                self.abort_interactive_session_card(session_id);
+            }
+            ConfirmAction::CleanupInteractiveSession { session_id } => {
+                self.cleanup_interactive_session_card(session_id);
+            }
+            ConfirmAction::KillInteractive { tab_id } => {
+                self.kill_interactive_tab(tab_id);
+            }
+            ConfirmAction::KillCodexSession { tab_id } => {
+                self.kill_codex_session_tab(tab_id);
+            }
+            ConfirmAction::KillProcess { tab_id } => {
+                self.kill_process_tab(tab_id);
+            }
+            ConfirmAction::ClosePane { pane_id } => {
+                self.force_close_pane(pane_id);
+            }
+            ConfirmAction::QuitWithLiveInteractive => {
+                self.kill_all_interactive_tabs();
+                self.kill_all_codex_session_tabs();
+                return Ok(true);
+            }
+            ConfirmAction::QuitWithLiveTerminals => {
+                self.kill_all_interactive_tabs();
+                self.kill_all_codex_session_tabs();
+                self.kill_all_process_tabs();
+                return Ok(true);
+            }
+            ConfirmAction::AbortTask {
+                task_key,
+                suppress_step_failure_dialog_on_finish,
+            } => {
+                self.abort_active_task(
+                    task_key,
+                    suppress_step_failure_dialog_on_finish,
+                    true,
+                    Some("abort requested"),
+                );
+            }
+            ConfirmAction::ViewImplementationDiffs {
+                task_id,
+                step_id,
+                question_key,
+            } => match self.open_implementation_checkpoint_diff_tabs(task_id, &step_id) {
+                Ok(opened) => {
+                    self.status_message = Some(format!(
+                        "opened {opened} implementation diff tab{}",
+                        if opened == 1 { "" } else { "s" }
+                    ));
+                }
+                Err(error) => {
+                    self.restore_dismissed_user_question(&question_key);
+                    self.error_message = Some(format!("{error:#}"));
+                }
+            },
+            ConfirmAction::OverrideBlockingReview {
+                task_id,
+                step_id,
+                question_key,
+            } => match override_blocking_review_approval(&self.state_dir, task_id, &step_id) {
+                Ok(_) => {
+                    self.dismissed_user_questions.remove(&question_key);
+                    self.restored_blocked_questions.remove(&question_key);
+                    self.release_protected_user_question(&question_key);
+                    self.user_question_state = None;
+                    self.saved_user_question_drafts.remove(&question_key);
+                    self.refresh_tasks();
+                    self.launch_resume_task(task_id, app_tx)?;
+                    self.status_message = Some(
+                        "blocking review override persisted; workflow queued to continue"
+                            .to_owned(),
+                    );
+                }
+                Err(error) => {
+                    self.restore_dismissed_user_question(&question_key);
+                    self.error_message = Some(format!("{error:#}"));
+                }
+            },
+            ConfirmAction::AddVisibleFeatureSuggestions { task_id } => {
+                if let Err(error) = self.add_all_visible_feature_suggestions(task_id, app_tx) {
+                    self.error_message = Some(format!("{error:#}"));
+                }
+            }
+            ConfirmAction::BatchAuditFindings {
+                summary_task_id,
+                action,
+            } => {
+                if let Err(error) =
+                    self.run_visible_audit_findings_batch(summary_task_id, action, app_tx)
+                {
+                    self.error_message = Some(format!("{error:#}"));
+                }
+            }
+            ConfirmAction::RunForEachBatch { batch } => {
+                if let Err(error) = self.start_for_each_batch(*batch, Some(app_tx)) {
+                    self.error_message = Some(format!("{error:#}"));
+                }
+            }
+            ConfirmAction::RunAuditCodebaseFanout { batch } => {
+                if let Err(error) = self.start_audit_codebase_batch(*batch, Some(app_tx)) {
+                    self.error_message = Some(format!("{error:#}"));
+                }
+            }
+            ConfirmAction::DeleteUntrackedPaths { paths } => {
+                self.delete_untracked_paths(paths);
+            }
+            ConfirmAction::PruneIdleWorktrees => {
+                self.worktree_prune_confirmation_anchor = None;
+                self.start_worktree_prune_worker(app_tx);
+            }
+            ConfirmAction::ContinueLimitRisk { task_key } => {
+                if let Some(active) = self.active_tasks.get_mut(&task_key) {
+                    active.limit_risk_accepted = true;
+                    active.pending_limit_risk_confirmation = None;
+                    self.try_start_queued_tasks(app_tx);
+                } else {
+                    self.error_message = Some("task is no longer active".to_owned());
+                }
+            }
+            ConfirmAction::AbortAllTasks => {
+                self.abort_all_active_tasks();
+                self.set_abort_all_tasks_status();
+            }
+            ConfirmAction::QuitAfterAbortAllTasks => {
+                self.abort_all_active_tasks();
+                self.kill_all_interactive_tabs();
+                self.kill_all_codex_session_tabs();
+                self.kill_all_process_tabs();
+                if self.active_tasks.is_empty() {
+                    return Ok(true);
+                }
+                self.pending_quit = Some(PendingQuit {
+                    deadline: Instant::now() + QUIT_AFTER_ABORT_TIMEOUT,
+                });
+                self.status_message = Some(format!(
+                    "abort requested for {} task(s); exiting when stopped or after 10s",
+                    self.active_tasks.len()
+                ));
+            }
+        }
+        self.show_next_pending_limit_confirmation();
+        Ok(false)
+    }
+
+    fn delete_untracked_paths(&mut self, paths: Vec<String>) {
+        if paths.is_empty() {
+            self.error_message = Some("no untracked paths selected".to_owned());
+            return;
+        }
+        let git_base = self.git_base_dir().to_path_buf();
+        let mut args = vec!["clean", "-f", "-d", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        match crate::git::run_git_checked_at(&git_base, &args) {
+            Ok(_) => {
+                self.status_message = Some(format!("deleted {} untracked path(s)", paths.len()));
+                self.refresh_project_state();
+            }
+            Err(error) => {
+                self.error_message = Some(format!("{error:#}"));
+                self.refresh_project_state();
+            }
+        }
+    }
+
+    pub(in crate::tui) fn start_worktree_prune_worker(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        if !self.ensure_workspace_owner("prune worktrees") {
+            return;
+        }
+        if self.worktree_prune_pending {
+            self.status_message = Some("worktree prune already running".to_owned());
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            self.error_message = Some("worktree prune worker unavailable".to_owned());
+            return;
+        }
+        self.worktree_prune_pending = true;
+        self.status_message = Some("pruning idle worktrees...".to_owned());
+        let base = self.state_dir.clone();
+        let tx = app_tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                GitRepo::require(&base)
+                    .and_then(|repo| repo.prune_idle_pooled_worktrees(false))
+                    .map_err(|error| format!("{error:#}"))
+            })
+            .await
+            .map_err(|error| format!("{error:#}"))
+            .and_then(|result| result);
+            let _ = tx.send(TuiMessage::WorktreePruneFinished { result });
+        });
+    }
+
+    pub(in crate::tui) fn handle_worktree_prune_finished(
+        &mut self,
+        result: Result<WorktreePruneReport, String>,
+    ) {
+        self.worktree_prune_pending = false;
+        self.refresh_project_state();
+        match result {
+            Ok(report) => {
+                self.status_message = Some(worktree_prune_status_message(&report));
+                if let Some(warning) = worktree_prune_warning(&report) {
+                    self.worktree_warning = Some(warning);
+                }
+            }
+            Err(error) => self.error_message = Some(format!("worktree prune failed: {error}")),
+        }
+    }
+
+    fn remove_active_tasks_for_persisted_run(&mut self, task_id: Uuid) {
+        let task_keys = self
+            .active_tasks
+            .iter()
+            .filter_map(|(task_key, active)| (active.task_id == Some(task_id)).then_some(*task_key))
+            .collect::<Vec<_>>();
+        if task_keys.is_empty() {
+            return;
+        }
+        for task_key in &task_keys {
+            self.active_tasks.remove(task_key);
+        }
+        if self.selected_task_card.is_some_and(|selection| {
+            matches!(selection, TaskCardSelection::Active(task_key) if task_keys.contains(&task_key))
+        }) {
+            self.selected_task_card = None;
+        }
+    }
+
+    fn abort_all_active_tasks(&mut self) {
+        let task_keys = self.active_tasks.keys().copied().collect::<Vec<_>>();
+        for task_key in task_keys {
+            self.abort_active_task(task_key, false, false, None);
+        }
+    }
+
+    fn abort_active_task(
+        &mut self,
+        task_key: TaskKey,
+        suppress_step_failure_dialog_on_finish: bool,
+        report_missing: bool,
+        running_status: Option<&'static str>,
+    ) {
+        let Some(phase) = self.active_tasks.get(&task_key).map(|active| active.phase) else {
+            if report_missing {
+                self.error_message = Some("task is no longer active".to_owned());
+            }
+            return;
+        };
+        if phase == ActiveTaskPhase::Queued {
+            if let Err(error) = self.stop_queued_run(task_key) {
+                self.error_message = Some(format!("{error:#}"));
+            }
+            return;
+        }
+        if self.stop_waiting_active_task_or_report(task_key) {
+            return;
+        }
+        if let Some(active) = self.active_tasks.get_mut(&task_key) {
+            if suppress_step_failure_dialog_on_finish {
+                active.suppress_step_failure_dialog_on_finish = true;
+            }
+            active.cancellation_token.cancel();
+            if let Some(status) = running_status {
+                self.status_message = Some(status.to_owned());
+            }
+        }
+    }
+
+    fn stop_waiting_active_task_or_report(&mut self, task_key: TaskKey) -> bool {
+        match self.stop_waiting_active_task(task_key) {
+            Ok(stopped) => stopped,
+            Err(error) => {
+                self.error_message = Some(format!("{error:#}"));
+                false
+            }
+        }
+    }
+
+    fn stop_waiting_active_task(&mut self, task_key: TaskKey) -> Result<bool> {
+        let Some(active) = self.active_tasks.get(&task_key) else {
+            return Ok(false);
+        };
+        if active.phase == ActiveTaskPhase::Queued {
+            return Ok(false);
+        }
+        let (Some(task_id), Some(task_dir)) = (active.task_id, active.task_dir.as_ref()) else {
+            return Ok(false);
+        };
+
+        let base = task_base_from_task_dir(task_dir, task_id)?;
+        let store = ArtifactStore::open(&base, task_id)?;
+        let mut metadata = store.read_metadata()?;
+        if metadata.status != TaskStatus::WaitingForUser {
+            return Ok(false);
+        }
+
+        store.set_task_status(&mut metadata, TaskStatus::Stopped)?;
+        remove_tui_launch_manifest(store.root())?;
+        self.replace_active_task_tab(task_key, task_id);
+        self.active_tasks.remove(&task_key);
+        self.status_message = Some(format!("task {task_id} stopped"));
+        self.refresh_tasks();
+        self.refresh_project_state();
+        Ok(true)
+    }
+
+    fn set_abort_all_tasks_status(&mut self) {
+        if !self.active_tasks.is_empty() {
+            self.status_message = Some(format!(
+                "abort requested for {} task(s)",
+                self.active_tasks.len()
+            ));
+        }
+    }
+
+    pub(in crate::tui) fn reload_tui_config(&mut self) {
+        let (config, warning) = load_tui_config(&self.state_dir);
+        self.footer_config = config.footer;
+        self.icon_mode = config.icon_mode;
+        self.theme_id = config.theme_id;
+        self.palette = config.theme;
+        self.max_auto_open_panes = config.panes.max_auto_open;
+        self.remote_push_after_task_delivery = config.git.remote_push_after_task_delivery;
+        self.max_active_tasks_config = config.tasks.max_active;
+        self.max_active_tasks = effective_max_active_tasks(config.tasks.max_active);
+        self.dashboard_max_age_hours_config = config.tasks.dashboard_max_age_hours;
+        self.dashboard_max_age_hours =
+            effective_dashboard_max_age_hours(config.tasks.dashboard_max_age_hours);
+        self.label_definitions = config.labels;
+        self.github_settings = config.github;
+        let prompt_history = self.composer.prompt_history.clone();
+        self.composer = ComposerState::from_config_with_history(config.composer, prompt_history);
+        self.workflow_overrides = config.workflow_overrides;
+        match automation_status(&self.state_dir) {
+            Ok(status) => {
+                self.automation_status = Some(status);
+                self.automation_warning = None;
+            }
+            Err(error) => {
+                self.automation_status = None;
+                self.automation_warning = Some(format!("Automation status unavailable: {error:#}"));
+            }
+        }
+        self.config_warning = warning;
+        self.harness_limits_refresh_due = true;
+    }
+
+    pub(in crate::tui) fn start_model_catalog_refresh(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        if !self.ensure_workspace_owner("refresh the model catalog") {
+            return;
+        }
+        if self.model_catalog_pending || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        self.model_catalog_pending = true;
+        let base = self.state_dir.clone();
+        let cached = self.model_catalog.clone();
+        let tx = app_tx.clone();
+        tokio::spawn(async move {
+            let refresh = refresh_tui_model_catalog(base, cached).await;
+            let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::ModelCatalog(
+                refresh,
+            )));
+        });
+    }
+
+    pub(in crate::tui) fn start_harness_limits_refresh(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> bool {
+        if self.harness_limits_pending || tokio::runtime::Handle::try_current().is_err() {
+            return false;
+        }
+        self.harness_limits_pending = true;
+        self.harness_limits_refresh_due = false;
+        let base = self.state_dir.clone();
+        let tx = app_tx.clone();
+        tokio::spawn(async move {
+            let refresh = refresh_harness_limits(base).await;
+            let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::HarnessLimits(
+                refresh,
+            )));
+        });
+        true
+    }
+
+    pub(in crate::tui) fn start_github_sync(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> bool {
+        self.start_tracker_sync_worker(app_tx, None)
+    }
+
+    pub(in crate::tui) fn start_github_sync_for_connectors(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        connector_ids: Vec<String>,
+    ) -> bool {
+        self.start_tracker_sync_worker(app_tx, Some(connector_ids))
+    }
+
+    fn start_tracker_sync_worker(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        connector_ids: Option<Vec<String>>,
+    ) -> bool {
+        if !self.ensure_workspace_owner("sync trackers") {
+            return false;
+        }
+        let should_sync = match &connector_ids {
+            Some(connector_ids) => !connector_ids.is_empty(),
+            None => self
+                .connector_config_projection
+                .snapshot()
+                .config
+                .trackers
+                .values()
+                .any(|tracker| tracker.enabled),
+        };
+        if self.github_sync_pending
+            || !should_sync
+            || tokio::runtime::Handle::try_current().is_err()
+        {
+            return false;
+        }
+        self.github_sync_pending = true;
+        let base = self.state_dir.clone();
+        let tx = app_tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                if let Some(connector_ids) = connector_ids {
+                    crate::connectors::sync_selected_trackers(&base, &connector_ids)
+                        .map_err(|error| format!("{error:#}"))
+                } else {
+                    crate::connectors::sync_all_trackers(&base)
+                        .map_err(|error| format!("{error:#}"))
+                }
+            })
+            .await
+            .map_err(|error| format!("{error:#}"))
+            .and_then(|result| result);
+            let _ = tx.send(TuiMessage::Backlog(TuiBacklogMessage::GitHubSync {
+                result,
+            }));
+        });
+        true
+    }
+
+    pub(in crate::tui) fn handle_terminal_focus_gained(&mut self) {
+        self.terminal_focused = true;
+        self.composer.reset_caret_blink();
+    }
+
+    pub(in crate::tui) fn handle_terminal_focus_lost(&mut self) {
+        self.terminal_focused = false;
+    }
+
+    pub(in crate::tui) fn invalidate_pending_project_refresh(&mut self) {
+        if let Some(pending) = self.project_refresh_pending.as_mut() {
+            pending.invalidated = true;
+        }
+    }
+
+    pub(in crate::tui) fn refresh_project_state(&mut self) {
+        self.invalidate_pending_project_refresh();
+        let snapshot = load_project_refresh_snapshot(
+            &self.base_dir,
+            &self.state_dir,
+            self.git_base_dir(),
+            &self.explorer.root,
+            &self.explorer.expanded,
+        );
+        self.apply_project_refresh_snapshot(snapshot);
+    }
+
+    pub(in crate::tui) fn start_project_refresh_worker_if_needed(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        now: Instant,
+    ) -> bool {
+        if self.project_refresh_pending.is_some() || tokio::runtime::Handle::try_current().is_err()
+        {
+            return false;
+        }
+        self.project_refresh_request_id = self.project_refresh_request_id.wrapping_add(1);
+        let request_id = self.project_refresh_request_id;
+        self.project_refresh_pending = Some(ProjectRefreshPending {
+            request_id,
+            started_at: now,
+            warned_stale: false,
+            invalidated: false,
+        });
+        let base_dir = self.base_dir.clone();
+        let state_dir = self.state_dir.clone();
+        let git_base_dir = self.git_base_dir().to_path_buf();
+        let explorer_root = self.explorer.root.clone();
+        let explorer_expanded = self.explorer.expanded.clone();
+        let tx = app_tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                load_project_refresh_snapshot(
+                    &base_dir,
+                    &state_dir,
+                    &git_base_dir,
+                    &explorer_root,
+                    &explorer_expanded,
+                )
+            })
+            .await
+            .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::Project {
+                request_id,
+                result: Box::new(result),
+            }));
+        });
+        true
+    }
+
+    pub(in crate::tui) fn service_project_refresh_stale_warning(&mut self, now: Instant) -> bool {
+        let Some(pending) = self.project_refresh_pending.as_mut() else {
+            return false;
+        };
+        if pending.warned_stale
+            || now
+                .checked_duration_since(pending.started_at)
+                .is_none_or(|elapsed| elapsed < PROJECT_REFRESH_STALE_WARNING_AFTER)
+        {
+            return false;
+        }
+        pending.warned_stale = true;
+        self.project_warning = Some("Project refresh is still running after 10s".to_owned());
+        true
+    }
+
+    pub(in crate::tui) fn handle_project_refresh_finished(
+        &mut self,
+        request_id: u64,
+        result: ProjectRefreshResult,
+    ) {
+        let Some(pending) = self.project_refresh_pending.as_ref() else {
+            return;
+        };
+        if pending.request_id != request_id {
+            return;
+        }
+        let invalidated = pending.invalidated;
+        self.project_refresh_pending = None;
+        if invalidated {
+            return;
+        }
+        match result {
+            Ok(snapshot) => self.apply_project_refresh_snapshot(snapshot),
+            Err(error) => {
+                self.project_warning = Some(format!("Project refresh failed: {error}"));
+            }
+        }
+    }
+
+    fn apply_project_refresh_snapshot(&mut self, snapshot: ProjectRefreshSnapshot) {
+        let mut warnings = Vec::new();
+        match snapshot.explorer_rows {
+            Ok(rows) => self.explorer.replace_rows(rows),
+            Err(error) => warnings.push(format!("Explorer refresh failed: {error}")),
+        }
+        match snapshot.git_status {
+            Ok(status) => self.git_status = status,
+            Err(error) => {
+                if self.git_status == GitStatusSnapshot::default() {
+                    self.git_status = GitStatusSnapshot::unavailable(error.clone());
+                }
+                warnings.push(format!("Git status refresh failed: {error}"));
+            }
+        }
+        match snapshot.git_history {
+            Ok(history) => self.apply_git_history_refresh(history),
+            Err(error) => {
+                if self.git_history == GitHistorySnapshot::default() {
+                    self.git_history = GitHistorySnapshot::unavailable(error.clone());
+                }
+                warnings.push(format!("Git history refresh failed: {error}"));
+            }
+        }
+        match snapshot.skill_names {
+            Ok(names) => self.cached_skill_names = names,
+            Err(error) => warnings.push(format!("Skill refresh failed: {error}")),
+        }
+        match snapshot.worktrees {
+            Ok(snapshot) => {
+                self.worktree_snapshot = snapshot;
+                self.worktree_warning = None;
+            }
+            Err(error) => {
+                self.worktree_warning = Some(format!("Worktree refresh failed: {error}"));
+                warnings.push(format!("Worktree refresh failed: {error}"));
+            }
+        }
+        match snapshot.backlog_items {
+            Ok(items) => {
+                self.backlog_items = items;
+                self.backlog_warning = None;
+                self.clamp_backlog_selection();
+            }
+            Err(error) => {
+                self.backlog_warning = Some(format!("Backlog load failed: {error}"));
+                warnings.push(format!("Backlog load failed: {error}"));
+            }
+        }
+        self.project_warning = if warnings.is_empty() {
+            None
+        } else {
+            Some(warnings.join("; "))
+        };
+        self.clamp_git_refresh_selection();
+    }
+
+    fn apply_git_history_refresh(&mut self, refreshed_history: GitHistorySnapshot) {
+        let visible_commits = refreshed_history
+            .commits
+            .iter()
+            .map(|commit| commit.sha.clone())
+            .collect::<BTreeSet<_>>();
+        let previous_file_cache = std::mem::take(&mut self.git_history_file_cache);
+        self.git_history_file_cache = previous_file_cache
+            .into_iter()
+            .filter(|(sha, _)| visible_commits.contains(sha))
+            .collect();
+        if self
+            .git_history_expanded_commit
+            .as_ref()
+            .is_some_and(|sha| !visible_commits.contains(sha))
+        {
+            self.git_history_expanded_commit = None;
+        }
+        self.git_history = refreshed_history;
+    }
+
+    fn clamp_git_refresh_selection(&mut self) {
+        let line_count = git_panel_row_count(&self.git_status);
+        if self.git_selected_line >= line_count {
+            self.git_selected_line = line_count.saturating_sub(1);
+        }
+        let history_count = git_history_rows(
+            &self.git_history,
+            self.git_history_expanded_commit.as_deref(),
+            &self.git_history_file_cache,
+            self.icon_mode,
+        )
+        .len();
+        if self.git_history_selected_line >= history_count {
+            self.git_history_selected_line = history_count.saturating_sub(1);
+        }
+        self.git_history_scroll = self.git_history_scroll.min(history_count.saturating_sub(1));
+    }
+
+    pub(in crate::tui) fn persist_tui_state(&mut self) {
+        self.persist_tui_state_snapshot(capture_tui_state(self));
+    }
+
+    pub(in crate::tui) fn persist_tui_state_if_changed(&mut self) {
+        let state = capture_tui_state(self);
+        if self.last_tui_state_snapshot.as_ref() == Some(&state) {
+            return;
+        }
+        self.persist_tui_state_snapshot(state);
+    }
+
+    fn persist_tui_state_snapshot(&mut self, state: TuiState) {
+        if !self.owns_workspace() {
+            return;
+        }
+        match save_tui_state(&self.state_dir, state.clone()) {
+            Ok(()) => self.ui_state_warning = None,
+            Err(error) => self.ui_state_warning = Some(format!("TUI state save failed: {error:#}")),
+        }
+        if self.ui_state_warning.is_none() {
+            self.last_tui_state_snapshot = Some(state);
+        }
+    }
+}
+
+fn worktree_prune_status_message(report: &WorktreePruneReport) -> String {
+    let reclaimed = format_byte_size(report.reclaimed_bytes);
+    if report.failed_count > 0 {
+        return format!(
+            "pruned {} idle pooled worktree slot(s), reclaimed {}; {} blocked",
+            report.slot_count, reclaimed, report.failed_count
+        );
+    }
+    format!(
+        "pruned {} idle pooled worktree slot(s), reclaimed {}",
+        report.slot_count, reclaimed
+    )
+}
+
+fn worktree_prune_warning(report: &WorktreePruneReport) -> Option<String> {
+    if report.failed_count == 0 {
+        return None;
+    }
+    let details = report
+        .failures
+        .iter()
+        .take(3)
+        .map(|failure| format!("{} at {}: {}", failure.slot_id, failure.path, failure.error))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let suffix = if report.failed_count > 3 {
+        format!("; {} more", report.failed_count - 3)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "Worktree prune blocked {} slot(s): {details}{suffix}",
+        report.failed_count
+    ))
+}
+
+fn load_project_refresh_snapshot(
+    base_dir: &Utf8Path,
+    state_dir: &Utf8Path,
+    git_base_dir: &Utf8Path,
+    explorer_root: &Utf8Path,
+    explorer_expanded: &BTreeSet<Utf8PathBuf>,
+) -> ProjectRefreshSnapshot {
+    ProjectRefreshSnapshot {
+        explorer_rows: load_explorer_rows(explorer_root, explorer_expanded)
+            .map_err(|error| format!("{error:#}")),
+        git_status: try_load_git_status(git_base_dir).map_err(|error| format!("{error:#}")),
+        git_history: try_load_git_history(git_base_dir).map_err(|error| format!("{error:#}")),
+        backlog_items: load_backlog_items(state_dir).map_err(|error| format!("{error:#}")),
+        skill_names: try_load_discovered_skill_names(base_dir)
+            .map_err(|error| format!("{error:#}")),
+        worktrees: crate::git::worktree_inventory(state_dir, true)
+            .map(WorktreeSnapshot::from)
+            .map_err(|error| format!("{error:#}")),
+    }
+}

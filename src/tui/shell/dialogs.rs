@@ -1,0 +1,8857 @@
+use super::*;
+use crate::tui::expandable_cards::ExpandableCardController;
+use crate::user_questions::{
+    is_none_of_the_above_option as is_none_of_the_above,
+    sanitized_user_question_option_description as sanitized_user_question_description,
+    sanitized_user_question_option_label as sanitized_user_question_label,
+    user_question_answer_payload, user_question_option_is_recommended,
+};
+use crate::workflows::types::{ImplementationFileLineStats, ReviewFinding};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+const CONFIRM_LABEL: &str = "[ Confirm ]";
+const CANCEL_LABEL: &str = "[ Cancel ]";
+const CONFIRM_BUTTON_GAP: &str = "   ";
+const CONFIRM_DIALOG_MIN_WIDTH: u16 = 24;
+const CONFIRM_DIALOG_MAX_WIDTH: u16 = 72;
+const STEP_FAILURE_OPEN_LABEL: &str = "[ Open Task ]";
+const STEP_FAILURE_DISMISS_LABEL: &str = "[ Dismiss ]";
+const STEP_FAILURE_BUTTON_GAP: &str = "   ";
+const STEP_FAILURE_DIALOG_MIN_WIDTH: u16 = 52;
+const STEP_FAILURE_DIALOG_MAX_WIDTH: u16 = 110;
+const STEP_FAILURE_DIALOG_MAX_HEIGHT: u16 = 32;
+const STEP_FAILURE_BODY_MAX_HEIGHT: u16 = 14;
+const COMPLETION_RESULT_OPEN_LABEL: &str = "[ Open Task ]";
+const COMPLETION_RESULT_CLOSE_LABEL: &str = "[ Close ]";
+const COMPLETION_RESULT_BUTTON_GAP: &str = "   ";
+const COMPLETION_RESULT_DIALOG_MIN_WIDTH: u16 = 56;
+const COMPLETION_RESULT_DIALOG_MAX_WIDTH: u16 = 116;
+const COMPLETION_RESULT_DIALOG_MAX_HEIGHT: u16 = 34;
+const FEATURE_SUGGESTIONS_ADD_LABEL: &str = "[ Add ]";
+const FEATURE_SUGGESTIONS_ADDED_LABEL: &str = "[ Added ]";
+const FEATURE_SUGGESTIONS_DIALOG_MIN_WIDTH: u16 = 62;
+const FEATURE_SUGGESTIONS_DIALOG_MAX_WIDTH: u16 = 120;
+const AUDIT_FINDING_BACKLOG_LABEL: &str = "[ Backlog ]";
+const AUDIT_FINDING_ENQUEUE_LABEL: &str = "[ Enqueue ]";
+const AUDIT_FINDING_QUEUED_LABEL: &str = "[ Queued ]";
+const AUDIT_FINDING_ACTION_BUTTON_GAP: &str = "   ";
+const AUDIT_FINDINGS_DIALOG_MIN_WIDTH: u16 = 72;
+const AUDIT_FINDINGS_DIALOG_MAX_WIDTH: u16 = 124;
+const USER_QUESTION_DIALOG_MIN_WIDTH: u16 = 56;
+const USER_QUESTION_DIALOG_MAX_WIDTH: u16 = 120;
+const RUN_LABEL_EDITOR_MIN_WIDTH: u16 = 36;
+const RUN_LABEL_EDITOR_MAX_WIDTH: u16 = 76;
+const RUN_LABEL_EDITOR_HEIGHT: u16 = 8;
+const ANCHORED_DIALOG_GAP: u16 = 2;
+const APPROVAL_DIALOG_MIN_WIDTH: u16 = 44;
+const APPROVAL_DIALOG_MAX_WIDTH: u16 = 102;
+const APPROVAL_DIALOG_MAX_HEIGHT: u16 = 34;
+const APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN: u16 = 1;
+const APPROVAL_DIALOG_CONTENT_VERTICAL_MARGIN: u16 = 1;
+const APPROVAL_DIALOG_FEEDBACK_LABEL_TOP_GAP: u16 = 1;
+const DIALOG_TEXT_BOX_ROWS: u16 = 3;
+const CONFIRMATION_BUTTONS: [ConfirmationButton; 2] =
+    [ConfirmationButton::Confirm, ConfirmationButton::Cancel];
+const STEP_FAILURE_BUTTONS: [StepFailureDialogButton; 2] = [
+    StepFailureDialogButton::OpenRun,
+    StepFailureDialogButton::Dismiss,
+];
+const COMPLETION_RESULT_BUTTONS: [CompletionResultDialogButton; 2] = [
+    CompletionResultDialogButton::OpenRun,
+    CompletionResultDialogButton::Close,
+];
+const APPROVAL_VIEW_DIFFS_THRESHOLD: usize = 5;
+const APPROVAL_CONTINUE_LABEL: &str = "[ Continue ]";
+const APPROVAL_OVERRIDE_CONTINUE_LABEL: &str = "[ Override & Continue ]";
+const APPROVAL_VIEW_DIFFS_LABEL: &str = "[ View Diffs ]";
+const APPROVAL_RETRY_LABEL: &str = "[ Retry ]";
+const APPROVAL_BLOCK_LABEL: &str = "[ Stop ]";
+const APPROVAL_BUTTON_GAP: &str = "   ";
+const APPROVAL_BUTTONS_WITH_RETRY: [ApprovalButton; 3] = [
+    ApprovalButton::Continue,
+    ApprovalButton::Retry,
+    ApprovalButton::Block,
+];
+const APPROVAL_BUTTONS_WITHOUT_RETRY: [ApprovalButton; 2] =
+    [ApprovalButton::Continue, ApprovalButton::Block];
+const APPROVAL_BUTTONS_WITH_VIEW_DIFFS_AND_RETRY: [ApprovalButton; 4] = [
+    ApprovalButton::Continue,
+    ApprovalButton::ViewDiffs,
+    ApprovalButton::Retry,
+    ApprovalButton::Block,
+];
+const APPROVAL_BUTTONS_WITH_VIEW_DIFFS: [ApprovalButton; 3] = [
+    ApprovalButton::Continue,
+    ApprovalButton::ViewDiffs,
+    ApprovalButton::Block,
+];
+
+#[derive(Debug, Clone, Copy)]
+struct AuditFindingActionVisibility {
+    should_open_output: bool,
+    detached: bool,
+    automatic_queue_now: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModalDialogRevealTarget {
+    Dashboard,
+    CodexSession(u64),
+}
+
+type SelectableDialogBody = SelectableTextBody;
+#[cfg(test)]
+type SelectableBodyRowSource = SelectableTextRowSource;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskStepDialogKind {
+    StepFailure,
+    CompletionResult,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskStepDialogButtonAction {
+    OpenRun,
+    Dismiss,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TaskStepDialogIdentity {
+    task_id: Uuid,
+    step_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TaskStepDialogButtonRowAreas {
+    open_run: Rect,
+    secondary: Rect,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TaskStepDialogButtonHit {
+    StepFailure(StepFailureDialogButtonHit),
+    CompletionResult(CompletionResultDialogButtonHit),
+}
+
+trait TaskStepDialogAccess {
+    fn task_id(&self) -> Uuid;
+    fn step_id(&self) -> &str;
+    fn body_scroll(&self) -> usize;
+    fn body_scroll_mut(&mut self) -> &mut usize;
+}
+
+impl TaskStepDialogKind {
+    fn open_label(self) -> &'static str {
+        match self {
+            Self::StepFailure => STEP_FAILURE_OPEN_LABEL,
+            Self::CompletionResult => COMPLETION_RESULT_OPEN_LABEL,
+        }
+    }
+
+    fn secondary_label(self) -> &'static str {
+        match self {
+            Self::StepFailure => STEP_FAILURE_DISMISS_LABEL,
+            Self::CompletionResult => COMPLETION_RESULT_CLOSE_LABEL,
+        }
+    }
+
+    fn button_gap(self) -> &'static str {
+        match self {
+            Self::StepFailure => STEP_FAILURE_BUTTON_GAP,
+            Self::CompletionResult => COMPLETION_RESULT_BUTTON_GAP,
+        }
+    }
+
+    fn button_row_width(self) -> u16 {
+        (self.open_label().len() + self.button_gap().len() + self.secondary_label().len()) as u16
+    }
+
+    fn button_count(self) -> usize {
+        2
+    }
+
+    fn button_action(self, index: usize) -> TaskStepDialogButtonAction {
+        if index == 0 {
+            TaskStepDialogButtonAction::OpenRun
+        } else {
+            TaskStepDialogButtonAction::Dismiss
+        }
+    }
+}
+
+impl TaskStepDialogIdentity {
+    fn from_dialog(dialog: &impl TaskStepDialogAccess) -> Self {
+        Self {
+            task_id: dialog.task_id(),
+            step_id: dialog.step_id().to_owned(),
+        }
+    }
+}
+
+impl TaskStepDialogAccess for StepFailureDialog {
+    fn task_id(&self) -> Uuid {
+        self.task_id
+    }
+
+    fn step_id(&self) -> &str {
+        &self.step_id
+    }
+
+    fn body_scroll(&self) -> usize {
+        self.body_scroll
+    }
+
+    fn body_scroll_mut(&mut self) -> &mut usize {
+        &mut self.body_scroll
+    }
+}
+
+impl TaskStepDialogAccess for CompletionResultDialog {
+    fn task_id(&self) -> Uuid {
+        self.task_id
+    }
+
+    fn step_id(&self) -> &str {
+        &self.step_id
+    }
+
+    fn body_scroll(&self) -> usize {
+        self.body_scroll
+    }
+
+    fn body_scroll_mut(&mut self) -> &mut usize {
+        &mut self.body_scroll
+    }
+}
+
+impl TaskStepDialogButtonHit {
+    fn action(self) -> TaskStepDialogButtonAction {
+        match self {
+            Self::StepFailure(hit) => match hit.button {
+                StepFailureDialogButton::OpenRun => TaskStepDialogButtonAction::OpenRun,
+                StepFailureDialogButton::Dismiss => TaskStepDialogButtonAction::Dismiss,
+            },
+            Self::CompletionResult(hit) => match hit.button {
+                CompletionResultDialogButton::OpenRun => TaskStepDialogButtonAction::OpenRun,
+                CompletionResultDialogButton::Close => TaskStepDialogButtonAction::Dismiss,
+            },
+        }
+    }
+}
+
+fn render_selectable_body(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    body: &SelectableDialogBody,
+    scroll: usize,
+    selection: Option<&DialogBodySelectionState>,
+    palette: ThemePalette,
+) {
+    render_selectable_text_body(
+        frame,
+        area,
+        body,
+        scroll,
+        selection.map(|state| state.range()),
+        palette,
+    );
+}
+
+#[derive(Debug, Clone)]
+struct DialogWrappedLine {
+    #[cfg_attr(not(test), allow(dead_code))]
+    spans: Vec<Span<'static>>,
+    text: String,
+}
+
+#[derive(Debug, Clone)]
+struct DialogWrapChar {
+    ch: char,
+    style: Style,
+    width: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DialogWrapBreak {
+    row_end: usize,
+    next_start: usize,
+}
+
+fn dialog_wrap_plain_lines(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = text
+        .lines()
+        .flat_map(|line| {
+            dialog_wrap_styled_line(Line::from(line.to_owned()), width)
+                .into_iter()
+                .map(|row| row.text)
+        })
+        .collect::<Vec<_>>();
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn dialog_wrap_styled_line(line: Line<'static>, width: usize) -> Vec<DialogWrappedLine> {
+    let width = width.max(1);
+    let chars = dialog_wrap_chars(line);
+    if chars.is_empty() {
+        return vec![DialogWrappedLine {
+            spans: Vec::new(),
+            text: String::new(),
+        }];
+    }
+
+    let continuation_indent = dialog_continuation_indent_width(&chars, width);
+    let mut rows = Vec::new();
+    let mut start = 0_usize;
+    let mut continuation = false;
+    while start < chars.len() {
+        let prefix_width = if continuation {
+            continuation_indent.min(width.saturating_sub(1))
+        } else {
+            0
+        };
+        let available_width = width.saturating_sub(prefix_width).max(1);
+        let line_break = dialog_wrap_next_break(&chars, start, available_width);
+        if line_break.row_end <= start && line_break.next_start <= start {
+            break;
+        }
+        rows.push(dialog_wrapped_line_from_chars(
+            &chars,
+            start,
+            line_break.row_end.max(start + 1).min(chars.len()),
+            prefix_width,
+        ));
+        start = line_break
+            .next_start
+            .max(line_break.row_end)
+            .min(chars.len());
+        continuation = true;
+    }
+    rows
+}
+
+fn dialog_wrap_chars(line: Line<'static>) -> Vec<DialogWrapChar> {
+    let mut chars = Vec::new();
+    for span in line.spans {
+        let style = span.style;
+        for ch in span.content.chars() {
+            chars.push(DialogWrapChar {
+                ch,
+                style,
+                width: UnicodeWidthChar::width(ch).unwrap_or(0),
+            });
+        }
+    }
+    chars
+}
+
+fn dialog_wrap_next_break(
+    chars: &[DialogWrapChar],
+    start: usize,
+    available_width: usize,
+) -> DialogWrapBreak {
+    let available_width = available_width.max(1);
+    let mut used = 0_usize;
+    let mut fit_end = start;
+    let mut last_whitespace = None;
+    let mut last_separator = None;
+    let mut seen_non_whitespace = false;
+
+    for index in start..chars.len() {
+        let ch = chars[index].ch;
+        let char_width = chars[index].width;
+        if char_width > 0 && used > 0 && used.saturating_add(char_width) > available_width {
+            break;
+        }
+        if char_width > 0 && used == 0 && char_width > available_width {
+            fit_end = index.saturating_add(1);
+            break;
+        }
+        used = used.saturating_add(char_width);
+        fit_end = index.saturating_add(1);
+        if ch.is_whitespace() {
+            if seen_non_whitespace {
+                last_whitespace = Some(DialogWrapBreak {
+                    row_end: index,
+                    next_start: skip_dialog_whitespace(chars, index.saturating_add(1)),
+                });
+            }
+        } else {
+            seen_non_whitespace = true;
+            if is_dialog_separator(ch) {
+                last_separator = Some(DialogWrapBreak {
+                    row_end: index.saturating_add(1),
+                    next_start: index.saturating_add(1),
+                });
+            }
+        }
+    }
+
+    if fit_end >= chars.len() {
+        return DialogWrapBreak {
+            row_end: chars.len(),
+            next_start: chars.len(),
+        };
+    }
+    last_whitespace
+        .or(last_separator)
+        .filter(|line_break| line_break.row_end > start || line_break.next_start > start)
+        .unwrap_or(DialogWrapBreak {
+            row_end: fit_end.max(start.saturating_add(1)).min(chars.len()),
+            next_start: fit_end.max(start.saturating_add(1)).min(chars.len()),
+        })
+}
+
+fn skip_dialog_whitespace(chars: &[DialogWrapChar], mut index: usize) -> usize {
+    while index < chars.len() && chars[index].ch.is_whitespace() {
+        index = index.saturating_add(1);
+    }
+    index
+}
+
+fn is_dialog_separator(ch: char) -> bool {
+    matches!(ch, '/' | '\\' | '-' | '_' | '.')
+}
+
+fn dialog_wrapped_line_from_chars(
+    chars: &[DialogWrapChar],
+    start: usize,
+    end: usize,
+    prefix_width: usize,
+) -> DialogWrappedLine {
+    let mut spans = Vec::new();
+    let mut text = String::new();
+    if prefix_width > 0 {
+        let prefix = " ".repeat(prefix_width);
+        spans.push(Span::raw(prefix.clone()));
+        text.push_str(&prefix);
+    }
+    for item in chars.iter().take(end).skip(start) {
+        push_span_char(&mut spans, item.ch, item.style);
+        text.push(item.ch);
+    }
+    DialogWrappedLine { spans, text }
+}
+
+fn dialog_continuation_indent_width(chars: &[DialogWrapChar], width: usize) -> usize {
+    let max_indent = width.saturating_sub(1);
+    if max_indent == 0 {
+        return 0;
+    }
+    let leading = chars
+        .iter()
+        .take_while(|item| item.ch.is_whitespace())
+        .map(|item| item.width)
+        .sum::<usize>();
+    let index = chars
+        .iter()
+        .take_while(|item| item.ch.is_whitespace())
+        .count();
+    let mut indent = leading;
+
+    if let Some(marker_width) = bullet_marker_width(chars, index) {
+        indent = indent.saturating_add(marker_width);
+    } else if let Some(marker_width) = numbered_marker_width(chars, index) {
+        indent = indent.saturating_add(marker_width);
+    }
+
+    indent.min(max_indent)
+}
+
+fn bullet_marker_width(chars: &[DialogWrapChar], index: usize) -> Option<usize> {
+    let marker = chars.get(index)?.ch;
+    if !matches!(marker, '-' | '*' | '+') {
+        return None;
+    }
+    let mut end = index.saturating_add(1);
+    if !chars.get(end).is_some_and(|item| item.ch.is_whitespace()) {
+        return None;
+    }
+    end = skip_dialog_whitespace(chars, end);
+    Some(chars[index..end].iter().map(|item| item.width).sum())
+}
+
+fn numbered_marker_width(chars: &[DialogWrapChar], index: usize) -> Option<usize> {
+    let mut end = index;
+    while chars.get(end).is_some_and(|item| item.ch.is_ascii_digit()) {
+        end = end.saturating_add(1);
+    }
+    if end == index
+        || !chars
+            .get(end)
+            .is_some_and(|item| matches!(item.ch, '.' | ')'))
+    {
+        return None;
+    }
+    end = end.saturating_add(1);
+    if !chars.get(end).is_some_and(|item| item.ch.is_whitespace()) {
+        return None;
+    }
+    end = skip_dialog_whitespace(chars, end);
+    Some(chars[index..end].iter().map(|item| item.width).sum())
+}
+
+fn push_span_char(spans: &mut Vec<Span<'static>>, ch: char, style: Style) {
+    if let Some(last) = spans.last_mut()
+        && last.style == style
+    {
+        last.content.to_mut().push(ch);
+        return;
+    }
+    spans.push(Span::styled(ch.to_string(), style));
+}
+
+#[cfg(test)]
+fn line_plain_text(line: &Line<'_>) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect::<String>()
+}
+
+fn byte_index_for_char_column(text: &str, column: usize) -> usize {
+    text.char_indices()
+        .nth(column)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len())
+}
+
+fn primary_dialog_button_style(palette: ThemePalette) -> Style {
+    Style::default()
+        .fg(palette.accent)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn dialog_button_style(focused: bool, semantic_style: Style, palette: ThemePalette) -> Style {
+    if focused {
+        palette.selection_style()
+    } else {
+        semantic_style
+    }
+}
+
+pub(in crate::tui) fn render_confirmation(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    message: &str,
+    options: ConfirmationRenderOptions,
+) -> Vec<ConfirmationButtonHit> {
+    let ConfirmationRenderOptions {
+        focused_button,
+        palette,
+        icon_mode,
+        anchor,
+    } = options;
+    let centered_popup = confirmation_popup_rect(area, message);
+    let popup = anchored_or_centered_popup_rect(area, centered_popup, anchor.as_ref());
+    render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
+    frame.render_widget(Clear, popup);
+    let inner = inner_panel_rect(popup);
+    let button_width = confirmation_button_row_width();
+    let button_x = centered_paragraph_x(inner.x, inner.width, button_width);
+    let wrapped_message_lines = message_lines(message, inner.width as usize);
+    let message_line_count = wrapped_message_lines.len();
+    let button_y = inner
+        .y
+        .saturating_add(message_line_count as u16)
+        .saturating_add(1)
+        .min(popup.y.saturating_add(popup.height).saturating_sub(2));
+    let mut lines = wrapped_message_lines;
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(
+            CONFIRM_LABEL,
+            dialog_button_style(
+                focused_button == ConfirmationButton::Confirm,
+                primary_dialog_button_style(palette),
+                palette,
+            ),
+        ),
+        Span::raw(CONFIRM_BUTTON_GAP),
+        Span::styled(
+            CANCEL_LABEL,
+            dialog_button_style(
+                focused_button == ConfirmationButton::Cancel,
+                palette.muted_style(),
+                palette,
+            ),
+        ),
+    ]));
+    let paragraph = Paragraph::new(lines)
+        .alignment(Alignment::Center)
+        .block(panel_block("Confirm", palette));
+    frame.render_widget(paragraph, popup);
+    vec![
+        ConfirmationButtonHit {
+            button: ConfirmationButton::Confirm,
+            area: Rect {
+                x: button_x,
+                y: button_y,
+                width: CONFIRM_LABEL.len() as u16,
+                height: 1,
+            },
+        },
+        ConfirmationButtonHit {
+            button: ConfirmationButton::Cancel,
+            area: Rect {
+                x: button_x
+                    .saturating_add(CONFIRM_LABEL.len() as u16)
+                    .saturating_add(CONFIRM_BUTTON_GAP.len() as u16),
+                y: button_y,
+                width: CANCEL_LABEL.len() as u16,
+                height: 1,
+            },
+        },
+    ]
+}
+
+pub(in crate::tui) struct ConfirmationRenderOptions {
+    pub(in crate::tui) focused_button: ConfirmationButton,
+    pub(in crate::tui) palette: ThemePalette,
+    pub(in crate::tui) icon_mode: IconMode,
+    pub(in crate::tui) anchor: Option<DialogAnchor>,
+}
+
+pub(in crate::tui) struct StepFailureDialogRenderOptions<'a> {
+    pub(in crate::tui) focused_button: StepFailureDialogButton,
+    pub(in crate::tui) selection: Option<&'a DialogBodySelectionState>,
+    pub(in crate::tui) palette: ThemePalette,
+    pub(in crate::tui) icon_mode: IconMode,
+    pub(in crate::tui) anchor: Option<DialogAnchor>,
+}
+
+fn render_task_step_dialog_button_row(
+    frame: &mut Frame<'_>,
+    inner: Rect,
+    button_y: u16,
+    kind: TaskStepDialogKind,
+    open_focused: bool,
+    secondary_focused: bool,
+    palette: ThemePalette,
+) -> TaskStepDialogButtonRowAreas {
+    let button_x = centered_paragraph_x(inner.x, inner.width, kind.button_row_width());
+    let open_label = kind.open_label();
+    let secondary_label = kind.secondary_label();
+    let gap = kind.button_gap();
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                open_label,
+                dialog_button_style(open_focused, primary_dialog_button_style(palette), palette),
+            ),
+            Span::raw(gap),
+            Span::styled(
+                secondary_label,
+                dialog_button_style(secondary_focused, palette.muted_style(), palette),
+            ),
+        ]))
+        .alignment(Alignment::Center),
+        Rect {
+            x: inner.x,
+            y: button_y,
+            width: inner.width,
+            height: 1,
+        },
+    );
+
+    TaskStepDialogButtonRowAreas {
+        open_run: Rect {
+            x: button_x,
+            y: button_y,
+            width: open_label.len() as u16,
+            height: 1,
+        },
+        secondary: Rect {
+            x: button_x
+                .saturating_add(open_label.len() as u16)
+                .saturating_add(gap.len() as u16),
+            y: button_y,
+            width: secondary_label.len() as u16,
+            height: 1,
+        },
+    }
+}
+
+pub(in crate::tui) fn render_step_failure_dialog(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    dialog: &mut StepFailureDialog,
+    options: StepFailureDialogRenderOptions<'_>,
+) -> StepFailureDialogHits {
+    let StepFailureDialogRenderOptions {
+        focused_button,
+        selection,
+        palette,
+        icon_mode,
+        anchor,
+    } = options;
+    let centered_popup = step_failure_popup_rect(area, dialog);
+    let popup = anchored_or_centered_popup_rect(area, centered_popup, anchor.as_ref());
+    render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
+    frame.render_widget(Clear, popup);
+    frame.render_widget(panel_block("Step failed", palette), popup);
+
+    let inner = inset_rect(inner_panel_rect(popup), 2, 1);
+    if inner.width == 0 || inner.height < 3 {
+        return StepFailureDialogHits::default();
+    }
+
+    let button_y = inner.y.saturating_add(inner.height).saturating_sub(1);
+    let body_label_y = inner.y;
+    if body_label_y < button_y {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "Reason",
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ))),
+            Rect {
+                x: inner.x,
+                y: body_label_y,
+                width: inner.width,
+                height: 1,
+            },
+        );
+    }
+
+    let body_y = body_label_y.saturating_add(1);
+    let available_body_height = inner.y.saturating_add(inner.height).saturating_sub(body_y);
+    let body_height = button_y
+        .saturating_sub(body_y)
+        .saturating_sub(u16::from(button_y.saturating_sub(body_y) > 1))
+        .clamp(1, STEP_FAILURE_BODY_MAX_HEIGHT)
+        .min(available_body_height);
+    let content_area = Rect {
+        x: inner.x,
+        y: body_y,
+        width: inner.width,
+        height: body_height,
+    };
+    let body = SelectableDialogBody::from_exact_text(
+        Text::from(dialog.reason.clone()),
+        content_area.width as usize,
+    );
+    let max_scroll = body.max_scroll(content_area.height);
+    dialog.body_scroll = dialog.body_scroll.min(max_scroll);
+    render_selectable_body(
+        frame,
+        content_area,
+        &body,
+        dialog.body_scroll,
+        selection,
+        palette,
+    );
+
+    let button_areas = render_task_step_dialog_button_row(
+        frame,
+        inner,
+        button_y,
+        TaskStepDialogKind::StepFailure,
+        focused_button == StepFailureDialogButton::OpenRun,
+        focused_button == StepFailureDialogButton::Dismiss,
+        palette,
+    );
+
+    StepFailureDialogHits {
+        buttons: vec![
+            StepFailureDialogButtonHit {
+                button: StepFailureDialogButton::OpenRun,
+                area: button_areas.open_run,
+            },
+            StepFailureDialogButtonHit {
+                button: StepFailureDialogButton::Dismiss,
+                area: button_areas.secondary,
+            },
+        ],
+        body: Some(DialogBodyHit {
+            dialog_area: popup,
+            content_area,
+            text_area: content_area,
+            viewport_height: content_area.height,
+            scroll: dialog.body_scroll,
+            row_count: body.row_count(),
+            max_scroll,
+        }),
+    }
+}
+
+pub(in crate::tui) struct CompletionResultDialogRenderOptions<'a> {
+    pub(in crate::tui) focused_button: CompletionResultDialogButton,
+    pub(in crate::tui) selection: Option<&'a DialogBodySelectionState>,
+    pub(in crate::tui) palette: ThemePalette,
+    pub(in crate::tui) icon_mode: IconMode,
+    pub(in crate::tui) anchor: Option<DialogAnchor>,
+}
+
+pub(in crate::tui) fn render_completion_result_dialog(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    dialog: &mut CompletionResultDialog,
+    options: CompletionResultDialogRenderOptions<'_>,
+) -> CompletionResultDialogHits {
+    let CompletionResultDialogRenderOptions {
+        focused_button,
+        selection,
+        palette,
+        icon_mode,
+        anchor,
+    } = options;
+    let width = area.width.saturating_sub(4).clamp(
+        COMPLETION_RESULT_DIALOG_MIN_WIDTH,
+        COMPLETION_RESULT_DIALOG_MAX_WIDTH,
+    );
+    let body_width = width.saturating_sub(6).max(1);
+    let body = completion_result_dialog_body(dialog, body_width, palette, icon_mode);
+    let rendered_row_count = body.row_count();
+    let centered_popup = completion_result_popup_rect(area, width, rendered_row_count);
+    let popup = anchored_or_centered_popup_rect(area, centered_popup, anchor.as_ref());
+    render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
+    frame.render_widget(Clear, popup);
+
+    let inner = inset_rect(inner_panel_rect(popup), 2, 1);
+    if inner.width == 0 || inner.height < 3 {
+        return CompletionResultDialogHits::default();
+    }
+
+    let button_y = inner.y.saturating_add(inner.height).saturating_sub(1);
+    let body_height = button_y
+        .saturating_sub(inner.y)
+        .saturating_sub(u16::from(button_y.saturating_sub(inner.y) > 1))
+        .max(1);
+    let content_area = Rect {
+        x: inner.x,
+        y: inner.y,
+        width: inner.width,
+        height: body_height,
+    };
+    let max_scroll = body.max_scroll(content_area.height);
+    dialog.body_scroll = dialog.body_scroll.min(max_scroll);
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(completion_result_dialog_title_line(
+                dialog,
+                content_area.height,
+                rendered_row_count,
+                max_scroll,
+                palette,
+            ))
+            .border_style(palette.border_style()),
+        popup,
+    );
+    render_selectable_body(
+        frame,
+        content_area,
+        &body,
+        dialog.body_scroll,
+        selection,
+        palette,
+    );
+
+    let button_areas = render_task_step_dialog_button_row(
+        frame,
+        inner,
+        button_y,
+        TaskStepDialogKind::CompletionResult,
+        focused_button == CompletionResultDialogButton::OpenRun,
+        focused_button == CompletionResultDialogButton::Close,
+        palette,
+    );
+
+    CompletionResultDialogHits {
+        buttons: vec![
+            CompletionResultDialogButtonHit {
+                button: CompletionResultDialogButton::OpenRun,
+                area: button_areas.open_run,
+            },
+            CompletionResultDialogButtonHit {
+                button: CompletionResultDialogButton::Close,
+                area: button_areas.secondary,
+            },
+        ],
+        body: Some(DialogBodyHit {
+            dialog_area: popup,
+            content_area,
+            text_area: content_area,
+            viewport_height: content_area.height,
+            scroll: dialog.body_scroll,
+            row_count: rendered_row_count,
+            max_scroll,
+        }),
+    }
+}
+
+pub(in crate::tui) fn render_feature_suggestions_dialog(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    dialog: &mut FeatureSuggestionsDialog,
+    palette: ThemePalette,
+    icon_mode: IconMode,
+) -> FeatureSuggestionsDialogHits {
+    let width = area.width.saturating_sub(4).clamp(
+        FEATURE_SUGGESTIONS_DIALOG_MIN_WIDTH,
+        FEATURE_SUGGESTIONS_DIALOG_MAX_WIDTH,
+    );
+    let estimated_row_width = width.saturating_sub(6).max(1);
+    let estimated_rendered_rows =
+        feature_suggestion_rendered_row_count(dialog, estimated_row_width);
+    let centered_popup = feature_suggestions_popup_rect(area, width, estimated_rendered_rows);
+    render_dialog_backdrop(frame, area, centered_popup, palette, icon_mode, None);
+    frame.render_widget(Clear, centered_popup);
+
+    let inner = inset_rect(inner_panel_rect(centered_popup), 2, 1);
+    if inner.width == 0 || inner.height == 0 {
+        return FeatureSuggestionsDialogHits::default();
+    }
+
+    let content_area = Rect {
+        x: inner.x,
+        y: inner.y,
+        width: inner.width,
+        height: inner.height.max(1),
+    };
+    let blocks = feature_suggestion_render_blocks(dialog, content_area.width);
+    let rendered_row_count = feature_suggestion_blocks_rendered_row_count(&blocks);
+    let max_scroll = rendered_row_count.saturating_sub(content_area.height as usize);
+    let visible_indices = feature_suggestion_visible_indices(dialog);
+    if !visible_indices.contains(&dialog.selected) {
+        dialog.selected = visible_indices.first().copied().unwrap_or(0);
+        dialog.scroll = 0;
+    }
+    if let Some((selected_start, selected_end)) =
+        feature_suggestion_selected_rendered_range(&blocks, dialog.selected)
+    {
+        dialog.scroll = feature_suggestion_scroll_to_selection(
+            dialog.scroll,
+            content_area.height as usize,
+            selected_start,
+            selected_end,
+        );
+    }
+    dialog.scroll = dialog.scroll.min(max_scroll);
+
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(feature_suggestions_title_line(
+                dialog,
+                content_area.height,
+                rendered_row_count,
+                max_scroll,
+                palette,
+            ))
+            .border_style(palette.border_style()),
+        centered_popup,
+    );
+
+    let mut row_hits = Vec::new();
+    let mut add_hits = Vec::new();
+    let viewport_start = dialog.scroll;
+    let viewport_end = viewport_start.saturating_add(content_area.height as usize);
+    for block in &blocks {
+        let block_start = block.start;
+        let block_end = block.end();
+        let visible_start = block_start.max(viewport_start);
+        let visible_end = block_end.min(viewport_end);
+        if visible_start >= visible_end {
+            continue;
+        }
+
+        let hit_y = content_area
+            .y
+            .saturating_add(visible_start.saturating_sub(viewport_start) as u16);
+        row_hits.push(FeatureSuggestionRowHit {
+            index: block.index,
+            area: Rect {
+                x: content_area.x,
+                y: hit_y,
+                width: content_area.width,
+                height: visible_end.saturating_sub(visible_start) as u16,
+            },
+        });
+
+        let Some(item) = dialog.features.get(block.index) else {
+            continue;
+        };
+        let selected = block.index == dialog.selected;
+        for rendered_row in visible_start..visible_end {
+            let y = content_area
+                .y
+                .saturating_add(rendered_row.saturating_sub(viewport_start) as u16);
+            let row_area = Rect {
+                x: content_area.x,
+                y,
+                width: content_area.width,
+                height: 1,
+            };
+            if rendered_row == block_start {
+                if let Some(hit) = render_feature_suggestion_title_row(
+                    frame, row_area, block, item, selected, palette,
+                ) {
+                    add_hits.push(hit);
+                }
+            } else {
+                let reason_index = rendered_row.saturating_sub(block_start).saturating_sub(1);
+                let reason = block
+                    .reason_lines
+                    .get(reason_index)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                render_feature_suggestion_reason_row(frame, row_area, reason, selected, palette);
+            }
+        }
+    }
+
+    FeatureSuggestionsDialogHits {
+        rows: row_hits,
+        adds: add_hits,
+        body: Some(DialogBodyHit {
+            dialog_area: centered_popup,
+            content_area,
+            text_area: content_area,
+            viewport_height: content_area.height,
+            scroll: dialog.scroll,
+            row_count: rendered_row_count,
+            max_scroll,
+        }),
+    }
+}
+
+pub(in crate::tui) fn render_audit_findings_dialog(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    dialog: &mut AuditFindingsDialog,
+    palette: ThemePalette,
+    icon_mode: IconMode,
+) -> AuditFindingsDialogHits {
+    let width = area.width.saturating_sub(4).clamp(
+        AUDIT_FINDINGS_DIALOG_MIN_WIDTH,
+        AUDIT_FINDINGS_DIALOG_MAX_WIDTH,
+    );
+    let estimated_row_width = width.saturating_sub(6).max(1);
+    let estimated_rendered_rows = audit_finding_rendered_row_count(dialog, estimated_row_width);
+    let popup = audit_findings_popup_rect(area, width, estimated_rendered_rows);
+    render_dialog_backdrop(frame, area, popup, palette, icon_mode, None);
+    frame.render_widget(Clear, popup);
+
+    let inner = inset_rect(inner_panel_rect(popup), 2, 1);
+    if inner.width == 0 || inner.height == 0 {
+        return AuditFindingsDialogHits::default();
+    }
+
+    let content_area = Rect {
+        x: inner.x,
+        y: inner.y,
+        width: inner.width,
+        height: inner.height.max(1),
+    };
+    let blocks = audit_finding_render_blocks(dialog, content_area.width);
+    let rendered_row_count = audit_finding_blocks_rendered_row_count(&blocks);
+    let max_scroll = rendered_row_count.saturating_sub(content_area.height as usize);
+    let visible_card_count = audit_visible_card_count(dialog);
+    if visible_card_count == 0 {
+        let empty_message = dialog
+            .empty_message
+            .clone()
+            .unwrap_or_else(|| format!("{} No actionable findings.", dialog.summary));
+        let mut lines = dialog_wrap_plain_lines(&empty_message, content_area.width as usize)
+            .into_iter()
+            .map(|line| Line::from(Span::styled(line, palette.muted_style())))
+            .collect::<Vec<_>>();
+        if lines.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "No actionable findings.",
+                palette.muted_style(),
+            )));
+        }
+        let rendered_row_count = lines.len();
+        let max_scroll = rendered_row_count.saturating_sub(content_area.height as usize);
+        dialog.scroll = dialog.scroll.min(max_scroll);
+        frame.render_widget(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(audit_findings_title_line(
+                    dialog,
+                    content_area.height,
+                    rendered_row_count,
+                    max_scroll,
+                    palette,
+                ))
+                .border_style(palette.border_style()),
+            popup,
+        );
+        frame.render_widget(
+            Paragraph::new(
+                lines
+                    .into_iter()
+                    .skip(dialog.scroll)
+                    .take(content_area.height as usize)
+                    .collect::<Vec<_>>(),
+            ),
+            content_area,
+        );
+        return AuditFindingsDialogHits {
+            rows: Vec::new(),
+            actions: Vec::new(),
+            body: Some(DialogBodyHit {
+                dialog_area: popup,
+                content_area,
+                text_area: content_area,
+                viewport_height: content_area.height,
+                scroll: dialog.scroll,
+                row_count: rendered_row_count,
+                max_scroll,
+            }),
+        };
+    }
+    dialog.selected = dialog.selected.min(visible_card_count.saturating_sub(1));
+    if let Some((selected_start, selected_end)) =
+        audit_finding_selected_rendered_range(&blocks, dialog.selected)
+    {
+        dialog.scroll = audit_finding_scroll_to_selection(
+            dialog.scroll,
+            content_area.height as usize,
+            selected_start,
+            selected_end,
+        );
+    }
+    dialog.scroll = dialog.scroll.min(max_scroll);
+
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(audit_findings_title_line(
+                dialog,
+                content_area.height,
+                rendered_row_count,
+                max_scroll,
+                palette,
+            ))
+            .border_style(palette.border_style()),
+        popup,
+    );
+
+    let mut row_hits = Vec::new();
+    let mut action_hits = Vec::new();
+    let viewport_start = dialog.scroll;
+    let viewport_end = viewport_start.saturating_add(content_area.height as usize);
+    for block in &blocks {
+        let block_start = block.start;
+        let block_end = block.end();
+        let visible_start = block_start.max(viewport_start);
+        let visible_end = block_end.min(viewport_end);
+        if visible_start >= visible_end {
+            continue;
+        }
+
+        let hit_y = content_area
+            .y
+            .saturating_add(visible_start.saturating_sub(viewport_start) as u16);
+        row_hits.push(AuditFindingRowHit {
+            index: block.index,
+            area: Rect {
+                x: content_area.x,
+                y: hit_y,
+                width: content_area.width,
+                height: visible_end.saturating_sub(visible_start) as u16,
+            },
+        });
+
+        let selected = block.index == dialog.selected;
+        for rendered_row in visible_start..visible_end {
+            let y = content_area
+                .y
+                .saturating_add(rendered_row.saturating_sub(viewport_start) as u16);
+            let row_area = Rect {
+                x: content_area.x,
+                y,
+                width: content_area.width,
+                height: 1,
+            };
+            if rendered_row == block_start {
+                if block.is_gap {
+                    render_audit_gap_title_row(frame, row_area, block, selected, palette);
+                } else if let Some(item) = dialog.findings.get(block.index) {
+                    action_hits.extend(render_audit_finding_title_row(
+                        frame,
+                        row_area,
+                        block,
+                        item,
+                        selected,
+                        dialog.selected_action,
+                        palette,
+                    ));
+                }
+            } else {
+                let detail_index = rendered_row.saturating_sub(block_start).saturating_sub(1);
+                let detail = block
+                    .detail_lines
+                    .get(detail_index)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                render_audit_finding_detail_row(frame, row_area, detail, selected, palette);
+            }
+        }
+    }
+
+    AuditFindingsDialogHits {
+        rows: row_hits,
+        actions: action_hits,
+        body: Some(DialogBodyHit {
+            dialog_area: popup,
+            content_area,
+            text_area: content_area,
+            viewport_height: content_area.height,
+            scroll: dialog.scroll,
+            row_count: rendered_row_count,
+            max_scroll,
+        }),
+    }
+}
+
+pub(in crate::tui) fn confirmation_popup_rect(area: Rect, message: &str) -> Rect {
+    let available_width = area.width.saturating_sub(2).max(1);
+    let max_width = available_width.min(CONFIRM_DIALOG_MAX_WIDTH);
+    let min_width = CONFIRM_DIALOG_MIN_WIDTH.min(max_width);
+    let message_width = message
+        .lines()
+        .map(UnicodeWidthStr::width)
+        .max()
+        .unwrap_or(0) as u16;
+    let content_width = message_width.max(confirmation_button_row_width());
+    let width = content_width.saturating_add(4).clamp(min_width, max_width);
+    let inner_width = width.saturating_sub(2).max(1);
+    let message_line_count = wrapped_message_line_count(message, inner_width as usize) as u16;
+    let desired_height = message_line_count.saturating_add(4);
+    let available_height = area.height.saturating_sub(2).max(1);
+    let min_height = 5_u16.min(available_height);
+    let height = desired_height.clamp(min_height, available_height);
+    centered_rect(width, height, area)
+}
+
+fn step_failure_popup_rect(area: Rect, dialog: &StepFailureDialog) -> Rect {
+    let available_width = area.width.saturating_sub(4).max(1);
+    let max_width = available_width.min(STEP_FAILURE_DIALOG_MAX_WIDTH);
+    let min_width = STEP_FAILURE_DIALOG_MIN_WIDTH.min(max_width);
+    let reason_width = dialog
+        .reason
+        .lines()
+        .map(UnicodeWidthStr::width)
+        .max()
+        .unwrap_or(0) as u16;
+    let desired_content_width = reason_width
+        .min(STEP_FAILURE_DIALOG_MAX_WIDTH.saturating_sub(6))
+        .max(step_failure_button_row_width());
+    let width = desired_content_width
+        .saturating_add(6)
+        .clamp(min_width, max_width);
+    let body_width = width.saturating_sub(6).max(1);
+    let body_rows = wrapped_message_line_count(&dialog.reason, body_width as usize) as u16;
+    let visible_body_rows = body_rows.clamp(1, STEP_FAILURE_BODY_MAX_HEIGHT);
+    let desired_height = visible_body_rows.saturating_add(7);
+    let max_height = area
+        .height
+        .saturating_sub(2)
+        .clamp(1, STEP_FAILURE_DIALOG_MAX_HEIGHT);
+    let min_height = 7_u16.min(max_height);
+    let height = desired_height.clamp(min_height, max_height);
+    centered_rect(width, height, area)
+}
+
+fn completion_result_popup_rect(area: Rect, width: u16, rendered_row_count: usize) -> Rect {
+    let available_height = area
+        .height
+        .saturating_sub(4)
+        .clamp(1, COMPLETION_RESULT_DIALOG_MAX_HEIGHT);
+    let desired_height = (rendered_row_count as u16).saturating_add(6);
+    let min_height = 8_u16.min(available_height);
+    let height = desired_height.clamp(min_height, available_height);
+    centered_rect(width, height, area)
+}
+
+fn feature_suggestions_popup_rect(area: Rect, width: u16, rendered_row_count: usize) -> Rect {
+    let available_height = area.height.saturating_sub(4).max(1);
+    let desired_height = (rendered_row_count as u16).saturating_add(4);
+    let min_height = 8_u16.min(available_height);
+    let height = desired_height.clamp(min_height, available_height);
+    centered_rect(width, height, area)
+}
+
+fn audit_findings_popup_rect(area: Rect, width: u16, rendered_row_count: usize) -> Rect {
+    let available_height = area.height.saturating_sub(4).max(1);
+    let desired_height = (rendered_row_count as u16).saturating_add(4);
+    let min_height = 9_u16.min(available_height);
+    let height = desired_height.clamp(min_height, available_height);
+    centered_rect(width, height, area)
+}
+
+fn completion_result_dialog_title_line(
+    dialog: &CompletionResultDialog,
+    viewport_height: u16,
+    rendered_row_count: usize,
+    max_scroll: usize,
+    palette: ThemePalette,
+) -> Line<'static> {
+    let mut title = Line::from(dialog.title.clone());
+    if max_scroll > 0 {
+        let start = dialog.body_scroll.saturating_add(1);
+        let end = dialog
+            .body_scroll
+            .saturating_add(viewport_height as usize)
+            .min(rendered_row_count);
+        title.spans.push(Span::styled(
+            format!(" {start}-{end}/{rendered_row_count}"),
+            palette.muted_style(),
+        ));
+    }
+    title
+}
+
+fn feature_suggestions_title_line(
+    dialog: &FeatureSuggestionsDialog,
+    viewport_height: u16,
+    rendered_row_count: usize,
+    max_scroll: usize,
+    palette: ThemePalette,
+) -> Line<'static> {
+    let mut title = Line::from(format!(
+        "Feature Suggestions · filter: {} · [f] toggle · [a] Add All",
+        dialog.filter.label()
+    ));
+    if max_scroll > 0 {
+        let start = dialog.scroll.saturating_add(1);
+        let end = dialog
+            .scroll
+            .saturating_add(viewport_height as usize)
+            .min(rendered_row_count);
+        title.spans.push(Span::styled(
+            format!(" {start}-{end}/{rendered_row_count}"),
+            palette.muted_style(),
+        ));
+    }
+    title
+}
+
+fn audit_findings_title_line(
+    dialog: &AuditFindingsDialog,
+    viewport_height: u16,
+    rendered_row_count: usize,
+    max_scroll: usize,
+    palette: ThemePalette,
+) -> Line<'static> {
+    let mut title = Line::from(format!(
+        "Audit Results: {} finding{}, {} gap{} · filter: {} · [f] toggle · [b] Backlog All · [q] Queue All",
+        dialog.findings.len(),
+        if dialog.findings.len() == 1 { "" } else { "s" },
+        dialog.gaps.len(),
+        if dialog.gaps.len() == 1 { "" } else { "s" },
+        dialog.filter.label()
+    ));
+    if max_scroll > 0 {
+        let start = dialog.scroll.saturating_add(1);
+        let end = dialog
+            .scroll
+            .saturating_add(viewport_height as usize)
+            .min(rendered_row_count);
+        title.spans.push(Span::styled(
+            format!(" {start}-{end}/{rendered_row_count}"),
+            palette.muted_style(),
+        ));
+    }
+    title
+}
+
+fn completion_result_dialog_body(
+    dialog: &CompletionResultDialog,
+    body_width: u16,
+    palette: ThemePalette,
+    icon_mode: IconMode,
+) -> SelectableDialogBody {
+    let lines = dialog
+        .artifact
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    SelectableDialogBody::from_markdown_preview(
+        markdown_preview_text_with_source_map(
+            &lines,
+            palette,
+            MarkdownPreviewOptions {
+                max_width: Some(body_width.saturating_sub(2).max(1) as usize),
+                ascii: icon_mode == IconMode::Ascii,
+                ..Default::default()
+            },
+        ),
+        body_width as usize,
+    )
+}
+
+#[derive(Debug, Clone)]
+struct FeatureSuggestionRenderBlock {
+    index: usize,
+    start: usize,
+    title: String,
+    reason_lines: Vec<String>,
+}
+
+impl FeatureSuggestionRenderBlock {
+    fn end(&self) -> usize {
+        self.start
+            .saturating_add(1)
+            .saturating_add(self.reason_lines.len())
+    }
+}
+
+fn feature_suggestion_render_blocks(
+    dialog: &FeatureSuggestionsDialog,
+    row_width: u16,
+) -> Vec<FeatureSuggestionRenderBlock> {
+    let row_width = usize::from(row_width).max(1);
+    let reason_indent = feature_suggestion_reason_indent_width(row_width);
+    let reason_width = row_width.saturating_sub(reason_indent).max(1);
+    let mut start = 0_usize;
+    dialog
+        .features
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| feature_suggestion_is_visible(dialog.filter, item))
+        .map(|(index, item)| {
+            let title = feature_suggestion_title_text(index, &item.suggestion);
+            let reason_lines = if index == dialog.selected {
+                std::iter::once(format!("Rationale: {}", item.suggestion.rationale))
+                    .chain(item.suggestion.evidence.iter().enumerate().map(
+                        |(evidence_index, evidence)| {
+                            let source = evidence
+                                .url
+                                .as_deref()
+                                .map(|url| format!(" - {url}"))
+                                .unwrap_or_default();
+                            format!(
+                                "Evidence {} [{}]: {}{}",
+                                evidence_index + 1,
+                                evidence.kind,
+                                evidence.summary,
+                                source
+                            )
+                        },
+                    ))
+                    .flat_map(|line| dialog_wrap_plain_lines(&line, reason_width))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let block = FeatureSuggestionRenderBlock {
+                index,
+                start,
+                title,
+                reason_lines,
+            };
+            start = block.end();
+            block
+        })
+        .collect()
+}
+
+fn feature_suggestion_is_visible(
+    filter: FeatureSuggestionFilter,
+    item: &FeatureSuggestionDialogItem,
+) -> bool {
+    match filter {
+        FeatureSuggestionFilter::All => true,
+        FeatureSuggestionFilter::Sourced => item
+            .suggestion
+            .evidence
+            .iter()
+            .any(|evidence| evidence.url.is_some()),
+    }
+}
+
+fn feature_suggestion_visible_indices(dialog: &FeatureSuggestionsDialog) -> Vec<usize> {
+    dialog
+        .features
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            feature_suggestion_is_visible(dialog.filter, item).then_some(index)
+        })
+        .collect()
+}
+
+fn feature_suggestion_rendered_row_count(
+    dialog: &FeatureSuggestionsDialog,
+    row_width: u16,
+) -> usize {
+    feature_suggestion_blocks_rendered_row_count(&feature_suggestion_render_blocks(
+        dialog, row_width,
+    ))
+}
+
+fn feature_suggestion_blocks_rendered_row_count(blocks: &[FeatureSuggestionRenderBlock]) -> usize {
+    blocks
+        .last()
+        .map(FeatureSuggestionRenderBlock::end)
+        .unwrap_or(0)
+}
+
+fn feature_suggestion_selected_rendered_range(
+    blocks: &[FeatureSuggestionRenderBlock],
+    selected: usize,
+) -> Option<(usize, usize)> {
+    blocks
+        .iter()
+        .find(|block| block.index == selected)
+        .map(|block| (block.start, block.end()))
+}
+
+fn feature_suggestion_index_at_rendered_row(
+    dialog: &FeatureSuggestionsDialog,
+    row_width: u16,
+    row: usize,
+) -> Option<usize> {
+    let ranges = feature_suggestion_render_blocks(dialog, row_width)
+        .into_iter()
+        .map(|block| (block.index, block.start, block.end()))
+        .collect::<Vec<_>>();
+    ExpandableCardController::<usize>::source_index_at_row(&ranges, row)
+}
+
+fn feature_suggestion_scroll_to_selection(
+    scroll: usize,
+    viewport_height: usize,
+    selected_start: usize,
+    selected_end: usize,
+) -> usize {
+    ExpandableCardController::<usize>::keep_range_visible(
+        scroll,
+        viewport_height,
+        selected_start,
+        selected_end,
+    )
+}
+
+fn feature_suggestion_title_text(index: usize, suggestion: &FeatureSuggestion) -> String {
+    let research_badge = if suggestion
+        .evidence
+        .iter()
+        .any(|evidence| evidence.url.is_some())
+    {
+        "sourced"
+    } else {
+        "local"
+    };
+    format!(
+        "[#{:02}] [{:03}] [{research_badge}] {}",
+        index + 1,
+        suggestion.score.clamp(1, 100),
+        suggestion.title
+    )
+}
+
+fn feature_suggestion_reason_indent_width(row_width: usize) -> usize {
+    display_width("[000] ").min(row_width.saturating_sub(1))
+}
+
+fn render_feature_suggestion_title_row(
+    frame: &mut Frame<'_>,
+    row_area: Rect,
+    block: &FeatureSuggestionRenderBlock,
+    item: &FeatureSuggestionDialogItem,
+    selected: bool,
+    palette: ThemePalette,
+) -> Option<FeatureSuggestionAddHit> {
+    let add_label = if item.added {
+        FEATURE_SUGGESTIONS_ADDED_LABEL
+    } else {
+        FEATURE_SUGGESTIONS_ADD_LABEL
+    };
+    let add_width = display_width(add_label)
+        .min(usize::from(row_area.width))
+        .min(usize::from(u16::MAX)) as u16;
+    let add_x = row_area
+        .x
+        .saturating_add(row_area.width.saturating_sub(add_width));
+    let title_width = usize::from(row_area.width.saturating_sub(add_width));
+    let title = pad_display_width(
+        &truncate_display_width(&block.title, title_width),
+        title_width,
+    );
+    let row_style = feature_suggestion_selection_bg(selected, palette);
+    let title_style =
+        feature_suggestion_title_style(item.suggestion.score as i32, selected, palette);
+    let add_style = feature_suggestion_add_style(item.added, selected, palette);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(title, title_style),
+            Span::styled(add_label, add_style),
+        ]))
+        .style(row_style),
+        row_area,
+    );
+    Some(FeatureSuggestionAddHit {
+        index: block.index,
+        area: Rect {
+            x: add_x,
+            y: row_area.y,
+            width: add_width,
+            height: 1,
+        },
+    })
+}
+
+fn render_feature_suggestion_reason_row(
+    frame: &mut Frame<'_>,
+    row_area: Rect,
+    reason: &str,
+    selected: bool,
+    palette: ThemePalette,
+) {
+    let indent_width = feature_suggestion_reason_indent_width(usize::from(row_area.width));
+    let reason_width = usize::from(row_area.width).saturating_sub(indent_width);
+    let reason = pad_display_width(&truncate_display_width(reason, reason_width), reason_width);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::raw(" ".repeat(indent_width)),
+            Span::styled(reason, feature_suggestion_reason_style(selected, palette)),
+        ]))
+        .style(feature_suggestion_selection_bg(selected, palette)),
+        row_area,
+    );
+}
+
+fn feature_suggestion_title_style(importance: i32, selected: bool, palette: ThemePalette) -> Style {
+    if selected {
+        return Style::default()
+            .fg(palette.selection_fg)
+            .bg(palette.selection_bg)
+            .add_modifier(Modifier::BOLD);
+    }
+
+    let foreground = if importance >= 80 {
+        palette.success
+    } else if importance >= 50 {
+        palette.accent
+    } else {
+        palette.warning
+    };
+    Style::default().fg(foreground).add_modifier(Modifier::BOLD)
+}
+
+fn feature_suggestion_reason_style(selected: bool, palette: ThemePalette) -> Style {
+    if selected {
+        Style::default()
+            .fg(palette.selection_fg)
+            .bg(palette.selection_bg)
+    } else {
+        palette.muted_style()
+    }
+}
+
+fn feature_suggestion_add_style(added: bool, selected: bool, palette: ThemePalette) -> Style {
+    if selected {
+        let style = Style::default()
+            .fg(palette.selection_fg)
+            .bg(palette.selection_bg);
+        return if added {
+            style
+        } else {
+            style.add_modifier(Modifier::BOLD)
+        };
+    }
+
+    if added {
+        palette.muted_style()
+    } else {
+        Style::default()
+            .fg(palette.success)
+            .add_modifier(Modifier::BOLD)
+    }
+}
+
+fn feature_suggestion_selection_bg(selected: bool, palette: ThemePalette) -> Style {
+    if selected {
+        Style::default().bg(palette.selection_bg)
+    } else {
+        Style::default()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AuditFindingRenderBlock {
+    index: usize,
+    is_gap: bool,
+    start: usize,
+    title: String,
+    detail_lines: Vec<String>,
+}
+
+impl AuditFindingRenderBlock {
+    fn end(&self) -> usize {
+        self.start
+            .saturating_add(1)
+            .saturating_add(self.detail_lines.len())
+    }
+}
+
+fn audit_finding_render_blocks(
+    dialog: &AuditFindingsDialog,
+    row_width: u16,
+) -> Vec<AuditFindingRenderBlock> {
+    let row_width = usize::from(row_width).max(1);
+    let detail_indent = audit_finding_detail_indent_width(row_width);
+    let detail_width = row_width.saturating_sub(detail_indent).max(1);
+    let mut start = 0_usize;
+    let mut blocks = Vec::new();
+    for (index, item) in dialog.findings.iter().enumerate() {
+        let block_start = if blocks.is_empty() {
+            start
+        } else {
+            start.saturating_add(1)
+        };
+        let finding = &item.finding;
+        let title = audit_finding_title_text(finding);
+        let mut details = Vec::new();
+        if index == dialog.selected {
+            details.push(format!("Summary: {}", dialog.summary));
+            details.extend([
+                format!(
+                    "{} / {} / confidence {}",
+                    finding.module, finding.category, finding.confidence
+                ),
+                format!("Location: {}", finding.location),
+                format!("Evidence: {}", finding.evidence),
+                format!("Impact: {}", finding.impact),
+                format!("Recommendation: {}", finding.recommendation),
+                format!("Fix prompt: {}", finding.fix_prompt),
+            ]);
+        }
+        let detail_lines = details
+            .into_iter()
+            .flat_map(|line| dialog_wrap_plain_lines(&line, detail_width))
+            .collect::<Vec<_>>();
+        let block = AuditFindingRenderBlock {
+            index,
+            is_gap: false,
+            start: block_start,
+            title,
+            detail_lines,
+        };
+        start = block.end();
+        blocks.push(block);
+    }
+    if dialog.filter == AuditCardFilter::All {
+        for (gap_index, gap) in dialog.gaps.iter().enumerate() {
+            let index = dialog.findings.len().saturating_add(gap_index);
+            let block_start = if blocks.is_empty() {
+                start
+            } else {
+                start.saturating_add(1)
+            };
+            let mut details = Vec::new();
+            if index == dialog.selected {
+                details.extend([
+                    format!(
+                        "{} / {} / confidence {}",
+                        gap.module, gap.category, gap.confidence
+                    ),
+                    format!("Observed signal: {}", gap.observed_signal),
+                    format!("Missing evidence: {}", gap.missing_evidence),
+                    format!("Potential impact: {}", gap.potential_impact),
+                    format!("Investigation: {}", gap.investigation),
+                ]);
+            }
+            let detail_lines = details
+                .into_iter()
+                .flat_map(|line| dialog_wrap_plain_lines(&line, detail_width))
+                .collect::<Vec<_>>();
+            let block = AuditFindingRenderBlock {
+                index,
+                is_gap: true,
+                start: block_start,
+                title: format!("[gap] {}", gap.title),
+                detail_lines,
+            };
+            start = block.end();
+            blocks.push(block);
+        }
+    }
+    blocks
+}
+
+fn audit_finding_rendered_row_count(dialog: &AuditFindingsDialog, row_width: u16) -> usize {
+    audit_finding_blocks_rendered_row_count(&audit_finding_render_blocks(dialog, row_width))
+}
+
+fn audit_visible_card_count(dialog: &AuditFindingsDialog) -> usize {
+    dialog.findings.len()
+        + if dialog.filter == AuditCardFilter::All {
+            dialog.gaps.len()
+        } else {
+            0
+        }
+}
+
+fn audit_card_keys(dialog: &AuditFindingsDialog) -> Vec<String> {
+    dialog
+        .findings
+        .iter()
+        .map(|item| format!("finding:{}", item.finding.title.trim().to_lowercase()))
+        .chain(
+            (dialog.filter == AuditCardFilter::All)
+                .then_some(dialog.gaps.iter())
+                .into_iter()
+                .flatten()
+                .map(|gap| format!("gap:{}", gap.title.trim().to_lowercase())),
+        )
+        .collect()
+}
+
+fn audit_finding_blocks_rendered_row_count(blocks: &[AuditFindingRenderBlock]) -> usize {
+    blocks.last().map(AuditFindingRenderBlock::end).unwrap_or(0)
+}
+
+fn audit_finding_selected_rendered_range(
+    blocks: &[AuditFindingRenderBlock],
+    selected: usize,
+) -> Option<(usize, usize)> {
+    blocks
+        .iter()
+        .find(|block| block.index == selected)
+        .map(|block| (block.start, block.end()))
+}
+
+fn audit_finding_index_at_rendered_row(
+    dialog: &AuditFindingsDialog,
+    row_width: u16,
+    row: usize,
+) -> Option<usize> {
+    let ranges = audit_finding_render_blocks(dialog, row_width)
+        .into_iter()
+        .map(|block| (block.index, block.start, block.end()))
+        .collect::<Vec<_>>();
+    ExpandableCardController::<usize>::source_index_at_row(&ranges, row)
+}
+
+fn audit_finding_scroll_to_selection(
+    scroll: usize,
+    viewport_height: usize,
+    selected_start: usize,
+    selected_end: usize,
+) -> usize {
+    feature_suggestion_scroll_to_selection(scroll, viewport_height, selected_start, selected_end)
+}
+
+fn audit_finding_title_text(finding: &AuditCodebaseFinding) -> String {
+    format!("[{}] {}", finding.severity, finding.title)
+}
+
+fn audit_finding_detail_indent_width(row_width: usize) -> usize {
+    display_width("  ").min(row_width.saturating_sub(1))
+}
+
+fn render_audit_finding_title_row(
+    frame: &mut Frame<'_>,
+    row_area: Rect,
+    block: &AuditFindingRenderBlock,
+    item: &AuditFindingDialogItem,
+    selected: bool,
+    selected_action: AuditFindingAction,
+    palette: ThemePalette,
+) -> Vec<AuditFindingActionHit> {
+    let row_style = audit_finding_selection_bg(selected, palette);
+    let status = match item.created {
+        Some(AuditFindingCreatedTask::Backlog(_)) => {
+            Some((AUDIT_FINDING_BACKLOG_LABEL, AuditFindingAction::Backlog))
+        }
+        Some(AuditFindingCreatedTask::Queued(_)) => {
+            Some((AUDIT_FINDING_QUEUED_LABEL, AuditFindingAction::Enqueue))
+        }
+        None => None,
+    };
+    if let Some((label, action)) = status {
+        let label_width = display_width(label)
+            .min(usize::from(row_area.width))
+            .min(usize::from(u16::MAX)) as u16;
+        let label_x = row_area
+            .x
+            .saturating_add(row_area.width.saturating_sub(label_width));
+        let title_width = usize::from(row_area.width.saturating_sub(label_width));
+        let title = pad_display_width(
+            &truncate_display_width(&block.title, title_width),
+            title_width,
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(title, audit_finding_title_style(selected, palette)),
+                Span::styled(label, audit_finding_status_style(selected, palette)),
+            ]))
+            .style(row_style),
+            row_area,
+        );
+        return vec![AuditFindingActionHit {
+            index: block.index,
+            action,
+            area: Rect {
+                x: label_x,
+                y: row_area.y,
+                width: label_width,
+                height: 1,
+            },
+            enabled: false,
+        }];
+    }
+
+    let actions_width = audit_finding_action_button_row_width().min(row_area.width);
+    let actions_x = row_area
+        .x
+        .saturating_add(row_area.width.saturating_sub(actions_width));
+    let backlog_width = AUDIT_FINDING_BACKLOG_LABEL.len() as u16;
+    let enqueue_width = AUDIT_FINDING_ENQUEUE_LABEL.len() as u16;
+    let enqueue_x = actions_x
+        .saturating_add(backlog_width)
+        .saturating_add(AUDIT_FINDING_ACTION_BUTTON_GAP.len() as u16);
+    let title_width = usize::from(row_area.width.saturating_sub(actions_width));
+    let title = pad_display_width(
+        &truncate_display_width(&block.title, title_width),
+        title_width,
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(title, audit_finding_title_style(selected, palette)),
+            Span::styled(
+                AUDIT_FINDING_BACKLOG_LABEL,
+                audit_finding_action_style(
+                    true,
+                    selected,
+                    selected_action == AuditFindingAction::Backlog,
+                    palette,
+                ),
+            ),
+            Span::raw(AUDIT_FINDING_ACTION_BUTTON_GAP),
+            Span::styled(
+                AUDIT_FINDING_ENQUEUE_LABEL,
+                audit_finding_action_style(
+                    true,
+                    selected,
+                    selected_action == AuditFindingAction::Enqueue,
+                    palette,
+                ),
+            ),
+        ]))
+        .style(row_style),
+        row_area,
+    );
+    vec![
+        AuditFindingActionHit {
+            index: block.index,
+            action: AuditFindingAction::Backlog,
+            area: Rect {
+                x: actions_x,
+                y: row_area.y,
+                width: backlog_width,
+                height: 1,
+            },
+            enabled: true,
+        },
+        AuditFindingActionHit {
+            index: block.index,
+            action: AuditFindingAction::Enqueue,
+            area: Rect {
+                x: enqueue_x,
+                y: row_area.y,
+                width: enqueue_width,
+                height: 1,
+            },
+            enabled: true,
+        },
+    ]
+}
+
+fn render_audit_finding_detail_row(
+    frame: &mut Frame<'_>,
+    row_area: Rect,
+    detail: &str,
+    selected: bool,
+    palette: ThemePalette,
+) {
+    let indent_width = audit_finding_detail_indent_width(usize::from(row_area.width));
+    let detail_width = usize::from(row_area.width).saturating_sub(indent_width);
+    let detail = pad_display_width(&truncate_display_width(detail, detail_width), detail_width);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::raw(" ".repeat(indent_width)),
+            Span::styled(detail, audit_finding_detail_style(selected, palette)),
+        ]))
+        .style(audit_finding_selection_bg(selected, palette)),
+        row_area,
+    );
+}
+
+fn render_audit_gap_title_row(
+    frame: &mut Frame<'_>,
+    row_area: Rect,
+    block: &AuditFindingRenderBlock,
+    selected: bool,
+    palette: ThemePalette,
+) {
+    let title = pad_display_width(
+        &truncate_display_width(&block.title, usize::from(row_area.width)),
+        usize::from(row_area.width),
+    );
+    let style = if selected {
+        Style::default()
+            .fg(palette.selection_fg)
+            .bg(palette.selection_bg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        palette.muted_style().add_modifier(Modifier::BOLD)
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(title, style)))
+            .style(audit_finding_selection_bg(selected, palette)),
+        row_area,
+    );
+}
+
+fn audit_finding_title_style(selected: bool, palette: ThemePalette) -> Style {
+    if selected {
+        Style::default()
+            .fg(palette.selection_fg)
+            .bg(palette.selection_bg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(palette.warning)
+            .add_modifier(Modifier::BOLD)
+    }
+}
+
+fn audit_finding_detail_style(selected: bool, palette: ThemePalette) -> Style {
+    if selected {
+        Style::default()
+            .fg(palette.selection_fg)
+            .bg(palette.selection_bg)
+    } else {
+        palette.muted_style()
+    }
+}
+
+fn audit_finding_action_style(
+    enabled: bool,
+    selected: bool,
+    highlighted: bool,
+    palette: ThemePalette,
+) -> Style {
+    if selected {
+        let style = Style::default()
+            .fg(palette.selection_fg)
+            .bg(palette.selection_bg);
+        return if enabled && highlighted {
+            style.add_modifier(Modifier::BOLD)
+        } else {
+            style
+        };
+    }
+    if enabled {
+        Style::default()
+            .fg(palette.success)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        palette.muted_style()
+    }
+}
+
+fn audit_finding_status_style(selected: bool, palette: ThemePalette) -> Style {
+    if selected {
+        Style::default()
+            .fg(palette.selection_fg)
+            .bg(palette.selection_bg)
+    } else {
+        palette.muted_style()
+    }
+}
+
+fn audit_finding_selection_bg(selected: bool, palette: ThemePalette) -> Style {
+    if selected {
+        Style::default().bg(palette.selection_bg)
+    } else {
+        Style::default()
+    }
+}
+
+fn audit_finding_action_button_row_width() -> u16 {
+    (AUDIT_FINDING_BACKLOG_LABEL.len()
+        + AUDIT_FINDING_ACTION_BUTTON_GAP.len()
+        + AUDIT_FINDING_ENQUEUE_LABEL.len()) as u16
+}
+
+fn dedup_dialog_task_ids(task_ids: impl IntoIterator<Item = Uuid>) -> Vec<Uuid> {
+    let mut seen = BTreeSet::new();
+    let mut deduped = Vec::new();
+    for task_id in task_ids {
+        if seen.insert(task_id) {
+            deduped.push(task_id);
+        }
+    }
+    deduped
+}
+
+fn step_failure_button_row_width() -> u16 {
+    TaskStepDialogKind::StepFailure.button_row_width()
+}
+
+fn centered_paragraph_x(x: u16, width: u16, content_width: u16) -> u16 {
+    x.saturating_add((width / 2).saturating_sub(content_width / 2))
+}
+
+fn confirmation_button_row_width() -> u16 {
+    (CONFIRM_LABEL.len() + CONFIRM_BUTTON_GAP.len() + CANCEL_LABEL.len()) as u16
+}
+
+fn message_lines(message: &str, width: usize) -> Vec<Line<'static>> {
+    dialog_wrap_plain_lines(message, width)
+        .into_iter()
+        .map(|line| Line::from(line.to_owned()))
+        .collect()
+}
+
+fn wrapped_message_line_count(message: &str, width: usize) -> usize {
+    let width = width.max(1);
+    let lines = message.lines().collect::<Vec<_>>();
+    if lines.is_empty() {
+        return 1;
+    }
+    lines
+        .iter()
+        .map(|line| wrapped_line_count(line, width))
+        .sum::<usize>()
+        .max(1)
+}
+
+fn wrapped_line_count(line: &str, width: usize) -> usize {
+    dialog_wrap_plain_lines(line, width).len().max(1)
+}
+
+fn step_failure_dialog_for_run(run: &RecentTask) -> Option<StepFailureDialog> {
+    let errors = run
+        .metadata
+        .steps
+        .iter()
+        .filter_map(|step| {
+            step.error
+                .as_deref()
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
+                .map(|reason| (step.id.clone(), reason.to_owned()))
+        })
+        .collect::<Vec<_>>();
+    let (step_id, reason) = errors.first().cloned()?;
+    Some(StepFailureDialog {
+        task_id: run.metadata.id,
+        task_title: task_display_name(run),
+        step_id,
+        reason,
+        additional_error_count: errors.len().saturating_sub(1),
+        body_scroll: 0,
+    })
+}
+
+fn completion_result_dialog_for_run(run: &RecentTask) -> Option<CompletionResultDialog> {
+    if run.metadata.status != TaskStatus::Completed {
+        return None;
+    }
+    let completion = built_in_registry()
+        .ok()?
+        .require(&run.metadata.workflow_id)
+        .ok()?
+        .completion_dialog()?;
+    let completion_step_id = completion.step_id;
+    let step = run.metadata.step(completion_step_id)?;
+    if step.status != crate::artifacts::StepStatus::Completed {
+        return None;
+    }
+    let artifact = step.artifact.as_ref()?;
+    let artifact_text = fs::read_to_string(run.task_dir.join(artifact))
+        .unwrap_or_else(|error| format!("Could not read result artifact '{}': {error}", artifact));
+    Some(CompletionResultDialog {
+        task_id: run.metadata.id,
+        step_id: completion_step_id.to_owned(),
+        title: completion.title.to_owned(),
+        artifact: artifact_text,
+        body_scroll: 0,
+    })
+}
+
+fn anchored_or_centered_popup_rect(
+    area: Rect,
+    centered_popup: Rect,
+    anchor: Option<&DialogAnchor>,
+) -> Rect {
+    anchor
+        .and_then(|anchor| anchored_popup_rect(area, anchor.card_area, centered_popup))
+        .unwrap_or(centered_popup)
+}
+
+fn anchored_popup_rect(area: Rect, anchor: Rect, popup: Rect) -> Option<Rect> {
+    if area.width == 0
+        || area.height == 0
+        || popup.width == 0
+        || popup.height == 0
+        || popup.width > area.width
+        || popup.height > area.height
+        || anchor.width == 0
+        || anchor.height == 0
+    {
+        return None;
+    }
+
+    let area_right = rect_right(area);
+    let area_bottom = rect_bottom(area);
+    let anchor_right = rect_right(anchor);
+    let anchor_bottom = rect_bottom(anchor);
+    let center_y = anchor.y.saturating_add(anchor.height / 2);
+    let center_x = anchor.x.saturating_add(anchor.width / 2);
+
+    let mut candidates = Vec::with_capacity(4);
+    if area_right.saturating_sub(anchor_right) >= popup.width.saturating_add(ANCHORED_DIALOG_GAP) {
+        candidates.push(AnchoredPopupCandidate {
+            order: 0,
+            stacked: false,
+            rect: Rect {
+                x: anchor_right.saturating_add(ANCHORED_DIALOG_GAP),
+                y: clamp_popup_axis(
+                    center_y.saturating_sub(popup.height / 2),
+                    area.y,
+                    area_bottom.saturating_sub(popup.height),
+                ),
+                width: popup.width,
+                height: popup.height,
+            },
+        });
+    }
+    if anchor.x.saturating_sub(area.x) >= popup.width.saturating_add(ANCHORED_DIALOG_GAP) {
+        candidates.push(AnchoredPopupCandidate {
+            order: 1,
+            stacked: false,
+            rect: Rect {
+                x: anchor
+                    .x
+                    .saturating_sub(ANCHORED_DIALOG_GAP)
+                    .saturating_sub(popup.width),
+                y: clamp_popup_axis(
+                    center_y.saturating_sub(popup.height / 2),
+                    area.y,
+                    area_bottom.saturating_sub(popup.height),
+                ),
+                width: popup.width,
+                height: popup.height,
+            },
+        });
+    }
+    if area_bottom.saturating_sub(anchor_bottom) >= popup.height.saturating_add(ANCHORED_DIALOG_GAP)
+    {
+        candidates.push(AnchoredPopupCandidate {
+            order: 2,
+            stacked: true,
+            rect: Rect {
+                x: clamp_popup_axis(
+                    center_x.saturating_sub(popup.width / 2),
+                    area.x,
+                    area_right.saturating_sub(popup.width),
+                ),
+                y: anchor_bottom.saturating_add(ANCHORED_DIALOG_GAP),
+                width: popup.width,
+                height: popup.height,
+            },
+        });
+    }
+    if anchor.y.saturating_sub(area.y) >= popup.height.saturating_add(ANCHORED_DIALOG_GAP) {
+        candidates.push(AnchoredPopupCandidate {
+            order: 3,
+            stacked: true,
+            rect: Rect {
+                x: clamp_popup_axis(
+                    center_x.saturating_sub(popup.width / 2),
+                    area.x,
+                    area_right.saturating_sub(popup.width),
+                ),
+                y: anchor
+                    .y
+                    .saturating_sub(ANCHORED_DIALOG_GAP)
+                    .saturating_sub(popup.height),
+                width: popup.width,
+                height: popup.height,
+            },
+        });
+    }
+    candidates
+        .into_iter()
+        .min_by_key(|candidate| {
+            (
+                popup_vertical_center_distance(candidate.rect, area),
+                u8::from(!candidate.stacked),
+                popup_horizontal_center_distance(candidate.rect, area),
+                candidate.order,
+            )
+        })
+        .map(|candidate| candidate.rect)
+}
+
+fn dialog_connector_rects(anchor: Rect, popup: Rect) -> Vec<Rect> {
+    let anchor_right = rect_right(anchor);
+    let anchor_bottom = rect_bottom(anchor);
+    let popup_right = rect_right(popup);
+    let popup_bottom = rect_bottom(popup);
+    if popup.x >= anchor_right {
+        let width = popup.x.saturating_sub(anchor_right);
+        if width == 0 {
+            return Vec::new();
+        }
+        return vec![Rect {
+            x: anchor_right,
+            y: clamp_popup_axis(
+                anchor.y.saturating_add(anchor.height / 2),
+                popup.y,
+                popup_bottom.saturating_sub(1),
+            ),
+            width,
+            height: 1,
+        }];
+    }
+    if popup_right <= anchor.x {
+        let width = anchor.x.saturating_sub(popup_right);
+        if width == 0 {
+            return Vec::new();
+        }
+        return vec![Rect {
+            x: popup_right,
+            y: clamp_popup_axis(
+                anchor.y.saturating_add(anchor.height / 2),
+                popup.y,
+                popup_bottom.saturating_sub(1),
+            ),
+            width,
+            height: 1,
+        }];
+    }
+    if popup.y >= anchor_bottom {
+        let height = popup.y.saturating_sub(anchor_bottom);
+        if height == 0 {
+            return Vec::new();
+        }
+        return vec![Rect {
+            x: clamp_popup_axis(
+                anchor.x.saturating_add(anchor.width / 2),
+                popup.x,
+                popup_right.saturating_sub(1),
+            ),
+            y: anchor_bottom,
+            width: 1,
+            height,
+        }];
+    }
+    if popup_bottom <= anchor.y {
+        let height = anchor.y.saturating_sub(popup_bottom);
+        if height == 0 {
+            return Vec::new();
+        }
+        return vec![Rect {
+            x: clamp_popup_axis(
+                anchor.x.saturating_add(anchor.width / 2),
+                popup.x,
+                popup_right.saturating_sub(1),
+            ),
+            y: popup_bottom,
+            width: 1,
+            height,
+        }];
+    }
+    Vec::new()
+}
+
+fn render_dialog_connector(
+    frame: &mut Frame<'_>,
+    rects: &[Rect],
+    style: Style,
+    icon_mode: IconMode,
+) {
+    for rect in rects {
+        let symbol = if rect.width > rect.height {
+            if icon_mode == IconMode::Ascii {
+                "-"
+            } else {
+                "─"
+            }
+        } else {
+            if icon_mode == IconMode::Ascii {
+                "|"
+            } else {
+                "│"
+            }
+        };
+        let x_end = rect.x.saturating_add(rect.width);
+        let y_end = rect.y.saturating_add(rect.height);
+        for y in rect.y..y_end {
+            for x in rect.x..x_end {
+                let cell = &mut frame.buffer_mut()[(x, y)];
+                cell.set_symbol(symbol);
+                cell.set_style(style);
+            }
+        }
+    }
+}
+
+fn rect_right(rect: Rect) -> u16 {
+    rect.x.saturating_add(rect.width)
+}
+
+struct AnchoredPopupCandidate {
+    order: u8,
+    stacked: bool,
+    rect: Rect,
+}
+
+fn popup_vertical_center_distance(popup: Rect, area: Rect) -> u64 {
+    let popup_center_y = doubled_center(popup.y, popup.height);
+    let area_center_y = doubled_center(area.y, area.height);
+    popup_center_y.abs_diff(area_center_y)
+}
+
+fn popup_horizontal_center_distance(popup: Rect, area: Rect) -> u64 {
+    let popup_center_x = doubled_center(popup.x, popup.width);
+    let area_center_x = doubled_center(area.x, area.width);
+    popup_center_x.abs_diff(area_center_x)
+}
+
+fn doubled_center(origin: u16, length: u16) -> i64 {
+    i64::from(origin) * 2 + i64::from(length)
+}
+
+fn rect_bottom(rect: Rect) -> u16 {
+    rect.y.saturating_add(rect.height)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anchored_popup_rect_chooses_candidate_closest_to_screen_center() {
+        let area = Rect::new(0, 0, 100, 40);
+        let anchor = Rect::new(70, 15, 10, 4);
+        let popup = Rect::new(40, 17, 20, 6);
+
+        let actual = anchored_popup_rect(area, anchor, popup).expect("anchored popup");
+
+        assert_eq!(actual.x, 48);
+        assert_eq!(actual.y, 14);
+    }
+
+    #[test]
+    fn anchored_popup_rect_top_left_prefers_below_toward_vertical_center() {
+        let area = Rect::new(0, 0, 100, 40);
+        let anchor = Rect::new(5, 3, 10, 4);
+        let popup = Rect::new(40, 2, 20, 6);
+
+        let actual = anchored_popup_rect(area, anchor, popup).expect("anchored popup");
+
+        assert_eq!(actual.x, 0);
+        assert_eq!(actual.y, 9);
+    }
+
+    #[test]
+    fn anchored_popup_rect_top_right_prefers_below_toward_vertical_center() {
+        let area = Rect::new(0, 0, 100, 40);
+        let anchor = Rect::new(85, 3, 10, 4);
+        let popup = Rect::new(40, 2, 20, 6);
+
+        let actual = anchored_popup_rect(area, anchor, popup).expect("anchored popup");
+
+        assert_eq!(actual.x, 80);
+        assert_eq!(actual.y, 9);
+    }
+
+    #[test]
+    fn anchored_popup_rect_bottom_card_prefers_above_toward_vertical_center() {
+        let area = Rect::new(0, 0, 100, 40);
+        let anchor = Rect::new(45, 32, 10, 4);
+        let popup = Rect::new(40, 2, 20, 6);
+
+        let actual = anchored_popup_rect(area, anchor, popup).expect("anchored popup");
+
+        assert_eq!(actual.x, 40);
+        assert_eq!(actual.y, 24);
+    }
+
+    #[test]
+    fn anchored_popup_rect_uses_side_when_stacked_placement_does_not_fit() {
+        let area = Rect::new(0, 0, 100, 12);
+        let anchor = Rect::new(40, 3, 10, 4);
+        let popup = Rect::new(40, 2, 20, 5);
+
+        let actual = anchored_popup_rect(area, anchor, popup).expect("anchored popup");
+
+        assert_eq!(actual.x, 52);
+        assert_eq!(actual.y, 3);
+    }
+
+    #[test]
+    fn anchored_popup_rect_returns_none_when_no_adjacent_placement_fits() {
+        let area = Rect::new(0, 0, 50, 20);
+        let anchor = Rect::new(20, 8, 10, 4);
+        let popup = Rect::new(5, 2, 40, 15);
+
+        assert!(anchored_popup_rect(area, anchor, popup).is_none());
+    }
+
+    #[test]
+    fn dialog_wrap_prefers_word_boundaries() {
+        assert_eq!(
+            dialog_wrap_plain_lines("alpha beta gamma", 12),
+            vec!["alpha beta".to_owned(), "gamma".to_owned()]
+        );
+    }
+
+    #[test]
+    fn dialog_wrap_uses_separators_when_no_whitespace_fits() {
+        assert_eq!(
+            dialog_wrap_plain_lines("src/tui/shell/dialogs.rs", 10),
+            vec![
+                "src/tui/".to_owned(),
+                "shell/".to_owned(),
+                "dialogs.rs".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn dialog_wrap_hard_splits_only_overlong_tokens() {
+        assert_eq!(
+            dialog_wrap_plain_lines("supercalifragilistic", 6),
+            vec![
+                "superc".to_owned(),
+                "alifra".to_owned(),
+                "gilist".to_owned(),
+                "ic".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn dialog_wrap_preserves_continuation_indentation() {
+        assert_eq!(
+            dialog_wrap_plain_lines("- alpha beta gamma", 10),
+            vec![
+                "- alpha".to_owned(),
+                "  beta".to_owned(),
+                "  gamma".to_owned()
+            ]
+        );
+        assert_eq!(
+            dialog_wrap_plain_lines("  12. alpha beta gamma", 12),
+            vec![
+                "  12. alpha".to_owned(),
+                "      beta".to_owned(),
+                "      gamma".to_owned()
+            ]
+        );
+        assert_eq!(
+            dialog_wrap_plain_lines("    alpha beta gamma", 12),
+            vec![
+                "    alpha".to_owned(),
+                "    beta".to_owned(),
+                "    gamma".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn dialog_wrap_preserves_styled_spans() {
+        let palette = ThemePalette::default();
+        let accent_style = Style::default().fg(palette.accent);
+        let rows = dialog_wrap_styled_line(
+            Line::from(vec![
+                Span::styled("src/".to_owned(), palette.muted_style()),
+                Span::styled("module".to_owned(), accent_style),
+            ]),
+            4,
+        );
+
+        assert_eq!(
+            rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+            vec!["src/", "modu", "le"]
+        );
+        assert_eq!(rows[0].spans[0].style, palette.muted_style());
+        assert_eq!(rows[1].spans[0].style, accent_style);
+    }
+
+    #[test]
+    fn selectable_exact_wrapping_copy_ignores_generated_indent() {
+        let body =
+            SelectableDialogBody::from_exact_text(Text::from("- alpha beta gamma".to_owned()), 10);
+        assert_eq!(
+            body.rows
+                .iter()
+                .map(|row| row.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["- alpha", "  beta", "  gamma"]
+        );
+
+        let continuation_selection = DialogBodySelectionState {
+            target: DialogBodySelectionTarget::StepFailure {
+                task_id: Uuid::nil(),
+                step_id: "build".to_owned(),
+            },
+            anchor: DialogBodySelectionPosition { row: 1, column: 0 },
+            focus: DialogBodySelectionPosition {
+                row: 1,
+                column: body.rows[1].display_width,
+            },
+            dragging: false,
+            body_area: Rect::default(),
+            scroll: 0,
+            row_count: body.row_count(),
+        };
+        assert_eq!(
+            body.selected_text(continuation_selection.range())
+                .as_deref(),
+            Some("beta")
+        );
+
+        let (anchor, focus) = body.select_all_positions().expect("select all positions");
+        let all_selection = DialogBodySelectionState {
+            anchor,
+            focus,
+            ..continuation_selection
+        };
+        assert_eq!(
+            body.selected_text(all_selection.range()).as_deref(),
+            Some("- alpha beta gamma")
+        );
+    }
+
+    #[test]
+    fn selectable_markdown_rows_copy_source_lines_and_ignore_generated_blanks() {
+        let source = vec![
+            "# Heading".to_owned(),
+            String::new(),
+            "- first bullet wraps here".to_owned(),
+            "- second".to_owned(),
+        ];
+        let body = SelectableDialogBody::from_markdown_preview(
+            markdown_preview_text_with_source_map(
+                &source,
+                ThemePalette::default(),
+                MarkdownPreviewOptions::default(),
+            ),
+            12,
+        );
+
+        assert!(body.rows.iter().any(|row| {
+            row.text.is_empty() && matches!(row.source, SelectableBodyRowSource::Markdown(None))
+        }));
+
+        let heading_row = body
+            .rows
+            .iter()
+            .position(|row| row.text.contains("Heading"))
+            .expect("heading row");
+        let heading_selection = DialogBodySelectionState {
+            target: DialogBodySelectionTarget::Approval {
+                task_id: Uuid::nil(),
+                step_id: "plan".to_owned(),
+            },
+            anchor: DialogBodySelectionPosition {
+                row: heading_row,
+                column: 0,
+            },
+            focus: DialogBodySelectionPosition {
+                row: heading_row,
+                column: body.rows[heading_row].display_width,
+            },
+            dragging: false,
+            body_area: Rect::default(),
+            scroll: 0,
+            row_count: body.row_count(),
+        };
+        assert_eq!(
+            body.selected_text(heading_selection.range()).as_deref(),
+            Some("# Heading")
+        );
+
+        let wrapped_bullet_row = body
+            .rows
+            .iter()
+            .position(|row| row.text.contains("wraps"))
+            .expect("wrapped bullet row");
+        let wrapped_selection = DialogBodySelectionState {
+            focus: DialogBodySelectionPosition {
+                row: wrapped_bullet_row,
+                column: body.rows[wrapped_bullet_row].display_width,
+            },
+            anchor: DialogBodySelectionPosition {
+                row: wrapped_bullet_row,
+                column: 0,
+            },
+            ..heading_selection
+        };
+        assert_eq!(
+            body.selected_text(wrapped_selection.range()).as_deref(),
+            Some("- first bullet wraps here")
+        );
+    }
+
+    #[test]
+    fn implementation_validation_summary_splits_sentence_like_paragraphs() {
+        let actual = implementation_validation_summary_lines(
+            "  cargo fmt passed. cargo test passed! Review queued? Done  ",
+        );
+
+        assert_eq!(
+            actual.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                "cargo fmt passed.",
+                "cargo test passed!",
+                "Review queued?",
+                "Done"
+            ]
+        );
+    }
+
+    #[test]
+    fn implementation_validation_summary_splits_semicolon_checks() {
+        let actual = implementation_validation_summary_lines(
+            "cargo fmt --check passed; cargo clippy passed; cargo test passed",
+        );
+
+        assert_eq!(
+            actual.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                "cargo fmt --check passed;",
+                "cargo clippy passed;",
+                "cargo test passed"
+            ]
+        );
+    }
+
+    #[test]
+    fn implementation_validation_summary_preserves_explicit_newlines() {
+        let actual = implementation_validation_summary_lines(
+            "cargo fmt passed. cargo clippy passed.\n\ncargo test passed; doc tests passed",
+        );
+
+        assert_eq!(
+            actual.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                "cargo fmt passed.",
+                "cargo clippy passed.",
+                "",
+                "cargo test passed;",
+                "doc tests passed"
+            ]
+        );
+    }
+
+    #[test]
+    fn implementation_checkpoint_body_uses_muted_fallback_for_empty_summary() {
+        let palette = ThemePalette::default();
+        let result = ImplementationResult {
+            summary: " ".to_owned(),
+            validation_summary: "not run".to_owned(),
+            changed_files: Vec::new(),
+            file_line_stats: None,
+            patch_artifact: None,
+        };
+
+        let text = implementation_checkpoint_body_text(&result, palette);
+        let fallback = text
+            .lines
+            .iter()
+            .find(|line| line_plain_text(line) == "No summary reported.")
+            .expect("fallback line");
+
+        assert_eq!(fallback.spans[0].style, palette.muted_style());
+    }
+}
+
+fn clamp_popup_axis(value: u16, min: u16, max: u16) -> u16 {
+    if min > max {
+        return min;
+    }
+    value.clamp(min, max)
+}
+
+pub(in crate::tui) fn render_user_question_dialog(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    question: &UserQuestionDialog,
+    options: UserQuestionDialogRenderOptions<'_>,
+) -> UserQuestionDialogHits {
+    let UserQuestionDialogRenderOptions {
+        feedback,
+        mut state,
+        selection,
+        has_active_tasks,
+        palette,
+        icon_mode,
+        anchor,
+        focused_approval_button,
+    } = options;
+    if matches!(
+        question.presentation,
+        UserQuestionPresentation::Checkpoint { .. }
+            | UserQuestionPresentation::PlanApproval { .. }
+            | UserQuestionPresentation::ReviewApproval { .. }
+            | UserQuestionPresentation::Failure { .. }
+            | UserQuestionPresentation::GitConflictResolution { .. }
+    ) {
+        let approval = render_approval_dialog(
+            frame,
+            area,
+            question,
+            ApprovalDialogRenderOptions {
+                feedback,
+                state: state.as_deref_mut(),
+                selection,
+                has_active_tasks,
+                palette,
+                icon_mode,
+                anchor,
+                focused_button: focused_approval_button,
+            },
+        );
+        return UserQuestionDialogHits {
+            approval_buttons: approval.approval_buttons,
+            approval_body: approval.approval_body,
+            option_hits: Vec::new(),
+            cursor_target: approval.cursor_target,
+        };
+    }
+
+    let question_text = codex_question_title_and_body(question.question_kind, &question.question);
+    let question_body = question_text
+        .map(|(_, body)| body)
+        .unwrap_or(question.question.as_str());
+    let centered_popup =
+        ordinary_question_popup_rect(area, question, question_body, state.as_deref(), icon_mode);
+    let popup = anchored_or_centered_popup_rect(area, centered_popup, anchor.as_ref());
+    render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
+    frame.render_widget(Clear, popup);
+    let title_text = question_text.map(|(title, _)| title).unwrap_or_else(|| {
+        user_question_presentation_label(&question.presentation, has_active_tasks)
+    });
+    let title = Line::from(Span::styled(
+        title_text,
+        Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD),
+    ));
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .border_style(palette.border_style()),
+        popup,
+    );
+
+    let inner = inset_rect(inner_panel_rect(popup), 2, 1);
+    if inner.width == 0 || inner.height == 0 {
+        return UserQuestionDialogHits::default();
+    }
+
+    let question_lines = dialog_wrap_plain_lines(question_body, inner.width as usize)
+        .into_iter()
+        .map(Line::from)
+        .collect::<Vec<_>>();
+    let question_height = (question_lines.len().min(3) as u16)
+        .max(1)
+        .min(inner.height);
+    let question_area = Rect {
+        x: inner.x,
+        y: inner.y,
+        width: inner.width,
+        height: question_height,
+    };
+    frame.render_widget(
+        Paragraph::new(question_lines).style(
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        question_area,
+    );
+
+    let mut option_hits = Vec::new();
+    let mut y = question_area
+        .y
+        .saturating_add(question_area.height)
+        .saturating_add(1);
+    let content_bottom = inner.y.saturating_add(inner.height);
+    let mut cursor_target = None;
+    if question.options.is_empty() {
+        if y < content_bottom {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "Waiting for user input.",
+                    palette.muted_style(),
+                ))),
+                Rect {
+                    x: inner.x,
+                    y,
+                    width: inner.width,
+                    height: 1,
+                },
+            );
+        }
+    } else {
+        let option_layout = question_option_layout(&question.options, inner.width, icon_mode);
+        let selected = state
+            .as_deref()
+            .map(|state| state.selected_option)
+            .unwrap_or(0)
+            .min(question.options.len().saturating_sub(1));
+        for (index, option) in question.options.iter().take(9).enumerate() {
+            let selected_row = index == selected;
+            let row_lines = question_option_lines(
+                index,
+                option,
+                selected_row,
+                palette,
+                inner.width,
+                option_layout,
+            );
+            let row_height = row_lines.len() as u16;
+            if y.saturating_add(row_height) > content_bottom {
+                break;
+            }
+            let row_area = Rect {
+                x: inner.x,
+                y,
+                width: inner.width,
+                height: row_height,
+            };
+            frame.render_widget(
+                Paragraph::new(row_lines)
+                    .style(palette.text_style())
+                    .wrap(Wrap { trim: false }),
+                row_area,
+            );
+            option_hits.push(UserQuestionOptionHit {
+                key: question.key.clone(),
+                task_id: question.task_id,
+                step_id: question.step_id.clone(),
+                option_index: index,
+                area: row_area,
+            });
+            y = y.saturating_add(row_height);
+        }
+
+        if let Some(state) = state.as_deref()
+            && state.editing_notes
+            && y.saturating_add(2 + DIALOG_TEXT_BOX_ROWS) <= content_bottom
+        {
+            y = y.saturating_add(1);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "Details (optional)",
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ))),
+                Rect {
+                    x: inner.x,
+                    y,
+                    width: inner.width,
+                    height: 1,
+                },
+            );
+            y = y.saturating_add(1);
+            cursor_target = render_dialog_text_box(
+                frame,
+                Rect {
+                    x: inner.x,
+                    y,
+                    width: inner.width,
+                    height: DIALOG_TEXT_BOX_ROWS,
+                },
+                &state.notes,
+                Some("Add details or press Enter to submit without them."),
+                palette,
+            );
+        }
+    }
+    UserQuestionDialogHits {
+        approval_buttons: Vec::new(),
+        approval_body: None,
+        option_hits,
+        cursor_target,
+    }
+}
+
+pub(in crate::tui) struct UserQuestionDialogRenderOptions<'a> {
+    pub(in crate::tui) feedback: Option<&'a DialogTextEditState>,
+    pub(in crate::tui) state: Option<&'a mut UserQuestionUiState>,
+    pub(in crate::tui) selection: Option<&'a DialogBodySelectionState>,
+    pub(in crate::tui) has_active_tasks: bool,
+    pub(in crate::tui) palette: ThemePalette,
+    pub(in crate::tui) icon_mode: IconMode,
+    pub(in crate::tui) anchor: Option<DialogAnchor>,
+    pub(in crate::tui) focused_approval_button: Option<ApprovalButton>,
+}
+
+fn ordinary_question_popup_rect(
+    area: Rect,
+    question: &UserQuestionDialog,
+    question_body: &str,
+    state: Option<&UserQuestionUiState>,
+    icon_mode: IconMode,
+) -> Rect {
+    let width = area.width.saturating_sub(4).clamp(
+        USER_QUESTION_DIALOG_MIN_WIDTH,
+        USER_QUESTION_DIALOG_MAX_WIDTH,
+    );
+    let content_width = width.saturating_sub(6).max(1);
+    let question_height =
+        (wrapped_message_line_count(question_body, content_width as usize).min(3) as u16).max(1);
+    let option_layout = question_option_layout(&question.options, content_width, icon_mode);
+    let option_height = question
+        .options
+        .iter()
+        .take(9)
+        .enumerate()
+        .map(|(index, option)| {
+            question_option_line_count(index, option, content_width, option_layout)
+        })
+        .sum::<u16>();
+    let notes_height = if state.is_some_and(|state| state.editing_notes) {
+        2 + DIALOG_TEXT_BOX_ROWS
+    } else {
+        0
+    };
+    let desired_height = question_height
+        .saturating_add(option_height)
+        .saturating_add(notes_height)
+        .saturating_add(6);
+    let height = desired_height.min(area.height.saturating_sub(2)).max(8);
+    centered_rect(width, height, area)
+}
+
+pub(in crate::tui) fn render_dialog_text_box(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    edit: &DialogTextEditState,
+    placeholder: Option<&str>,
+    palette: ThemePalette,
+) -> Option<Position> {
+    if area.width == 0 || area.height == 0 {
+        return None;
+    }
+    let prefix_width = COMPOSER_PROMPT_PREFIX_WIDTH as u16;
+    let text_width = area.width.saturating_sub(prefix_width).max(1) as usize;
+    let viewport = dialog_text_viewport_at(&edit.text, text_width, edit.cursor);
+    let box_style = Style::default().bg(palette.composer_bg);
+    let text_style = palette.composer_style();
+    let hint_style = palette.composer_hint_style();
+    for row_index in 0..DIALOG_TEXT_BOX_ROWS.min(area.height) {
+        let viewport_row = row_index as usize;
+        let mut spans = Vec::new();
+        if viewport_row == viewport.marker_row {
+            spans.push(Span::styled(" ", box_style));
+            spans.push(Span::styled("> ", palette.composer_accent_style()));
+        } else {
+            spans.push(Span::styled(
+                " ".repeat(COMPOSER_PROMPT_PREFIX_WIDTH),
+                box_style,
+            ));
+        }
+        if edit.text.is_empty()
+            && let Some(placeholder) = placeholder
+            && viewport_row == viewport.cursor_row
+        {
+            spans.push(Span::styled(placeholder.to_owned(), hint_style));
+        } else {
+            spans.push(Span::styled(
+                viewport.rows[viewport_row].clone(),
+                text_style,
+            ));
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(box_style),
+            Rect {
+                x: area.x,
+                y: area.y.saturating_add(row_index),
+                width: area.width,
+                height: 1,
+            },
+        );
+    }
+    if composer_caret_visible(edit.caret_epoch, Instant::now())
+        && viewport.cursor_row < usize::from(area.height.min(DIALOG_TEXT_BOX_ROWS))
+    {
+        let x = area
+            .x
+            .saturating_add(prefix_width)
+            .saturating_add(viewport.cursor_col as u16)
+            .min(area.x.saturating_add(area.width.saturating_sub(1)));
+        let y = area.y.saturating_add(viewport.cursor_row as u16);
+        return Some(Position::new(x, y));
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum DialogTextEditKeyAction {
+    Submit,
+    Edited,
+    Ignored,
+}
+
+pub(in crate::tui) fn handle_dialog_text_edit_key(
+    edit: &mut DialogTextEditState,
+    key: KeyEvent,
+) -> DialogTextEditKeyAction {
+    match key.code {
+        KeyCode::Enter if key.modifiers == KeyModifiers::SHIFT => {
+            edit.insert_newline_at_cursor();
+            DialogTextEditKeyAction::Edited
+        }
+        KeyCode::Enter if key.modifiers.is_empty() => DialogTextEditKeyAction::Submit,
+        KeyCode::Backspace => {
+            edit.backspace_at_cursor();
+            DialogTextEditKeyAction::Edited
+        }
+        KeyCode::Left => {
+            edit.move_cursor_left();
+            DialogTextEditKeyAction::Edited
+        }
+        KeyCode::Right => {
+            edit.move_cursor_right();
+            DialogTextEditKeyAction::Edited
+        }
+        KeyCode::Home => {
+            edit.move_cursor_home();
+            DialogTextEditKeyAction::Edited
+        }
+        KeyCode::End => {
+            edit.move_cursor_end();
+            DialogTextEditKeyAction::Edited
+        }
+        KeyCode::Char(ch) if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT => {
+            edit.insert_char_at_cursor(ch);
+            DialogTextEditKeyAction::Edited
+        }
+        _ => DialogTextEditKeyAction::Ignored,
+    }
+}
+
+pub(in crate::tui) fn handle_dialog_text_edit_paste(edit: &mut DialogTextEditState, text: &str) {
+    let text = normalize_multiline_paste(text);
+    edit.insert_str_at_cursor(&text);
+}
+
+fn question_option_marker(index: usize) -> String {
+    format!("{}.", index + 1)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct QuestionOptionLayout {
+    description_column: usize,
+    description_width: usize,
+    recommended_marker: Option<&'static str>,
+    recommended_marker_prefix_width: usize,
+}
+
+fn question_option_layout(
+    options: &[UserQuestionOption],
+    width: u16,
+    icon_mode: IconMode,
+) -> QuestionOptionLayout {
+    let width = usize::from(width);
+    let recommended_marker = options
+        .iter()
+        .take(9)
+        .any(user_question_option_is_recommended)
+        .then(|| question_option_recommended_marker(icon_mode));
+    let recommended_marker_prefix_width = recommended_marker
+        .map(|marker| UnicodeWidthStr::width(marker) + 1)
+        .unwrap_or(0);
+    let widest_prefix = options
+        .iter()
+        .take(9)
+        .enumerate()
+        .filter_map(|(index, option)| {
+            let description = sanitized_user_question_description(&option.description);
+            if description.is_empty() {
+                return None;
+            }
+            let label = sanitized_user_question_label(&option.label);
+            Some(question_option_prefix_width(
+                index,
+                &label,
+                recommended_marker_prefix_width,
+            ))
+        })
+        .max()
+        .unwrap_or(0);
+    let minimum_description_width = width.saturating_div(3).clamp(8, 24).min(width);
+    let description_column = widest_prefix.min(width.saturating_sub(minimum_description_width));
+    QuestionOptionLayout {
+        description_column,
+        description_width: width.saturating_sub(description_column),
+        recommended_marker,
+        recommended_marker_prefix_width,
+    }
+}
+
+fn question_option_line_count(
+    _index: usize,
+    option: &UserQuestionOption,
+    _width: u16,
+    layout: QuestionOptionLayout,
+) -> u16 {
+    let description = sanitized_user_question_description(&option.description);
+    if description.is_empty() {
+        1
+    } else {
+        question_option_description_lines(&description, layout).len() as u16
+    }
+}
+
+fn question_option_lines(
+    index: usize,
+    option: &UserQuestionOption,
+    selected: bool,
+    palette: ThemePalette,
+    _width: u16,
+    layout: QuestionOptionLayout,
+) -> Vec<Line<'static>> {
+    let selected_style = question_option_selected_style(palette);
+    let marker_style = if selected {
+        selected_style
+    } else {
+        Style::default()
+            .fg(palette.warning)
+            .add_modifier(Modifier::BOLD)
+    };
+    let label_style = if selected {
+        selected_style
+    } else {
+        Style::default().fg(palette.warning)
+    };
+    let description_style = if selected {
+        selected_style
+    } else {
+        palette.text_style()
+    };
+    let label = sanitized_user_question_label(&option.label);
+    let description = sanitized_user_question_description(&option.description);
+    let mut spans = vec![
+        Span::styled(if selected { "> " } else { "  " }, marker_style),
+        Span::styled(question_option_marker(index), marker_style),
+        Span::styled(" ", label_style),
+    ];
+    if let Some(recommended_marker) = layout.recommended_marker {
+        if user_question_option_is_recommended(option) {
+            let recommended_marker_style = if selected {
+                selected_style
+            } else {
+                Style::default().fg(palette.accent)
+            };
+            spans.push(Span::styled(
+                recommended_marker.to_owned(),
+                recommended_marker_style,
+            ));
+        } else {
+            spans.push(Span::styled(
+                " ".repeat(UnicodeWidthStr::width(recommended_marker)),
+                label_style,
+            ));
+        }
+        spans.push(Span::styled(" ", label_style));
+    }
+    if !description.is_empty() {
+        let marker_width =
+            question_option_marker_prefix_width(index, layout.recommended_marker_prefix_width);
+        let label_width = layout
+            .description_column
+            .saturating_sub(marker_width)
+            .saturating_sub(2);
+        let label = truncate_display_width(&label, label_width);
+        spans.push(Span::styled(label, label_style));
+        spans.push(Span::styled(": ", label_style));
+        let used = usize::from(spans_width(&spans));
+        if layout.description_column > used {
+            spans.push(Span::styled(
+                " ".repeat(layout.description_column - used),
+                label_style,
+            ));
+        }
+        let description_lines = question_option_description_lines(&description, layout);
+        if let Some(first) = description_lines.first() {
+            spans.push(Span::styled(first.clone(), description_style));
+        }
+        let mut lines = vec![Line::from(spans)];
+        for line in description_lines.iter().skip(1) {
+            lines.push(Line::from(vec![
+                Span::styled(" ".repeat(layout.description_column), description_style),
+                Span::styled(line.clone(), description_style),
+            ]));
+        }
+        lines
+    } else {
+        spans.push(Span::styled(label, label_style));
+        vec![Line::from(spans)]
+    }
+}
+
+fn question_option_selected_style(palette: ThemePalette) -> Style {
+    Style::default()
+        .fg(palette.selection_bg)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn question_option_description_lines(
+    description: &str,
+    layout: QuestionOptionLayout,
+) -> Vec<String> {
+    wrap_display_lines(description, layout.description_width.max(1), 3)
+}
+
+fn question_option_prefix_width(
+    index: usize,
+    label: &str,
+    recommended_marker_prefix_width: usize,
+) -> usize {
+    question_option_marker_prefix_width(index, recommended_marker_prefix_width)
+        + UnicodeWidthStr::width(label)
+        + 2
+}
+
+fn question_option_marker_prefix_width(
+    index: usize,
+    recommended_marker_prefix_width: usize,
+) -> usize {
+    2 + UnicodeWidthStr::width(question_option_marker(index).as_str())
+        + 1
+        + recommended_marker_prefix_width
+}
+
+fn question_option_recommended_marker(icon_mode: IconMode) -> &'static str {
+    match icon_mode {
+        IconMode::Ascii => "*",
+        IconMode::Unicode | IconMode::Nerd => "★",
+    }
+}
+
+fn wrap_display_lines(text: &str, width: usize, max_lines: usize) -> Vec<String> {
+    if text.trim().is_empty() || max_lines == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut remaining = text.trim().to_owned();
+    while !remaining.is_empty() && lines.len() < max_lines {
+        if UnicodeWidthStr::width(remaining.as_str()) <= width {
+            lines.push(remaining);
+            break;
+        }
+        if lines.len() + 1 == max_lines {
+            lines.push(truncate_display_width(&remaining, width));
+            break;
+        }
+        let (line, rest) = take_display_prefix(&remaining, width);
+        lines.push(line);
+        remaining = rest.trim_start().to_owned();
+    }
+    lines
+}
+
+fn take_display_prefix(text: &str, max_width: usize) -> (String, String) {
+    if max_width == 0 {
+        return (String::new(), text.to_owned());
+    }
+    let chars = dialog_wrap_chars(Line::from(text.to_owned()));
+    if chars.is_empty() {
+        return (String::new(), String::new());
+    }
+    let line_break = dialog_wrap_next_break(&chars, 0, max_width);
+    let row_end = line_break.row_end.min(chars.len());
+    let next_start = line_break.next_start.min(chars.len());
+    let split_at = byte_index_for_char_column(text, row_end);
+    let rest_at = byte_index_for_char_column(text, next_start);
+    (
+        text[..split_at].trim_end().to_owned(),
+        text[rest_at..].to_owned(),
+    )
+}
+
+fn render_dialog_backdrop(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    popup: Rect,
+    palette: ThemePalette,
+    icon_mode: IconMode,
+    anchor: Option<&DialogAnchor>,
+) {
+    let mut exclusions = vec![popup];
+    let connector_rects = anchor
+        .map(|anchor| dialog_connector_rects(anchor.card_area, popup))
+        .unwrap_or_default();
+    if let Some(anchor) = anchor {
+        exclusions.push(anchor.card_area);
+    }
+    exclusions.extend(connector_rects.iter().copied());
+    render_modal_backdrop(frame, area, &exclusions, palette);
+    if let Some(anchor) = anchor {
+        render_dialog_connector(frame, &connector_rects, anchor.connector_style, icon_mode);
+    }
+}
+
+fn render_modal_backdrop(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    exclusions: &[Rect],
+    palette: ThemePalette,
+) {
+    let x_end = area.x.saturating_add(area.width);
+    let y_end = area.y.saturating_add(area.height);
+    let buffer = frame.buffer_mut();
+    for y in area.y..y_end {
+        for x in area.x..x_end {
+            if exclusions.iter().any(|rect| point_in_rect(x, y, *rect)) {
+                continue;
+            }
+            let cell = &mut buffer[(x, y)];
+            cell.fg = palette.muted;
+            cell.modifier.insert(Modifier::DIM);
+        }
+    }
+}
+
+fn live_user_question_dialog_for(app: &TuiApp, task_key: TaskKey) -> Option<UserQuestionDialog> {
+    let active = app.active_tasks.get(&task_key)?;
+    let task_id = active.task_id?;
+    let question = active.pending_live_question.as_ref()?;
+    if app
+        .dismissed_user_questions
+        .contains(&UserQuestionKey::question(
+            task_id,
+            question.step_id.clone(),
+        ))
+    {
+        return None;
+    }
+    Some(UserQuestionDialog {
+        key: UserQuestionKey::question(task_id, question.step_id.clone()),
+        task_id,
+        step_id: question.step_id.clone(),
+        question: question.question.clone(),
+        presentation: UserQuestionPresentation::Question,
+        options: question.options.clone(),
+        checkpoint_body: None,
+        live_task_key: Some(task_key),
+        question_kind: Some(question.kind),
+    })
+}
+
+fn live_user_question_dialog_for_key(
+    app: &TuiApp,
+    key: &UserQuestionKey,
+) -> Option<UserQuestionDialog> {
+    app.active_tasks
+        .keys()
+        .copied()
+        .filter_map(|task_key| live_user_question_dialog_for(app, task_key))
+        .find(|dialog| dialog.key == *key)
+}
+
+fn persisted_waiting_question_presentation(
+    run: &RecentTask,
+    step_id: &str,
+) -> Option<UserQuestionPresentation> {
+    let question_path = run
+        .metadata
+        .step(step_id)?
+        .pending_question
+        .as_deref()
+        .map(|path| run.task_dir.join(path))?;
+    let value: serde_json::Value = match read_json(question_path) {
+        Ok(value) => value,
+        Err(_) => return None,
+    };
+    Some(question_presentation_from_value(&value))
+}
+
+fn persisted_waiting_question_value(run: &RecentTask, step_id: &str) -> Option<serde_json::Value> {
+    let question_path = run
+        .metadata
+        .step(step_id)?
+        .pending_question
+        .as_deref()
+        .map(|path| run.task_dir.join(path))?;
+    read_json(question_path).ok()
+}
+
+fn question_presentation_from_value(value: &serde_json::Value) -> UserQuestionPresentation {
+    value
+        .get("presentation")
+        .cloned()
+        .map(serde_json::from_value::<UserQuestionPresentation>)
+        .transpose()
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn queued_question_output_schema_title(value: &serde_json::Value) -> Option<&str> {
+    value
+        .get("output_schema")
+        .and_then(|schema| schema.get("title"))
+        .and_then(serde_json::Value::as_str)
+}
+
+fn actionable_blocked_checkpoint_presentation(
+    app: &TuiApp,
+    run: &RecentTask,
+) -> Option<(String, UserQuestionPresentation)> {
+    match app.actionable_blocked_task_recovery_in_memory(run)? {
+        ActionableBlockedTaskRecovery::Checkpoint {
+            step_id,
+            presentation,
+        } => Some((step_id, presentation)),
+        ActionableBlockedTaskRecovery::Dependency
+        | ActionableBlockedTaskRecovery::PreExecution
+        | ActionableBlockedTaskRecovery::GitConflictRecovery { .. }
+        | ActionableBlockedTaskRecovery::StaleHeadReplay { .. }
+        | ActionableBlockedTaskRecovery::LifecycleRefreshReplayFailure { .. }
+        | ActionableBlockedTaskRecovery::LiveAnswerChannelClosed { .. }
+        | ActionableBlockedTaskRecovery::PatchCaptureCleanup { .. } => None,
+    }
+}
+
+fn actionable_blocked_checkpoint_presentation_for_step(
+    app: &TuiApp,
+    run: &RecentTask,
+    step_id: &str,
+) -> Option<UserQuestionPresentation> {
+    let (blocked_step, presentation) = actionable_blocked_checkpoint_presentation(app, run)?;
+    (blocked_step == step_id).then_some(presentation)
+}
+
+fn blocked_checkpoint_question(
+    run: &RecentTask,
+    step_id: &str,
+    presentation: &UserQuestionPresentation,
+) -> String {
+    let block_reason = run
+        .metadata
+        .step(step_id)
+        .and_then(|step| step.error.as_deref())
+        .unwrap_or("This task is blocked.");
+    match presentation {
+        UserQuestionPresentation::PlanApproval { .. } => {
+            "Plan approval was stopped. Continue to accept the plan, retry it, or keep the task blocked."
+                .to_owned()
+        }
+        UserQuestionPresentation::ReviewApproval { .. } => {
+            "Review blocked the workflow. Continue to accept it, retry/rework, or keep the task blocked."
+                .to_owned()
+        }
+        UserQuestionPresentation::Checkpoint { .. } => {
+            "Checkpoint was stopped. Continue to accept the artifact, retry it, or keep the task blocked."
+                .to_owned()
+        }
+        UserQuestionPresentation::Failure { .. } => format!(
+            "Step failed: {block_reason}\nContinue to skip it, retry it, or keep the task blocked."
+        ),
+        UserQuestionPresentation::GitConflictResolution { .. } => {
+            "Conflict resolution was stopped. Continue to accept it or keep the task blocked."
+                .to_owned()
+        }
+        UserQuestionPresentation::Question => "This task is blocked.".to_owned(),
+    }
+}
+
+fn checkpoint_artifact_path(run: &RecentTask, step_id: &str) -> Utf8PathBuf {
+    run.metadata
+        .step(step_id)
+        .and_then(|step| step.artifact.as_deref())
+        .filter(|artifact| !artifact.trim().is_empty())
+        .map(|artifact| run.task_dir.join(artifact))
+        .unwrap_or_else(|| run.task_dir.join("missing-execution-artifact"))
+}
+
+fn checkpoint_artifact_text(path: &Utf8Path) -> Option<String> {
+    let is_json = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
+    if is_json {
+        return read_json::<serde_json::Value>(path)
+            .ok()
+            .and_then(|value| serde_json::to_string_pretty(&value).ok());
+    }
+    fs::read_to_string(path).ok()
+}
+
+fn failure_checkpoint_body_text(run: &RecentTask, step_id: &str, question: &str) -> String {
+    let mut body = format!("Step: {step_id}\n");
+    if let Some(error) = run
+        .metadata
+        .step(step_id)
+        .and_then(|step| step.error.as_deref())
+        .map(str::trim)
+        .filter(|error| !error.is_empty())
+    {
+        body.push_str("\nError:\n");
+        body.push_str(error);
+        body.push('\n');
+    }
+    if !question.trim().is_empty() {
+        body.push_str("\nAction:\n");
+        body.push_str(question.trim());
+        body.push('\n');
+    }
+    for (label, file_name) in [("Stdout", "stdout.log"), ("Stderr", "stderr.log")] {
+        let Some(path) = run
+            .metadata
+            .latest_step_execution(step_id)
+            .map(|execution| run.task_dir.join(&execution.execution_dir).join(file_name))
+        else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        body.push('\n');
+        body.push_str(label);
+        body.push_str(":\n");
+        body.push_str(text);
+        body.push('\n');
+    }
+    body
+}
+
+fn user_question_key(question: &UserQuestionDialog) -> UserQuestionKey {
+    question.key.clone()
+}
+
+pub(in crate::tui) fn user_question_presentation_label(
+    presentation: &UserQuestionPresentation,
+    has_active_tasks: bool,
+) -> &'static str {
+    match presentation {
+        UserQuestionPresentation::Question => "Question",
+        UserQuestionPresentation::Checkpoint { .. } => "Workflow Checkpoint",
+        UserQuestionPresentation::PlanApproval { .. } if has_active_tasks => "Plan",
+        UserQuestionPresentation::PlanApproval { .. } => "Plan Checkpoint",
+        UserQuestionPresentation::ReviewApproval { .. } => "Review Checkpoint",
+        UserQuestionPresentation::Failure { .. } => "Step Failure",
+        UserQuestionPresentation::GitConflictResolution { .. } => "Conflict Resolution",
+    }
+}
+
+fn modal_notice_kind_for_question(question: &UserQuestionDialog) -> ModalDialogNoticeKind {
+    match question.presentation {
+        UserQuestionPresentation::Question
+            if question.question_kind != Some(HarnessQuestionKind::CodexAppServerApproval) =>
+        {
+            ModalDialogNoticeKind::Question
+        }
+        _ => ModalDialogNoticeKind::Approval,
+    }
+}
+
+fn modal_dialog_reveal_target_for_question(
+    question: &UserQuestionDialog,
+) -> ModalDialogRevealTarget {
+    question
+        .key
+        .codex_session_identity()
+        .map(|(tab_id, _)| ModalDialogRevealTarget::CodexSession(tab_id))
+        .unwrap_or(ModalDialogRevealTarget::Dashboard)
+}
+
+fn approval_presentation_supports_retry(presentation: &UserQuestionPresentation) -> bool {
+    !matches!(
+        presentation,
+        UserQuestionPresentation::GitConflictResolution { .. }
+    )
+}
+
+fn approval_question_supports_view_diffs(question: &UserQuestionDialog) -> bool {
+    matches!(
+        (&question.presentation, question.checkpoint_body.as_ref()),
+        (
+            UserQuestionPresentation::Checkpoint { .. },
+            Some(CheckpointBody::Implementation(result))
+        ) if !implementation_changed_files(result).is_empty()
+    )
+}
+
+fn implementation_changed_files(result: &ImplementationResult) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut paths = Vec::new();
+    for path in &result.changed_files {
+        let path = path.trim();
+        if path.is_empty() || !seen.insert(path.to_owned()) {
+            continue;
+        }
+        paths.push(path.to_owned());
+    }
+    paths
+}
+
+fn blocking_review(question: &UserQuestionDialog) -> Option<&ReviewResult> {
+    match (&question.presentation, question.checkpoint_body.as_ref()) {
+        (UserQuestionPresentation::ReviewApproval { .. }, Some(CheckpointBody::Review(review)))
+            if review.verdict == ReviewVerdict::Block
+                && review.findings.iter().any(|finding| finding.blocking) =>
+        {
+            Some(review)
+        }
+        _ => None,
+    }
+}
+
+fn blocking_review_override_confirmation(question: &UserQuestionDialog) -> Option<String> {
+    let review = blocking_review(question)?;
+    let blockers = review
+        .findings
+        .iter()
+        .filter(|finding| finding.blocking)
+        .enumerate()
+        .map(|(index, finding)| {
+            let location = finding
+                .location
+                .as_ref()
+                .map(|location| format!(" at {location}"))
+                .unwrap_or_default();
+            format!(
+                "{}. [{} / {}] {}{}",
+                index + 1,
+                finding.severity,
+                finding.category,
+                finding.issue.trim(),
+                location
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(format!(
+        "Override every unresolved blocking review finding and continue? This warning will be persisted for queue delivery.\n\n{blockers}"
+    ))
+}
+
+fn approval_button_label(question: &UserQuestionDialog, button: ApprovalButton) -> &'static str {
+    match button {
+        ApprovalButton::Continue if blocking_review(question).is_some() => {
+            APPROVAL_OVERRIDE_CONTINUE_LABEL
+        }
+        ApprovalButton::Continue => APPROVAL_CONTINUE_LABEL,
+        ApprovalButton::ViewDiffs => APPROVAL_VIEW_DIFFS_LABEL,
+        ApprovalButton::Retry => APPROVAL_RETRY_LABEL,
+        ApprovalButton::Block => APPROVAL_BLOCK_LABEL,
+    }
+}
+
+fn approval_question_display_text(question: &str) -> std::borrow::Cow<'_, str> {
+    if !question.contains("block the workflow") && !question.contains("block the task") {
+        return std::borrow::Cow::Borrowed(question);
+    }
+    std::borrow::Cow::Owned(
+        question
+            .replace("block the workflow", "stop the workflow")
+            .replace("block the task", "stop the task"),
+    )
+}
+
+fn approval_button_base_style(button: ApprovalButton, palette: ThemePalette) -> Style {
+    match button {
+        ApprovalButton::Continue => primary_dialog_button_style(palette),
+        ApprovalButton::ViewDiffs => Style::default().fg(palette.accent),
+        ApprovalButton::Retry => Style::default().fg(palette.warning),
+        ApprovalButton::Block => Style::default().fg(palette.error),
+    }
+}
+
+fn approval_button_row_width(question: &UserQuestionDialog, buttons: &[ApprovalButton]) -> u16 {
+    let labels = buttons
+        .iter()
+        .map(|button| approval_button_label(question, *button).len())
+        .sum::<usize>();
+    let gaps = buttons.len().saturating_sub(1) * APPROVAL_BUTTON_GAP.len();
+    labels.saturating_add(gaps).min(usize::from(u16::MAX)) as u16
+}
+
+pub(in crate::tui) fn codex_question_title_and_body(
+    kind: Option<HarnessQuestionKind>,
+    question: &str,
+) -> Option<(&str, &str)> {
+    if !matches!(
+        kind,
+        Some(
+            HarnessQuestionKind::CodexAppServerUserInput
+                | HarnessQuestionKind::CodexAppServerApproval
+        )
+    ) {
+        return None;
+    }
+    let question = question.trim();
+    let (title, body) = question.split_once('\n')?;
+    let title = title.trim();
+    let body = body.trim();
+    (!title.is_empty() && !body.is_empty()).then_some((title, body))
+}
+
+pub(in crate::tui) struct ApprovalDialogRenderResult {
+    pub(in crate::tui) approval_buttons: Vec<ApprovalButtonHit>,
+    pub(in crate::tui) approval_body: Option<ApprovalBodyHit>,
+    pub(in crate::tui) cursor_target: Option<Position>,
+}
+
+pub(in crate::tui) struct ApprovalDialogRenderOptions<'a> {
+    pub(in crate::tui) feedback: Option<&'a DialogTextEditState>,
+    pub(in crate::tui) state: Option<&'a mut UserQuestionUiState>,
+    pub(in crate::tui) selection: Option<&'a DialogBodySelectionState>,
+    pub(in crate::tui) has_active_tasks: bool,
+    pub(in crate::tui) palette: ThemePalette,
+    pub(in crate::tui) icon_mode: IconMode,
+    pub(in crate::tui) anchor: Option<DialogAnchor>,
+    pub(in crate::tui) focused_button: Option<ApprovalButton>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::tui) struct ApprovalDialogBodyLayout {
+    pub(in crate::tui) body_viewport_height: u16,
+    pub(in crate::tui) wrapped_body_row_count: usize,
+    pub(in crate::tui) max_scroll: usize,
+    pub(in crate::tui) body_area: Rect,
+}
+
+pub(in crate::tui) fn render_approval_dialog(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    question: &UserQuestionDialog,
+    options: ApprovalDialogRenderOptions<'_>,
+) -> ApprovalDialogRenderResult {
+    let ApprovalDialogRenderOptions {
+        feedback,
+        mut state,
+        selection,
+        has_active_tasks,
+        palette,
+        icon_mode,
+        anchor,
+        focused_button,
+    } = options;
+    let width = area
+        .width
+        .saturating_sub(4)
+        .clamp(APPROVAL_DIALOG_MIN_WIDTH, APPROVAL_DIALOG_MAX_WIDTH);
+    let inner_width = width.saturating_sub(2).max(1);
+    let content_width = inner_width
+        .saturating_sub(APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN.saturating_mul(2))
+        .max(1);
+    if let Some(state) = state.as_deref_mut() {
+        sync_review_card_state(question, state);
+    }
+    let body = approval_dialog_body(
+        question,
+        content_width,
+        palette,
+        icon_mode,
+        state.as_deref(),
+    );
+    let show_question = approval_dialog_shows_footer_question(question);
+    let footer_height = approval_dialog_footer_height(feedback.is_some(), show_question);
+    let wrapped_body_row_count = body.row_count();
+    let desired_height = (wrapped_body_row_count as u16)
+        .saturating_add(footer_height)
+        .saturating_add(2)
+        .saturating_add(APPROVAL_DIALOG_CONTENT_VERTICAL_MARGIN.saturating_mul(2));
+    let available_height = area
+        .height
+        .saturating_sub(4)
+        .clamp(1, APPROVAL_DIALOG_MAX_HEIGHT);
+    let height = desired_height.min(available_height);
+    let centered_popup = centered_rect(width, height, area);
+    let popup = anchored_or_centered_popup_rect(area, centered_popup, anchor.as_ref());
+    render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
+    frame.render_widget(Clear, popup);
+    let inner = inner_panel_rect(popup);
+    let content = inset_rect(
+        inner,
+        APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN,
+        APPROVAL_DIALOG_CONTENT_VERTICAL_MARGIN,
+    );
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(footer_height)])
+        .split(content);
+    let body_layout = approval_dialog_body_layout(chunks[0], wrapped_body_row_count);
+    let review_hit_model =
+        review_card_hit_model(question, state.as_deref(), &body, palette, icon_mode);
+    let scroll = if let Some(state) = state {
+        state.approval_body_scroll = state.approval_body_scroll.min(body_layout.max_scroll);
+        if let Some((_, selected_start, selected_end)) = review_hit_model
+            .card_ranges
+            .iter()
+            .find(|(index, _, _)| *index == state.review_selected)
+        {
+            state.approval_body_scroll = ExpandableCardController::<usize>::keep_range_visible(
+                state.approval_body_scroll,
+                body_layout.body_viewport_height as usize,
+                *selected_start,
+                *selected_end,
+            )
+            .min(body_layout.max_scroll);
+        }
+        state.approval_body_scroll
+    } else {
+        0
+    };
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(approval_dialog_title_line(
+                question,
+                has_active_tasks,
+                body_layout,
+                scroll,
+                palette,
+                icon_mode,
+            ))
+            .border_style(palette.border_style()),
+        popup,
+    );
+    render_selectable_body(frame, chunks[0], &body, scroll, selection, palette);
+    let approval_body_hit_area = Rect {
+        x: inner.x,
+        y: body_layout.body_area.y,
+        width: inner.width,
+        height: body_layout.body_area.height,
+    };
+    let approval_body = Some(ApprovalBodyHit {
+        key: question.key.clone(),
+        task_id: question.task_id,
+        step_id: question.step_id.clone(),
+        dialog_area: popup,
+        body_area: approval_body_hit_area,
+        text_area: body_layout.body_area,
+        viewport_height: body_layout.body_viewport_height,
+        scroll,
+        wrapped_row_count: body_layout.wrapped_body_row_count,
+        max_scroll: body_layout.max_scroll,
+        review_card_ranges: review_hit_model.card_ranges,
+        review_filter_row: review_hit_model.filter_row,
+    });
+
+    if let Some(feedback) = feedback {
+        let label_y = chunks[1]
+            .y
+            .saturating_add(APPROVAL_DIALOG_FEEDBACK_LABEL_TOP_GAP);
+        let label_area = Rect {
+            x: chunks[1].x,
+            y: label_y,
+            width: chunks[1].width,
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "Reject feedback",
+                palette.muted_style(),
+            )))
+            .style(palette.text_style())
+            .alignment(Alignment::Center),
+            label_area,
+        );
+        let input_area = Rect {
+            x: chunks[1].x,
+            y: label_y.saturating_add(1),
+            width: chunks[1].width,
+            height: DIALOG_TEXT_BOX_ROWS,
+        };
+        let cursor_target = render_dialog_text_box(frame, input_area, feedback, None, palette);
+        return ApprovalDialogRenderResult {
+            approval_buttons: Vec::new(),
+            approval_body,
+            cursor_target,
+        };
+    }
+
+    let buttons = approval_dialog_buttons_for_question(question).unwrap_or(&[]);
+    let focused_button = focused_button.unwrap_or(ApprovalButton::Continue);
+    let button_width = approval_button_row_width(question, buttons);
+    let button_x = centered_paragraph_x(chunks[1].x, chunks[1].width, button_width);
+    let button_y = chunks[1]
+        .y
+        .saturating_add(u16::from(show_question))
+        .saturating_add(1);
+    let mut button_spans = Vec::new();
+    for (index, button) in buttons.iter().copied().enumerate() {
+        if index > 0 {
+            button_spans.push(Span::raw(APPROVAL_BUTTON_GAP));
+        }
+        button_spans.push(Span::styled(
+            approval_button_label(question, button),
+            dialog_button_style(
+                focused_button == button,
+                approval_button_base_style(button, palette),
+                palette,
+            ),
+        ));
+    }
+    let button_line = Line::from(button_spans);
+    let mut footer_lines = Vec::new();
+    if show_question {
+        footer_lines.push(Line::from(question.question.clone()));
+    }
+    footer_lines.push(Line::from(""));
+    footer_lines.push(button_line);
+    let mut approval_buttons = Vec::with_capacity(buttons.len());
+    let mut next_x = button_x;
+    for button in buttons.iter().copied() {
+        let label = approval_button_label(question, button);
+        approval_buttons.push(ApprovalButtonHit {
+            button,
+            area: Rect {
+                x: next_x,
+                y: button_y,
+                width: label.len() as u16,
+                height: 1,
+            },
+        });
+        next_x = next_x
+            .saturating_add(label.len() as u16)
+            .saturating_add(APPROVAL_BUTTON_GAP.len() as u16);
+    }
+    frame.render_widget(
+        Paragraph::new(footer_lines)
+            .style(palette.text_style())
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: false }),
+        chunks[1],
+    );
+    ApprovalDialogRenderResult {
+        approval_buttons,
+        approval_body,
+        cursor_target: None,
+    }
+}
+
+pub(in crate::tui) fn approval_dialog_body_layout(
+    body_area: Rect,
+    wrapped_body_row_count: usize,
+) -> ApprovalDialogBodyLayout {
+    let body_viewport_height = body_area.height;
+    let max_scroll = wrapped_body_row_count.saturating_sub(body_viewport_height as usize);
+    ApprovalDialogBodyLayout {
+        body_viewport_height,
+        wrapped_body_row_count,
+        max_scroll,
+        body_area,
+    }
+}
+
+fn approval_dialog_shows_footer_question(question: &UserQuestionDialog) -> bool {
+    !question.question.trim().is_empty()
+        && !matches!(
+            question.presentation,
+            UserQuestionPresentation::Checkpoint { .. }
+                | UserQuestionPresentation::PlanApproval { .. }
+                | UserQuestionPresentation::ReviewApproval { .. }
+                | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::GitConflictResolution { .. }
+        )
+}
+
+fn approval_dialog_footer_height(feedback_active: bool, show_question: bool) -> u16 {
+    if feedback_active {
+        APPROVAL_DIALOG_FEEDBACK_LABEL_TOP_GAP + 1 + DIALOG_TEXT_BOX_ROWS
+    } else {
+        2 + u16::from(show_question)
+    }
+}
+
+fn approval_dialog_title_line(
+    question: &UserQuestionDialog,
+    has_active_tasks: bool,
+    body_layout: ApprovalDialogBodyLayout,
+    scroll: usize,
+    palette: ThemePalette,
+    icon_mode: IconMode,
+) -> Line<'static> {
+    let mut title = match question.checkpoint_body.as_ref() {
+        Some(CheckpointBody::Implementation(_)) => Line::from("Implementation Result"),
+        Some(CheckpointBody::GitConflictResolution(_)) => Line::from("Conflict Resolution"),
+        Some(CheckpointBody::Review(review)) => {
+            let (label, icon, style) = review_checkpoint_verdict_parts(review, palette, icon_mode);
+            Line::from(vec![
+                Span::styled(icon.to_owned(), style),
+                Span::raw(" "),
+                Span::styled(label.to_owned(), style),
+            ])
+        }
+        Some(CheckpointBody::Text(_)) | None => {
+            let title = user_question_presentation_label(&question.presentation, has_active_tasks);
+            Line::from(title)
+        }
+    };
+    if body_layout.max_scroll > 0 {
+        let start = scroll.saturating_add(1);
+        let end = scroll
+            .saturating_add(body_layout.body_viewport_height as usize)
+            .min(body_layout.wrapped_body_row_count);
+        title.spans.push(Span::styled(
+            format!(" {start}-{end}/{}", body_layout.wrapped_body_row_count),
+            palette.muted_style(),
+        ));
+    }
+    title
+}
+
+fn approval_dialog_body(
+    question: &UserQuestionDialog,
+    body_width: u16,
+    palette: ThemePalette,
+    icon_mode: IconMode,
+    state: Option<&UserQuestionUiState>,
+) -> SelectableDialogBody {
+    match question.checkpoint_body.as_ref() {
+        Some(CheckpointBody::Implementation(result)) => SelectableDialogBody::from_exact_text(
+            implementation_checkpoint_body_text(result, palette),
+            body_width as usize,
+        ),
+        Some(CheckpointBody::GitConflictResolution(result)) => {
+            SelectableDialogBody::from_exact_text(
+                git_conflict_resolution_checkpoint_body_text(result),
+                body_width as usize,
+            )
+        }
+        Some(CheckpointBody::Review(review)) => {
+            let model = review_checkpoint_body_text(review, state, palette, icon_mode);
+            SelectableDialogBody::from_exact_text(model.text, body_width as usize)
+        }
+        Some(CheckpointBody::Text(body)) => {
+            if matches!(
+                question.presentation,
+                UserQuestionPresentation::ReviewApproval { .. }
+                    | UserQuestionPresentation::Failure { .. }
+                    | UserQuestionPresentation::GitConflictResolution { .. }
+            ) {
+                SelectableDialogBody::from_exact_text(Text::from(body.clone()), body_width as usize)
+            } else {
+                let lines = body.lines().map(str::to_owned).collect::<Vec<_>>();
+                SelectableDialogBody::from_markdown_preview(
+                    markdown_preview_text_with_source_map(
+                        &lines,
+                        palette,
+                        MarkdownPreviewOptions {
+                            max_width: Some(body_width.saturating_sub(2) as usize),
+                            ..Default::default()
+                        },
+                    ),
+                    body_width as usize,
+                )
+            }
+        }
+        None => SelectableDialogBody::from_exact_text(
+            Text::from("Checkpoint artifact could not be loaded."),
+            body_width as usize,
+        ),
+    }
+}
+
+fn git_conflict_resolution_checkpoint_body_text(
+    result: &GitConflictResolutionCheckpoint,
+) -> Text<'static> {
+    let paths = if result.originally_conflicted_paths.is_empty() {
+        "None".to_owned()
+    } else {
+        result.originally_conflicted_paths.join("\n")
+    };
+    let status = if result.status_porcelain.trim().is_empty() {
+        "Clean".to_owned()
+    } else {
+        result.status_porcelain.trim_end().to_owned()
+    };
+    Text::from(format!(
+        "Summary\n{}\n\nOriginally conflicted paths\n{}\n\nCurrent git status --porcelain=v1\n{}",
+        result.summary.trim(),
+        paths,
+        status
+    ))
+}
+
+fn implementation_checkpoint_body_text(
+    result: &ImplementationResult,
+    palette: ThemePalette,
+) -> Text<'static> {
+    let mut lines = Vec::new();
+    lines.push(Line::from(Span::styled(
+        "Summary",
+        Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD),
+    )));
+    let validation_summary_lines = implementation_validation_summary_lines(&result.summary);
+    if validation_summary_lines.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No summary reported.",
+            palette.muted_style(),
+        )));
+    } else {
+        for line in validation_summary_lines {
+            if line.is_empty() {
+                lines.push(Line::from(""));
+            } else {
+                lines.push(Line::from(Span::styled(line, palette.text_style())));
+            }
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Validation summary",
+        Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for line in implementation_validation_summary_lines(&result.validation_summary) {
+        lines.push(Line::from(Span::styled(line, palette.text_style())));
+    }
+    lines.push(Line::from(""));
+
+    lines.push(Line::from(Span::styled(
+        format!("Changed files ({})", result.changed_files.len()),
+        Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD),
+    )));
+    if result.changed_files.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No changed files reported.",
+            palette.muted_style(),
+        )));
+    } else {
+        let filename_column_width = result
+            .changed_files
+            .iter()
+            .map(|file| UnicodeWidthStr::width(file.as_str()))
+            .max()
+            .unwrap_or_default();
+        let (deleted_slot_width, added_slot_width, modified_slot_width) = result
+            .file_line_stats
+            .as_deref()
+            .map(implementation_line_stat_slot_widths)
+            .unwrap_or_default();
+        let stats_by_path = result.file_line_stats.as_ref().map(|stats| {
+            stats
+                .iter()
+                .map(|stats| (stats.path.as_str(), stats))
+                .collect::<BTreeMap<_, _>>()
+        });
+        for file in &result.changed_files {
+            let filename_width = UnicodeWidthStr::width(file.as_str());
+            let mut row = vec![
+                Span::styled("- ", palette.muted_style()),
+                Span::styled(file.clone(), palette.text_style()),
+                Span::raw(
+                    " ".repeat(
+                        filename_column_width
+                            .saturating_sub(filename_width)
+                            .saturating_add(2),
+                    ),
+                ),
+            ];
+            match stats_by_path
+                .as_ref()
+                .and_then(|stats| stats.get(file.as_str()))
+            {
+                Some(stats) => {
+                    implementation_line_stat_slot(
+                        &mut row,
+                        stats.deleted,
+                        '-',
+                        deleted_slot_width,
+                        palette.error,
+                    );
+                    if added_slot_width > 0 || modified_slot_width > 0 {
+                        row.push(Span::raw("  "));
+                    }
+                    implementation_line_stat_slot(
+                        &mut row,
+                        stats.added,
+                        '+',
+                        added_slot_width,
+                        palette.success,
+                    );
+                    if modified_slot_width > 0 {
+                        row.push(Span::raw("  "));
+                    }
+                    implementation_line_stat_slot(
+                        &mut row,
+                        stats.modified,
+                        '~',
+                        modified_slot_width,
+                        palette.warning,
+                    );
+                }
+                None if stats_by_path.is_some() => {
+                    row.push(Span::styled(
+                        "line stats unavailable",
+                        palette.muted_style(),
+                    ));
+                }
+                None => {}
+            }
+            lines.push(Line::from(row));
+        }
+    }
+
+    Text::from(lines)
+}
+
+fn implementation_validation_summary_lines(summary: &str) -> Vec<String> {
+    let summary = summary.trim();
+    if summary.is_empty() {
+        return Vec::new();
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in summary.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            if lines.last().is_some_and(|previous| !previous.is_empty()) {
+                lines.push(String::new());
+            }
+            continue;
+        }
+
+        lines.extend(implementation_validation_summary_line_fragments(line));
+    }
+    lines
+}
+
+fn implementation_validation_summary_line_fragments(line: &str) -> Vec<String> {
+    let mut fragments = Vec::new();
+    let mut start = 0;
+    for (index, ch) in line.char_indices() {
+        if !matches!(ch, '.' | '!' | '?' | ';') {
+            continue;
+        }
+
+        let punctuation_end = index + ch.len_utf8();
+        let whitespace_end = line[punctuation_end..]
+            .char_indices()
+            .take_while(|(_, ch)| ch.is_whitespace())
+            .last()
+            .map(|(offset, ch)| punctuation_end + offset + ch.len_utf8());
+        let Some(next_start) = whitespace_end else {
+            continue;
+        };
+
+        let fragment = line[start..punctuation_end].trim();
+        if !fragment.is_empty() {
+            fragments.push(fragment.to_owned());
+        }
+        start = next_start;
+    }
+
+    let fragment = line[start..].trim();
+    if !fragment.is_empty() {
+        fragments.push(fragment.to_owned());
+    }
+    fragments
+}
+
+fn implementation_line_stat_slot_widths(
+    stats: &[ImplementationFileLineStats],
+) -> (usize, usize, usize) {
+    stats
+        .iter()
+        .fold((0, 0, 0), |(deleted, added, modified), stats| {
+            (
+                deleted.max(UnicodeWidthStr::width(
+                    format!("-{}", stats.deleted).as_str(),
+                )),
+                added.max(UnicodeWidthStr::width(format!("+{}", stats.added).as_str())),
+                modified.max(UnicodeWidthStr::width(
+                    format!("~{}", stats.modified).as_str(),
+                )),
+            )
+        })
+}
+
+fn implementation_line_stat_slot(
+    row: &mut Vec<Span<'static>>,
+    count: u32,
+    prefix: char,
+    width: usize,
+    foreground: Color,
+) {
+    if width == 0 {
+        return;
+    }
+    if count == 0 {
+        row.push(Span::raw(" ".repeat(width)));
+        return;
+    }
+
+    let label = format!("{prefix}{count}");
+    let label_width = UnicodeWidthStr::width(label.as_str());
+    row.push(implementation_line_stat_badge(label, foreground));
+    row.push(Span::raw(" ".repeat(width.saturating_sub(label_width))));
+}
+
+fn implementation_line_stat_badge(text: String, foreground: Color) -> Span<'static> {
+    Span::styled(text, Style::default().fg(foreground))
+}
+
+struct ReviewCheckpointBodyText {
+    text: Text<'static>,
+    card_source_lines: Vec<(usize, usize, usize)>,
+    filter_source_line: usize,
+}
+
+#[derive(Default)]
+struct ReviewCardHitModel {
+    card_ranges: Vec<(usize, usize, usize)>,
+    filter_row: Option<usize>,
+}
+
+fn review_checkpoint_body_text(
+    review: &ReviewResult,
+    state: Option<&UserQuestionUiState>,
+    palette: ThemePalette,
+    icon_mode: IconMode,
+) -> ReviewCheckpointBodyText {
+    let mut lines = Vec::new();
+
+    let summary = review.summary.trim();
+    if !summary.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("Summary: ", palette.muted_style()),
+            Span::styled(summary.to_owned(), palette.text_style()),
+        ]));
+    }
+
+    let filter = state
+        .map(|state| state.review_filter)
+        .unwrap_or(ReviewFindingFilter::All);
+    let selected = state.map(|state| state.review_selected).unwrap_or(0);
+    if !lines.is_empty() {
+        lines.push(Line::from(""));
+    }
+    let filter_source_line = lines.len();
+    lines.push(Line::from(vec![
+        Span::styled("[f] Filter: ", palette.muted_style()),
+        Span::styled(
+            filter.label().to_owned(),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  Up/Down select", palette.muted_style()),
+    ]));
+    lines.push(Line::from(""));
+    if review.findings.is_empty() {
+        let marker_style = Style::default().fg(palette.success);
+        lines.push(Line::from(vec![
+            Span::styled(review_pass_icon(icon_mode).to_owned(), marker_style),
+            Span::raw(" "),
+            Span::styled("No blocking findings.".to_owned(), palette.muted_style()),
+        ]));
+        return ReviewCheckpointBodyText {
+            text: Text::from(lines),
+            card_source_lines: Vec::new(),
+            filter_source_line,
+        };
+    }
+
+    let visible = review_visible_finding_indices(review, filter);
+    let mut card_source_lines = Vec::new();
+    for (visible_index, index) in visible.into_iter().enumerate() {
+        if visible_index > 0 {
+            lines.push(Line::from(""));
+        }
+        let finding = &review.findings[index];
+        let card_start = lines.len();
+        let severity_style = review_severity_style(finding.severity.as_str(), palette);
+        let disposition = if finding.blocking {
+            "must-fix"
+        } else {
+            "advisory"
+        };
+        let selected_style = if index == selected {
+            Style::default().bg(palette.selection_bg)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                review_finding_icon(icon_mode).to_owned(),
+                severity_style.patch(selected_style),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                format!("[{disposition}]"),
+                severity_style
+                    .patch(selected_style)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                format!("[{}]", finding.severity.as_str().to_uppercase()),
+                severity_style
+                    .patch(selected_style)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                format!("[{}]", finding.category),
+                palette.muted_style().patch(selected_style),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                finding.issue.clone(),
+                palette.text_style().patch(selected_style),
+            ),
+        ]));
+        if index == selected {
+            let location = finding
+                .location
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "not provided".to_owned());
+            for (label, value) in [
+                ("Disposition", disposition.to_owned()),
+                ("Location", location),
+                ("Issue", finding.issue.clone()),
+                ("Evidence", finding.evidence.clone()),
+                ("Recommendation", finding.recommendation.clone()),
+            ] {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  {label}: "),
+                        palette.muted_style().patch(selected_style),
+                    ),
+                    Span::styled(value, palette.text_style().patch(selected_style)),
+                ]));
+            }
+        }
+        card_source_lines.push((index, card_start, lines.len()));
+    }
+    if card_source_lines.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No must-fix findings. Press f to show all findings.",
+            palette.muted_style(),
+        )));
+    }
+    ReviewCheckpointBodyText {
+        text: Text::from(lines),
+        card_source_lines,
+        filter_source_line,
+    }
+}
+
+fn review_visible_finding_indices(
+    review: &ReviewResult,
+    filter: ReviewFindingFilter,
+) -> Vec<usize> {
+    review
+        .findings
+        .iter()
+        .enumerate()
+        .filter_map(|(index, finding)| match filter {
+            ReviewFindingFilter::MustFix if !finding.blocking => None,
+            ReviewFindingFilter::MustFix | ReviewFindingFilter::All => Some(index),
+        })
+        .collect()
+}
+
+fn review_finding_stable_key(finding: &ReviewFinding) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        finding.category,
+        finding.severity,
+        finding
+            .location
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default(),
+        finding.issue.trim().to_lowercase()
+    )
+}
+
+fn sync_review_card_state(question: &UserQuestionDialog, state: &mut UserQuestionUiState) {
+    let Some(CheckpointBody::Review(review)) = question.checkpoint_body.as_ref() else {
+        return;
+    };
+    if review.findings.is_empty() {
+        state.review_selected = 0;
+        state.review_selected_key = None;
+        return;
+    }
+    let mut controller = ExpandableCardController::default();
+    controller.update_visible(&review.findings, review_finding_stable_key, |_| true);
+    let preferred = state
+        .review_selected_key
+        .as_ref()
+        .and_then(|key| {
+            review
+                .findings
+                .iter()
+                .position(|finding| review_finding_stable_key(finding) == *key)
+        })
+        .unwrap_or(state.review_selected.min(review.findings.len() - 1));
+    controller.select_source_index(&review.findings, preferred, review_finding_stable_key);
+    controller.update_visible(&review.findings, review_finding_stable_key, |finding| {
+        state.review_filter == ReviewFindingFilter::All || finding.blocking
+    });
+    if let Some(selected) =
+        controller.move_selection(&review.findings, 0, review_finding_stable_key)
+    {
+        state.review_selected = selected;
+        state.review_selected_key = Some(review_finding_stable_key(&review.findings[selected]));
+    } else {
+        state.review_selected = 0;
+        state.review_selected_key = None;
+    }
+}
+
+fn review_card_hit_model(
+    question: &UserQuestionDialog,
+    state: Option<&UserQuestionUiState>,
+    body: &SelectableDialogBody,
+    palette: ThemePalette,
+    icon_mode: IconMode,
+) -> ReviewCardHitModel {
+    let Some(CheckpointBody::Review(review)) = question.checkpoint_body.as_ref() else {
+        return ReviewCardHitModel::default();
+    };
+    let source = review_checkpoint_body_text(review, state, palette, icon_mode);
+    let row_for_source_line = |line: usize| {
+        body.rows.iter().position(|row| {
+            matches!(row.source, SelectableTextRowSource::Exact { line: source_line, .. } if source_line == line)
+        })
+    };
+    let card_ranges = source
+        .card_source_lines
+        .into_iter()
+        .filter_map(|(index, source_start, source_end)| {
+            let start = row_for_source_line(source_start)?;
+            let end = body
+                .rows
+                .iter()
+                .rposition(|row| {
+                    matches!(row.source, SelectableTextRowSource::Exact { line, .. } if source_start <= line && line < source_end)
+                })?
+                .saturating_add(1);
+            Some((index, start, end))
+        })
+        .collect();
+    ReviewCardHitModel {
+        card_ranges,
+        filter_row: row_for_source_line(source.filter_source_line),
+    }
+}
+
+fn review_checkpoint_verdict_parts(
+    review: &ReviewResult,
+    palette: ThemePalette,
+    icon_mode: IconMode,
+) -> (&'static str, &'static str, Style) {
+    match review.verdict {
+        ReviewVerdict::Pass => (
+            "Review passed",
+            review_pass_icon(icon_mode),
+            Style::default()
+                .fg(palette.success)
+                .add_modifier(Modifier::BOLD),
+        ),
+        ReviewVerdict::Block => (
+            "Review found blocking issues",
+            review_block_icon(icon_mode),
+            Style::default()
+                .fg(palette.error)
+                .add_modifier(Modifier::BOLD),
+        ),
+    }
+}
+
+fn review_severity_style(severity: &str, palette: ThemePalette) -> Style {
+    match severity.trim().to_ascii_lowercase().as_str() {
+        "blocker" | "blocking" | "critical" | "high" | "error" => {
+            Style::default().fg(palette.error)
+        }
+        "medium" | "warning" | "warn" => Style::default().fg(palette.warning),
+        "low" | "info" | "note" => palette.muted_style(),
+        _ => palette.text_style(),
+    }
+}
+
+fn review_pass_icon(mode: IconMode) -> &'static str {
+    match mode {
+        IconMode::Ascii => "[pass]",
+        IconMode::Unicode => "✓",
+        IconMode::Nerd => "",
+    }
+}
+
+fn review_block_icon(mode: IconMode) -> &'static str {
+    match mode {
+        IconMode::Ascii => "[block]",
+        IconMode::Unicode => "!",
+        IconMode::Nerd => "",
+    }
+}
+
+fn review_finding_icon(mode: IconMode) -> &'static str {
+    match mode {
+        IconMode::Ascii => "!",
+        IconMode::Unicode => "!",
+        IconMode::Nerd => "",
+    }
+}
+
+fn task_step_dialog_focus_target(
+    kind: TaskStepDialogKind,
+    identity: &TaskStepDialogIdentity,
+) -> DialogButtonFocusTarget {
+    match kind {
+        TaskStepDialogKind::StepFailure => DialogButtonFocusTarget::StepFailure {
+            task_id: identity.task_id,
+            step_id: identity.step_id.clone(),
+        },
+        TaskStepDialogKind::CompletionResult => DialogButtonFocusTarget::CompletionResult {
+            task_id: identity.task_id,
+            step_id: identity.step_id.clone(),
+        },
+    }
+}
+
+fn task_step_dialog_modal_key(
+    kind: TaskStepDialogKind,
+    identity: &TaskStepDialogIdentity,
+) -> VisibleNonQuestionModal {
+    match kind {
+        TaskStepDialogKind::StepFailure => VisibleNonQuestionModal::StepFailure {
+            task_id: identity.task_id,
+            step_id: identity.step_id.clone(),
+        },
+        TaskStepDialogKind::CompletionResult => VisibleNonQuestionModal::CompletionResult {
+            task_id: identity.task_id,
+            step_id: identity.step_id.clone(),
+        },
+    }
+}
+
+fn task_step_body_selection_target(
+    kind: TaskStepDialogKind,
+    identity: &TaskStepDialogIdentity,
+) -> DialogBodySelectionTarget {
+    match kind {
+        TaskStepDialogKind::StepFailure => DialogBodySelectionTarget::StepFailure {
+            task_id: identity.task_id,
+            step_id: identity.step_id.clone(),
+        },
+        TaskStepDialogKind::CompletionResult => DialogBodySelectionTarget::CompletionResult {
+            task_id: identity.task_id,
+            step_id: identity.step_id.clone(),
+        },
+    }
+}
+
+fn task_step_modal_ids(
+    kind: TaskStepDialogKind,
+    key: &VisibleNonQuestionModal,
+) -> Option<(Uuid, &str)> {
+    match (kind, key) {
+        (
+            TaskStepDialogKind::StepFailure,
+            VisibleNonQuestionModal::StepFailure { task_id, step_id },
+        )
+        | (
+            TaskStepDialogKind::CompletionResult,
+            VisibleNonQuestionModal::CompletionResult { task_id, step_id },
+        ) => Some((*task_id, step_id.as_str())),
+        _ => None,
+    }
+}
+
+fn task_step_dialog_matches(
+    dialog: &impl TaskStepDialogAccess,
+    task_id: Uuid,
+    step_id: &str,
+) -> bool {
+    dialog.task_id() == task_id && dialog.step_id() == step_id
+}
+
+fn active_task_step_dialog_index<'a, D>(
+    kind: TaskStepDialogKind,
+    visible_modal: Option<&VisibleNonQuestionModal>,
+    mut dialogs: impl Iterator<Item = &'a D>,
+    has_dialogs: bool,
+) -> Option<usize>
+where
+    D: TaskStepDialogAccess + 'a,
+{
+    if let Some((task_id, step_id)) = visible_modal.and_then(|key| task_step_modal_ids(kind, key))
+        && let Some(index) =
+            dialogs.position(|dialog| task_step_dialog_matches(dialog, task_id, step_id))
+    {
+        return Some(index);
+    }
+    has_dialogs.then_some(0)
+}
+
+fn step_failure_dialog_modal_key(dialog: &StepFailureDialog) -> VisibleNonQuestionModal {
+    let identity = TaskStepDialogIdentity::from_dialog(dialog);
+    task_step_dialog_modal_key(TaskStepDialogKind::StepFailure, &identity)
+}
+
+pub(in crate::tui) fn step_failure_body_selection_target(
+    dialog: &StepFailureDialog,
+) -> DialogBodySelectionTarget {
+    let identity = TaskStepDialogIdentity::from_dialog(dialog);
+    task_step_body_selection_target(TaskStepDialogKind::StepFailure, &identity)
+}
+
+fn completion_result_dialog_modal_key(dialog: &CompletionResultDialog) -> VisibleNonQuestionModal {
+    let identity = TaskStepDialogIdentity::from_dialog(dialog);
+    task_step_dialog_modal_key(TaskStepDialogKind::CompletionResult, &identity)
+}
+
+pub(in crate::tui) fn completion_result_body_selection_target(
+    dialog: &CompletionResultDialog,
+) -> DialogBodySelectionTarget {
+    let identity = TaskStepDialogIdentity::from_dialog(dialog);
+    task_step_body_selection_target(TaskStepDialogKind::CompletionResult, &identity)
+}
+
+fn feature_suggestions_dialog_modal_key(
+    dialog: &FeatureSuggestionsDialog,
+) -> VisibleNonQuestionModal {
+    VisibleNonQuestionModal::FeatureSuggestions {
+        task_id: dialog.task_id,
+    }
+}
+
+fn audit_findings_dialog_modal_key(dialog: &AuditFindingsDialog) -> VisibleNonQuestionModal {
+    VisibleNonQuestionModal::AuditFindings {
+        summary_task_id: dialog.summary_task_id,
+    }
+}
+
+fn feature_suggestion_backlog_prompt(suggestion: &FeatureSuggestion) -> String {
+    format!(
+        "{}\n\n{}",
+        suggestion.title.trim(),
+        suggestion.rationale.trim()
+    )
+}
+
+fn approval_dialog_focus_target(question: &UserQuestionDialog) -> DialogButtonFocusTarget {
+    DialogButtonFocusTarget::UserQuestion(question.key.clone())
+}
+
+pub(in crate::tui) fn approval_body_selection_target(
+    question: &UserQuestionDialog,
+) -> DialogBodySelectionTarget {
+    DialogBodySelectionTarget::Approval {
+        task_id: question.task_id,
+        step_id: question.step_id.clone(),
+    }
+}
+
+fn approval_dialog_buttons_for_question(
+    question: &UserQuestionDialog,
+) -> Option<&'static [ApprovalButton]> {
+    if !matches!(
+        question.presentation,
+        UserQuestionPresentation::Checkpoint { .. }
+            | UserQuestionPresentation::PlanApproval { .. }
+            | UserQuestionPresentation::ReviewApproval { .. }
+            | UserQuestionPresentation::Failure { .. }
+            | UserQuestionPresentation::GitConflictResolution { .. }
+    ) {
+        return None;
+    }
+    match (
+        approval_question_supports_view_diffs(question),
+        approval_presentation_supports_retry(&question.presentation),
+    ) {
+        (true, true) => Some(&APPROVAL_BUTTONS_WITH_VIEW_DIFFS_AND_RETRY),
+        (true, false) => Some(&APPROVAL_BUTTONS_WITH_VIEW_DIFFS),
+        (false, true) => Some(&APPROVAL_BUTTONS_WITH_RETRY),
+        (false, false) => Some(&APPROVAL_BUTTONS_WITHOUT_RETRY),
+    }
+}
+
+fn approval_dialog_default_button(question: &UserQuestionDialog) -> ApprovalButton {
+    if matches!(
+        question.presentation,
+        UserQuestionPresentation::ReviewApproval { .. }
+    ) {
+        return match question.checkpoint_body.as_ref() {
+            Some(CheckpointBody::Review(review)) if review.verdict == ReviewVerdict::Pass => {
+                ApprovalButton::Continue
+            }
+            _ => ApprovalButton::Retry,
+        };
+    }
+    ApprovalButton::Continue
+}
+
+fn approval_dialog_default_button_index(
+    question: &UserQuestionDialog,
+    buttons: &[ApprovalButton],
+) -> usize {
+    let default_button = approval_dialog_default_button(question);
+    buttons
+        .iter()
+        .position(|button| *button == default_button)
+        .unwrap_or(0)
+}
+
+impl TuiApp {
+    pub(in crate::tui) fn render_task_label_editor(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        let Some(editor) = self.task_label_editor.as_ref() else {
+            return;
+        };
+        let width = area
+            .width
+            .saturating_sub(4)
+            .clamp(RUN_LABEL_EDITOR_MIN_WIDTH, RUN_LABEL_EDITOR_MAX_WIDTH);
+        let height = RUN_LABEL_EDITOR_HEIGHT
+            .min(area.height.saturating_sub(2))
+            .max(6);
+        let popup = centered_rect(width, height, area);
+        render_dialog_backdrop(frame, area, popup, self.palette, self.icon_mode, None);
+        frame.render_widget(
+            Block::default()
+                .title("Labels")
+                .borders(Borders::ALL)
+                .border_style(self.palette.focus_border_style()),
+            popup,
+        );
+        let inner = inset_rect(popup, 2, 1);
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(DIALOG_TEXT_BOX_ROWS),
+                Constraint::Min(0),
+            ])
+            .split(inner);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("task ", self.palette.muted_style()),
+                Span::styled(editor.task_id.to_string(), self.palette.text_style()),
+            ])),
+            rows[0],
+        );
+        let cursor_target = render_dialog_text_box(
+            frame,
+            rows[1],
+            &editor.edit,
+            Some("review blocked"),
+            self.palette,
+        );
+        self.set_cursor_target(cursor_target);
+    }
+
+    pub(in crate::tui) fn handle_task_label_editor_key(&mut self, key: KeyEvent) {
+        let Some(mut editor) = self.task_label_editor.take() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {}
+            _ => match handle_dialog_text_edit_key(&mut editor.edit, key) {
+                DialogTextEditKeyAction::Submit => {
+                    if let Err(error) =
+                        self.save_task_label_editor(editor.task_id, editor.edit.trimmed_text())
+                    {
+                        self.error_message = Some(format!("{error:#}"));
+                        self.task_label_editor = Some(editor);
+                    }
+                }
+                DialogTextEditKeyAction::Edited | DialogTextEditKeyAction::Ignored => {
+                    self.task_label_editor = Some(editor);
+                }
+            },
+        }
+    }
+
+    pub(in crate::tui) fn handle_task_label_editor_paste(&mut self, text: &str) {
+        if let Some(editor) = &mut self.task_label_editor {
+            handle_dialog_text_edit_paste(&mut editor.edit, text);
+        }
+    }
+
+    fn save_task_label_editor(&mut self, task_id: Uuid, text: String) -> Result<()> {
+        let parsed = parse_label_tokens(&text)?;
+        let store = ArtifactStore::find_from(&self.state_dir, task_id)?;
+        let metadata = store.update_labels(|labels| set_task_labels(labels, parsed))?;
+        self.refresh_tasks();
+        self.status_message = Some(format!(
+            "task {task_id} labels: {}",
+            display_labels(&metadata.labels)
+        ));
+        Ok(())
+    }
+
+    pub(in crate::tui) fn clear_dialog_body_selection(&mut self) {
+        self.dialog_body_selection = None;
+    }
+
+    pub(in crate::tui) fn clear_dialog_body_selection_target(
+        &mut self,
+        target: &DialogBodySelectionTarget,
+    ) {
+        if self
+            .dialog_body_selection
+            .as_ref()
+            .is_some_and(|selection| &selection.target == target)
+        {
+            self.dialog_body_selection = None;
+        }
+    }
+
+    pub(in crate::tui) fn sync_dialog_body_selection_geometry(
+        &mut self,
+        target: DialogBodySelectionTarget,
+        text_area: Rect,
+        scroll: usize,
+        row_count: usize,
+    ) {
+        let Some(selection) = self.dialog_body_selection.as_mut() else {
+            return;
+        };
+        if selection.target != target {
+            self.dialog_body_selection = None;
+            return;
+        }
+        selection.body_area = text_area;
+        selection.scroll = scroll;
+        selection.row_count = row_count;
+        if row_count == 0 {
+            self.dialog_body_selection = None;
+            return;
+        }
+        let last_row = row_count.saturating_sub(1);
+        selection.anchor.row = selection.anchor.row.min(last_row);
+        selection.focus.row = selection.focus.row.min(last_row);
+    }
+
+    pub(in crate::tui) fn handle_dialog_body_selection_key(&mut self, key: KeyEvent) -> bool {
+        if is_ctrl_char(key, 'a') {
+            self.select_all_active_dialog_body();
+            return true;
+        }
+        if is_ctrl_char(key, 'c') {
+            self.copy_active_dialog_body_selection();
+            return true;
+        }
+        false
+    }
+
+    fn select_all_active_dialog_body(&mut self) {
+        let Some((target, body, text_area, scroll, row_count)) = self.active_dialog_body_model()
+        else {
+            self.status_message = Some("select dialog text first".to_owned());
+            return;
+        };
+        let Some((anchor, focus)) = body.select_all_positions() else {
+            self.status_message = Some("select dialog text first".to_owned());
+            return;
+        };
+        self.dialog_body_selection = Some(DialogBodySelectionState {
+            target,
+            anchor,
+            focus,
+            dragging: false,
+            body_area: text_area,
+            scroll,
+            row_count,
+        });
+    }
+
+    fn copy_active_dialog_body_selection(&mut self) {
+        let Some((target, body, _, _, _)) = self.active_dialog_body_model() else {
+            self.status_message = Some("select dialog text first".to_owned());
+            return;
+        };
+        let Some(selection) = self
+            .dialog_body_selection
+            .as_ref()
+            .filter(|selection| selection.target == target && selection.has_selection())
+        else {
+            self.status_message = Some("select dialog text first".to_owned());
+            return;
+        };
+        let Some(text) = body
+            .selected_text(selection.range())
+            .filter(|text| !text.is_empty())
+        else {
+            self.status_message = Some("select dialog text first".to_owned());
+            return;
+        };
+        match set_clipboard_text(&text) {
+            Ok(()) => {
+                self.error_message = None;
+                self.status_message = Some("copied dialog text".to_owned());
+            }
+            Err(error) => {
+                self.error_message = Some(format!("clipboard unavailable: {error:#}"));
+            }
+        }
+    }
+
+    pub(in crate::tui) fn handle_dialog_body_selection_mouse_down(
+        &mut self,
+        column: u16,
+        row: u16,
+    ) -> bool {
+        let Some((target, body, text_area, scroll, row_count)) = self.active_dialog_body_model()
+        else {
+            return false;
+        };
+        let Some(position) = body.position_at(text_area, scroll, column, row) else {
+            return false;
+        };
+        self.dialog_body_selection = Some(DialogBodySelectionState {
+            target,
+            anchor: position,
+            focus: position,
+            dragging: true,
+            body_area: text_area,
+            scroll,
+            row_count,
+        });
+        true
+    }
+
+    pub(in crate::tui) fn handle_dialog_body_selection_mouse_drag(
+        &mut self,
+        column: u16,
+        row: u16,
+    ) -> bool {
+        let Some(selection) = self.dialog_body_selection.as_ref() else {
+            return false;
+        };
+        if !selection.dragging {
+            return false;
+        }
+        let target = selection.target.clone();
+        let anchor = selection.anchor;
+        let Some((_, body, text_area, scroll, row_count)) = self
+            .active_dialog_body_model()
+            .filter(|(active_target, _, _, _, _)| *active_target == target)
+        else {
+            self.dialog_body_selection = None;
+            return true;
+        };
+        if let Some(position) = body.position_at(text_area, scroll, column, row) {
+            let focus = body.drag_position_from(anchor, position);
+            if let Some(selection) = self.dialog_body_selection.as_mut() {
+                selection.focus = focus;
+                selection.body_area = text_area;
+                selection.scroll = scroll;
+                selection.row_count = row_count;
+            }
+        }
+        true
+    }
+
+    pub(in crate::tui) fn finish_dialog_body_selection_drag(&mut self) {
+        if let Some(selection) = self.dialog_body_selection.as_mut() {
+            selection.dragging = false;
+        }
+    }
+
+    fn active_task_step_dialog_body_model(
+        &self,
+        kind: TaskStepDialogKind,
+    ) -> Option<(
+        DialogBodySelectionTarget,
+        SelectableDialogBody,
+        Rect,
+        usize,
+        usize,
+    )> {
+        match kind {
+            TaskStepDialogKind::StepFailure => {
+                let dialog = self.pending_step_failure_dialog()?;
+                let hit = self.layout.step_failure_body_hit.as_ref()?;
+                let identity = TaskStepDialogIdentity::from_dialog(dialog);
+                let target = task_step_body_selection_target(kind, &identity);
+                let body = SelectableDialogBody::from_exact_text(
+                    Text::from(dialog.reason.clone()),
+                    hit.text_area.width as usize,
+                );
+                let row_count = body.row_count();
+                Some((target, body, hit.text_area, hit.scroll, row_count))
+            }
+            TaskStepDialogKind::CompletionResult => {
+                let dialog = self.pending_completion_result_dialog()?;
+                let hit = self.layout.completion_result_body_hit.as_ref()?;
+                let identity = TaskStepDialogIdentity::from_dialog(dialog);
+                let target = task_step_body_selection_target(kind, &identity);
+                let body = completion_result_dialog_body(
+                    dialog,
+                    hit.text_area.width,
+                    self.palette,
+                    self.icon_mode,
+                );
+                let row_count = body.row_count();
+                Some((target, body, hit.text_area, hit.scroll, row_count))
+            }
+        }
+    }
+
+    fn active_dialog_body_model(
+        &self,
+    ) -> Option<(
+        DialogBodySelectionTarget,
+        SelectableDialogBody,
+        Rect,
+        usize,
+        usize,
+    )> {
+        match self.current_visible_modal_dialog()? {
+            VisibleModalDialog::ProtectedUserQuestion | VisibleModalDialog::UserQuestion => {
+                if let Some(question) = self.pending_user_question_dialog()
+                    && matches!(
+                        question.presentation,
+                        UserQuestionPresentation::Checkpoint { .. }
+                            | UserQuestionPresentation::PlanApproval { .. }
+                            | UserQuestionPresentation::ReviewApproval { .. }
+                            | UserQuestionPresentation::Failure { .. }
+                            | UserQuestionPresentation::GitConflictResolution { .. }
+                    )
+                {
+                    let hit = self.layout.approval_body_hit.as_ref()?;
+                    let target = approval_body_selection_target(&question);
+                    let body = approval_dialog_body(
+                        &question,
+                        hit.text_area.width,
+                        self.palette,
+                        self.icon_mode,
+                        self.user_question_state.as_ref(),
+                    );
+                    let row_count = body.row_count();
+                    return Some((target, body, hit.text_area, hit.scroll, row_count));
+                }
+            }
+            VisibleModalDialog::StepFailure => {
+                return self.active_task_step_dialog_body_model(TaskStepDialogKind::StepFailure);
+            }
+            VisibleModalDialog::CompletionResult => {
+                return self
+                    .active_task_step_dialog_body_model(TaskStepDialogKind::CompletionResult);
+            }
+            VisibleModalDialog::Confirmation
+            | VisibleModalDialog::FeatureSuggestions
+            | VisibleModalDialog::AuditFindings => {}
+        }
+        None
+    }
+
+    fn ensure_dialog_button_focus(
+        &mut self,
+        target: DialogButtonFocusTarget,
+        button_count: usize,
+    ) -> usize {
+        self.ensure_dialog_button_focus_with_default(target, button_count, 0)
+    }
+
+    fn ensure_dialog_button_focus_with_default(
+        &mut self,
+        target: DialogButtonFocusTarget,
+        button_count: usize,
+        default_index: usize,
+    ) -> usize {
+        if button_count == 0 {
+            return 0;
+        }
+        let reset = self
+            .dialog_button_focus
+            .as_ref()
+            .is_none_or(|focus| focus.target != target);
+        if reset {
+            self.dialog_button_focus = Some(DialogButtonFocus {
+                target,
+                button_index: default_index.min(button_count.saturating_sub(1)),
+            });
+        }
+        let focus = self
+            .dialog_button_focus
+            .as_mut()
+            .expect("dialog button focus was initialized");
+        focus.button_index = focus.button_index.min(button_count.saturating_sub(1));
+        focus.button_index
+    }
+
+    fn move_dialog_button_focus(
+        &mut self,
+        target: DialogButtonFocusTarget,
+        button_count: usize,
+        delta: isize,
+    ) -> usize {
+        self.move_dialog_button_focus_from_default(target, button_count, 0, delta)
+    }
+
+    fn move_dialog_button_focus_from_default(
+        &mut self,
+        target: DialogButtonFocusTarget,
+        button_count: usize,
+        default_index: usize,
+        delta: isize,
+    ) -> usize {
+        if button_count == 0 {
+            return 0;
+        }
+        let current =
+            self.ensure_dialog_button_focus_with_default(target, button_count, default_index);
+        let next = if delta.is_negative() {
+            current.saturating_sub(delta.unsigned_abs())
+        } else {
+            current
+                .saturating_add(delta as usize)
+                .min(button_count.saturating_sub(1))
+        };
+        let focus = self
+            .dialog_button_focus
+            .as_mut()
+            .expect("dialog button focus was initialized");
+        focus.button_index = next;
+        next
+    }
+
+    pub(in crate::tui) fn clear_dialog_button_focus_target(
+        &mut self,
+        target: &DialogButtonFocusTarget,
+    ) {
+        if self
+            .dialog_button_focus
+            .as_ref()
+            .is_some_and(|focus| &focus.target == target)
+        {
+            self.dialog_button_focus = None;
+        }
+    }
+
+    pub(in crate::tui) fn clear_dialog_button_focus(&mut self) {
+        self.dialog_button_focus = None;
+    }
+
+    fn restore_composer_focus_after_modal_dismissal(&mut self) {
+        if self.pending_modal_dialog_count() != 0 || self.composer.prompt.trim().is_empty() {
+            return;
+        }
+        self.focus_pane = FocusPane::Composer;
+        self.composer.focus = ComposerFocus::Prompt;
+        self.composer.cursor = self.composer.prompt.len();
+        self.composer.reset_caret_blink();
+    }
+
+    pub(in crate::tui) fn focused_confirmation_button(
+        &mut self,
+        message: &str,
+    ) -> ConfirmationButton {
+        let index = self.ensure_dialog_button_focus(
+            DialogButtonFocusTarget::Confirmation(message.to_owned()),
+            CONFIRMATION_BUTTONS.len(),
+        );
+        CONFIRMATION_BUTTONS[index]
+    }
+
+    fn move_confirmation_button_focus(&mut self, message: &str, delta: isize) {
+        self.move_dialog_button_focus(
+            DialogButtonFocusTarget::Confirmation(message.to_owned()),
+            CONFIRMATION_BUTTONS.len(),
+            delta,
+        );
+    }
+
+    fn pending_task_step_dialog_identity(
+        &self,
+        kind: TaskStepDialogKind,
+    ) -> Option<TaskStepDialogIdentity> {
+        match kind {
+            TaskStepDialogKind::StepFailure => self
+                .pending_step_failure_dialog()
+                .map(TaskStepDialogIdentity::from_dialog),
+            TaskStepDialogKind::CompletionResult => self
+                .pending_completion_result_dialog()
+                .map(TaskStepDialogIdentity::from_dialog),
+        }
+    }
+
+    fn focused_task_step_dialog_button_index(&mut self, kind: TaskStepDialogKind) -> Option<usize> {
+        let identity = self.pending_task_step_dialog_identity(kind)?;
+        Some(self.ensure_dialog_button_focus(
+            task_step_dialog_focus_target(kind, &identity),
+            kind.button_count(),
+        ))
+    }
+
+    fn move_task_step_dialog_button_focus(&mut self, kind: TaskStepDialogKind, delta: isize) {
+        let Some(identity) = self.pending_task_step_dialog_identity(kind) else {
+            return;
+        };
+        self.move_dialog_button_focus(
+            task_step_dialog_focus_target(kind, &identity),
+            kind.button_count(),
+            delta,
+        );
+    }
+
+    fn focused_task_step_dialog_action(
+        &mut self,
+        kind: TaskStepDialogKind,
+    ) -> TaskStepDialogButtonAction {
+        let index = self
+            .focused_task_step_dialog_button_index(kind)
+            .unwrap_or(0);
+        kind.button_action(index)
+    }
+
+    pub(in crate::tui) fn focused_step_failure_dialog_button(&mut self) -> StepFailureDialogButton {
+        let Some(index) =
+            self.focused_task_step_dialog_button_index(TaskStepDialogKind::StepFailure)
+        else {
+            return StepFailureDialogButton::OpenRun;
+        };
+        STEP_FAILURE_BUTTONS[index]
+    }
+
+    fn move_step_failure_dialog_button_focus(&mut self, delta: isize) {
+        self.move_task_step_dialog_button_focus(TaskStepDialogKind::StepFailure, delta);
+    }
+
+    pub(in crate::tui) fn focused_completion_result_dialog_button(
+        &mut self,
+    ) -> CompletionResultDialogButton {
+        let Some(index) =
+            self.focused_task_step_dialog_button_index(TaskStepDialogKind::CompletionResult)
+        else {
+            return CompletionResultDialogButton::OpenRun;
+        };
+        COMPLETION_RESULT_BUTTONS[index]
+    }
+
+    fn move_completion_result_dialog_button_focus(&mut self, delta: isize) {
+        self.move_task_step_dialog_button_focus(TaskStepDialogKind::CompletionResult, delta);
+    }
+
+    pub(in crate::tui) fn focused_approval_button_for_question(
+        &mut self,
+        question: &UserQuestionDialog,
+        button_row_visible: bool,
+    ) -> Option<ApprovalButton> {
+        if !button_row_visible {
+            return None;
+        }
+        let buttons = approval_dialog_buttons_for_question(question)?;
+        let default_index = approval_dialog_default_button_index(question, buttons);
+        let index = self.ensure_dialog_button_focus_with_default(
+            approval_dialog_focus_target(question),
+            buttons.len(),
+            default_index,
+        );
+        buttons.get(index).copied()
+    }
+
+    fn move_approval_button_focus(&mut self, question: &UserQuestionDialog, delta: isize) {
+        let Some(buttons) = approval_dialog_buttons_for_question(question) else {
+            return;
+        };
+        let default_index = approval_dialog_default_button_index(question, buttons);
+        self.move_dialog_button_focus_from_default(
+            approval_dialog_focus_target(question),
+            buttons.len(),
+            default_index,
+            delta,
+        );
+    }
+
+    fn focused_approval_action_button(&mut self, question: &UserQuestionDialog) -> ApprovalButton {
+        self.focused_approval_button_for_question(question, true)
+            .unwrap_or(ApprovalButton::Continue)
+    }
+
+    pub(in crate::tui) fn enqueue_step_failure_dialog_for_task(&mut self, task_id: Uuid) {
+        let Some(dialog) = self
+            .recent_task(task_id)
+            .and_then(step_failure_dialog_for_run)
+        else {
+            return;
+        };
+        self.step_failure_dialogs.push_back(dialog);
+    }
+
+    pub(in crate::tui) fn pending_step_failure_dialog(&self) -> Option<&StepFailureDialog> {
+        self.active_step_failure_dialog_index()
+            .and_then(|index| self.step_failure_dialogs.get(index))
+    }
+
+    pub(in crate::tui) fn pending_step_failure_dialog_mut(
+        &mut self,
+    ) -> Option<&mut StepFailureDialog> {
+        self.active_step_failure_dialog_index()
+            .and_then(|index| self.step_failure_dialogs.get_mut(index))
+    }
+
+    fn active_step_failure_dialog_index(&self) -> Option<usize> {
+        active_task_step_dialog_index(
+            TaskStepDialogKind::StepFailure,
+            self.visible_non_question_modal.as_ref(),
+            self.step_failure_dialogs.iter(),
+            !self.step_failure_dialogs.is_empty(),
+        )
+    }
+
+    fn remove_active_task_step_dialog(
+        &mut self,
+        kind: TaskStepDialogKind,
+    ) -> Option<TaskStepDialogIdentity> {
+        match kind {
+            TaskStepDialogKind::StepFailure => {
+                let index = self.active_step_failure_dialog_index()?;
+                self.step_failure_dialogs
+                    .remove(index)
+                    .map(|dialog| TaskStepDialogIdentity::from_dialog(&dialog))
+            }
+            TaskStepDialogKind::CompletionResult => {
+                let index = self.active_completion_result_dialog_index()?;
+                self.completion_result_dialogs
+                    .remove(index)
+                    .map(|dialog| TaskStepDialogIdentity::from_dialog(&dialog))
+            }
+        }
+    }
+
+    fn clear_removed_task_step_dialog_state(
+        &mut self,
+        kind: TaskStepDialogKind,
+        identity: &TaskStepDialogIdentity,
+    ) {
+        let target = task_step_dialog_focus_target(kind, identity);
+        let selection_target = task_step_body_selection_target(kind, identity);
+        let modal_key = task_step_dialog_modal_key(kind, identity);
+        self.clear_dialog_button_focus_target(&target);
+        self.clear_dialog_body_selection_target(&selection_target);
+        self.clear_visible_non_question_modal_key(&modal_key);
+    }
+
+    fn dismiss_task_step_dialog(&mut self, kind: TaskStepDialogKind) {
+        let Some(identity) = self.remove_active_task_step_dialog(kind) else {
+            return;
+        };
+        self.clear_removed_task_step_dialog_state(kind, &identity);
+        self.sync_modal_dialog_reveal_override();
+        self.restore_composer_focus_after_modal_dismissal();
+    }
+
+    fn open_task_step_dialog_run(&mut self, kind: TaskStepDialogKind) {
+        let Some(identity) = self.remove_active_task_step_dialog(kind) else {
+            return;
+        };
+        self.clear_removed_task_step_dialog_state(kind, &identity);
+        self.open_dashboard_task_step_output_tab(identity.task_id, &identity.step_id);
+        self.sync_modal_dialog_reveal_override();
+    }
+
+    fn move_task_step_dialog_button_focus_for_kind(
+        &mut self,
+        kind: TaskStepDialogKind,
+        delta: isize,
+    ) {
+        match kind {
+            TaskStepDialogKind::StepFailure => self.move_step_failure_dialog_button_focus(delta),
+            TaskStepDialogKind::CompletionResult => {
+                self.move_completion_result_dialog_button_focus(delta);
+            }
+        }
+    }
+
+    fn perform_task_step_dialog_action(
+        &mut self,
+        kind: TaskStepDialogKind,
+        action: TaskStepDialogButtonAction,
+    ) {
+        match (kind, action) {
+            (TaskStepDialogKind::StepFailure, TaskStepDialogButtonAction::OpenRun) => {
+                self.open_step_failure_dialog_run();
+            }
+            (TaskStepDialogKind::StepFailure, TaskStepDialogButtonAction::Dismiss) => {
+                self.dismiss_step_failure_dialog();
+            }
+            (TaskStepDialogKind::CompletionResult, TaskStepDialogButtonAction::OpenRun) => {
+                self.open_completion_result_dialog_run();
+            }
+            (TaskStepDialogKind::CompletionResult, TaskStepDialogButtonAction::Dismiss) => {
+                self.dismiss_completion_result_dialog();
+            }
+        }
+    }
+
+    fn task_step_dialog_viewport_height_for_kind(&self, kind: TaskStepDialogKind) -> u16 {
+        match kind {
+            TaskStepDialogKind::StepFailure => self.step_failure_dialog_viewport_height(),
+            TaskStepDialogKind::CompletionResult => self.completion_result_dialog_viewport_height(),
+        }
+    }
+
+    fn task_step_dialog_max_scroll_for_kind(&self, kind: TaskStepDialogKind) -> usize {
+        match kind {
+            TaskStepDialogKind::StepFailure => self.step_failure_dialog_max_scroll(),
+            TaskStepDialogKind::CompletionResult => self.completion_result_dialog_max_scroll(),
+        }
+    }
+
+    fn scroll_task_step_dialog_by_rows_for_kind(&mut self, kind: TaskStepDialogKind, delta: isize) {
+        match kind {
+            TaskStepDialogKind::StepFailure => self.scroll_step_failure_dialog_by_rows(delta),
+            TaskStepDialogKind::CompletionResult => {
+                self.scroll_completion_result_dialog_by_rows(delta);
+            }
+        }
+    }
+
+    fn set_task_step_dialog_scroll_for_kind(&mut self, kind: TaskStepDialogKind, scroll: usize) {
+        match kind {
+            TaskStepDialogKind::StepFailure => self.set_step_failure_dialog_scroll(scroll),
+            TaskStepDialogKind::CompletionResult => {
+                self.set_completion_result_dialog_scroll(scroll);
+            }
+        }
+    }
+
+    fn handle_task_step_dialog_key(&mut self, kind: TaskStepDialogKind, key: KeyEvent) {
+        if self.handle_dialog_body_selection_key(key) {
+            return;
+        }
+        match key.code {
+            KeyCode::Left => self.move_task_step_dialog_button_focus_for_kind(kind, -1),
+            KeyCode::Right => self.move_task_step_dialog_button_focus_for_kind(kind, 1),
+            KeyCode::Enter => {
+                let action = self.focused_task_step_dialog_action(kind);
+                self.perform_task_step_dialog_action(kind, action);
+            }
+            KeyCode::Esc => {
+                self.perform_task_step_dialog_action(kind, TaskStepDialogButtonAction::Dismiss);
+            }
+            KeyCode::Up => self.scroll_task_step_dialog_by_rows_for_kind(kind, -1),
+            KeyCode::Down => self.scroll_task_step_dialog_by_rows_for_kind(kind, 1),
+            KeyCode::PageUp => {
+                let amount = self.task_step_dialog_viewport_height_for_kind(kind).max(1) as isize;
+                self.scroll_task_step_dialog_by_rows_for_kind(kind, -amount);
+            }
+            KeyCode::PageDown => {
+                let amount = self.task_step_dialog_viewport_height_for_kind(kind).max(1) as isize;
+                self.scroll_task_step_dialog_by_rows_for_kind(kind, amount);
+            }
+            KeyCode::Home => self.set_task_step_dialog_scroll_for_kind(kind, 0),
+            KeyCode::End => {
+                let max_scroll = self.task_step_dialog_max_scroll_for_kind(kind);
+                self.set_task_step_dialog_scroll_for_kind(kind, max_scroll);
+            }
+            _ => {}
+        }
+    }
+
+    fn task_step_dialog_button_hit_at_for_kind(
+        &self,
+        kind: TaskStepDialogKind,
+        column: u16,
+        row: u16,
+    ) -> Option<TaskStepDialogButtonHit> {
+        match kind {
+            TaskStepDialogKind::StepFailure => self
+                .step_failure_dialog_button_hit_at(column, row)
+                .map(TaskStepDialogButtonHit::StepFailure),
+            TaskStepDialogKind::CompletionResult => self
+                .completion_result_dialog_button_hit_at(column, row)
+                .map(TaskStepDialogButtonHit::CompletionResult),
+        }
+    }
+
+    fn task_step_dialog_hit_at_for_kind(
+        &self,
+        kind: TaskStepDialogKind,
+        column: u16,
+        row: u16,
+    ) -> Option<DialogBodyHit> {
+        match kind {
+            TaskStepDialogKind::StepFailure => self.step_failure_dialog_hit_at(column, row),
+            TaskStepDialogKind::CompletionResult => {
+                self.completion_result_dialog_hit_at(column, row)
+            }
+        }
+    }
+
+    fn handle_task_step_dialog_mouse_down(
+        &mut self,
+        kind: TaskStepDialogKind,
+        column: u16,
+        row: u16,
+    ) -> bool {
+        let Some(dialog_hit) = self.task_step_dialog_hit_at_for_kind(kind, column, row) else {
+            return false;
+        };
+        if let Some(button_hit) = self.task_step_dialog_button_hit_at_for_kind(kind, column, row) {
+            self.perform_task_step_dialog_action(kind, button_hit.action());
+        }
+        point_in_rect(column, row, dialog_hit.dialog_area)
+    }
+
+    fn scroll_task_step_dialog_by_mouse(
+        &mut self,
+        kind: TaskStepDialogKind,
+        column: u16,
+        row: u16,
+        delta: isize,
+    ) -> bool {
+        let Some(hit) = self.task_step_dialog_hit_at_for_kind(kind, column, row) else {
+            return false;
+        };
+        if point_in_rect(column, row, hit.content_area) {
+            self.scroll_task_step_dialog_by_rows_for_kind(kind, delta.saturating_mul(3));
+        }
+        true
+    }
+
+    fn task_step_dialog_button_hit_at(
+        &self,
+        kind: TaskStepDialogKind,
+        column: u16,
+        row: u16,
+    ) -> Option<TaskStepDialogButtonHit> {
+        match kind {
+            TaskStepDialogKind::StepFailure => self
+                .layout
+                .step_failure_button_hits
+                .iter()
+                .find(|hit| point_in_rect(column, row, hit.area))
+                .copied()
+                .map(TaskStepDialogButtonHit::StepFailure),
+            TaskStepDialogKind::CompletionResult => self
+                .layout
+                .completion_result_button_hits
+                .iter()
+                .find(|hit| point_in_rect(column, row, hit.area))
+                .copied()
+                .map(TaskStepDialogButtonHit::CompletionResult),
+        }
+    }
+
+    fn task_step_dialog_body_hit(&self, kind: TaskStepDialogKind) -> Option<DialogBodyHit> {
+        match kind {
+            TaskStepDialogKind::StepFailure => self.layout.step_failure_body_hit.clone(),
+            TaskStepDialogKind::CompletionResult => self.layout.completion_result_body_hit.clone(),
+        }
+    }
+
+    fn task_step_dialog_hit_at(
+        &self,
+        kind: TaskStepDialogKind,
+        column: u16,
+        row: u16,
+    ) -> Option<DialogBodyHit> {
+        self.task_step_dialog_body_hit(kind)
+            .filter(|hit| point_in_rect(column, row, hit.dialog_area))
+    }
+
+    fn task_step_dialog_viewport_height(&self, kind: TaskStepDialogKind) -> u16 {
+        self.task_step_dialog_body_hit(kind)
+            .map(|hit| hit.viewport_height)
+            .unwrap_or(1)
+    }
+
+    fn task_step_dialog_max_scroll(&self, kind: TaskStepDialogKind) -> usize {
+        self.task_step_dialog_body_hit(kind)
+            .map(|hit| hit.max_scroll)
+            .unwrap_or(0)
+    }
+
+    fn with_pending_task_step_dialog_mut<R>(
+        &mut self,
+        kind: TaskStepDialogKind,
+        f: impl FnOnce(&mut dyn TaskStepDialogAccess) -> R,
+    ) -> Option<R> {
+        match kind {
+            TaskStepDialogKind::StepFailure => {
+                let index = self.active_step_failure_dialog_index()?;
+                let dialog = self.step_failure_dialogs.get_mut(index)?;
+                Some(f(dialog))
+            }
+            TaskStepDialogKind::CompletionResult => {
+                let index = self.active_completion_result_dialog_index()?;
+                let dialog = self.completion_result_dialogs.get_mut(index)?;
+                Some(f(dialog))
+            }
+        }
+    }
+
+    fn scroll_task_step_dialog_by_rows(&mut self, kind: TaskStepDialogKind, delta: isize) {
+        let max_scroll = self.task_step_dialog_max_scroll(kind);
+        self.with_pending_task_step_dialog_mut(kind, |dialog| {
+            let current = dialog.body_scroll();
+            let next = if delta.is_negative() {
+                current.saturating_sub(delta.unsigned_abs())
+            } else {
+                current.saturating_add(delta as usize).min(max_scroll)
+            };
+            *dialog.body_scroll_mut() = next;
+        });
+    }
+
+    fn set_task_step_dialog_scroll(&mut self, kind: TaskStepDialogKind, scroll: usize) {
+        let max_scroll = self.task_step_dialog_max_scroll(kind);
+        self.with_pending_task_step_dialog_mut(kind, |dialog| {
+            *dialog.body_scroll_mut() = scroll.min(max_scroll);
+        });
+    }
+
+    fn dismiss_step_failure_dialog(&mut self) {
+        self.dismiss_task_step_dialog(TaskStepDialogKind::StepFailure);
+    }
+
+    fn open_step_failure_dialog_run(&mut self) {
+        self.open_task_step_dialog_run(TaskStepDialogKind::StepFailure);
+    }
+
+    pub(in crate::tui) fn handle_step_failure_dialog_key(&mut self, key: KeyEvent) {
+        self.handle_task_step_dialog_key(TaskStepDialogKind::StepFailure, key);
+    }
+
+    pub(in crate::tui) fn handle_step_failure_dialog_mouse_down(
+        &mut self,
+        column: u16,
+        row: u16,
+    ) -> bool {
+        self.handle_task_step_dialog_mouse_down(TaskStepDialogKind::StepFailure, column, row)
+    }
+
+    pub(in crate::tui) fn scroll_step_failure_dialog_by_mouse(
+        &mut self,
+        column: u16,
+        row: u16,
+        delta: isize,
+    ) -> bool {
+        self.scroll_task_step_dialog_by_mouse(TaskStepDialogKind::StepFailure, column, row, delta)
+    }
+
+    pub(in crate::tui) fn step_failure_dialog_button_hit_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<StepFailureDialogButtonHit> {
+        match self.task_step_dialog_button_hit_at(TaskStepDialogKind::StepFailure, column, row)? {
+            TaskStepDialogButtonHit::StepFailure(hit) => Some(hit),
+            TaskStepDialogButtonHit::CompletionResult(_) => None,
+        }
+    }
+
+    pub(in crate::tui) fn step_failure_dialog_hit_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<DialogBodyHit> {
+        self.task_step_dialog_hit_at(TaskStepDialogKind::StepFailure, column, row)
+    }
+
+    fn step_failure_dialog_viewport_height(&self) -> u16 {
+        self.task_step_dialog_viewport_height(TaskStepDialogKind::StepFailure)
+    }
+
+    fn step_failure_dialog_max_scroll(&self) -> usize {
+        self.task_step_dialog_max_scroll(TaskStepDialogKind::StepFailure)
+    }
+
+    fn scroll_step_failure_dialog_by_rows(&mut self, delta: isize) {
+        self.scroll_task_step_dialog_by_rows(TaskStepDialogKind::StepFailure, delta);
+    }
+
+    fn set_step_failure_dialog_scroll(&mut self, scroll: usize) {
+        self.set_task_step_dialog_scroll(TaskStepDialogKind::StepFailure, scroll);
+    }
+
+    pub(in crate::tui) fn enqueue_completion_result_dialog_for_task(&mut self, task_id: Uuid) {
+        let Some(dialog) = self
+            .recent_task(task_id)
+            .and_then(completion_result_dialog_for_run)
+        else {
+            return;
+        };
+        self.completion_result_dialogs.push_back(dialog);
+    }
+
+    pub(in crate::tui) fn pending_completion_result_dialog(
+        &self,
+    ) -> Option<&CompletionResultDialog> {
+        self.active_completion_result_dialog_index()
+            .and_then(|index| self.completion_result_dialogs.get(index))
+    }
+
+    pub(in crate::tui) fn pending_completion_result_dialog_mut(
+        &mut self,
+    ) -> Option<&mut CompletionResultDialog> {
+        self.active_completion_result_dialog_index()
+            .and_then(|index| self.completion_result_dialogs.get_mut(index))
+    }
+
+    fn active_completion_result_dialog_index(&self) -> Option<usize> {
+        active_task_step_dialog_index(
+            TaskStepDialogKind::CompletionResult,
+            self.visible_non_question_modal.as_ref(),
+            self.completion_result_dialogs.iter(),
+            !self.completion_result_dialogs.is_empty(),
+        )
+    }
+
+    fn dismiss_completion_result_dialog(&mut self) {
+        self.dismiss_task_step_dialog(TaskStepDialogKind::CompletionResult);
+    }
+
+    fn open_completion_result_dialog_run(&mut self) {
+        self.open_task_step_dialog_run(TaskStepDialogKind::CompletionResult);
+    }
+
+    pub(in crate::tui) fn handle_completion_result_dialog_key(&mut self, key: KeyEvent) {
+        self.handle_task_step_dialog_key(TaskStepDialogKind::CompletionResult, key);
+    }
+
+    pub(in crate::tui) fn handle_completion_result_dialog_mouse_down(
+        &mut self,
+        column: u16,
+        row: u16,
+    ) -> bool {
+        self.handle_task_step_dialog_mouse_down(TaskStepDialogKind::CompletionResult, column, row)
+    }
+
+    pub(in crate::tui) fn scroll_completion_result_dialog_by_mouse(
+        &mut self,
+        column: u16,
+        row: u16,
+        delta: isize,
+    ) -> bool {
+        self.scroll_task_step_dialog_by_mouse(
+            TaskStepDialogKind::CompletionResult,
+            column,
+            row,
+            delta,
+        )
+    }
+
+    pub(in crate::tui) fn completion_result_dialog_button_hit_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<CompletionResultDialogButtonHit> {
+        match self.task_step_dialog_button_hit_at(
+            TaskStepDialogKind::CompletionResult,
+            column,
+            row,
+        )? {
+            TaskStepDialogButtonHit::StepFailure(_) => None,
+            TaskStepDialogButtonHit::CompletionResult(hit) => Some(hit),
+        }
+    }
+
+    pub(in crate::tui) fn completion_result_dialog_hit_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<DialogBodyHit> {
+        self.task_step_dialog_hit_at(TaskStepDialogKind::CompletionResult, column, row)
+    }
+
+    fn completion_result_dialog_viewport_height(&self) -> u16 {
+        self.task_step_dialog_viewport_height(TaskStepDialogKind::CompletionResult)
+    }
+
+    fn completion_result_dialog_max_scroll(&self) -> usize {
+        self.task_step_dialog_max_scroll(TaskStepDialogKind::CompletionResult)
+    }
+
+    fn scroll_completion_result_dialog_by_rows(&mut self, delta: isize) {
+        self.scroll_task_step_dialog_by_rows(TaskStepDialogKind::CompletionResult, delta);
+    }
+
+    fn set_completion_result_dialog_scroll(&mut self, scroll: usize) {
+        self.set_task_step_dialog_scroll(TaskStepDialogKind::CompletionResult, scroll);
+    }
+
+    pub(in crate::tui) fn pending_feature_suggestions_dialog(
+        &self,
+    ) -> Option<&FeatureSuggestionsDialog> {
+        self.active_feature_suggestions_dialog_index()
+            .and_then(|index| self.feature_suggestions_dialogs.get(index))
+    }
+
+    pub(in crate::tui) fn pending_feature_suggestions_dialog_mut(
+        &mut self,
+    ) -> Option<&mut FeatureSuggestionsDialog> {
+        self.active_feature_suggestions_dialog_index()
+            .and_then(|index| self.feature_suggestions_dialogs.get_mut(index))
+    }
+
+    fn active_feature_suggestions_dialog_index(&self) -> Option<usize> {
+        if let Some(VisibleNonQuestionModal::FeatureSuggestions { task_id }) =
+            self.visible_non_question_modal.as_ref()
+            && let Some(index) = self
+                .feature_suggestions_dialogs
+                .iter()
+                .position(|dialog| dialog.task_id == *task_id)
+        {
+            return Some(index);
+        }
+        (!self.feature_suggestions_dialogs.is_empty()).then_some(0)
+    }
+
+    fn dismiss_feature_suggestions_dialog(&mut self) {
+        let Some(index) = self.active_feature_suggestions_dialog_index() else {
+            return;
+        };
+        let Some(dialog) = self.feature_suggestions_dialogs.remove(index) else {
+            return;
+        };
+        let modal_key = feature_suggestions_dialog_modal_key(&dialog);
+        self.clear_visible_non_question_modal_key(&modal_key);
+        self.sync_modal_dialog_reveal_override();
+        self.restore_composer_focus_after_modal_dismissal();
+    }
+
+    pub(in crate::tui) fn handle_feature_suggestions_dialog_key(
+        &mut self,
+        key: KeyEvent,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        match key.code {
+            KeyCode::Esc => self.dismiss_feature_suggestions_dialog(),
+            KeyCode::Up => self.move_feature_suggestions_selection(-1),
+            KeyCode::Down => self.move_feature_suggestions_selection(1),
+            KeyCode::Char('f') => self.toggle_feature_suggestions_filter(),
+            KeyCode::Char('a') => self.confirm_add_all_visible_feature_suggestions(),
+            KeyCode::Enter => {
+                if let Some(index) = self
+                    .pending_feature_suggestions_dialog()
+                    .map(|dialog| dialog.selected)
+                    && let Err(error) = self.add_feature_suggestion_to_backlog(index, app_tx)
+                {
+                    self.error_message = Some(format!("{error:#}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::tui) fn handle_feature_suggestions_dialog_mouse_down(
+        &mut self,
+        column: u16,
+        row: u16,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> bool {
+        let Some(dialog_hit) = self.feature_suggestions_dialog_hit_at(column, row) else {
+            return false;
+        };
+        if let Some(hit) = self.feature_suggestion_add_hit_at(column, row) {
+            if let Some(dialog) = self.pending_feature_suggestions_dialog_mut() {
+                dialog.selected = hit.index.min(dialog.features.len().saturating_sub(1));
+            }
+            if let Err(error) = self.add_feature_suggestion_to_backlog(hit.index, app_tx) {
+                self.error_message = Some(format!("{error:#}"));
+            }
+        } else if let Some(hit) = self.feature_suggestion_row_hit_at(column, row)
+            && let Some(dialog) = self.pending_feature_suggestions_dialog_mut()
+        {
+            dialog.selected = hit.index.min(dialog.features.len().saturating_sub(1));
+        }
+        point_in_rect(column, row, dialog_hit.dialog_area)
+    }
+
+    pub(in crate::tui) fn scroll_feature_suggestions_dialog_by_mouse(
+        &mut self,
+        column: u16,
+        row: u16,
+        delta: isize,
+    ) -> bool {
+        let Some(hit) = self.feature_suggestions_dialog_hit_at(column, row) else {
+            return false;
+        };
+        if point_in_rect(column, row, hit.content_area) {
+            self.scroll_feature_suggestions_rendered_rows(
+                delta.saturating_mul(3),
+                hit.content_area.width,
+                hit.viewport_height as usize,
+            );
+        }
+        true
+    }
+
+    pub(in crate::tui) fn feature_suggestion_add_hit_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<FeatureSuggestionAddHit> {
+        self.layout
+            .feature_suggestion_add_hits
+            .iter()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .copied()
+    }
+
+    pub(in crate::tui) fn feature_suggestion_row_hit_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<FeatureSuggestionRowHit> {
+        self.layout
+            .feature_suggestion_row_hits
+            .iter()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .copied()
+    }
+
+    pub(in crate::tui) fn feature_suggestions_dialog_hit_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<DialogBodyHit> {
+        self.layout
+            .feature_suggestions_body_hit
+            .as_ref()
+            .filter(|hit| point_in_rect(column, row, hit.dialog_area))
+            .cloned()
+    }
+
+    fn move_feature_suggestions_selection(&mut self, delta: isize) {
+        let hit = self.layout.feature_suggestions_body_hit.clone();
+        let viewport_height = hit
+            .as_ref()
+            .map(|hit| hit.viewport_height as usize)
+            .unwrap_or(1)
+            .max(1);
+        let row_width = hit.as_ref().map(|hit| hit.content_area.width).unwrap_or(1);
+        let Some(dialog) = self.pending_feature_suggestions_dialog_mut() else {
+            return;
+        };
+        let len = dialog.features.len();
+        if len == 0 {
+            dialog.selected = 0;
+            dialog.scroll = 0;
+            return;
+        }
+        let mut controller = ExpandableCardController::default();
+        controller.update_visible(
+            &dialog.features,
+            |item| feature_suggestion_title_key(&item.suggestion.title),
+            |item| feature_suggestion_is_visible(dialog.filter, item),
+        );
+        if controller.visible_indices().is_empty() {
+            dialog.selected = 0;
+            dialog.scroll = 0;
+            return;
+        }
+        controller.select_source_index(&dialog.features, dialog.selected, |item| {
+            feature_suggestion_title_key(&item.suggestion.title)
+        });
+        controller.set_scroll(dialog.scroll);
+        if let Some(selected) = controller.move_selection(&dialog.features, delta, |item| {
+            feature_suggestion_title_key(&item.suggestion.title)
+        }) {
+            dialog.selected = selected;
+        }
+        dialog.scroll = controller.scroll();
+        let blocks = feature_suggestion_render_blocks(dialog, row_width);
+        if let Some((selected_start, selected_end)) =
+            feature_suggestion_selected_rendered_range(&blocks, dialog.selected)
+        {
+            dialog.scroll = feature_suggestion_scroll_to_selection(
+                dialog.scroll,
+                viewport_height,
+                selected_start,
+                selected_end,
+            );
+        }
+        let rendered_row_count = feature_suggestion_blocks_rendered_row_count(&blocks);
+        dialog.scroll = dialog
+            .scroll
+            .min(rendered_row_count.saturating_sub(viewport_height));
+    }
+
+    fn toggle_feature_suggestions_filter(&mut self) {
+        let Some(dialog) = self.pending_feature_suggestions_dialog_mut() else {
+            return;
+        };
+        let selected_key = dialog
+            .features
+            .get(dialog.selected)
+            .map(|item| feature_suggestion_title_key(&item.suggestion.title));
+        dialog.filter = match dialog.filter {
+            FeatureSuggestionFilter::All => FeatureSuggestionFilter::Sourced,
+            FeatureSuggestionFilter::Sourced => FeatureSuggestionFilter::All,
+        };
+        let visible = feature_suggestion_visible_indices(dialog);
+        dialog.selected = selected_key
+            .and_then(|key| {
+                visible.iter().copied().find(|index| {
+                    dialog.features.get(*index).is_some_and(|item| {
+                        feature_suggestion_title_key(&item.suggestion.title) == key
+                    })
+                })
+            })
+            .or_else(|| visible.first().copied())
+            .unwrap_or(0);
+        dialog.scroll = 0;
+    }
+
+    fn scroll_feature_suggestions_rendered_rows(
+        &mut self,
+        delta: isize,
+        row_width: u16,
+        viewport_height: usize,
+    ) {
+        let Some(dialog) = self.pending_feature_suggestions_dialog_mut() else {
+            return;
+        };
+        let viewport_height = viewport_height.max(1);
+        let rendered_row_count = feature_suggestion_rendered_row_count(dialog, row_width);
+        let max_scroll = rendered_row_count.saturating_sub(viewport_height);
+        dialog.scroll = if delta.is_negative() {
+            dialog.scroll.saturating_sub(delta.unsigned_abs())
+        } else {
+            dialog.scroll.saturating_add(delta as usize).min(max_scroll)
+        };
+        if let Some(index) =
+            feature_suggestion_index_at_rendered_row(dialog, row_width, dialog.scroll)
+        {
+            dialog.selected = index.min(dialog.features.len().saturating_sub(1));
+        }
+    }
+
+    fn add_feature_suggestion_to_backlog(
+        &mut self,
+        index: usize,
+        _app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        let Some(dialog_index) = self.active_feature_suggestions_dialog_index() else {
+            return Ok(());
+        };
+        let Some((added, prompt)) = self
+            .feature_suggestions_dialogs
+            .get(dialog_index)
+            .and_then(|dialog| dialog.features.get(index))
+            .map(|item| {
+                (
+                    item.added,
+                    feature_suggestion_backlog_prompt(&item.suggestion),
+                )
+            })
+        else {
+            return Ok(());
+        };
+        if added {
+            return Ok(());
+        }
+        if !self.ensure_workspace_owner("add feature suggestions to backlog") {
+            bail!("passive TUI cannot add feature suggestions to backlog");
+        }
+        let workflow_id = self.composer.workflow_id.clone();
+        let added = add_backlog_item(&self.state_dir, prompt, workflow_id, Vec::new(), &[])?;
+        if let Some(dialog) = self.feature_suggestions_dialogs.get_mut(dialog_index)
+            && let Some(item) = dialog.features.get_mut(index)
+        {
+            item.added = true;
+            dialog.selected = index.min(dialog.features.len().saturating_sub(1));
+        }
+        self.refresh_backlog();
+        if let Some(backlog_index) = self
+            .backlog_items
+            .iter()
+            .position(|existing| existing.id == added.id)
+        {
+            self.backlog_selected_line = backlog_index;
+            self.backlog_scroll = backlog_index;
+        }
+        self.status_message = Some("added feature suggestion to backlog".to_owned());
+        Ok(())
+    }
+
+    fn confirm_add_all_visible_feature_suggestions(&mut self) {
+        let Some(dialog) = self.pending_feature_suggestions_dialog() else {
+            return;
+        };
+        let count = feature_suggestion_visible_indices(dialog)
+            .into_iter()
+            .filter(|index| dialog.features.get(*index).is_some_and(|item| !item.added))
+            .count();
+        if count == 0 {
+            self.status_message = Some("no visible unadded feature suggestions".to_owned());
+            return;
+        }
+        let message = format!("Add all {count} visible, unadded feature suggestion(s) to Backlog?");
+        self.confirmation = Some((
+            message.clone(),
+            ConfirmAction::AddVisibleFeatureSuggestions {
+                task_id: dialog.task_id,
+            },
+        ));
+        self.visible_non_question_modal = Some(VisibleNonQuestionModal::Confirmation { message });
+    }
+
+    pub(in crate::tui) fn add_all_visible_feature_suggestions(
+        &mut self,
+        task_id: Uuid,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        let indices = self
+            .feature_suggestions_dialogs
+            .iter()
+            .find(|dialog| dialog.task_id == task_id)
+            .map(|dialog| {
+                feature_suggestion_visible_indices(dialog)
+                    .into_iter()
+                    .filter(|index| dialog.features.get(*index).is_some_and(|item| !item.added))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut added = 0;
+        for index in indices {
+            self.add_feature_suggestion_to_backlog(index, app_tx)?;
+            added += 1;
+        }
+        self.status_message = Some(format!("added {added} visible feature suggestion(s)"));
+        Ok(())
+    }
+
+    pub(in crate::tui) fn pending_audit_findings_dialog(&self) -> Option<&AuditFindingsDialog> {
+        self.active_audit_findings_dialog_index()
+            .and_then(|index| self.audit_findings_dialogs.get(index))
+    }
+
+    pub(in crate::tui) fn pending_audit_findings_dialog_mut(
+        &mut self,
+    ) -> Option<&mut AuditFindingsDialog> {
+        self.active_audit_findings_dialog_index()
+            .and_then(|index| self.audit_findings_dialogs.get_mut(index))
+    }
+
+    fn active_audit_findings_dialog_index(&self) -> Option<usize> {
+        if let Some(VisibleNonQuestionModal::AuditFindings { summary_task_id }) =
+            self.visible_non_question_modal.as_ref()
+            && let Some(index) = self
+                .audit_findings_dialogs
+                .iter()
+                .position(|dialog| dialog.summary_task_id == *summary_task_id)
+        {
+            return Some(index);
+        }
+        (!self.audit_findings_dialogs.is_empty()).then_some(0)
+    }
+
+    fn dismiss_audit_findings_dialog(&mut self) {
+        let Some(index) = self.active_audit_findings_dialog_index() else {
+            return;
+        };
+        let Some(dialog) = self.audit_findings_dialogs.remove(index) else {
+            return;
+        };
+        let modal_key = audit_findings_dialog_modal_key(&dialog);
+        self.clear_visible_non_question_modal_key(&modal_key);
+        self.sync_modal_dialog_reveal_override();
+        self.restore_composer_focus_after_modal_dismissal();
+    }
+
+    pub(in crate::tui) fn handle_audit_findings_dialog_key(
+        &mut self,
+        key: KeyEvent,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        match key.code {
+            KeyCode::Esc => self.dismiss_audit_findings_dialog(),
+            KeyCode::Up => self.move_audit_findings_selection(-1),
+            KeyCode::Down => self.move_audit_findings_selection(1),
+            KeyCode::Char('f') => self.toggle_audit_findings_filter(),
+            KeyCode::Char('b') => {
+                self.confirm_visible_audit_findings_batch(AuditFindingAction::Backlog)
+            }
+            KeyCode::Char('q') => {
+                self.confirm_visible_audit_findings_batch(AuditFindingAction::Enqueue)
+            }
+            KeyCode::Left | KeyCode::Right => self.toggle_audit_finding_selected_action(),
+            KeyCode::Enter => {
+                if let Err(error) = self.accept_selected_audit_finding_action(app_tx) {
+                    self.error_message = Some(format!("{error:#}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::tui) fn handle_audit_findings_dialog_mouse_down(
+        &mut self,
+        column: u16,
+        row: u16,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> bool {
+        let Some(dialog_hit) = self.audit_findings_dialog_hit_at(column, row) else {
+            return false;
+        };
+        if let Some(hit) = self.audit_finding_action_hit_at(column, row) {
+            if let Some(dialog) = self.pending_audit_findings_dialog_mut() {
+                dialog.selected = hit
+                    .index
+                    .min(audit_visible_card_count(dialog).saturating_sub(1));
+                dialog.selected_action = hit.action;
+            }
+            if hit.enabled {
+                let summary_task_id = self
+                    .pending_audit_findings_dialog()
+                    .map(|dialog| dialog.summary_task_id);
+                if let Some(summary_task_id) = summary_task_id
+                    && let Err(error) = self.run_audit_finding_action(
+                        summary_task_id,
+                        hit.index,
+                        hit.action,
+                        app_tx,
+                    )
+                {
+                    self.error_message = Some(format!("{error:#}"));
+                }
+            }
+        } else if let Some(hit) = self.audit_finding_row_hit_at(column, row)
+            && let Some(dialog) = self.pending_audit_findings_dialog_mut()
+        {
+            dialog.selected = hit
+                .index
+                .min(audit_visible_card_count(dialog).saturating_sub(1));
+            dialog.selected_action = AuditFindingAction::Backlog;
+        }
+        point_in_rect(column, row, dialog_hit.dialog_area)
+    }
+
+    pub(in crate::tui) fn scroll_audit_findings_dialog_by_mouse(
+        &mut self,
+        column: u16,
+        row: u16,
+        delta: isize,
+    ) -> bool {
+        let Some(hit) = self.audit_findings_dialog_hit_at(column, row) else {
+            return false;
+        };
+        if point_in_rect(column, row, hit.content_area) {
+            self.scroll_audit_findings_rendered_rows(
+                delta.saturating_mul(3),
+                hit.content_area.width,
+                hit.viewport_height as usize,
+            );
+        }
+        true
+    }
+
+    pub(in crate::tui) fn audit_finding_action_hit_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<AuditFindingActionHit> {
+        self.layout
+            .audit_finding_action_hits
+            .iter()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .copied()
+    }
+
+    pub(in crate::tui) fn audit_finding_row_hit_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<AuditFindingRowHit> {
+        self.layout
+            .audit_finding_row_hits
+            .iter()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .copied()
+    }
+
+    pub(in crate::tui) fn audit_findings_dialog_hit_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<DialogBodyHit> {
+        self.layout
+            .audit_findings_body_hit
+            .as_ref()
+            .filter(|hit| point_in_rect(column, row, hit.dialog_area))
+            .cloned()
+    }
+
+    fn move_audit_findings_selection(&mut self, delta: isize) {
+        let hit = self.layout.audit_findings_body_hit.clone();
+        let viewport_height = hit
+            .as_ref()
+            .map(|hit| hit.viewport_height as usize)
+            .unwrap_or(1)
+            .max(1);
+        let row_width = hit.as_ref().map(|hit| hit.content_area.width).unwrap_or(1);
+        let Some(dialog) = self.pending_audit_findings_dialog_mut() else {
+            return;
+        };
+        let keys = audit_card_keys(dialog);
+        let len = keys.len();
+        if len == 0 {
+            dialog.selected = 0;
+            dialog.scroll = 0;
+            return;
+        }
+        let mut controller = ExpandableCardController::default();
+        controller.update_visible(&keys, Clone::clone, |_| true);
+        debug_assert_eq!(controller.visible_indices().len(), len);
+        controller.select_source_index(&keys, dialog.selected, Clone::clone);
+        controller.set_scroll(dialog.scroll);
+        if let Some(selected) = controller.move_selection(&keys, delta, Clone::clone) {
+            dialog.selected = selected;
+        }
+        dialog.scroll = controller.scroll();
+        dialog.selected_action = AuditFindingAction::Backlog;
+        let blocks = audit_finding_render_blocks(dialog, row_width);
+        if let Some((selected_start, selected_end)) =
+            audit_finding_selected_rendered_range(&blocks, dialog.selected)
+        {
+            dialog.scroll = audit_finding_scroll_to_selection(
+                dialog.scroll,
+                viewport_height,
+                selected_start,
+                selected_end,
+            );
+        }
+        let rendered_row_count = audit_finding_blocks_rendered_row_count(&blocks);
+        dialog.scroll = dialog
+            .scroll
+            .min(rendered_row_count.saturating_sub(viewport_height));
+    }
+
+    fn toggle_audit_findings_filter(&mut self) {
+        let Some(dialog) = self.pending_audit_findings_dialog_mut() else {
+            return;
+        };
+        let selected_key = audit_card_keys(dialog).get(dialog.selected).cloned();
+        dialog.filter = match dialog.filter {
+            AuditCardFilter::Actionable => AuditCardFilter::All,
+            AuditCardFilter::All => AuditCardFilter::Actionable,
+        };
+        let keys = audit_card_keys(dialog);
+        dialog.selected = selected_key
+            .and_then(|key| keys.iter().position(|candidate| *candidate == key))
+            .unwrap_or(0);
+        dialog.selected_action = AuditFindingAction::Backlog;
+        dialog.scroll = 0;
+    }
+
+    fn scroll_audit_findings_rendered_rows(
+        &mut self,
+        delta: isize,
+        row_width: u16,
+        viewport_height: usize,
+    ) {
+        let Some(dialog) = self.pending_audit_findings_dialog_mut() else {
+            return;
+        };
+        let viewport_height = viewport_height.max(1);
+        let rendered_row_count = audit_finding_rendered_row_count(dialog, row_width);
+        let max_scroll = rendered_row_count.saturating_sub(viewport_height);
+        dialog.scroll = if delta.is_negative() {
+            dialog.scroll.saturating_sub(delta.unsigned_abs())
+        } else {
+            dialog.scroll.saturating_add(delta as usize).min(max_scroll)
+        };
+        if let Some(index) = audit_finding_index_at_rendered_row(dialog, row_width, dialog.scroll) {
+            dialog.selected = index.min(audit_visible_card_count(dialog).saturating_sub(1));
+            dialog.selected_action = AuditFindingAction::Backlog;
+        }
+    }
+
+    fn toggle_audit_finding_selected_action(&mut self) {
+        if let Some(dialog) = self.pending_audit_findings_dialog_mut()
+            && dialog.selected < dialog.findings.len()
+        {
+            dialog.selected_action = match dialog.selected_action {
+                AuditFindingAction::Backlog => AuditFindingAction::Enqueue,
+                AuditFindingAction::Enqueue => AuditFindingAction::Backlog,
+            };
+        }
+    }
+
+    fn accept_selected_audit_finding_action(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        let Some((summary_task_id, finding_index, action)) = self
+            .pending_audit_findings_dialog()
+            .filter(|dialog| dialog.selected < dialog.findings.len())
+            .map(|dialog| {
+                (
+                    dialog.summary_task_id,
+                    dialog.selected,
+                    dialog.selected_action,
+                )
+            })
+        else {
+            return Ok(());
+        };
+        self.run_audit_finding_action(summary_task_id, finding_index, action, app_tx)
+    }
+
+    fn confirm_visible_audit_findings_batch(&mut self, action: AuditFindingAction) {
+        let Some(dialog) = self.pending_audit_findings_dialog() else {
+            return;
+        };
+        let count = dialog
+            .findings
+            .iter()
+            .filter(|item| {
+                item.created.is_none()
+                    && Self::audit_codebase_finding_is_valid_for_action(&item.finding)
+                    && audit_codebase_finding_meets_min_severity(&item.finding, dialog.min_severity)
+            })
+            .count();
+        if count == 0 {
+            self.status_message = Some("no visible eligible uncreated audit findings".to_owned());
+            return;
+        }
+        let label = match action {
+            AuditFindingAction::Backlog => "add to Backlog",
+            AuditFindingAction::Enqueue => "queue",
+        };
+        let message = format!("{label} all {count} visible, eligible, uncreated audit finding(s)?");
+        self.confirmation = Some((
+            message.clone(),
+            ConfirmAction::BatchAuditFindings {
+                summary_task_id: dialog.summary_task_id,
+                action,
+            },
+        ));
+        self.visible_non_question_modal = Some(VisibleNonQuestionModal::Confirmation { message });
+    }
+
+    pub(in crate::tui) fn run_visible_audit_findings_batch(
+        &mut self,
+        summary_task_id: Uuid,
+        action: AuditFindingAction,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        let indices = self
+            .audit_findings_dialogs
+            .iter()
+            .find(|dialog| dialog.summary_task_id == summary_task_id)
+            .map(|dialog| {
+                dialog
+                    .findings
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| {
+                        item.created.is_none()
+                            && Self::audit_codebase_finding_is_valid_for_action(&item.finding)
+                            && audit_codebase_finding_meets_min_severity(
+                                &item.finding,
+                                dialog.min_severity,
+                            )
+                    })
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut created = 0;
+        for index in indices {
+            self.run_audit_finding_action(summary_task_id, index, action, app_tx)?;
+            created += 1;
+        }
+        self.status_message = Some(format!(
+            "processed {created} visible audit finding(s) with {}",
+            match action {
+                AuditFindingAction::Backlog => "Backlog",
+                AuditFindingAction::Enqueue => "Queue",
+            }
+        ));
+        Ok(())
+    }
+
+    pub(in crate::tui) fn run_audit_finding_action(
+        &mut self,
+        summary_task_id: Uuid,
+        finding_index: usize,
+        action: AuditFindingAction,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        self.run_audit_finding_action_with_visibility(
+            summary_task_id,
+            finding_index,
+            action,
+            app_tx,
+            AuditFindingActionVisibility {
+                should_open_output: false,
+                detached: true,
+                automatic_queue_now: false,
+            },
+        )
+    }
+
+    pub(in crate::tui) fn run_audit_finding_action_detached(
+        &mut self,
+        summary_task_id: Uuid,
+        finding_index: usize,
+        action: AuditFindingAction,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        self.run_audit_finding_action_with_visibility(
+            summary_task_id,
+            finding_index,
+            action,
+            app_tx,
+            AuditFindingActionVisibility {
+                should_open_output: false,
+                detached: true,
+                automatic_queue_now: true,
+            },
+        )
+    }
+
+    fn run_audit_finding_action_with_visibility(
+        &mut self,
+        summary_task_id: Uuid,
+        finding_index: usize,
+        action: AuditFindingAction,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        visibility: AuditFindingActionVisibility,
+    ) -> Result<()> {
+        if let Some(dialog) = self
+            .audit_findings_dialogs
+            .iter_mut()
+            .find(|dialog| dialog.summary_task_id == summary_task_id)
+        {
+            dialog.selected = finding_index.min(dialog.findings.len().saturating_sub(1));
+            dialog.selected_action = action;
+        }
+        match action {
+            AuditFindingAction::Backlog => {
+                self.create_audit_finding_backlog_task(summary_task_id, finding_index, app_tx)?;
+            }
+            AuditFindingAction::Enqueue => {
+                self.queue_audit_finding_fix_task(
+                    summary_task_id,
+                    finding_index,
+                    app_tx,
+                    visibility,
+                )?;
+            }
+        }
+        self.visible_non_question_modal =
+            Some(VisibleNonQuestionModal::AuditFindings { summary_task_id });
+        Ok(())
+    }
+
+    fn audit_finding_context(
+        &self,
+        summary_task_id: Uuid,
+        finding_index: usize,
+    ) -> Option<(
+        Utf8PathBuf,
+        String,
+        TaskOptions,
+        AuditCodebaseFinding,
+        Option<AuditFindingCreatedTask>,
+    )> {
+        self.audit_findings_dialogs
+            .iter()
+            .find(|dialog| dialog.summary_task_id == summary_task_id)
+            .and_then(|dialog| {
+                dialog.findings.get(finding_index).map(|item| {
+                    (
+                        dialog.target.clone(),
+                        dialog.workflow_id.clone(),
+                        dialog.options.clone(),
+                        item.finding.clone(),
+                        item.created.clone(),
+                    )
+                })
+            })
+    }
+
+    fn audit_codebase_finding_is_valid_for_action(finding: &AuditCodebaseFinding) -> bool {
+        [
+            finding.title.as_str(),
+            finding.severity.as_str(),
+            finding.confidence.as_str(),
+            finding.module.as_str(),
+            finding.category.as_str(),
+            finding.evidence.as_str(),
+            finding.location.path.as_str(),
+            finding.impact.as_str(),
+            finding.recommendation.as_str(),
+            finding.fix_prompt.as_str(),
+        ]
+        .into_iter()
+        .all(|value| !value.trim().is_empty())
+    }
+
+    fn create_audit_finding_backlog_task(
+        &mut self,
+        summary_task_id: Uuid,
+        finding_index: usize,
+        _app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        let Some((_, workflow_id, _, finding, created)) =
+            self.audit_finding_context(summary_task_id, finding_index)
+        else {
+            return Ok(());
+        };
+        if !Self::audit_codebase_finding_is_valid_for_action(&finding) {
+            return Ok(());
+        }
+        if created.is_some() {
+            return Ok(());
+        }
+        if !self.ensure_workspace_owner("add audit findings to backlog") {
+            bail!("passive TUI cannot add audit findings to backlog");
+        }
+        let prompt = finding.fix_prompt;
+        let added = add_backlog_item(
+            &self.state_dir,
+            prompt,
+            workflow_id,
+            vec![summary_task_id],
+            &[],
+        )?;
+        self.mark_audit_finding_created(
+            summary_task_id,
+            finding_index,
+            AuditFindingCreatedTask::Backlog(added.id),
+        );
+        self.refresh_backlog();
+        if let Some(backlog_index) = self
+            .backlog_items
+            .iter()
+            .position(|existing| existing.id == added.id)
+        {
+            self.backlog_selected_line = backlog_index;
+            self.backlog_scroll = backlog_index;
+        }
+        self.status_message = Some("added audit finding to backlog".to_owned());
+        Ok(())
+    }
+
+    fn queue_audit_finding_fix_task(
+        &mut self,
+        summary_task_id: Uuid,
+        finding_index: usize,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        visibility: AuditFindingActionVisibility,
+    ) -> Result<()> {
+        let Some((target, workflow_id, options, finding, created)) =
+            self.audit_finding_context(summary_task_id, finding_index)
+        else {
+            return Ok(());
+        };
+        if !Self::audit_codebase_finding_is_valid_for_action(&finding) {
+            return Ok(());
+        }
+        if created.is_some() {
+            return Ok(());
+        }
+        if !self
+            .workflows
+            .iter()
+            .any(|workflow| workflow.id == workflow_id)
+        {
+            bail!("unknown workflow '{workflow_id}'");
+        }
+        if !self.ensure_workspace_owner("queue audit finding fix tasks") {
+            bail!("passive TUI cannot queue audit finding fix tasks");
+        }
+        let prompt = finding.fix_prompt;
+        let depends_on = dedup_dialog_task_ids(
+            options
+                .depends_on()
+                .iter()
+                .copied()
+                .chain([summary_task_id]),
+        );
+        let options = options.with_depends_on(depends_on);
+        let mut fix_metadata = serde_json::json!({
+            "summary_task_id": summary_task_id.to_string(),
+            "finding_index": finding_index,
+        });
+        if visibility.automatic_queue_now {
+            fix_metadata["automatic_queue_now"] = serde_json::json!(true);
+        }
+        let input = WorkflowInput {
+            user_prompt: prompt.clone(),
+            target,
+            input: Some(serde_json::json!({
+                "audit_codebase_fix": fix_metadata
+            })),
+            image_attachments: Vec::new(),
+        };
+        let outcome = TaskRunner::new(built_in_registry()?, HarnessAdapterMap::real())
+            .prepare_start_with_storage_base(
+                &workflow_id,
+                input.clone(),
+                1,
+                options.clone(),
+                Some(&self.state_dir),
+            )?;
+        let task_id = outcome.task_id;
+        if outcome.status == TaskStatus::Blocked {
+            self.refresh_tasks();
+            self.mark_audit_finding_created(
+                summary_task_id,
+                finding_index,
+                AuditFindingCreatedTask::Queued(task_id),
+            );
+            self.status_message = Some(format!("audit finding fix task {task_id} blocked"));
+            return Ok(());
+        }
+        let manifest = TuiLaunchManifest::start_workflow(workflow_id.clone(), input, 1, options);
+        self.enqueue_prepared_task(
+            outcome,
+            workflow_id,
+            Some(prompt),
+            None,
+            visibility.should_open_output,
+            visibility.detached,
+            &manifest,
+            app_tx,
+        )?;
+        self.mark_audit_finding_created(
+            summary_task_id,
+            finding_index,
+            AuditFindingCreatedTask::Queued(task_id),
+        );
+        self.status_message = Some(format!("queued audit finding fix task {task_id}"));
+        Ok(())
+    }
+
+    fn mark_audit_finding_created(
+        &mut self,
+        summary_task_id: Uuid,
+        finding_index: usize,
+        created: AuditFindingCreatedTask,
+    ) {
+        if let Some(dialog) = self
+            .audit_findings_dialogs
+            .iter_mut()
+            .find(|dialog| dialog.summary_task_id == summary_task_id)
+            && let Some(item) = dialog.findings.get_mut(finding_index)
+        {
+            dialog.selected_action = match created {
+                AuditFindingCreatedTask::Backlog(_) => AuditFindingAction::Backlog,
+                AuditFindingCreatedTask::Queued(_) => AuditFindingAction::Enqueue,
+            };
+            item.created = Some(created);
+            dialog.selected = finding_index.min(dialog.findings.len().saturating_sub(1));
+        }
+    }
+
+    pub(in crate::tui) fn ensure_user_question_state(
+        &mut self,
+        question: &UserQuestionDialog,
+    ) -> &mut UserQuestionUiState {
+        let key = user_question_key(question);
+        let reset = !matches!(
+            self.user_question_state.as_ref(),
+            Some(state) if state.key == key
+        );
+        if reset {
+            let saved = self.saved_user_question_drafts.get(&key).cloned();
+            let mut draft = saved.clone().unwrap_or_else(UserQuestionDraftState::new);
+            if saved.is_none() && blocking_review(question).is_some() {
+                draft.review_filter = ReviewFindingFilter::MustFix;
+            }
+            draft.selected_option = if question.options.is_empty() {
+                0
+            } else {
+                draft
+                    .selected_option
+                    .min(question.options.len().saturating_sub(1))
+            };
+            self.user_question_state = Some(UserQuestionUiState::new(key.clone(), draft));
+        }
+        let state = self
+            .user_question_state
+            .as_mut()
+            .expect("user question state was initialized");
+        if question.options.is_empty() {
+            state.selected_option = 0;
+        } else {
+            state.selected_option = state
+                .selected_option
+                .min(question.options.len().saturating_sub(1));
+        }
+        state
+    }
+
+    pub(in crate::tui) fn stash_current_user_question_state(&mut self) {
+        let Some(state) = self.user_question_state.as_ref() else {
+            return;
+        };
+        self.saved_user_question_drafts
+            .insert(state.key.clone(), state.draft.clone());
+    }
+
+    fn dismiss_user_question_dialog(&mut self, question: &UserQuestionDialog) {
+        let selection_target = approval_body_selection_target(question);
+        self.clear_dialog_body_selection_target(&selection_target);
+        self.stash_current_user_question_state();
+        let key = user_question_key(question);
+        if let Some(task_key) = question.live_task_key {
+            self.dismiss_live_user_question_dialog(task_key, &key);
+        } else {
+            self.dismissed_user_questions.insert(key.clone());
+        }
+        self.release_protected_user_question(&key);
+        self.user_question_state = None;
+        self.sync_modal_dialog_reveal_override();
+        self.restore_composer_focus_after_modal_dismissal();
+    }
+
+    fn dismiss_live_user_question_dialog(&mut self, task_key: TaskKey, key: &UserQuestionKey) {
+        let mut dismissed_pending_question = false;
+        let mut promoted_key = None;
+        if let Some(active) = self.active_tasks.get_mut(&task_key) {
+            let pending_key = active
+                .task_id
+                .zip(active.pending_live_question.as_ref())
+                .map(|(task_id, question)| {
+                    UserQuestionKey::question(task_id, question.step_id.clone())
+                });
+            if pending_key.as_ref() == Some(key) && !active.queued_live_questions.is_empty() {
+                dismissed_pending_question = true;
+                active.pending_live_question = active.queued_live_questions.pop_front();
+                promoted_key = active
+                    .task_id
+                    .zip(active.pending_live_question.as_ref())
+                    .map(|(task_id, question)| {
+                        UserQuestionKey::question(task_id, question.step_id.clone())
+                    });
+            }
+        }
+
+        if dismissed_pending_question {
+            if let Some(promoted_key) = promoted_key {
+                self.dismissed_user_questions.remove(&promoted_key);
+                if &promoted_key != key {
+                    self.dismissed_user_questions.insert(key.clone());
+                }
+            } else {
+                self.dismissed_user_questions.insert(key.clone());
+            }
+        } else {
+            self.dismissed_user_questions.insert(key.clone());
+        }
+    }
+
+    pub(in crate::tui) fn pending_unprotected_user_question_dialog(
+        &self,
+    ) -> Option<UserQuestionDialog> {
+        if let Some(dialog) = self.pending_codex_session_user_question_dialog() {
+            return Some(dialog);
+        }
+
+        if let Some(dialog) = self.pending_live_user_question_dialog() {
+            return Some(dialog);
+        }
+
+        self.pending_persisted_user_question_dialog()
+    }
+
+    pub(in crate::tui) fn pending_user_question_dialog(&self) -> Option<UserQuestionDialog> {
+        if let Some(dialog) = self.protected_user_question_dialog() {
+            return Some(dialog);
+        }
+
+        self.pending_unprotected_user_question_dialog()
+    }
+
+    pub(in crate::tui) fn select_visible_modal_dialog(&mut self) -> Option<VisibleModalDialog> {
+        if !self.modal_dialogs_visible() {
+            self.visible_non_question_modal = None;
+            self.worktree_prune_confirmation_anchor = None;
+            return None;
+        }
+        let dashboard_visible = self.dashboard_visible_in_any_pane();
+
+        if self.protected_user_question_dialog().is_some() {
+            return Some(VisibleModalDialog::ProtectedUserQuestion);
+        }
+        if self.protected_user_question_key.is_some() {
+            self.protected_user_question_key = None;
+        }
+
+        if let Some(latched) = self.visible_non_question_modal.clone() {
+            if self.visible_non_question_modal_backed(&latched) {
+                if dashboard_visible {
+                    return Some(latched.dialog());
+                }
+            } else {
+                self.visible_non_question_modal = None;
+            }
+        }
+
+        if let Some((message, action)) = &self.confirmation
+            && dashboard_visible
+        {
+            if !matches!(action, ConfirmAction::PruneIdleWorktrees) {
+                self.worktree_prune_confirmation_anchor = None;
+            }
+            self.visible_non_question_modal = Some(VisibleNonQuestionModal::Confirmation {
+                message: message.clone(),
+            });
+            return Some(VisibleModalDialog::Confirmation);
+        }
+        let visible_question = if dashboard_visible {
+            self.pending_unprotected_user_question_dialog()
+        } else {
+            self.pending_codex_session_user_question_dialog()
+        };
+        if visible_question.is_some() {
+            return Some(VisibleModalDialog::UserQuestion);
+        }
+        if !dashboard_visible {
+            return None;
+        }
+        if let Some(dialog) = self.step_failure_dialogs.front() {
+            self.visible_non_question_modal = Some(step_failure_dialog_modal_key(dialog));
+            return Some(VisibleModalDialog::StepFailure);
+        }
+        if let Some(dialog) = self.completion_result_dialogs.front() {
+            self.visible_non_question_modal = Some(completion_result_dialog_modal_key(dialog));
+            return Some(VisibleModalDialog::CompletionResult);
+        }
+        if let Some(dialog) = self.feature_suggestions_dialogs.front() {
+            self.visible_non_question_modal = Some(feature_suggestions_dialog_modal_key(dialog));
+            return Some(VisibleModalDialog::FeatureSuggestions);
+        }
+        if let Some(dialog) = self.audit_findings_dialogs.front() {
+            self.visible_non_question_modal = Some(audit_findings_dialog_modal_key(dialog));
+            return Some(VisibleModalDialog::AuditFindings);
+        }
+        None
+    }
+
+    pub(in crate::tui) fn current_visible_modal_dialog(&self) -> Option<VisibleModalDialog> {
+        if !self.modal_dialogs_visible() {
+            return None;
+        }
+        let dashboard_visible = self.dashboard_visible_in_any_pane();
+        if self.protected_user_question_dialog().is_some() {
+            return Some(VisibleModalDialog::ProtectedUserQuestion);
+        }
+        if let Some(latched) = self.visible_non_question_modal.as_ref()
+            && self.visible_non_question_modal_backed(latched)
+            && dashboard_visible
+        {
+            return Some(latched.dialog());
+        }
+        if dashboard_visible && self.confirmation.is_some() {
+            return Some(VisibleModalDialog::Confirmation);
+        }
+        let visible_question = if dashboard_visible {
+            self.pending_unprotected_user_question_dialog()
+        } else {
+            self.pending_codex_session_user_question_dialog()
+        };
+        if visible_question.is_some() {
+            return Some(VisibleModalDialog::UserQuestion);
+        }
+        if !dashboard_visible {
+            return None;
+        }
+        if self.step_failure_dialogs.front().is_some() {
+            return Some(VisibleModalDialog::StepFailure);
+        }
+        if self.completion_result_dialogs.front().is_some() {
+            return Some(VisibleModalDialog::CompletionResult);
+        }
+        if self.feature_suggestions_dialogs.front().is_some() {
+            return Some(VisibleModalDialog::FeatureSuggestions);
+        }
+        if self.audit_findings_dialogs.front().is_some() {
+            return Some(VisibleModalDialog::AuditFindings);
+        }
+        None
+    }
+
+    pub(in crate::tui) fn clear_visible_non_question_modal(&mut self) {
+        self.visible_non_question_modal = None;
+    }
+
+    pub(in crate::tui) fn clear_visible_non_question_modal_key(
+        &mut self,
+        key: &VisibleNonQuestionModal,
+    ) {
+        if self
+            .visible_non_question_modal
+            .as_ref()
+            .is_some_and(|visible| visible == key)
+        {
+            self.visible_non_question_modal = None;
+        }
+    }
+
+    fn task_step_dialog_backed(
+        &self,
+        kind: TaskStepDialogKind,
+        task_id: Uuid,
+        step_id: &str,
+    ) -> bool {
+        match kind {
+            TaskStepDialogKind::StepFailure => self
+                .step_failure_dialogs
+                .iter()
+                .any(|dialog| task_step_dialog_matches(dialog, task_id, step_id)),
+            TaskStepDialogKind::CompletionResult => self
+                .completion_result_dialogs
+                .iter()
+                .any(|dialog| task_step_dialog_matches(dialog, task_id, step_id)),
+        }
+    }
+
+    fn visible_non_question_modal_backed(&self, key: &VisibleNonQuestionModal) -> bool {
+        match key {
+            VisibleNonQuestionModal::Confirmation { message } => self
+                .confirmation
+                .as_ref()
+                .is_some_and(|(current, _)| current == message),
+            VisibleNonQuestionModal::StepFailure { task_id, step_id } => {
+                self.task_step_dialog_backed(TaskStepDialogKind::StepFailure, *task_id, step_id)
+            }
+            VisibleNonQuestionModal::CompletionResult { task_id, step_id } => self
+                .task_step_dialog_backed(TaskStepDialogKind::CompletionResult, *task_id, step_id),
+            VisibleNonQuestionModal::FeatureSuggestions { task_id } => self
+                .feature_suggestions_dialogs
+                .iter()
+                .any(|dialog| dialog.task_id == *task_id),
+            VisibleNonQuestionModal::AuditFindings { summary_task_id } => self
+                .audit_findings_dialogs
+                .iter()
+                .any(|dialog| dialog.summary_task_id == *summary_task_id),
+        }
+    }
+
+    pub(in crate::tui) fn modal_dialog_notice(&self) -> Option<ModalDialogNotice> {
+        let count = self.pending_modal_dialog_count();
+        if count == 0 || self.modal_dialogs_visible() {
+            return None;
+        }
+        Some(ModalDialogNotice {
+            kind: self.pending_modal_dialog_notice_kind()?,
+            count,
+        })
+    }
+
+    pub(in crate::tui) fn modal_dialogs_visible(&self) -> bool {
+        self.pending_modal_dialog_count() > 0
+            && self.pending_modal_dialog_host_visible()
+            && (self.modal_dialog_reveal_override || self.composer.prompt.trim().is_empty())
+    }
+
+    pub(in crate::tui) fn reveal_pending_modal_dialogs(&mut self) {
+        if self.pending_modal_dialog_count() == 0 {
+            self.modal_dialog_reveal_override = false;
+            return;
+        }
+        match self.pending_modal_dialog_reveal_target() {
+            Some(ModalDialogRevealTarget::Dashboard) => {
+                self.open_existing_dashboard_or_create();
+            }
+            Some(ModalDialogRevealTarget::CodexSession(tab_id)) => {
+                self.activate_tab_by_id(tab_id);
+                self.restore_dismissed_codex_session_question_for_tab(tab_id);
+            }
+            None => {
+                self.modal_dialog_reveal_override = false;
+                return;
+            }
+        }
+        self.modal_dialog_reveal_override = true;
+        self.clear_transient_overlays();
+    }
+
+    fn pending_modal_dialog_host_visible(&self) -> bool {
+        let dashboard_visible = self.dashboard_visible_in_any_pane();
+        if let Some(question) = self.protected_user_question_dialog() {
+            return match modal_dialog_reveal_target_for_question(&question) {
+                ModalDialogRevealTarget::Dashboard => dashboard_visible,
+                ModalDialogRevealTarget::CodexSession(tab_id) => self
+                    .pane_tree
+                    .active_tab_ids()
+                    .into_iter()
+                    .any(|visible_tab_id| visible_tab_id == tab_id),
+            };
+        }
+        if dashboard_visible
+            && self
+                .visible_non_question_modal
+                .as_ref()
+                .is_some_and(|latched| self.visible_non_question_modal_backed(latched))
+        {
+            return true;
+        }
+        if dashboard_visible && self.confirmation.is_some() {
+            return true;
+        }
+        if self.pending_codex_session_user_question_dialog().is_some() {
+            return true;
+        }
+        dashboard_visible
+            && (self.pending_live_user_question_dialog().is_some()
+                || self.pending_persisted_user_question_dialog().is_some()
+                || self.step_failure_dialogs.front().is_some()
+                || self.completion_result_dialogs.front().is_some()
+                || self.feature_suggestions_dialogs.front().is_some()
+                || self.audit_findings_dialogs.front().is_some())
+    }
+
+    fn pending_modal_dialog_reveal_target(&self) -> Option<ModalDialogRevealTarget> {
+        if let Some(question) = self.protected_user_question_dialog() {
+            return Some(modal_dialog_reveal_target_for_question(&question));
+        }
+        if let Some((tab_id, _)) = self
+            .protected_user_question_key
+            .as_ref()
+            .filter(|key| {
+                self.pending_codex_session_user_question_keys()
+                    .contains(key)
+            })
+            .and_then(|key| key.codex_session_identity())
+        {
+            return Some(ModalDialogRevealTarget::CodexSession(tab_id));
+        }
+        if self.confirmation.is_some() {
+            return Some(ModalDialogRevealTarget::Dashboard);
+        }
+        if let Some(question) = self.pending_codex_session_user_question_dialog_including_hidden() {
+            return Some(modal_dialog_reveal_target_for_question(&question));
+        }
+        if self.pending_live_user_question_dialog().is_some()
+            || self.pending_persisted_user_question_dialog().is_some()
+            || self.step_failure_dialogs.front().is_some()
+            || self.completion_result_dialogs.front().is_some()
+            || self.feature_suggestions_dialogs.front().is_some()
+            || self.audit_findings_dialogs.front().is_some()
+        {
+            return Some(ModalDialogRevealTarget::Dashboard);
+        }
+        None
+    }
+
+    pub(in crate::tui) fn sync_modal_dialog_reveal_override(&mut self) {
+        if self.pending_modal_dialog_count() == 0 {
+            self.modal_dialog_reveal_override = false;
+            self.visible_non_question_modal = None;
+        }
+    }
+
+    pub(in crate::tui) fn pending_modal_dialog_count(&self) -> usize {
+        let protected_count = usize::from(self.protected_user_question_dialog().is_some());
+        protected_count
+            + usize::from(self.confirmation.is_some())
+            + self.pending_codex_session_user_question_dialog_count()
+            + self.pending_unprotected_user_question_dialog_count()
+            + self.step_failure_dialogs.len()
+            + self.completion_result_dialogs.len()
+            + self.feature_suggestions_dialogs.len()
+            + self.audit_findings_dialogs.len()
+    }
+
+    fn pending_modal_dialog_notice_kind(&self) -> Option<ModalDialogNoticeKind> {
+        if let Some(question) = self.protected_user_question_dialog() {
+            return Some(modal_notice_kind_for_question(&question));
+        }
+        if self.confirmation.is_some() {
+            return Some(ModalDialogNoticeKind::Confirmation);
+        }
+        if let Some(question) = self.pending_codex_session_user_question_dialog_including_hidden() {
+            return Some(modal_notice_kind_for_question(&question));
+        }
+        if let Some(question) = self.pending_unprotected_user_question_dialog() {
+            return Some(modal_notice_kind_for_question(&question));
+        }
+        if self.pending_step_failure_dialog().is_some() {
+            return Some(ModalDialogNoticeKind::StepFailure);
+        }
+        if self.pending_completion_result_dialog().is_some() {
+            return Some(ModalDialogNoticeKind::CompletionResult);
+        }
+        if self.pending_feature_suggestions_dialog().is_some() {
+            return Some(ModalDialogNoticeKind::FeatureSuggestions);
+        }
+        if self.pending_audit_findings_dialog().is_some() {
+            return Some(ModalDialogNoticeKind::AuditFindings);
+        }
+        None
+    }
+
+    fn pending_codex_session_user_question_dialog_count(&self) -> usize {
+        let protected = self.protected_user_question_key.as_ref();
+        self.pending_codex_session_user_question_keys()
+            .into_iter()
+            .filter(|key| Some(key) != protected)
+            .count()
+    }
+
+    fn pending_codex_session_user_question_dialog_including_hidden(
+        &self,
+    ) -> Option<UserQuestionDialog> {
+        self.tabs.iter().find_map(|tab| {
+            let MainTabKind::CodexSession(session) = &tab.kind else {
+                return None;
+            };
+            let turn_generation = session.active_turn_generation?;
+            let pending = session.pending_question.as_ref()?;
+            Some(UserQuestionDialog {
+                key: UserQuestionKey::codex_session(tab.id, turn_generation),
+                task_id: Uuid::nil(),
+                step_id: format!("codex-session-{}-{}", tab.id, turn_generation),
+                question: pending.question.clone(),
+                presentation: UserQuestionPresentation::Question,
+                options: pending.options.clone(),
+                checkpoint_body: None,
+                live_task_key: None,
+                question_kind: Some(pending.kind),
+            })
+        })
+    }
+
+    fn pending_unprotected_user_question_dialog_count(&self) -> usize {
+        let protected = self.protected_user_question_key.as_ref();
+        let mut count = 0;
+        let mut active_live_keys = Vec::new();
+        for active in self.active_tasks.values() {
+            let Some(task_id) = active.task_id else {
+                continue;
+            };
+            if let Some(question) = &active.pending_live_question {
+                let key = UserQuestionKey::question(task_id, question.step_id.clone());
+                active_live_keys.push(key.clone());
+                if Some(&key) != protected && !self.dismissed_user_questions.contains(&key) {
+                    count += 1;
+                }
+            }
+            for question in &active.queued_live_questions {
+                let key = UserQuestionKey::question(task_id, question.step_id.clone());
+                active_live_keys.push(key.clone());
+                if Some(&key) != protected && !self.dismissed_user_questions.contains(&key) {
+                    count += 1;
+                }
+            }
+        }
+        for run in &self.recent_tasks {
+            if run.metadata.status != TaskStatus::WaitingForUser {
+                continue;
+            }
+            for step in &run.metadata.steps {
+                if step.status != crate::artifacts::StepStatus::WaitingForUser {
+                    continue;
+                }
+                let Some(presentation) = persisted_waiting_question_presentation(run, &step.id)
+                else {
+                    continue;
+                };
+                let key = UserQuestionKey::new(run.metadata.id, step.id.clone(), &presentation);
+                if Some(&key) != protected
+                    && !self.dismissed_user_questions.contains(&key)
+                    && !active_live_keys.contains(&key)
+                {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    pub(in crate::tui) fn protected_user_question_waiter_count(&self) -> usize {
+        let Some(protected) = self.protected_user_question_key.as_ref() else {
+            return 0;
+        };
+        let mut count = 0;
+        for key in self.pending_codex_session_user_question_keys() {
+            if !self.dismissed_user_questions.contains(&key) && protected != &key {
+                count += 1;
+            }
+        }
+        let mut active_live_keys = Vec::new();
+        for active in self.active_tasks.values() {
+            let Some(task_id) = active.task_id else {
+                continue;
+            };
+            if let Some(question) = &active.pending_live_question {
+                let key = UserQuestionKey::question(task_id, question.step_id.clone());
+                active_live_keys.push(key.clone());
+                if !self.dismissed_user_questions.contains(&key) && protected != &key {
+                    count += 1;
+                }
+            }
+            for question in &active.queued_live_questions {
+                let key = UserQuestionKey::question(task_id, question.step_id.clone());
+                active_live_keys.push(key.clone());
+                if !self.dismissed_user_questions.contains(&key) || protected == &key {
+                    count += 1;
+                }
+            }
+        }
+        for run in &self.recent_tasks {
+            if run.metadata.status != TaskStatus::WaitingForUser {
+                continue;
+            }
+            for step in &run.metadata.steps {
+                if step.status != crate::artifacts::StepStatus::WaitingForUser {
+                    continue;
+                }
+                let Some(presentation) = persisted_waiting_question_presentation(run, &step.id)
+                else {
+                    continue;
+                };
+                let key = UserQuestionKey::new(run.metadata.id, step.id.clone(), &presentation);
+                if !self.dismissed_user_questions.contains(&key)
+                    && protected != &key
+                    && !active_live_keys.contains(&key)
+                {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    fn pending_persisted_user_question_dialog(&self) -> Option<UserQuestionDialog> {
+        let selected = self
+            .selected_task_card
+            .and_then(|selection| match selection {
+                TaskCardSelection::Recent(task_id) => self.recent_tasks.iter().find(|run| {
+                    run.metadata.id == task_id && self.task_has_visible_persisted_question(run)
+                }),
+                TaskCardSelection::Session(_) => None,
+                TaskCardSelection::Active(task_key) => self
+                    .active_tasks
+                    .get(&task_key)
+                    .and_then(|active| active.task_id)
+                    .and_then(|task_id| {
+                        self.recent_tasks.iter().find(|run| {
+                            run.metadata.id == task_id
+                                && self.task_has_visible_persisted_question(run)
+                        })
+                    }),
+            });
+        let run = selected.or_else(|| {
+            self.recent_tasks
+                .iter()
+                .filter(|run| {
+                    run.metadata.status == TaskStatus::WaitingForUser
+                        && self.task_has_visible_waiting_question(run)
+                })
+                .min_by_key(|run| run.metadata.created_at)
+        })?;
+        let step = self.visible_persisted_question_step(run)?;
+        self.persisted_user_question_dialog(run, &step.id)
+    }
+
+    pub(in crate::tui) fn protected_user_question_dialog(&self) -> Option<UserQuestionDialog> {
+        let protected = self.protected_user_question_key.as_ref()?;
+        if self.dismissed_user_questions.contains(protected) {
+            return None;
+        }
+        if let Some((tab_id, turn_generation)) = protected.codex_session_identity() {
+            return self
+                .codex_session_user_question_dialog_for(tab_id)
+                .filter(|dialog| {
+                    dialog.key == *protected
+                        && dialog
+                            .key
+                            .codex_session_identity()
+                            .is_some_and(|(_, generation)| generation == turn_generation)
+                });
+        }
+        if let Some(dialog) = live_user_question_dialog_for_key(self, protected) {
+            return Some(dialog);
+        }
+        let (task_id, step_id, _) = protected.workflow_identity()?;
+        self.recent_tasks
+            .iter()
+            .find(|run| run.metadata.id == task_id && self.task_has_visible_persisted_question(run))
+            .and_then(|run| self.persisted_user_question_dialog(run, step_id))
+            .filter(|dialog| user_question_key(dialog) == *protected)
+    }
+
+    pub(in crate::tui) fn protect_user_question_dialog(&mut self, question: &UserQuestionDialog) {
+        self.protected_user_question_key = Some(question.key.clone());
+    }
+
+    pub(in crate::tui) fn release_protected_user_question(&mut self, key: &UserQuestionKey) {
+        if self
+            .pending_user_question_submission
+            .as_ref()
+            .is_some_and(|pending| &pending.key == key)
+        {
+            self.pending_user_question_submission = None;
+        }
+        self.clear_dialog_button_focus_target(&DialogButtonFocusTarget::UserQuestion(key.clone()));
+        if self
+            .protected_user_question_key
+            .as_ref()
+            .is_some_and(|protected| protected == key)
+        {
+            self.protected_user_question_key = None;
+        }
+    }
+
+    pub(in crate::tui) fn restore_dismissed_user_question(&mut self, key: &UserQuestionKey) {
+        self.dismissed_user_questions.remove(key);
+        self.modal_dialog_reveal_override = true;
+    }
+
+    pub(in crate::tui) fn clear_transient_overlays(&mut self) {
+        self.command_palette = None;
+        self.interactive_picker = None;
+        self.branch_picker = None;
+        self.settings.popover = None;
+        self.charts.picker = None;
+        self.composer.popover = None;
+        self.composer.slash_completion = None;
+        self.composer.file_completion = None;
+        self.harness_limits_overlay = None;
+    }
+
+    fn persisted_user_question_dialog(
+        &self,
+        run: &RecentTask,
+        step_id: &str,
+    ) -> Option<UserQuestionDialog> {
+        let persisted = match run.metadata.status {
+            TaskStatus::WaitingForUser => {
+                let value = persisted_waiting_question_value(run, step_id)?;
+                let question = value
+                    .get("question")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("This workflow is waiting for user input.")
+                    .to_owned();
+                let presentation = question_presentation_from_value(&value);
+                let question_kind = value
+                    .get("question_kind")
+                    .cloned()
+                    .map(serde_json::from_value::<HarnessQuestionKind>)
+                    .transpose()
+                    .ok()
+                    .flatten();
+                let options = value
+                    .get("options")
+                    .cloned()
+                    .map(serde_json::from_value::<Vec<UserQuestionOption>>)
+                    .transpose()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                Some((question, presentation, question_kind, options, Some(value)))
+            }
+            TaskStatus::Blocked => {
+                let presentation =
+                    actionable_blocked_checkpoint_presentation_for_step(self, run, step_id)?;
+                let question = blocked_checkpoint_question(run, step_id, &presentation);
+                Some((question, presentation, None, Vec::new(), None))
+            }
+            _ => None,
+        }?;
+        let (question, presentation, question_kind, options, value) = persisted;
+        let checkpoint_body = match &presentation {
+            UserQuestionPresentation::Checkpoint { step } => {
+                let artifact_path = checkpoint_artifact_path(run, step);
+                if value.as_ref().and_then(queued_question_output_schema_title)
+                    == Some("ImplementationResult")
+                {
+                    match read_json::<ImplementationResult>(&artifact_path) {
+                        Ok(result) => Some(CheckpointBody::Implementation(result)),
+                        Err(_) => {
+                            checkpoint_artifact_text(&artifact_path).map(CheckpointBody::Text)
+                        }
+                    }
+                } else {
+                    checkpoint_artifact_text(&artifact_path).map(CheckpointBody::Text)
+                }
+            }
+            UserQuestionPresentation::PlanApproval { plan_step } => {
+                let artifact_path = checkpoint_artifact_path(run, plan_step);
+                std::fs::read_to_string(artifact_path)
+                    .ok()
+                    .map(CheckpointBody::Text)
+            }
+            UserQuestionPresentation::ReviewApproval { review_step } => {
+                let artifact_path = checkpoint_artifact_path(run, review_step);
+                match read_json::<ReviewResult>(artifact_path) {
+                    Ok(review) => Some(CheckpointBody::Review(review)),
+                    Err(_) => Some(CheckpointBody::Text(
+                        "Review artifact could not be parsed.".to_owned(),
+                    )),
+                }
+            }
+            UserQuestionPresentation::Failure { step } => {
+                let display_question = approval_question_display_text(&question);
+                Some(CheckpointBody::Text(failure_checkpoint_body_text(
+                    run,
+                    step,
+                    display_question.as_ref(),
+                )))
+            }
+            UserQuestionPresentation::GitConflictResolution { step } => {
+                let artifact_path = run
+                    .metadata
+                    .step(step)
+                    .and_then(|step| {
+                        step.auxiliary_artifacts.iter().rev().find(|artifact| {
+                            artifact.path.ends_with("conflict_resolution_result.json")
+                        })
+                    })
+                    .map(|artifact| run.task_dir.join(&artifact.path))
+                    .unwrap_or_else(|| run.task_dir.join("missing-conflict-resolution-result"));
+                match read_json::<GitConflictResolutionCheckpoint>(artifact_path) {
+                    Ok(result) => Some(CheckpointBody::GitConflictResolution(result)),
+                    Err(_) => Some(CheckpointBody::Text(
+                        "Conflict resolution artifact could not be parsed.".to_owned(),
+                    )),
+                }
+            }
+            UserQuestionPresentation::Question => None,
+        };
+        Some(UserQuestionDialog {
+            key: UserQuestionKey::new(run.metadata.id, step_id.to_owned(), &presentation),
+            task_id: run.metadata.id,
+            step_id: step_id.to_owned(),
+            question,
+            presentation,
+            options,
+            checkpoint_body,
+            live_task_key: None,
+            question_kind,
+        })
+    }
+
+    fn pending_live_user_question_dialog(&self) -> Option<UserQuestionDialog> {
+        let selected = self
+            .selected_task_card
+            .and_then(|selection| match selection {
+                TaskCardSelection::Active(task_key) => Some(task_key),
+                TaskCardSelection::Recent(_) | TaskCardSelection::Session(_) => None,
+            })
+            .and_then(|task_key| live_user_question_dialog_for(self, task_key));
+        selected.or_else(|| {
+            self.active_tasks
+                .keys()
+                .copied()
+                .find_map(|task_key| live_user_question_dialog_for(self, task_key))
+        })
+    }
+
+    pub(in crate::tui) fn task_has_visible_waiting_question(&self, run: &RecentTask) -> bool {
+        self.visible_waiting_question_step(run).is_some()
+    }
+
+    fn task_has_visible_persisted_question(&self, run: &RecentTask) -> bool {
+        self.visible_persisted_question_step(run).is_some()
+    }
+
+    fn visible_persisted_question_step<'b>(
+        &self,
+        run: &'b RecentTask,
+    ) -> Option<&'b crate::artifacts::StepTaskMetadata> {
+        self.visible_waiting_question_step(run)
+            .or_else(|| self.visible_restored_blocked_question_step(run))
+    }
+
+    pub(in crate::tui) fn resume_task_or_reopen_user_input(
+        &mut self,
+        task_id: Uuid,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        if !self.ensure_workspace_owner("resume tasks") {
+            bail!("passive TUI cannot resume tasks");
+        }
+        if self.reopen_waiting_user_input(task_id) {
+            self.confirmation = None;
+            self.status_message = Some(format!("waiting for user input on {task_id}"));
+            return Ok(());
+        }
+        let Some(run) = self.recent_task(task_id) else {
+            bail!("task {task_id} metadata unavailable");
+        };
+        let status = run.metadata.status;
+        let has_stale_running_step = run
+            .metadata
+            .steps
+            .iter()
+            .any(|step| step.status == crate::artifacts::StepStatus::Running);
+        match status {
+            TaskStatus::Stopped | TaskStatus::Failed | TaskStatus::WaitingForDependencies => {
+                self.launch_resume_task(task_id, app_tx)
+            }
+            TaskStatus::Blocked if self.reopen_blocked_checkpoint(task_id) => {
+                self.confirmation = None;
+                self.status_message = Some(format!("blocked checkpoint waiting on {task_id}"));
+                Ok(())
+            }
+            TaskStatus::Blocked
+                if self
+                    .recent_task(task_id)
+                    .is_some_and(|run| self.dashboard_task_card_resume_action_available(run)) =>
+            {
+                self.launch_resume_task(task_id, app_tx)
+            }
+            TaskStatus::WaitingForUser if has_stale_running_step => {
+                self.launch_resume_task(task_id, app_tx)
+            }
+            TaskStatus::WaitingForUser => {
+                self.status_message = Some("waiting task has no user input dialog".to_owned());
+                Ok(())
+            }
+            _ => bail!("only stopped, failed, waiting, or reworkable blocked tasks can be resumed"),
+        }
+    }
+
+    fn reopen_waiting_user_input(&mut self, task_id: Uuid) -> bool {
+        let mut keys = Vec::new();
+        for active in self.active_tasks.values() {
+            if active.task_id == Some(task_id)
+                && let Some(question) = &active.pending_live_question
+            {
+                keys.push(UserQuestionKey::question(task_id, question.step_id.clone()));
+            }
+            if active.task_id == Some(task_id) {
+                keys.extend(
+                    active.queued_live_questions.iter().map(|question| {
+                        UserQuestionKey::question(task_id, question.step_id.clone())
+                    }),
+                );
+            }
+        }
+        if let Some(run) = self.recent_task(task_id) {
+            for step in &run.metadata.steps {
+                if step.status == crate::artifacts::StepStatus::WaitingForUser
+                    && let Some(presentation) =
+                        persisted_waiting_question_presentation(run, &step.id)
+                {
+                    keys.push(UserQuestionKey::new(
+                        task_id,
+                        step.id.clone(),
+                        &presentation,
+                    ));
+                }
+            }
+        }
+        if keys.is_empty() {
+            return false;
+        }
+        for key in keys {
+            self.dismissed_user_questions.remove(&key);
+        }
+        self.plan_approval_feedback = None;
+        self.modal_dialog_reveal_override = true;
+        true
+    }
+
+    fn reopen_blocked_checkpoint(&mut self, task_id: Uuid) -> bool {
+        let Some(run) = self.recent_task(task_id) else {
+            return false;
+        };
+        let Some((step_id, presentation)) = actionable_blocked_checkpoint_presentation(self, run)
+        else {
+            return false;
+        };
+        let key = UserQuestionKey::new(task_id, step_id, &presentation);
+        self.restored_blocked_questions.insert(key.clone());
+        self.dismissed_user_questions.remove(&key);
+        self.plan_approval_feedback = None;
+        self.modal_dialog_reveal_override = true;
+        true
+    }
+
+    pub(in crate::tui) fn visible_waiting_question_step<'b>(
+        &self,
+        run: &'b RecentTask,
+    ) -> Option<&'b crate::artifacts::StepTaskMetadata> {
+        run.metadata.steps.iter().find(|step| {
+            if step.status != crate::artifacts::StepStatus::WaitingForUser {
+                return false;
+            }
+            let Some(presentation) = persisted_waiting_question_presentation(run, &step.id) else {
+                return false;
+            };
+            !self
+                .dismissed_user_questions
+                .contains(&UserQuestionKey::new(
+                    run.metadata.id,
+                    step.id.clone(),
+                    &presentation,
+                ))
+        })
+    }
+
+    fn visible_restored_blocked_question_step<'b>(
+        &self,
+        run: &'b RecentTask,
+    ) -> Option<&'b crate::artifacts::StepTaskMetadata> {
+        if run.metadata.status != TaskStatus::Blocked {
+            return None;
+        }
+        let (step_id, presentation) = actionable_blocked_checkpoint_presentation(self, run)?;
+        let key = UserQuestionKey::new(run.metadata.id, step_id.clone(), &presentation);
+        if !self.restored_blocked_questions.contains(&key)
+            || self.dismissed_user_questions.contains(&key)
+        {
+            return None;
+        }
+        run.metadata.step(&step_id)
+    }
+
+    pub(in crate::tui) fn handle_user_question_key(
+        &mut self,
+        key: KeyEvent,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<()> {
+        let Some(question) = self.pending_user_question_dialog() else {
+            return Ok(());
+        };
+        if self.user_question_submission_pending_for(&question.key) {
+            return Ok(());
+        }
+        if self.handle_dialog_body_selection_key(key) {
+            return Ok(());
+        }
+        let editing_feedback = self
+            .plan_approval_feedback
+            .as_ref()
+            .is_some_and(|feedback| {
+                feedback.task_id == question.task_id && feedback.step_id == question.step_id
+            });
+        if editing_feedback {
+            if matches!(
+                question.presentation,
+                UserQuestionPresentation::Checkpoint { .. }
+                    | UserQuestionPresentation::PlanApproval { .. }
+                    | UserQuestionPresentation::ReviewApproval { .. }
+                    | UserQuestionPresentation::Failure { .. }
+                    | UserQuestionPresentation::GitConflictResolution { .. }
+            ) && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+                && self.handle_approval_scroll_key(&question, key, true)
+            {
+                return Ok(());
+            }
+            if key.code == KeyCode::Esc {
+                self.plan_approval_feedback = None;
+                self.dismiss_user_question_dialog(&question);
+                return Ok(());
+            }
+            let action = if let Some(feedback) = self.plan_approval_feedback.as_mut() {
+                handle_dialog_text_edit_key(&mut feedback.edit, key)
+            } else {
+                DialogTextEditKeyAction::Ignored
+            };
+            if action == DialogTextEditKeyAction::Submit {
+                if !self.ensure_workspace_owner("answer task questions") {
+                    return Ok(());
+                }
+                let feedback_text = self
+                    .plan_approval_feedback
+                    .as_ref()
+                    .map(|feedback| feedback.edit.trimmed_text())
+                    .unwrap_or_default();
+                self.plan_approval_feedback = None;
+                let selection_target = approval_body_selection_target(&question);
+                self.clear_dialog_body_selection_target(&selection_target);
+                reject_plan_approval(
+                    &self.state_dir,
+                    question.task_id,
+                    &question.step_id,
+                    &feedback_text,
+                )?;
+                let key_id = user_question_key(&question);
+                self.dismissed_user_questions.remove(&key_id);
+                self.restored_blocked_questions.remove(&key_id);
+                self.release_protected_user_question(&key_id);
+                self.user_question_state = None;
+                self.saved_user_question_drafts.remove(&key_id);
+                self.refresh_tasks();
+                self.launch_resume_task(question.task_id, app_tx)?;
+            }
+            return Ok(());
+        }
+        if matches!(
+            question.presentation,
+            UserQuestionPresentation::ReviewApproval { .. }
+        ) {
+            match key.code {
+                KeyCode::Char('f' | 'F') => {
+                    self.toggle_review_finding_filter(&question);
+                    return Ok(());
+                }
+                KeyCode::Up => {
+                    self.move_review_finding_selection(&question, -1);
+                    return Ok(());
+                }
+                KeyCode::Down => {
+                    self.move_review_finding_selection(&question, 1);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        if matches!(
+            question.presentation,
+            UserQuestionPresentation::Checkpoint { .. }
+                | UserQuestionPresentation::PlanApproval { .. }
+                | UserQuestionPresentation::ReviewApproval { .. }
+                | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::GitConflictResolution { .. }
+        ) {
+            match key.code {
+                KeyCode::Left => {
+                    self.move_approval_button_focus(&question, -1);
+                    return Ok(());
+                }
+                KeyCode::Right => {
+                    self.move_approval_button_focus(&question, 1);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        if matches!(
+            question.presentation,
+            UserQuestionPresentation::Checkpoint { .. }
+                | UserQuestionPresentation::PlanApproval { .. }
+                | UserQuestionPresentation::ReviewApproval { .. }
+                | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::GitConflictResolution { .. }
+        ) && matches!(key.code, KeyCode::Char('v' | 'V'))
+        {
+            self.handle_approval_button_action(
+                &question,
+                ApprovalButton::ViewDiffs,
+                app_tx,
+                log_tx,
+            )?;
+            return Ok(());
+        }
+        if matches!(
+            question.presentation,
+            UserQuestionPresentation::Checkpoint { .. }
+                | UserQuestionPresentation::PlanApproval { .. }
+                | UserQuestionPresentation::ReviewApproval { .. }
+                | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::GitConflictResolution { .. }
+        ) && key.code == KeyCode::Enter
+            && key.modifiers.is_empty()
+            && self.focused_approval_action_button(&question) == ApprovalButton::ViewDiffs
+        {
+            self.handle_approval_button_action(
+                &question,
+                ApprovalButton::ViewDiffs,
+                app_tx,
+                log_tx,
+            )?;
+            return Ok(());
+        }
+        match (&question.presentation, key.code) {
+            (UserQuestionPresentation::Question, _) if !question.options.is_empty() => {
+                self.handle_ordinary_user_question_key(&question, key, app_tx, log_tx)?;
+            }
+            (
+                UserQuestionPresentation::Checkpoint { .. }
+                | UserQuestionPresentation::PlanApproval { .. }
+                | UserQuestionPresentation::ReviewApproval { .. }
+                | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::GitConflictResolution { .. },
+                KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Home
+                | KeyCode::End,
+            ) => {
+                self.handle_approval_scroll_key(&question, key, false);
+            }
+            (_, KeyCode::Esc) => {
+                self.dismiss_user_question_dialog(&question);
+            }
+            (
+                UserQuestionPresentation::Checkpoint { .. }
+                | UserQuestionPresentation::PlanApproval { .. }
+                | UserQuestionPresentation::ReviewApproval { .. }
+                | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::GitConflictResolution { .. },
+                KeyCode::Enter,
+            ) if key.modifiers.is_empty() => {
+                let button = self.focused_approval_action_button(&question);
+                self.handle_approval_button_action(&question, button, app_tx, log_tx)?;
+            }
+            (
+                UserQuestionPresentation::Checkpoint { .. }
+                | UserQuestionPresentation::PlanApproval { .. }
+                | UserQuestionPresentation::ReviewApproval { .. }
+                | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::GitConflictResolution { .. },
+                KeyCode::Char('c' | 'C' | 'a' | 'A'),
+            ) => {
+                self.handle_approval_button_action(
+                    &question,
+                    ApprovalButton::Continue,
+                    app_tx,
+                    log_tx,
+                )?;
+            }
+            (
+                UserQuestionPresentation::Checkpoint { .. }
+                | UserQuestionPresentation::PlanApproval { .. }
+                | UserQuestionPresentation::ReviewApproval { .. }
+                | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::GitConflictResolution { .. },
+                KeyCode::Char('r' | 'R'),
+            ) => {
+                self.handle_approval_button_action(
+                    &question,
+                    ApprovalButton::Retry,
+                    app_tx,
+                    log_tx,
+                )?;
+            }
+            (
+                UserQuestionPresentation::Checkpoint { .. }
+                | UserQuestionPresentation::PlanApproval { .. }
+                | UserQuestionPresentation::ReviewApproval { .. }
+                | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::GitConflictResolution { .. },
+                KeyCode::Char('s' | 'S'),
+            ) => {
+                self.handle_approval_button_action(
+                    &question,
+                    ApprovalButton::Block,
+                    app_tx,
+                    log_tx,
+                )?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(in crate::tui) fn handle_user_question_paste(&mut self, text: &str) {
+        let Some(question) = self.pending_user_question_dialog() else {
+            return;
+        };
+        if self.user_question_submission_pending_for(&question.key) {
+            return;
+        }
+        let editing_feedback = self
+            .plan_approval_feedback
+            .as_ref()
+            .is_some_and(|feedback| {
+                feedback.task_id == question.task_id && feedback.step_id == question.step_id
+            });
+        if editing_feedback {
+            if let Some(feedback) = self.plan_approval_feedback.as_mut() {
+                handle_dialog_text_edit_paste(&mut feedback.edit, text);
+            }
+            return;
+        }
+        if !matches!(question.presentation, UserQuestionPresentation::Question) {
+            return;
+        }
+        if self.ensure_user_question_state(&question).editing_notes {
+            let state = self.ensure_user_question_state(&question);
+            handle_dialog_text_edit_paste(&mut state.notes, text);
+        }
+    }
+
+    fn handle_ordinary_user_question_key(
+        &mut self,
+        question: &UserQuestionDialog,
+        key: KeyEvent,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<()> {
+        let editing_notes = self.ensure_user_question_state(question).editing_notes;
+        if key.code == KeyCode::Esc {
+            self.dismiss_user_question_dialog(question);
+            return Ok(());
+        }
+        if editing_notes {
+            let action = {
+                let state = self.ensure_user_question_state(question);
+                handle_dialog_text_edit_key(&mut state.notes, key)
+            };
+            if action == DialogTextEditKeyAction::Submit {
+                let (index, notes) = {
+                    let state = self.ensure_user_question_state(question);
+                    (state.selected_option, state.notes.text.clone())
+                };
+                self.answer_user_question_option(question, index, Some(notes), app_tx, log_tx)?;
+            }
+            return Ok(());
+        }
+
+        match key.code {
+            KeyCode::Up => self.move_user_question_selection(question, -1),
+            KeyCode::Down => self.move_user_question_selection(question, 1),
+            KeyCode::Enter => {
+                let index = self.ensure_user_question_state(question).selected_option;
+                self.activate_user_question_option(question, index, app_tx, log_tx)?;
+            }
+            KeyCode::Char(ch) if ch.is_ascii_digit() => {
+                let Some(digit) = ch.to_digit(10) else {
+                    return Ok(());
+                };
+                let Some(index) = digit.checked_sub(1).map(|digit| digit as usize) else {
+                    return Ok(());
+                };
+                self.activate_user_question_option(question, index, app_tx, log_tx)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn move_user_question_selection(&mut self, question: &UserQuestionDialog, delta: isize) {
+        if question.options.is_empty() {
+            return;
+        }
+        let len = question.options.len();
+        let state = self.ensure_user_question_state(question);
+        state.selected_option = move_index(state.selected_option, len, delta);
+    }
+
+    pub(in crate::tui) fn scroll_approval_body_by_mouse(&mut self, delta: isize) {
+        let Some(question) = self.pending_user_question_dialog() else {
+            return;
+        };
+        if !matches!(
+            question.presentation,
+            UserQuestionPresentation::Checkpoint { .. }
+                | UserQuestionPresentation::PlanApproval { .. }
+                | UserQuestionPresentation::ReviewApproval { .. }
+                | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::GitConflictResolution { .. }
+        ) {
+            return;
+        }
+        self.scroll_approval_body_by_rows(&question, delta.saturating_mul(3));
+    }
+
+    fn toggle_review_finding_filter(&mut self, question: &UserQuestionDialog) {
+        let state = self.ensure_user_question_state(question);
+        state.review_filter = match state.review_filter {
+            ReviewFindingFilter::MustFix => ReviewFindingFilter::All,
+            ReviewFindingFilter::All => ReviewFindingFilter::MustFix,
+        };
+        sync_review_card_state(question, state);
+        state.approval_body_scroll = 0;
+    }
+
+    fn move_review_finding_selection(&mut self, question: &UserQuestionDialog, delta: isize) {
+        let Some(CheckpointBody::Review(review)) = question.checkpoint_body.as_ref() else {
+            return;
+        };
+        let state = self.ensure_user_question_state(question);
+        sync_review_card_state(question, state);
+        let mut controller = ExpandableCardController::default();
+        controller.update_visible(&review.findings, review_finding_stable_key, |_| true);
+        controller.select_source_index(
+            &review.findings,
+            state.review_selected,
+            review_finding_stable_key,
+        );
+        controller.update_visible(&review.findings, review_finding_stable_key, |finding| {
+            state.review_filter == ReviewFindingFilter::All || finding.blocking
+        });
+        if let Some(selected) =
+            controller.move_selection(&review.findings, delta, review_finding_stable_key)
+        {
+            state.review_selected = selected;
+            state.review_selected_key = Some(review_finding_stable_key(&review.findings[selected]));
+        }
+    }
+
+    pub(in crate::tui) fn handle_review_card_mouse_down(&mut self, column: u16, row: u16) -> bool {
+        let Some(hit) = self.approval_body_hit_at(column, row) else {
+            return false;
+        };
+        let Some(question) = self.pending_user_question_dialog() else {
+            return false;
+        };
+        if !matches!(
+            question.presentation,
+            UserQuestionPresentation::ReviewApproval { .. }
+        ) || !point_in_rect(column, row, hit.text_area)
+        {
+            return false;
+        }
+        let rendered_row = hit
+            .scroll
+            .saturating_add(row.saturating_sub(hit.text_area.y) as usize);
+        if hit.review_filter_row == Some(rendered_row) {
+            self.toggle_review_finding_filter(&question);
+            return true;
+        }
+        let Some(index) = ExpandableCardController::<usize>::source_index_at_row(
+            &hit.review_card_ranges,
+            rendered_row,
+        ) else {
+            return false;
+        };
+        let Some(CheckpointBody::Review(review)) = question.checkpoint_body.as_ref() else {
+            return false;
+        };
+        let Some(finding) = review.findings.get(index) else {
+            return false;
+        };
+        let state = self.ensure_user_question_state(&question);
+        state.review_selected = index;
+        state.review_selected_key = Some(review_finding_stable_key(finding));
+        true
+    }
+
+    fn handle_approval_scroll_key(
+        &mut self,
+        question: &UserQuestionDialog,
+        key: KeyEvent,
+        feedback_active: bool,
+    ) -> bool {
+        let viewport_height = self
+            .layout
+            .approval_body_hit
+            .as_ref()
+            .filter(|hit| hit.key == question.key)
+            .map(|hit| hit.viewport_height.max(1) as isize)
+            .unwrap_or(1);
+        match key.code {
+            KeyCode::Up if !feedback_active => self.scroll_approval_body_by_rows(question, -1),
+            KeyCode::Down if !feedback_active => self.scroll_approval_body_by_rows(question, 1),
+            KeyCode::PageUp => self.scroll_approval_body_by_rows(question, -viewport_height),
+            KeyCode::PageDown => self.scroll_approval_body_by_rows(question, viewport_height),
+            KeyCode::Home => self.set_approval_body_scroll(question, 0),
+            KeyCode::End => {
+                let max_scroll = self
+                    .layout
+                    .approval_body_hit
+                    .as_ref()
+                    .filter(|hit| hit.key == question.key)
+                    .map(|hit| hit.max_scroll)
+                    .unwrap_or(0);
+                self.set_approval_body_scroll(question, max_scroll);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn scroll_approval_body_by_rows(&mut self, question: &UserQuestionDialog, delta: isize) {
+        let max_scroll = self
+            .layout
+            .approval_body_hit
+            .as_ref()
+            .filter(|hit| hit.key == question.key)
+            .map(|hit| hit.max_scroll)
+            .unwrap_or(0);
+        let state = self.ensure_user_question_state(question);
+        let current = state.approval_body_scroll;
+        state.approval_body_scroll = if delta.is_negative() {
+            current.saturating_sub(delta.unsigned_abs())
+        } else {
+            current.saturating_add(delta as usize).min(max_scroll)
+        };
+    }
+
+    fn set_approval_body_scroll(&mut self, question: &UserQuestionDialog, scroll: usize) {
+        let max_scroll = self
+            .layout
+            .approval_body_hit
+            .as_ref()
+            .filter(|hit| hit.key == question.key)
+            .map(|hit| hit.max_scroll)
+            .unwrap_or(scroll);
+        self.ensure_user_question_state(question)
+            .approval_body_scroll = scroll.min(max_scroll);
+    }
+
+    fn activate_user_question_option(
+        &mut self,
+        question: &UserQuestionDialog,
+        index: usize,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<()> {
+        let Some(option) = question.options.get(index) else {
+            return Ok(());
+        };
+        let state = self.ensure_user_question_state(question);
+        state.selected_option = index;
+        if is_none_of_the_above(option) {
+            state.editing_notes = true;
+            return Ok(());
+        }
+        if index != state.initial_selected_option
+            && question.question_kind != Some(HarnessQuestionKind::CodexAppServerApproval)
+        {
+            self.pending_user_question_submission = Some(PendingUserQuestionSubmission {
+                key: question.key.clone(),
+                selected_option: index,
+                deadline: Instant::now() + USER_QUESTION_SUBMISSION_FEEDBACK,
+            });
+            return Ok(());
+        }
+        self.answer_user_question_option(question, index, None, app_tx, log_tx)
+    }
+
+    pub(in crate::tui) fn user_question_submission_pending_for(
+        &self,
+        key: &UserQuestionKey,
+    ) -> bool {
+        self.pending_user_question_submission
+            .as_ref()
+            .is_some_and(|pending| &pending.key == key)
+    }
+
+    pub(in crate::tui) fn pending_user_question_submission_deadline(&self) -> Option<Instant> {
+        self.pending_user_question_submission
+            .as_ref()
+            .map(|pending| pending.deadline)
+    }
+
+    pub(in crate::tui) fn cancel_stale_pending_user_question_submission(&mut self) -> bool {
+        let Some(pending) = self.pending_user_question_submission.as_ref() else {
+            return false;
+        };
+        let still_current = self
+            .pending_user_question_dialog()
+            .is_some_and(|question| question.key == pending.key);
+        if still_current {
+            return false;
+        }
+        self.pending_user_question_submission = None;
+        true
+    }
+
+    pub(in crate::tui) fn service_pending_user_question_submission(
+        &mut self,
+        now: Instant,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<bool> {
+        if self.cancel_stale_pending_user_question_submission() {
+            return Ok(true);
+        }
+        let Some(pending) = self.pending_user_question_submission.as_ref() else {
+            return Ok(false);
+        };
+        if now < pending.deadline {
+            return Ok(false);
+        }
+        let pending = pending.clone();
+        let Some(question) = self.pending_user_question_dialog() else {
+            self.pending_user_question_submission = None;
+            return Ok(true);
+        };
+        self.answer_user_question_option(&question, pending.selected_option, None, app_tx, log_tx)?;
+        self.pending_user_question_submission = None;
+        Ok(true)
+    }
+
+    pub(in crate::tui) fn handle_approval_button_mouse_down(
+        &mut self,
+        column: u16,
+        row: u16,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<bool> {
+        let Some(hit) = self.approval_button_hit_at(column, row) else {
+            return Ok(false);
+        };
+        let Some(question) = self.pending_user_question_dialog() else {
+            return Ok(false);
+        };
+        if !matches!(
+            question.presentation,
+            UserQuestionPresentation::Checkpoint { .. }
+                | UserQuestionPresentation::PlanApproval { .. }
+                | UserQuestionPresentation::ReviewApproval { .. }
+                | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::GitConflictResolution { .. }
+        ) {
+            return Ok(false);
+        }
+        self.handle_approval_button_action(&question, hit.button, app_tx, log_tx)?;
+        Ok(true)
+    }
+
+    pub(in crate::tui) fn handle_user_question_option_mouse_down(
+        &mut self,
+        column: u16,
+        row: u16,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<bool> {
+        let Some(hit) = self.user_question_option_hit_at(column, row) else {
+            return Ok(false);
+        };
+        let Some(question) = self.pending_user_question_dialog() else {
+            return Ok(false);
+        };
+        if question.key != hit.key {
+            return Ok(false);
+        }
+        if !matches!(question.presentation, UserQuestionPresentation::Question) {
+            return Ok(false);
+        }
+        self.activate_user_question_option(&question, hit.option_index, app_tx, log_tx)?;
+        Ok(true)
+    }
+
+    fn handle_approval_button_action(
+        &mut self,
+        question: &UserQuestionDialog,
+        button: ApprovalButton,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        _log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<()> {
+        if button != ApprovalButton::ViewDiffs
+            && !self.ensure_workspace_owner("answer task questions")
+        {
+            return Ok(());
+        }
+        let key_id = user_question_key(question);
+        match button {
+            ApprovalButton::Continue => {
+                if let Some(message) = blocking_review_override_confirmation(question) {
+                    self.confirmation = Some((
+                        message,
+                        ConfirmAction::OverrideBlockingReview {
+                            task_id: question.task_id,
+                            step_id: question.step_id.clone(),
+                            question_key: key_id.clone(),
+                        },
+                    ));
+                    self.dismiss_user_question_dialog(question);
+                    return Ok(());
+                }
+                let selection_target = approval_body_selection_target(question);
+                self.clear_dialog_body_selection_target(&selection_target);
+                accept_plan_approval(&self.state_dir, question.task_id, &question.step_id)?;
+                self.dismissed_user_questions.remove(&key_id);
+                self.restored_blocked_questions.remove(&key_id);
+                self.release_protected_user_question(&key_id);
+                self.user_question_state = None;
+                self.saved_user_question_drafts.remove(&key_id);
+                self.refresh_tasks();
+                self.launch_resume_task(question.task_id, app_tx)?;
+            }
+            ApprovalButton::ViewDiffs => {
+                if !approval_question_supports_view_diffs(question) {
+                    self.status_message =
+                        Some("no implementation result diffs are available".to_owned());
+                    return Ok(());
+                }
+                let changed_files = question
+                    .checkpoint_body
+                    .as_ref()
+                    .and_then(|body| match body {
+                        CheckpointBody::Implementation(result) => {
+                            Some(implementation_changed_files(result))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                if changed_files.len() > APPROVAL_VIEW_DIFFS_THRESHOLD {
+                    self.confirmation = Some((
+                        format!("Open {} implementation diff tabs?", changed_files.len()),
+                        ConfirmAction::ViewImplementationDiffs {
+                            task_id: question.task_id,
+                            step_id: question.step_id.clone(),
+                            question_key: key_id.clone(),
+                        },
+                    ));
+                    self.dismiss_user_question_dialog(question);
+                    return Ok(());
+                }
+                match self
+                    .open_implementation_checkpoint_diff_tabs(question.task_id, &question.step_id)
+                {
+                    Ok(opened) => {
+                        self.dismiss_user_question_dialog(question);
+                        self.status_message = Some(format!(
+                            "opened {opened} implementation diff tab{}",
+                            if opened == 1 { "" } else { "s" }
+                        ));
+                    }
+                    Err(error) => {
+                        self.error_message = Some(format!("{error:#}"));
+                    }
+                }
+            }
+            ApprovalButton::Retry => {
+                if !approval_presentation_supports_retry(&question.presentation) {
+                    self.status_message =
+                        Some("retry is unsupported for conflict resolution checkpoints".to_owned());
+                    return Ok(());
+                }
+                self.plan_approval_feedback = Some(PlanApprovalFeedback {
+                    task_id: question.task_id,
+                    step_id: question.step_id.clone(),
+                    edit: DialogTextEditState::new(),
+                });
+            }
+            ApprovalButton::Block => {
+                let selection_target = approval_body_selection_target(question);
+                self.clear_dialog_body_selection_target(&selection_target);
+                dismiss_plan_approval(&self.state_dir, question.task_id, &question.step_id)?;
+                self.dismissed_user_questions.remove(&key_id);
+                self.restored_blocked_questions.remove(&key_id);
+                self.release_protected_user_question(&key_id);
+                self.plan_approval_feedback = None;
+                self.user_question_state = None;
+                self.saved_user_question_drafts.remove(&key_id);
+                self.refresh_tasks();
+                self.status_message = Some(format!("task {} stopped", question.task_id));
+            }
+        }
+        Ok(())
+    }
+
+    fn answer_user_question_option(
+        &mut self,
+        question: &UserQuestionDialog,
+        index: usize,
+        notes: Option<String>,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        _log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<()> {
+        if !self.ensure_workspace_owner("answer task questions") {
+            return Ok(());
+        }
+        let Some(option) = question.options.get(index) else {
+            return Ok(());
+        };
+        let notes = notes
+            .map(|notes| notes.trim().to_owned())
+            .filter(|notes| !notes.is_empty());
+        let key_id = user_question_key(question);
+        let answer_payload = user_question_answer_payload(index, option, notes.as_deref());
+        if let Some((tab_id, turn_generation)) = key_id.codex_session_identity() {
+            let answer = HarnessLiveAnswer {
+                selected_index: index,
+                answer: answer_payload,
+                notes,
+            };
+            let answer_text =
+                if question.question_kind == Some(HarnessQuestionKind::CodexAppServerApproval) {
+                    codex_approval_answer_text(&answer, &question.options)
+                } else {
+                    codex_live_answer_text(&answer, &question.options)
+                };
+            self.answer_codex_session_user_question(tab_id, turn_generation, answer, &answer_text)?;
+            self.dismissed_user_questions.remove(&key_id);
+            self.release_protected_user_question(&key_id);
+            self.user_question_state = None;
+            self.saved_user_question_drafts.remove(&key_id);
+            self.status_message = Some("sent Codex session response".to_owned());
+            self.sync_modal_dialog_reveal_override();
+            return Ok(());
+        }
+        if let Some(task_key) = question.live_task_key {
+            let mut promoted_key = None;
+            if let Some(active) = self.active_tasks.get_mut(&task_key) {
+                let answer = HarnessLiveAnswer {
+                    selected_index: index,
+                    answer: answer_payload,
+                    notes,
+                };
+                let Some(sender) = &active.live_answer_sender else {
+                    bail!("active task has no live answer channel");
+                };
+                sender
+                    .send(answer)
+                    .map_err(|_| anyhow!("live answer channel closed"))?;
+                active.pending_live_question = active.queued_live_questions.pop_front();
+                promoted_key = active.pending_live_question.as_ref().map(|promoted| {
+                    UserQuestionKey::question(question.task_id, promoted.step_id.clone())
+                });
+            }
+            self.release_protected_user_question(&key_id);
+            if let Some(promoted_key) = promoted_key {
+                self.dismissed_user_questions.remove(&promoted_key);
+                if promoted_key != key_id {
+                    self.dismissed_user_questions.insert(key_id.clone());
+                }
+            } else {
+                self.dismissed_user_questions.insert(key_id.clone());
+            }
+            self.user_question_state = None;
+            self.saved_user_question_drafts.remove(&key_id);
+            self.status_message = Some(match question.question_kind {
+                Some(HarnessQuestionKind::CodexUpdate) => "sent Codex update choice".to_owned(),
+                Some(HarnessQuestionKind::AntigravityWorkspaceTrust) => {
+                    "sent Antigravity trust choice".to_owned()
+                }
+                _ => "sent live answer".to_owned(),
+            });
+            self.refresh_tasks();
+            self.sync_modal_dialog_reveal_override();
+            return Ok(());
+        }
+        answer_user_step(
+            &self.state_dir,
+            question.task_id,
+            &question.step_id,
+            answer_payload,
+        )?;
+        self.dismissed_user_questions.remove(&key_id);
+        self.release_protected_user_question(&key_id);
+        self.user_question_state = None;
+        self.saved_user_question_drafts.remove(&key_id);
+        self.refresh_tasks();
+        self.launch_resume_task(question.task_id, app_tx)?;
+        self.sync_modal_dialog_reveal_override();
+        Ok(())
+    }
+
+    fn cancel_confirmed_action(&mut self, action: ConfirmAction) {
+        match action {
+            ConfirmAction::ViewImplementationDiffs { question_key, .. } => {
+                self.restore_dismissed_user_question(&question_key);
+            }
+            ConfirmAction::OverrideBlockingReview { question_key, .. } => {
+                self.restore_dismissed_user_question(&question_key);
+            }
+            ConfirmAction::ContinueLimitRisk { task_key } => {
+                if let Err(error) = self.stop_queued_run(task_key) {
+                    self.error_message = Some(format!("{error:#}"));
+                }
+            }
+            _ => {}
+        }
+        self.show_next_pending_limit_confirmation();
+    }
+
+    fn dismiss_confirmation_modal(&mut self, message: &str) {
+        let modal_key = VisibleNonQuestionModal::Confirmation {
+            message: message.to_owned(),
+        };
+        self.clear_dialog_button_focus_target(&DialogButtonFocusTarget::Confirmation(
+            message.to_owned(),
+        ));
+        self.clear_visible_non_question_modal_key(&modal_key);
+    }
+
+    fn take_confirmation(&mut self) -> Option<(String, ConfirmAction)> {
+        self.worktree_prune_confirmation_anchor = None;
+        let (message, action) = self.confirmation.take()?;
+        self.dismiss_confirmation_modal(&message);
+        Some((message, action))
+    }
+
+    pub(in crate::tui) fn handle_confirmation_key(
+        &mut self,
+        key: KeyEvent,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<bool> {
+        match key.code {
+            KeyCode::Left => {
+                if let Some((message, _)) = &self.confirmation {
+                    let message = message.clone();
+                    self.move_confirmation_button_focus(&message, -1);
+                }
+            }
+            KeyCode::Right => {
+                if let Some((message, _)) = &self.confirmation {
+                    let message = message.clone();
+                    self.move_confirmation_button_focus(&message, 1);
+                }
+            }
+            KeyCode::Enter => {
+                let button = self
+                    .confirmation
+                    .as_ref()
+                    .map(|(message, _)| message.clone())
+                    .map(|message| self.focused_confirmation_button(&message))
+                    .unwrap_or(ConfirmationButton::Confirm);
+                match button {
+                    ConfirmationButton::Confirm => {
+                        if let Some((_, action)) = self.take_confirmation() {
+                            return self.execute_confirmed(action, app_tx, log_tx);
+                        }
+                    }
+                    ConfirmationButton::Cancel => {
+                        if let Some((_, action)) = self.take_confirmation() {
+                            self.cancel_confirmed_action(action);
+                            self.restore_composer_focus_after_modal_dismissal();
+                        }
+                    }
+                }
+            }
+            KeyCode::Esc => {
+                if let Some((_, action)) = self.take_confirmation() {
+                    self.cancel_confirmed_action(action);
+                }
+                self.restore_composer_focus_after_modal_dismissal();
+            }
+            KeyCode::Char('q') => {
+                if self
+                    .confirmation
+                    .as_ref()
+                    .is_some_and(|(_, action)| action.is_quit_action())
+                    && let Some((_, action)) = self.take_confirmation()
+                {
+                    return self.execute_confirmed(action, app_tx, log_tx);
+                }
+                return Ok(self.request_quit());
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    pub(in crate::tui) fn handle_confirmation_mouse_down(
+        &mut self,
+        column: u16,
+        row: u16,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<bool> {
+        let Some(hit) = self.confirmation_button_hit_at(column, row) else {
+            return Ok(false);
+        };
+        match hit.button {
+            ConfirmationButton::Confirm => {
+                if let Some((_, action)) = self.take_confirmation() {
+                    self.execute_confirmed(action, app_tx, log_tx)
+                } else {
+                    Ok(false)
+                }
+            }
+            ConfirmationButton::Cancel => {
+                if let Some((_, action)) = self.take_confirmation() {
+                    self.cancel_confirmed_action(action);
+                }
+                self.restore_composer_focus_after_modal_dismissal();
+                Ok(false)
+            }
+        }
+    }
+}

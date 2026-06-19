@@ -1,0 +1,759 @@
+use super::*;
+use unicode_width::UnicodeWidthChar;
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct SelectableTextBody {
+    pub(in crate::tui) rows: Vec<SelectableTextRow>,
+    copy_source: SelectableTextCopySource,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct SelectableTextRow {
+    pub(in crate::tui) spans: Vec<Span<'static>>,
+    pub(in crate::tui) text: String,
+    pub(in crate::tui) display_width: usize,
+    pub(in crate::tui) source_text_display_start: usize,
+    pub(in crate::tui) source: SelectableTextRowSource,
+}
+
+#[derive(Debug, Clone)]
+enum SelectableTextCopySource {
+    Exact(Vec<String>),
+    Markdown(Vec<String>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::tui) enum SelectableTextRowSource {
+    Exact {
+        line: usize,
+        start_column: usize,
+        end_column: usize,
+    },
+    Markdown(Option<MarkdownSourceLineSpan>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::tui) struct SelectableTextPosition {
+    pub(in crate::tui) row: usize,
+    pub(in crate::tui) column: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct SelectableTextRange {
+    pub(in crate::tui) anchor: SelectableTextPosition,
+    pub(in crate::tui) focus: SelectableTextPosition,
+}
+
+impl SelectableTextRange {
+    pub(in crate::tui) fn has_selection(self) -> bool {
+        self.anchor != self.focus
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ExactTextPosition {
+    line: usize,
+    column: usize,
+}
+
+impl SelectableTextBody {
+    pub(in crate::tui) fn from_exact_text(text: Text<'static>, width: usize) -> Self {
+        let width = width.max(1);
+        let mut rows = Vec::new();
+        let mut source_lines = Vec::new();
+        if text.lines.is_empty() {
+            source_lines.push(String::new());
+            rows.push(SelectableTextRow {
+                spans: Vec::new(),
+                text: String::new(),
+                display_width: 0,
+                source_text_display_start: 0,
+                source: SelectableTextRowSource::Exact {
+                    line: 0,
+                    start_column: 0,
+                    end_column: 0,
+                },
+            });
+        } else {
+            for (line_index, line) in text.lines.into_iter().enumerate() {
+                source_lines.push(line_plain_text(&line));
+                rows.extend(wrap_exact_line(line, line_index, width));
+            }
+        }
+        Self {
+            rows,
+            copy_source: SelectableTextCopySource::Exact(source_lines),
+        }
+    }
+
+    pub(in crate::tui) fn from_markdown_preview(
+        preview: MarkdownPreviewText,
+        width: usize,
+    ) -> Self {
+        let width = width.max(1);
+        let mut rows = Vec::new();
+        for (line_index, line) in preview.text.lines.into_iter().enumerate() {
+            rows.extend(wrap_markdown_line(
+                line,
+                preview.line_source_spans.get(line_index).copied().flatten(),
+                width,
+            ));
+        }
+        if rows.is_empty() {
+            rows.push(SelectableTextRow {
+                spans: Vec::new(),
+                text: String::new(),
+                display_width: 0,
+                source_text_display_start: 0,
+                source: SelectableTextRowSource::Markdown(None),
+            });
+        }
+        Self {
+            rows,
+            copy_source: SelectableTextCopySource::Markdown(preview.source_lines),
+        }
+    }
+
+    pub(in crate::tui) fn row_count(&self) -> usize {
+        self.rows.len().max(1)
+    }
+
+    pub(in crate::tui) fn max_scroll(&self, viewport_height: u16) -> usize {
+        self.row_count()
+            .saturating_sub(viewport_height.max(1) as usize)
+    }
+
+    pub(in crate::tui) fn select_all_positions(
+        &self,
+    ) -> Option<(SelectableTextPosition, SelectableTextPosition)> {
+        let last_row = self.rows.len().checked_sub(1)?;
+        Some((
+            SelectableTextPosition { row: 0, column: 0 },
+            SelectableTextPosition {
+                row: last_row,
+                column: self.rows[last_row].display_width,
+            },
+        ))
+    }
+
+    pub(in crate::tui) fn position_at(
+        &self,
+        area: Rect,
+        scroll: usize,
+        column: u16,
+        row: u16,
+    ) -> Option<SelectableTextPosition> {
+        if !selectable_point_in_rect(column, row, area) {
+            return None;
+        }
+        let row_index = scroll.saturating_add(row.saturating_sub(area.y) as usize);
+        let body_row = self.rows.get(row_index)?;
+        Some(SelectableTextPosition {
+            row: row_index,
+            column: usize::from(column.saturating_sub(area.x)).min(body_row.display_width),
+        })
+    }
+
+    pub(in crate::tui) fn drag_position_from(
+        &self,
+        anchor: SelectableTextPosition,
+        position: SelectableTextPosition,
+    ) -> SelectableTextPosition {
+        let Some(row) = self.rows.get(position.row) else {
+            return position;
+        };
+        if position >= anchor {
+            SelectableTextPosition {
+                row: position.row,
+                column: position.column.saturating_add(1).min(row.display_width),
+            }
+        } else {
+            position
+        }
+    }
+
+    pub(in crate::tui) fn selected_text(&self, range: SelectableTextRange) -> Option<String> {
+        let (start, end) = self.normalized_selection(range)?;
+        match &self.copy_source {
+            SelectableTextCopySource::Exact(lines) => self.selected_exact_text(lines, start, end),
+            SelectableTextCopySource::Markdown(lines) => {
+                self.selected_markdown_source_text(lines, start, end)
+            }
+        }
+    }
+
+    fn normalized_selection(
+        &self,
+        range: SelectableTextRange,
+    ) -> Option<(SelectableTextPosition, SelectableTextPosition)> {
+        if self.rows.is_empty() || !range.has_selection() {
+            return None;
+        }
+        let anchor = self.clamp_position(range.anchor);
+        let focus = self.clamp_position(range.focus);
+        if anchor == focus {
+            return None;
+        }
+        Some(if anchor <= focus {
+            (anchor, focus)
+        } else {
+            (focus, anchor)
+        })
+    }
+
+    pub(in crate::tui) fn clamp_position(
+        &self,
+        position: SelectableTextPosition,
+    ) -> SelectableTextPosition {
+        let row = position.row.min(self.rows.len().saturating_sub(1));
+        SelectableTextPosition {
+            row,
+            column: position.column.min(self.rows[row].display_width),
+        }
+    }
+
+    pub(in crate::tui) fn selected_columns_for_row(
+        &self,
+        range: Option<SelectableTextRange>,
+        row_index: usize,
+    ) -> Option<(usize, usize)> {
+        let range = range?;
+        let (start, end) = self.normalized_selection(range)?;
+        if row_index < start.row || row_index > end.row {
+            return None;
+        }
+        let row_width = self.rows.get(row_index)?.display_width;
+        let start_column = if row_index == start.row {
+            start.column.min(row_width)
+        } else {
+            0
+        };
+        let end_column = if row_index == end.row {
+            end.column.min(row_width)
+        } else {
+            row_width
+        };
+        (start_column < end_column).then_some((start_column, end_column))
+    }
+
+    pub(in crate::tui) fn rows_for_exact_line(&self, line_index: usize) -> Vec<usize> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                matches!(row.source, SelectableTextRowSource::Exact { line, .. } if line == line_index)
+                    .then_some(index)
+            })
+            .collect()
+    }
+
+    fn selected_exact_text(
+        &self,
+        lines: &[String],
+        start: SelectableTextPosition,
+        end: SelectableTextPosition,
+    ) -> Option<String> {
+        let start = self.exact_position_for(start)?;
+        let end = self.exact_position_for(end)?;
+        if start == end {
+            return None;
+        }
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        if start.line == end.line {
+            return lines
+                .get(start.line)
+                .map(|line| substring_by_char_range(line, start.column, end.column));
+        }
+        let mut copied = Vec::new();
+        let first = lines.get(start.line)?;
+        copied.push(substring_from_char(first, start.column));
+        for line_index in start.line.saturating_add(1)..end.line {
+            copied.push(lines.get(line_index).cloned().unwrap_or_default());
+        }
+        let last = lines.get(end.line)?;
+        copied.push(substring_until_char(last, end.column));
+        Some(copied.join("\n"))
+    }
+
+    fn exact_position_for(&self, position: SelectableTextPosition) -> Option<ExactTextPosition> {
+        let row = self.rows.get(position.row)?;
+        let SelectableTextRowSource::Exact {
+            line,
+            start_column,
+            end_column,
+        } = row.source
+        else {
+            return None;
+        };
+        let offset = char_offset_for_display_column(
+            source_text_for_display_row(row),
+            position
+                .column
+                .saturating_sub(row.source_text_display_start),
+        );
+        Some(ExactTextPosition {
+            line,
+            column: start_column.saturating_add(offset).min(end_column),
+        })
+    }
+
+    fn selected_markdown_source_text(
+        &self,
+        source_lines: &[String],
+        start: SelectableTextPosition,
+        end: SelectableTextPosition,
+    ) -> Option<String> {
+        let mut selected = BTreeSet::new();
+        let end_row = if end.column == 0 && end.row > start.row {
+            end.row.saturating_sub(1)
+        } else {
+            end.row
+        };
+        for row_index in start.row..=end_row.min(self.rows.len().saturating_sub(1)) {
+            let SelectableTextRowSource::Markdown(Some(source_span)) = self.rows[row_index].source
+            else {
+                continue;
+            };
+            for line_index in source_span.start..=source_span.end {
+                if line_index < source_lines.len() {
+                    selected.insert(line_index);
+                }
+            }
+        }
+        if selected.is_empty() {
+            return None;
+        }
+        Some(
+            selected
+                .into_iter()
+                .filter_map(|line_index| source_lines.get(line_index).cloned())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+}
+
+pub(in crate::tui) fn render_selectable_text_body(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    body: &SelectableTextBody,
+    scroll: usize,
+    range: Option<SelectableTextRange>,
+    palette: ThemePalette,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    for viewport_row in 0..area.height {
+        let row_index = scroll.saturating_add(viewport_row as usize);
+        let Some(row) = body.rows.get(row_index) else {
+            continue;
+        };
+        let selection_columns = body.selected_columns_for_row(range, row_index);
+        frame.render_widget(
+            Paragraph::new(Line::from(selectable_row_spans(
+                row,
+                selection_columns,
+                palette,
+            )))
+            .style(palette.text_style()),
+            Rect {
+                x: area.x,
+                y: area.y.saturating_add(viewport_row),
+                width: area.width,
+                height: 1,
+            },
+        );
+    }
+}
+
+fn wrap_exact_line(line: Line<'static>, line_index: usize, width: usize) -> Vec<SelectableTextRow> {
+    wrap_line_with_source(line, width, |start_column, end_column| {
+        SelectableTextRowSource::Exact {
+            line: line_index,
+            start_column,
+            end_column,
+        }
+    })
+}
+
+fn wrap_markdown_line(
+    line: Line<'static>,
+    source_span: Option<MarkdownSourceLineSpan>,
+    width: usize,
+) -> Vec<SelectableTextRow> {
+    wrap_line_with_source(line, width, move |_, _| {
+        SelectableTextRowSource::Markdown(source_span)
+    })
+}
+
+fn wrap_line_with_source<F>(
+    line: Line<'static>,
+    width: usize,
+    mut source_for_row: F,
+) -> Vec<SelectableTextRow>
+where
+    F: FnMut(usize, usize) -> SelectableTextRowSource,
+{
+    let width = width.max(1);
+    selectable_wrap_styled_line(line, width)
+        .into_iter()
+        .map(|row| SelectableTextRow {
+            source: source_for_row(row.source_start_column, row.source_end_column),
+            spans: row.spans,
+            text: row.text,
+            display_width: row.display_width,
+            source_text_display_start: row.source_text_display_start,
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+struct WrappedSelectableLine {
+    spans: Vec<Span<'static>>,
+    text: String,
+    display_width: usize,
+    source_text_display_start: usize,
+    source_start_column: usize,
+    source_end_column: usize,
+}
+
+#[derive(Debug, Clone)]
+struct SelectableWrapChar {
+    ch: char,
+    style: Style,
+    width: usize,
+    source_column: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SelectableWrapBreak {
+    row_end: usize,
+    next_start: usize,
+}
+
+fn selectable_wrap_styled_line(line: Line<'static>, width: usize) -> Vec<WrappedSelectableLine> {
+    let width = width.max(1);
+    let chars = selectable_wrap_chars(line);
+    if chars.is_empty() {
+        return vec![WrappedSelectableLine {
+            spans: Vec::new(),
+            text: String::new(),
+            display_width: 0,
+            source_text_display_start: 0,
+            source_start_column: 0,
+            source_end_column: 0,
+        }];
+    }
+
+    let continuation_indent = continuation_indent_width(&chars, width);
+    let mut rows = Vec::new();
+    let mut start = 0_usize;
+    let mut continuation = false;
+    while start < chars.len() {
+        let prefix_width = if continuation {
+            continuation_indent.min(width.saturating_sub(1))
+        } else {
+            0
+        };
+        let available_width = width.saturating_sub(prefix_width).max(1);
+        let line_break = wrap_next_break(&chars, start, available_width);
+        if line_break.row_end <= start && line_break.next_start <= start {
+            break;
+        }
+        rows.push(wrapped_line_from_chars(
+            &chars,
+            start,
+            line_break.row_end.max(start + 1).min(chars.len()),
+            prefix_width,
+        ));
+        start = line_break
+            .next_start
+            .max(line_break.row_end)
+            .min(chars.len());
+        continuation = true;
+    }
+    rows
+}
+
+fn selectable_wrap_chars(line: Line<'static>) -> Vec<SelectableWrapChar> {
+    let mut chars = Vec::new();
+    let mut source_column = 0_usize;
+    for span in line.spans {
+        let style = span.style;
+        for ch in span.content.chars() {
+            chars.push(SelectableWrapChar {
+                ch,
+                style,
+                width: UnicodeWidthChar::width(ch).unwrap_or(0),
+                source_column,
+            });
+            source_column = source_column.saturating_add(1);
+        }
+    }
+    chars
+}
+
+fn wrap_next_break(
+    chars: &[SelectableWrapChar],
+    start: usize,
+    available_width: usize,
+) -> SelectableWrapBreak {
+    let available_width = available_width.max(1);
+    let mut used = 0_usize;
+    let mut fit_end = start;
+    let mut last_whitespace = None;
+    let mut last_separator = None;
+    let mut seen_non_whitespace = false;
+
+    for index in start..chars.len() {
+        let ch = chars[index].ch;
+        let char_width = chars[index].width;
+        if char_width > 0 && used > 0 && used.saturating_add(char_width) > available_width {
+            break;
+        }
+        if char_width > 0 && used == 0 && char_width > available_width {
+            fit_end = index.saturating_add(1);
+            break;
+        }
+        used = used.saturating_add(char_width);
+        fit_end = index.saturating_add(1);
+        if ch.is_whitespace() {
+            if seen_non_whitespace {
+                last_whitespace = Some(SelectableWrapBreak {
+                    row_end: index,
+                    next_start: skip_whitespace(chars, index.saturating_add(1)),
+                });
+            }
+        } else {
+            seen_non_whitespace = true;
+            if is_separator(ch) {
+                last_separator = Some(SelectableWrapBreak {
+                    row_end: index.saturating_add(1),
+                    next_start: index.saturating_add(1),
+                });
+            }
+        }
+    }
+
+    if fit_end >= chars.len() {
+        return SelectableWrapBreak {
+            row_end: chars.len(),
+            next_start: chars.len(),
+        };
+    }
+    last_whitespace
+        .or(last_separator)
+        .filter(|line_break| line_break.row_end > start || line_break.next_start > start)
+        .unwrap_or(SelectableWrapBreak {
+            row_end: fit_end.max(start.saturating_add(1)).min(chars.len()),
+            next_start: fit_end.max(start.saturating_add(1)).min(chars.len()),
+        })
+}
+
+fn skip_whitespace(chars: &[SelectableWrapChar], mut index: usize) -> usize {
+    while index < chars.len() && chars[index].ch.is_whitespace() {
+        index = index.saturating_add(1);
+    }
+    index
+}
+
+fn is_separator(ch: char) -> bool {
+    matches!(ch, '/' | '\\' | '-' | '_' | '.')
+}
+
+fn wrapped_line_from_chars(
+    chars: &[SelectableWrapChar],
+    start: usize,
+    end: usize,
+    prefix_width: usize,
+) -> WrappedSelectableLine {
+    let mut spans = Vec::new();
+    let mut text = String::new();
+    let mut display_width = 0_usize;
+    if prefix_width > 0 {
+        let prefix = " ".repeat(prefix_width);
+        spans.push(Span::raw(prefix.clone()));
+        text.push_str(&prefix);
+        display_width = display_width.saturating_add(prefix_width);
+    }
+    for item in chars.iter().take(end).skip(start) {
+        push_span_char(&mut spans, item.ch, item.style);
+        text.push(item.ch);
+        display_width = display_width.saturating_add(item.width);
+    }
+    WrappedSelectableLine {
+        spans,
+        text,
+        display_width,
+        source_text_display_start: prefix_width,
+        source_start_column: chars.get(start).map(|item| item.source_column).unwrap_or(0),
+        source_end_column: chars
+            .get(end.saturating_sub(1))
+            .map(|item| item.source_column.saturating_add(1))
+            .unwrap_or_else(|| chars.get(start).map(|item| item.source_column).unwrap_or(0)),
+    }
+}
+
+fn continuation_indent_width(chars: &[SelectableWrapChar], width: usize) -> usize {
+    let max_indent = width.saturating_sub(1);
+    if max_indent == 0 {
+        return 0;
+    }
+    let leading = chars
+        .iter()
+        .take_while(|item| item.ch.is_whitespace())
+        .map(|item| item.width)
+        .sum::<usize>();
+    let index = chars
+        .iter()
+        .take_while(|item| item.ch.is_whitespace())
+        .count();
+    let mut indent = leading;
+
+    if let Some(marker_width) = bullet_marker_width(chars, index) {
+        indent = indent.saturating_add(marker_width);
+    } else if let Some(marker_width) = numbered_marker_width(chars, index) {
+        indent = indent.saturating_add(marker_width);
+    }
+
+    indent.min(max_indent)
+}
+
+fn bullet_marker_width(chars: &[SelectableWrapChar], index: usize) -> Option<usize> {
+    let marker = chars.get(index)?.ch;
+    if !matches!(marker, '-' | '*' | '+') {
+        return None;
+    }
+    let mut end = index.saturating_add(1);
+    if !chars.get(end).is_some_and(|item| item.ch.is_whitespace()) {
+        return None;
+    }
+    end = skip_whitespace(chars, end);
+    Some(chars[index..end].iter().map(|item| item.width).sum())
+}
+
+fn numbered_marker_width(chars: &[SelectableWrapChar], index: usize) -> Option<usize> {
+    let mut end = index;
+    while chars.get(end).is_some_and(|item| item.ch.is_ascii_digit()) {
+        end = end.saturating_add(1);
+    }
+    if end == index
+        || !chars
+            .get(end)
+            .is_some_and(|item| matches!(item.ch, '.' | ')'))
+    {
+        return None;
+    }
+    end = end.saturating_add(1);
+    if !chars.get(end).is_some_and(|item| item.ch.is_whitespace()) {
+        return None;
+    }
+    end = skip_whitespace(chars, end);
+    Some(chars[index..end].iter().map(|item| item.width).sum())
+}
+
+fn source_text_for_display_row(row: &SelectableTextRow) -> &str {
+    if row.source_text_display_start == 0 {
+        return &row.text;
+    }
+    row.text
+        .char_indices()
+        .scan(0_usize, |display_width, (byte_index, ch)| {
+            let current = *display_width;
+            *display_width = display_width.saturating_add(UnicodeWidthChar::width(ch).unwrap_or(0));
+            Some((byte_index, current))
+        })
+        .find(|(_, display_width)| *display_width >= row.source_text_display_start)
+        .map(|(byte_index, _)| &row.text[byte_index..])
+        .unwrap_or("")
+}
+
+fn selectable_row_spans(
+    row: &SelectableTextRow,
+    selection_columns: Option<(usize, usize)>,
+    palette: ThemePalette,
+) -> Vec<Span<'static>> {
+    let Some((selection_start, selection_end)) = selection_columns else {
+        return row.spans.clone();
+    };
+    let mut spans = Vec::new();
+    let mut display_column = 0_usize;
+    for span in &row.spans {
+        let base_style = span.style;
+        for ch in span.content.chars() {
+            let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            let selected = if char_width == 0 {
+                selection_start <= display_column && display_column < selection_end
+            } else {
+                display_column < selection_end
+                    && display_column.saturating_add(char_width) > selection_start
+            };
+            let style = if selected {
+                base_style.patch(palette.selection_style())
+            } else {
+                base_style
+            };
+            push_span_char(&mut spans, ch, style);
+            display_column = display_column.saturating_add(char_width);
+        }
+    }
+    spans
+}
+
+fn push_span_char(spans: &mut Vec<Span<'static>>, ch: char, style: Style) {
+    if let Some(last) = spans.last_mut()
+        && last.style == style
+    {
+        last.content.to_mut().push(ch);
+        return;
+    }
+    spans.push(Span::styled(ch.to_string(), style));
+}
+
+fn line_plain_text(line: &Line<'_>) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect::<String>()
+}
+
+fn char_offset_for_display_column(text: &str, display_column: usize) -> usize {
+    let mut used = 0_usize;
+    let mut offset = 0_usize;
+    for ch in text.chars() {
+        let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if char_width > 0 && used.saturating_add(char_width) > display_column {
+            break;
+        }
+        used = used.saturating_add(char_width);
+        offset = offset.saturating_add(1);
+    }
+    offset
+}
+
+fn substring_by_char_range(text: &str, start: usize, end: usize) -> String {
+    text.chars()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .collect()
+}
+
+fn substring_from_char(text: &str, start: usize) -> String {
+    text.chars().skip(start).collect()
+}
+
+fn substring_until_char(text: &str, end: usize) -> String {
+    text.chars().take(end).collect()
+}
+
+fn selectable_point_in_rect(x: u16, y: u16, rect: Rect) -> bool {
+    x >= rect.x
+        && x < rect.x.saturating_add(rect.width)
+        && y >= rect.y
+        && y < rect.y.saturating_add(rect.height)
+}

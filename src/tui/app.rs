@@ -1,0 +1,598 @@
+use super::dashboard::DashboardFrameCache;
+use super::*;
+
+pub struct TuiApp {
+    pub(super) workflows: Vec<WorkflowSummary>,
+    pub(super) recent_tasks: Vec<RecentTask>,
+    pub(super) recent_task_cache: RecentTaskCache,
+    pub(super) dashboard_audit_cache: DashboardAuditCache,
+    pub(super) dashboard_task_projections: BTreeMap<Uuid, DashboardTaskProjection>,
+    pub(super) task_dashboard_projection: ProjectionStore<TaskDashboardSnapshot>,
+    pub(super) interactive_sessions: Vec<InteractiveSessionRecord>,
+    pub(super) base_dir: Utf8PathBuf,
+    pub(super) state_dir: Utf8PathBuf,
+    pub(super) git_dir: Option<Utf8PathBuf>,
+    pub(super) git_warning: Option<String>,
+    pub(super) config_warning: Option<String>,
+    pub(super) tui_config_present: bool,
+    pub(super) model_catalog_present: bool,
+    pub(super) codex_trust_evaluation: Option<crate::codex_trust::CodexTrustEvaluation>,
+    pub(super) forgra_config: crate::harness_config::ForgraConfig,
+    pub(super) ui_state_warning: Option<String>,
+    pub(super) last_tui_state_snapshot: Option<TuiState>,
+    pub(super) workspace_owner_warning: Option<String>,
+    pub(super) workspace_owner: Option<TuiOwnerLock>,
+    pub(super) model_catalog_warning: Option<String>,
+    pub(super) task_recovery_warning: Option<String>,
+    pub(super) projection_warning: Option<String>,
+    pub(super) project_warning: Option<String>,
+    pub(super) project_refresh_request_id: u64,
+    pub(super) project_refresh_pending: Option<ProjectRefreshPending>,
+    pub(super) queue_projection: ProjectionStore<QueueProjectionSnapshot>,
+    pub(super) connector_config_projection: ProjectionStore<ConnectorConfigProjection>,
+    pub(super) repository_index_projection: ProjectionStore<RepositoryIndexProjection>,
+    pub(super) queue_warning: Option<String>,
+    pub(super) backlog_warning: Option<String>,
+    pub(super) interactive_session_warning: Option<String>,
+    pub(super) crash_warning: Option<String>,
+    pub(super) worktree_snapshot: WorktreeSnapshot,
+    pub(super) worktree_warning: Option<String>,
+    pub(super) worktree_prune_pending: bool,
+    pub(super) worktree_prune_confirmation_anchor: Option<Rect>,
+    pub(super) footer_config: FooterConfig,
+    pub(super) icon_mode: IconMode,
+    pub(super) theme_id: String,
+    pub(super) palette: ThemePalette,
+    pub(super) max_auto_open_panes: usize,
+    pub(super) remote_push_after_task_delivery: bool,
+    pub(super) max_active_tasks_config: Option<usize>,
+    pub(super) max_active_tasks: usize,
+    pub(super) dashboard_max_age_hours_config: Option<usize>,
+    pub(super) dashboard_max_age_hours: usize,
+    pub(super) label_definitions: Vec<ConfiguredLabel<Color>>,
+    pub(super) github_settings: GitHubSettings,
+    pub(super) github_sync_pending: bool,
+    pub(super) github_sync_warning: Option<String>,
+    pub(super) automation_status: Option<AutomationStatusReport>,
+    pub(super) automation_warning: Option<String>,
+    pub(super) side_panel_visible: bool,
+    pub(super) side_panel_auto_hidden: bool,
+    pub(super) side_panel_width: u16,
+    pub(super) active_side_panel: SidePanel,
+    pub(super) focus_pane: FocusPane,
+    pub(super) explorer: ExplorerState,
+    pub(super) git_status: GitStatusSnapshot,
+    pub(super) git_history: GitHistorySnapshot,
+    pub(super) git_panel_focus: GitPanelFocus,
+    pub(super) git_selected_line: usize,
+    pub(super) git_history_selected_line: usize,
+    pub(super) git_history_scroll: usize,
+    pub(super) git_history_expanded_commit: Option<String>,
+    pub(super) git_history_file_cache: BTreeMap<String, Vec<GitCommitFile>>,
+    pub(super) git_history_height_percent: u16,
+    pub(super) backlog_items: Vec<BacklogItem>,
+    pub(super) backlog_selected_line: usize,
+    pub(super) backlog_scroll: usize,
+    pub(super) tabs: Vec<MainTab>,
+    pub(super) active_tab: usize,
+    pub(super) next_tab_id: u64,
+    pub(super) pane_tree: PaneNode,
+    pub(super) active_pane_id: u64,
+    pub(super) next_pane_id: u64,
+    pub(super) command_palette: Option<CommandPalette>,
+    pub(super) dismissed_user_questions: BTreeSet<UserQuestionKey>,
+    pub(super) restored_blocked_questions: BTreeSet<UserQuestionKey>,
+    pub(super) protected_user_question_key: Option<UserQuestionKey>,
+    pub(super) visible_non_question_modal: Option<VisibleNonQuestionModal>,
+    pub(super) modal_dialog_reveal_override: bool,
+    pub(super) dialog_button_focus: Option<DialogButtonFocus>,
+    pub(super) plan_approval_feedback: Option<PlanApprovalFeedback>,
+    pub(super) task_label_editor: Option<TaskLabelEditorState>,
+    pub(super) user_question_state: Option<UserQuestionUiState>,
+    pub(super) pending_user_question_submission: Option<PendingUserQuestionSubmission>,
+    pub(super) saved_user_question_drafts: BTreeMap<UserQuestionKey, UserQuestionDraftState>,
+    pub(super) interactive_picker: Option<InteractiveHarnessPicker>,
+    pub(super) branch_picker: Option<BranchPickerState>,
+    pub(super) onboarding: Option<OnboardingWizard>,
+    pub(super) onboarding_request_id: u64,
+    pub(super) settings: SettingsState,
+    pub(super) charts: ChartsState,
+    pub(super) workflow_overrides: WorkflowOverrides,
+    pub(super) workflow_git_delivery: WorkflowGitDelivery,
+    pub(super) model_catalog: HarnessCatalog,
+    pub(super) model_catalog_pending: bool,
+    pub(super) harness_limits: Vec<HarnessLimitEntry>,
+    pub(super) usage_limit_estimate_snapshot: Option<UsageLimitEstimateSnapshot>,
+    pub(super) harness_limits_pending: bool,
+    pub(super) harness_limits_last_refresh: Option<Instant>,
+    pub(super) harness_limits_warning: Option<String>,
+    pub(super) harness_limits_refresh_due: bool,
+    pub(super) harness_limits_overlay: Option<HarnessLimitsOverlay>,
+    pub(super) cached_skill_names: Vec<String>,
+    #[cfg(test)]
+    pub(super) onboarding_skill_registry_override: Option<SkillRegistry>,
+    pub(super) file_mention_candidates: Vec<FileMentionCandidate>,
+    pub(super) file_mention_candidate_refresh_pending: Option<u64>,
+    pub(super) file_mention_candidate_refresh_session: Option<FileMentionCandidateRefreshSession>,
+    pub(super) composer: ComposerState,
+    pub(super) terminal_focused: bool,
+    pub(super) cursor_target: Option<Position>,
+    pub(super) layout: UiLayout,
+    pub(super) mouse: MouseState,
+    pub(super) dialog_body_selection: Option<DialogBodySelectionState>,
+    pub(super) dashboard_card_text_selection: Option<DashboardCardTextSelectionState>,
+    pub(super) codex_session_transcript_selection: Option<CodexSessionTranscriptSelectionState>,
+    pub(super) main_view: MainView,
+    pub(super) dashboard_focus: DashboardFocus,
+    pub(super) selected_task_card: Option<TaskCardSelection>,
+    pub(super) dashboard_scroll: usize,
+    pub(super) dashboard_columns: usize,
+    pub(super) dashboard_visible_cards: usize,
+    pub(super) dashboard_visible_rows: usize,
+    pub(super) dashboard_card_rows: Vec<usize>,
+    pub(super) dashboard_card_centers: Vec<u16>,
+    pub(in crate::tui) dashboard_frame_cache: DashboardFrameCache,
+    pub(super) archived_task_card: Option<TaskCardSelection>,
+    pub(super) archived_tasks_scroll: usize,
+    pub(super) archived_tasks_columns: usize,
+    pub(super) archived_tasks_visible_cards: usize,
+    pub(super) archived_tasks_visible_rows: usize,
+    pub(super) archived_tasks_card_rows: Vec<usize>,
+    pub(super) archived_tasks_card_centers: Vec<u16>,
+    pub(super) queue_items: Vec<QueueItem>,
+    pub(super) queue_paused: bool,
+    pub(super) selected_queue_item: usize,
+    pub(super) queue_worker_active: bool,
+    pub(super) selected_workflow: usize,
+    pub(super) target_input: String,
+    pub(super) doctor_report: Option<DoctorReport>,
+    pub(super) doctor_pending: bool,
+    pub(super) generated_commit_message_pending: bool,
+    pub(super) generated_commit_message_adapters: Option<HarnessAdapterMap>,
+    pub(super) status_message: Option<String>,
+    pub(super) error_message: Option<String>,
+    pub(super) confirmation: Option<(String, ConfirmAction)>,
+    pub(super) pending_quit: Option<PendingQuit>,
+    pub(super) step_failure_dialogs: VecDeque<StepFailureDialog>,
+    pub(super) completion_result_dialogs: VecDeque<CompletionResultDialog>,
+    pub(super) feature_suggestions_dialogs: VecDeque<FeatureSuggestionsDialog>,
+    pub(super) audit_findings_dialogs: VecDeque<AuditFindingsDialog>,
+    pub(super) active_tasks: BTreeMap<TaskKey, ActiveTask>,
+    pub(super) pending_for_each_extractors: BTreeMap<Uuid, ForEachExtractorRequest>,
+    pub(super) pending_feature_suggestions: BTreeSet<Uuid>,
+    pub(super) pending_audit_codebase_extractors: BTreeMap<Uuid, AuditCodebaseExtractorRequest>,
+    pub(super) task_output_entries_cache: BTreeMap<u64, TaskOutputEntriesCache>,
+    pub(super) task_artifact_preview_cache: BTreeMap<u64, TaskArtifactPreviewCache>,
+    pub(super) task_transcript_artifact_tail_initialized: BTreeMap<u64, BTreeSet<String>>,
+    pub(super) task_transcript_replay_cache: BTreeMap<u64, TaskTranscriptReplayCache>,
+    pub(super) transcript_fold_states: BTreeMap<u64, TranscriptFoldState>,
+    pub(super) next_task_key: TaskKey,
+    pub(super) run_action_errors: BTreeMap<Uuid, String>,
+}
+
+impl TuiApp {
+    pub fn new(current_dir: Utf8PathBuf) -> Result<Self> {
+        let workflows = tui_workflow_list(built_in_registry()?.list());
+        let base_dir = current_dir.clone();
+        let (git_dir, git_warning) = match GitRepo::discover(&current_dir) {
+            Ok(Some(repo)) => (Some(repo.root), None),
+            Ok(None) => (
+                None,
+                Some(
+                    "Not inside a git repository. Read-only workflows can run; mutating workflows will fail validation."
+                        .to_owned(),
+                ),
+            ),
+            Err(error) => (None, Some(format!("Git diagnostics unavailable: {error:#}"))),
+        };
+        let state_dir = match discover_forgra_state_root(&current_dir) {
+            Ok(Some(root)) => root,
+            Ok(None) => current_dir.clone(),
+            Err(_) if git_warning.is_some() => current_dir.clone(),
+            Err(error) => return Err(error).with_context(|| "resolving Forgra state root"),
+        };
+        let git_status_dir = git_dir.as_deref().unwrap_or(base_dir.as_path());
+        let ownership = TuiOwnerLock::acquire(&state_dir, &base_dir);
+        let workspace_owner_warning = ownership.warning;
+        let workspace_owner = ownership.owner;
+        let owns_workspace = workspace_owner.is_some();
+        let mut task_recovery_warning = if owns_workspace {
+            recover_running_tasks_on_startup(&state_dir)
+                .err()
+                .map(|error| format!("Task recovery failed: {error:#}"))
+        } else {
+            None
+        };
+        if owns_workspace {
+            match reconcile_pending_task_deliveries(&state_dir) {
+                Ok(report) if !report.errors.is_empty() => {
+                    let message = format!(
+                        "Task delivery reconciliation reported {} error(s)",
+                        report.errors.len()
+                    );
+                    if let Some(warning) = &mut task_recovery_warning {
+                        warning.push_str(&format!("; {message}"));
+                    } else {
+                        task_recovery_warning = Some(message);
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    let message = format!("Task delivery reconciliation failed: {error:#}");
+                    if let Some(warning) = &mut task_recovery_warning {
+                        warning.push_str(&format!("; {message}"));
+                    } else {
+                        task_recovery_warning = Some(message);
+                    }
+                }
+            }
+        }
+        let recent_tasks = Vec::new();
+        let recent_task_cache = RecentTaskCache::default();
+        let task_dashboard_projection = ProjectionStore::from_snapshot(TaskDashboardSnapshot {
+            tasks: recent_tasks.clone(),
+            recent_cache: recent_task_cache.clone(),
+            ..TaskDashboardSnapshot::default()
+        });
+        let interactive_sessions = Vec::new();
+        let interactive_session_warning = None;
+        let (usage_limit_estimate_snapshot, usage_limit_estimate_warning) =
+            load_usage_limit_estimate_snapshot(&state_dir);
+        let (config, config_warning) = load_tui_config(&state_dir);
+        let (model_catalog, model_catalog_warning) = load_tui_model_catalog(&state_dir);
+        let tui_config_present = tui_config_path(&state_dir).exists();
+        let model_catalog_present = tui_model_catalog_path(&state_dir).exists();
+        let (forgra_config, _) = load_forgra_config(&state_dir);
+        let codex_trust_evaluation = evaluate_codex_trust(&state_dir, &forgra_config).ok();
+        let (ui_state, ui_state_warning) = load_tui_state(&state_dir);
+        let composer = ComposerState::from_config_with_history(
+            config.composer.clone(),
+            ui_state.prompt_history.clone(),
+        );
+        let cached_skill_names = Vec::new();
+        let mut explorer = ExplorerState::new(base_dir.clone());
+        apply_explorer_workspace_state(&mut explorer, &ui_state, &state_dir);
+        let project_warning = Some("Project projections are loading".to_owned());
+        apply_explorer_selection_workspace_state(&mut explorer, &ui_state, &state_dir);
+        let git_status = GitStatusSnapshot::default();
+        let git_history = GitHistorySnapshot::default();
+        let queue_store = QueueStore::new(state_dir.clone());
+        let mut queue_status_message = None;
+        let queue_warning = owns_workspace
+            .then(|| match queue_store.recover_interrupted_with_drain_lock() {
+                Ok(report) => {
+                    if let Some(busy) = report.busy {
+                        queue_status_message = Some(busy.status_text());
+                    }
+                    None
+                }
+                Err(error) => Some(format!("Queue recovery failed: {error:#}")),
+            })
+            .flatten();
+        let queue_items = Vec::new();
+        let icon_mode = config.icon_mode;
+        let queue_paused = false;
+        let queue_projection = ProjectionStore::from_snapshot(QueueProjectionSnapshot {
+            items: queue_items.clone(),
+            paused: queue_paused,
+        });
+        let connector_config_projection = ProjectionStore::from_snapshot(
+            load_connector_config_projection(&state_dir).unwrap_or_default(),
+        );
+        let (automation_status, automation_warning) = match automation_status(&state_dir) {
+            Ok(status) => (Some(status), None),
+            Err(error) => (
+                None,
+                Some(format!("Automation status unavailable: {error:#}")),
+            ),
+        };
+        let (backlog_items, backlog_warning) = match load_backlog_items(&state_dir) {
+            Ok(items) => (items, None),
+            Err(error) => (Vec::new(), Some(format!("Backlog load failed: {error:#}"))),
+        };
+        let crash_warning = crate::crash::tui_recent_crash_warning(&state_dir);
+        let worktree_snapshot = WorktreeSnapshot::default();
+        let onboarding =
+            (!config.onboarding.completed_v1()).then(|| OnboardingWizard::new(&base_dir, None));
+        let restored_workspace = restore_workspace_state(
+            &ui_state,
+            &base_dir,
+            &state_dir,
+            git_status_dir,
+            &recent_tasks,
+            &backlog_items,
+        );
+        let (side_panel_visible, side_panel_auto_hidden, active_side_panel) =
+            restore_side_panel(&ui_state);
+        let focus_pane = restore_focus_pane(&ui_state, side_panel_visible);
+        let target_input = base_dir.to_string();
+
+        let mut app = Self {
+            workflows,
+            recent_tasks,
+            recent_task_cache,
+            dashboard_audit_cache: DashboardAuditCache::default(),
+            dashboard_task_projections: BTreeMap::new(),
+            task_dashboard_projection,
+            interactive_sessions,
+            base_dir,
+            state_dir,
+            git_dir,
+            git_warning,
+            config_warning,
+            tui_config_present,
+            model_catalog_present,
+            codex_trust_evaluation,
+            forgra_config,
+            ui_state_warning,
+            last_tui_state_snapshot: None,
+            workspace_owner_warning,
+            workspace_owner,
+            model_catalog_warning,
+            task_recovery_warning,
+            projection_warning: None,
+            project_warning,
+            project_refresh_request_id: 0,
+            project_refresh_pending: None,
+            queue_projection,
+            connector_config_projection,
+            repository_index_projection: ProjectionStore::default(),
+            queue_warning,
+            backlog_warning,
+            interactive_session_warning,
+            crash_warning,
+            worktree_snapshot,
+            worktree_warning: None,
+            worktree_prune_pending: false,
+            worktree_prune_confirmation_anchor: None,
+            footer_config: config.footer,
+            icon_mode,
+            theme_id: config.theme_id,
+            palette: config.theme,
+            max_auto_open_panes: config.panes.max_auto_open,
+            remote_push_after_task_delivery: config.git.remote_push_after_task_delivery,
+            max_active_tasks_config: config.tasks.max_active,
+            max_active_tasks: effective_max_active_tasks(config.tasks.max_active),
+            dashboard_max_age_hours_config: config.tasks.dashboard_max_age_hours,
+            dashboard_max_age_hours: effective_dashboard_max_age_hours(
+                config.tasks.dashboard_max_age_hours,
+            ),
+            label_definitions: config.labels,
+            github_settings: config.github,
+            github_sync_pending: false,
+            github_sync_warning: None,
+            automation_status,
+            automation_warning,
+            side_panel_visible,
+            side_panel_auto_hidden,
+            side_panel_width: sanitize_side_panel_width(ui_state.side_panel_width),
+            active_side_panel,
+            focus_pane,
+            explorer,
+            git_status,
+            git_history,
+            git_panel_focus: restore_git_panel_focus(&ui_state),
+            git_selected_line: ui_state.git_selected_line.unwrap_or(0),
+            git_history_selected_line: ui_state.git_history_selected_line.unwrap_or(0),
+            git_history_scroll: ui_state.git_history_scroll.unwrap_or(0),
+            git_history_expanded_commit: ui_state.git_history_expanded_commit.clone(),
+            git_history_file_cache: BTreeMap::new(),
+            git_history_height_percent: sanitize_git_history_height_percent(
+                ui_state.git_history_height_percent,
+            ),
+            backlog_items,
+            backlog_selected_line: ui_state.backlog_selected_line.unwrap_or(0),
+            backlog_scroll: ui_state.backlog_scroll.unwrap_or(0),
+            tabs: restored_workspace.tabs,
+            active_tab: restored_workspace.active_tab,
+            next_tab_id: restored_workspace.next_tab_id,
+            pane_tree: restored_workspace.pane_tree,
+            active_pane_id: restored_workspace.active_pane_id,
+            next_pane_id: restored_workspace.next_pane_id,
+            command_palette: None,
+            dismissed_user_questions: BTreeSet::new(),
+            restored_blocked_questions: BTreeSet::new(),
+            protected_user_question_key: None,
+            visible_non_question_modal: None,
+            modal_dialog_reveal_override: false,
+            dialog_button_focus: None,
+            plan_approval_feedback: None,
+            task_label_editor: None,
+            user_question_state: None,
+            pending_user_question_submission: None,
+            saved_user_question_drafts: BTreeMap::new(),
+            interactive_picker: None,
+            branch_picker: None,
+            onboarding,
+            onboarding_request_id: 0,
+            settings: SettingsState::default(),
+            charts: ChartsState::from_filters(ui_state.charts.clone()),
+            workflow_overrides: config.workflow_overrides,
+            workflow_git_delivery: config.workflow_git_delivery,
+            model_catalog,
+            model_catalog_pending: false,
+            harness_limits: Vec::new(),
+            usage_limit_estimate_snapshot,
+            harness_limits_pending: false,
+            harness_limits_last_refresh: None,
+            harness_limits_warning: usage_limit_estimate_warning,
+            harness_limits_refresh_due: true,
+            harness_limits_overlay: None,
+            cached_skill_names,
+            #[cfg(test)]
+            onboarding_skill_registry_override: None,
+            file_mention_candidates: Vec::new(),
+            file_mention_candidate_refresh_pending: None,
+            file_mention_candidate_refresh_session: None,
+            composer,
+            terminal_focused: true,
+            cursor_target: None,
+            layout: UiLayout::default(),
+            mouse: MouseState::default(),
+            dialog_body_selection: None,
+            dashboard_card_text_selection: None,
+            codex_session_transcript_selection: None,
+            main_view: restored_workspace.main_view,
+            dashboard_focus: DashboardFocus::Timeline,
+            selected_task_card: None,
+            dashboard_scroll: 0,
+            dashboard_columns: 1,
+            dashboard_visible_cards: 1,
+            dashboard_visible_rows: 1,
+            dashboard_card_rows: Vec::new(),
+            dashboard_card_centers: Vec::new(),
+            dashboard_frame_cache: DashboardFrameCache::default(),
+            archived_task_card: None,
+            archived_tasks_scroll: 0,
+            archived_tasks_columns: 1,
+            archived_tasks_visible_cards: 1,
+            archived_tasks_visible_rows: 1,
+            archived_tasks_card_rows: Vec::new(),
+            archived_tasks_card_centers: Vec::new(),
+            queue_items,
+            queue_paused,
+            selected_queue_item: 0,
+            queue_worker_active: false,
+            selected_workflow: 0,
+            target_input,
+            doctor_report: None,
+            doctor_pending: true,
+            generated_commit_message_pending: false,
+            generated_commit_message_adapters: None,
+            status_message: queue_status_message,
+            error_message: None,
+            confirmation: None,
+            pending_quit: None,
+            step_failure_dialogs: VecDeque::new(),
+            completion_result_dialogs: VecDeque::new(),
+            feature_suggestions_dialogs: VecDeque::new(),
+            audit_findings_dialogs: VecDeque::new(),
+            active_tasks: BTreeMap::new(),
+            pending_for_each_extractors: BTreeMap::new(),
+            pending_feature_suggestions: BTreeSet::new(),
+            pending_audit_codebase_extractors: BTreeMap::new(),
+            task_output_entries_cache: BTreeMap::new(),
+            task_artifact_preview_cache: BTreeMap::new(),
+            task_transcript_artifact_tail_initialized: BTreeMap::new(),
+            task_transcript_replay_cache: BTreeMap::new(),
+            transcript_fold_states: BTreeMap::new(),
+            next_task_key: 1,
+            run_action_errors: BTreeMap::new(),
+        };
+        app.refresh_chart_cache();
+        app.refresh_git_diff_tab_titles();
+        app.last_tui_state_snapshot = Some(capture_tui_state(&app));
+        Ok(app)
+    }
+}
+
+impl TuiApp {
+    pub(in crate::tui) fn reset_cursor_target(&mut self) {
+        self.cursor_target = None;
+    }
+
+    pub(in crate::tui) fn set_cursor_target(&mut self, target: Option<Position>) {
+        self.cursor_target = target.filter(|_| self.terminal_focused);
+    }
+
+    pub(in crate::tui) fn cursor_target(&self) -> Option<Position> {
+        self.cursor_target
+    }
+
+    pub(super) fn owns_workspace(&self) -> bool {
+        self.workspace_owner.is_some()
+    }
+
+    pub(super) fn ensure_workspace_owner(&mut self, action: &str) -> bool {
+        if self.owns_workspace() {
+            return true;
+        }
+        self.error_message = Some(format!(
+            "Passive TUI cannot {action}; another Forgra TUI owns this workspace."
+        ));
+        false
+    }
+
+    pub(super) fn git_base_dir(&self) -> &Utf8Path {
+        self.git_dir.as_deref().unwrap_or(self.base_dir.as_path())
+    }
+
+    pub(super) fn update_crash_contexts(&self) {
+        crate::crash::set_active_contexts(self.crash_contexts());
+    }
+
+    fn crash_contexts(&self) -> Vec<crate::crash::CrashContext> {
+        let mut contexts = Vec::new();
+        for (task_key, task) in &self.active_tasks {
+            contexts.push(crate::crash::CrashContext {
+                kind: "task".to_owned(),
+                id: task
+                    .task_id
+                    .map(|id| id.to_string())
+                    .or_else(|| Some(format!("task-key-{task_key}"))),
+                title: task
+                    .prompt
+                    .as_deref()
+                    .map(short_crash_context_title)
+                    .unwrap_or_else(|| task_title_display(&task.workflow_id)),
+                status: format!("{:?}", task.phase),
+            });
+            if contexts.len() >= crate::crash::MAX_CRASH_CONTEXTS {
+                return contexts;
+            }
+        }
+        for tab in &self.tabs {
+            let Some(context) = crash_context_for_tab(tab) else {
+                continue;
+            };
+            contexts.push(context);
+            if contexts.len() >= crate::crash::MAX_CRASH_CONTEXTS {
+                break;
+            }
+        }
+        contexts
+    }
+}
+
+fn crash_context_for_tab(tab: &MainTab) -> Option<crate::crash::CrashContext> {
+    match &tab.kind {
+        MainTabKind::ActiveTask(task) => Some(crate::crash::CrashContext {
+            kind: "active_task_tab".to_owned(),
+            id: task.task_id.map(|id| id.to_string()),
+            title: task_title_display(&task.workflow_id),
+            status: "open".to_owned(),
+        }),
+        MainTabKind::Interactive(session) => Some(crate::crash::CrashContext {
+            kind: "interactive_session".to_owned(),
+            id: Some(session.session_id.to_string()),
+            title: format!("{} terminal", session.harness.label()),
+            status: format!("{:?}", session.status),
+        }),
+        MainTabKind::CodexSession(session) => Some(crate::crash::CrashContext {
+            kind: "codex_session".to_owned(),
+            id: session
+                .thread_id
+                .clone()
+                .or_else(|| Some(session.session_id.to_string())),
+            title: session.title.clone(),
+            status: format!("{:?}", session.status),
+        }),
+        MainTabKind::Process(process) => Some(crate::crash::CrashContext {
+            kind: "process".to_owned(),
+            id: Some(tab.id.to_string()),
+            title: process.title.clone(),
+            status: format!("{:?}", process.status),
+        }),
+        _ => None,
+    }
+}
+
+fn short_crash_context_title(value: &str) -> String {
+    const MAX_TITLE_CHARS: usize = 120;
+    let mut title = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.chars().count() > MAX_TITLE_CHARS {
+        title = title.chars().take(MAX_TITLE_CHARS).collect::<String>();
+        title.push_str("...");
+    }
+    title
+}

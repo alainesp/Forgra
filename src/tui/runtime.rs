@@ -1,0 +1,1488 @@
+use super::*;
+
+const TERMINAL_INPUT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+pub(in crate::tui) const COMPOSER_PASTE_ENTER_GUARD: Duration = Duration::from_millis(150);
+const RUNNING_ANIMATION_REDRAW_INTERVAL: Duration = Duration::from_millis(250);
+const STREAM_REDRAW_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_APP_MESSAGES_PER_LOOP: usize = 64;
+
+impl TuiApp {
+    pub(super) fn next_animation_redraw_at(&self, now: Instant) -> Option<Instant> {
+        let mut deadline = None;
+        if self.has_running_dashboard_animation() {
+            merge_deadline(
+                &mut deadline,
+                now.checked_add(RUNNING_ANIMATION_REDRAW_INTERVAL)
+                    .unwrap_or(now),
+            );
+        }
+        if self.has_working_agent_session_animation() {
+            merge_deadline(
+                &mut deadline,
+                now.checked_add(RUNNING_ANIMATION_REDRAW_INTERVAL)
+                    .unwrap_or(now),
+            );
+        }
+        if self.has_visible_running_command_animation() {
+            merge_deadline(
+                &mut deadline,
+                now.checked_add(RUNNING_ANIMATION_REDRAW_INTERVAL)
+                    .unwrap_or(now),
+            );
+        }
+        if self.has_pending_onboarding_animation() {
+            merge_deadline(
+                &mut deadline,
+                now.checked_add(RUNNING_ANIMATION_REDRAW_INTERVAL)
+                    .unwrap_or(now),
+            );
+        }
+        if self.composer_caret_animation_visible() {
+            merge_deadline(
+                &mut deadline,
+                next_interval_after(
+                    self.composer.caret_epoch,
+                    COMPOSER_CARET_BLINK_INTERVAL,
+                    now,
+                ),
+            );
+        }
+        if self.modal_dialog_notice().is_some() {
+            merge_deadline(
+                &mut deadline,
+                next_interval_after(
+                    self.composer.caret_epoch,
+                    COMPOSER_CARET_BLINK_INTERVAL,
+                    now,
+                ),
+            );
+        }
+        if let Some(caret_epoch) = self.dialog_caret_animation_epoch() {
+            merge_deadline(
+                &mut deadline,
+                next_interval_after(caret_epoch, COMPOSER_CARET_BLINK_INTERVAL, now),
+            );
+        }
+        deadline
+    }
+
+    fn has_running_dashboard_animation(&self) -> bool {
+        self.dashboard_pane_visible()
+            && (self.queue_worker_active
+                || !self.active_tasks.is_empty()
+                || self
+                    .recent_tasks
+                    .iter()
+                    .any(|run| run.metadata.status == TaskStatus::Running)
+                || self.has_pending_task_delivery_queue_animation())
+    }
+
+    fn dashboard_pane_visible(&self) -> bool {
+        self.pane_tree.active_tab_ids().into_iter().any(|tab_id| {
+            self.tab_by_id(tab_id)
+                .is_some_and(|tab| matches!(tab.kind, MainTabKind::Core(MainView::Dashboard)))
+        })
+    }
+
+    fn has_pending_task_delivery_queue_animation(&self) -> bool {
+        self.queue_items.iter().any(|item| {
+            item.status == QueueItemStatus::Pending
+                && matches!(item.kind, QueueItemKind::TaskDelivery { .. })
+        })
+    }
+
+    pub(super) fn has_working_agent_session_animation(&self) -> bool {
+        self.tabs.iter().any(|tab| match &tab.kind {
+            MainTabKind::Interactive(session) => {
+                pty_agent_session_state(&session.status) == AgentSessionState::Working
+            }
+            MainTabKind::CodexSession(session) => {
+                codex_session_agent_state(session) == AgentSessionState::Working
+            }
+            _ => false,
+        })
+    }
+
+    pub(super) fn has_visible_running_command_animation(&self) -> bool {
+        self.pane_tree.active_tab_ids().into_iter().any(|tab_id| {
+            let cached_artifact_or_replay = self
+                .task_artifact_preview_cache
+                .get(&tab_id)
+                .is_some_and(|cache| cache.has_running_commands)
+                || self
+                    .task_transcript_replay_cache
+                    .get(&tab_id)
+                    .is_some_and(|cache| cache.has_running_commands);
+            self.tab_by_id(tab_id).is_some_and(|tab| match &tab.kind {
+                MainTabKind::Task(_) => cached_artifact_or_replay,
+                MainTabKind::ActiveTask(run) => {
+                    cached_artifact_or_replay
+                        || run.task_key.is_some_and(|task_key| {
+                            self.active_tasks
+                                .get(&task_key)
+                                .and_then(|active| active.semantic_transcript.render_cache())
+                                .is_some_and(|cache| cache.has_running_commands)
+                        })
+                }
+                MainTabKind::CodexSession(session) => session
+                    .render_cache
+                    .as_ref()
+                    .is_some_and(|cache| cache.has_running_commands),
+                _ => false,
+            })
+        })
+    }
+
+    fn has_pending_onboarding_animation(&self) -> bool {
+        self.onboarding.as_ref().is_some_and(|onboarding| {
+            onboarding.detection_pending || onboarding.verification_pending
+        })
+    }
+
+    fn composer_caret_animation_visible(&self) -> bool {
+        self.terminal_focused
+            && self.focus_pane == FocusPane::Composer
+            && self.composer.focus == ComposerFocus::Prompt
+            && self.composer.popover.is_none()
+    }
+
+    fn dialog_caret_animation_epoch(&self) -> Option<Instant> {
+        self.plan_approval_feedback
+            .as_ref()
+            .map(|feedback| feedback.edit.caret_epoch)
+            .or_else(|| {
+                self.task_label_editor
+                    .as_ref()
+                    .map(|editor| editor.edit.caret_epoch)
+            })
+            .or_else(|| {
+                self.user_question_state
+                    .as_ref()
+                    .filter(|state| state.editing_notes)
+                    .map(|state| state.notes.caret_epoch)
+            })
+    }
+
+    fn pending_quit_deadline(&self) -> Option<Instant> {
+        self.pending_quit
+            .filter(|_| !self.active_tasks.is_empty())
+            .map(|pending| pending.deadline)
+    }
+
+    pub(super) fn pending_quit_should_exit(&self, now: Instant) -> bool {
+        self.pending_quit
+            .is_some_and(|pending| self.active_tasks.is_empty() || now >= pending.deadline)
+    }
+}
+
+#[derive(Debug, Default)]
+pub(in crate::tui) struct ComposerPlainEnterPasteGuard {
+    pending_enter: Option<PendingPlainEnter>,
+    last_text_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingPlainEnter {
+    key: KeyEvent,
+    deadline: Instant,
+}
+
+impl ComposerPlainEnterPasteGuard {
+    pub(in crate::tui) fn push_event(
+        &mut self,
+        app: &TuiApp,
+        event: Event,
+        now: Instant,
+    ) -> Vec<Event> {
+        let mut events = self.flush_due_events(now);
+        if !composer_plain_enter_guard_scope(app) {
+            events.extend(self.take_pending_events());
+            self.last_text_at = None;
+            events.push(event);
+            return events;
+        }
+
+        if self.pending_enter.is_some() && now <= self.pending_deadline().unwrap_or(now) {
+            if composer_guard_text_key(&event) {
+                events.push(guarded_composer_newline_event());
+                self.pending_enter = None;
+            } else if let Some(key) = composer_guard_plain_enter_key(&event) {
+                events.push(guarded_composer_newline_event());
+                self.pending_enter = Some(PendingPlainEnter {
+                    key,
+                    deadline: now + COMPOSER_PASTE_ENTER_GUARD,
+                });
+                self.last_text_at = Some(now);
+                return events;
+            } else {
+                events.extend(self.take_pending_events());
+            }
+        }
+
+        if composer_guard_text_key(&event) {
+            self.last_text_at = Some(now);
+            events.push(event);
+            return events;
+        }
+
+        if let Some(key) = composer_guard_plain_enter_key(&event)
+            && self
+                .last_text_at
+                .and_then(|last_text_at| now.checked_duration_since(last_text_at))
+                .is_some_and(|elapsed| elapsed <= COMPOSER_PASTE_ENTER_GUARD)
+        {
+            self.pending_enter = Some(PendingPlainEnter {
+                key,
+                deadline: now + COMPOSER_PASTE_ENTER_GUARD,
+            });
+            return events;
+        }
+
+        self.last_text_at = None;
+        events.push(event);
+        events
+    }
+
+    pub(in crate::tui) fn flush_due_events(&mut self, now: Instant) -> Vec<Event> {
+        if self
+            .pending_enter
+            .is_some_and(|pending| now >= pending.deadline)
+        {
+            self.last_text_at = None;
+            return self.take_pending_events();
+        }
+        Vec::new()
+    }
+
+    pub(in crate::tui) fn pending_deadline(&self) -> Option<Instant> {
+        self.pending_enter.map(|pending| pending.deadline)
+    }
+
+    fn take_pending_events(&mut self) -> Vec<Event> {
+        self.pending_enter
+            .take()
+            .map(|pending| Event::Key(pending.key))
+            .into_iter()
+            .collect()
+    }
+}
+
+fn composer_plain_enter_guard_scope(app: &TuiApp) -> bool {
+    app.pending_quit.is_none()
+        && app.focus_pane == FocusPane::Composer
+        && app.composer_visible()
+        && app.composer.focus == ComposerFocus::Prompt
+        && app.composer.popover.is_none()
+        && !app.modal_dialogs_visible()
+        && app.onboarding.is_none()
+        && app.command_palette.is_none()
+        && app.interactive_picker.is_none()
+}
+
+fn composer_guard_text_key(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key(key)
+            if key.kind == KeyEventKind::Press
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT)
+                && composer_text_char(*key).is_some()
+    )
+}
+
+fn composer_guard_plain_enter_key(event: &Event) -> Option<KeyEvent> {
+    let Event::Key(key) = event else {
+        return None;
+    };
+    (key.kind == KeyEventKind::Press
+        && key.code == KeyCode::Enter
+        && key.modifiers == KeyModifiers::NONE)
+        .then_some(*key)
+}
+
+fn guarded_composer_newline_event() -> Event {
+    Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Enter,
+        KeyModifiers::SHIFT,
+        KeyEventKind::Press,
+    ))
+}
+
+pub(super) fn handle_terminal_event(
+    app: &mut TuiApp,
+    app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    event: Event,
+) -> Result<bool> {
+    if app.pending_quit.is_some() {
+        return Ok(false);
+    }
+    match event {
+        Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key, app_tx, log_tx),
+        Event::Paste(text) => {
+            app.handle_paste(&text)?;
+            app.request_file_mention_candidate_refresh_if_needed(app_tx);
+            Ok(false)
+        }
+        Event::FocusGained => {
+            app.handle_terminal_focus_gained();
+            Ok(false)
+        }
+        Event::FocusLost => {
+            app.handle_terminal_focus_lost();
+            Ok(false)
+        }
+        Event::Mouse(mouse) => app.handle_mouse_event_with_channels(mouse, app_tx, log_tx),
+        _ => Ok(false),
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct TerminalEventBatchEffects {
+    should_quit: bool,
+    redraw_request: Option<RedrawRequest>,
+    check_work_queues: bool,
+}
+
+fn handle_terminal_event_batch(
+    app: &mut TuiApp,
+    app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    events: Vec<Event>,
+    paste_guard: &mut ComposerPlainEnterPasteGuard,
+    now: Instant,
+) -> Result<TerminalEventBatchEffects> {
+    handle_terminal_event_batch_with_guard(app, app_tx, log_tx, events, Some(paste_guard), now)
+}
+
+pub(super) fn handle_terminal_event_batch_direct(
+    app: &mut TuiApp,
+    app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    events: Vec<Event>,
+    now: Instant,
+) -> Result<TerminalEventBatchEffects> {
+    handle_terminal_event_batch_with_guard(app, app_tx, log_tx, events, None, now)
+}
+
+fn handle_terminal_event_batch_with_guard(
+    app: &mut TuiApp,
+    app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    events: Vec<Event>,
+    mut paste_guard: Option<&mut ComposerPlainEnterPasteGuard>,
+    now: Instant,
+) -> Result<TerminalEventBatchEffects> {
+    if events.is_empty() {
+        return Ok(TerminalEventBatchEffects::default());
+    }
+
+    let before = LoopMutationSnapshot::capture(app);
+    let mut effects = TerminalEventBatchEffects::default();
+    let mut persist_tui_state = false;
+    for event in events {
+        let guarded_events = if let Some(guard) = paste_guard.as_deref_mut() {
+            guard.push_event(app, event, now)
+        } else {
+            vec![event]
+        };
+        for event in guarded_events {
+            if !terminal_event_is_transient_composer_prompt(app, &event) {
+                persist_tui_state = true;
+            }
+            effects.redraw_request = effects
+                .redraw_request
+                .or_else(|| terminal_event_redraw_request(&event));
+            if handle_terminal_event(app, app_tx, log_tx, event)? {
+                effects.should_quit = true;
+                break;
+            }
+        }
+        if effects.should_quit {
+            break;
+        }
+    }
+    let after = LoopMutationSnapshot::capture(app);
+    if persist_tui_state {
+        app.persist_tui_state_if_changed();
+    }
+    effects.check_work_queues = terminal_event_should_check_work_queues(&before, &after);
+    Ok(effects)
+}
+
+fn apply_terminal_event_batch_effects(
+    effects: TerminalEventBatchEffects,
+    redraw: &mut RedrawScheduler,
+    check_work_queues: &mut bool,
+) -> bool {
+    if let Some(request) = effects.redraw_request {
+        redraw.request(request);
+    }
+    if effects.check_work_queues {
+        *check_work_queues = true;
+    }
+    effects.should_quit
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedrawRequest {
+    Input,
+    Resize,
+    Focus,
+    Mouse,
+    TuiMessage,
+    StateRefresh,
+    AnimationTick,
+    Stream,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TuiMessageDrain {
+    message_count: usize,
+    reached_limit: bool,
+    effects: TuiMessageEffects,
+}
+
+impl TuiMessageDrain {
+    fn received_messages(&self) -> bool {
+        self.message_count > 0
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RedrawScheduler {
+    requested: bool,
+    animation_deadline: Option<Instant>,
+    stream_redraw_deadline: Option<Instant>,
+}
+
+impl RedrawScheduler {
+    fn new(animation_deadline: Option<Instant>) -> Self {
+        Self {
+            requested: true,
+            animation_deadline,
+            stream_redraw_deadline: None,
+        }
+    }
+
+    fn request(&mut self, _request: RedrawRequest) {
+        self.requested = true;
+    }
+
+    fn requested(&self) -> bool {
+        self.requested
+    }
+
+    fn take_request(&mut self) -> bool {
+        let requested = self.requested;
+        self.requested = false;
+        requested
+    }
+
+    fn mark_drawn(&mut self) {
+        self.stream_redraw_deadline = None;
+    }
+
+    fn set_animation_deadline(&mut self, deadline: Option<Instant>) {
+        self.animation_deadline = deadline;
+    }
+
+    fn request_due_animation(&mut self, now: Instant) -> bool {
+        if self
+            .animation_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.request(RedrawRequest::AnimationTick);
+            return true;
+        }
+        false
+    }
+
+    fn request_deferred_stream(&mut self, now: Instant) {
+        self.stream_redraw_deadline
+            .get_or_insert(now + STREAM_REDRAW_INTERVAL);
+    }
+
+    fn request_due_stream(&mut self, now: Instant) -> bool {
+        if self
+            .stream_redraw_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.request(RedrawRequest::Stream);
+            return true;
+        }
+        false
+    }
+
+    fn next_timeout(&self, now: Instant, next_deadline: Option<Instant>) -> Duration {
+        let deadline_timeout = next_deadline
+            .map(|deadline| deadline.saturating_duration_since(now))
+            .unwrap_or(TERMINAL_INPUT_POLL_INTERVAL);
+        deadline_timeout.min(TERMINAL_INPUT_POLL_INTERVAL)
+    }
+
+    fn next_deadline(&self, deadlines: RedrawDeadlines) -> Option<Instant> {
+        let mut next = self.animation_deadline;
+        if let Some(deadline) = self.stream_redraw_deadline {
+            merge_deadline(&mut next, deadline);
+        }
+        deadlines.merge_into(&mut next);
+        next
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RedrawDeadlines {
+    project_refresh: Option<Instant>,
+    active_task_refresh: Option<Instant>,
+    queue_refresh: Option<Instant>,
+    harness_limits_refresh: Option<Instant>,
+    github_sync: Option<Instant>,
+    pending_quit: Option<Instant>,
+    composer_paste_enter_guard: Option<Instant>,
+    user_question_submission: Option<Instant>,
+}
+
+impl RedrawDeadlines {
+    fn merge_into(self, next: &mut Option<Instant>) {
+        for deadline in [
+            self.project_refresh,
+            self.active_task_refresh,
+            self.queue_refresh,
+            self.harness_limits_refresh,
+            self.github_sync,
+            self.pending_quit,
+            self.composer_paste_enter_guard,
+            self.user_question_submission,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            merge_deadline(next, deadline);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LoopMutationSnapshot {
+    active_task_count: usize,
+    queue_worker_active: bool,
+    queue_items_len: usize,
+    queue_has_runnable_pending: bool,
+    queue_paused: bool,
+    tab_count: usize,
+    next_tab_id: u64,
+    status_message: Option<String>,
+    error_message: Option<String>,
+}
+
+impl LoopMutationSnapshot {
+    fn capture(app: &TuiApp) -> Self {
+        Self {
+            active_task_count: app.active_tasks.len(),
+            queue_worker_active: app.queue_worker_active,
+            queue_items_len: app.queue_items.len(),
+            queue_has_runnable_pending: has_runnable_pending_item(&app.queue_items),
+            queue_paused: app.queue_paused,
+            tab_count: app.tabs.len(),
+            next_tab_id: app.next_tab_id,
+            status_message: app.status_message.clone(),
+            error_message: app.error_message.clone(),
+        }
+    }
+}
+
+fn merge_deadline(next: &mut Option<Instant>, deadline: Instant) {
+    if next.is_none_or(|current| deadline < current) {
+        *next = Some(deadline);
+    }
+}
+
+fn next_interval_after(epoch: Instant, interval: Duration, now: Instant) -> Instant {
+    if interval.is_zero() {
+        return now;
+    }
+    let elapsed = now.checked_duration_since(epoch).unwrap_or(Duration::ZERO);
+    let interval_nanos = interval.as_nanos();
+    let elapsed_nanos = elapsed.as_nanos();
+    let next_tick = elapsed_nanos
+        .checked_div(interval_nanos)
+        .and_then(|ticks| ticks.checked_add(1))
+        .and_then(|ticks| ticks.checked_mul(interval_nanos))
+        .and_then(|nanos| u64::try_from(nanos).ok())
+        .map(Duration::from_nanos)
+        .unwrap_or(interval);
+    epoch.checked_add(next_tick).unwrap_or(now + interval)
+}
+
+fn terminal_event_redraw_request(event: &Event) -> Option<RedrawRequest> {
+    match event {
+        Event::Key(key) if key.kind == KeyEventKind::Press => Some(RedrawRequest::Input),
+        Event::Paste(_) => Some(RedrawRequest::Input),
+        Event::Resize(_, _) => Some(RedrawRequest::Resize),
+        Event::FocusGained | Event::FocusLost => Some(RedrawRequest::Focus),
+        Event::Mouse(_) => Some(RedrawRequest::Mouse),
+        _ => None,
+    }
+}
+
+fn terminal_event_is_transient_composer_prompt(app: &TuiApp, event: &Event) -> bool {
+    if !transient_composer_prompt_scope(app) {
+        return false;
+    }
+    match event {
+        Event::Paste(_) => true,
+        Event::Key(key) if key.kind == KeyEventKind::Press => {
+            transient_composer_prompt_key(app, *key)
+        }
+        _ => false,
+    }
+}
+
+fn transient_composer_prompt_scope(app: &TuiApp) -> bool {
+    app.pending_quit.is_none()
+        && app.focus_pane == FocusPane::Composer
+        && app.composer_visible()
+        && app.composer.focus == ComposerFocus::Prompt
+        && app.composer.popover.is_none()
+        && !app.modal_dialogs_visible()
+        && app.onboarding.is_none()
+        && app.command_palette.is_none()
+        && app.interactive_picker.is_none()
+}
+
+fn transient_composer_prompt_key(app: &TuiApp, key: KeyEvent) -> bool {
+    if app.composer.file_completion.is_some()
+        && matches!(
+            key.code,
+            KeyCode::Esc | KeyCode::Up | KeyCode::Down | KeyCode::Tab
+        )
+    {
+        return true;
+    }
+    if app.composer.file_completion.is_some()
+        && key.code == KeyCode::Enter
+        && !composer_newline_shortcut(key)
+    {
+        return true;
+    }
+    if app.composer.slash_completion.is_some()
+        && matches!(
+            key.code,
+            KeyCode::Esc | KeyCode::Up | KeyCode::Down | KeyCode::Tab
+        )
+    {
+        return true;
+    }
+    if composer_paste_shortcut(key) {
+        return false;
+    }
+    match key.code {
+        KeyCode::Backspace | KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End => true,
+        KeyCode::Up | KeyCode::Down => true,
+        KeyCode::Enter => composer_newline_shortcut(key),
+        KeyCode::Char(_) => {
+            !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT)
+                && composer_text_char(key).is_some()
+        }
+        _ => false,
+    }
+}
+
+fn drain_tui_messages(
+    app: &mut TuiApp,
+    app_rx: &mut mpsc::UnboundedReceiver<TuiMessage>,
+    app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    max_messages: usize,
+) -> TuiMessageDrain {
+    let mut drain = TuiMessageDrain::default();
+    for _ in 0..max_messages {
+        let Ok(message) = app_rx.try_recv() else {
+            return drain;
+        };
+        drain.message_count += 1;
+        drain.effects.merge(message.effects());
+        app.handle_tui_message_with_sender(message, app_tx);
+    }
+    drain.reached_limit = true;
+    drain
+}
+
+fn loop_terminal_poll_timeout(redraw_requested: bool, idle_timeout: Duration) -> Duration {
+    if redraw_requested {
+        Duration::ZERO
+    } else {
+        idle_timeout
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AvailableTerminalInput {
+    None,
+    Handled,
+    Quit,
+}
+
+fn handle_available_terminal_input<E>(
+    app: &mut TuiApp,
+    app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    terminal_events: &mut E,
+    redraw: &mut RedrawScheduler,
+    check_work_queues: &mut bool,
+    paste_guard: &mut ComposerPlainEnterPasteGuard,
+) -> Result<AvailableTerminalInput>
+where
+    E: TerminalEventSource,
+{
+    if !terminal_events.poll(Duration::ZERO)? {
+        return Ok(AvailableTerminalInput::None);
+    }
+    let events = terminal_events.read_available()?;
+    if events.is_empty() {
+        return Ok(AvailableTerminalInput::None);
+    }
+    let should_quit = apply_terminal_event_batch_effects(
+        handle_terminal_event_batch(app, app_tx, log_tx, events, paste_guard, Instant::now())?,
+        redraw,
+        check_work_queues,
+    );
+    Ok(if should_quit {
+        AvailableTerminalInput::Quit
+    } else {
+        AvailableTerminalInput::Handled
+    })
+}
+
+fn service_harness_limits_refresh(
+    app: &mut TuiApp,
+    app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    now: Instant,
+    next_harness_limits_refresh: &mut Instant,
+) -> bool {
+    let scheduled_due = now >= *next_harness_limits_refresh;
+    if !app.harness_limits_refresh_due && !scheduled_due {
+        return false;
+    }
+    if app.harness_limits_pending {
+        if scheduled_due {
+            *next_harness_limits_refresh = now + HARNESS_LIMITS_REFRESH_INTERVAL;
+        }
+        return false;
+    }
+    if app.start_harness_limits_refresh(app_tx) {
+        *next_harness_limits_refresh = now + HARNESS_LIMITS_REFRESH_INTERVAL;
+        return true;
+    }
+    false
+}
+
+fn terminal_event_should_check_work_queues(
+    before: &LoopMutationSnapshot,
+    after: &LoopMutationSnapshot,
+) -> bool {
+    before.active_task_count != after.active_task_count
+        || before.queue_worker_active != after.queue_worker_active
+        || before.queue_items_len != after.queue_items_len
+        || before.queue_paused != after.queue_paused
+        || before.queue_has_runnable_pending != after.queue_has_runnable_pending
+}
+
+pub async fn run() -> Result<()> {
+    let current_dir = current_utf8_dir()?;
+    let mut app = TuiApp::new(current_dir)?;
+    app.update_crash_contexts();
+    let (terminal, restore_state) = setup_terminal()?;
+    let mut terminal_guard = TerminalRestoreGuard::new(terminal, restore_state);
+    let result = run_loop(terminal_guard.terminal_mut(), &mut app).await;
+    terminal_guard.restore()?;
+    result
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ConnectorSyncDeadline {
+    interval: Duration,
+    due_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct ConnectorSyncSchedule {
+    deadlines: BTreeMap<String, ConnectorSyncDeadline>,
+}
+
+impl ConnectorSyncSchedule {
+    fn new(app: &TuiApp, now: Instant) -> Self {
+        let mut schedule = Self::default();
+        schedule.refresh_from_config(app, now);
+        schedule
+    }
+
+    fn refresh_from_config(&mut self, app: &TuiApp, now: Instant) {
+        let intervals = enabled_connector_sync_intervals(app);
+        self.deadlines
+            .retain(|connector_id, _| intervals.contains_key(connector_id));
+        for (connector_id, interval) in intervals {
+            match self.deadlines.get_mut(&connector_id) {
+                Some(deadline) if deadline.interval == interval => {}
+                Some(deadline) => {
+                    deadline.interval = interval;
+                    deadline.due_at = now + interval;
+                }
+                None => {
+                    self.deadlines.insert(
+                        connector_id,
+                        ConnectorSyncDeadline {
+                            interval,
+                            due_at: now + interval,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn due_connector_ids(&mut self, app: &TuiApp, now: Instant) -> Vec<String> {
+        self.refresh_from_config(app, now);
+        let mut due = Vec::new();
+        for (connector_id, deadline) in &mut self.deadlines {
+            if now >= deadline.due_at {
+                due.push(connector_id.clone());
+                deadline.due_at = now + deadline.interval;
+            }
+        }
+        due
+    }
+
+    fn next_due(&mut self, app: &TuiApp, now: Instant) -> Option<Instant> {
+        self.refresh_from_config(app, now);
+        self.deadlines
+            .values()
+            .map(|deadline| deadline.due_at)
+            .min()
+    }
+}
+
+fn enabled_connector_sync_intervals(app: &TuiApp) -> BTreeMap<String, Duration> {
+    app.connector_config_projection
+        .snapshot()
+        .config
+        .trackers
+        .clone()
+        .into_iter()
+        .filter_map(|(connector_id, tracker)| {
+            tracker.enabled.then(|| {
+                (
+                    connector_id,
+                    Duration::from_secs(tracker.sync_interval_minutes.max(1).saturating_mul(60)),
+                )
+            })
+        })
+        .collect()
+}
+
+pub(super) async fn run_loop(terminal: &mut TuiTerminal, app: &mut TuiApp) -> Result<()> {
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let (log_tx, _log_rx) = mpsc::unbounded_channel();
+    let mut next_project_refresh = Instant::now() + PROJECT_REFRESH_INTERVAL;
+    let mut next_active_task_refresh = Instant::now() + ACTIVE_TASK_REFRESH_INTERVAL;
+    let mut next_queue_refresh = Instant::now() + ACTIVE_TASK_REFRESH_INTERVAL;
+    let mut next_harness_limits_refresh = Instant::now() + HARNESS_LIMITS_REFRESH_INTERVAL;
+    let mut connector_sync_schedule = ConnectorSyncSchedule::new(app, Instant::now());
+
+    {
+        let tx = app_tx.clone();
+        tokio::spawn(async move {
+            if let Ok(report) = tokio::task::spawn_blocking(run_doctor).await {
+                let _ = tx.send(TuiMessage::DoctorFinished(report));
+            }
+        });
+    }
+    app.start_projection_hydration(&app_tx);
+    app.start_project_refresh_worker_if_needed(&app_tx, Instant::now());
+    if app.owns_workspace() {
+        app.start_model_catalog_refresh(&app_tx);
+        app.start_harness_limits_refresh(&app_tx);
+        app.start_queue_worker_if_needed(&app_tx);
+        app.restore_queued_tasks(&app_tx);
+        app.try_start_queued_tasks(&app_tx);
+    }
+
+    let mut redraw = RedrawScheduler::new(app.next_animation_redraw_at(Instant::now()));
+    let mut terminal_events = TerminalEventReader::new()?;
+    let mut composer_paste_enter_guard = ComposerPlainEnterPasteGuard::default();
+    let mut check_work_queues = false;
+    loop {
+        app.update_crash_contexts();
+        if redraw.take_request() {
+            draw_tui_frame(terminal, app)?;
+            redraw.mark_drawn();
+            redraw.set_animation_deadline(app.next_animation_redraw_at(Instant::now()));
+        }
+
+        let message_drain =
+            drain_tui_messages(app, &mut app_rx, &app_tx, MAX_APP_MESSAGES_PER_LOOP);
+        if message_drain.received_messages() {
+            app.persist_tui_state_if_changed();
+            if message_drain.effects.redraw {
+                redraw.request(RedrawRequest::TuiMessage);
+            } else if message_drain.effects.deferred_redraw {
+                redraw.request_deferred_stream(Instant::now());
+            }
+            if message_drain.effects.check_work_queues {
+                check_work_queues = true;
+            }
+        }
+        let now = Instant::now();
+        if app.pending_quit_should_exit(now) {
+            return Ok(());
+        }
+        if app.pending_quit.is_none() {
+            match handle_available_terminal_input(
+                app,
+                &app_tx,
+                &log_tx,
+                &mut terminal_events,
+                &mut redraw,
+                &mut check_work_queues,
+                &mut composer_paste_enter_guard,
+            )? {
+                AvailableTerminalInput::Quit => return Ok(()),
+                AvailableTerminalInput::Handled if redraw.requested() => continue,
+                AvailableTerminalInput::Handled | AvailableTerminalInput::None => {}
+            }
+        }
+        if app.pending_quit.is_none() {
+            if app.service_pending_user_question_submission(now, &app_tx, &log_tx)? {
+                redraw.request(RedrawRequest::StateRefresh);
+            }
+            if app.owns_workspace()
+                && service_harness_limits_refresh(
+                    app,
+                    &app_tx,
+                    now,
+                    &mut next_harness_limits_refresh,
+                )
+            {
+                redraw.request(RedrawRequest::StateRefresh);
+            }
+            let due_connector_ids = connector_sync_schedule.due_connector_ids(app, now);
+            if app.owns_workspace()
+                && !due_connector_ids.is_empty()
+                && app.start_github_sync_for_connectors(&app_tx, due_connector_ids)
+            {
+                redraw.request(RedrawRequest::StateRefresh);
+            }
+            if !app.active_tasks.is_empty() && now >= next_active_task_refresh {
+                app.invalidate_task_dashboard_projection(Some(&app_tx));
+                next_active_task_refresh = now + ACTIVE_TASK_REFRESH_INTERVAL;
+                redraw.request(RedrawRequest::StateRefresh);
+                check_work_queues = true;
+            } else if app.active_tasks.is_empty() {
+                next_active_task_refresh = now + ACTIVE_TASK_REFRESH_INTERVAL;
+            }
+            if now >= next_queue_refresh {
+                app.invalidate_queue_projection(Some(&app_tx));
+                next_queue_refresh = now + ACTIVE_TASK_REFRESH_INTERVAL;
+            }
+            if app.service_project_refresh_stale_warning(now) {
+                redraw.request(RedrawRequest::StateRefresh);
+            }
+            if now >= next_project_refresh {
+                if app.start_project_refresh_worker_if_needed(&app_tx, now) {
+                    redraw.request(RedrawRequest::StateRefresh);
+                }
+                if app.active_tasks.is_empty() {
+                    app.invalidate_task_dashboard_projection(Some(&app_tx));
+                }
+                app.invalidate_connector_config_projection(Some(&app_tx));
+                app.invalidate_repository_index_projection(Some(&app_tx));
+                next_project_refresh = now + PROJECT_REFRESH_INTERVAL;
+                check_work_queues = true;
+            }
+            let guarded_enter_events = composer_paste_enter_guard.flush_due_events(now);
+            if !guarded_enter_events.is_empty()
+                && apply_terminal_event_batch_effects(
+                    handle_terminal_event_batch_direct(
+                        app,
+                        &app_tx,
+                        &log_tx,
+                        guarded_enter_events,
+                        now,
+                    )?,
+                    &mut redraw,
+                    &mut check_work_queues,
+                )
+            {
+                return Ok(());
+            }
+            if check_work_queues {
+                let before = LoopMutationSnapshot::capture(app);
+                if app.owns_workspace() {
+                    app.try_start_queued_tasks(&app_tx);
+                    app.start_queue_worker_if_needed(&app_tx);
+                }
+                let after = LoopMutationSnapshot::capture(app);
+                if before != after {
+                    redraw.request(RedrawRequest::StateRefresh);
+                }
+                check_work_queues = false;
+            }
+        }
+
+        let now = Instant::now();
+        if redraw.request_due_animation(now) {
+            redraw.set_animation_deadline(app.next_animation_redraw_at(now));
+        }
+        redraw.request_due_stream(now);
+        let next_connector_sync = connector_sync_schedule.next_due(app, now);
+        let deadlines = RedrawDeadlines {
+            project_refresh: Some(next_project_refresh),
+            active_task_refresh: (!app.active_tasks.is_empty()).then_some(next_active_task_refresh),
+            queue_refresh: Some(next_queue_refresh),
+            harness_limits_refresh: Some(next_harness_limits_refresh),
+            github_sync: next_connector_sync,
+            pending_quit: app.pending_quit_deadline(),
+            composer_paste_enter_guard: composer_paste_enter_guard.pending_deadline(),
+            user_question_submission: app.pending_user_question_submission_deadline(),
+        };
+        let timeout = loop_terminal_poll_timeout(
+            redraw.requested(),
+            redraw.next_timeout(now, redraw.next_deadline(deadlines)),
+        );
+        if terminal_events.poll(timeout)? {
+            let events = terminal_events.read_available()?;
+            if apply_terminal_event_batch_effects(
+                handle_terminal_event_batch(
+                    app,
+                    &app_tx,
+                    &log_tx,
+                    events,
+                    &mut composer_paste_enter_guard,
+                    Instant::now(),
+                )?,
+                &mut redraw,
+                &mut check_work_queues,
+            ) {
+                return Ok(());
+            }
+        }
+        if redraw.requested() {
+            continue;
+        }
+    }
+}
+
+#[cfg(test)]
+mod redraw_scheduler_tests {
+    use super::*;
+
+    fn drained_scheduler(now: Instant) -> RedrawScheduler {
+        let mut scheduler = RedrawScheduler::new(None);
+        assert!(scheduler.take_request());
+        scheduler.set_animation_deadline(Some(now + RUNNING_ANIMATION_REDRAW_INTERVAL));
+        scheduler
+    }
+
+    #[derive(Debug)]
+    struct FakeTerminalEvents {
+        events: Vec<Event>,
+        polls: Vec<Duration>,
+        read_count: usize,
+    }
+
+    impl FakeTerminalEvents {
+        fn new(events: Vec<Event>) -> Self {
+            Self {
+                events,
+                polls: Vec::new(),
+                read_count: 0,
+            }
+        }
+    }
+
+    impl TerminalEventSource for FakeTerminalEvents {
+        fn poll(&mut self, timeout: Duration) -> Result<bool> {
+            self.polls.push(timeout);
+            Ok(!self.events.is_empty())
+        }
+
+        fn read_available(&mut self) -> Result<Vec<Event>> {
+            self.read_count += 1;
+            Ok(std::mem::take(&mut self.events))
+        }
+    }
+
+    #[test]
+    fn initial_redraw_happens_once() {
+        let mut scheduler = RedrawScheduler::new(None);
+
+        assert!(scheduler.take_request());
+        assert!(!scheduler.take_request());
+    }
+
+    #[test]
+    fn available_terminal_input_is_handled_before_background_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        let (app_tx, _app_rx) = mpsc::unbounded_channel();
+        let (log_tx, _log_rx) = mpsc::unbounded_channel();
+        let now = Instant::now();
+        let mut redraw = drained_scheduler(now);
+        let mut check_work_queues = false;
+        let mut paste_guard = ComposerPlainEnterPasteGuard::default();
+        let mut terminal_events = FakeTerminalEvents::new(vec![Event::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+        ))]);
+        app.focus_pane = FocusPane::Composer;
+        app.composer.focus = ComposerFocus::Prompt;
+        app.onboarding = None;
+        app.last_tui_state_snapshot = None;
+
+        let outcome = handle_available_terminal_input(
+            &mut app,
+            &app_tx,
+            &log_tx,
+            &mut terminal_events,
+            &mut redraw,
+            &mut check_work_queues,
+            &mut paste_guard,
+        )
+        .unwrap();
+
+        assert_eq!(outcome, AvailableTerminalInput::Handled);
+        assert_eq!(terminal_events.polls, vec![Duration::ZERO]);
+        assert_eq!(terminal_events.read_count, 1);
+        assert_eq!(app.composer.prompt, "x");
+        assert!(redraw.requested());
+        assert!(!check_work_queues);
+        assert!(app.last_tui_state_snapshot.is_none());
+        assert!(!tui_state_path(&root).exists());
+    }
+
+    #[test]
+    fn available_terminal_input_noops_when_input_is_not_ready() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root).unwrap();
+        let (app_tx, _app_rx) = mpsc::unbounded_channel();
+        let (log_tx, _log_rx) = mpsc::unbounded_channel();
+        let now = Instant::now();
+        let mut redraw = drained_scheduler(now);
+        let mut check_work_queues = false;
+        let mut paste_guard = ComposerPlainEnterPasteGuard::default();
+        let mut terminal_events = FakeTerminalEvents::new(Vec::new());
+
+        let outcome = handle_available_terminal_input(
+            &mut app,
+            &app_tx,
+            &log_tx,
+            &mut terminal_events,
+            &mut redraw,
+            &mut check_work_queues,
+            &mut paste_guard,
+        )
+        .unwrap();
+
+        assert_eq!(outcome, AvailableTerminalInput::None);
+        assert_eq!(terminal_events.polls, vec![Duration::ZERO]);
+        assert_eq!(terminal_events.read_count, 0);
+        assert!(!redraw.requested());
+        assert!(!check_work_queues);
+    }
+
+    #[test]
+    fn idle_poll_timeouts_do_not_redraw_before_next_deadline() {
+        let now = Instant::now();
+        let scheduler = drained_scheduler(now);
+        let deadline = now + Duration::from_millis(250);
+
+        assert_eq!(
+            scheduler.next_timeout(now, Some(deadline)),
+            TERMINAL_INPUT_POLL_INTERVAL
+        );
+        assert!(!scheduler.requested());
+    }
+
+    #[test]
+    fn terminal_events_request_redraw() {
+        let key = Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(
+            terminal_event_redraw_request(&key),
+            Some(RedrawRequest::Input)
+        );
+        assert_eq!(
+            terminal_event_redraw_request(&Event::Paste("chunk".to_string())),
+            Some(RedrawRequest::Input)
+        );
+        assert_eq!(
+            terminal_event_redraw_request(&Event::Resize(120, 40)),
+            Some(RedrawRequest::Resize)
+        );
+        assert_eq!(
+            terminal_event_redraw_request(&Event::FocusGained),
+            Some(RedrawRequest::Focus)
+        );
+        assert_eq!(
+            terminal_event_redraw_request(&Event::FocusLost),
+            Some(RedrawRequest::Focus)
+        );
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            terminal_event_redraw_request(&Event::Mouse(mouse)),
+            Some(RedrawRequest::Mouse)
+        );
+    }
+
+    #[test]
+    fn messages_and_animation_ticks_request_redraw() {
+        let now = Instant::now();
+        let mut scheduler = drained_scheduler(now);
+
+        scheduler.request(RedrawRequest::TuiMessage);
+        assert!(scheduler.take_request());
+
+        scheduler.set_animation_deadline(Some(now));
+        assert!(scheduler.request_due_animation(now));
+        assert!(scheduler.take_request());
+    }
+
+    #[test]
+    fn task_stream_messages_request_deferred_redraw_without_work_queue_checks() {
+        let task_output = TuiMessage::Task(TuiTaskMessage::Event {
+            task_key: 7,
+            event: TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Stdout {
+                step_id: "plan".to_owned(),
+                chunk: "stdout".to_owned(),
+            }),
+        });
+        let semantic_output = TuiMessage::Task(TuiTaskMessage::Event {
+            task_key: 7,
+            event: TaskEvent::Harness(
+                crate::harness_adapters::HarnessStreamEvent::SemanticTranscript {
+                    step_id: "plan".to_owned(),
+                    event: crate::artifacts::TranscriptEvent::agent("delta"),
+                },
+            ),
+        });
+        let output_batch = TuiMessage::Task(TuiTaskMessage::Events {
+            task_key: 7,
+            events: vec![
+                TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Stdout {
+                    step_id: "plan".to_owned(),
+                    chunk: "stdout".to_owned(),
+                }),
+                TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Usage {
+                    step_id: "plan".to_owned(),
+                    usage: StepUsageMetrics::default(),
+                }),
+            ],
+        });
+
+        for message in [task_output, semantic_output, output_batch] {
+            let effects = message.effects();
+            assert!(!effects.redraw);
+            assert!(effects.deferred_redraw);
+            assert!(!effects.check_work_queues);
+        }
+    }
+
+    #[test]
+    fn session_output_messages_still_redraw_immediately() {
+        let interactive_output = TuiMessage::Session(TuiSessionMessage::OutputReady(
+            TuiSessionOutputTarget::Interactive { tab_id: 1 },
+        ));
+        let process_output = TuiMessage::Session(TuiSessionMessage::OutputReady(
+            TuiSessionOutputTarget::Process { tab_id: 1 },
+        ));
+        let codex_output = TuiMessage::Session(TuiSessionMessage::CodexEvent {
+            tab_id: 1,
+            turn_generation: 1,
+            event: CodexSessionEvent::Output {
+                chunk: "chunk".to_owned(),
+            },
+        });
+
+        for message in [interactive_output, process_output, codex_output] {
+            let effects = message.effects();
+            assert!(effects.redraw);
+            assert!(!effects.deferred_redraw);
+            assert!(!effects.check_work_queues);
+        }
+    }
+
+    #[test]
+    fn stream_redraws_are_paced_and_input_bypasses_pacing() {
+        let now = Instant::now();
+        let mut scheduler = drained_scheduler(now);
+
+        scheduler.request_deferred_stream(now);
+        assert!(!scheduler.requested());
+        assert_eq!(
+            scheduler.next_deadline(RedrawDeadlines::default()),
+            Some(now + STREAM_REDRAW_INTERVAL)
+        );
+        assert!(
+            !scheduler.request_due_stream(now + STREAM_REDRAW_INTERVAL - Duration::from_millis(1))
+        );
+        assert!(scheduler.request_due_stream(now + STREAM_REDRAW_INTERVAL));
+        assert!(scheduler.requested());
+
+        assert!(scheduler.take_request());
+        scheduler.request_deferred_stream(now);
+        scheduler.request(RedrawRequest::Input);
+        assert!(scheduler.requested());
+        assert!(scheduler.take_request());
+        scheduler.mark_drawn();
+        assert!(!scheduler.request_due_stream(now + STREAM_REDRAW_INTERVAL));
+    }
+
+    #[test]
+    fn pending_user_question_submission_participates_in_loop_deadlines() {
+        let now = Instant::now();
+        let mut scheduler = RedrawScheduler::new(None);
+        assert!(scheduler.take_request());
+        assert_eq!(
+            USER_QUESTION_SUBMISSION_FEEDBACK,
+            Duration::from_millis(400)
+        );
+        let submission_deadline = now + USER_QUESTION_SUBMISSION_FEEDBACK;
+
+        assert_eq!(
+            scheduler.next_deadline(RedrawDeadlines {
+                user_question_submission: Some(submission_deadline),
+                ..RedrawDeadlines::default()
+            }),
+            Some(submission_deadline)
+        );
+        assert_eq!(
+            scheduler.next_timeout(now, Some(submission_deadline)),
+            TERMINAL_INPUT_POLL_INTERVAL
+        );
+    }
+
+    #[test]
+    fn finish_messages_request_work_queue_checks() {
+        let run_finished = TuiMessage::Task(TuiTaskMessage::Finished {
+            task_key: 1,
+            result: Ok(TaskOutcome {
+                task_id: Uuid::new_v4(),
+                status: TaskStatus::Completed,
+                task_dir: Utf8PathBuf::from("task"),
+            }),
+        });
+        let queue_finished = TuiMessage::QueueFinished {
+            result: Ok(QueueDrainReport {
+                processed: 1,
+                blocked: None,
+                busy: None,
+                reworked_task_ids: Vec::new(),
+            }),
+        };
+
+        for message in [run_finished, queue_finished] {
+            let effects = message.effects();
+            assert!(effects.redraw);
+            assert!(effects.check_work_queues);
+        }
+    }
+
+    #[test]
+    fn busy_queue_finished_does_not_request_work_queue_check() {
+        let message = TuiMessage::QueueFinished {
+            result: Ok(QueueDrainReport {
+                processed: 0,
+                blocked: None,
+                busy: Some(crate::queue::QueueDrainBusy {
+                    lock_path: Utf8PathBuf::from(".forgra/queue/drain.lock"),
+                    pid: Some(123),
+                    started_at: None,
+                    age: Some("1s".to_owned()),
+                    diagnostic: "pid 123, age 1s".to_owned(),
+                }),
+                reworked_task_ids: Vec::new(),
+            }),
+        };
+
+        let effects = message.effects();
+
+        assert!(effects.redraw);
+        assert!(!effects.check_work_queues);
+    }
+
+    #[test]
+    fn message_draining_is_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for _ in 0..3 {
+            tx.send(TuiMessage::Session(TuiSessionMessage::OutputReady(
+                TuiSessionOutputTarget::Interactive { tab_id: 999 },
+            )))
+            .unwrap();
+        }
+
+        let drain = drain_tui_messages(&mut app, &mut rx, &tx, 2);
+
+        assert_eq!(drain.message_count, 2);
+        assert!(drain.reached_limit);
+        assert!(drain.effects.redraw);
+        assert!(!drain.effects.check_work_queues);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(TuiMessage::Session(TuiSessionMessage::OutputReady(
+                TuiSessionOutputTarget::Interactive { .. }
+            )))
+        ));
+    }
+
+    #[test]
+    fn pending_redraw_polls_terminal_input_without_waiting() {
+        let idle_timeout = Duration::from_millis(50);
+
+        assert_eq!(
+            loop_terminal_poll_timeout(true, idle_timeout),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn idle_terminal_poll_uses_normal_timeout() {
+        let idle_timeout = Duration::from_millis(50);
+
+        assert_eq!(
+            loop_terminal_poll_timeout(false, idle_timeout),
+            idle_timeout
+        );
+    }
+
+    #[test]
+    fn pending_harness_limits_refresh_does_not_request_redraw_or_spin_deadline() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let now = Instant::now();
+        let mut next_refresh = now - Duration::from_millis(1);
+        app.harness_limits_pending = true;
+        app.harness_limits_refresh_due = true;
+
+        assert!(!service_harness_limits_refresh(
+            &mut app,
+            &tx,
+            now,
+            &mut next_refresh,
+        ));
+        assert!(app.harness_limits_pending);
+        assert!(app.harness_limits_refresh_due);
+        assert!(next_refresh > now);
+    }
+}

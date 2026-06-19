@@ -1,0 +1,934 @@
+use super::*;
+
+pub(in crate::tui) const ACTIVITY_RAIL_WIDTH: u16 = 3;
+pub(in crate::tui) const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(500);
+const ACTIVITY_RAIL_TOP_ITEMS: [(u16, ActivityRailItem); 5] = [
+    (0, ActivityRailItem::Explorer),
+    (1, ActivityRailItem::Git),
+    (2, ActivityRailItem::Backlog),
+    (3, ActivityRailItem::ArchivedTasks),
+    (4, ActivityRailItem::Charts),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum ActivityRailItem {
+    Explorer,
+    Git,
+    Backlog,
+    ArchivedTasks,
+    Charts,
+    Settings,
+}
+
+impl ActivityRailItem {
+    pub(in crate::tui) fn side_panel(self) -> Option<SidePanel> {
+        match self {
+            Self::Explorer => Some(SidePanel::Explorer),
+            Self::Git => Some(SidePanel::Git),
+            Self::Backlog => Some(SidePanel::Backlog),
+            Self::ArchivedTasks | Self::Charts | Self::Settings => None,
+        }
+    }
+
+    pub(in crate::tui) fn main_view(self) -> Option<MainView> {
+        match self {
+            Self::ArchivedTasks => Some(MainView::ArchivedTasks),
+            Self::Charts => Some(MainView::Charts),
+            Self::Settings => Some(MainView::Settings),
+            Self::Explorer | Self::Git | Self::Backlog => None,
+        }
+    }
+
+    pub(in crate::tui) fn icons(self) -> ActivityRailIcons {
+        match self {
+            Self::Explorer => ActivityRailIcons {
+                ascii: "E",
+                unicode: "📁",
+                nerd: "",
+            },
+            Self::Git => ActivityRailIcons {
+                ascii: "G",
+                unicode: "⌁",
+                nerd: "",
+            },
+            Self::Backlog => ActivityRailIcons {
+                ascii: "B",
+                unicode: "▣",
+                nerd: "",
+            },
+            Self::ArchivedTasks => ActivityRailIcons {
+                ascii: "A",
+                unicode: "▤",
+                nerd: "",
+            },
+            Self::Charts => ActivityRailIcons {
+                ascii: "C",
+                unicode: "▁▃▆",
+                nerd: "",
+            },
+            Self::Settings => ActivityRailIcons {
+                ascii: "S",
+                unicode: "⚙︎",
+                nerd: "",
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct ActivityRailIcons {
+    ascii: &'static str,
+    unicode: &'static str,
+    nerd: &'static str,
+}
+
+impl ActivityRailIcons {
+    pub(in crate::tui) fn for_mode(self, mode: IconMode) -> &'static str {
+        match mode {
+            IconMode::Ascii => self.ascii,
+            IconMode::Unicode => self.unicode,
+            IconMode::Nerd => self.nerd,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum ClickTarget {
+    ExplorerRow(usize),
+    GitRow(usize),
+    ComposerPrompt {
+        start: usize,
+        end: usize,
+    },
+    MainContent {
+        pane_id: u64,
+        tab_id: u64,
+        kind: MainContentHitKind,
+    },
+    Prompt {
+        pane_id: u64,
+        tab_id: u64,
+        kind: PromptHitKind,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct GitActionHit {
+    pub(in crate::tui) row_index: usize,
+    pub(in crate::tui) action: GitPanelAction,
+    pub(in crate::tui) x_start: u16,
+    pub(in crate::tui) x_end: u16,
+    pub(in crate::tui) y: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct BacklogActionHit {
+    pub(in crate::tui) index: usize,
+    pub(in crate::tui) x_start: u16,
+    pub(in crate::tui) x_end: u16,
+    pub(in crate::tui) y: u16,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct TabHit {
+    pub(in crate::tui) pane_id: u64,
+    pub(in crate::tui) id: u64,
+    pub(in crate::tui) index: usize,
+    pub(in crate::tui) x_start: u16,
+    pub(in crate::tui) x_end: u16,
+    pub(in crate::tui) close_x: u16,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct ActivityRailHit {
+    pub(in crate::tui) item: ActivityRailItem,
+    pub(in crate::tui) y: u16,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct RowHit {
+    pub(in crate::tui) index: usize,
+    pub(in crate::tui) y: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum MainContentHitKind {
+    WarningOpenQueue,
+    WarningOpenDoctor,
+    QueueItem(usize),
+    QueueAction(QueueAction),
+    DashboardCard(TaskCardSelection),
+    DashboardAction {
+        selection: TaskCardSelection,
+        action: DashboardCardAction,
+    },
+    DashboardStepOutput {
+        selection: TaskCardSelection,
+        step_index: usize,
+    },
+    ChartsFilter(ChartsFilterKind),
+    DoctorCrashDelete(usize),
+    TaskOutputArtifact(usize),
+    TaskOutputContent,
+    TranscriptFold(usize),
+    SettingsCell {
+        role_index: usize,
+        column: SettingsColumn,
+    },
+    SettingsAction(SettingsAction),
+    RunStep(usize),
+    RunAction(DetailFocus),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum TaskDetailHitScope {
+    Dashboard,
+    ArchivedTasks,
+    Tab,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct ContentHitContext {
+    pub(in crate::tui) pane_id: u64,
+    pub(in crate::tui) tab_id: u64,
+    pub(in crate::tui) scope: TaskDetailHitScope,
+}
+
+pub(in crate::tui) struct RunDetailRender<'b> {
+    pub(in crate::tui) hit: ContentHitContext,
+    pub(in crate::tui) run: Option<&'b RecentTask>,
+    pub(in crate::tui) selected_step: usize,
+    pub(in crate::tui) detail_focus: DetailFocus,
+    pub(in crate::tui) title: &'b str,
+    pub(in crate::tui) pane_focused: bool,
+}
+
+pub(in crate::tui) struct ListPopoverRender<'b> {
+    pub(in crate::tui) title: &'static str,
+    pub(in crate::tui) entries: &'b [String],
+    pub(in crate::tui) selected: usize,
+    pub(in crate::tui) hit_kind: fn(usize) -> PopoverHitKind,
+}
+
+pub(in crate::tui) struct EditorPopoverRender<'b> {
+    pub(in crate::tui) title: &'static str,
+    pub(in crate::tui) value: &'b str,
+    pub(in crate::tui) selected_entry: Option<usize>,
+    pub(in crate::tui) entries: &'b [PickerEntry],
+    pub(in crate::tui) hit_kind: fn(usize) -> PopoverHitKind,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct MainContentHit {
+    pub(in crate::tui) pane_id: u64,
+    pub(in crate::tui) tab_id: u64,
+    pub(in crate::tui) scope: TaskDetailHitScope,
+    pub(in crate::tui) area: Rect,
+    pub(in crate::tui) kind: MainContentHitKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum PromptHitKind {
+    Page(SettingsPage),
+    Region(PromptSettingsRegion),
+    Search,
+    ListViewport,
+    PromptRow(usize),
+    EditorBody,
+    InspectorTab(PromptInspectorTab),
+    InspectorViewport,
+    VariableRow(usize),
+    MemberRow(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct PromptHit {
+    pub(in crate::tui) pane_id: u64,
+    pub(in crate::tui) tab_id: u64,
+    pub(in crate::tui) area: Rect,
+    pub(in crate::tui) kind: PromptHitKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct DashboardCardTextSelectionTarget {
+    pub(in crate::tui) pane_id: u64,
+    pub(in crate::tui) tab_id: u64,
+    pub(in crate::tui) scope: TaskDetailHitScope,
+    pub(in crate::tui) selection: TaskCardSelection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct DashboardCardTextBodyHit {
+    pub(in crate::tui) pane_id: u64,
+    pub(in crate::tui) tab_id: u64,
+    pub(in crate::tui) target: DashboardCardTextSelectionTarget,
+    pub(in crate::tui) area: Rect,
+    pub(in crate::tui) row_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum PopoverHitKind {
+    CommandPaletteEntry(usize),
+    InteractivePickerEntry(usize),
+    SettingsHarnessEntry(usize),
+    SettingsModelEntry(usize),
+    SettingsEffortEntry(usize),
+    SettingsApprovalEntry(usize),
+    ChartsPickerEntry(usize),
+    ComposerModeEntry(usize),
+    ComposerTargetEntry(usize),
+    ComposerPresetEntry(usize),
+    ComposerModelPreset(usize),
+    ComposerEffortEntry(usize),
+    ComposerWorkflowHarnessEntry(usize),
+    ComposerWorkflowModelEntry(usize),
+    ComposerWorkflowEffortEntry(usize),
+    ComposerWorkflowApprovalEntry(usize),
+    ComposerWorkflowTitleMenuEntry(usize),
+    ComposerWorkflowTitleMenuTrailingAction(usize),
+    ComposerWorkflowSkillEntry(usize),
+    ComposerSlashCommand(usize),
+    ComposerFileMention(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum ConfirmationButton {
+    Confirm,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct ConfirmationButtonHit {
+    pub(in crate::tui) button: ConfirmationButton,
+    pub(in crate::tui) area: Rect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum StepFailureDialogButton {
+    OpenRun,
+    Dismiss,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct StepFailureDialogButtonHit {
+    pub(in crate::tui) button: StepFailureDialogButton,
+    pub(in crate::tui) area: Rect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct DialogBodyHit {
+    pub(in crate::tui) dialog_area: Rect,
+    pub(in crate::tui) content_area: Rect,
+    pub(in crate::tui) text_area: Rect,
+    pub(in crate::tui) viewport_height: u16,
+    pub(in crate::tui) scroll: usize,
+    pub(in crate::tui) row_count: usize,
+    pub(in crate::tui) max_scroll: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::tui) struct StepFailureDialogHits {
+    pub(in crate::tui) buttons: Vec<StepFailureDialogButtonHit>,
+    pub(in crate::tui) body: Option<DialogBodyHit>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum CompletionResultDialogButton {
+    OpenRun,
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct CompletionResultDialogButtonHit {
+    pub(in crate::tui) button: CompletionResultDialogButton,
+    pub(in crate::tui) area: Rect,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::tui) struct CompletionResultDialogHits {
+    pub(in crate::tui) buttons: Vec<CompletionResultDialogButtonHit>,
+    pub(in crate::tui) body: Option<DialogBodyHit>,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct CompletionResultDialog {
+    pub(in crate::tui) task_id: Uuid,
+    pub(in crate::tui) step_id: String,
+    pub(in crate::tui) title: String,
+    pub(in crate::tui) artifact: String,
+    pub(in crate::tui) body_scroll: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct FeatureSuggestionDialogItem {
+    pub(in crate::tui) suggestion: FeatureSuggestion,
+    pub(in crate::tui) added: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::tui) enum FeatureSuggestionFilter {
+    #[default]
+    All,
+    Sourced,
+}
+
+impl FeatureSuggestionFilter {
+    pub(in crate::tui) fn label(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Sourced => "sourced",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct FeatureSuggestionsDialog {
+    pub(in crate::tui) task_id: Uuid,
+    pub(in crate::tui) features: Vec<FeatureSuggestionDialogItem>,
+    pub(in crate::tui) filter: FeatureSuggestionFilter,
+    pub(in crate::tui) selected: usize,
+    pub(in crate::tui) scroll: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct FeatureSuggestionAddHit {
+    pub(in crate::tui) index: usize,
+    pub(in crate::tui) area: Rect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct FeatureSuggestionRowHit {
+    pub(in crate::tui) index: usize,
+    pub(in crate::tui) area: Rect,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::tui) struct FeatureSuggestionsDialogHits {
+    pub(in crate::tui) rows: Vec<FeatureSuggestionRowHit>,
+    pub(in crate::tui) adds: Vec<FeatureSuggestionAddHit>,
+    pub(in crate::tui) body: Option<DialogBodyHit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) enum AuditFindingCreatedTask {
+    Backlog(Uuid),
+    Queued(Uuid),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct AuditFindingDialogItem {
+    pub(in crate::tui) finding: AuditCodebaseFinding,
+    pub(in crate::tui) created: Option<AuditFindingCreatedTask>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum AuditFindingAction {
+    Backlog,
+    Enqueue,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::tui) enum AuditCardFilter {
+    #[default]
+    Actionable,
+    All,
+}
+
+impl AuditCardFilter {
+    pub(in crate::tui) fn label(self) -> &'static str {
+        match self {
+            Self::Actionable => "actionable",
+            Self::All => "all",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct AuditFindingsDialog {
+    pub(in crate::tui) summary_task_id: Uuid,
+    pub(in crate::tui) target: Utf8PathBuf,
+    pub(in crate::tui) workflow_id: String,
+    pub(in crate::tui) options: TaskOptions,
+    pub(in crate::tui) summary: String,
+    pub(in crate::tui) empty_message: Option<String>,
+    pub(in crate::tui) min_severity: Option<AuditSeverity>,
+    pub(in crate::tui) findings: Vec<AuditFindingDialogItem>,
+    pub(in crate::tui) gaps: Vec<AuditCodebaseGap>,
+    pub(in crate::tui) filter: AuditCardFilter,
+    pub(in crate::tui) selected: usize,
+    pub(in crate::tui) selected_action: AuditFindingAction,
+    pub(in crate::tui) scroll: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct AuditFindingActionHit {
+    pub(in crate::tui) index: usize,
+    pub(in crate::tui) action: AuditFindingAction,
+    pub(in crate::tui) area: Rect,
+    pub(in crate::tui) enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct AuditFindingRowHit {
+    pub(in crate::tui) index: usize,
+    pub(in crate::tui) area: Rect,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::tui) struct AuditFindingsDialogHits {
+    pub(in crate::tui) rows: Vec<AuditFindingRowHit>,
+    pub(in crate::tui) actions: Vec<AuditFindingActionHit>,
+    pub(in crate::tui) body: Option<DialogBodyHit>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::tui) struct DialogAnchor {
+    pub(in crate::tui) card_area: Rect,
+    pub(in crate::tui) connector_style: Style,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum DashboardCardAction {
+    Favorite(bool),
+    Abort,
+    Resume,
+    Apply,
+    Queue,
+    Cleanup,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum QueueAction {
+    Retry,
+    Confirm,
+    Cancel,
+    Refresh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum TaskOutputAction {
+    OpenArtifactsFolder,
+    CopySelectedArtifactFile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct TaskOutputActionHit {
+    pub(in crate::tui) tab_id: u64,
+    pub(in crate::tui) action: TaskOutputAction,
+    pub(in crate::tui) area: Rect,
+    pub(in crate::tui) enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum ApprovalButton {
+    Continue,
+    ViewDiffs,
+    Retry,
+    Block,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct ApprovalButtonHit {
+    pub(in crate::tui) button: ApprovalButton,
+    pub(in crate::tui) area: Rect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct ApprovalBodyHit {
+    pub(in crate::tui) key: UserQuestionKey,
+    pub(in crate::tui) task_id: Uuid,
+    pub(in crate::tui) step_id: String,
+    pub(in crate::tui) dialog_area: Rect,
+    pub(in crate::tui) body_area: Rect,
+    pub(in crate::tui) text_area: Rect,
+    pub(in crate::tui) viewport_height: u16,
+    pub(in crate::tui) scroll: usize,
+    pub(in crate::tui) wrapped_row_count: usize,
+    pub(in crate::tui) max_scroll: usize,
+    pub(in crate::tui) review_card_ranges: Vec<(usize, usize, usize)>,
+    pub(in crate::tui) review_filter_row: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct UserQuestionOptionHit {
+    pub(in crate::tui) key: UserQuestionKey,
+    pub(in crate::tui) task_id: Uuid,
+    pub(in crate::tui) step_id: String,
+    pub(in crate::tui) option_index: usize,
+    pub(in crate::tui) area: Rect,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::tui) struct UserQuestionDialogHits {
+    pub(in crate::tui) approval_buttons: Vec<ApprovalButtonHit>,
+    pub(in crate::tui) approval_body: Option<ApprovalBodyHit>,
+    pub(in crate::tui) option_hits: Vec<UserQuestionOptionHit>,
+    pub(in crate::tui) cursor_target: Option<Position>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum ModalDialogNoticeKind {
+    Approval,
+    Question,
+    Confirmation,
+    StepFailure,
+    CompletionResult,
+    FeatureSuggestions,
+    AuditFindings,
+}
+
+impl ModalDialogNoticeKind {
+    pub(in crate::tui) fn label(self) -> &'static str {
+        match self {
+            Self::Approval => "Approval",
+            Self::Question => "Question",
+            Self::Confirmation => "Confirmation",
+            Self::StepFailure => "Step failure",
+            Self::CompletionResult => "Completion",
+            Self::FeatureSuggestions => "Suggestions",
+            Self::AuditFindings => "Audit findings",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct ModalDialogNotice {
+    pub(in crate::tui) kind: ModalDialogNoticeKind,
+    pub(in crate::tui) count: usize,
+}
+
+impl ModalDialogNotice {
+    pub(in crate::tui) fn label(&self) -> String {
+        if self.count == 1 {
+            format!("{} waiting", self.kind.label())
+        } else {
+            format!("{} dialogs waiting", self.count)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) enum VisibleNonQuestionModal {
+    Confirmation { message: String },
+    StepFailure { task_id: Uuid, step_id: String },
+    CompletionResult { task_id: Uuid, step_id: String },
+    FeatureSuggestions { task_id: Uuid },
+    AuditFindings { summary_task_id: Uuid },
+}
+
+impl VisibleNonQuestionModal {
+    pub(in crate::tui) fn dialog(&self) -> VisibleModalDialog {
+        match self {
+            Self::Confirmation { .. } => VisibleModalDialog::Confirmation,
+            Self::StepFailure { .. } => VisibleModalDialog::StepFailure,
+            Self::CompletionResult { .. } => VisibleModalDialog::CompletionResult,
+            Self::FeatureSuggestions { .. } => VisibleModalDialog::FeatureSuggestions,
+            Self::AuditFindings { .. } => VisibleModalDialog::AuditFindings,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum VisibleModalDialog {
+    ProtectedUserQuestion,
+    Confirmation,
+    UserQuestion,
+    StepFailure,
+    CompletionResult,
+    FeatureSuggestions,
+    AuditFindings,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct UserQuestionDialog {
+    pub(in crate::tui) key: UserQuestionKey,
+    pub(in crate::tui) task_id: Uuid,
+    pub(in crate::tui) step_id: String,
+    pub(in crate::tui) question: String,
+    pub(in crate::tui) presentation: UserQuestionPresentation,
+    pub(in crate::tui) options: Vec<UserQuestionOption>,
+    pub(in crate::tui) checkpoint_body: Option<CheckpointBody>,
+    pub(in crate::tui) live_task_key: Option<TaskKey>,
+    pub(in crate::tui) question_kind: Option<HarnessQuestionKind>,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) enum CheckpointBody {
+    Text(String),
+    Implementation(ImplementationResult),
+    Review(ReviewResult),
+    GitConflictResolution(GitConflictResolutionCheckpoint),
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct PopoverHit {
+    pub(in crate::tui) area: Rect,
+    pub(in crate::tui) kind: PopoverHitKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct FooterFieldHit {
+    pub(in crate::tui) field: FooterField,
+    pub(in crate::tui) area: Rect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct HarnessLimitsOverlay {
+    pub(in crate::tui) anchor: Rect,
+    pub(in crate::tui) area: Option<Rect>,
+    pub(in crate::tui) scroll: usize,
+    pub(in crate::tui) viewport_rows: usize,
+    pub(in crate::tui) max_scroll: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct BranchPickerRowHit {
+    pub(in crate::tui) index: usize,
+    pub(in crate::tui) area: Rect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum PopoverMouseResult {
+    None,
+    Dismissed,
+    Consumed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum GitDiffControlAction {
+    LayoutAuto,
+    LayoutSplit,
+    LayoutUnified,
+    ToggleCollapse,
+    PreviousHunk,
+    NextHunk,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct GitDiffControlHit {
+    pub(in crate::tui) tab_id: u64,
+    pub(in crate::tui) action: GitDiffControlAction,
+    pub(in crate::tui) x_start: u16,
+    pub(in crate::tui) x_end: u16,
+    pub(in crate::tui) y: u16,
+    pub(in crate::tui) enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct GitDiffRailHit {
+    pub(in crate::tui) tab_id: u64,
+    pub(in crate::tui) area: Rect,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct GitDiffRailMarkerHit {
+    pub(in crate::tui) tab_id: u64,
+    pub(in crate::tui) hunk_index: usize,
+    pub(in crate::tui) x: u16,
+    pub(in crate::tui) y_start: u16,
+    pub(in crate::tui) y_end: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct GitDiffRowHit {
+    pub(in crate::tui) tab_id: u64,
+    pub(in crate::tui) display_index: usize,
+    pub(in crate::tui) area: Rect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct GitDiffFoldHit {
+    pub(in crate::tui) tab_id: u64,
+    pub(in crate::tui) display_index: usize,
+    pub(in crate::tui) direction: FoldRevealDirection,
+    pub(in crate::tui) area: Rect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct CodexComposerControlHit {
+    pub(in crate::tui) tab_id: u64,
+    pub(in crate::tui) area: Rect,
+    pub(in crate::tui) enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct CodexSessionTranscriptBodyHit {
+    pub(in crate::tui) tab_id: u64,
+    pub(in crate::tui) area: Rect,
+    pub(in crate::tui) scroll: usize,
+    pub(in crate::tui) row_count: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::tui) struct OnboardingBodyHit {
+    pub(in crate::tui) body_area: Rect,
+    pub(in crate::tui) viewport_height: u16,
+    pub(in crate::tui) max_scroll: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(in crate::tui) struct UiLayout {
+    pub(in crate::tui) main_content: Option<Rect>,
+    pub(in crate::tui) composer: Option<Rect>,
+    pub(in crate::tui) activity_rail: Option<Rect>,
+    pub(in crate::tui) side_panel: Option<Rect>,
+    pub(in crate::tui) side_splitter_x: Option<u16>,
+    pub(in crate::tui) tab_hits: Vec<TabHit>,
+    pub(in crate::tui) pane_hits: Vec<PaneHit>,
+    pub(in crate::tui) composer_control_hits: Vec<ComposerControlHit>,
+    pub(in crate::tui) composer_dialog_notice_hit: Option<Rect>,
+    pub(in crate::tui) composer_workflow_field_hits: Vec<ComposerWorkflowFieldHit>,
+    pub(in crate::tui) composer_workflow_title_hits: Vec<ComposerWorkflowTitleHit>,
+    pub(in crate::tui) composer_workflow_preview_area: Option<Rect>,
+    pub(in crate::tui) activity_rail_hits: Vec<ActivityRailHit>,
+    pub(in crate::tui) explorer_row_hits: Vec<RowHit>,
+    pub(in crate::tui) backlog_row_hits: Vec<RowHit>,
+    pub(in crate::tui) backlog_action_hits: Vec<BacklogActionHit>,
+    pub(in crate::tui) git_row_hits: Vec<RowHit>,
+    pub(in crate::tui) git_history_row_hits: Vec<RowHit>,
+    pub(in crate::tui) git_history_splitter_y: Option<u16>,
+    pub(in crate::tui) git_action_hits: Vec<GitActionHit>,
+    pub(in crate::tui) task_output_action_hits: Vec<TaskOutputActionHit>,
+    pub(in crate::tui) main_content_hits: Vec<MainContentHit>,
+    pub(in crate::tui) prompt_hits: Vec<PromptHit>,
+    pub(in crate::tui) dashboard_card_text_body_hits: Vec<DashboardCardTextBodyHit>,
+    pub(in crate::tui) popover_hits: Vec<PopoverHit>,
+    pub(in crate::tui) footer_field_hits: Vec<FooterFieldHit>,
+    pub(in crate::tui) branch_picker_area: Option<Rect>,
+    pub(in crate::tui) branch_picker_row_hits: Vec<BranchPickerRowHit>,
+    pub(in crate::tui) confirmation_button_hits: Vec<ConfirmationButtonHit>,
+    pub(in crate::tui) step_failure_button_hits: Vec<StepFailureDialogButtonHit>,
+    pub(in crate::tui) step_failure_body_hit: Option<DialogBodyHit>,
+    pub(in crate::tui) completion_result_button_hits: Vec<CompletionResultDialogButtonHit>,
+    pub(in crate::tui) completion_result_body_hit: Option<DialogBodyHit>,
+    pub(in crate::tui) feature_suggestion_row_hits: Vec<FeatureSuggestionRowHit>,
+    pub(in crate::tui) feature_suggestion_add_hits: Vec<FeatureSuggestionAddHit>,
+    pub(in crate::tui) feature_suggestions_body_hit: Option<DialogBodyHit>,
+    pub(in crate::tui) audit_finding_row_hits: Vec<AuditFindingRowHit>,
+    pub(in crate::tui) audit_finding_action_hits: Vec<AuditFindingActionHit>,
+    pub(in crate::tui) audit_findings_body_hit: Option<DialogBodyHit>,
+    pub(in crate::tui) approval_button_hits: Vec<ApprovalButtonHit>,
+    pub(in crate::tui) approval_body_hit: Option<ApprovalBodyHit>,
+    pub(in crate::tui) onboarding_body_hit: Option<OnboardingBodyHit>,
+    pub(in crate::tui) user_question_option_hits: Vec<UserQuestionOptionHit>,
+    pub(in crate::tui) git_diff_control_hits: Vec<GitDiffControlHit>,
+    pub(in crate::tui) git_diff_rail_hits: Vec<GitDiffRailHit>,
+    pub(in crate::tui) git_diff_rail_marker_hits: Vec<GitDiffRailMarkerHit>,
+    pub(in crate::tui) git_diff_row_hits: Vec<GitDiffRowHit>,
+    pub(in crate::tui) git_diff_fold_hits: Vec<GitDiffFoldHit>,
+    pub(in crate::tui) codex_composer_control_hits: Vec<CodexComposerControlHit>,
+    pub(in crate::tui) codex_session_transcript_body_hits: Vec<CodexSessionTranscriptBodyHit>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(in crate::tui) struct MouseState {
+    pub(in crate::tui) dragging_tab_id: Option<u64>,
+    pub(in crate::tui) resizing_side_panel: bool,
+    pub(in crate::tui) resizing_git_history: bool,
+    pub(in crate::tui) pending_dashboard_card_click: Option<DashboardCardTextSelectionTarget>,
+    pub(in crate::tui) pending_codex_session_fold_click: Option<CodexSessionFoldClick>,
+    pub(in crate::tui) last_click: Option<(Instant, ClickTarget)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct CodexSessionFoldClick {
+    pub(in crate::tui) tab_id: u64,
+    pub(in crate::tui) event_index: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) enum DialogBodySelectionTarget {
+    Approval { task_id: Uuid, step_id: String },
+    StepFailure { task_id: Uuid, step_id: String },
+    CompletionResult { task_id: Uuid, step_id: String },
+}
+
+pub(in crate::tui) type DialogBodySelectionPosition = SelectableTextPosition;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct DialogBodySelectionState {
+    pub(in crate::tui) target: DialogBodySelectionTarget,
+    pub(in crate::tui) anchor: DialogBodySelectionPosition,
+    pub(in crate::tui) focus: DialogBodySelectionPosition,
+    pub(in crate::tui) dragging: bool,
+    pub(in crate::tui) body_area: Rect,
+    pub(in crate::tui) scroll: usize,
+    pub(in crate::tui) row_count: usize,
+}
+
+impl DialogBodySelectionState {
+    pub(in crate::tui) fn has_selection(&self) -> bool {
+        self.anchor != self.focus
+    }
+
+    pub(in crate::tui) fn range(&self) -> SelectableTextRange {
+        SelectableTextRange {
+            anchor: self.anchor,
+            focus: self.focus,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct DashboardCardTextSelectionState {
+    pub(in crate::tui) target: DashboardCardTextSelectionTarget,
+    pub(in crate::tui) anchor: SelectableTextPosition,
+    pub(in crate::tui) focus: SelectableTextPosition,
+    pub(in crate::tui) dragging: bool,
+    pub(in crate::tui) body_area: Rect,
+    pub(in crate::tui) scroll: usize,
+    pub(in crate::tui) row_count: usize,
+}
+
+impl DashboardCardTextSelectionState {
+    pub(in crate::tui) fn has_selection(&self) -> bool {
+        self.anchor != self.focus
+    }
+
+    pub(in crate::tui) fn range(&self) -> SelectableTextRange {
+        SelectableTextRange {
+            anchor: self.anchor,
+            focus: self.focus,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct CodexSessionTranscriptSelectionState {
+    pub(in crate::tui) tab_id: u64,
+    pub(in crate::tui) anchor: SelectableTextPosition,
+    pub(in crate::tui) focus: SelectableTextPosition,
+    pub(in crate::tui) dragging: bool,
+    pub(in crate::tui) body_area: Rect,
+    pub(in crate::tui) scroll: usize,
+    pub(in crate::tui) row_count: usize,
+}
+
+impl CodexSessionTranscriptSelectionState {
+    pub(in crate::tui) fn has_selection(&self) -> bool {
+        self.anchor != self.focus
+    }
+
+    pub(in crate::tui) fn range(&self) -> SelectableTextRange {
+        SelectableTextRange {
+            anchor: self.anchor,
+            focus: self.focus,
+        }
+    }
+}
+
+pub(in crate::tui) fn activity_icon(item: ActivityRailItem, mode: IconMode) -> &'static str {
+    item.icons().for_mode(mode)
+}
+
+pub(in crate::tui) fn activity_rail_slots(height: u16) -> Vec<(u16, ActivityRailItem)> {
+    let mut slots = ACTIVITY_RAIL_TOP_ITEMS
+        .into_iter()
+        .filter(|(offset, _)| *offset < height)
+        .collect::<Vec<_>>();
+    let settings_y = height.saturating_sub(2);
+    if settings_y >= ACTIVITY_RAIL_TOP_ITEMS.len() as u16 {
+        slots.push((settings_y, ActivityRailItem::Settings));
+    }
+    slots
+}

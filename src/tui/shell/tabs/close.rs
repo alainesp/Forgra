@@ -1,0 +1,151 @@
+use super::*;
+
+impl TuiApp {
+    pub(in crate::tui) fn close_active_tab(&mut self) {
+        let Some(tab_id) = self.active_tab_id() else {
+            return;
+        };
+        self.close_tab_by_id(tab_id);
+    }
+
+    pub(in crate::tui) fn close_tab_by_id(&mut self, tab_id: u64) {
+        if self.active_tab_id() == Some(tab_id)
+            && self
+                .request_prompt_settings_continuation(PromptSettingsContinuation::CloseTab(tab_id))
+        {
+            return;
+        }
+        let Some(index) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
+        if let Some(confirmation) = close_tab_confirmation(tab_id, &self.tabs[index]) {
+            self.confirmation = Some(confirmation);
+            return;
+        }
+        self.remove_tab_by_index(index);
+    }
+
+    pub(in crate::tui) fn remove_tab_by_index(&mut self, index: usize) {
+        let removed_tab_id = self.tabs.get(index).map(|tab| tab.id);
+        if let Some(tab_id) = removed_tab_id {
+            self.cleanup_removed_tab(tab_id, index);
+        }
+        self.tabs.remove(index);
+        if let Some(removed_tab_id) = removed_tab_id {
+            self.remove_tab_from_panes(removed_tab_id);
+        }
+        self.refresh_git_diff_tab_titles();
+        self.ensure_active_pane_valid();
+        self.sync_context_from_active_tab();
+    }
+
+    pub(in crate::tui) fn close_pane_confirmation_message(
+        &self,
+        tab_ids: &[u64],
+    ) -> Option<String> {
+        let mut live_interactive = 0;
+        let mut live_codex_sessions = 0;
+        let mut live_processes = 0;
+        for guard in tab_ids
+            .iter()
+            .filter_map(|tab_id| self.tab_by_id(*tab_id).and_then(tab_close_guard))
+        {
+            match guard {
+                TabCloseGuard::Interactive => live_interactive += 1,
+                TabCloseGuard::CodexSession => live_codex_sessions += 1,
+                TabCloseGuard::Process => live_processes += 1,
+            }
+        }
+        if live_interactive == 0 && live_codex_sessions == 0 && live_processes == 0 {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if live_interactive > 0 {
+            parts.push(format!("{live_interactive} live interactive session(s)"));
+        }
+        if live_codex_sessions > 0 {
+            parts.push(format!("{live_codex_sessions} live Codex session(s)"));
+        }
+        if live_processes > 0 {
+            parts.push(format!("{live_processes} live terminal process(es)"));
+        }
+        Some(format!(
+            "Close pane and discard/kill {}?",
+            parts.join(" and ")
+        ))
+    }
+
+    pub(in crate::tui) fn force_remove_tab_by_id(&mut self, tab_id: u64) {
+        let Some(index) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
+        let mut killed_session_ids = Vec::new();
+        if let MainTabKind::Interactive(tab) = &mut self.tabs[index].kind
+            && tab.is_running()
+        {
+            killed_session_ids.push(tab.session_id);
+            if let Err(error) = kill_running_interactive(tab) {
+                self.error_message = Some(format!("interactive kill failed: {error}"));
+            }
+        }
+        if let MainTabKind::Process(tab) = &mut self.tabs[index].kind
+            && tab.is_running()
+            && let Err(error) = kill_running_process(tab)
+        {
+            self.error_message = Some(format!("terminal kill failed: {error}"));
+        }
+        self.clear_codex_session_question_dialog_state_for_tab(tab_id);
+        if let MainTabKind::CodexSession(tab) = &mut self.tabs[index].kind
+            && tab.status.is_running()
+        {
+            killed_session_ids.push(tab.session_id);
+            kill_running_codex_session(tab);
+        }
+        for session_id in killed_session_ids {
+            self.mark_interactive_session_killed(session_id);
+        }
+        self.cleanup_removed_tab(tab_id, index);
+        self.tabs.remove(index);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabCloseGuard {
+    Interactive,
+    CodexSession,
+    Process,
+}
+
+impl TabCloseGuard {
+    fn confirmation(self, tab_id: u64) -> (String, ConfirmAction) {
+        match self {
+            Self::Interactive => (
+                "Kill this interactive session?".to_owned(),
+                ConfirmAction::KillInteractive { tab_id },
+            ),
+            Self::CodexSession => (
+                "Kill this Codex session?".to_owned(),
+                ConfirmAction::KillCodexSession { tab_id },
+            ),
+            Self::Process => (
+                "Kill this terminal process?".to_owned(),
+                ConfirmAction::KillProcess { tab_id },
+            ),
+        }
+    }
+}
+
+fn close_tab_confirmation(tab_id: u64, tab: &MainTab) -> Option<(String, ConfirmAction)> {
+    tab_close_guard(tab).map(|guard| guard.confirmation(tab_id))
+}
+
+fn tab_close_guard(tab: &MainTab) -> Option<TabCloseGuard> {
+    match &tab.kind {
+        MainTabKind::Interactive(tab) if tab.is_running() => Some(TabCloseGuard::Interactive),
+        MainTabKind::CodexSession(tab) if tab.status.is_running() => {
+            Some(TabCloseGuard::CodexSession)
+        }
+        MainTabKind::Process(tab) if tab.is_running() => Some(TabCloseGuard::Process),
+        _ => None,
+    }
+}

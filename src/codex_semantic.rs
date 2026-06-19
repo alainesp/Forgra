@@ -1,0 +1,822 @@
+use std::collections::BTreeSet;
+
+use serde_json::Value;
+
+use crate::artifacts::{
+    TRANSCRIPT_CONTEXT_COMPACTION_BODY, TRANSCRIPT_CONTEXT_COMPACTION_METHOD,
+    TRANSCRIPT_CONTEXT_COMPACTION_NAME, TranscriptEvent,
+};
+use crate::command_display::{command_display_from_fields, json_value_display_text};
+
+pub(crate) fn codex_notification_transcript_event(
+    method: &str,
+    params: &Value,
+    raw: &str,
+) -> Option<TranscriptEvent> {
+    match method {
+        "item/agentMessage/delta" | "item/plan/delta" => params
+            .get("delta")
+            .and_then(Value::as_str)
+            .map(TranscriptEvent::agent),
+        "item/commandExecution/outputDelta"
+        | "command/exec/outputDelta"
+        | "process/outputDelta"
+        | "item/fileChange/outputDelta" => params
+            .get("delta")
+            .or_else(|| params.get("output"))
+            .and_then(Value::as_str)
+            .map(|delta| {
+                TranscriptEvent::tool_output(
+                    Some(method.to_owned()),
+                    codex_tool_output_name(method, params),
+                    delta.to_owned(),
+                )
+                .with_item_id(codex_item_id(params))
+                .with_command(codex_command_text(params))
+            }),
+        "warning" | "guardianWarning" | "configWarning" | "deprecationNotice" => {
+            let message = params.get("message").and_then(Value::as_str).unwrap_or(raw);
+            Some(TranscriptEvent::tool_output(
+                Some(method.to_owned()),
+                Some("warning".to_owned()),
+                ensure_trailing_newline(message),
+            ))
+        }
+        "turn/completed" => codex_turn_error_body(params, raw).map(|body| {
+            TranscriptEvent::tool_output(Some(method.to_owned()), Some("error".to_owned()), body)
+        }),
+        "item/started" | "item/completed" | "rawResponseItem/completed" => {
+            let item = codex_notification_item(params)?;
+            if codex_item_is_reasoning(item) || codex_item_is_agent_or_plan_output(item) {
+                return None;
+            }
+            if codex_item_is_command(item) {
+                return Some(codex_command_lifecycle_event(method, params, item));
+            }
+            if let Some(error) = codex_item_error_body(item) {
+                return Some(TranscriptEvent::tool_output(
+                    Some(method.to_owned()),
+                    Some("error".to_owned()),
+                    error,
+                ));
+            }
+            None
+        }
+        "error" => Some(TranscriptEvent::tool_output(
+            Some(method.to_owned()),
+            Some("error".to_owned()),
+            codex_status_body(method, params, raw),
+        )),
+        _ => None,
+    }
+}
+
+pub(crate) fn codex_request_transcript_event(method: &str, params: &Value) -> TranscriptEvent {
+    TranscriptEvent::tool_call(
+        method.to_owned(),
+        Some(codex_request_name(method).to_owned()),
+        params.clone(),
+        String::new(),
+    )
+    .with_item_id(codex_item_id(params))
+    .with_command(codex_command_text(params))
+}
+
+pub(crate) fn codex_tool_output_event(
+    method: impl Into<String>,
+    name: impl Into<String>,
+    body: impl Into<String>,
+) -> TranscriptEvent {
+    TranscriptEvent::tool_output(Some(method.into()), Some(name.into()), body.into())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct CodexContextCompactionKey {
+    thread_id: String,
+    turn_id: String,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct CodexContextCompactionTracker {
+    completed_turns: BTreeSet<CodexContextCompactionKey>,
+}
+
+impl CodexContextCompactionTracker {
+    pub(crate) fn observe_notification(
+        &mut self,
+        method: &str,
+        params: &Value,
+    ) -> Option<CodexContextCompactionKey> {
+        let key = codex_completed_context_compaction_key(method, params)?;
+        if !self.completed_turns.insert(key.clone()) {
+            return None;
+        }
+        Some(key)
+    }
+}
+
+fn codex_completed_context_compaction_key(
+    method: &str,
+    params: &Value,
+) -> Option<CodexContextCompactionKey> {
+    if let Some(expected_item_type) = match method {
+        "thread/compacted" => None,
+        "item/completed" => Some("contextCompaction"),
+        "rawResponseItem/completed" => Some("context_compaction"),
+        _ => return None,
+    } {
+        let item_type = codex_notification_item(params).and_then(codex_item_type);
+        if item_type != Some(expected_item_type) {
+            return None;
+        }
+    }
+    let thread_id = codex_non_empty_string_field(params, "threadId")
+        .or_else(|| codex_non_empty_string_field(params, "thread_id"))?;
+    let turn_id = codex_non_empty_string_field(params, "turnId")
+        .or_else(|| codex_non_empty_string_field(params, "turn_id"))?;
+    Some(CodexContextCompactionKey {
+        thread_id: thread_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+    })
+}
+
+pub(crate) fn codex_context_compaction_transcript_event() -> TranscriptEvent {
+    TranscriptEvent::tool_output(
+        Some(TRANSCRIPT_CONTEXT_COMPACTION_METHOD.to_owned()),
+        Some(TRANSCRIPT_CONTEXT_COMPACTION_NAME.to_owned()),
+        TRANSCRIPT_CONTEXT_COMPACTION_BODY,
+    )
+}
+
+impl CodexContextCompactionKey {
+    pub(crate) fn into_transcript_notice(self) -> TranscriptEvent {
+        let item_id = format!("{}:{}", self.thread_id, self.turn_id);
+        codex_context_compaction_transcript_event().with_item_id(Some(item_id))
+    }
+}
+
+fn codex_command_lifecycle_event(method: &str, params: &Value, item: &Value) -> TranscriptEvent {
+    let status = if method == "item/started" {
+        Some("started".to_owned())
+    } else {
+        codex_status_text(item).or_else(|| Some("completed".to_owned()))
+    };
+    TranscriptEvent::tool_output(
+        Some(method.to_owned()),
+        Some("command".to_owned()),
+        String::new(),
+    )
+    .with_item_id(codex_item_id(params).or_else(|| codex_item_id(item)))
+    .with_command(codex_command_text(params).or_else(|| codex_command_text(item)))
+    .with_status(status)
+}
+
+fn codex_tool_output_name(method: &str, params: &Value) -> Option<String> {
+    codex_first_field(params, &["name", "command", "path"])
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            Some(
+                match method {
+                    "item/commandExecution/outputDelta" | "command/exec/outputDelta" => "command",
+                    "process/outputDelta" => "process",
+                    "item/fileChange/outputDelta" => "file",
+                    _ => return None,
+                }
+                .to_owned(),
+            )
+        })
+}
+
+fn codex_request_name(method: &str) -> &'static str {
+    match method {
+        "item/tool/requestUserInput" => "user_input",
+        "item/commandExecution/requestApproval" => "command_approval",
+        "item/fileChange/requestApproval" => "file_approval",
+        "item/permissions/requestApproval" => "permission_approval",
+        _ => "request",
+    }
+}
+
+fn codex_item_id(params: &Value) -> Option<String> {
+    codex_first_field(params, &["itemId", "item_id"])
+        .or_else(|| params.get("item").and_then(|item| item.get("id")))
+        .or_else(|| params.get("id"))
+        .and_then(codex_non_empty_string)
+        .map(str::to_owned)
+}
+
+fn codex_first_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter().find_map(|key| value.get(key))
+}
+
+fn codex_string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+fn codex_non_empty_string(value: &Value) -> Option<&str> {
+    value.as_str().filter(|text| !text.trim().is_empty())
+}
+
+fn codex_non_empty_string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(codex_non_empty_string)
+}
+
+fn codex_item_type(item: &Value) -> Option<&str> {
+    codex_non_empty_string_field(item, "type")
+}
+
+fn codex_field_text(value: &Value, keys: &[&str]) -> Option<String> {
+    codex_first_field(value, keys).and_then(json_value_display_text)
+}
+
+fn codex_command_text(params: &Value) -> Option<String> {
+    if let Some(item) = params.get("item")
+        && let Some(command) = codex_command_text(item)
+    {
+        return Some(command);
+    }
+    command_display_from_fields(
+        params,
+        &["command", "cmd", "commandLine", "command_line", "exec"],
+    )
+}
+
+fn codex_status_text(item: &Value) -> Option<String> {
+    codex_field_text(
+        item,
+        &["exit_status", "exitStatus", "exit_code", "exitCode"],
+    )
+    .map(|status| format!("exit {status}"))
+    .or_else(|| codex_field_text(item, &["status"]))
+}
+
+fn codex_status_body(method: &str, params: &Value, raw: &str) -> String {
+    let body = if params.is_null() || params.as_object().is_some_and(|object| object.is_empty()) {
+        raw.to_owned()
+    } else {
+        serde_json::to_string_pretty(params).unwrap_or_else(|_| raw.to_owned())
+    };
+    if body.trim().is_empty() {
+        format!("{method}\n")
+    } else {
+        ensure_trailing_newline(&body)
+    }
+}
+
+pub(crate) fn codex_notification_item(params: &Value) -> Option<&Value> {
+    params
+        .get("item")
+        .or_else(|| params.get("type").is_some().then_some(params))
+}
+
+pub(crate) fn codex_item_is_agent_or_plan_output(item: &Value) -> bool {
+    codex_item_type(item)
+        .is_some_and(|kind| matches!(kind, "agentMessage" | "agent_message" | "plan"))
+}
+
+fn codex_item_is_reasoning(item: &Value) -> bool {
+    codex_normalized_item_kind(item).is_some_and(|normalized| {
+        matches!(
+            normalized.as_str(),
+            "reasoning" | "reasoningitem" | "reasoningstatus" | "reasoningsummary"
+        )
+    })
+}
+
+fn codex_item_is_command(item: &Value) -> bool {
+    codex_first_field(
+        item,
+        &[
+            "command",
+            "cmd",
+            "commandLine",
+            "command_line",
+            "aggregated_output",
+            "exit_code",
+            "exitCode",
+            "exit_status",
+            "exitStatus",
+        ],
+    )
+    .is_some()
+        || codex_normalized_item_kind(item).is_some_and(|kind| {
+            kind.contains("command") || kind.contains("exec") || kind.contains("shell")
+        })
+}
+
+fn codex_normalized_item_kind(item: &Value) -> Option<String> {
+    codex_item_type(item).map(|kind| kind.replace(['_', '-'], "").to_ascii_lowercase())
+}
+
+fn codex_turn_error_body(params: &Value, raw: &str) -> Option<String> {
+    let turn = params.get("turn").unwrap_or(params);
+    let status = codex_string_field(turn, "status");
+    let error = turn.get("error").filter(|error| !error.is_null());
+    if status != Some("failed") && error.is_none() {
+        return None;
+    }
+    let message = error
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or(raw);
+    Some(ensure_trailing_newline(message))
+}
+
+fn codex_item_error_body(item: &Value) -> Option<String> {
+    let error = codex_first_field(item, &["error", "failure"]).filter(|value| !value.is_null())?;
+    let body = codex_string_field(error, "message")
+        .map(str::to_owned)
+        .or_else(|| json_value_display_text(error))?;
+    (!body.trim().is_empty()).then(|| ensure_trailing_newline(&body))
+}
+
+fn ensure_trailing_newline(text: &str) -> String {
+    let mut text = text.to_owned();
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::artifacts::{TranscriptEvent, decode_transcript_events, encode_transcript_event};
+    use serde_json::json;
+
+    #[test]
+    fn maps_agent_and_plan_deltas_to_agent_events() {
+        assert_eq!(
+            codex_notification_transcript_event(
+                "item/agentMessage/delta",
+                &json!({ "delta": "hello" }),
+                "{}",
+            ),
+            Some(TranscriptEvent::agent("hello"))
+        );
+        assert_eq!(
+            codex_notification_transcript_event(
+                "item/plan/delta",
+                &json!({ "delta": "plan" }),
+                "{}"
+            ),
+            Some(TranscriptEvent::agent("plan"))
+        );
+    }
+
+    #[test]
+    fn maps_command_process_file_and_warning_output_to_tool_output() {
+        let command = codex_notification_transcript_event(
+            "item/commandExecution/outputDelta",
+            &json!({ "delta": "running\n", "command": "cargo test" }),
+            "{}",
+        )
+        .unwrap();
+        assert!(matches!(
+            command,
+            TranscriptEvent::ToolOutput {
+                method: Some(method),
+                name: Some(name),
+                body,
+                ..
+            } if method == "item/commandExecution/outputDelta"
+                && name == "cargo test"
+                && body == "running\n"
+        ));
+
+        assert!(matches!(
+            codex_notification_transcript_event(
+                "process/outputDelta",
+                &json!({ "output": "child\n" }),
+                "{}",
+            ),
+            Some(TranscriptEvent::ToolOutput { name: Some(name), body, .. })
+                if name == "process" && body == "child\n"
+        ));
+        assert!(matches!(
+            codex_notification_transcript_event(
+                "item/fileChange/outputDelta",
+                &json!({ "delta": "patched\n", "path": "src/main.rs" }),
+                "{}",
+            ),
+            Some(TranscriptEvent::ToolOutput { name: Some(name), body, .. })
+                if name == "src/main.rs" && body == "patched\n"
+        ));
+        assert!(matches!(
+            codex_notification_transcript_event(
+                "warning",
+                &json!({ "message": "careful" }),
+                "{}",
+            ),
+            Some(TranscriptEvent::ToolOutput { name: Some(name), body, .. })
+                if name == "warning" && body == "careful\n"
+        ));
+    }
+
+    #[test]
+    fn maps_approval_permission_and_user_input_requests_to_tool_calls() {
+        for (method, expected_name) in [
+            ("item/tool/requestUserInput", "user_input"),
+            ("item/commandExecution/requestApproval", "command_approval"),
+            ("item/fileChange/requestApproval", "file_approval"),
+            ("item/permissions/requestApproval", "permission_approval"),
+        ] {
+            assert!(matches!(
+                codex_request_transcript_event(method, &json!({ "id": 1 })),
+                TranscriptEvent::ToolCall {
+                    method: mapped_method,
+                    name: Some(name),
+                    params,
+                    body,
+                    ..
+                } if mapped_method == method
+                    && name == expected_name
+                    && params == json!({ "id": 1 })
+                    && body.is_empty()
+            ));
+        }
+    }
+
+    #[test]
+    fn maps_command_metadata_for_approval_output_and_completion() {
+        let approval = codex_request_transcript_event(
+            "item/commandExecution/requestApproval",
+            &json!({
+                "itemId": "cmd-1",
+                "command": "powershell.exe -NoProfile -Command \"cargo test\"",
+            }),
+        );
+        assert_eq!(approval.item_id(), Some("cmd-1"));
+        assert_eq!(approval.command(), Some("cargo test"));
+
+        let output = codex_notification_transcript_event(
+            "item/commandExecution/outputDelta",
+            &json!({ "itemId": "cmd-1", "delta": "ok\n" }),
+            "{}",
+        )
+        .unwrap();
+        assert_eq!(output.item_id(), Some("cmd-1"));
+
+        let completed = codex_notification_transcript_event(
+            "item/completed",
+            &json!({
+                "item": {
+                    "type": "commandExecution",
+                    "id": "cmd-1",
+                    "command": ["bash", "-lc", "cargo test"],
+                    "exit_code": 0
+                }
+            }),
+            "{}",
+        )
+        .unwrap();
+        assert_eq!(completed.item_id(), Some("cmd-1"));
+        assert_eq!(completed.command(), Some("cargo test"));
+        assert_eq!(completed.status(), Some("exit 0"));
+
+        let nested = codex_request_transcript_event(
+            "item/commandExecution/requestApproval",
+            &json!({
+                "item": {
+                    "id": "cmd-2",
+                    "command": ["pwsh", "-Command", "git status --short"]
+                }
+            }),
+        );
+        assert_eq!(nested.item_id(), Some("cmd-2"));
+        assert_eq!(nested.command(), Some("git status --short"));
+
+        let program_args = codex_request_transcript_event(
+            "item/commandExecution/requestApproval",
+            &json!({
+                "item_id": "cmd-3",
+                "program": "cmd.exe",
+                "args": ["/C", "echo", "two words"]
+            }),
+        );
+        assert_eq!(program_args.item_id(), Some("cmd-3"));
+        assert_eq!(program_args.command(), Some("echo 'two words'"));
+    }
+
+    #[test]
+    fn complex_powershell_commands_round_trip_with_normalized_metadata_and_raw_params() {
+        let raw_command = r#""C:\Users\alainesp\AppData\Local\Microsoft\WindowsApps\pwsh.exe" -Command 'rg -n "''^'"\s*//|"'^'"\s*#\[test\]|"'^'"\s*fn [a-zA-Z0-9_]+\" src/tui/shell/settings/prompts.rs; "'$global:LASTEXITCODE=0'"#;
+        let payload = r#"rg -n "''^'"\s*//|"'^'"\s*#\[test\]|"'^'"\s*fn [a-zA-Z0-9_]+\" src/tui/shell/settings/prompts.rs; "'$global:LASTEXITCODE=0"#;
+        let request_params = json!({
+            "itemId": "cmd-complex",
+            "command": raw_command,
+            "sandboxPolicy": { "type": "workspaceWrite" }
+        });
+        let request = codex_request_transcript_event(
+            "item/commandExecution/requestApproval",
+            &request_params,
+        );
+        let started = codex_notification_transcript_event(
+            "item/started",
+            &json!({
+                "item": {
+                    "type": "commandExecution",
+                    "id": "cmd-complex",
+                    "command": raw_command
+                }
+            }),
+            "{}",
+        )
+        .unwrap();
+        let output = codex_notification_transcript_event(
+            "item/commandExecution/outputDelta",
+            &json!({
+                "itemId": "cmd-complex",
+                "command": raw_command,
+                "delta": "matched\n"
+            }),
+            "{}",
+        )
+        .unwrap();
+        let completed = codex_notification_transcript_event(
+            "item/completed",
+            &json!({
+                "item": {
+                    "type": "commandExecution",
+                    "id": "cmd-complex",
+                    "command": raw_command,
+                    "aggregated_output": "matched\n",
+                    "exit_code": 0
+                }
+            }),
+            "{}",
+        )
+        .unwrap();
+
+        let encoded = format!(
+            "{}{}{}{}",
+            encode_transcript_event(&request).unwrap(),
+            encode_transcript_event(&started).unwrap(),
+            encode_transcript_event(&output).unwrap(),
+            encode_transcript_event(&completed).unwrap()
+        );
+        let decoded = decode_transcript_events(&encoded).unwrap().unwrap();
+
+        assert_eq!(decoded, vec![request.clone(), started, output, completed]);
+        assert_eq!(decoded[0].item_id(), Some("cmd-complex"));
+        assert_eq!(decoded[0].command(), Some(payload));
+        assert_eq!(decoded[1].item_id(), Some("cmd-complex"));
+        assert_eq!(decoded[1].command(), Some(payload));
+        assert_eq!(decoded[1].status(), Some("started"));
+        assert_eq!(decoded[2].item_id(), Some("cmd-complex"));
+        assert_eq!(decoded[2].command(), Some(payload));
+        assert_eq!(decoded[2].body(), "matched\n");
+        assert_eq!(decoded[3].item_id(), Some("cmd-complex"));
+        assert_eq!(decoded[3].command(), Some(payload));
+        assert_eq!(decoded[3].status(), Some("exit 0"));
+        assert_eq!(decoded[3].body(), "");
+        assert!(matches!(
+            &decoded[0],
+            TranscriptEvent::ToolCall { params, .. } if params == &request_params
+        ));
+    }
+
+    #[test]
+    fn skips_routine_status_agent_completion_and_unknown_transcript_events() {
+        for method in [
+            "item/started",
+            "item/completed",
+            "rawResponseItem/completed",
+        ] {
+            assert_eq!(
+                codex_notification_transcript_event(
+                    method,
+                    &json!({ "item": { "type": "reasoning", "id": "reasoning-1" } }),
+                    "{}",
+                ),
+                None,
+                "{method}"
+            );
+        }
+
+        for item_type in ["agentMessage", "agent_message", "plan"] {
+            let item = json!({ "type": item_type, "id": "agent-1", "text": "done" });
+            assert!(codex_item_is_agent_or_plan_output(&item), "{item_type}");
+            assert_eq!(
+                codex_notification_transcript_event(
+                    "item/completed",
+                    &json!({ "item": item }),
+                    "{}",
+                ),
+                None,
+                "{item_type}"
+            );
+        }
+        for method in ["turn/started", "model/verification", "future/notification"] {
+            assert_eq!(
+                codex_notification_transcript_event(method, &json!({}), "{}"),
+                None,
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn completed_context_compaction_key_accepts_schema_completion_shapes() {
+        for (method, params) in [
+            (
+                "thread/compacted",
+                json!({
+                    "threadId": "thread-1",
+                    "turnId": "turn-1"
+                }),
+            ),
+            (
+                "item/completed",
+                json!({
+                    "threadId": "thread-1",
+                    "turnId": "turn-1",
+                    "item": {
+                        "type": "contextCompaction",
+                        "id": "item-1"
+                    }
+                }),
+            ),
+            (
+                "rawResponseItem/completed",
+                json!({
+                    "threadId": "thread-1",
+                    "turnId": "turn-1",
+                    "item": {
+                        "type": "context_compaction",
+                        "id": "raw-1"
+                    }
+                }),
+            ),
+            (
+                "thread/compacted",
+                json!({
+                    "thread_id": "thread-2",
+                    "turn_id": "turn-2"
+                }),
+            ),
+            (
+                "item/completed",
+                json!({
+                    "thread_id": "thread-2",
+                    "turn_id": "turn-2",
+                    "item": {
+                        "type": "contextCompaction",
+                        "id": "item-2"
+                    }
+                }),
+            ),
+            (
+                "rawResponseItem/completed",
+                json!({
+                    "thread_id": "thread-2",
+                    "turn_id": "turn-2",
+                    "item": {
+                        "type": "context_compaction",
+                        "id": "raw-2"
+                    }
+                }),
+            ),
+        ] {
+            assert!(
+                codex_completed_context_compaction_key(method, &params).is_some(),
+                "{method} {params}"
+            );
+        }
+    }
+
+    #[test]
+    fn completed_context_compaction_key_rejects_swapped_missing_and_progress_signals() {
+        for (method, params) in [
+            (
+                "item/completed",
+                json!({
+                    "threadId": "thread-1",
+                    "turnId": "turn-1",
+                    "item": {
+                        "type": "context_compaction",
+                        "id": "item-1"
+                    }
+                }),
+            ),
+            (
+                "rawResponseItem/completed",
+                json!({
+                    "threadId": "thread-1",
+                    "turnId": "turn-1",
+                    "item": {
+                        "type": "contextCompaction",
+                        "id": "raw-1"
+                    }
+                }),
+            ),
+            (
+                "thread/compacted",
+                json!({
+                    "threadId": "thread-1"
+                }),
+            ),
+            (
+                "contextWindow/compacted",
+                json!({
+                    "threadId": "thread-1",
+                    "turnId": "turn-1"
+                }),
+            ),
+            (
+                "item/started",
+                json!({
+                    "threadId": "thread-1",
+                    "turnId": "turn-1",
+                    "item": {
+                        "type": "contextCompaction",
+                        "id": "item-1"
+                    }
+                }),
+            ),
+            (
+                "thread/compact/start",
+                json!({
+                    "threadId": "thread-1",
+                    "turnId": "turn-1"
+                }),
+            ),
+        ] {
+            assert_eq!(
+                codex_completed_context_compaction_key(method, &params),
+                None,
+                "{method} {params}"
+            );
+        }
+    }
+
+    #[test]
+    fn context_compaction_tracker_dedupes_by_thread_and_turn_with_notice_metadata() {
+        let mut tracker = CodexContextCompactionTracker::default();
+        let first = tracker
+            .observe_notification(
+                "thread/compacted",
+                &json!({
+                    "threadId": "thread-1",
+                    "turnId": "turn-1"
+                }),
+            )
+            .expect("first compaction key")
+            .into_transcript_notice();
+
+        assert_eq!(first.item_id(), Some("thread-1:turn-1"));
+        assert!(matches!(
+            first,
+            TranscriptEvent::ToolOutput {
+                method: Some(method),
+                name: Some(name),
+                body,
+                ..
+            } if method == TRANSCRIPT_CONTEXT_COMPACTION_METHOD
+                && name == TRANSCRIPT_CONTEXT_COMPACTION_NAME
+                && body == TRANSCRIPT_CONTEXT_COMPACTION_BODY
+        ));
+        assert!(
+            tracker
+                .observe_notification(
+                    "item/completed",
+                    &json!({
+                        "threadId": "thread-1",
+                        "turnId": "turn-1",
+                        "item": {
+                            "type": "contextCompaction",
+                            "id": "item-1"
+                        }
+                    }),
+                )
+                .is_none()
+        );
+        assert!(
+            tracker
+                .observe_notification(
+                    "rawResponseItem/completed",
+                    &json!({
+                        "threadId": "thread-1",
+                        "turnId": "turn-1",
+                        "item": {
+                            "type": "context_compaction",
+                            "id": "raw-1"
+                        }
+                    }),
+                )
+                .is_none()
+        );
+        assert!(
+            tracker
+                .observe_notification(
+                    "thread/compacted",
+                    &json!({
+                        "threadId": "thread-1",
+                        "turnId": "turn-2"
+                    }),
+                )
+                .is_some()
+        );
+    }
+}

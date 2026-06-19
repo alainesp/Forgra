@@ -1,0 +1,502 @@
+use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum SettingsActionTrigger {
+    Keyboard,
+    Mouse,
+}
+
+impl TuiApp {
+    #[cfg(test)]
+    pub(in crate::tui) fn handle_settings_key(&mut self, key: KeyEvent) {
+        let (app_tx, _) = mpsc::unbounded_channel();
+        self.handle_settings_key_with_tx(key, &app_tx);
+    }
+
+    pub(in crate::tui) fn handle_settings_key_with_tx(
+        &mut self,
+        key: KeyEvent,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        if self.settings.page == SettingsPage::Prompts {
+            self.handle_prompt_settings_key(key);
+            return;
+        }
+        if self.settings.popover.is_some() {
+            self.handle_settings_popover_key(key);
+            return;
+        }
+        match key.code {
+            KeyCode::Char('p') => self.open_prompt_settings(),
+            KeyCode::Down => {
+                self.settings.selection = next_settings_selection(self.settings.selection);
+            }
+            KeyCode::Up => {
+                self.settings.selection = previous_settings_selection(self.settings.selection);
+            }
+            KeyCode::Tab => {
+                if self.settings.selection.is_role() {
+                    self.settings.selected_column = self.settings.selected_column.next();
+                }
+            }
+            KeyCode::BackTab => {
+                if self.settings.selection.is_role() {
+                    self.settings.selected_column = self.settings.selected_column.previous();
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => match self.settings.selection {
+                SettingsSelection::Role(_) => self.open_settings_popover_for_column(),
+                SettingsSelection::Action(action) => {
+                    self.dispatch_settings_action(action, app_tx, SettingsActionTrigger::Keyboard);
+                }
+            },
+            KeyCode::Left | KeyCode::Char('-') => {
+                if let Some(action) = self.settings.selection.action() {
+                    self.adjust_settings_action(action, -1);
+                }
+            }
+            KeyCode::Right | KeyCode::Char('+') | KeyCode::Char('=') => {
+                if let Some(action) = self.settings.selection.action() {
+                    self.adjust_settings_action(action, 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::tui) fn handle_settings_paste(&mut self, text: &str) {
+        if self.settings.page == SettingsPage::Prompts {
+            self.handle_prompt_settings_paste(text);
+            return;
+        }
+        if self.settings.popover.is_some() {
+            self.handle_settings_popover_paste(text);
+        }
+    }
+
+    pub(in crate::tui) fn dispatch_settings_action(
+        &mut self,
+        action: SettingsAction,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        trigger: SettingsActionTrigger,
+    ) {
+        self.settings.selection = SettingsSelection::Action(action);
+        if let Some(owner_action) = settings_owner_action(action, trigger)
+            && !self.ensure_workspace_owner(owner_action)
+        {
+            return;
+        }
+        match action {
+            SettingsAction::MaxActiveTasks => {
+                if trigger == SettingsActionTrigger::Keyboard {
+                    self.reset_max_active_tasks();
+                }
+            }
+            SettingsAction::DashboardTaskAge => {
+                if trigger == SettingsActionTrigger::Keyboard {
+                    self.reset_dashboard_max_age_hours();
+                }
+            }
+            SettingsAction::RerunOnboarding => self.start_onboarding_from_settings(),
+            SettingsAction::LabelDefinitions => self.open_label_definitions_popover(),
+            SettingsAction::GitRemotePushAfterTaskDelivery => {
+                self.toggle_remote_push_after_task_delivery();
+            }
+            SettingsAction::GitHubEnabled => self.toggle_github_enabled(),
+            SettingsAction::GitHubSyncNow => {
+                let _started = self.start_github_sync(app_tx);
+            }
+            SettingsAction::GitHubRepo => {
+                self.open_github_settings_popover(GitHubSettingsField::Repo);
+            }
+            SettingsAction::GitHubAutoStartLabel => {
+                self.open_github_settings_popover(GitHubSettingsField::AutoStartLabel);
+            }
+            SettingsAction::GitHubDefaultWorkflow => {
+                self.open_github_settings_popover(GitHubSettingsField::DefaultWorkflow);
+            }
+            SettingsAction::GitHubCreateLabels => {
+                self.open_github_settings_popover(GitHubSettingsField::CreateLabels);
+            }
+            SettingsAction::GitHubPrMode => self.toggle_github_pr_mode(),
+            SettingsAction::GitHubPrBase => {
+                self.open_github_settings_popover(GitHubSettingsField::PrBase);
+            }
+        }
+    }
+
+    fn adjust_settings_action(&mut self, action: SettingsAction, delta: isize) {
+        if let Some(owner_action) = settings_adjust_owner_action(action)
+            && !self.ensure_workspace_owner(owner_action)
+        {
+            return;
+        }
+        match action {
+            SettingsAction::MaxActiveTasks => self.adjust_max_active_tasks(delta),
+            SettingsAction::DashboardTaskAge => self.adjust_dashboard_max_age_hours(delta),
+            _ => {}
+        }
+    }
+
+    fn handle_settings_popover_paste(&mut self, text: &str) {
+        let text = normalize_single_line_paste(text);
+        let Some(popover) = self.settings.popover.take() else {
+            return;
+        };
+        match popover {
+            SettingsPopover::Model {
+                mut value,
+                selected_entry,
+            } => {
+                if selected_entry.is_some() {
+                    value.clear();
+                }
+                value.push_str(&text);
+                self.settings.popover = Some(SettingsPopover::Model {
+                    value,
+                    selected_entry: None,
+                });
+            }
+            SettingsPopover::Effort {
+                mut value,
+                selected_entry,
+            } => {
+                if selected_entry.is_some() {
+                    value.clear();
+                }
+                value.push_str(&text);
+                self.settings.popover = Some(SettingsPopover::Effort {
+                    value,
+                    selected_entry: None,
+                });
+            }
+            SettingsPopover::LabelDefinitions { mut edit } => {
+                handle_dialog_text_edit_paste(&mut edit, &text);
+                self.settings.popover = Some(SettingsPopover::LabelDefinitions { edit });
+            }
+            SettingsPopover::GitHubText { field, mut edit } => {
+                handle_dialog_text_edit_paste(&mut edit, &text);
+                self.settings.popover = Some(SettingsPopover::GitHubText { field, edit });
+            }
+            other => {
+                self.settings.popover = Some(other);
+            }
+        }
+    }
+
+    pub(in crate::tui) fn handle_settings_popover_key(&mut self, key: KeyEvent) {
+        let Some(popover) = self.settings.popover.take() else {
+            return;
+        };
+        match popover {
+            SettingsPopover::Harness { mut selected } => {
+                let role = self.selected_settings_role();
+                let profile = self.effective_role_profile(role);
+                let entries = self.harness_picker_entries(profile.harness);
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Down | KeyCode::Tab => {
+                        selected = next_index(selected, entries.len());
+                        self.settings.popover = Some(SettingsPopover::Harness { selected });
+                    }
+                    KeyCode::Up | KeyCode::BackTab => {
+                        selected = previous_index(selected, entries.len());
+                        self.settings.popover = Some(SettingsPopover::Harness { selected });
+                    }
+                    KeyCode::Enter => {
+                        if !self.ensure_workspace_owner("update settings profile") {
+                            self.settings.popover = Some(SettingsPopover::Harness { selected });
+                            return;
+                        }
+                        if let Some(harness) = entries.get(selected).copied() {
+                            let mut profile = self.effective_role_profile(role);
+                            let harness_changed = profile.harness != harness;
+                            if harness_changed {
+                                profile.model = None;
+                                profile.effort = None;
+                            }
+                            if harness != HarnessKind::Codex
+                                || profile.harness != HarnessKind::Codex
+                            {
+                                profile.codex_sandbox = None;
+                            }
+                            if !harness_supports_approval_policy(harness)
+                                || !harness_supports_approval_policy(profile.harness)
+                            {
+                                profile.approval_policy = None;
+                            }
+                            profile.harness = harness;
+                            if harness_changed {
+                                profile =
+                                    effective_profile_from_base(&self.model_catalog, role, profile);
+                            }
+                            self.set_role_profile(role, profile);
+                        }
+                    }
+                    _ => self.settings.popover = Some(SettingsPopover::Harness { selected }),
+                }
+            }
+            SettingsPopover::Model {
+                mut value,
+                mut selected_entry,
+            } => {
+                let role = self.selected_settings_role();
+                let entries = self.settings_model_entries(role);
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Backspace => {
+                        value.pop();
+                        selected_entry = None;
+                        self.settings.popover = Some(SettingsPopover::Model {
+                            value,
+                            selected_entry,
+                        });
+                    }
+                    KeyCode::Char(ch) if composer_text_char(key).is_some() => {
+                        if selected_entry.is_some() {
+                            value.clear();
+                        }
+                        value.push(ch);
+                        selected_entry = None;
+                        self.settings.popover = Some(SettingsPopover::Model {
+                            value,
+                            selected_entry,
+                        });
+                    }
+                    KeyCode::Down | KeyCode::Tab => {
+                        selected_entry = next_optional_index(selected_entry, entries.len());
+                        self.settings.popover = Some(SettingsPopover::Model {
+                            value,
+                            selected_entry,
+                        });
+                    }
+                    KeyCode::Up | KeyCode::BackTab => {
+                        selected_entry = previous_optional_index(selected_entry, entries.len());
+                        self.settings.popover = Some(SettingsPopover::Model {
+                            value,
+                            selected_entry,
+                        });
+                    }
+                    KeyCode::Enter => {
+                        if !self.ensure_workspace_owner("update settings profile") {
+                            self.settings.popover = Some(SettingsPopover::Model {
+                                value,
+                                selected_entry,
+                            });
+                            return;
+                        }
+                        let model = selected_entry
+                            .and_then(|index| entries.get(index).map(|entry| entry.value.clone()))
+                            .unwrap_or(value);
+                        let mut profile = self.effective_role_profile(role);
+                        profile.model = normalized_optional_value(Some(&model));
+                        self.set_role_profile(role, profile);
+                    }
+                    _ => {
+                        self.settings.popover = Some(SettingsPopover::Model {
+                            value,
+                            selected_entry,
+                        });
+                    }
+                }
+            }
+            SettingsPopover::Effort {
+                mut value,
+                mut selected_entry,
+            } => {
+                let role = self.selected_settings_role();
+                let entries = self.settings_effort_entries(role);
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Backspace => {
+                        value.pop();
+                        selected_entry = None;
+                        self.settings.popover = Some(SettingsPopover::Effort {
+                            value,
+                            selected_entry,
+                        });
+                    }
+                    KeyCode::Char(ch) if composer_text_char(key).is_some() => {
+                        if selected_entry.is_some() {
+                            value.clear();
+                        }
+                        value.push(ch);
+                        selected_entry = None;
+                        self.settings.popover = Some(SettingsPopover::Effort {
+                            value,
+                            selected_entry,
+                        });
+                    }
+                    KeyCode::Down | KeyCode::Tab => {
+                        selected_entry = next_optional_index(selected_entry, entries.len());
+                        self.settings.popover = Some(SettingsPopover::Effort {
+                            value,
+                            selected_entry,
+                        });
+                    }
+                    KeyCode::Up | KeyCode::BackTab => {
+                        selected_entry = previous_optional_index(selected_entry, entries.len());
+                        self.settings.popover = Some(SettingsPopover::Effort {
+                            value,
+                            selected_entry,
+                        });
+                    }
+                    KeyCode::Enter => {
+                        if !self.ensure_workspace_owner("update settings profile") {
+                            self.settings.popover = Some(SettingsPopover::Effort {
+                                value,
+                                selected_entry,
+                            });
+                            return;
+                        }
+                        let effort = selected_entry
+                            .and_then(|index| entries.get(index).map(|entry| entry.value.clone()))
+                            .unwrap_or(value);
+                        let mut profile = self.effective_role_profile(role);
+                        profile.effort = normalized_optional_value(Some(&effort));
+                        self.set_role_profile(role, profile);
+                    }
+                    _ => {
+                        self.settings.popover = Some(SettingsPopover::Effort {
+                            value,
+                            selected_entry,
+                        });
+                    }
+                }
+            }
+            SettingsPopover::Approval { mut selected } => {
+                let entries = settings_approval_entries();
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Down | KeyCode::Tab => {
+                        selected = next_index(selected, entries.len());
+                        self.settings.popover = Some(SettingsPopover::Approval { selected });
+                    }
+                    KeyCode::Up | KeyCode::BackTab => {
+                        selected = previous_index(selected, entries.len());
+                        self.settings.popover = Some(SettingsPopover::Approval { selected });
+                    }
+                    KeyCode::Enter => {
+                        if !self.ensure_workspace_owner("update settings profile") {
+                            self.settings.popover = Some(SettingsPopover::Approval { selected });
+                            return;
+                        }
+                        if let Some(policy) = entries.get(selected).copied() {
+                            let role = self.selected_settings_role();
+                            let mut profile = self.effective_role_profile(role);
+                            if harness_supports_approval_policy(profile.harness) {
+                                profile.approval_policy = Some(policy);
+                                self.set_role_profile(role, profile);
+                            }
+                        }
+                    }
+                    _ => self.settings.popover = Some(SettingsPopover::Approval { selected }),
+                }
+            }
+            SettingsPopover::LabelDefinitions { mut edit } => match key.code {
+                KeyCode::Esc => {}
+                _ => match handle_dialog_text_edit_key(&mut edit, key) {
+                    DialogTextEditKeyAction::Submit => {
+                        match parse_label_definition_tokens(&edit.trimmed_text()) {
+                            Ok(definitions) => {
+                                if !self.ensure_workspace_owner("update label definitions") {
+                                    self.settings.popover =
+                                        Some(SettingsPopover::LabelDefinitions { edit });
+                                    return;
+                                }
+                                self.persist_label_definitions(definitions);
+                            }
+                            Err(error) => {
+                                self.error_message =
+                                    Some(format!("Label definitions invalid: {error:#}"));
+                                self.settings.popover =
+                                    Some(SettingsPopover::LabelDefinitions { edit });
+                            }
+                        }
+                    }
+                    DialogTextEditKeyAction::Edited | DialogTextEditKeyAction::Ignored => {
+                        self.settings.popover = Some(SettingsPopover::LabelDefinitions { edit });
+                    }
+                },
+            },
+            SettingsPopover::GitHubText { field, mut edit } => match key.code {
+                KeyCode::Esc => {}
+                _ => match handle_dialog_text_edit_key(&mut edit, key) {
+                    DialogTextEditKeyAction::Submit => {
+                        if !self.ensure_workspace_owner("update GitHub settings") {
+                            self.settings.popover =
+                                Some(SettingsPopover::GitHubText { field, edit });
+                            return;
+                        }
+                        match self.apply_github_settings_field(field, edit.trimmed_text()) {
+                            Ok(()) => {
+                                self.persist_github_settings(github_settings_field_title(field))
+                            }
+                            Err(error) => {
+                                self.error_message =
+                                    Some(format!("GitHub setting invalid: {error:#}"));
+                                self.settings.popover =
+                                    Some(SettingsPopover::GitHubText { field, edit });
+                            }
+                        }
+                    }
+                    DialogTextEditKeyAction::Edited | DialogTextEditKeyAction::Ignored => {
+                        self.settings.popover = Some(SettingsPopover::GitHubText { field, edit });
+                    }
+                },
+            },
+        }
+    }
+}
+
+fn settings_owner_action(
+    action: SettingsAction,
+    trigger: SettingsActionTrigger,
+) -> Option<&'static str> {
+    match action {
+        SettingsAction::GitRemotePushAfterTaskDelivery => Some("update TUI settings"),
+        SettingsAction::MaxActiveTasks | SettingsAction::DashboardTaskAge
+            if trigger == SettingsActionTrigger::Keyboard =>
+        {
+            Some("update TUI settings")
+        }
+        SettingsAction::GitHubEnabled | SettingsAction::GitHubPrMode => {
+            Some("update GitHub settings")
+        }
+        SettingsAction::GitHubSyncNow => Some("sync GitHub issues"),
+        _ => None,
+    }
+}
+
+fn settings_adjust_owner_action(action: SettingsAction) -> Option<&'static str> {
+    match action {
+        SettingsAction::MaxActiveTasks | SettingsAction::DashboardTaskAge => {
+            Some("update TUI settings")
+        }
+        _ => None,
+    }
+}
+
+fn next_settings_selection(selection: SettingsSelection) -> SettingsSelection {
+    match selection {
+        SettingsSelection::Role(index) => {
+            if index.saturating_add(1) < settings_roles().len() {
+                SettingsSelection::Role(index + 1)
+            } else {
+                SettingsSelection::Action(settings_first_action())
+            }
+        }
+        SettingsSelection::Action(action) => {
+            SettingsSelection::Action(settings_next_action(action))
+        }
+    }
+}
+
+fn previous_settings_selection(selection: SettingsSelection) -> SettingsSelection {
+    match selection {
+        SettingsSelection::Role(index) => {
+            SettingsSelection::Role(previous_index(index, settings_roles().len()))
+        }
+        SettingsSelection::Action(action) => settings_previous_action(action),
+    }
+}

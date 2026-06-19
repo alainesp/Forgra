@@ -1,0 +1,7908 @@
+use super::*;
+use crate::command_display::shell_quote_command_line;
+use unicode_width::UnicodeWidthChar;
+
+mod file_mentions;
+mod prompt;
+mod slash;
+
+pub(super) use self::file_mentions::*;
+pub(super) use self::prompt::*;
+pub(super) use self::slash::*;
+
+pub(super) const COMPOSER_HEADER_ROWS: u16 = 1;
+pub(super) const COMPOSER_HEIGHT: u16 = COMPOSER_HEADER_ROWS + COMPOSER_PROMPT_ROWS;
+pub(super) const COMPOSER_PROMPT_ROWS: u16 = 3;
+pub(super) const COMPOSER_WORKFLOW_PREVIEW_ROWS: u16 = 4;
+pub(super) const COMPOSER_WORKFLOW_HEIGHT: u16 =
+    COMPOSER_HEADER_ROWS + COMPOSER_WORKFLOW_PREVIEW_ROWS + COMPOSER_PROMPT_ROWS;
+pub(super) const COMPOSER_CONTEXT_RESERVE_ROWS: u16 = 5;
+pub(super) const DEFAULT_COMPOSER_WORKFLOW: &str = "plan_implement_review";
+
+const COMPOSER_PROMPT_ROW_COUNT: usize = COMPOSER_PROMPT_ROWS as usize;
+pub(super) const COMPOSER_PROMPT_PREFIX_WIDTH: usize = 3;
+pub(super) const COMPOSER_CARET_BLINK_INTERVAL: Duration = Duration::from_millis(500);
+const COMPOSER_HINT: &str = "Ask Forgra to work on this repository";
+const COLLAPSED_PASTE_MIN_LINES: usize = 3;
+const PROMPT_HISTORY_LIMIT: usize = 100;
+pub(super) const AUDIT_CODEBASE_CONFIRM_TASK_THRESHOLD: usize = 100;
+pub(super) const AUDIT_CODEBASE_MODULES_TITLE: &str = "Module Detection";
+const COMPOSER_IMAGE_ATTACHMENT_LIMIT: usize = 5;
+const COMPOSER_IMAGE_ATTACHMENT_MAX_BYTES: usize = 20 * 1024 * 1024;
+
+fn composer_image_attachment_limit_message() -> String {
+    format!("image attachment limit is {COMPOSER_IMAGE_ATTACHMENT_LIMIT}")
+}
+
+pub(super) fn composer_newline_shortcut(key: KeyEvent) -> bool {
+    key.code == KeyCode::Enter
+        && (key.modifiers.contains(KeyModifiers::SHIFT)
+            || key.modifiers.contains(KeyModifiers::ALT))
+}
+
+pub(super) fn composer_paste_shortcut(key: KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        || key.code == KeyCode::Insert && key.modifiers.contains(KeyModifiers::SHIFT)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ComposerMode {
+    Workflow,
+    Interactive,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ComposerModeInfo {
+    mode: ComposerMode,
+    id: &'static str,
+    label: &'static str,
+}
+
+const COMPOSER_MODE_INFOS: &[ComposerModeInfo] = &[
+    ComposerModeInfo {
+        mode: ComposerMode::Workflow,
+        id: "workflow",
+        label: "Workflow",
+    },
+    ComposerModeInfo {
+        mode: ComposerMode::Interactive,
+        id: "interactive",
+        label: "Interactive",
+    },
+];
+
+impl ComposerMode {
+    pub(super) fn all() -> impl Iterator<Item = Self> {
+        COMPOSER_MODE_INFOS.iter().map(|info| info.mode)
+    }
+
+    pub(super) fn from_id(id: &str) -> Option<Self> {
+        COMPOSER_MODE_INFOS
+            .iter()
+            .find_map(|info| (info.id == id).then_some(info.mode))
+    }
+
+    pub(super) fn id(self) -> &'static str {
+        self.info().id
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        self.info().label
+    }
+
+    fn info(self) -> &'static ComposerModeInfo {
+        COMPOSER_MODE_INFOS
+            .iter()
+            .find(|info| info.mode == self)
+            .expect("all composer modes have metadata")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ComposerFocus {
+    Prompt,
+    Mode,
+    Target,
+    Preset,
+    Model,
+    Effort,
+}
+
+const INTERACTIVE_COMPOSER_FOCUS_ORDER: &[ComposerFocus] = &[
+    ComposerFocus::Prompt,
+    ComposerFocus::Mode,
+    ComposerFocus::Target,
+    ComposerFocus::Preset,
+    ComposerFocus::Model,
+    ComposerFocus::Effort,
+];
+const WORKFLOW_COMPOSER_FOCUS_ORDER: &[ComposerFocus] = &[
+    ComposerFocus::Prompt,
+    ComposerFocus::Mode,
+    ComposerFocus::Target,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ComposerChip {
+    Mode,
+    Target,
+    Preset,
+    Model,
+    Effort,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ComposerControlHit {
+    pub(super) control: ComposerChip,
+    pub(super) x_start: u16,
+    pub(super) x_end: u16,
+    pub(super) y: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ComposerWorkflowField {
+    Automation,
+    Bypass,
+    Harness,
+    Model,
+    Effort,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ComposerWorkflowFieldHit {
+    pub(super) workflow_id: String,
+    pub(super) step_id: String,
+    pub(super) field: ComposerWorkflowField,
+    pub(super) area: Rect,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ComposerWorkflowTitleHit {
+    pub(super) workflow_id: String,
+    pub(super) step_id: String,
+    pub(super) area: Rect,
+}
+
+struct ComposerWorkflowPreviewRender<'a> {
+    workflow_id: &'a str,
+    area: Rect,
+    scroll_x: usize,
+    scroll_y: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct ComposerTargetConfig {
+    pub(super) model: Option<String>,
+    pub(super) effort: Option<String>,
+    pub(super) model_presets: Vec<String>,
+}
+
+impl ComposerTargetConfig {
+    pub(super) fn harness_options(&self) -> HarnessOptions {
+        HarnessOptions {
+            model: normalized_optional_value(self.model.as_deref()),
+            effort: normalized_optional_value(self.effort.as_deref()),
+            codex_sandbox: None,
+            approval_policy: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ComposerConfig {
+    pub(super) mode: ComposerMode,
+    pub(super) workflow_id: String,
+    pub(super) interactive_harness: InteractiveHarness,
+    pub(super) interactive_preset: InteractivePreset,
+    pub(super) targets: BTreeMap<InteractiveHarness, ComposerTargetConfig>,
+    pub(super) role_overrides: BTreeMap<HarnessRole, HarnessProfile>,
+}
+
+impl Default for ComposerConfig {
+    fn default() -> Self {
+        Self {
+            mode: ComposerMode::Workflow,
+            workflow_id: DEFAULT_COMPOSER_WORKFLOW.to_owned(),
+            interactive_harness: InteractiveHarness::Codex,
+            interactive_preset: InteractivePreset::Default,
+            targets: BTreeMap::new(),
+            role_overrides: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ComposerImageAttachment {
+    pub(super) name: String,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) size_bytes: u64,
+    pub(super) png_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ComposerState {
+    pub(super) prompt: String,
+    pub(super) cursor: usize,
+    pub(super) selection: Option<ComposerTextSelection>,
+    pub(super) collapsed_pastes: Vec<CollapsedPasteBlock>,
+    pub(super) prompt_render_cache: Option<ComposerPromptRenderCache>,
+    pub(super) prompt_render_cache_generation: u64,
+    pub(super) image_attachments: Vec<ComposerImageAttachment>,
+    pub(super) focus: ComposerFocus,
+    pub(super) caret_epoch: Instant,
+    pub(super) mode: ComposerMode,
+    pub(super) workflow_id: String,
+    pub(super) interactive_harness: InteractiveHarness,
+    pub(super) interactive_preset: InteractivePreset,
+    pub(super) targets: BTreeMap<InteractiveHarness, ComposerTargetConfig>,
+    pub(super) role_overrides: BTreeMap<HarnessRole, HarnessProfile>,
+    pub(super) workflow_preview_scroll_x: usize,
+    pub(super) popover: Option<ComposerPopover>,
+    pub(super) slash_completion: Option<SlashCommandCompletion>,
+    pub(super) file_completion: Option<FileMentionCompletion>,
+    pub(super) prompt_history: Vec<String>,
+    pub(super) history_index: Option<usize>,
+    pub(super) history_draft: Option<String>,
+}
+
+impl ComposerState {
+    pub(super) fn from_config_with_history(
+        config: ComposerConfig,
+        prompt_history: Vec<String>,
+    ) -> Self {
+        Self {
+            prompt: String::new(),
+            cursor: 0,
+            selection: None,
+            collapsed_pastes: Vec::new(),
+            prompt_render_cache: None,
+            prompt_render_cache_generation: 0,
+            image_attachments: Vec::new(),
+            focus: ComposerFocus::Prompt,
+            caret_epoch: Instant::now(),
+            mode: config.mode,
+            workflow_id: config.workflow_id,
+            interactive_harness: config.interactive_harness,
+            interactive_preset: config.interactive_preset,
+            targets: config.targets,
+            role_overrides: config.role_overrides,
+            workflow_preview_scroll_x: 0,
+            popover: None,
+            slash_completion: None,
+            file_completion: None,
+            prompt_history: normalize_prompt_history(prompt_history),
+            history_index: None,
+            history_draft: None,
+        }
+    }
+
+    pub(super) fn config(&self) -> ComposerConfig {
+        ComposerConfig {
+            mode: self.mode,
+            workflow_id: self.workflow_id.clone(),
+            interactive_harness: self.interactive_harness,
+            interactive_preset: self.interactive_preset,
+            targets: self.targets.clone(),
+            role_overrides: self.role_overrides.clone(),
+        }
+    }
+
+    fn active_harness(&self) -> InteractiveHarness {
+        match self.mode {
+            ComposerMode::Workflow => InteractiveHarness::Codex,
+            ComposerMode::Interactive => self.interactive_harness,
+        }
+    }
+
+    pub(super) fn active_target_config(&self) -> ComposerTargetConfig {
+        self.targets
+            .get(&self.active_harness())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn active_target_config_mut(&mut self) -> &mut ComposerTargetConfig {
+        let harness = self.active_harness();
+        self.targets.entry(harness).or_default()
+    }
+
+    pub(super) fn reset_caret_blink(&mut self) {
+        self.caret_epoch = Instant::now();
+    }
+
+    pub(super) fn set_prompt(&mut self, prompt: String) {
+        self.prompt = prompt;
+        self.cursor = self.prompt.len();
+        self.clear_selection();
+        self.collapsed_pastes.clear();
+        self.clear_history_browse();
+        self.reset_caret_blink();
+    }
+
+    pub(super) fn clear_prompt(&mut self) {
+        self.prompt.clear();
+        self.cursor = 0;
+        self.clear_selection();
+        self.collapsed_pastes.clear();
+        self.file_completion = None;
+        self.clear_history_browse();
+    }
+
+    pub(super) fn clear_submitted_prompt_and_attachments(&mut self) {
+        self.clear_prompt();
+        self.image_attachments.clear();
+    }
+
+    fn insert_text_at_cursor(&mut self, text: &str) {
+        self.insert_text_at_cursor_with_collapsed_lines(text, None);
+    }
+
+    fn insert_collapsed_paste_at_cursor(&mut self, text: &str, line_count: usize) {
+        self.insert_text_at_cursor_with_collapsed_lines(text, Some(line_count));
+    }
+
+    fn insert_text_at_cursor_with_collapsed_lines(
+        &mut self,
+        text: &str,
+        collapsed_line_count: Option<usize>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some((start, end)) = self.expanded_selection_range() {
+            self.replace_text_range(start, end, text);
+            self.cursor = start + text.len();
+            self.clear_selection();
+            if let Some(line_count) = collapsed_line_count {
+                self.collapsed_pastes.push(CollapsedPasteBlock {
+                    start,
+                    end: start + text.len(),
+                    line_count,
+                });
+                self.sort_collapsed_pastes();
+            }
+            return;
+        }
+        self.clamp_cursor();
+        self.snap_cursor_after_collapsed_block();
+        self.detach_history_browse_for_edit();
+        let start = self.cursor;
+        self.shift_collapsed_pastes_for_insert(start, text.len());
+        self.prompt.insert_str(self.cursor, text);
+        self.cursor += text.len();
+        if let Some(line_count) = collapsed_line_count {
+            self.collapsed_pastes.push(CollapsedPasteBlock {
+                start,
+                end: start + text.len(),
+                line_count,
+            });
+            self.sort_collapsed_pastes();
+        }
+    }
+
+    fn insert_text_at(&mut self, index: usize, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let index = clamp_to_char_boundary(&self.prompt, index);
+        self.detach_history_browse_for_edit();
+        self.shift_collapsed_pastes_for_insert(index, text.len());
+        self.prompt.insert_str(index, text);
+    }
+
+    fn replace_text_range(&mut self, start: usize, end: usize, replacement: &str) {
+        let start = clamp_to_char_boundary(&self.prompt, start);
+        let end = clamp_to_char_boundary(&self.prompt, end).max(start);
+        self.detach_history_browse_for_edit();
+        self.prompt.replace_range(start..end, replacement);
+        self.shift_collapsed_pastes_for_replace(start, end, replacement.len());
+    }
+
+    fn replace_selection_with_text(&mut self, replacement: &str) -> bool {
+        let Some((start, end)) = self.expanded_selection_range() else {
+            self.clear_selection();
+            return false;
+        };
+        self.replace_text_range(start, end, replacement);
+        self.cursor = start + replacement.len();
+        self.clear_selection();
+        true
+    }
+
+    fn remove_selection(&mut self) -> bool {
+        self.replace_selection_with_text("")
+    }
+
+    fn remove_last_image_attachment(&mut self) -> bool {
+        self.image_attachments.pop().is_some()
+    }
+
+    fn clear_history_browse(&mut self) {
+        self.history_index = None;
+        self.history_draft = None;
+    }
+
+    fn detach_history_browse_for_edit(&mut self) {
+        if self.history_index.is_some() {
+            self.clear_history_browse();
+        }
+    }
+
+    fn clamp_cursor(&mut self) {
+        self.cursor = clamp_to_char_boundary(&self.prompt, self.cursor);
+    }
+
+    fn insert_char_at_cursor(&mut self, ch: char) {
+        if self.replace_selection_with_text(&ch.to_string()) {
+            return;
+        }
+        self.clamp_cursor();
+        self.snap_cursor_after_collapsed_block();
+        self.detach_history_browse_for_edit();
+        self.shift_collapsed_pastes_for_insert(self.cursor, ch.len_utf8());
+        self.prompt.insert(self.cursor, ch);
+        self.cursor += ch.len_utf8();
+    }
+
+    fn insert_newline_at_cursor(&mut self) {
+        self.insert_char_at_cursor('\n');
+    }
+
+    fn backspace_at_cursor(&mut self) -> bool {
+        if self.remove_selection() {
+            return true;
+        }
+        self.clamp_cursor();
+        if let Some(index) = self.collapsed_paste_for_backspace(self.cursor) {
+            return self.remove_collapsed_paste(index);
+        }
+        let Some(previous) = previous_char_boundary(&self.prompt, self.cursor) else {
+            return false;
+        };
+        self.replace_text_range(previous, self.cursor, "");
+        self.cursor = previous;
+        true
+    }
+
+    fn move_cursor_left(&mut self) {
+        if let Some((start, _)) = self.expanded_selection_range() {
+            self.cursor = start;
+            self.clear_selection();
+            return;
+        }
+        self.clamp_cursor();
+        if let Some(index) = self.collapsed_paste_for_left(self.cursor) {
+            self.cursor = self.collapsed_pastes[index].start;
+            return;
+        }
+        if let Some(previous) = previous_char_boundary(&self.prompt, self.cursor) {
+            self.cursor = previous;
+        }
+    }
+
+    fn move_cursor_right(&mut self) {
+        if let Some((_, end)) = self.expanded_selection_range() {
+            self.cursor = end;
+            self.clear_selection();
+            return;
+        }
+        self.clamp_cursor();
+        if let Some(index) = self.collapsed_paste_for_right(self.cursor) {
+            self.cursor = self.collapsed_pastes[index].end;
+            return;
+        }
+        if self.cursor < self.prompt.len()
+            && let Some(ch) = self.prompt[self.cursor..].chars().next()
+        {
+            self.cursor += ch.len_utf8();
+        }
+    }
+
+    fn move_cursor_home(&mut self) {
+        self.clear_selection();
+        self.cursor = 0;
+    }
+
+    fn move_cursor_end(&mut self) {
+        self.clear_selection();
+        self.cursor = self.prompt.len();
+    }
+
+    fn recall_previous_prompt(&mut self) -> bool {
+        if self.prompt_history.is_empty() {
+            return false;
+        }
+        let index = match self.history_index {
+            Some(index) => index.saturating_sub(1),
+            None => {
+                self.history_draft = Some(self.prompt.clone());
+                self.prompt_history.len() - 1
+            }
+        };
+        self.recall_prompt_history_index(index);
+        true
+    }
+
+    fn recall_next_prompt(&mut self) -> bool {
+        let Some(index) = self.history_index else {
+            return false;
+        };
+        if index + 1 < self.prompt_history.len() {
+            self.recall_prompt_history_index(index + 1);
+        } else {
+            self.prompt = self.history_draft.take().unwrap_or_default();
+            self.cursor = self.prompt.len();
+            self.history_index = None;
+        }
+        true
+    }
+
+    fn recall_prompt_history_index(&mut self, index: usize) {
+        let index = index.min(self.prompt_history.len().saturating_sub(1));
+        self.prompt = self.prompt_history[index].clone();
+        self.cursor = self.prompt.len();
+        self.clear_selection();
+        self.collapsed_pastes.clear();
+        self.history_index = Some(index);
+    }
+
+    fn record_prompt_history(&mut self) -> bool {
+        if self.prompt.trim().is_empty() {
+            return false;
+        }
+        let prompt = self.prompt.clone();
+        let before = self.prompt_history.clone();
+        self.prompt_history.retain(|entry| entry != &prompt);
+        self.prompt_history.push(prompt);
+        trim_prompt_history(&mut self.prompt_history);
+        self.clear_history_browse();
+        self.prompt_history != before
+    }
+
+    fn shift_collapsed_pastes_for_insert(&mut self, index: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        for block in &mut self.collapsed_pastes {
+            if block.start >= index {
+                block.start += len;
+                block.end += len;
+            }
+        }
+    }
+
+    fn shift_collapsed_pastes_for_replace(&mut self, start: usize, end: usize, new_len: usize) {
+        let old_len = end.saturating_sub(start);
+        if old_len == 0 {
+            self.shift_collapsed_pastes_for_insert(start, new_len);
+            return;
+        }
+        let delta = new_len as isize - old_len as isize;
+        self.collapsed_pastes.retain_mut(|block| {
+            if block.end <= start {
+                true
+            } else if block.start >= end {
+                block.start = block.start.saturating_add_signed(delta);
+                block.end = block.end.saturating_add_signed(delta);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn remove_collapsed_paste(&mut self, index: usize) -> bool {
+        let Some(block) = self.collapsed_pastes.get(index).cloned() else {
+            return false;
+        };
+        self.detach_history_browse_for_edit();
+        self.prompt.drain(block.start..block.end);
+        self.cursor = block.start;
+        self.collapsed_pastes.remove(index);
+        let removed_len = block.end.saturating_sub(block.start);
+        for later in &mut self.collapsed_pastes {
+            if later.start >= block.end {
+                later.start = later.start.saturating_sub(removed_len);
+                later.end = later.end.saturating_sub(removed_len);
+            }
+        }
+        true
+    }
+
+    fn collapsed_paste_for_left(&self, cursor: usize) -> Option<usize> {
+        self.collapsed_pastes
+            .iter()
+            .position(|block| cursor > block.start && cursor <= block.end)
+    }
+
+    fn collapsed_paste_for_right(&self, cursor: usize) -> Option<usize> {
+        self.collapsed_pastes
+            .iter()
+            .position(|block| cursor >= block.start && cursor < block.end)
+    }
+
+    fn collapsed_paste_for_backspace(&self, cursor: usize) -> Option<usize> {
+        self.collapsed_pastes
+            .iter()
+            .position(|block| cursor > block.start && cursor <= block.end)
+    }
+
+    fn snap_cursor_after_collapsed_block(&mut self) {
+        if let Some(block) = self
+            .collapsed_pastes
+            .iter()
+            .find(|block| self.cursor > block.start && self.cursor < block.end)
+        {
+            self.cursor = block.end;
+        }
+    }
+
+    fn sort_collapsed_pastes(&mut self) {
+        self.collapsed_pastes
+            .sort_by_key(|block| (block.start, block.end));
+    }
+
+    pub(super) fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    fn clear_selection_if_collapsed(&mut self) {
+        if self.selection.as_ref().is_some_and(|selection| {
+            !selection.dragging && !selection.has_selection_in(&self.prompt)
+        }) {
+            self.selection = None;
+        }
+    }
+
+    fn select_range(&mut self, start: usize, end: usize) {
+        let start = clamp_to_char_boundary(&self.prompt, start);
+        let end = clamp_to_char_boundary(&self.prompt, end);
+        if start == end {
+            self.clear_selection();
+            self.cursor = end;
+            return;
+        }
+        self.selection = Some(ComposerTextSelection {
+            anchor: start,
+            focus: end,
+            dragging: false,
+        });
+        self.cursor = end;
+    }
+
+    fn select_all(&mut self) -> bool {
+        if self.prompt.is_empty() {
+            self.clear_selection();
+            self.cursor = 0;
+            return false;
+        }
+        self.selection = Some(ComposerTextSelection {
+            anchor: 0,
+            focus: self.prompt.len(),
+            dragging: false,
+        });
+        self.cursor = self.prompt.len();
+        true
+    }
+
+    fn begin_selection_drag(&mut self, anchor: usize) {
+        let anchor = clamp_to_char_boundary(&self.prompt, anchor);
+        self.selection = Some(ComposerTextSelection {
+            anchor,
+            focus: anchor,
+            dragging: true,
+        });
+        self.cursor = anchor;
+    }
+
+    fn update_selection_focus(&mut self, focus: usize) -> bool {
+        let focus = clamp_to_char_boundary(&self.prompt, focus);
+        let Some(selection) = &mut self.selection else {
+            return false;
+        };
+        selection.focus = focus;
+        self.cursor = focus;
+        true
+    }
+
+    pub(super) fn finish_selection_drag(&mut self) {
+        if let Some(selection) = &mut self.selection {
+            selection.dragging = false;
+        }
+        self.clear_selection_if_collapsed();
+    }
+
+    fn selection_range(&self) -> Option<(usize, usize)> {
+        self.selection
+            .as_ref()
+            .and_then(|selection| selection.range_in(&self.prompt))
+    }
+
+    fn expanded_selection_range(&self) -> Option<(usize, usize)> {
+        let (mut start, mut end) = self.selection_range()?;
+        for block in composer_valid_collapsed_pastes(self) {
+            if start < block.end && end > block.start {
+                start = start.min(block.start);
+                end = end.max(block.end);
+            }
+        }
+        (start < end).then_some((start, end))
+    }
+
+    fn selected_text(&self) -> Option<&str> {
+        let (start, end) = self.expanded_selection_range()?;
+        self.prompt.get(start..end)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ComposerTextSelection {
+    pub(super) anchor: usize,
+    pub(super) focus: usize,
+    pub(super) dragging: bool,
+}
+
+impl ComposerTextSelection {
+    fn range_in(self, prompt: &str) -> Option<(usize, usize)> {
+        let anchor = clamp_to_char_boundary(prompt, self.anchor);
+        let focus = clamp_to_char_boundary(prompt, self.focus);
+        let (start, end) = if anchor <= focus {
+            (anchor, focus)
+        } else {
+            (focus, anchor)
+        };
+        (start < end).then_some((start, end))
+    }
+
+    fn has_selection_in(self, prompt: &str) -> bool {
+        self.range_in(prompt).is_some()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CollapsedPasteBlock {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) line_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum ComposerPopover {
+    Mode {
+        selected: usize,
+    },
+    Target {
+        selected: usize,
+    },
+    Preset {
+        selected: usize,
+    },
+    Model {
+        value: String,
+        selected_preset: Option<usize>,
+    },
+    Effort {
+        value: String,
+        selected_entry: Option<usize>,
+    },
+    WorkflowHarness {
+        step_id: String,
+        selected: usize,
+    },
+    WorkflowModel {
+        step_id: String,
+        value: String,
+        selected_entry: Option<usize>,
+    },
+    WorkflowEffort {
+        step_id: String,
+        value: String,
+        selected_entry: Option<usize>,
+    },
+    WorkflowApproval {
+        step_id: String,
+        selected: usize,
+    },
+    WorkflowTitleMenu {
+        step_id: String,
+        selected: usize,
+    },
+    WorkflowSkill {
+        step_id: String,
+        selected: usize,
+    },
+    WorkflowCommand {
+        step_id: String,
+        command_index: usize,
+        value: String,
+    },
+    WorkflowAddCommand {
+        step_id: String,
+        value: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ComposerWorkflowTitleMenuEntry {
+    label: String,
+    action: ComposerWorkflowTitleMenuAction,
+    trailing_action: Option<ComposerWorkflowTitleMenuAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ComposerWorkflowTitleMenuAction {
+    EditHarness,
+    EditModel,
+    EditEffort,
+    EditApproval,
+    EditSkill,
+    ResetSkill,
+    EditCommand(usize),
+    RemoveCommand(usize),
+    AddCommand,
+    ToggleDeliveryBranching,
+    ToggleDeliveryPush,
+    ToggleDeliveryPullRequest,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct InteractiveLaunchOptions {
+    pub(super) prompt: String,
+    pub(super) skill: Option<String>,
+    pub(super) preset: InteractivePreset,
+    pub(super) harness_options: HarnessOptions,
+    pub(super) image_attachments: Vec<HarnessImageAttachment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct InteractiveCommandLaunch {
+    pub(super) args: Vec<String>,
+    pub(super) initial_input: Option<String>,
+    pub(super) transcript_header_command: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ForEachSource {
+    Literal,
+    Prompt { prompt: String },
+}
+
+impl ForEachSource {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Literal => "literal",
+            Self::Prompt { .. } => "from_prompt",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ForEachResolvedBatch {
+    pub(super) batch_id: Uuid,
+    pub(super) workflow_id: String,
+    pub(super) target: Utf8PathBuf,
+    pub(super) options: TaskOptions,
+    pub(super) source: ForEachSource,
+    pub(super) items: Vec<String>,
+    pub(super) prompt_template: String,
+    pub(super) serial: bool,
+    pub(super) max_items: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ForEachExtractorRequest {
+    pub(super) batch_id: Uuid,
+    pub(super) workflow_id: String,
+    pub(super) target: Utf8PathBuf,
+    pub(super) options: TaskOptions,
+    pub(super) source_prompt: String,
+    pub(super) prompt_template: String,
+    pub(super) serial: bool,
+    pub(super) max_items: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct AuditCodebaseExtractorRequest {
+    pub(super) target: Utf8PathBuf,
+    pub(super) options: TaskOptions,
+    pub(super) focus: String,
+    pub(super) deep: bool,
+    pub(super) max_modules: usize,
+    pub(super) yes: bool,
+    #[serde(default)]
+    pub(super) findings_action: AuditFindingsAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) min_severity: Option<AuditSeverity>,
+    pub(super) selected_workflow_id: String,
+    pub(super) selected_workflow_options: TaskOptions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AuditCodebaseModuleReview {
+    pub(super) name: String,
+    pub(super) description: String,
+    pub(super) paths: Vec<String>,
+    pub(super) rationale: String,
+    pub(super) module_index: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AuditCategory {
+    pub(super) slug: &'static str,
+    pub(super) title: &'static str,
+    pub(super) prompt_focus: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AuditCodebaseBatch {
+    pub(super) extractor_task_id: Uuid,
+    pub(super) request: AuditCodebaseExtractorRequest,
+    pub(super) modules: Vec<AuditCodebaseModuleReview>,
+    pub(super) categories: Vec<AuditCategory>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuditCodebaseTaskKind {
+    Inventory,
+    PromptRefinement,
+    Audit,
+}
+
+#[derive(Debug, Clone)]
+struct AuditCodebaseTaskRef {
+    task_id: Uuid,
+    title: String,
+    task_dir: Utf8PathBuf,
+    kind: AuditCodebaseTaskKind,
+}
+
+impl TuiLaunchManifest {
+    pub(super) fn with_audit_codebase_request(
+        mut self,
+        request: AuditCodebaseExtractorRequest,
+    ) -> Self {
+        self.audit_codebase =
+            Some(serde_json::to_value(request).expect("audit codebase request serializes"));
+        self
+    }
+
+    pub(super) fn audit_codebase_request(&self) -> Option<AuditCodebaseExtractorRequest> {
+        self.audit_codebase
+            .as_ref()
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+    }
+}
+
+pub(super) fn audit_codebase_request_for_workflow(
+    workflow_id: &str,
+    manifest: &TuiLaunchManifest,
+) -> Option<AuditCodebaseExtractorRequest> {
+    (workflow_id == AUDIT_CODEBASE_MODULES_WORKFLOW_ID)
+        .then(|| manifest.audit_codebase_request())
+        .flatten()
+}
+
+impl TuiApp {
+    pub(super) fn composer_visible(&self) -> bool {
+        self.global_composer_visible() || self.focused_codex_session_embeds_composer()
+    }
+
+    pub(super) fn global_composer_visible(&self) -> bool {
+        !self.focused_interactive_hides_global_composer()
+            && !self.focused_codex_session_embeds_composer()
+    }
+
+    pub(super) fn focused_codex_session_embeds_composer(&self) -> bool {
+        matches!(self.focus_pane, FocusPane::Main | FocusPane::Composer)
+            && matches!(
+                self.active_pane_tab().map(|tab| &tab.kind),
+                Some(MainTabKind::CodexSession(_))
+            )
+    }
+
+    fn focused_interactive_hides_global_composer(&self) -> bool {
+        self.focus_pane == FocusPane::Main
+            && matches!(
+                self.active_pane_tab().map(|tab| &tab.kind),
+                Some(MainTabKind::Interactive(_))
+            )
+    }
+
+    pub(super) fn clear_composer_layout_hits(&mut self) {
+        self.layout.composer = None;
+        self.layout.composer_control_hits.clear();
+        self.layout.codex_composer_control_hits.clear();
+        self.layout.composer_dialog_notice_hit = None;
+        self.layout.composer_workflow_field_hits.clear();
+        self.layout.composer_workflow_title_hits.clear();
+        self.layout.composer_workflow_preview_area = None;
+    }
+
+    pub(super) fn render_composer(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        self.render_composer_with_prompt_right_gutter(frame, area, 0);
+    }
+
+    pub(super) fn render_composer_with_prompt_right_gutter(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        prompt_right_gutter: u16,
+    ) {
+        self.layout.composer = Some(area);
+        self.layout.composer_control_hits.clear();
+        self.layout.codex_composer_control_hits.clear();
+        self.layout.composer_dialog_notice_hit = None;
+        self.layout.composer_workflow_field_hits.clear();
+        self.layout.composer_workflow_title_hits.clear();
+        self.layout.composer_workflow_preview_area = None;
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+
+        let header_area = Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: COMPOSER_HEADER_ROWS.min(area.height),
+        };
+        if header_area.height > 0 {
+            let header_line = self.composer_header_line(header_area, header_area.y);
+            frame.render_widget(Paragraph::new(header_line), header_area);
+        }
+
+        if self.composer.mode == ComposerMode::Workflow
+            && let Some(preview_area) = self.composer_workflow_preview_area(area)
+        {
+            self.render_composer_workflow_preview(frame, preview_area);
+        }
+
+        let prompt_area = self.composer_prompt_area(area);
+        self.render_composer_prompt(frame, prompt_area, prompt_right_gutter);
+    }
+
+    pub(super) fn composer_prompt_area(&self, area: Rect) -> Rect {
+        let offset = match self.composer.mode {
+            ComposerMode::Workflow => COMPOSER_HEADER_ROWS + COMPOSER_WORKFLOW_PREVIEW_ROWS,
+            ComposerMode::Interactive => COMPOSER_HEADER_ROWS,
+        };
+        if area.height <= offset {
+            return Rect {
+                x: area.x,
+                y: area.y.saturating_add(area.height),
+                width: area.width,
+                height: 0,
+            };
+        }
+        Rect {
+            x: area.x,
+            y: area.y.saturating_add(offset),
+            width: area.width,
+            height: area.height.saturating_sub(offset),
+        }
+    }
+
+    fn composer_workflow_preview_area(&self, area: Rect) -> Option<Rect> {
+        if self.composer.mode != ComposerMode::Workflow || area.height <= COMPOSER_HEADER_ROWS {
+            return None;
+        }
+        Some(Rect {
+            x: area.x,
+            y: area.y.saturating_add(COMPOSER_HEADER_ROWS),
+            width: area.width,
+            height: COMPOSER_WORKFLOW_PREVIEW_ROWS
+                .min(area.height.saturating_sub(COMPOSER_HEADER_ROWS)),
+        })
+    }
+
+    fn render_composer_prompt(
+        &mut self,
+        frame: &mut Frame<'_>,
+        prompt_area: Rect,
+        prompt_right_gutter: u16,
+    ) {
+        if prompt_area.width == 0 || prompt_area.height == 0 {
+            return;
+        }
+        let prompt_height = prompt_area.height;
+        let prompt_row_count = usize::from(prompt_height);
+        frame.render_widget(
+            Paragraph::new("").style(Style::default().bg(self.palette.composer_bg)),
+            prompt_area,
+        );
+
+        let prompt_style = if self.composer.prompt.is_empty() {
+            self.palette.composer_hint_style()
+        } else if self.focus_pane == FocusPane::Composer
+            && self.composer.focus == ComposerFocus::Prompt
+        {
+            self.palette.composer_style()
+        } else {
+            Style::default()
+                .fg(self.palette.muted)
+                .bg(self.palette.composer_bg)
+        };
+        let prompt_text_width = prompt_area
+            .width
+            .saturating_sub(prompt_right_gutter.min(prompt_area.width));
+        let prompt_width =
+            usize::from(prompt_text_width).saturating_sub(COMPOSER_PROMPT_PREFIX_WIDTH);
+        let raw_cursor = self.composer_render_cursor();
+        let prompt_render = self.composer_prompt_render_data(prompt_width);
+        let display_cursor = prompt_render
+            .display_model
+            .display_cursor_for_raw(&self.composer.prompt, raw_cursor);
+        let selection_ranges = self
+            .composer
+            .expanded_selection_range()
+            .map(|(start, end)| {
+                prompt_render
+                    .display_model
+                    .display_ranges_for_raw_range(start, end)
+            })
+            .unwrap_or_default();
+        let prompt_styles = ComposerPromptStyles::new(prompt_style, self.palette);
+        let prompt_viewport = composer_prompt_viewport_from_visual_rows(
+            &prompt_render.display_model.text,
+            &prompt_render.visual_rows,
+            display_cursor,
+            prompt_row_count,
+            true,
+        );
+        let show_caret = self.terminal_focused
+            && self.focus_pane == FocusPane::Composer
+            && self.composer.focus == ComposerFocus::Prompt
+            && self.composer.popover.is_none()
+            && composer_caret_visible(self.composer.caret_epoch, Instant::now());
+        for row_index in 0..usize::from(prompt_height) {
+            if row_index < prompt_viewport.marker_row || row_index > prompt_viewport.end_row {
+                continue;
+            }
+
+            let mut spans = if row_index == prompt_viewport.marker_row {
+                vec![
+                    Span::styled(" ", Style::default().bg(self.palette.composer_bg)),
+                    Span::styled("> ", self.palette.composer_accent_style()),
+                ]
+            } else {
+                vec![Span::styled(
+                    "   ",
+                    Style::default().bg(self.palette.composer_bg),
+                )]
+            };
+            if row_index == prompt_viewport.cursor_row && self.composer.prompt.is_empty() {
+                spans.push(Span::styled(" ", self.palette.composer_style()));
+            }
+            if let Some((start, end)) = prompt_viewport.row_ranges.get(row_index).copied().flatten()
+                && start < end
+            {
+                spans.extend(composer_prompt_spans(
+                    &prompt_render.display_model.text,
+                    start,
+                    end,
+                    prompt_styles,
+                    ComposerPromptSpanRanges {
+                        selection: &selection_ranges,
+                        marker: &prompt_render.display_model.marker_ranges,
+                        mention: &prompt_render.mention_ranges,
+                        syntax: &prompt_render.syntax_ranges,
+                    },
+                ));
+            } else if let Some(prompt_text) = prompt_viewport.rows.get(row_index) {
+                spans.push(Span::styled(prompt_text.clone(), prompt_style));
+            }
+            frame.render_widget(
+                Paragraph::new(Line::from(spans))
+                    .style(Style::default().bg(self.palette.composer_bg)),
+                Rect {
+                    x: prompt_area.x,
+                    y: prompt_area.y.saturating_add(row_index as u16),
+                    width: prompt_text_width,
+                    height: 1,
+                },
+            );
+        }
+        if show_caret && prompt_viewport.cursor_row < prompt_row_count {
+            let x = prompt_area
+                .x
+                .saturating_add(COMPOSER_PROMPT_PREFIX_WIDTH as u16)
+                .saturating_add(prompt_viewport.cursor_col as u16)
+                .min(
+                    prompt_area
+                        .x
+                        .saturating_add(prompt_text_width.saturating_sub(1)),
+                );
+            let y = prompt_area
+                .y
+                .saturating_add(prompt_viewport.cursor_row as u16);
+            self.set_cursor_target(Some(Position::new(x, y)));
+        }
+    }
+
+    fn composer_prompt_render_data(&mut self, prompt_width: usize) -> ComposerPromptRenderData {
+        let workflow_ids = self
+            .workflows
+            .iter()
+            .map(|workflow| workflow.id.clone())
+            .collect::<Vec<_>>();
+        let skill_names = self.cached_skill_names.clone();
+        if let Some(cache) = self.composer.prompt_render_cache.as_ref()
+            && cache.matches(
+                &self.composer.prompt,
+                &self.composer.collapsed_pastes,
+                prompt_width,
+                &workflow_ids,
+                &skill_names,
+            )
+        {
+            return cache.data.clone();
+        }
+
+        let display_model = composer_prompt_display_model(&self.composer);
+        let visual_rows =
+            prompt_visual_rows_for_viewport(&display_model.text, prompt_width, Some(COMPOSER_HINT));
+        let mention_ranges = prompt_file_mention_ranges(&display_model.text);
+        let syntax_ranges =
+            composer_prompt_syntax_ranges(&display_model.text, &self.workflows, &skill_names);
+        let data = ComposerPromptRenderData {
+            display_model,
+            visual_rows,
+            mention_ranges,
+            syntax_ranges,
+        };
+        self.composer.prompt_render_cache_generation = self
+            .composer
+            .prompt_render_cache_generation
+            .saturating_add(1);
+        self.composer.prompt_render_cache = Some(ComposerPromptRenderCache {
+            key: ComposerPromptRenderCacheKey {
+                prompt: self.composer.prompt.clone(),
+                collapsed_pastes: self.composer.collapsed_pastes.clone(),
+                prompt_width,
+                workflow_ids,
+                skill_names,
+            },
+            data: data.clone(),
+            #[cfg(test)]
+            generation: self.composer.prompt_render_cache_generation,
+        });
+        data
+    }
+
+    fn composer_render_cursor(&self) -> usize {
+        if self.focus_pane == FocusPane::Composer && self.composer.focus == ComposerFocus::Prompt {
+            clamp_to_char_boundary(&self.composer.prompt, self.composer.cursor)
+        } else {
+            self.composer.prompt.len()
+        }
+    }
+
+    fn composer_header_line(&mut self, area: Rect, y: u16) -> Line<'static> {
+        let mut spans = Vec::new();
+        let mut x = area.x;
+        push_raw(&mut spans, &mut x, " ");
+        self.push_composer_control(
+            &mut spans,
+            &mut x,
+            y,
+            ComposerChip::Mode,
+            self.composer.mode.label().to_owned(),
+        );
+        push_raw(&mut spans, &mut x, ": ");
+        match self.composer.mode {
+            ComposerMode::Workflow => {
+                self.push_composer_control(
+                    &mut spans,
+                    &mut x,
+                    y,
+                    ComposerChip::Target,
+                    self.composer.workflow_id.clone(),
+                );
+            }
+            ComposerMode::Interactive => {
+                let target_config = self.effective_composer_target_config(
+                    self.composer.interactive_harness,
+                    self.composer.interactive_preset,
+                );
+                self.push_composer_control(
+                    &mut spans,
+                    &mut x,
+                    y,
+                    ComposerChip::Target,
+                    self.composer.interactive_harness.label().to_owned(),
+                );
+                self.push_composer_header_separator(&mut spans, &mut x);
+                self.push_composer_control(
+                    &mut spans,
+                    &mut x,
+                    y,
+                    ComposerChip::Preset,
+                    self.composer.interactive_preset.label().to_owned(),
+                );
+                self.push_composer_header_separator(&mut spans, &mut x);
+                self.push_composer_control(
+                    &mut spans,
+                    &mut x,
+                    y,
+                    ComposerChip::Model,
+                    self.composer_model_chip_label(&target_config),
+                );
+                self.push_composer_header_separator(&mut spans, &mut x);
+                self.push_composer_control(
+                    &mut spans,
+                    &mut x,
+                    y,
+                    ComposerChip::Effort,
+                    target_config.effort.unwrap_or_default(),
+                );
+            }
+        }
+        self.push_composer_image_chips(&mut spans, &mut x);
+
+        let notice_spans = self.composer_dialog_notice_spans();
+        let mut notice_spans = notice_spans
+            .map(|spans| truncate_spans_to_width(spans, area.width))
+            .filter(|spans| !spans.is_empty());
+        let notice_width = notice_spans
+            .as_ref()
+            .map(|spans| spans_width(spans))
+            .unwrap_or(0);
+        let left_max_width = if notice_width > 0 {
+            area.width.saturating_sub(notice_width.saturating_add(1))
+        } else {
+            area.width
+        };
+        let mut spans = truncate_spans_to_width(spans, left_max_width);
+        let left_width = spans_width(&spans);
+        self.layout
+            .composer_control_hits
+            .retain(|hit| hit.y != y || hit.x_end < area.x.saturating_add(left_width));
+        if let Some(notice) = notice_spans.take() {
+            let gap = area
+                .width
+                .saturating_sub(left_width.saturating_add(notice_width));
+            if gap > 0 {
+                spans.push(Span::raw(" ".repeat(usize::from(gap))));
+            }
+            let notice_x = area
+                .x
+                .saturating_add(area.width.saturating_sub(notice_width));
+            self.layout.composer_dialog_notice_hit = Some(Rect {
+                x: notice_x,
+                y,
+                width: notice_width,
+                height: 1,
+            });
+            spans.extend(notice);
+        }
+        Line::from(spans)
+    }
+
+    fn composer_dialog_notice_spans(&self) -> Option<Vec<Span<'static>>> {
+        let notice = self.modal_dialog_notice()?;
+        let icon = format!("[{}]", warning_icon(self.icon_mode));
+        let notice_visible = composer_caret_visible(self.composer.caret_epoch, Instant::now());
+        let icon_text = if notice_visible {
+            icon
+        } else {
+            " ".repeat(display_width(&icon))
+        };
+        let label_color = if notice_visible {
+            self.palette.warning
+        } else {
+            self.palette.muted
+        };
+        Some(vec![
+            Span::styled(
+                icon_text,
+                Style::default()
+                    .fg(self.palette.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" ", self.palette.composer_style()),
+            Span::styled(notice.label(), Style::default().fg(label_color)),
+        ])
+    }
+
+    fn push_composer_header_separator(&self, spans: &mut Vec<Span<'static>>, x: &mut u16) {
+        push_styled(spans, x, " / ", self.palette.muted_style());
+    }
+
+    fn push_composer_image_chips(&self, spans: &mut Vec<Span<'static>>, x: &mut u16) {
+        let count = self.composer.image_attachments.len();
+        if count == 0 {
+            return;
+        }
+        for (index, attachment) in self.composer.image_attachments.iter().enumerate() {
+            let label = format!(
+                " [{} {}/{} {} {} {}]",
+                image_icon(self.icon_mode),
+                index + 1,
+                count,
+                attachment.name,
+                image_dimensions_label(attachment),
+                format_attachment_bytes(attachment.size_bytes)
+            );
+            let width = display_width(&label).min(usize::from(u16::MAX)) as u16;
+            spans.push(Span::styled(
+                label,
+                Style::default()
+                    .fg(self.palette.accent)
+                    .bg(self.palette.composer_bg),
+            ));
+            *x = x.saturating_add(width);
+        }
+    }
+
+    fn push_composer_control(
+        &mut self,
+        spans: &mut Vec<Span<'static>>,
+        x: &mut u16,
+        y: u16,
+        chip: ComposerChip,
+        label: String,
+    ) {
+        let width = display_width(&label).min(usize::from(u16::MAX)) as u16;
+        let focus = self.focus_pane == FocusPane::Composer
+            && self.composer.focus == composer_focus_for_chip(chip);
+        let style = composer_chip_style(chip, focus, self.palette);
+        spans.push(Span::styled(label, style));
+        self.layout.composer_control_hits.push(ComposerControlHit {
+            control: chip,
+            x_start: *x,
+            x_end: x.saturating_add(width).saturating_sub(1),
+            y,
+        });
+        *x = x.saturating_add(width);
+    }
+
+    fn composer_model_chip_label(&self, target_config: &ComposerTargetConfig) -> String {
+        target_config.model.clone().unwrap_or_default()
+    }
+
+    fn render_composer_workflow_preview(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        self.layout.composer_workflow_preview_area = Some(area);
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let workflow_id = self.composer.workflow_id.clone();
+        let graph = match self.workflow_graph_for_id(&workflow_id) {
+            Ok(graph) => graph,
+            Err(error) => {
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        format!(" workflow preview unavailable: {error:#}"),
+                        self.palette.muted_style(),
+                    ))),
+                    area,
+                );
+                return;
+            }
+        };
+        let composer_layout =
+            self.composer_workflow_graph_layout_for_preview(&workflow_id, &graph, area.width);
+        let content_width = composer_workflow_preview_content_width(&graph, &composer_layout);
+        let max_scroll = content_width.saturating_sub(usize::from(area.width));
+        if max_scroll == 0 {
+            self.composer.workflow_preview_scroll_x = 0;
+        } else {
+            self.composer.workflow_preview_scroll_x =
+                self.composer.workflow_preview_scroll_x.min(max_scroll);
+        }
+        let scroll_x = self.composer.workflow_preview_scroll_x;
+        let preview = ComposerWorkflowPreviewRender {
+            workflow_id: &workflow_id,
+            area,
+            scroll_x,
+            scroll_y: composer_workflow_preview_scroll_y(&composer_layout.layout),
+        };
+        self.push_composer_workflow_mermaid_hits(&preview, &graph, &composer_layout);
+        frame.render_widget(
+            Paragraph::new(composer_layout.layout.lines.clone())
+                .scroll((0, scroll_x.min(u16::MAX as usize) as u16)),
+            area,
+        );
+        self.render_composer_workflow_checkbox_markers(frame, &preview, &composer_layout);
+        self.render_composer_workflow_final_automation_icon(
+            frame,
+            &preview,
+            &graph,
+            &composer_layout,
+        );
+    }
+
+    fn composer_workflow_graph_layout_for_preview(
+        &self,
+        workflow_id: &str,
+        graph: &WorkflowGraph,
+        area_width: u16,
+    ) -> ComposerWorkflowGraphLayout {
+        let mut fallback = None;
+        let area_width = usize::from(area_width);
+        for density in ComposerWorkflowLabelDensity::FIT_ORDER {
+            let layout =
+                self.composer_workflow_graph_layout_with_density(workflow_id, graph, density);
+            if composer_workflow_preview_content_width(graph, &layout) <= area_width {
+                return layout;
+            }
+            fallback = Some(layout);
+        }
+        fallback.unwrap_or_else(|| self.composer_workflow_graph_layout(workflow_id, graph))
+    }
+
+    fn push_composer_workflow_mermaid_hits(
+        &mut self,
+        preview: &ComposerWorkflowPreviewRender<'_>,
+        graph: &WorkflowGraph,
+        composer_layout: &ComposerWorkflowGraphLayout,
+    ) {
+        for node_layout in &composer_layout.layout.nodes {
+            let Some(node) = composer_layout.nodes.get(node_layout.step_index) else {
+                continue;
+            };
+            let Some(node_y) = node_layout.y.checked_sub(preview.scroll_y) else {
+                continue;
+            };
+            let marker_x = composer_workflow_marker_slot_x(node_layout, node);
+            let title_y = node_y.saturating_add(1);
+            self.push_visible_workflow_field_hit(
+                preview,
+                &node.step_id,
+                ComposerWorkflowField::Bypass,
+                marker_x,
+                marker_x.saturating_add(node.marker_width).saturating_sub(1),
+                title_y,
+            );
+            if let Some((title_start, title_end)) = composer_workflow_title_text_range(&node.title)
+            {
+                let title_x = workflow_graph_node_label_x(node_layout, display_width(&node.title));
+                self.push_visible_workflow_title_hit(
+                    preview,
+                    &node.step_id,
+                    title_x.saturating_add(title_start),
+                    title_x.saturating_add(title_end).saturating_sub(1),
+                    title_y,
+                );
+            }
+
+            let detail_x = workflow_graph_node_label_x(node_layout, display_width(&node.detail));
+            let detail_y = node_y.saturating_add(2);
+            for segment in &node.detail_segments {
+                let field = match segment.field {
+                    ComposerWorkflowDetailField::Harness => ComposerWorkflowField::Harness,
+                    ComposerWorkflowDetailField::Model => ComposerWorkflowField::Model,
+                    ComposerWorkflowDetailField::Effort => ComposerWorkflowField::Effort,
+                };
+                self.push_visible_workflow_field_hit(
+                    preview,
+                    &node.step_id,
+                    field,
+                    detail_x.saturating_add(segment.start),
+                    detail_x.saturating_add(segment.end).saturating_sub(1),
+                    detail_y,
+                );
+            }
+        }
+        self.push_composer_workflow_connector_automation_hits(preview, composer_layout);
+        self.push_composer_workflow_final_automation_hit(preview, graph, composer_layout);
+    }
+
+    fn push_composer_workflow_connector_automation_hits(
+        &mut self,
+        preview: &ComposerWorkflowPreviewRender<'_>,
+        composer_layout: &ComposerWorkflowGraphLayout,
+    ) {
+        let mut used_candidates = BTreeSet::new();
+        for edge in &composer_layout.layout.edges {
+            let Some(source_node) = composer_layout.nodes.get(edge.from) else {
+                continue;
+            };
+            let candidates = composer_workflow_connector_label_candidates(
+                &composer_layout.layout.lines,
+                &composer_layout.layout.nodes,
+                &source_node.connector_label,
+            );
+            let Some(candidate) = candidates
+                .iter()
+                .filter(|candidate| {
+                    !used_candidates.contains(&(
+                        candidate.y,
+                        candidate.x_start,
+                        candidate.x_end_exclusive,
+                    ))
+                })
+                .min_by_key(|candidate| {
+                    composer_workflow_connector_label_distance(
+                        candidate,
+                        edge,
+                        &composer_layout.layout.nodes,
+                    )
+                })
+            else {
+                continue;
+            };
+            used_candidates.insert((candidate.y, candidate.x_start, candidate.x_end_exclusive));
+            let Some(row_index) = candidate.y.checked_sub(preview.scroll_y) else {
+                continue;
+            };
+            self.push_visible_workflow_field_hit(
+                preview,
+                &source_node.step_id,
+                ComposerWorkflowField::Automation,
+                candidate.x_start,
+                candidate.x_end_exclusive.saturating_sub(1),
+                row_index,
+            );
+        }
+    }
+
+    fn push_composer_workflow_final_automation_hit(
+        &mut self,
+        preview: &ComposerWorkflowPreviewRender<'_>,
+        graph: &WorkflowGraph,
+        composer_layout: &ComposerWorkflowGraphLayout,
+    ) {
+        let Some(icon) = composer_workflow_final_automation_icon(graph, composer_layout) else {
+            return;
+        };
+        let Some(row_index) = icon.y.checked_sub(preview.scroll_y) else {
+            return;
+        };
+        self.push_visible_workflow_field_hit(
+            preview,
+            &icon.step_id,
+            ComposerWorkflowField::Automation,
+            icon.x,
+            icon.x.saturating_add(icon.width).saturating_sub(1),
+            row_index,
+        );
+    }
+
+    fn render_composer_workflow_checkbox_markers(
+        &self,
+        frame: &mut Frame<'_>,
+        preview: &ComposerWorkflowPreviewRender<'_>,
+        composer_layout: &ComposerWorkflowGraphLayout,
+    ) {
+        for node_layout in &composer_layout.layout.nodes {
+            let Some(node) = composer_layout.nodes.get(node_layout.step_index) else {
+                continue;
+            };
+            let Some(node_y) = node_layout.y.checked_sub(preview.scroll_y) else {
+                continue;
+            };
+            let row_index = node_y.saturating_add(1);
+            if row_index >= usize::from(preview.area.height) {
+                continue;
+            }
+
+            let marker_start = composer_workflow_marker_slot_x(node_layout, node);
+            let marker_end = marker_start.saturating_add(node.marker_width);
+            let visible_start = marker_start.max(preview.scroll_x);
+            let visible_end = marker_end.min(
+                preview
+                    .scroll_x
+                    .saturating_add(usize::from(preview.area.width)),
+            );
+            if visible_start >= visible_end {
+                continue;
+            }
+
+            let marker_text = display_width_range(
+                &node.marker_text,
+                visible_start.saturating_sub(marker_start),
+                visible_end.saturating_sub(marker_start),
+            );
+            if marker_text.is_empty() {
+                continue;
+            }
+            let marker_area = Rect {
+                x: preview
+                    .area
+                    .x
+                    .saturating_add(visible_start.saturating_sub(preview.scroll_x) as u16),
+                y: preview.area.y.saturating_add(row_index as u16),
+                width: visible_end.saturating_sub(visible_start) as u16,
+                height: 1,
+            };
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    marker_text,
+                    composer_workflow_checkbox_style(node.checked, self.palette),
+                )),
+                marker_area,
+            );
+        }
+    }
+
+    fn render_composer_workflow_final_automation_icon(
+        &self,
+        frame: &mut Frame<'_>,
+        preview: &ComposerWorkflowPreviewRender<'_>,
+        graph: &WorkflowGraph,
+        composer_layout: &ComposerWorkflowGraphLayout,
+    ) {
+        let Some(icon) = composer_workflow_final_automation_icon(graph, composer_layout) else {
+            return;
+        };
+        let Some(row_index) = icon.y.checked_sub(preview.scroll_y) else {
+            return;
+        };
+        if row_index >= usize::from(preview.area.height) {
+            return;
+        }
+
+        let icon_end = icon.x.saturating_add(icon.width);
+        let visible_start = icon.x.max(preview.scroll_x);
+        let visible_end = icon_end.min(
+            preview
+                .scroll_x
+                .saturating_add(usize::from(preview.area.width)),
+        );
+        if visible_start >= visible_end {
+            return;
+        }
+
+        let icon_text = if visible_start == icon.x && visible_end == icon_end {
+            icon.label.clone()
+        } else {
+            display_width_range(
+                &icon.label,
+                visible_start.saturating_sub(icon.x),
+                visible_end.saturating_sub(icon.x),
+            )
+        };
+        if icon_text.is_empty() {
+            return;
+        }
+        let icon_area = Rect {
+            x: preview
+                .area
+                .x
+                .saturating_add(visible_start.saturating_sub(preview.scroll_x) as u16),
+            y: preview.area.y.saturating_add(row_index as u16),
+            width: visible_end.saturating_sub(visible_start) as u16,
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(icon_text, self.palette.text_style())),
+            icon_area,
+        );
+    }
+
+    fn push_visible_workflow_field_hit(
+        &mut self,
+        preview: &ComposerWorkflowPreviewRender<'_>,
+        step_id: &str,
+        field: ComposerWorkflowField,
+        content_x_start: usize,
+        content_x_end: usize,
+        row_index: usize,
+    ) {
+        let area = preview.area;
+        let visible_start = content_x_start.max(preview.scroll_x);
+        let visible_end_exclusive = content_x_end
+            .saturating_add(1)
+            .min(preview.scroll_x.saturating_add(usize::from(area.width)));
+        if visible_start >= visible_end_exclusive || row_index >= usize::from(area.height) {
+            return;
+        }
+        let x = area
+            .x
+            .saturating_add(visible_start.saturating_sub(preview.scroll_x) as u16);
+        let width = visible_end_exclusive.saturating_sub(visible_start) as u16;
+        self.layout
+            .composer_workflow_field_hits
+            .push(ComposerWorkflowFieldHit {
+                workflow_id: preview.workflow_id.to_owned(),
+                step_id: step_id.to_owned(),
+                field,
+                area: Rect {
+                    x,
+                    y: area.y.saturating_add(row_index as u16),
+                    width,
+                    height: 1,
+                },
+            });
+    }
+
+    fn push_visible_workflow_title_hit(
+        &mut self,
+        preview: &ComposerWorkflowPreviewRender<'_>,
+        step_id: &str,
+        content_x_start: usize,
+        content_x_end: usize,
+        row_index: usize,
+    ) {
+        let area = preview.area;
+        let visible_start = content_x_start.max(preview.scroll_x);
+        let visible_end_exclusive = content_x_end
+            .saturating_add(1)
+            .min(preview.scroll_x.saturating_add(usize::from(area.width)));
+        if visible_start >= visible_end_exclusive || row_index >= usize::from(area.height) {
+            return;
+        }
+        let x = area
+            .x
+            .saturating_add(visible_start.saturating_sub(preview.scroll_x) as u16);
+        let width = visible_end_exclusive.saturating_sub(visible_start) as u16;
+        self.layout
+            .composer_workflow_title_hits
+            .push(ComposerWorkflowTitleHit {
+                workflow_id: preview.workflow_id.to_owned(),
+                step_id: step_id.to_owned(),
+                area: Rect {
+                    x,
+                    y: area.y.saturating_add(row_index as u16),
+                    width,
+                    height: 1,
+                },
+            });
+    }
+
+    pub(super) fn render_composer_popover(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        let Some(popover) = self.composer.popover.clone() else {
+            return;
+        };
+        match &popover {
+            ComposerPopover::Mode { selected } => {
+                let entries = composer_mode_entries();
+                self.render_composer_list_popover(
+                    frame,
+                    area,
+                    ComposerChip::Mode,
+                    ListPopoverRender {
+                        title: "Mode",
+                        entries: &entries,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::ComposerModeEntry,
+                    },
+                );
+            }
+            ComposerPopover::Target { selected } => {
+                let entries = self.composer_target_entries();
+                self.render_composer_list_popover(
+                    frame,
+                    area,
+                    ComposerChip::Target,
+                    ListPopoverRender {
+                        title: "Target",
+                        entries: &entries,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::ComposerTargetEntry,
+                    },
+                );
+            }
+            ComposerPopover::Effort {
+                value,
+                selected_entry,
+            } => {
+                let entries = self.composer_effort_entries();
+                self.render_composer_editor_popover(
+                    frame,
+                    area,
+                    ComposerChip::Effort,
+                    EditorPopoverRender {
+                        title: "Effort",
+                        value,
+                        selected_entry: *selected_entry,
+                        entries: &entries,
+                        hit_kind: PopoverHitKind::ComposerEffortEntry,
+                    },
+                );
+            }
+            ComposerPopover::Preset { selected } => {
+                let entries = composer_preset_entries();
+                self.render_composer_list_popover(
+                    frame,
+                    area,
+                    ComposerChip::Preset,
+                    ListPopoverRender {
+                        title: "Preset",
+                        entries: &entries,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::ComposerPresetEntry,
+                    },
+                );
+            }
+            ComposerPopover::Model {
+                value,
+                selected_preset,
+            } => {
+                let entries = self.composer_model_entries();
+                self.render_composer_editor_popover(
+                    frame,
+                    area,
+                    ComposerChip::Model,
+                    EditorPopoverRender {
+                        title: "Model",
+                        value,
+                        selected_entry: *selected_preset,
+                        entries: &entries,
+                        hit_kind: PopoverHitKind::ComposerModelPreset,
+                    },
+                );
+            }
+            ComposerPopover::WorkflowHarness { step_id, selected } => {
+                let entries = settings_harness_entries()
+                    .iter()
+                    .map(|harness| harness.display_name().to_owned())
+                    .collect::<Vec<_>>();
+                self.render_composer_workflow_list_popover(
+                    frame,
+                    area,
+                    step_id,
+                    ComposerWorkflowField::Harness,
+                    ListPopoverRender {
+                        title: "Harness",
+                        entries: &entries,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::ComposerWorkflowHarnessEntry,
+                    },
+                );
+            }
+            ComposerPopover::WorkflowModel {
+                step_id,
+                value,
+                selected_entry,
+            } => {
+                let entries = self
+                    .composer_workflow_step(step_id)
+                    .map(|step| {
+                        self.workflow_model_entries_for_step(&self.composer.workflow_id, &step)
+                    })
+                    .unwrap_or_default();
+                self.render_composer_workflow_editor_popover(
+                    frame,
+                    area,
+                    step_id,
+                    ComposerWorkflowField::Model,
+                    EditorPopoverRender {
+                        title: "Model",
+                        value,
+                        selected_entry: *selected_entry,
+                        entries: &entries,
+                        hit_kind: PopoverHitKind::ComposerWorkflowModelEntry,
+                    },
+                );
+            }
+            ComposerPopover::WorkflowEffort {
+                step_id,
+                value,
+                selected_entry,
+            } => {
+                let entries = self
+                    .composer_workflow_step(step_id)
+                    .map(|step| {
+                        self.workflow_effort_entries_for_step(&self.composer.workflow_id, &step)
+                    })
+                    .unwrap_or_default();
+                self.render_composer_workflow_editor_popover(
+                    frame,
+                    area,
+                    step_id,
+                    ComposerWorkflowField::Effort,
+                    EditorPopoverRender {
+                        title: "Effort",
+                        value,
+                        selected_entry: *selected_entry,
+                        entries: &entries,
+                        hit_kind: PopoverHitKind::ComposerWorkflowEffortEntry,
+                    },
+                );
+            }
+            ComposerPopover::WorkflowApproval { step_id, selected } => {
+                let entries = settings_approval_entries()
+                    .iter()
+                    .map(|policy| policy.display_label().to_owned())
+                    .collect::<Vec<_>>();
+                self.render_composer_workflow_title_list_popover(
+                    frame,
+                    area,
+                    step_id,
+                    ListPopoverRender {
+                        title: "Approval",
+                        entries: &entries,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::ComposerWorkflowApprovalEntry,
+                    },
+                );
+            }
+            ComposerPopover::WorkflowTitleMenu { step_id, selected } => {
+                let entries = self.composer_workflow_title_menu_entries_for_step_id(step_id);
+                if entries.is_empty() {
+                    self.composer.popover = None;
+                    return;
+                }
+                let selected = (*selected).min(entries.len() - 1);
+                self.composer.popover = Some(ComposerPopover::WorkflowTitleMenu {
+                    step_id: step_id.clone(),
+                    selected,
+                });
+                self.render_composer_workflow_title_menu_popover(
+                    frame, area, step_id, &entries, selected,
+                );
+            }
+            ComposerPopover::WorkflowSkill { step_id, selected } => {
+                let entries = self
+                    .workflow_skill_entries()
+                    .into_iter()
+                    .map(|entry| entry.label)
+                    .collect::<Vec<_>>();
+                self.render_composer_workflow_title_list_popover(
+                    frame,
+                    area,
+                    step_id,
+                    ListPopoverRender {
+                        title: "Skill",
+                        entries: &entries,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::ComposerWorkflowSkillEntry,
+                    },
+                );
+            }
+            ComposerPopover::WorkflowCommand { step_id, value, .. }
+            | ComposerPopover::WorkflowAddCommand { step_id, value } => {
+                self.render_composer_workflow_command_popover(frame, area, step_id, value);
+            }
+        }
+    }
+
+    pub(super) fn render_composer_slash_commands(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        let Some(completion) = self.composer.slash_completion else {
+            return;
+        };
+        let matches = self.composer_slash_command_matches();
+        let height = (matches.len() as u16).saturating_add(2).clamp(3, 8);
+        let width = area.width.saturating_sub(4).clamp(36, 120);
+        let popup = self.composer_slash_rect(width, height, area);
+        frame.render_widget(Clear, popup);
+        let items = if matches.is_empty() {
+            vec![ListItem::new("No slash commands")]
+        } else {
+            matches
+                .iter()
+                .map(|command| {
+                    let mut spans = vec![
+                        Span::raw(command.name.clone()),
+                        Span::styled(
+                            format!("  {}", command.description),
+                            self.palette.muted_style(),
+                        ),
+                    ];
+                    if let Some(hint) =
+                        slash_command_row_hint(command, &self.composer.prompt_history)
+                    {
+                        spans.push(Span::styled(
+                            format!("  {hint}"),
+                            self.palette.muted_style().add_modifier(Modifier::ITALIC),
+                        ));
+                    }
+                    ListItem::new(Line::from(truncate_spans_to_width(
+                        spans,
+                        popup.width.saturating_sub(4),
+                    )))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut state = ListState::default();
+        if !matches.is_empty() {
+            state.select(Some(completion.selected.min(matches.len() - 1)));
+            self.push_popover_row_hits(popup, matches.len(), PopoverHitKind::ComposerSlashCommand);
+        }
+        frame.render_stateful_widget(
+            List::new(items)
+                .block(panel_block("Commands", self.palette))
+                .highlight_style(self.palette.selection_style())
+                .highlight_symbol("> "),
+            popup,
+            &mut state,
+        );
+    }
+
+    pub(super) fn render_composer_file_mentions(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        let Some(completion) = self.composer.file_completion.clone() else {
+            return;
+        };
+        let height = (completion.matches.len() as u16)
+            .saturating_add(2)
+            .clamp(3, 8);
+        let width = area.width.saturating_sub(4).clamp(36, 72);
+        let popup = self.composer_slash_rect(width, height, area);
+        frame.render_widget(Clear, popup);
+        let items = if completion.matches.is_empty() {
+            vec![ListItem::new("No matching files")]
+        } else {
+            completion
+                .matches
+                .iter()
+                .map(|candidate| {
+                    let prefix = if candidate.changed { "* " } else { "  " };
+                    ListItem::new(Line::from(vec![
+                        Span::styled(prefix, self.palette.muted_style()),
+                        Span::raw(candidate.path.clone()),
+                    ]))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut state = ListState::default();
+        if !completion.matches.is_empty() {
+            state.select(Some(
+                completion
+                    .selected
+                    .min(completion.matches.len().saturating_sub(1)),
+            ));
+            self.push_popover_row_hits(
+                popup,
+                completion.matches.len(),
+                PopoverHitKind::ComposerFileMention,
+            );
+        }
+        frame.render_stateful_widget(
+            List::new(items)
+                .block(panel_block("Files", self.palette))
+                .highlight_style(self.palette.selection_style())
+                .highlight_symbol("> "),
+            popup,
+            &mut state,
+        );
+    }
+
+    fn composer_slash_rect(&self, width: u16, height: u16, area: Rect) -> Rect {
+        let fallback = self.layout.composer.unwrap_or(area);
+        let width = width.min(area.width.max(1));
+        let height = height.min(area.height.max(1));
+        let max_x = area.x.saturating_add(area.width.saturating_sub(width));
+        let x = fallback.x.clamp(area.x, max_x);
+        let y = fallback.y.saturating_sub(height).max(area.y);
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn render_composer_list_popover(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        chip: ComposerChip,
+        render: ListPopoverRender<'_>,
+    ) {
+        let height = (render.entries.len() as u16).saturating_add(2).clamp(4, 12);
+        let width =
+            self.composer_popover_width(chip, render.entries.iter().map(String::as_str), 18, 48);
+        let popup = self.composer_dropdown_rect(chip, width, height, area);
+        frame.render_widget(Clear, popup);
+        let items = render
+            .entries
+            .iter()
+            .map(|entry| ListItem::new(entry.clone()))
+            .collect::<Vec<_>>();
+        let mut state = ListState::default();
+        if !render.entries.is_empty() {
+            state.select(Some(render.selected.min(render.entries.len() - 1)));
+            self.push_popover_row_hits(popup, render.entries.len(), render.hit_kind);
+        }
+        frame.render_stateful_widget(
+            List::new(items)
+                .block(panel_block(render.title, self.palette))
+                .highlight_style(self.palette.selection_style())
+                .highlight_symbol("> "),
+            popup,
+            &mut state,
+        );
+    }
+
+    fn render_composer_editor_popover(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        chip: ComposerChip,
+        render: EditorPopoverRender<'_>,
+    ) {
+        let effective_selected = render
+            .selected_entry
+            .or_else(|| matching_picker_entry(render.value, render.entries));
+        let show_value_line = effective_selected.is_none() && !render.value.trim().is_empty();
+        let lines = composer_editor_popover_lines(
+            render.value,
+            render.entries,
+            effective_selected,
+            show_value_line,
+            self.palette,
+        );
+        let height = (lines.len() as u16).saturating_add(2).clamp(5, 14);
+        let width = self.composer_popover_width(
+            chip,
+            render
+                .entries
+                .iter()
+                .map(|entry| entry.label.as_str())
+                .chain(std::iter::once(render.value)),
+            32,
+            76,
+        );
+        let popup = self.composer_dropdown_rect(chip, width, height, area);
+        self.push_popover_row_hits_from(
+            popup,
+            render.entries.len(),
+            u16::from(show_value_line),
+            render.hit_kind,
+        );
+        frame.render_widget(Clear, popup);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(panel_block(render.title, self.palette))
+                .wrap(Wrap { trim: false }),
+            popup,
+        );
+    }
+
+    fn render_composer_workflow_list_popover(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        step_id: &str,
+        field: ComposerWorkflowField,
+        render: ListPopoverRender<'_>,
+    ) {
+        let height = (render.entries.len() as u16).saturating_add(2).clamp(4, 10);
+        let width = self.composer_workflow_popover_width(
+            step_id,
+            field,
+            render.entries.iter().map(String::as_str),
+            24,
+            52,
+        );
+        let popup = self.composer_workflow_dropdown_rect(step_id, field, width, height, area);
+        frame.render_widget(Clear, popup);
+        let items = render
+            .entries
+            .iter()
+            .map(|entry| ListItem::new(entry.clone()))
+            .collect::<Vec<_>>();
+        let mut state = ListState::default();
+        if !render.entries.is_empty() {
+            state.select(Some(render.selected.min(render.entries.len() - 1)));
+            self.push_popover_row_hits(popup, render.entries.len(), render.hit_kind);
+        }
+        frame.render_stateful_widget(
+            List::new(items)
+                .block(panel_block(render.title, self.palette))
+                .highlight_style(self.palette.selection_style())
+                .highlight_symbol("> "),
+            popup,
+            &mut state,
+        );
+    }
+
+    fn render_composer_workflow_editor_popover(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        step_id: &str,
+        field: ComposerWorkflowField,
+        render: EditorPopoverRender<'_>,
+    ) {
+        let effective_selected = render
+            .selected_entry
+            .or_else(|| matching_picker_entry(render.value, render.entries));
+        let show_value_line = effective_selected.is_none() && !render.value.trim().is_empty();
+        let lines = composer_editor_popover_lines(
+            render.value,
+            render.entries,
+            effective_selected,
+            show_value_line,
+            self.palette,
+        );
+        let height = (lines.len() as u16).saturating_add(2).clamp(5, 14);
+        let width = self.composer_workflow_popover_width(
+            step_id,
+            field,
+            render
+                .entries
+                .iter()
+                .map(|entry| entry.label.as_str())
+                .chain(std::iter::once(render.value)),
+            32,
+            76,
+        );
+        let popup = self.composer_workflow_dropdown_rect(step_id, field, width, height, area);
+        self.push_popover_row_hits_from(
+            popup,
+            render.entries.len(),
+            u16::from(show_value_line),
+            render.hit_kind,
+        );
+        frame.render_widget(Clear, popup);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(panel_block(render.title, self.palette))
+                .wrap(Wrap { trim: false }),
+            popup,
+        );
+    }
+
+    fn render_composer_workflow_title_menu_popover(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        step_id: &str,
+        entries: &[ComposerWorkflowTitleMenuEntry],
+        selected: usize,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let height = (entries.len() as u16).saturating_add(2).clamp(3, 14);
+        let width = self.composer_workflow_title_popover_width(
+            step_id,
+            entries.iter().map(|entry| entry.label.as_str()),
+            28,
+            78,
+        );
+        let popup = self.composer_workflow_title_dropdown_rect(step_id, width, height, area);
+        frame.render_widget(Clear, popup);
+        let inner = inner_panel_rect(popup);
+        let selected = selected.min(entries.len() - 1);
+        let visible_start = composer_workflow_title_menu_visible_start(
+            entries.len(),
+            selected,
+            usize::from(inner.height),
+        );
+        let visible_end = visible_start
+            .saturating_add(usize::from(inner.height))
+            .min(entries.len());
+        let visible_entries = &entries[visible_start..visible_end];
+        let lines = composer_workflow_title_menu_lines(
+            visible_entries,
+            visible_start,
+            selected,
+            usize::from(inner.width),
+            self.icon_mode,
+            self.palette,
+        );
+        self.push_composer_workflow_title_menu_row_hits(
+            popup,
+            visible_start,
+            visible_entries.len(),
+        );
+        self.push_composer_workflow_title_menu_trailing_hits(popup, visible_start, visible_entries);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(panel_block("Step", self.palette))
+                .wrap(Wrap { trim: false }),
+            popup,
+        );
+    }
+
+    fn push_composer_workflow_title_menu_row_hits(
+        &mut self,
+        popup: Rect,
+        visible_start: usize,
+        visible_len: usize,
+    ) {
+        let inner = inner_panel_rect(popup);
+        for row in 0..visible_len {
+            let y = inner.y.saturating_add(row as u16);
+            if y >= inner.y.saturating_add(inner.height) {
+                break;
+            }
+            self.layout.popover_hits.push(PopoverHit {
+                area: Rect {
+                    x: inner.x,
+                    y,
+                    width: inner.width,
+                    height: 1,
+                },
+                kind: PopoverHitKind::ComposerWorkflowTitleMenuEntry(visible_start + row),
+            });
+        }
+    }
+
+    fn push_composer_workflow_title_menu_trailing_hits(
+        &mut self,
+        popup: Rect,
+        visible_start: usize,
+        visible_entries: &[ComposerWorkflowTitleMenuEntry],
+    ) {
+        let inner = inner_panel_rect(popup);
+        for (row, entry) in visible_entries.iter().enumerate() {
+            if entry.trailing_action.is_none() {
+                continue;
+            }
+            let y = inner.y.saturating_add(row as u16);
+            if y >= inner.y.saturating_add(inner.height) {
+                break;
+            }
+            let icon_width = display_width(composer_workflow_title_menu_delete_icon(self.icon_mode))
+                .max(1)
+                .min(usize::from(inner.width)) as u16;
+            let right_padding = composer_workflow_title_menu_trailing_action_right_padding(
+                usize::from(inner.width),
+                usize::from(icon_width),
+            ) as u16;
+            self.layout.popover_hits.push(PopoverHit {
+                area: Rect {
+                    x: inner.x.saturating_add(
+                        inner
+                            .width
+                            .saturating_sub(icon_width)
+                            .saturating_sub(right_padding),
+                    ),
+                    y,
+                    width: icon_width,
+                    height: 1,
+                },
+                kind: PopoverHitKind::ComposerWorkflowTitleMenuTrailingAction(visible_start + row),
+            });
+        }
+    }
+
+    fn render_composer_workflow_title_list_popover(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        step_id: &str,
+        render: ListPopoverRender<'_>,
+    ) {
+        let height = (render.entries.len() as u16).saturating_add(2).clamp(4, 10);
+        let width = self.composer_workflow_title_popover_width(
+            step_id,
+            render.entries.iter().map(String::as_str),
+            24,
+            52,
+        );
+        let popup = self.composer_workflow_title_dropdown_rect(step_id, width, height, area);
+        frame.render_widget(Clear, popup);
+        let items = render
+            .entries
+            .iter()
+            .map(|entry| ListItem::new(entry.clone()))
+            .collect::<Vec<_>>();
+        let mut state = ListState::default();
+        if !render.entries.is_empty() {
+            state.select(Some(render.selected.min(render.entries.len() - 1)));
+            self.push_popover_row_hits(popup, render.entries.len(), render.hit_kind);
+        }
+        frame.render_stateful_widget(
+            List::new(items)
+                .block(panel_block(render.title, self.palette))
+                .highlight_style(self.palette.selection_style())
+                .highlight_symbol("> "),
+            popup,
+            &mut state,
+        );
+    }
+
+    fn render_composer_workflow_command_popover(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        step_id: &str,
+        value: &str,
+    ) {
+        let width =
+            self.composer_workflow_title_popover_width(step_id, std::iter::once(value), 36, 90);
+        let popup = self.composer_workflow_title_dropdown_rect(step_id, width, 4, area);
+        frame.render_widget(Clear, popup);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                value.to_owned(),
+                self.palette.text_style(),
+            )))
+            .block(panel_block("Command", self.palette))
+            .wrap(Wrap { trim: false }),
+            popup,
+        );
+    }
+
+    pub(super) fn composer_dropdown_rect(
+        &self,
+        chip: ComposerChip,
+        width: u16,
+        height: u16,
+        area: Rect,
+    ) -> Rect {
+        if area.width == 0 || area.height == 0 {
+            return Rect {
+                x: area.x,
+                y: area.y,
+                width: 0,
+                height: 0,
+            };
+        }
+        let fallback = self.layout.composer.unwrap_or(area);
+        let hit = self
+            .layout
+            .composer_control_hits
+            .iter()
+            .find(|hit| hit.control == chip);
+        let anchor_x = hit.map_or(fallback.x, |hit| hit.x_start);
+        let anchor_y = hit.map_or(fallback.y, |hit| hit.y);
+        let width = width.min(area.width.max(1));
+        let height = height.min(area.height.max(1));
+        let max_x = area.x.saturating_add(area.width.saturating_sub(width));
+        let x = anchor_x.clamp(area.x, max_x);
+        let y = anchor_y.saturating_sub(height).max(area.y);
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn composer_workflow_dropdown_rect(
+        &self,
+        step_id: &str,
+        field: ComposerWorkflowField,
+        width: u16,
+        height: u16,
+        area: Rect,
+    ) -> Rect {
+        let Some(anchor) = self
+            .layout
+            .composer_workflow_field_hits
+            .iter()
+            .find(|hit| hit.step_id == step_id && hit.field == field)
+            .map(|hit| hit.area)
+        else {
+            return centered_rect(width.min(area.width), height.min(area.height), area);
+        };
+        anchored_rect(anchor, width, height, area)
+    }
+
+    fn composer_workflow_title_dropdown_rect(
+        &self,
+        step_id: &str,
+        width: u16,
+        height: u16,
+        area: Rect,
+    ) -> Rect {
+        let Some(anchor) = self
+            .layout
+            .composer_workflow_title_hits
+            .iter()
+            .find(|hit| hit.step_id == step_id)
+            .map(|hit| hit.area)
+        else {
+            return centered_rect(width.min(area.width), height.min(area.height), area);
+        };
+        anchored_rect(anchor, width, height, area)
+    }
+
+    fn composer_popover_width<'b>(
+        &self,
+        chip: ComposerChip,
+        entries: impl Iterator<Item = &'b str>,
+        min_width: u16,
+        max_width: u16,
+    ) -> u16 {
+        let entry_width = entries
+            .map(|entry| display_width(entry).min(usize::from(u16::MAX)) as u16)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(4);
+        let chip_width = self
+            .layout
+            .composer_control_hits
+            .iter()
+            .find(|hit| hit.control == chip)
+            .map_or(0, |hit| {
+                hit.x_end.saturating_sub(hit.x_start).saturating_add(1)
+            })
+            .saturating_add(2);
+        entry_width.max(chip_width).clamp(min_width, max_width)
+    }
+
+    fn composer_workflow_popover_width<'b>(
+        &self,
+        step_id: &str,
+        field: ComposerWorkflowField,
+        entries: impl Iterator<Item = &'b str>,
+        min_width: u16,
+        max_width: u16,
+    ) -> u16 {
+        let entry_width = entries
+            .map(|entry| display_width(entry).min(usize::from(u16::MAX)) as u16)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(8);
+        let anchor_width = self
+            .layout
+            .composer_workflow_field_hits
+            .iter()
+            .find(|hit| hit.step_id == step_id && hit.field == field)
+            .map_or(0, |hit| hit.area.width)
+            .saturating_add(2);
+        entry_width.max(anchor_width).clamp(min_width, max_width)
+    }
+
+    fn composer_workflow_title_popover_width<'b>(
+        &self,
+        step_id: &str,
+        entries: impl Iterator<Item = &'b str>,
+        min_width: u16,
+        max_width: u16,
+    ) -> u16 {
+        let entry_width = entries
+            .map(|entry| display_width(entry).min(usize::from(u16::MAX)) as u16)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(8);
+        let anchor_width = self
+            .layout
+            .composer_workflow_title_hits
+            .iter()
+            .find(|hit| hit.step_id == step_id)
+            .map_or(0, |hit| hit.area.width)
+            .saturating_add(2);
+        entry_width.max(anchor_width).clamp(min_width, max_width)
+    }
+
+    fn composer_workflow_step(&self, step_id: &str) -> Option<Step> {
+        self.workflow_graph_for_id(&self.composer.workflow_id)
+            .ok()
+            .and_then(|graph| graph.step(step_id).cloned())
+    }
+
+    pub(super) fn composer_workflow_title_menu_entries_for_step_id(
+        &self,
+        step_id: &str,
+    ) -> Vec<ComposerWorkflowTitleMenuEntry> {
+        let Some(step) = self.composer_workflow_step(step_id) else {
+            return Vec::new();
+        };
+        self.composer_workflow_title_menu_entries(&self.composer.workflow_id, &step)
+    }
+
+    fn composer_workflow_field_is_visible(
+        &self,
+        workflow_id: &str,
+        step_id: &str,
+        field: ComposerWorkflowField,
+    ) -> bool {
+        self.layout.composer_workflow_field_hits.iter().any(|hit| {
+            hit.workflow_id == workflow_id
+                && hit.step_id == step_id
+                && hit.field == field
+                && hit.area.width > 0
+                && hit.area.height > 0
+        })
+    }
+
+    fn composer_workflow_title_menu_entries(
+        &self,
+        workflow_id: &str,
+        step: &Step,
+    ) -> Vec<ComposerWorkflowTitleMenuEntry> {
+        let override_config = self.workflow_node_override(workflow_id, &step.id);
+        let mut entries = Vec::new();
+
+        if composer_workflow_step_has_profile(step) {
+            let profile = self.effective_workflow_step_profile(workflow_id, step);
+            if !self.composer_workflow_field_is_visible(
+                workflow_id,
+                &step.id,
+                ComposerWorkflowField::Harness,
+            ) {
+                entries.push(ComposerWorkflowTitleMenuEntry {
+                    label: format!("Harness: {}", profile.harness.display_name()),
+                    action: ComposerWorkflowTitleMenuAction::EditHarness,
+                    trailing_action: None,
+                });
+            }
+            if !self.composer_workflow_field_is_visible(
+                workflow_id,
+                &step.id,
+                ComposerWorkflowField::Model,
+            ) {
+                entries.push(ComposerWorkflowTitleMenuEntry {
+                    label: format!("Model: {}", profile.model.as_deref().unwrap_or("")),
+                    action: ComposerWorkflowTitleMenuAction::EditModel,
+                    trailing_action: None,
+                });
+            }
+            if !self.composer_workflow_field_is_visible(
+                workflow_id,
+                &step.id,
+                ComposerWorkflowField::Effort,
+            ) {
+                entries.push(ComposerWorkflowTitleMenuEntry {
+                    label: format!("Effort: {}", profile.effort.as_deref().unwrap_or("")),
+                    action: ComposerWorkflowTitleMenuAction::EditEffort,
+                    trailing_action: None,
+                });
+            }
+            if harness_supports_approval_policy(profile.harness) {
+                entries.push(ComposerWorkflowTitleMenuEntry {
+                    label: format!(
+                        "Approval: {}",
+                        profile
+                            .approval_policy
+                            .unwrap_or(ApprovalPolicy::AskUser)
+                            .display_label()
+                    ),
+                    action: ComposerWorkflowTitleMenuAction::EditApproval,
+                    trailing_action: None,
+                });
+            }
+        }
+
+        if matches!(step.kind, StepKind::Harness) {
+            entries.push(ComposerWorkflowTitleMenuEntry {
+                label: format!(
+                    "Skill: {}",
+                    self.workflow_step_skill_label(workflow_id, step)
+                ),
+                action: ComposerWorkflowTitleMenuAction::EditSkill,
+                trailing_action: None,
+            });
+            if override_config.is_some_and(|override_config| override_config.skill.is_some()) {
+                entries.push(ComposerWorkflowTitleMenuEntry {
+                    label: "Reset skill".to_owned(),
+                    action: ComposerWorkflowTitleMenuAction::ResetSkill,
+                    trailing_action: None,
+                });
+            }
+        }
+
+        if matches!(
+            &step.kind,
+            StepKind::Tool {
+                tool: ToolSpec::RunChecks { .. }
+            }
+        ) {
+            let commands = self.effective_run_check_commands(workflow_id, step);
+            for (index, command) in commands.iter().enumerate() {
+                entries.push(ComposerWorkflowTitleMenuEntry {
+                    label: format!(
+                        "Command {}: {}",
+                        index + 1,
+                        run_check_command_display(command)
+                    ),
+                    action: ComposerWorkflowTitleMenuAction::EditCommand(index),
+                    trailing_action: Some(ComposerWorkflowTitleMenuAction::RemoveCommand(index)),
+                });
+            }
+            entries.push(ComposerWorkflowTitleMenuEntry {
+                label: "Add command".to_owned(),
+                action: ComposerWorkflowTitleMenuAction::AddCommand,
+                trailing_action: None,
+            });
+        }
+
+        if matches!(
+            &step.kind,
+            StepKind::Tool {
+                tool: ToolSpec::Git { .. }
+            }
+        ) {
+            let delivery = self.effective_workflow_git_delivery(workflow_id);
+            entries.push(ComposerWorkflowTitleMenuEntry {
+                label: format!(
+                    "Commit to: {}",
+                    workflow_git_delivery_branch_label(delivery.branch_mode)
+                ),
+                action: ComposerWorkflowTitleMenuAction::ToggleDeliveryBranching,
+                trailing_action: None,
+            });
+            entries.push(ComposerWorkflowTitleMenuEntry {
+                label: format!("Push: {}", on_off_label(delivery.push)),
+                action: ComposerWorkflowTitleMenuAction::ToggleDeliveryPush,
+                trailing_action: None,
+            });
+            entries.push(ComposerWorkflowTitleMenuEntry {
+                label: format!("PR: {}", on_off_label(delivery.pull_request)),
+                action: ComposerWorkflowTitleMenuAction::ToggleDeliveryPullRequest,
+                trailing_action: None,
+            });
+        }
+
+        entries
+    }
+
+    pub(super) fn handle_composer_key(
+        &mut self,
+        key: KeyEvent,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<bool> {
+        if self.composer.popover.is_some() {
+            self.handle_composer_popover_key(key);
+            return Ok(false);
+        }
+
+        if self.composer.focus == ComposerFocus::Prompt && is_ctrl_char(key, 'a') {
+            if self.composer.select_all() {
+                self.composer.slash_completion = None;
+                self.composer.file_completion = None;
+            }
+            self.composer.reset_caret_blink();
+            return Ok(false);
+        }
+
+        if self.composer.focus == ComposerFocus::Prompt && is_ctrl_char(key, 'c') {
+            if let Some(text) = self.composer.selected_text() {
+                set_clipboard_text(text)?;
+            }
+            return Ok(false);
+        }
+
+        if self.composer.focus == ComposerFocus::Prompt && composer_paste_shortcut(key) {
+            self.handle_composer_clipboard_paste()?;
+            self.request_file_mention_candidate_refresh_if_needed(app_tx);
+            return Ok(false);
+        }
+
+        if self.composer.focus == ComposerFocus::Prompt
+            && self.composer.file_completion.is_some()
+            && self.handle_file_completion_key(key)
+        {
+            return Ok(false);
+        }
+
+        if self.composer.focus == ComposerFocus::Prompt
+            && self.composer.slash_completion.is_some()
+            && let Some(should_quit) = self.handle_slash_completion_key(key, app_tx, log_tx)?
+        {
+            return Ok(should_quit);
+        }
+
+        let mut should_quit = false;
+        match key.code {
+            KeyCode::Esc => {
+                self.composer.slash_completion = None;
+                self.composer.file_completion = None;
+                self.composer.clear_selection();
+                self.focus_pane = FocusPane::Main;
+            }
+            KeyCode::Tab => {
+                self.composer.slash_completion = None;
+                self.composer.file_completion = None;
+                self.composer.clear_selection();
+                self.composer.focus =
+                    next_composer_focus_for_mode(self.composer.focus, self.composer.mode);
+                self.composer.reset_caret_blink();
+            }
+            KeyCode::BackTab => {
+                self.composer.slash_completion = None;
+                self.composer.file_completion = None;
+                self.composer.clear_selection();
+                self.composer.focus =
+                    previous_composer_focus_for_mode(self.composer.focus, self.composer.mode);
+                self.composer.reset_caret_blink();
+            }
+            KeyCode::Enter => {
+                if self.composer.focus == ComposerFocus::Prompt {
+                    if composer_newline_shortcut(key) {
+                        self.composer.insert_newline_at_cursor();
+                        self.refresh_slash_completion(false);
+                        self.refresh_file_completion_with_async_refresh(false, app_tx);
+                        self.composer.reset_caret_blink();
+                    } else {
+                        self.record_composer_prompt_history();
+                        should_quit = self.submit_composer(app_tx, log_tx)?;
+                    }
+                } else {
+                    self.open_composer_popover_for_focus();
+                }
+            }
+            KeyCode::Backspace if self.composer.focus == ComposerFocus::Prompt => {
+                if !self.composer.backspace_at_cursor() && self.composer.prompt.is_empty() {
+                    self.composer.remove_last_image_attachment();
+                }
+                self.refresh_slash_completion(false);
+                self.refresh_file_completion_with_async_refresh(true, app_tx);
+                self.composer.reset_caret_blink();
+            }
+            KeyCode::Delete if self.composer.focus == ComposerFocus::Prompt => {
+                if self.composer.remove_selection() {
+                    self.refresh_slash_completion(false);
+                    self.refresh_file_completion_with_async_refresh(true, app_tx);
+                    self.composer.reset_caret_blink();
+                }
+            }
+            KeyCode::Left if self.composer.focus == ComposerFocus::Prompt => {
+                self.composer.move_cursor_left();
+                self.refresh_file_completion_with_async_refresh(true, app_tx);
+                self.composer.reset_caret_blink();
+            }
+            KeyCode::Right if self.composer.focus == ComposerFocus::Prompt => {
+                self.composer.move_cursor_right();
+                self.refresh_file_completion_with_async_refresh(true, app_tx);
+                self.composer.reset_caret_blink();
+            }
+            KeyCode::Home if self.composer.focus == ComposerFocus::Prompt => {
+                self.composer.move_cursor_home();
+                self.refresh_file_completion_with_async_refresh(true, app_tx);
+                self.composer.reset_caret_blink();
+            }
+            KeyCode::End if self.composer.focus == ComposerFocus::Prompt => {
+                self.composer.move_cursor_end();
+                self.refresh_file_completion_with_async_refresh(true, app_tx);
+                self.composer.reset_caret_blink();
+            }
+            KeyCode::Up if self.composer.focus == ComposerFocus::Prompt => {
+                if self.composer.recall_previous_prompt() {
+                    self.composer.slash_completion = None;
+                    self.composer.file_completion = None;
+                    self.composer.reset_caret_blink();
+                }
+            }
+            KeyCode::Down if self.composer.focus == ComposerFocus::Prompt => {
+                if self.composer.recall_next_prompt() {
+                    self.composer.slash_completion = None;
+                    self.composer.file_completion = None;
+                    self.composer.reset_caret_blink();
+                }
+            }
+            KeyCode::Char(ch)
+                if self.composer.focus == ComposerFocus::Prompt
+                    && composer_text_char(key).is_some() =>
+            {
+                self.composer.insert_char_at_cursor(ch);
+                self.refresh_slash_completion(false);
+                self.refresh_file_completion_with_async_refresh(false, app_tx);
+                self.composer.reset_caret_blink();
+            }
+            _ => {}
+        }
+        Ok(should_quit)
+    }
+
+    pub(super) fn handle_composer_paste(&mut self, text: &str) {
+        if self.composer.popover.is_some() {
+            self.handle_composer_popover_paste(text);
+            return;
+        }
+
+        self.handle_composer_paste_text(text);
+    }
+
+    pub(super) fn handle_composer_paste_text(&mut self, text: &str) {
+        if self.focus_pane != FocusPane::Composer {
+            return;
+        }
+        if self.composer.focus != ComposerFocus::Prompt {
+            return;
+        }
+
+        let text = normalize_multiline_paste(text);
+        if text.is_empty() {
+            return;
+        }
+        self.error_message = None;
+        let line_count = normalized_physical_line_count(&text);
+        if line_count >= COLLAPSED_PASTE_MIN_LINES {
+            self.composer
+                .insert_collapsed_paste_at_cursor(&text, line_count);
+        } else {
+            self.composer.insert_text_at_cursor(&text);
+        }
+        self.refresh_slash_completion(false);
+        self.refresh_file_completion(false);
+        self.composer.reset_caret_blink();
+    }
+
+    fn handle_composer_clipboard_paste(&mut self) -> Result<()> {
+        match read_clipboard_content()? {
+            Some(ClipboardContent::Image(image)) => {
+                self.add_composer_clipboard_image(image)?;
+            }
+            Some(ClipboardContent::Text(text)) => {
+                self.handle_composer_paste_text(&text);
+            }
+            Some(ClipboardContent::UnsupportedImage(message)) => {
+                self.error_message = Some(message);
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    fn add_composer_clipboard_image(&mut self, image: ClipboardImage) -> Result<()> {
+        if !self.ensure_composer_image_attachment_slot() {
+            return Ok(());
+        }
+        let png = encode_clipboard_image_as_png(image)?;
+        self.add_composer_png_attachment(png)
+    }
+
+    pub(super) fn add_composer_png_attachment(
+        &mut self,
+        mut png: ComposerImageAttachment,
+    ) -> Result<()> {
+        if !self.ensure_composer_image_attachment_slot() {
+            return Ok(());
+        }
+        if png.size_bytes as usize > COMPOSER_IMAGE_ATTACHMENT_MAX_BYTES {
+            self.error_message = Some("image attachment PNG is over 20 MB".to_owned());
+            return Ok(());
+        }
+        png.name = format!("image-{}.png", self.composer.image_attachments.len() + 1);
+        self.composer.image_attachments.push(png);
+        self.composer.slash_completion = None;
+        self.composer.file_completion = None;
+        self.composer.reset_caret_blink();
+        Ok(())
+    }
+
+    fn ensure_composer_image_attachment_slot(&mut self) -> bool {
+        if self.composer.image_attachments.len() < COMPOSER_IMAGE_ATTACHMENT_LIMIT {
+            return true;
+        }
+        self.error_message = Some(composer_image_attachment_limit_message());
+        false
+    }
+
+    fn handle_slash_completion_key(
+        &mut self,
+        key: KeyEvent,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<Option<bool>> {
+        let Some(mut completion) = self.composer.slash_completion else {
+            return Ok(None);
+        };
+        let matches = self.composer_slash_command_matches();
+        match key.code {
+            KeyCode::Esc => {
+                self.composer.slash_completion = None;
+                return Ok(Some(false));
+            }
+            KeyCode::Down => {
+                completion.selected = next_index(completion.selected, matches.len());
+                self.composer.slash_completion = Some(completion);
+                return Ok(Some(false));
+            }
+            KeyCode::Up => {
+                completion.selected = previous_index(completion.selected, matches.len());
+                self.composer.slash_completion = Some(completion);
+                return Ok(Some(false));
+            }
+            KeyCode::Tab => {
+                if let Some(command) =
+                    matches.get(completion.selected.min(matches.len().saturating_sub(1)))
+                {
+                    self.complete_slash_command(command);
+                }
+                return Ok(Some(false));
+            }
+            KeyCode::Enter if !composer_newline_shortcut(key) => {
+                if let Some(command) =
+                    matches.get(completion.selected.min(matches.len().saturating_sub(1)))
+                {
+                    let command_token_is_complete = self.composer_slash_command_token_is_complete();
+                    if command_token_is_complete
+                        && matches!(
+                            command.kind,
+                            SlashCommandKind::WorkflowSelector { .. }
+                                | SlashCommandKind::InteractiveSelector { .. }
+                        )
+                    {
+                        self.record_composer_prompt_history();
+                    }
+                    if self.apply_slash_selector_command(command) {
+                        return Ok(Some(false));
+                    }
+                    if !command_token_is_complete {
+                        self.complete_slash_command(command);
+                        return Ok(Some(false));
+                    }
+                }
+                self.record_composer_prompt_history();
+                return Ok(Some(self.submit_slash_command(app_tx, log_tx)?));
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    pub(super) fn complete_slash_command(&mut self, command: &SlashCommandMetadata) {
+        let completed = completed_slash_prompt(&self.composer.prompt, command);
+        self.composer.set_prompt(completed.prompt);
+        self.reset_file_mention_candidate_refresh_session();
+        self.composer.cursor = completed.cursor;
+        self.composer.slash_completion = None;
+        self.composer.file_completion = None;
+        self.composer.reset_caret_blink();
+    }
+
+    fn handle_file_completion_key(&mut self, key: KeyEvent) -> bool {
+        let Some(mut completion) = self.composer.file_completion.clone() else {
+            return false;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.composer.file_completion = None;
+                true
+            }
+            KeyCode::Down => {
+                completion.selected = next_index(completion.selected, completion.matches.len());
+                self.composer.file_completion = Some(completion);
+                true
+            }
+            KeyCode::Up => {
+                completion.selected = previous_index(completion.selected, completion.matches.len());
+                self.composer.file_completion = Some(completion);
+                true
+            }
+            KeyCode::Tab => {
+                self.accept_file_mention_completion(completion.selected);
+                true
+            }
+            KeyCode::Enter if !composer_newline_shortcut(key) => {
+                self.accept_file_mention_completion(completion.selected);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn accept_file_mention_completion(&mut self, selected: usize) {
+        let Some(completion) = self.composer.file_completion.clone() else {
+            return;
+        };
+        let cursor = clamp_to_char_boundary(&self.composer.prompt, self.composer.cursor);
+        self.composer.cursor = cursor;
+        let Some(token) = file_mention_token_at(&self.composer.prompt, cursor) else {
+            self.composer.file_completion = None;
+            return;
+        };
+        let Some(candidate) = completion
+            .matches
+            .get(selected.min(completion.matches.len().saturating_sub(1)))
+        else {
+            self.composer.file_completion = None;
+            return;
+        };
+        let replacement = file_mention_text(&candidate.path);
+        self.composer
+            .replace_text_range(token.start, cursor, &replacement);
+        let replacement_end = token.start + replacement.len();
+        if let Some(next) = self.composer.prompt[replacement_end..].chars().next() {
+            if next.is_whitespace() {
+                self.composer.cursor = replacement_end + next.len_utf8();
+            } else if file_mention_no_space_before(next) {
+                self.composer.cursor = replacement_end;
+            } else {
+                self.composer.insert_text_at(replacement_end, " ");
+                self.composer.cursor = replacement_end + ' '.len_utf8();
+            }
+        } else {
+            self.composer.insert_text_at(replacement_end, " ");
+            self.composer.cursor = replacement_end + ' '.len_utf8();
+        }
+        self.composer.file_completion = None;
+        self.composer.reset_caret_blink();
+    }
+
+    pub(super) fn apply_slash_selector_command(&mut self, command: &SlashCommandMetadata) -> bool {
+        match &command.kind {
+            SlashCommandKind::WorkflowSelector { workflow_id } => {
+                if !self.ensure_workspace_owner("update composer selection") {
+                    return true;
+                }
+                self.composer.mode = ComposerMode::Workflow;
+                self.composer.workflow_id = workflow_id.clone();
+            }
+            SlashCommandKind::InteractiveSelector { harness, preset } => {
+                if !self.ensure_workspace_owner("update composer selection") {
+                    return true;
+                }
+                self.composer.mode = ComposerMode::Interactive;
+                self.composer.interactive_harness = *harness;
+                self.composer.interactive_preset = *preset;
+            }
+            SlashCommandKind::AuditCodebase
+            | SlashCommandKind::Exit
+            | SlashCommandKind::ForEach
+            | SlashCommandKind::ForEachTemplate { .. }
+            | SlashCommandKind::Backlog
+            | SlashCommandKind::SuggestFeatures
+            | SlashCommandKind::Git
+            | SlashCommandKind::Serial
+            | SlashCommandKind::Terminal
+            | SlashCommandKind::Skill { .. } => return false,
+        }
+
+        let rest = slash_command_line(&self.composer.prompt)
+            .map(|line| split_slash_command_line(line).1.trim_start().to_owned())
+            .unwrap_or_default();
+        self.composer.set_prompt(rest);
+        self.reset_file_mention_candidate_refresh_session();
+        self.composer.focus = ComposerFocus::Prompt;
+        self.composer.popover = None;
+        self.composer.slash_completion = None;
+        self.composer.file_completion = None;
+        self.composer.reset_caret_blink();
+        self.persist_composer_config();
+        true
+    }
+
+    fn refresh_slash_completion(&mut self, preserve_selection: bool) {
+        let selected = if preserve_selection {
+            self.composer
+                .slash_completion
+                .map_or(0, |completion| completion.selected)
+        } else {
+            0
+        };
+        self.composer.slash_completion = slash_command_completion_with_skills(
+            &self.composer.prompt,
+            selected,
+            &self.workflows,
+            self.discovered_skill_names(),
+        );
+    }
+
+    pub(in crate::tui) fn refresh_file_completion(&mut self, preserve_selection: bool) {
+        let selected = if preserve_selection {
+            self.composer
+                .file_completion
+                .as_ref()
+                .map_or(0, |completion| completion.selected)
+        } else {
+            0
+        };
+        self.composer.file_completion = file_mention_completion_from_candidates(
+            &self.composer.prompt,
+            self.composer.cursor,
+            selected,
+            &self.file_mention_candidates,
+        );
+    }
+
+    fn refresh_file_completion_with_async_refresh(
+        &mut self,
+        preserve_selection: bool,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        self.refresh_file_completion(preserve_selection);
+        self.request_file_mention_candidate_refresh_if_needed(app_tx);
+    }
+
+    pub(super) fn request_file_mention_candidate_refresh_if_needed(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        let Some(token) = file_mention_token_at(&self.composer.prompt, self.composer.cursor) else {
+            self.reset_file_mention_candidate_refresh_session();
+            return;
+        };
+        if self.file_mention_candidate_refresh_pending.is_some() {
+            return;
+        }
+        let session = FileMentionCandidateRefreshSession {
+            token_start: token.start,
+        };
+        if self.repository_index_projection.is_loaded() {
+            self.file_mention_candidate_refresh_session = Some(session);
+            return;
+        }
+        self.file_mention_candidate_refresh_session = Some(session);
+        self.invalidate_repository_index_projection(Some(app_tx));
+    }
+
+    fn reset_file_mention_candidate_refresh_session(&mut self) {
+        self.file_mention_candidate_refresh_session = None;
+    }
+
+    pub(super) fn handle_file_mention_candidates_loaded(
+        &mut self,
+        request_id: u64,
+        candidates: Vec<FileMentionCandidate>,
+    ) {
+        if self.file_mention_candidate_refresh_pending != Some(request_id) {
+            return;
+        }
+        self.file_mention_candidate_refresh_pending = None;
+        self.file_mention_candidates = candidates;
+        if file_mention_token_at(&self.composer.prompt, self.composer.cursor).is_some() {
+            self.refresh_file_completion(true);
+        }
+    }
+
+    pub(in crate::tui) fn composer_slash_command_matches(&self) -> Vec<SlashCommandMetadata> {
+        slash_command_matches_with_skills(
+            &self.composer.prompt,
+            &self.workflows,
+            self.discovered_skill_names(),
+        )
+    }
+
+    fn composer_slash_command_token_is_complete(&self) -> bool {
+        slash_command_token_is_complete_with_skills(
+            &self.composer.prompt,
+            &self.workflows,
+            self.discovered_skill_names(),
+        )
+    }
+
+    fn discovered_skill_names(&self) -> &[String] {
+        &self.cached_skill_names
+    }
+
+    fn open_composer_popover_for_focus(&mut self) {
+        self.composer.popover = match self.composer.focus {
+            ComposerFocus::Mode => Some(ComposerPopover::Mode {
+                selected: ComposerMode::all()
+                    .position(|mode| mode == self.composer.mode)
+                    .unwrap_or(0),
+            }),
+            ComposerFocus::Target => {
+                let selected = match self.composer.mode {
+                    ComposerMode::Workflow => self
+                        .workflows
+                        .iter()
+                        .position(|workflow| workflow.id == self.composer.workflow_id)
+                        .unwrap_or(0),
+                    ComposerMode::Interactive => InteractiveHarness::all()
+                        .position(|harness| harness == self.composer.interactive_harness)
+                        .unwrap_or(0),
+                };
+                Some(ComposerPopover::Target { selected })
+            }
+            ComposerFocus::Preset if self.composer.mode == ComposerMode::Interactive => {
+                Some(ComposerPopover::Preset {
+                    selected: InteractivePreset::all()
+                        .position(|preset| preset == self.composer.interactive_preset)
+                        .unwrap_or(0),
+                })
+            }
+            ComposerFocus::Model if self.composer.mode == ComposerMode::Interactive => {
+                let value = self
+                    .effective_composer_target_config(
+                        self.composer.interactive_harness,
+                        self.composer.interactive_preset,
+                    )
+                    .model
+                    .unwrap_or_default();
+                let entries = self.composer_model_entries();
+                let selected_preset = matching_picker_entry(&value, &entries);
+                Some(ComposerPopover::Model {
+                    value,
+                    selected_preset,
+                })
+            }
+            ComposerFocus::Effort if self.composer.mode == ComposerMode::Interactive => {
+                let value = self
+                    .effective_composer_target_config(
+                        self.composer.interactive_harness,
+                        self.composer.interactive_preset,
+                    )
+                    .effort
+                    .unwrap_or_default();
+                let entries = self.composer_effort_entries();
+                let selected_entry = matching_picker_entry(&value, &entries);
+                Some(ComposerPopover::Effort {
+                    value,
+                    selected_entry,
+                })
+            }
+            ComposerFocus::Prompt
+            | ComposerFocus::Preset
+            | ComposerFocus::Model
+            | ComposerFocus::Effort => None,
+        };
+    }
+
+    fn open_composer_workflow_skill_editor(&mut self, workflow_id: &str, step: &Step) {
+        let current = self
+            .workflow_node_override(workflow_id, &step.id)
+            .and_then(|override_config| override_config.skill.as_ref());
+        let selected = match current {
+            None => 0,
+            Some(StepSkillOverride::None) => 1,
+            Some(StepSkillOverride::Skill(skill)) => self
+                .workflow_skill_entries()
+                .iter()
+                .position(|entry| entry.choice == WorkflowSkillChoice::Skill(skill.clone()))
+                .unwrap_or(0),
+        };
+        self.composer.popover = Some(ComposerPopover::WorkflowSkill {
+            step_id: step.id.clone(),
+            selected,
+        });
+    }
+
+    fn activate_composer_workflow_title_menu_action(
+        &mut self,
+        workflow_id: &str,
+        step: &Step,
+        action: ComposerWorkflowTitleMenuAction,
+    ) -> bool {
+        match action {
+            ComposerWorkflowTitleMenuAction::EditHarness => {
+                self.open_composer_workflow_field(ComposerWorkflowFieldHit {
+                    workflow_id: workflow_id.to_owned(),
+                    step_id: step.id.clone(),
+                    field: ComposerWorkflowField::Harness,
+                    area: Rect::default(),
+                });
+                true
+            }
+            ComposerWorkflowTitleMenuAction::EditModel => {
+                self.open_composer_workflow_field(ComposerWorkflowFieldHit {
+                    workflow_id: workflow_id.to_owned(),
+                    step_id: step.id.clone(),
+                    field: ComposerWorkflowField::Model,
+                    area: Rect::default(),
+                });
+                true
+            }
+            ComposerWorkflowTitleMenuAction::EditEffort => {
+                self.open_composer_workflow_field(ComposerWorkflowFieldHit {
+                    workflow_id: workflow_id.to_owned(),
+                    step_id: step.id.clone(),
+                    field: ComposerWorkflowField::Effort,
+                    area: Rect::default(),
+                });
+                true
+            }
+            ComposerWorkflowTitleMenuAction::EditApproval => {
+                let profile = self.effective_workflow_step_profile(workflow_id, step);
+                let selected = settings_approval_entries()
+                    .iter()
+                    .position(|policy| {
+                        *policy == profile.approval_policy.unwrap_or(ApprovalPolicy::AskUser)
+                    })
+                    .unwrap_or(0);
+                self.composer.popover = Some(ComposerPopover::WorkflowApproval {
+                    step_id: step.id.clone(),
+                    selected,
+                });
+                true
+            }
+            ComposerWorkflowTitleMenuAction::EditSkill => {
+                self.open_composer_workflow_skill_editor(workflow_id, step);
+                true
+            }
+            ComposerWorkflowTitleMenuAction::ResetSkill => {
+                self.update_workflow_node_override(workflow_id, &step.id, |override_config| {
+                    override_config.skill = None;
+                })
+            }
+            ComposerWorkflowTitleMenuAction::EditCommand(command_index) => {
+                let commands = self.effective_run_check_commands(workflow_id, step);
+                if let Some(command) = commands.get(command_index) {
+                    self.composer.popover = Some(ComposerPopover::WorkflowCommand {
+                        step_id: step.id.clone(),
+                        command_index,
+                        value: command_line(command),
+                    });
+                }
+                true
+            }
+            ComposerWorkflowTitleMenuAction::RemoveCommand(command_index) => {
+                self.remove_run_check_command_for_step(workflow_id, &step.id, command_index)
+            }
+            ComposerWorkflowTitleMenuAction::AddCommand => {
+                self.composer.popover = Some(ComposerPopover::WorkflowAddCommand {
+                    step_id: step.id.clone(),
+                    value: String::new(),
+                });
+                true
+            }
+            ComposerWorkflowTitleMenuAction::ToggleDeliveryBranching => self
+                .update_workflow_git_delivery(workflow_id, |delivery| {
+                    let next = match delivery.branch_mode {
+                        TaskDeliveryBranchMode::CurrentBranch => TaskDeliveryBranchMode::TaskBranch,
+                        TaskDeliveryBranchMode::TaskBranch => TaskDeliveryBranchMode::CurrentBranch,
+                    };
+                    delivery.set_branch_mode(next);
+                }),
+            ComposerWorkflowTitleMenuAction::ToggleDeliveryPush => self
+                .update_workflow_git_delivery(workflow_id, |delivery| {
+                    delivery.set_push(!delivery.push);
+                }),
+            ComposerWorkflowTitleMenuAction::ToggleDeliveryPullRequest => self
+                .update_workflow_git_delivery(workflow_id, |delivery| {
+                    delivery.set_pull_request(!delivery.pull_request);
+                }),
+        }
+    }
+
+    fn commit_composer_workflow_harness_selection(
+        &mut self,
+        step_id: &str,
+        selected: usize,
+    ) -> bool {
+        if !self.ensure_workspace_owner("update workflow overrides") {
+            return false;
+        }
+        let entries = settings_harness_entries();
+        if let Some(harness) = entries.get(selected).copied() {
+            let workflow_id = self.composer.workflow_id.clone();
+            if let Some(step) = self.composer_workflow_step(step_id) {
+                let profile = self.workflow_harness_selection_profile(&workflow_id, &step, harness);
+                self.update_workflow_node_override(&workflow_id, step_id, |override_config| {
+                    override_config.harness = Some(harness);
+                    override_config.model = profile.model;
+                    override_config.effort = profile.effort;
+                    if !harness_supports_approval_policy(harness) {
+                        override_config.approval_policy = None;
+                    }
+                });
+            }
+        }
+        true
+    }
+
+    fn commit_composer_workflow_model_value(&mut self, step_id: &str, model: &str) -> bool {
+        if !self.ensure_workspace_owner("update workflow overrides") {
+            return false;
+        }
+        let workflow_id = self.composer.workflow_id.clone();
+        self.update_workflow_node_override(&workflow_id, step_id, |override_config| {
+            override_config.model = normalized_optional_value(Some(model));
+        })
+    }
+
+    fn commit_composer_workflow_effort_value(&mut self, step_id: &str, effort: &str) -> bool {
+        if !self.ensure_workspace_owner("update workflow overrides") {
+            return false;
+        }
+        let workflow_id = self.composer.workflow_id.clone();
+        self.update_workflow_node_override(&workflow_id, step_id, |override_config| {
+            override_config.effort = normalized_optional_value(Some(effort));
+        })
+    }
+
+    fn commit_composer_workflow_approval_selection(
+        &mut self,
+        step_id: &str,
+        selected: usize,
+    ) -> bool {
+        if !self.ensure_workspace_owner("update workflow overrides") {
+            return false;
+        }
+        if let Some(policy) = settings_approval_entries().get(selected).copied() {
+            let workflow_id = self.composer.workflow_id.clone();
+            self.update_workflow_node_override(&workflow_id, step_id, |override_config| {
+                override_config.approval_policy = Some(policy);
+            });
+        }
+        true
+    }
+
+    fn commit_composer_workflow_skill_selection(&mut self, step_id: &str, selected: usize) -> bool {
+        if !self.ensure_workspace_owner("update workflow overrides") {
+            return false;
+        }
+        let entries = self.workflow_skill_entries();
+        if let Some(entry) = entries.get(selected).cloned() {
+            let workflow_id = self.composer.workflow_id.clone();
+            self.update_workflow_node_override(&workflow_id, step_id, |override_config| {
+                override_config.skill = match entry.choice {
+                    WorkflowSkillChoice::Default => None,
+                    WorkflowSkillChoice::None => Some(StepSkillOverride::None),
+                    WorkflowSkillChoice::Skill(skill) => Some(StepSkillOverride::Skill(skill)),
+                };
+            });
+        }
+        true
+    }
+
+    fn composer_workflow_model_entry_value(
+        &self,
+        step_id: &str,
+        selected_entry: usize,
+    ) -> Option<String> {
+        let step = self.composer_workflow_step(step_id)?;
+        self.workflow_model_entries_for_step(&self.composer.workflow_id, &step)
+            .get(selected_entry)
+            .map(|entry| entry.value.clone())
+    }
+
+    fn composer_workflow_effort_entry_value(
+        &self,
+        step_id: &str,
+        selected_entry: usize,
+    ) -> Option<String> {
+        let step = self.composer_workflow_step(step_id)?;
+        self.workflow_effort_entries_for_step(&self.composer.workflow_id, &step)
+            .get(selected_entry)
+            .map(|entry| entry.value.clone())
+    }
+
+    fn restore_composer_workflow_title_menu(&mut self, step_id: String, selected: usize) {
+        let entries = self.composer_workflow_title_menu_entries_for_step_id(&step_id);
+        if entries.is_empty() {
+            self.composer.popover = None;
+            return;
+        }
+        self.composer.popover = Some(ComposerPopover::WorkflowTitleMenu {
+            step_id,
+            selected: selected.min(entries.len() - 1),
+        });
+    }
+
+    pub(super) fn handle_composer_workflow_popover_mouse_commit(
+        &mut self,
+        hit_kind: PopoverHitKind,
+    ) {
+        match hit_kind {
+            PopoverHitKind::ComposerWorkflowHarnessEntry(index) => {
+                let previous = self.composer.popover.clone();
+                let Some(ComposerPopover::WorkflowHarness { step_id, .. }) = previous.clone()
+                else {
+                    return;
+                };
+                if self.commit_composer_workflow_harness_selection(&step_id, index) {
+                    self.composer.popover = Some(ComposerPopover::WorkflowHarness {
+                        step_id,
+                        selected: index,
+                    });
+                } else {
+                    self.composer.popover = previous;
+                }
+            }
+            PopoverHitKind::ComposerWorkflowModelEntry(index) => {
+                let previous = self.composer.popover.clone();
+                let Some(ComposerPopover::WorkflowModel { step_id, value, .. }) = previous.clone()
+                else {
+                    return;
+                };
+                let Some(model) = self.composer_workflow_model_entry_value(&step_id, index) else {
+                    self.composer.popover = Some(ComposerPopover::WorkflowModel {
+                        step_id,
+                        value,
+                        selected_entry: None,
+                    });
+                    return;
+                };
+                if self.commit_composer_workflow_model_value(&step_id, &model) {
+                    self.composer.popover = Some(ComposerPopover::WorkflowModel {
+                        step_id,
+                        value: model,
+                        selected_entry: Some(index),
+                    });
+                } else {
+                    self.composer.popover = previous;
+                }
+            }
+            PopoverHitKind::ComposerWorkflowEffortEntry(index) => {
+                let previous = self.composer.popover.clone();
+                let Some(ComposerPopover::WorkflowEffort { step_id, value, .. }) = previous.clone()
+                else {
+                    return;
+                };
+                let Some(effort) = self.composer_workflow_effort_entry_value(&step_id, index)
+                else {
+                    self.composer.popover = Some(ComposerPopover::WorkflowEffort {
+                        step_id,
+                        value,
+                        selected_entry: None,
+                    });
+                    return;
+                };
+                if self.commit_composer_workflow_effort_value(&step_id, &effort) {
+                    self.composer.popover = Some(ComposerPopover::WorkflowEffort {
+                        step_id,
+                        value: effort,
+                        selected_entry: Some(index),
+                    });
+                } else {
+                    self.composer.popover = previous;
+                }
+            }
+            PopoverHitKind::ComposerWorkflowApprovalEntry(index) => {
+                let previous = self.composer.popover.clone();
+                let Some(ComposerPopover::WorkflowApproval { step_id, .. }) = previous.clone()
+                else {
+                    return;
+                };
+                if self.commit_composer_workflow_approval_selection(&step_id, index) {
+                    self.composer.popover = Some(ComposerPopover::WorkflowApproval {
+                        step_id,
+                        selected: index,
+                    });
+                } else {
+                    self.composer.popover = previous;
+                }
+            }
+            PopoverHitKind::ComposerWorkflowTitleMenuEntry(index) => {
+                let Some(ComposerPopover::WorkflowTitleMenu { step_id, .. }) =
+                    self.composer.popover.clone()
+                else {
+                    return;
+                };
+                let entries = self.composer_workflow_title_menu_entries_for_step_id(&step_id);
+                let Some(entry) = entries.get(index).cloned() else {
+                    self.restore_composer_workflow_title_menu(step_id, index);
+                    return;
+                };
+                let workflow_id = self.composer.workflow_id.clone();
+                let Some(step) = self.composer_workflow_step(&step_id) else {
+                    return;
+                };
+                self.composer.popover = None;
+                self.activate_composer_workflow_title_menu_action(
+                    &workflow_id,
+                    &step,
+                    entry.action,
+                );
+                if self.composer.popover.is_none() {
+                    self.restore_composer_workflow_title_menu(step_id, index);
+                }
+            }
+            PopoverHitKind::ComposerWorkflowTitleMenuTrailingAction(index) => {
+                let Some(ComposerPopover::WorkflowTitleMenu { step_id, .. }) =
+                    self.composer.popover.clone()
+                else {
+                    return;
+                };
+                let entries = self.composer_workflow_title_menu_entries_for_step_id(&step_id);
+                let action = entries
+                    .get(index)
+                    .and_then(|entry| entry.trailing_action.clone());
+                if let Some(action) = action {
+                    let workflow_id = self.composer.workflow_id.clone();
+                    if let Some(step) = self.composer_workflow_step(&step_id) {
+                        self.composer.popover = None;
+                        self.activate_composer_workflow_title_menu_action(
+                            &workflow_id,
+                            &step,
+                            action,
+                        );
+                        if self.composer.popover.is_none() {
+                            self.restore_composer_workflow_title_menu(step_id, index);
+                        }
+                    }
+                }
+            }
+            PopoverHitKind::ComposerWorkflowSkillEntry(index) => {
+                let previous = self.composer.popover.clone();
+                let Some(ComposerPopover::WorkflowSkill { step_id, .. }) = previous.clone() else {
+                    return;
+                };
+                if self.commit_composer_workflow_skill_selection(&step_id, index) {
+                    self.composer.popover = Some(ComposerPopover::WorkflowSkill {
+                        step_id,
+                        selected: index,
+                    });
+                } else {
+                    self.composer.popover = previous;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn handle_composer_popover_key(&mut self, key: KeyEvent) {
+        let Some(popover) = self.composer.popover.take() else {
+            return;
+        };
+        match popover {
+            ComposerPopover::Mode { mut selected } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Down | KeyCode::Tab => {
+                    selected = next_index(selected, COMPOSER_MODE_INFOS.len());
+                    self.composer.popover = Some(ComposerPopover::Mode { selected });
+                }
+                KeyCode::Up | KeyCode::BackTab => {
+                    selected = previous_index(selected, COMPOSER_MODE_INFOS.len());
+                    self.composer.popover = Some(ComposerPopover::Mode { selected });
+                }
+                KeyCode::Enter => {
+                    if !self.ensure_workspace_owner("update composer settings") {
+                        self.composer.popover = Some(ComposerPopover::Mode { selected });
+                        return;
+                    }
+                    if let Some(mode) = ComposerMode::all().nth(selected) {
+                        self.composer.mode = mode;
+                        self.persist_composer_config();
+                    }
+                }
+                _ => self.composer.popover = Some(ComposerPopover::Mode { selected }),
+            },
+            ComposerPopover::Target { mut selected } => {
+                let len = self.composer_target_entries().len();
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Down | KeyCode::Tab => {
+                        selected = next_index(selected, len);
+                        self.composer.popover = Some(ComposerPopover::Target { selected });
+                    }
+                    KeyCode::Up | KeyCode::BackTab => {
+                        selected = previous_index(selected, len);
+                        self.composer.popover = Some(ComposerPopover::Target { selected });
+                    }
+                    KeyCode::Enter => {
+                        if !self.ensure_workspace_owner("update composer settings") {
+                            self.composer.popover = Some(ComposerPopover::Target { selected });
+                            return;
+                        }
+                        match self.composer.mode {
+                            ComposerMode::Workflow => {
+                                if let Some(workflow) = self.workflows.get(selected) {
+                                    self.composer.workflow_id = workflow.id.clone();
+                                }
+                            }
+                            ComposerMode::Interactive => {
+                                if let Some(harness) = InteractiveHarness::all().nth(selected) {
+                                    self.composer.interactive_harness = harness;
+                                }
+                            }
+                        }
+                        self.persist_composer_config();
+                    }
+                    _ => self.composer.popover = Some(ComposerPopover::Target { selected }),
+                }
+            }
+            ComposerPopover::Preset { mut selected } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Down | KeyCode::Tab => {
+                    selected = next_index(selected, InteractivePreset::all().count());
+                    self.composer.popover = Some(ComposerPopover::Preset { selected });
+                }
+                KeyCode::Up | KeyCode::BackTab => {
+                    selected = previous_index(selected, InteractivePreset::all().count());
+                    self.composer.popover = Some(ComposerPopover::Preset { selected });
+                }
+                KeyCode::Enter => {
+                    if !self.ensure_workspace_owner("update composer settings") {
+                        self.composer.popover = Some(ComposerPopover::Preset { selected });
+                        return;
+                    }
+                    if let Some(preset) = InteractivePreset::all().nth(selected) {
+                        self.composer.interactive_preset = preset;
+                        self.persist_composer_config();
+                    }
+                }
+                _ => self.composer.popover = Some(ComposerPopover::Preset { selected }),
+            },
+            ComposerPopover::Model {
+                mut value,
+                mut selected_preset,
+            } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Backspace => {
+                    value.pop();
+                    selected_preset = None;
+                    self.composer.popover = Some(ComposerPopover::Model {
+                        value,
+                        selected_preset,
+                    });
+                }
+                KeyCode::Char(ch) if composer_text_char(key).is_some() => {
+                    push_picker_typed_char(&mut value, &mut selected_preset, ch);
+                    self.composer.popover = Some(ComposerPopover::Model {
+                        value,
+                        selected_preset,
+                    });
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    let entries = self.composer_model_entries();
+                    selected_preset = next_optional_index(selected_preset, entries.len());
+                    self.composer.popover = Some(ComposerPopover::Model {
+                        value,
+                        selected_preset,
+                    });
+                }
+                KeyCode::Up | KeyCode::BackTab => {
+                    let entries = self.composer_model_entries();
+                    selected_preset = previous_optional_index(selected_preset, entries.len());
+                    self.composer.popover = Some(ComposerPopover::Model {
+                        value,
+                        selected_preset,
+                    });
+                }
+                KeyCode::Enter => {
+                    if !self.ensure_workspace_owner("update composer settings") {
+                        self.composer.popover = Some(ComposerPopover::Model {
+                            value,
+                            selected_preset,
+                        });
+                        return;
+                    }
+                    let entries = self.composer_model_entries();
+                    let model = selected_preset
+                        .and_then(|index| entries.get(index).map(|entry| entry.value.clone()))
+                        .unwrap_or(value);
+                    self.composer.active_target_config_mut().model =
+                        normalized_optional_value(Some(&model));
+                    self.persist_composer_config();
+                }
+                _ => {
+                    self.composer.popover = Some(ComposerPopover::Model {
+                        value,
+                        selected_preset,
+                    });
+                }
+            },
+            ComposerPopover::Effort {
+                mut value,
+                mut selected_entry,
+            } => {
+                let entries = self.composer_effort_entries();
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Backspace => {
+                        value.pop();
+                        selected_entry = None;
+                        self.composer.popover = Some(ComposerPopover::Effort {
+                            value,
+                            selected_entry,
+                        });
+                    }
+                    KeyCode::Char(ch) if composer_text_char(key).is_some() => {
+                        push_picker_typed_char(&mut value, &mut selected_entry, ch);
+                        self.composer.popover = Some(ComposerPopover::Effort {
+                            value,
+                            selected_entry,
+                        });
+                    }
+                    KeyCode::Down | KeyCode::Tab => {
+                        selected_entry = next_optional_index(selected_entry, entries.len());
+                        self.composer.popover = Some(ComposerPopover::Effort {
+                            value,
+                            selected_entry,
+                        });
+                    }
+                    KeyCode::Up | KeyCode::BackTab => {
+                        selected_entry = previous_optional_index(selected_entry, entries.len());
+                        self.composer.popover = Some(ComposerPopover::Effort {
+                            value,
+                            selected_entry,
+                        });
+                    }
+                    KeyCode::Enter => {
+                        if !self.ensure_workspace_owner("update composer settings") {
+                            self.composer.popover = Some(ComposerPopover::Effort {
+                                value,
+                                selected_entry,
+                            });
+                            return;
+                        }
+                        let effort = selected_entry
+                            .and_then(|index| entries.get(index).map(|entry| entry.value.clone()))
+                            .unwrap_or(value);
+                        self.composer.active_target_config_mut().effort =
+                            normalized_optional_value(Some(&effort));
+                        self.persist_composer_config();
+                    }
+                    _ => {
+                        self.composer.popover = Some(ComposerPopover::Effort {
+                            value,
+                            selected_entry,
+                        });
+                    }
+                }
+            }
+            ComposerPopover::WorkflowHarness {
+                step_id,
+                mut selected,
+            } => {
+                let entries = settings_harness_entries();
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Down | KeyCode::Tab => {
+                        selected = next_index(selected, entries.len());
+                        self.composer.popover =
+                            Some(ComposerPopover::WorkflowHarness { step_id, selected });
+                    }
+                    KeyCode::Up | KeyCode::BackTab => {
+                        selected = previous_index(selected, entries.len());
+                        self.composer.popover =
+                            Some(ComposerPopover::WorkflowHarness { step_id, selected });
+                    }
+                    KeyCode::Enter => {
+                        if !self.commit_composer_workflow_harness_selection(&step_id, selected) {
+                            self.composer.popover =
+                                Some(ComposerPopover::WorkflowHarness { step_id, selected });
+                        }
+                    }
+                    _ => {
+                        self.composer.popover =
+                            Some(ComposerPopover::WorkflowHarness { step_id, selected });
+                    }
+                }
+            }
+            ComposerPopover::WorkflowModel {
+                step_id,
+                mut value,
+                mut selected_entry,
+            } => {
+                let entries = self
+                    .composer_workflow_step(&step_id)
+                    .map(|step| {
+                        self.workflow_model_entries_for_step(&self.composer.workflow_id, &step)
+                    })
+                    .unwrap_or_default();
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Backspace => {
+                        value.pop();
+                        selected_entry = None;
+                        self.composer.popover = Some(ComposerPopover::WorkflowModel {
+                            step_id,
+                            value,
+                            selected_entry,
+                        });
+                    }
+                    KeyCode::Char(ch) if composer_text_char(key).is_some() => {
+                        push_picker_typed_char(&mut value, &mut selected_entry, ch);
+                        self.composer.popover = Some(ComposerPopover::WorkflowModel {
+                            step_id,
+                            value,
+                            selected_entry,
+                        });
+                    }
+                    KeyCode::Down | KeyCode::Tab => {
+                        selected_entry = next_optional_index(selected_entry, entries.len());
+                        self.composer.popover = Some(ComposerPopover::WorkflowModel {
+                            step_id,
+                            value,
+                            selected_entry,
+                        });
+                    }
+                    KeyCode::Up | KeyCode::BackTab => {
+                        selected_entry = previous_optional_index(selected_entry, entries.len());
+                        self.composer.popover = Some(ComposerPopover::WorkflowModel {
+                            step_id,
+                            value,
+                            selected_entry,
+                        });
+                    }
+                    KeyCode::Enter => {
+                        if !self.ensure_workspace_owner("update workflow overrides") {
+                            self.composer.popover = Some(ComposerPopover::WorkflowModel {
+                                step_id,
+                                value,
+                                selected_entry,
+                            });
+                            return;
+                        }
+                        let model = selected_entry
+                            .and_then(|index| entries.get(index).map(|entry| entry.value.clone()))
+                            .unwrap_or(value);
+                        let workflow_id = self.composer.workflow_id.clone();
+                        self.update_workflow_node_override(
+                            &workflow_id,
+                            &step_id,
+                            |override_config| {
+                                override_config.model = normalized_optional_value(Some(&model));
+                            },
+                        );
+                    }
+                    _ => {
+                        self.composer.popover = Some(ComposerPopover::WorkflowModel {
+                            step_id,
+                            value,
+                            selected_entry,
+                        });
+                    }
+                }
+            }
+            ComposerPopover::WorkflowEffort {
+                step_id,
+                mut value,
+                mut selected_entry,
+            } => {
+                let entries = self
+                    .composer_workflow_step(&step_id)
+                    .map(|step| {
+                        self.workflow_effort_entries_for_step(&self.composer.workflow_id, &step)
+                    })
+                    .unwrap_or_default();
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Backspace => {
+                        value.pop();
+                        selected_entry = None;
+                        self.composer.popover = Some(ComposerPopover::WorkflowEffort {
+                            step_id,
+                            value,
+                            selected_entry,
+                        });
+                    }
+                    KeyCode::Char(ch) if composer_text_char(key).is_some() => {
+                        push_picker_typed_char(&mut value, &mut selected_entry, ch);
+                        self.composer.popover = Some(ComposerPopover::WorkflowEffort {
+                            step_id,
+                            value,
+                            selected_entry,
+                        });
+                    }
+                    KeyCode::Down | KeyCode::Tab => {
+                        selected_entry = next_optional_index(selected_entry, entries.len());
+                        self.composer.popover = Some(ComposerPopover::WorkflowEffort {
+                            step_id,
+                            value,
+                            selected_entry,
+                        });
+                    }
+                    KeyCode::Up | KeyCode::BackTab => {
+                        selected_entry = previous_optional_index(selected_entry, entries.len());
+                        self.composer.popover = Some(ComposerPopover::WorkflowEffort {
+                            step_id,
+                            value,
+                            selected_entry,
+                        });
+                    }
+                    KeyCode::Enter => {
+                        if !self.ensure_workspace_owner("update workflow overrides") {
+                            self.composer.popover = Some(ComposerPopover::WorkflowEffort {
+                                step_id,
+                                value,
+                                selected_entry,
+                            });
+                            return;
+                        }
+                        let effort = selected_entry
+                            .and_then(|index| entries.get(index).map(|entry| entry.value.clone()))
+                            .unwrap_or(value);
+                        let workflow_id = self.composer.workflow_id.clone();
+                        self.update_workflow_node_override(
+                            &workflow_id,
+                            &step_id,
+                            |override_config| {
+                                override_config.effort = normalized_optional_value(Some(&effort));
+                            },
+                        );
+                    }
+                    _ => {
+                        self.composer.popover = Some(ComposerPopover::WorkflowEffort {
+                            step_id,
+                            value,
+                            selected_entry,
+                        });
+                    }
+                }
+            }
+            ComposerPopover::WorkflowApproval {
+                step_id,
+                mut selected,
+            } => {
+                let entries = settings_approval_entries();
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Down | KeyCode::Tab => {
+                        selected = next_index(selected, entries.len());
+                        self.composer.popover =
+                            Some(ComposerPopover::WorkflowApproval { step_id, selected });
+                    }
+                    KeyCode::Up | KeyCode::BackTab => {
+                        selected = previous_index(selected, entries.len());
+                        self.composer.popover =
+                            Some(ComposerPopover::WorkflowApproval { step_id, selected });
+                    }
+                    KeyCode::Enter => {
+                        if !self.commit_composer_workflow_approval_selection(&step_id, selected) {
+                            self.composer.popover =
+                                Some(ComposerPopover::WorkflowApproval { step_id, selected });
+                        }
+                    }
+                    _ => {
+                        self.composer.popover =
+                            Some(ComposerPopover::WorkflowApproval { step_id, selected });
+                    }
+                }
+            }
+            ComposerPopover::WorkflowTitleMenu {
+                step_id,
+                mut selected,
+            } => {
+                let entries = self.composer_workflow_title_menu_entries_for_step_id(&step_id);
+                if entries.is_empty() {
+                    return;
+                }
+                selected = selected.min(entries.len() - 1);
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Down | KeyCode::Tab => {
+                        selected = next_index(selected, entries.len());
+                        self.composer.popover =
+                            Some(ComposerPopover::WorkflowTitleMenu { step_id, selected });
+                    }
+                    KeyCode::Up | KeyCode::BackTab => {
+                        selected = previous_index(selected, entries.len());
+                        self.composer.popover =
+                            Some(ComposerPopover::WorkflowTitleMenu { step_id, selected });
+                    }
+                    KeyCode::Enter => {
+                        let workflow_id = self.composer.workflow_id.clone();
+                        if let Some(step) = self.composer_workflow_step(&step_id)
+                            && let Some(entry) = entries.get(selected).cloned()
+                        {
+                            let accepted = self.activate_composer_workflow_title_menu_action(
+                                &workflow_id,
+                                &step,
+                                entry.action,
+                            );
+                            if !accepted && self.composer.popover.is_none() {
+                                self.restore_composer_workflow_title_menu(step_id, selected);
+                            }
+                        }
+                    }
+                    KeyCode::Delete | KeyCode::Backspace => {
+                        let workflow_id = self.composer.workflow_id.clone();
+                        if let Some(step) = self.composer_workflow_step(&step_id)
+                            && let Some(ComposerWorkflowTitleMenuAction::RemoveCommand(
+                                command_index,
+                            )) = entries
+                                .get(selected)
+                                .and_then(|entry| entry.trailing_action.clone())
+                        {
+                            let removed = self.remove_run_check_command_for_step(
+                                &workflow_id,
+                                &step.id,
+                                command_index,
+                            );
+                            if !removed {
+                                self.composer.popover =
+                                    Some(ComposerPopover::WorkflowTitleMenu { step_id, selected });
+                                return;
+                            }
+                            let next_entries =
+                                self.composer_workflow_title_menu_entries_for_step_id(&step_id);
+                            if !next_entries.is_empty() {
+                                selected = selected.min(next_entries.len() - 1);
+                                self.composer.popover =
+                                    Some(ComposerPopover::WorkflowTitleMenu { step_id, selected });
+                            }
+                        } else {
+                            self.composer.popover =
+                                Some(ComposerPopover::WorkflowTitleMenu { step_id, selected });
+                        }
+                    }
+                    _ => {
+                        self.composer.popover =
+                            Some(ComposerPopover::WorkflowTitleMenu { step_id, selected });
+                    }
+                }
+            }
+            ComposerPopover::WorkflowSkill {
+                step_id,
+                mut selected,
+            } => {
+                let entries = self.workflow_skill_entries();
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Down | KeyCode::Tab => {
+                        selected = next_index(selected, entries.len());
+                        self.composer.popover =
+                            Some(ComposerPopover::WorkflowSkill { step_id, selected });
+                    }
+                    KeyCode::Up | KeyCode::BackTab => {
+                        selected = previous_index(selected, entries.len());
+                        self.composer.popover =
+                            Some(ComposerPopover::WorkflowSkill { step_id, selected });
+                    }
+                    KeyCode::Enter => {
+                        if !self.ensure_workspace_owner("update workflow overrides") {
+                            self.composer.popover =
+                                Some(ComposerPopover::WorkflowSkill { step_id, selected });
+                            return;
+                        }
+                        if let Some(entry) = entries.get(selected).cloned() {
+                            let workflow_id = self.composer.workflow_id.clone();
+                            self.update_workflow_node_override(
+                                &workflow_id,
+                                &step_id,
+                                |override_config| {
+                                    override_config.skill = match entry.choice {
+                                        WorkflowSkillChoice::Default => None,
+                                        WorkflowSkillChoice::None => Some(StepSkillOverride::None),
+                                        WorkflowSkillChoice::Skill(skill) => {
+                                            Some(StepSkillOverride::Skill(skill))
+                                        }
+                                    };
+                                },
+                            );
+                        }
+                    }
+                    _ => {
+                        self.composer.popover =
+                            Some(ComposerPopover::WorkflowSkill { step_id, selected });
+                    }
+                }
+            }
+            ComposerPopover::WorkflowCommand {
+                step_id,
+                command_index,
+                mut value,
+            } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Backspace => {
+                    value.pop();
+                    self.composer.popover = Some(ComposerPopover::WorkflowCommand {
+                        step_id,
+                        command_index,
+                        value,
+                    });
+                }
+                KeyCode::Char(ch)
+                    if !ch.is_control()
+                        && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) =>
+                {
+                    value.push(ch);
+                    self.composer.popover = Some(ComposerPopover::WorkflowCommand {
+                        step_id,
+                        command_index,
+                        value,
+                    });
+                }
+                KeyCode::Enter => match parse_command_line(&value) {
+                    Ok(command) => {
+                        if !self.ensure_workspace_owner("update run-check commands") {
+                            self.composer.popover = Some(ComposerPopover::WorkflowCommand {
+                                step_id,
+                                command_index,
+                                value,
+                            });
+                            return;
+                        }
+                        let workflow_id = self.composer.workflow_id.clone();
+                        self.set_run_check_command_for_step(
+                            &workflow_id,
+                            &step_id,
+                            command_index,
+                            command,
+                        );
+                    }
+                    Err(error) => {
+                        self.error_message = Some(format!("{error:#}"));
+                        self.composer.popover = Some(ComposerPopover::WorkflowCommand {
+                            step_id,
+                            command_index,
+                            value,
+                        });
+                    }
+                },
+                _ => {
+                    self.composer.popover = Some(ComposerPopover::WorkflowCommand {
+                        step_id,
+                        command_index,
+                        value,
+                    });
+                }
+            },
+            ComposerPopover::WorkflowAddCommand { step_id, mut value } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Backspace => {
+                    value.pop();
+                    self.composer.popover =
+                        Some(ComposerPopover::WorkflowAddCommand { step_id, value });
+                }
+                KeyCode::Char(ch)
+                    if !ch.is_control()
+                        && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) =>
+                {
+                    value.push(ch);
+                    self.composer.popover =
+                        Some(ComposerPopover::WorkflowAddCommand { step_id, value });
+                }
+                KeyCode::Enter => match parse_command_line(&value) {
+                    Ok(command) => {
+                        if !self.ensure_workspace_owner("update run-check commands") {
+                            self.composer.popover =
+                                Some(ComposerPopover::WorkflowAddCommand { step_id, value });
+                            return;
+                        }
+                        let workflow_id = self.composer.workflow_id.clone();
+                        self.add_run_check_command_for_step(&workflow_id, &step_id, command);
+                    }
+                    Err(error) => {
+                        self.error_message = Some(format!("{error:#}"));
+                        self.composer.popover =
+                            Some(ComposerPopover::WorkflowAddCommand { step_id, value });
+                    }
+                },
+                _ => {
+                    self.composer.popover =
+                        Some(ComposerPopover::WorkflowAddCommand { step_id, value });
+                }
+            },
+        }
+    }
+
+    fn handle_composer_popover_paste(&mut self, text: &str) {
+        let text = normalize_single_line_paste(text);
+        let Some(popover) = self.composer.popover.take() else {
+            return;
+        };
+        match popover {
+            ComposerPopover::Model {
+                mut value,
+                mut selected_preset,
+            } => {
+                push_picker_pasted_text(&mut value, &mut selected_preset, &text);
+                self.composer.popover = Some(ComposerPopover::Model {
+                    value,
+                    selected_preset,
+                });
+            }
+            ComposerPopover::Effort {
+                mut value,
+                mut selected_entry,
+            } => {
+                push_picker_pasted_text(&mut value, &mut selected_entry, &text);
+                self.composer.popover = Some(ComposerPopover::Effort {
+                    value,
+                    selected_entry,
+                });
+            }
+            ComposerPopover::WorkflowModel {
+                step_id,
+                mut value,
+                mut selected_entry,
+            } => {
+                push_picker_pasted_text(&mut value, &mut selected_entry, &text);
+                self.composer.popover = Some(ComposerPopover::WorkflowModel {
+                    step_id,
+                    value,
+                    selected_entry,
+                });
+            }
+            ComposerPopover::WorkflowEffort {
+                step_id,
+                mut value,
+                mut selected_entry,
+            } => {
+                push_picker_pasted_text(&mut value, &mut selected_entry, &text);
+                self.composer.popover = Some(ComposerPopover::WorkflowEffort {
+                    step_id,
+                    value,
+                    selected_entry,
+                });
+            }
+            ComposerPopover::WorkflowCommand {
+                step_id,
+                command_index,
+                mut value,
+            } => {
+                value.push_str(&text);
+                self.composer.popover = Some(ComposerPopover::WorkflowCommand {
+                    step_id,
+                    command_index,
+                    value,
+                });
+            }
+            ComposerPopover::WorkflowAddCommand { step_id, mut value } => {
+                value.push_str(&text);
+                self.composer.popover =
+                    Some(ComposerPopover::WorkflowAddCommand { step_id, value });
+            }
+            other => {
+                self.composer.popover = Some(other);
+            }
+        }
+    }
+
+    pub(super) fn handle_composer_mouse_down(&mut self, column: u16, row: u16) {
+        self.focus_pane = FocusPane::Composer;
+        self.composer.popover = None;
+        if let Some(hit) = self
+            .layout
+            .composer_control_hits
+            .iter()
+            .find(|hit| hit.y == row && column >= hit.x_start && column <= hit.x_end)
+            .cloned()
+        {
+            self.composer.slash_completion = None;
+            self.composer.file_completion = None;
+            self.composer.clear_selection();
+            self.composer.focus = composer_focus_for_chip(hit.control);
+            self.open_composer_popover_for_focus();
+        } else if let Some(hit) = self
+            .layout
+            .composer_workflow_field_hits
+            .iter()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .cloned()
+        {
+            self.composer.slash_completion = None;
+            self.composer.file_completion = None;
+            self.composer.clear_selection();
+            self.composer.focus = ComposerFocus::Prompt;
+            self.open_composer_workflow_field(hit);
+        } else if let Some(hit) = self
+            .layout
+            .composer_workflow_title_hits
+            .iter()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .cloned()
+        {
+            self.composer.slash_completion = None;
+            self.composer.file_completion = None;
+            self.composer.clear_selection();
+            self.composer.focus = ComposerFocus::Prompt;
+            self.open_composer_workflow_title_menu(hit);
+        } else {
+            self.composer.focus = ComposerFocus::Prompt;
+            if let Some(position) = self.composer_prompt_mouse_position(column, row) {
+                let target = position
+                    .selection_target
+                    .unwrap_or((position.raw_cursor, position.raw_cursor));
+                let double_click = self.record_click(ClickTarget::ComposerPrompt {
+                    start: target.0,
+                    end: target.1,
+                });
+                if double_click {
+                    if target.0 < target.1 {
+                        self.composer.select_range(target.0, target.1);
+                        self.composer.slash_completion = None;
+                        self.composer.file_completion = None;
+                    } else {
+                        self.composer.cursor = position.raw_cursor;
+                        self.composer.clear_selection();
+                    }
+                } else {
+                    self.composer.cursor = position.raw_cursor;
+                    self.composer.begin_selection_drag(position.raw_cursor);
+                    self.refresh_slash_completion(true);
+                    self.refresh_file_completion(true);
+                }
+            } else {
+                self.composer.clear_selection();
+                self.refresh_slash_completion(true);
+                self.refresh_file_completion(true);
+            }
+        }
+        self.composer.reset_caret_blink();
+    }
+
+    pub(super) fn handle_composer_mouse_drag(&mut self, column: u16, row: u16) -> bool {
+        if !self
+            .composer
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.dragging)
+        {
+            return false;
+        }
+        let Some(raw_cursor) = self.composer_prompt_drag_raw_cursor(column, row) else {
+            return false;
+        };
+        self.composer.update_selection_focus(raw_cursor);
+        if self.composer.selection_range().is_some() {
+            self.composer.slash_completion = None;
+            self.composer.file_completion = None;
+        }
+        self.composer.reset_caret_blink();
+        true
+    }
+
+    pub(super) fn finish_composer_selection_drag(&mut self) {
+        self.composer.finish_selection_drag();
+    }
+
+    fn composer_prompt_mouse_position(
+        &mut self,
+        column: u16,
+        row: u16,
+    ) -> Option<ComposerPromptMousePosition> {
+        let composer_area = self.layout.composer?;
+        let prompt_area = self.composer_prompt_area(composer_area);
+        if row < prompt_area.y || row >= prompt_area.y.saturating_add(prompt_area.height) {
+            return None;
+        }
+        let prompt_width =
+            usize::from(prompt_area.width).saturating_sub(COMPOSER_PROMPT_PREFIX_WIDTH);
+        let raw_cursor = self.composer_render_cursor();
+        let prompt_render = self.composer_prompt_render_data(prompt_width);
+        let display_cursor = prompt_render
+            .display_model
+            .display_cursor_for_raw(&self.composer.prompt, raw_cursor);
+        let viewport = composer_prompt_viewport_from_visual_rows(
+            &prompt_render.display_model.text,
+            &prompt_render.visual_rows,
+            display_cursor,
+            usize::from(prompt_area.height),
+            true,
+        );
+        let viewport_row = usize::from(row.saturating_sub(prompt_area.y));
+        let prompt_x = prompt_area
+            .x
+            .saturating_add(COMPOSER_PROMPT_PREFIX_WIDTH as u16);
+        let column = usize::from(column.saturating_sub(prompt_x));
+        let display_cursor = composer_cursor_for_click(
+            &prompt_render.display_model.text,
+            &viewport,
+            viewport_row,
+            column,
+        );
+        let raw_cursor = prompt_render
+            .display_model
+            .raw_cursor_for_display(display_cursor);
+        let selection_target = composer_display_index_for_click_char(
+            &prompt_render.display_model.text,
+            &viewport,
+            viewport_row,
+            column,
+        )
+        .and_then(|display_index| {
+            composer_prompt_selection_target_for_display_index(
+                &prompt_render.display_model,
+                display_index,
+            )
+        });
+        Some(ComposerPromptMousePosition {
+            raw_cursor,
+            selection_target,
+        })
+    }
+
+    fn composer_prompt_drag_raw_cursor(&mut self, column: u16, row: u16) -> Option<usize> {
+        let composer_area = self.layout.composer?;
+        let prompt_area = self.composer_prompt_area(composer_area);
+        let prompt_width =
+            usize::from(prompt_area.width).saturating_sub(COMPOSER_PROMPT_PREFIX_WIDTH);
+        let raw_focus = self
+            .composer
+            .selection
+            .as_ref()
+            .map_or(self.composer.cursor, |selection| selection.focus);
+        let prompt_render = self.composer_prompt_render_data(prompt_width);
+        let display_focus = prompt_render
+            .display_model
+            .display_cursor_for_raw(&self.composer.prompt, raw_focus);
+        let prompt_x = prompt_area
+            .x
+            .saturating_add(COMPOSER_PROMPT_PREFIX_WIDTH as u16);
+        let column = usize::from(column.saturating_sub(prompt_x));
+
+        let display_cursor =
+            if row >= prompt_area.y && row < prompt_area.y.saturating_add(prompt_area.height) {
+                let viewport = composer_prompt_viewport_from_visual_rows(
+                    &prompt_render.display_model.text,
+                    &prompt_render.visual_rows,
+                    display_focus,
+                    usize::from(prompt_area.height),
+                    true,
+                );
+                composer_cursor_for_click(
+                    &prompt_render.display_model.text,
+                    &viewport,
+                    usize::from(row.saturating_sub(prompt_area.y)),
+                    column,
+                )
+            } else {
+                let current_row = cursor_visual_row(&prompt_render.visual_rows, display_focus);
+                let target_row = if row < prompt_area.y {
+                    current_row.saturating_sub(1)
+                } else {
+                    current_row
+                        .saturating_add(1)
+                        .min(prompt_render.visual_rows.len().saturating_sub(1))
+                };
+                composer_cursor_for_visual_row_column(
+                    &prompt_render.display_model.text,
+                    &prompt_render.visual_rows,
+                    target_row,
+                    column,
+                )
+            };
+
+        Some(
+            prompt_render
+                .display_model
+                .raw_cursor_for_display(display_cursor),
+        )
+    }
+
+    fn open_composer_workflow_title_menu(&mut self, hit: ComposerWorkflowTitleHit) {
+        let Some(step) = self.composer_workflow_step(&hit.step_id) else {
+            return;
+        };
+        if self
+            .composer_workflow_title_menu_entries(&hit.workflow_id, &step)
+            .is_empty()
+        {
+            return;
+        }
+        self.composer.popover = Some(ComposerPopover::WorkflowTitleMenu {
+            step_id: hit.step_id,
+            selected: 0,
+        });
+    }
+
+    fn open_composer_workflow_field(&mut self, hit: ComposerWorkflowFieldHit) {
+        let Some(step) = self
+            .workflow_graph_for_id(&hit.workflow_id)
+            .ok()
+            .and_then(|graph| graph.step(&hit.step_id).cloned())
+        else {
+            return;
+        };
+        match hit.field {
+            ComposerWorkflowField::Automation => {
+                let next = match self.effective_workflow_step_automation(&hit.workflow_id, &step) {
+                    StepAutomationMode::Manual => StepAutomationMode::Automatic,
+                    StepAutomationMode::Automatic => StepAutomationMode::Manual,
+                };
+                self.update_workflow_node_override(
+                    &hit.workflow_id,
+                    &hit.step_id,
+                    |override_config| {
+                        override_config.automation = (next != step.automation).then_some(next);
+                    },
+                );
+            }
+            ComposerWorkflowField::Bypass => {
+                let next = !self.effective_workflow_step_bypass(&hit.workflow_id, &step);
+                self.update_workflow_node_override(
+                    &hit.workflow_id,
+                    &hit.step_id,
+                    |override_config| {
+                        override_config.bypass = next;
+                    },
+                );
+            }
+            ComposerWorkflowField::Harness => {
+                let profile = self.effective_workflow_step_profile(&hit.workflow_id, &step);
+                let selected = settings_harness_entries()
+                    .iter()
+                    .position(|harness| *harness == profile.harness)
+                    .unwrap_or(0);
+                self.composer.popover = Some(ComposerPopover::WorkflowHarness {
+                    step_id: hit.step_id,
+                    selected,
+                });
+            }
+            ComposerWorkflowField::Model => {
+                let value = self
+                    .workflow_node_override(&hit.workflow_id, &hit.step_id)
+                    .and_then(|override_config| override_config.model.clone())
+                    .unwrap_or_else(|| {
+                        self.effective_workflow_step_profile(&hit.workflow_id, &step)
+                            .model
+                            .unwrap_or_default()
+                    });
+                let entries = self.workflow_model_entries_for_step(&hit.workflow_id, &step);
+                let selected_entry = matching_picker_entry(&value, &entries);
+                self.composer.popover = Some(ComposerPopover::WorkflowModel {
+                    step_id: hit.step_id,
+                    value,
+                    selected_entry,
+                });
+            }
+            ComposerWorkflowField::Effort => {
+                let value = self
+                    .workflow_node_override(&hit.workflow_id, &hit.step_id)
+                    .and_then(|override_config| override_config.effort.clone())
+                    .unwrap_or_else(|| {
+                        self.effective_workflow_step_profile(&hit.workflow_id, &step)
+                            .effort
+                            .unwrap_or_default()
+                    });
+                let entries = self.workflow_effort_entries_for_step(&hit.workflow_id, &step);
+                let selected_entry = matching_picker_entry(&value, &entries);
+                self.composer.popover = Some(ComposerPopover::WorkflowEffort {
+                    step_id: hit.step_id,
+                    value,
+                    selected_entry,
+                });
+            }
+        }
+    }
+
+    fn submit_composer(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<bool> {
+        if slash_command_line(&self.composer.prompt).is_some() {
+            return self.submit_slash_command(app_tx, log_tx);
+        }
+        if self.focused_codex_session_embeds_composer() {
+            self.composer.mode = ComposerMode::Interactive;
+            self.composer.interactive_harness = InteractiveHarness::Codex;
+            self.submit_interactive_composer(app_tx)?;
+            return Ok(false);
+        }
+        match self.composer.mode {
+            ComposerMode::Workflow => {
+                self.submit_workflow_composer(app_tx, log_tx)?;
+                Ok(false)
+            }
+            ComposerMode::Interactive => {
+                self.submit_interactive_composer(app_tx)?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn submit_slash_command(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<bool> {
+        if let Some(line) = slash_command_line(&self.composer.prompt) {
+            let line = line.to_owned();
+            let (token, rest) = split_slash_command_line(&line);
+            if !self.composer.image_attachments.is_empty()
+                && slash_command_rejects_image_attachments(token)
+            {
+                self.error_message = Some(format!("{token} does not accept image attachments"));
+                return Ok(false);
+            }
+            if let Some(command) = slash_command_by_name_with_skills(
+                token,
+                &self.workflows,
+                self.discovered_skill_names(),
+            ) && self.apply_slash_selector_command(&command)
+            {
+                return Ok(false);
+            }
+            if let Some(command) = slash_command_by_name_with_skills(
+                token,
+                &self.workflows,
+                self.discovered_skill_names(),
+            ) && let SlashCommandKind::Skill { skill } = command.kind
+            {
+                self.submit_interactive_skill_command(skill, rest.trim_start(), app_tx)?;
+                return Ok(false);
+            }
+            if matches!(token, "/exit" | "/quit") {
+                self.composer.clear_prompt();
+                self.reset_file_mention_candidate_refresh_session();
+                self.composer.slash_completion = None;
+                self.composer.file_completion = None;
+                self.composer.reset_caret_blink();
+                return Ok(self.request_quit());
+            }
+            if token == "/audit-codebase" {
+                if let Err(error) = self.submit_audit_codebase_command(rest.trim_start(), app_tx) {
+                    self.error_message = Some(format!("{error:#}"));
+                }
+                return Ok(false);
+            }
+            if token == "/for-each" {
+                if let Err(error) = self.submit_for_each_command(rest.trim_start(), app_tx, log_tx)
+                {
+                    self.error_message = Some(format!("{error:#}"));
+                }
+                return Ok(false);
+            }
+            if token == "/backlog" {
+                if let Err(error) = self.submit_backlog_slash_command(rest, app_tx) {
+                    self.error_message = Some(format!("{error:#}"));
+                }
+                return Ok(false);
+            }
+            if token == "/suggest-features" {
+                if let Err(error) = self.submit_suggest_features_command(rest.trim_start(), app_tx)
+                {
+                    self.error_message = Some(format!("{error:#}"));
+                }
+                return Ok(false);
+            }
+            if token == "/git" {
+                if !self.ensure_workspace_owner("queue git commands") {
+                    return Ok(false);
+                }
+                let args = parse_git_args(rest.trim_start())?;
+                let parsed = parse_git_queue_command(args);
+                let git_base = self.git_base_dir().to_path_buf();
+                match enqueue_git_command_with_stage_all(
+                    &git_base,
+                    parsed.args,
+                    parsed.queue_commit,
+                    parsed.stage_all,
+                ) {
+                    Ok(item_id) => {
+                        self.status_message = Some(format!("queued git item {item_id}"));
+                        self.refresh_queue();
+                        self.start_queue_worker_if_needed(app_tx);
+                    }
+                    Err(error) => self.error_message = Some(format!("{error:#}")),
+                }
+                self.composer.clear_prompt();
+                self.reset_file_mention_candidate_refresh_session();
+                self.composer.slash_completion = None;
+                self.composer.file_completion = None;
+                self.composer.reset_caret_blink();
+                return Ok(false);
+            }
+            if token == "/serial" {
+                self.submit_serial_workflow_slash_command(rest.trim_start(), app_tx, log_tx)?;
+                return Ok(false);
+            }
+        }
+        let spec = match slash_command_spec(&self.composer.prompt) {
+            Ok(Some(spec)) => spec,
+            Ok(None) => return Ok(false),
+            Err(error) => {
+                self.error_message = Some(format!("{error:#}"));
+                return Ok(false);
+            }
+        };
+        if let Err(error) = self.open_process_tab(spec, app_tx) {
+            self.error_message = Some(format!("terminal launch failed: {error:#}"));
+            return Ok(false);
+        }
+        self.composer.clear_prompt();
+        self.reset_file_mention_candidate_refresh_session();
+        self.composer.slash_completion = None;
+        self.composer.file_completion = None;
+        self.composer.reset_caret_blink();
+        Ok(false)
+    }
+
+    fn submit_workflow_composer(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<()> {
+        let (depends_on, prompt) = parse_leading_dependencies(&self.composer.prompt)?;
+        let Some(task) = self.composer_submission_prompt(&prompt)? else {
+            self.error_message = Some("task is required".to_owned());
+            return Ok(());
+        };
+        let workflow_id = self.composer.workflow_id.clone();
+        let options = self
+            .workflow_composer_run_options()
+            .with_depends_on(depends_on);
+        let mut input = WorkflowInput {
+            user_prompt: task,
+            target: Utf8PathBuf::from(self.target_input.trim()),
+            input: None,
+            image_attachments: Vec::new(),
+        };
+        let registry = built_in_registry()?;
+        let graph = registry.require(&workflow_id)?.graph(&input)?;
+        if !self.validate_workflow_image_capability_preflight(&input.target, &graph, &options)? {
+            return Ok(());
+        }
+        input.image_attachments = self.persist_composer_images_for_workflow_submission()?;
+        self.launch_start_run(workflow_id, input, None, options, app_tx, log_tx);
+        Ok(())
+    }
+
+    fn submit_serial_workflow_slash_command(
+        &mut self,
+        prompt: &str,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<()> {
+        let (depends_on, prompt) = parse_leading_dependencies(prompt)?;
+        let Some(task) = self.composer_submission_prompt(&prompt)? else {
+            self.error_message = Some("task is required".to_owned());
+            return Ok(());
+        };
+        let workflow_id = self.composer.workflow_id.clone();
+        let options = self
+            .workflow_options(&workflow_id)
+            .with_serial(true)
+            .with_depends_on(depends_on);
+        let mut input = WorkflowInput {
+            user_prompt: task,
+            target: Utf8PathBuf::from(self.target_input.trim()),
+            input: None,
+            image_attachments: Vec::new(),
+        };
+        let registry = built_in_registry()?;
+        let graph = registry.require(&workflow_id)?.graph(&input)?;
+        if !self.validate_workflow_image_capability_preflight(&input.target, &graph, &options)? {
+            return Ok(());
+        }
+        input.image_attachments = self.persist_composer_images_for_workflow_submission()?;
+        self.launch_start_run(workflow_id, input, None, options, app_tx, log_tx);
+        Ok(())
+    }
+
+    fn submit_for_each_command(
+        &mut self,
+        args: &str,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        _log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<()> {
+        if self.composer.mode != ComposerMode::Workflow {
+            self.error_message = Some("/for-each is only available in workflow mode".to_owned());
+            return Ok(());
+        }
+
+        let (depends_on, args) = parse_leading_dependencies(args)?;
+        let command = parse_for_each_command(&args)?;
+        let batch_id = Uuid::new_v4();
+        let workflow_id = self.composer.workflow_id.clone();
+        let target = Utf8PathBuf::from(self.target_input.trim());
+        let options = self
+            .workflow_composer_run_options()
+            .with_depends_on(depends_on);
+
+        match command.source {
+            ForEachCommandSource::Literal(items) => {
+                let batch = ForEachResolvedBatch {
+                    batch_id,
+                    workflow_id,
+                    target,
+                    options,
+                    source: ForEachSource::Literal,
+                    items,
+                    prompt_template: command.prompt_template,
+                    serial: command.serial,
+                    max_items: command.max_items,
+                };
+                self.resolve_for_each_batch_or_confirm(batch, Some(app_tx))?;
+            }
+            ForEachCommandSource::Prompt(source_prompt) => {
+                self.launch_for_each_extractor(
+                    ForEachExtractorRequest {
+                        batch_id,
+                        workflow_id,
+                        target,
+                        options,
+                        source_prompt,
+                        prompt_template: command.prompt_template,
+                        serial: command.serial,
+                        max_items: command.max_items,
+                    },
+                    app_tx,
+                )?;
+            }
+        }
+
+        self.clear_submitted_composer_prompt();
+        Ok(())
+    }
+
+    fn submit_audit_codebase_command(
+        &mut self,
+        args: &str,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        if self.composer.mode != ComposerMode::Workflow {
+            self.error_message =
+                Some("/audit-codebase is only available in workflow mode".to_owned());
+            return Ok(());
+        }
+
+        let command = parse_audit_codebase_command(args)?;
+        let selected_workflow_id = self.composer.workflow_id.clone();
+        let selected_workflow_options = self
+            .workflow_composer_run_options()
+            .with_depends_on(command.depends_on.clone());
+        let request = AuditCodebaseExtractorRequest {
+            target: Utf8PathBuf::from(self.target_input.trim()),
+            options: self
+                .workflow_options("ask")
+                .with_depends_on(command.depends_on),
+            focus: command.focus,
+            deep: command.deep,
+            max_modules: command.max_modules,
+            yes: command.yes,
+            findings_action: command.findings_action,
+            min_severity: command.min_severity,
+            selected_workflow_id,
+            selected_workflow_options,
+        };
+
+        self.launch_audit_codebase_modules(request, app_tx)?;
+        self.clear_submitted_composer_prompt();
+        Ok(())
+    }
+
+    fn submit_backlog_slash_command(
+        &mut self,
+        args: &str,
+        _app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        let (depends_on, prompt) = parse_leading_dependencies(args)?;
+        let prompt = if prompt.trim().is_empty() && !self.composer.image_attachments.is_empty() {
+            PromptCatalog::load_from_owner(&self.state_dir)?.render(
+                "tui.image_only_fallback",
+                None,
+                &crate::prompt_catalog::PromptValues::new(),
+            )?
+        } else {
+            prompt
+        };
+        if prompt.trim().is_empty() && self.composer.image_attachments.is_empty() {
+            self.composer.clear_prompt();
+            self.reset_file_mention_candidate_refresh_session();
+            self.composer.slash_completion = None;
+            self.composer.file_completion = None;
+            self.reveal_side_panel(SidePanel::Backlog);
+            return Ok(());
+        }
+        if self.composer.mode != ComposerMode::Workflow {
+            self.error_message = Some("/backlog add is only available in workflow mode".to_owned());
+            return Ok(());
+        }
+        if !self.ensure_workspace_owner("add backlog items") {
+            return Ok(());
+        }
+
+        let workflow_id = self.composer.workflow_id.clone();
+        let item = add_backlog_item(
+            &self.state_dir,
+            prompt,
+            workflow_id,
+            depends_on,
+            &self.composer.image_attachments,
+        )?;
+        self.refresh_backlog();
+        if let Some(index) = self
+            .backlog_items
+            .iter()
+            .position(|existing| existing.id == item.id)
+        {
+            self.backlog_selected_line = index;
+            self.backlog_scroll = index;
+        }
+        self.clear_submitted_composer_prompt();
+        self.reveal_side_panel(SidePanel::Backlog);
+        self.status_message = Some("added backlog item".to_owned());
+        Ok(())
+    }
+
+    fn submit_suggest_features_command(
+        &mut self,
+        focus_prompt: &str,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        if self.composer.mode != ComposerMode::Workflow {
+            self.error_message =
+                Some("/suggest-features is only available in workflow mode".to_owned());
+            return Ok(());
+        }
+
+        self.launch_feature_suggestions(focus_prompt.trim().to_owned(), app_tx)?;
+        self.clear_submitted_composer_prompt();
+        Ok(())
+    }
+
+    fn launch_for_each_extractor(
+        &mut self,
+        request: ForEachExtractorRequest,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        if !self.ensure_workspace_owner("launch /for-each item extractors") {
+            bail!("passive TUI cannot launch /for-each item extractors");
+        }
+        let workflow_id = FOR_EACH_EXTRACTOR_WORKFLOW_ID.to_owned();
+        let input = WorkflowInput {
+            user_prompt: request.source_prompt.clone(),
+            target: request.target.clone(),
+            input: Some(serde_json::json!({
+                "for_each": {
+                    "batch_id": request.batch_id.to_string(),
+                    "workflow_id": request.workflow_id.clone(),
+                    "source": "from_prompt",
+                    "serial": request.serial,
+                    "max_items": request.max_items,
+                    "prompt_template": request.prompt_template.clone(),
+                }
+            })),
+            image_attachments: Vec::new(),
+        };
+        let options =
+            TaskOptions::default().with_depends_on(request.options.depends_on().iter().copied());
+        let outcome = TaskRunner::new(built_in_registry()?, HarnessAdapterMap::real())
+            .prepare_start_with_storage_base(
+                &workflow_id,
+                input.clone(),
+                1,
+                options.clone(),
+                Some(&self.state_dir),
+            )?;
+        let task_id = outcome.task_id;
+        if outcome.status == TaskStatus::Blocked {
+            self.refresh_tasks();
+            self.status_message = Some(format!("/for-each item extractor {task_id} blocked"));
+            return Ok(());
+        }
+        let manifest =
+            TuiLaunchManifest::start_workflow(workflow_id.clone(), input.clone(), 1, options);
+        self.pending_for_each_extractors.insert(task_id, request);
+        if let Err(error) = self.enqueue_prepared_task(
+            outcome,
+            workflow_id,
+            Some(input.user_prompt),
+            None,
+            false,
+            true,
+            &manifest,
+            app_tx,
+        ) {
+            self.pending_for_each_extractors.remove(&task_id);
+            return Err(error);
+        }
+        self.status_message = Some(format!("/for-each item extractor queued as {task_id}"));
+        Ok(())
+    }
+
+    fn launch_feature_suggestions(
+        &mut self,
+        focus_prompt: String,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        if !self.ensure_workspace_owner("launch /suggest-features tasks") {
+            bail!("passive TUI cannot launch /suggest-features tasks");
+        }
+        let workflow_id = SUGGEST_FEATURES_WORKFLOW_ID.to_owned();
+        let selected_workflow_id = self.composer.workflow_id.clone();
+        let input = WorkflowInput {
+            user_prompt: focus_prompt.clone(),
+            target: Utf8PathBuf::from(self.target_input.trim()),
+            input: Some(serde_json::json!({
+                "suggest_features": {
+                    "selected_workflow_id": selected_workflow_id,
+                    "focus_prompt": focus_prompt,
+                }
+            })),
+            image_attachments: Vec::new(),
+        };
+        let options = TaskOptions::default();
+        let outcome = TaskRunner::new(built_in_registry()?, HarnessAdapterMap::real())
+            .prepare_start_with_storage_base(
+                &workflow_id,
+                input.clone(),
+                1,
+                options.clone(),
+                Some(&self.state_dir),
+            )?;
+        let task_id = outcome.task_id;
+        ArtifactStore::find_from(&self.state_dir, task_id)?
+            .set_favorite(true)
+            .with_context(|| format!("favoriting /suggest-features task {task_id}"))?;
+        if outcome.status == TaskStatus::Blocked {
+            self.refresh_tasks();
+            self.status_message = Some(format!("/suggest-features task {task_id} blocked"));
+            return Ok(());
+        }
+        let manifest =
+            TuiLaunchManifest::start_workflow(workflow_id.clone(), input.clone(), 1, options);
+        self.pending_feature_suggestions.insert(task_id);
+        if let Err(error) = self.enqueue_prepared_task(
+            outcome,
+            workflow_id,
+            Some(input.user_prompt),
+            None,
+            false,
+            true,
+            &manifest,
+            app_tx,
+        ) {
+            self.pending_feature_suggestions.remove(&task_id);
+            return Err(error);
+        }
+        self.status_message = Some(format!("/suggest-features queued as {task_id}"));
+        Ok(())
+    }
+
+    fn launch_audit_codebase_modules(
+        &mut self,
+        request: AuditCodebaseExtractorRequest,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        if !self.ensure_workspace_owner("launch /audit-codebase extractors") {
+            bail!("passive TUI cannot launch /audit-codebase extractors");
+        }
+        let workflow_id = AUDIT_CODEBASE_MODULES_WORKFLOW_ID.to_owned();
+        let mut audit_input = serde_json::json!({
+            "focus": &request.focus,
+            "deep": request.deep,
+            "max_modules": request.max_modules,
+            "findings_action": request.findings_action.as_str(),
+            "selected_workflow_id": &request.selected_workflow_id,
+        });
+        add_audit_min_severity(&mut audit_input, request.min_severity);
+        let input = WorkflowInput {
+            user_prompt: request.focus.clone(),
+            target: request.target.clone(),
+            input: Some(serde_json::json!({
+                "audit_codebase": audit_input
+            })),
+            image_attachments: Vec::new(),
+        };
+        let options =
+            TaskOptions::default().with_depends_on(request.options.depends_on().iter().copied());
+        let outcome = TaskRunner::new(built_in_registry()?, HarnessAdapterMap::real())
+            .prepare_start_with_storage_base(
+                &workflow_id,
+                input.clone(),
+                1,
+                options.clone(),
+                Some(&self.state_dir),
+            )?;
+        let task_id = outcome.task_id;
+        let store = ArtifactStore::find_from(&self.state_dir, task_id)?;
+        let mut metadata = store.read_metadata()?;
+        metadata.title = AUDIT_CODEBASE_MODULES_TITLE.to_owned();
+        metadata.touch();
+        store.replace_metadata(&metadata)?;
+        if outcome.status == TaskStatus::Blocked {
+            self.refresh_tasks();
+            self.status_message = Some(format!("/audit-codebase extractor {task_id} blocked"));
+            return Ok(());
+        }
+        let manifest =
+            TuiLaunchManifest::start_workflow(workflow_id.clone(), input.clone(), 1, options)
+                .with_audit_codebase_request(request);
+        self.enqueue_prepared_task(
+            outcome,
+            workflow_id,
+            Some(input.user_prompt),
+            None,
+            false,
+            true,
+            &manifest,
+            app_tx,
+        )?;
+        self.status_message = Some(format!("/audit-codebase extractor queued as {task_id}"));
+        Ok(())
+    }
+
+    pub(super) fn handle_for_each_terminal_run(
+        &mut self,
+        task_id: Uuid,
+        status: TaskStatus,
+    ) -> Result<()> {
+        if let Some(request) = self.pending_for_each_extractors.remove(&task_id) {
+            if status == TaskStatus::Completed {
+                self.resolve_for_each_extractor(request, task_id)?;
+            } else {
+                self.status_message = Some(format!(
+                    "/for-each item extractor {task_id} ended as {status:?}"
+                ));
+            }
+            return Ok(());
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn handle_feature_suggestions_terminal_run(
+        &mut self,
+        task_id: Uuid,
+        status: TaskStatus,
+    ) -> Result<bool> {
+        if !self.pending_feature_suggestions.remove(&task_id) {
+            return Ok(false);
+        }
+        if status == TaskStatus::Completed {
+            self.resolve_feature_suggestions(task_id)?;
+        } else {
+            self.status_message = Some(format!(
+                "/suggest-features task {task_id} ended as {status:?}"
+            ));
+        }
+        Ok(true)
+    }
+
+    pub(super) fn handle_audit_codebase_modules_terminal_run(
+        &mut self,
+        task_id: Uuid,
+        status: TaskStatus,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) -> Result<bool> {
+        let Some(request) = self.pending_audit_codebase_extractors.remove(&task_id) else {
+            return Ok(false);
+        };
+        if status == TaskStatus::Completed {
+            self.resolve_audit_codebase_modules(request, task_id, app_tx)?;
+        } else {
+            self.status_message = Some(format!(
+                "/audit-codebase extractor {task_id} ended as {status:?}"
+            ));
+        }
+        Ok(true)
+    }
+
+    pub(super) fn handle_audit_codebase_summary_terminal_run(
+        &mut self,
+        task_id: Uuid,
+        status: TaskStatus,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) -> Result<bool> {
+        if status != TaskStatus::Completed {
+            return Ok(false);
+        }
+        let store = ArtifactStore::find_from(&self.state_dir, task_id)?;
+        let metadata = store.read_metadata()?;
+        if !is_audit_codebase_summary_metadata(&metadata) {
+            return Ok(false);
+        }
+        let output = store
+            .read_artifact(AUDIT_CODEBASE_SUMMARY_STEP_ID)
+            .with_context(|| {
+                format!("reading /audit-codebase summary artifact for task {task_id}")
+            })?;
+        let findings_action = audit_findings_action_from_summary_metadata(&metadata)?;
+        let dialog = audit_findings_dialog_from_summary(task_id, &metadata, output)?;
+        let finding_count = dialog.findings.len();
+        self.audit_findings_dialogs.push_back(dialog);
+        self.modal_dialog_reveal_override = true;
+        let (success_count, failure_count) =
+            self.apply_audit_findings_action(task_id, finding_count, findings_action, app_tx)?;
+        self.status_message = Some(audit_findings_status_message(
+            findings_action,
+            success_count,
+            failure_count,
+        ));
+        Ok(true)
+    }
+
+    fn apply_audit_findings_action(
+        &mut self,
+        summary_task_id: Uuid,
+        _finding_count: usize,
+        findings_action: AuditFindingsAction,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) -> Result<(usize, usize)> {
+        let action = match findings_action {
+            AuditFindingsAction::Dialog => return Ok((0, 0)),
+            AuditFindingsAction::Backlog => AuditFindingAction::Backlog,
+            AuditFindingsAction::QueueNow => AuditFindingAction::Enqueue,
+        };
+        let finding_indices = self
+            .audit_findings_dialogs
+            .iter()
+            .find(|dialog| dialog.summary_task_id == summary_task_id)
+            .map(|dialog| {
+                dialog
+                    .findings
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, item)| {
+                        audit_codebase_finding_meets_min_severity(
+                            &item.finding,
+                            dialog.min_severity,
+                        )
+                        .then_some(index)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let Some(app_tx) = app_tx else {
+            return Ok((0, finding_indices.len()));
+        };
+
+        let mut success_count = 0_usize;
+        let mut failure_count = 0_usize;
+        let mut first_error = None;
+        for finding_index in finding_indices {
+            let result = match findings_action {
+                AuditFindingsAction::Backlog => {
+                    self.run_audit_finding_action(summary_task_id, finding_index, action, app_tx)
+                }
+                AuditFindingsAction::QueueNow => self.run_audit_finding_action_detached(
+                    summary_task_id,
+                    finding_index,
+                    action,
+                    app_tx,
+                ),
+                AuditFindingsAction::Dialog => Ok(()),
+            };
+            match result {
+                Ok(()) => success_count = success_count.saturating_add(1),
+                Err(error) => {
+                    failure_count = failure_count.saturating_add(1);
+                    if first_error.is_none() {
+                        first_error = Some(format!("{error:#}"));
+                    }
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            self.error_message = Some(format!(
+                "automatic audit finding action failed for {failure_count} finding(s); first error: {error}"
+            ));
+        }
+        self.visible_non_question_modal =
+            Some(VisibleNonQuestionModal::AuditFindings { summary_task_id });
+        Ok((success_count, failure_count))
+    }
+
+    fn resolve_feature_suggestions(&mut self, task_id: Uuid) -> Result<()> {
+        let store = ArtifactStore::find_from(&self.state_dir, task_id)?;
+        let output: FeatureSuggestionsResult = serde_json::from_value(
+            store.read_artifact(SUGGEST_FEATURES_STEP_ID)?,
+        )
+        .with_context(|| format!("reading /suggest-features artifact for task {task_id}"))?;
+        let dialog = feature_suggestions_dialog(task_id, output)?;
+        if dialog.features.is_empty() {
+            self.status_message = Some("no feature suggestions were produced".to_owned());
+            return Ok(());
+        }
+        self.feature_suggestions_dialogs.push_back(dialog);
+        self.modal_dialog_reveal_override = true;
+        self.status_message = Some("feature suggestions ready".to_owned());
+        Ok(())
+    }
+
+    fn resolve_audit_codebase_modules(
+        &mut self,
+        request: AuditCodebaseExtractorRequest,
+        task_id: Uuid,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) -> Result<()> {
+        let store = ArtifactStore::find_from(&self.state_dir, task_id)?;
+        let output: AuditCodebaseModulesResult =
+            serde_json::from_value(store.read_artifact(AUDIT_CODEBASE_MODULES_STEP_ID)?)
+                .with_context(|| format!("reading /audit-codebase artifact for task {task_id}"))?;
+        let modules = normalize_audit_codebase_modules(output.modules, request.max_modules)?;
+        let categories = audit_codebase_categories(request.deep);
+        let batch = AuditCodebaseBatch {
+            extractor_task_id: task_id,
+            request,
+            modules,
+            categories,
+        };
+        let generated_count = audit_codebase_generated_task_count(&batch);
+        if generated_count > AUDIT_CODEBASE_CONFIRM_TASK_THRESHOLD && !batch.request.yes {
+            self.confirmation = Some((
+                audit_codebase_confirmation_message(&batch, generated_count),
+                ConfirmAction::RunAuditCodebaseFanout {
+                    batch: Box::new(batch),
+                },
+            ));
+            self.status_message = Some("/audit-codebase waiting for confirmation".to_owned());
+            return Ok(());
+        }
+        self.start_audit_codebase_batch(batch, app_tx)
+    }
+
+    pub(super) fn start_audit_codebase_batch(
+        &mut self,
+        batch: AuditCodebaseBatch,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) -> Result<()> {
+        if !self.ensure_workspace_owner("run /audit-codebase fanout") {
+            bail!("passive TUI cannot run /audit-codebase fanout");
+        }
+        if batch.modules.is_empty() {
+            bail!("/audit-codebase module list cannot be empty");
+        }
+        if batch.categories.is_empty() {
+            bail!("/audit-codebase category list cannot be empty");
+        }
+
+        let mut child_task_refs = Vec::new();
+        let mut prompt_refinement_task_refs = Vec::new();
+        let mut queued = 0_usize;
+
+        let inventory_title = "Module Discover".to_owned();
+        let inventory_input = WorkflowInput {
+            user_prompt: audit_codebase_inventory_prompt(&batch),
+            target: batch.request.target.clone(),
+            input: Some(audit_codebase_child_metadata(
+                &batch,
+                "inventory",
+                None,
+                None,
+            )),
+            image_attachments: Vec::new(),
+        };
+        let inventory_options = batch.request.options.clone().with_serial(false);
+        let inventory_outcome = TaskRunner::new(built_in_registry()?, HarnessAdapterMap::real())
+            .prepare_start_with_storage_base(
+                "ask",
+                inventory_input.clone(),
+                1,
+                inventory_options.clone(),
+                Some(&self.state_dir),
+            )?;
+        child_task_refs.push(AuditCodebaseTaskRef {
+            task_id: inventory_outcome.task_id,
+            title: inventory_title,
+            task_dir: inventory_outcome.task_dir.clone(),
+            kind: AuditCodebaseTaskKind::Inventory,
+        });
+        if inventory_outcome.status != TaskStatus::Blocked {
+            let manifest = TuiLaunchManifest::start_workflow(
+                "ask".to_owned(),
+                inventory_input.clone(),
+                1,
+                inventory_options,
+            );
+            self.enqueue_prepared_task_pending(
+                inventory_outcome,
+                "ask".to_owned(),
+                Some(inventory_input.user_prompt),
+                None,
+                false,
+                true,
+                &manifest,
+            )?;
+            queued = queued.saturating_add(1);
+        }
+
+        for module in &batch.modules {
+            for category in &batch.categories {
+                let prompt_refinement = if batch.request.deep {
+                    let title = format!("Prompt Refinement - {} - {}", module.name, category.title);
+                    let input = WorkflowInput {
+                        user_prompt: audit_codebase_prompt_refinement_prompt(
+                            &batch, module, category,
+                        ),
+                        target: batch.request.target.clone(),
+                        input: Some(audit_codebase_child_metadata(
+                            &batch,
+                            "prompt_refinement",
+                            Some(module),
+                            Some(category),
+                        )),
+                        image_attachments: Vec::new(),
+                    };
+                    let options = TaskOptions::default()
+                        .with_depends_on(batch.request.options.depends_on().iter().copied())
+                        .with_serial(false);
+                    let outcome = TaskRunner::new(built_in_registry()?, HarnessAdapterMap::real())
+                        .prepare_start_with_storage_base(
+                            AUDIT_CODEBASE_PROMPT_WORKFLOW_ID,
+                            input.clone(),
+                            1,
+                            options.clone(),
+                            Some(&self.state_dir),
+                        )?;
+                    let artifact_path = audit_codebase_prompt_artifact_path(&outcome.task_dir);
+                    prompt_refinement_task_refs.push(AuditCodebaseTaskRef {
+                        task_id: outcome.task_id,
+                        title: title.clone(),
+                        task_dir: outcome.task_dir.clone(),
+                        kind: AuditCodebaseTaskKind::PromptRefinement,
+                    });
+                    if outcome.status != TaskStatus::Blocked {
+                        let manifest = TuiLaunchManifest::start_workflow(
+                            AUDIT_CODEBASE_PROMPT_WORKFLOW_ID.to_owned(),
+                            input.clone(),
+                            1,
+                            options,
+                        );
+                        self.enqueue_prepared_task_pending(
+                            outcome,
+                            AUDIT_CODEBASE_PROMPT_WORKFLOW_ID.to_owned(),
+                            Some(input.user_prompt),
+                            None,
+                            false,
+                            true,
+                            &manifest,
+                        )?;
+                        queued = queued.saturating_add(1);
+                    }
+                    Some((
+                        prompt_refinement_task_refs.last().unwrap().task_id,
+                        artifact_path,
+                    ))
+                } else {
+                    None
+                };
+
+                let title = format!("{} - {}", module.name, category.title);
+                let prompt = audit_codebase_audit_prompt(
+                    &batch,
+                    module,
+                    category,
+                    prompt_refinement.as_ref().map(|(_, path)| path.as_path()),
+                );
+                let input = WorkflowInput {
+                    user_prompt: prompt,
+                    target: batch.request.target.clone(),
+                    input: Some(audit_codebase_audit_metadata(
+                        &batch,
+                        module,
+                        category,
+                        prompt_refinement
+                            .as_ref()
+                            .map(|(task_id, path)| (*task_id, path.as_path())),
+                    )),
+                    image_attachments: Vec::new(),
+                };
+                let depends_on = if let Some((prompt_refinement_task_id, _)) = prompt_refinement {
+                    dedup_task_ids(
+                        batch
+                            .request
+                            .options
+                            .depends_on()
+                            .iter()
+                            .copied()
+                            .chain([prompt_refinement_task_id]),
+                    )
+                } else {
+                    batch.request.options.depends_on().to_vec()
+                };
+                let options = batch
+                    .request
+                    .options
+                    .clone()
+                    .with_depends_on(depends_on)
+                    .with_serial(false);
+                let outcome = TaskRunner::new(built_in_registry()?, HarnessAdapterMap::real())
+                    .prepare_start_with_storage_base(
+                        "ask",
+                        input.clone(),
+                        1,
+                        options.clone(),
+                        Some(&self.state_dir),
+                    )?;
+                child_task_refs.push(AuditCodebaseTaskRef {
+                    task_id: outcome.task_id,
+                    title: title.clone(),
+                    task_dir: outcome.task_dir.clone(),
+                    kind: AuditCodebaseTaskKind::Audit,
+                });
+                if outcome.status == TaskStatus::Blocked {
+                    continue;
+                }
+                let manifest =
+                    TuiLaunchManifest::start_workflow("ask".to_owned(), input.clone(), 1, options);
+                self.enqueue_prepared_task_pending(
+                    outcome,
+                    "ask".to_owned(),
+                    Some(input.user_prompt),
+                    None,
+                    false,
+                    true,
+                    &manifest,
+                )?;
+                queued = queued.saturating_add(1);
+            }
+        }
+
+        self.enqueue_audit_codebase_summary(
+            &batch,
+            &child_task_refs,
+            &prompt_refinement_task_refs,
+        )?;
+
+        self.refresh_tasks();
+        if let Some(app_tx) = app_tx {
+            self.try_start_queued_tasks(app_tx);
+        }
+        self.status_message = Some(format!(
+            "queued {queued} /audit-codebase task(s) plus dependent summary"
+        ));
+        Ok(())
+    }
+
+    fn enqueue_audit_codebase_summary(
+        &mut self,
+        batch: &AuditCodebaseBatch,
+        child_task_refs: &[AuditCodebaseTaskRef],
+        prompt_refinement_task_refs: &[AuditCodebaseTaskRef],
+    ) -> Result<Uuid> {
+        let child_ids = child_task_refs
+            .iter()
+            .map(|task_ref| task_ref.task_id)
+            .collect::<Vec<_>>();
+        let prompt_refinement_ids = prompt_refinement_task_refs
+            .iter()
+            .map(|task_ref| task_ref.task_id)
+            .collect::<Vec<_>>();
+        let inventory_task_ids = child_task_refs
+            .iter()
+            .filter(|task_ref| task_ref.kind == AuditCodebaseTaskKind::Inventory)
+            .map(|task_ref| task_ref.task_id)
+            .collect::<Vec<_>>();
+        let audit_task_ids = child_task_refs
+            .iter()
+            .filter(|task_ref| task_ref.kind == AuditCodebaseTaskKind::Audit)
+            .map(|task_ref| task_ref.task_id)
+            .collect::<Vec<_>>();
+        let prompt = audit_codebase_summary_prompt(batch, child_task_refs);
+        let mut audit_metadata = serde_json::json!({
+            "extractor_task_id": batch.extractor_task_id.to_string(),
+            "kind": "summary",
+            "module_count": batch.modules.len(),
+            "category_count": batch.categories.len(),
+            "child_task_ids": child_ids.iter().map(Uuid::to_string).collect::<Vec<_>>(),
+            "inventory_task_ids": inventory_task_ids.iter().map(Uuid::to_string).collect::<Vec<_>>(),
+            "audit_task_ids": audit_task_ids.iter().map(Uuid::to_string).collect::<Vec<_>>(),
+            "prompt_refinement_task_ids": prompt_refinement_ids.iter().map(Uuid::to_string).collect::<Vec<_>>(),
+            "findings_action": batch.request.findings_action.as_str(),
+            "selected_workflow_id": &batch.request.selected_workflow_id,
+            "selected_task_options": &batch.request.selected_workflow_options,
+        });
+        add_audit_min_severity(&mut audit_metadata, batch.request.min_severity);
+        let depends_on = dedup_task_ids(
+            batch
+                .request
+                .options
+                .depends_on()
+                .iter()
+                .copied()
+                .chain(child_ids.iter().copied()),
+        );
+        let input = WorkflowInput {
+            user_prompt: prompt.clone(),
+            target: batch.request.target.clone(),
+            input: Some(serde_json::json!({
+                "audit_codebase": audit_metadata,
+                "modules": batch.modules.iter().map(|module| module.name.clone()).collect::<Vec<_>>(),
+                "categories": batch.categories.iter().map(|category| category.title.to_owned()).collect::<Vec<_>>()
+            })),
+            image_attachments: Vec::new(),
+        };
+        let options = batch
+            .request
+            .options
+            .clone()
+            .with_depends_on(depends_on)
+            .with_serial(false);
+        let outcome = TaskRunner::new(built_in_registry()?, HarnessAdapterMap::real())
+            .prepare_start_with_storage_base(
+                AUDIT_CODEBASE_SUMMARY_WORKFLOW_ID,
+                input.clone(),
+                1,
+                options.clone(),
+                Some(&self.state_dir),
+            )?;
+        let task_id = outcome.task_id;
+        ArtifactStore::find_from(&self.state_dir, task_id)?
+            .set_favorite(true)
+            .with_context(|| format!("favoriting /audit-codebase summary task {task_id}"))?;
+        if outcome.status == TaskStatus::Blocked {
+            self.refresh_tasks();
+            return Ok(task_id);
+        }
+        let manifest = TuiLaunchManifest::start_workflow(
+            AUDIT_CODEBASE_SUMMARY_WORKFLOW_ID.to_owned(),
+            input,
+            1,
+            options,
+        );
+        self.enqueue_prepared_task_pending(
+            outcome,
+            AUDIT_CODEBASE_SUMMARY_WORKFLOW_ID.to_owned(),
+            Some(prompt),
+            None,
+            false,
+            true,
+            &manifest,
+        )?;
+        Ok(task_id)
+    }
+
+    fn resolve_for_each_extractor(
+        &mut self,
+        request: ForEachExtractorRequest,
+        task_id: Uuid,
+    ) -> Result<()> {
+        let store = ArtifactStore::find_from(&self.state_dir, task_id)?;
+        let output: ForEachItemsResult = serde_json::from_value(
+            store.read_artifact(FOR_EACH_EXTRACTOR_STEP_ID)?,
+        )
+        .with_context(|| format!("reading /for-each extractor artifact for task {task_id}"))?;
+        let items = normalize_for_each_items(output.items)?;
+        let batch = ForEachResolvedBatch {
+            batch_id: request.batch_id,
+            workflow_id: request.workflow_id,
+            target: request.target,
+            options: request.options,
+            source: ForEachSource::Prompt {
+                prompt: request.source_prompt,
+            },
+            items,
+            prompt_template: request.prompt_template,
+            serial: request.serial,
+            max_items: request.max_items,
+        };
+        self.resolve_for_each_batch_or_confirm(batch, None)
+    }
+
+    fn resolve_for_each_batch_or_confirm(
+        &mut self,
+        batch: ForEachResolvedBatch,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) -> Result<()> {
+        if batch.items.len() > batch.max_items {
+            self.confirmation = Some((
+                format!(
+                    "/for-each resolved {} items, above the warning threshold of {}. Enqueue all item tasks?",
+                    batch.items.len(),
+                    batch.max_items
+                ),
+                ConfirmAction::RunForEachBatch {
+                    batch: Box::new(batch),
+                },
+            ));
+            return Ok(());
+        }
+        self.start_for_each_batch(batch, app_tx)
+    }
+
+    pub(super) fn start_for_each_batch(
+        &mut self,
+        batch: ForEachResolvedBatch,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) -> Result<()> {
+        if !self.ensure_workspace_owner("run /for-each batches") {
+            bail!("passive TUI cannot run /for-each batches");
+        }
+        if batch.items.is_empty() {
+            bail!("/for-each item list cannot be empty");
+        }
+
+        let item_count = batch.items.len();
+        for index in 0..item_count {
+            self.enqueue_for_each_item_run(&batch, index)?;
+        }
+        if let Some(app_tx) = app_tx {
+            self.try_start_queued_tasks(app_tx);
+        }
+        self.status_message = Some(format!("queued {item_count} /for-each item task(s)"));
+        Ok(())
+    }
+
+    fn enqueue_for_each_item_run(
+        &mut self,
+        batch: &ForEachResolvedBatch,
+        index: usize,
+    ) -> Result<Uuid> {
+        let item = batch
+            .items
+            .get(index)
+            .ok_or_else(|| anyhow!("/for-each item index {index} is out of range"))?;
+        let allowed = ["item", "item_number", "item_count", "source_prompt"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        let item_number = index + 1;
+        let item_count = batch.items.len();
+        let values = crate::prompt_catalog::PromptValues::new()
+            .with("item", item)
+            .with("item_number", item_number.to_string())
+            .with("item_count", item_count.to_string())
+            .with("source_prompt", batch.prompt_template.clone());
+        let rendered_source = crate::prompt_catalog::render_template(
+            &batch.prompt_template,
+            &allowed,
+            &values,
+            &BTreeMap::new(),
+        )?;
+        let catalog = crate::prompt_catalog::PromptCatalog::load_from_owner(&self.state_dir)?;
+        let user_prompt = catalog.render(
+            "tui.for_each.item",
+            None,
+            &crate::prompt_catalog::PromptValues::new()
+                .with("source_prompt", rendered_source)
+                .with("item", item)
+                .with("item_number", item_number.to_string())
+                .with("item_count", item_count.to_string()),
+        )?;
+        let input = WorkflowInput {
+            user_prompt: user_prompt.clone(),
+            target: batch.target.clone(),
+            input: Some(for_each_item_metadata(batch, index, item)),
+            image_attachments: Vec::new(),
+        };
+        let options = batch.options.clone().with_serial(batch.serial);
+        let outcome = TaskRunner::new(built_in_registry()?, HarnessAdapterMap::real())
+            .prepare_start_with_storage_base(
+                &batch.workflow_id,
+                input.clone(),
+                1,
+                options.clone(),
+                Some(&self.state_dir),
+            )?;
+        let task_id = outcome.task_id;
+        if outcome.status == TaskStatus::Blocked {
+            self.refresh_tasks();
+            return Ok(task_id);
+        }
+        let manifest =
+            TuiLaunchManifest::start_workflow(batch.workflow_id.clone(), input, 1, options);
+        self.enqueue_prepared_task_pending(
+            outcome,
+            batch.workflow_id.clone(),
+            Some(user_prompt),
+            None,
+            false,
+            true,
+            &manifest,
+        )?;
+        Ok(task_id)
+    }
+
+    pub(super) fn clear_submitted_composer_prompt(&mut self) {
+        self.composer.clear_submitted_prompt_and_attachments();
+        self.reset_file_mention_candidate_refresh_session();
+        self.composer.slash_completion = None;
+        self.composer.file_completion = None;
+        self.focus_pane = FocusPane::Composer;
+        self.composer.focus = ComposerFocus::Prompt;
+        self.composer.reset_caret_blink();
+    }
+
+    fn submit_interactive_composer(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        let selected_harness = self.composer.interactive_harness;
+        let preset = self.composer.interactive_preset;
+        let prompt = self
+            .composer_submission_prompt(&self.composer.prompt)?
+            .unwrap_or_default();
+        let harness_options = self.interactive_harness_options(selected_harness, preset);
+        if !self.validate_interactive_image_capability(
+            selected_harness,
+            harness_options.model.as_deref(),
+            !self.composer.image_attachments.is_empty(),
+        ) {
+            return Ok(());
+        }
+        let harness = if selected_harness == InteractiveHarness::Codex {
+            None
+        } else {
+            match available_interactive_harnesses()
+                .into_iter()
+                .find(|harness| harness.harness == selected_harness)
+            {
+                Some(harness) => Some(harness),
+                None => {
+                    self.error_message = Some(format!(
+                        "{} is not available on PATH",
+                        selected_harness.command()
+                    ));
+                    return Ok(());
+                }
+            }
+        };
+        let image_attachments = self.persist_composer_images_for_interactive_submission()?;
+        let options = InteractiveLaunchOptions {
+            prompt,
+            skill: None,
+            preset,
+            harness_options,
+            image_attachments,
+        };
+        if selected_harness == InteractiveHarness::Codex {
+            if !self.submit_focused_codex_session_turn(options.clone(), app_tx) {
+                self.open_codex_session_tab(options, app_tx);
+            }
+            self.composer.clear_submitted_prompt_and_attachments();
+            self.reset_file_mention_candidate_refresh_session();
+            self.composer.file_completion = None;
+            self.composer.reset_caret_blink();
+            return Ok(());
+        }
+        self.open_interactive_tab(
+            harness.expect("non-Codex harness was resolved"),
+            options,
+            app_tx,
+        )?;
+        self.composer.clear_submitted_prompt_and_attachments();
+        self.reset_file_mention_candidate_refresh_session();
+        self.composer.file_completion = None;
+        self.composer.reset_caret_blink();
+        Ok(())
+    }
+
+    fn submit_interactive_skill_command(
+        &mut self,
+        skill: String,
+        prompt: &str,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        if self.composer.mode != ComposerMode::Interactive {
+            self.error_message =
+                Some("skill slash commands are available only in interactive mode".to_owned());
+            return Ok(());
+        }
+        let selected_harness = self.composer.interactive_harness;
+        let preset = self.composer.interactive_preset;
+        let prompt = self.composer_submission_prompt(prompt)?.unwrap_or_default();
+        let harness_options = self.interactive_harness_options(selected_harness, preset);
+        if !self.validate_interactive_image_capability(
+            selected_harness,
+            harness_options.model.as_deref(),
+            !self.composer.image_attachments.is_empty(),
+        ) {
+            return Ok(());
+        }
+        let harness = if selected_harness == InteractiveHarness::Codex {
+            None
+        } else {
+            match available_interactive_harnesses()
+                .into_iter()
+                .find(|harness| harness.harness == selected_harness)
+            {
+                Some(harness) => Some(harness),
+                None => {
+                    self.error_message = Some(format!(
+                        "{} is not available on PATH",
+                        selected_harness.command()
+                    ));
+                    return Ok(());
+                }
+            }
+        };
+        let image_attachments = self.persist_composer_images_for_interactive_submission()?;
+        let options = InteractiveLaunchOptions {
+            prompt,
+            skill: Some(skill),
+            preset,
+            harness_options,
+            image_attachments,
+        };
+        if selected_harness == InteractiveHarness::Codex {
+            if !self.submit_focused_codex_session_turn(options.clone(), app_tx) {
+                self.open_codex_session_tab(options, app_tx);
+            }
+            self.composer.clear_submitted_prompt_and_attachments();
+            self.reset_file_mention_candidate_refresh_session();
+            self.composer.slash_completion = None;
+            self.composer.file_completion = None;
+            self.composer.reset_caret_blink();
+            return Ok(());
+        }
+        self.open_interactive_tab(
+            harness.expect("non-Codex harness was resolved"),
+            options,
+            app_tx,
+        )?;
+        self.composer.clear_submitted_prompt_and_attachments();
+        self.reset_file_mention_candidate_refresh_session();
+        self.composer.slash_completion = None;
+        self.composer.file_completion = None;
+        self.composer.reset_caret_blink();
+        Ok(())
+    }
+
+    fn composer_submission_prompt(&self, prompt: &str) -> Result<Option<String>> {
+        if prompt.trim().is_empty() {
+            if self.composer.image_attachments.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(
+                    PromptCatalog::load_from_owner(&self.state_dir)?.render(
+                        "tui.image_only_fallback",
+                        None,
+                        &crate::prompt_catalog::PromptValues::new(),
+                    )?,
+                ))
+            }
+        } else {
+            Ok(Some(prompt.to_owned()))
+        }
+    }
+
+    fn persist_composer_images_for_workflow_submission(
+        &self,
+    ) -> Result<Vec<HarnessImageAttachment>> {
+        self.persist_composer_images_to(
+            forgra_root(&self.state_dir)
+                .join("tmp")
+                .join("composer-attachments")
+                .join(Uuid::new_v4().to_string()),
+        )
+    }
+
+    fn persist_composer_images_for_interactive_submission(
+        &self,
+    ) -> Result<Vec<HarnessImageAttachment>> {
+        self.persist_composer_images_to(
+            interactive_transcript_dir(&self.base_dir)
+                .join("attachments")
+                .join(Uuid::new_v4().to_string()),
+        )
+    }
+
+    fn persist_composer_images_to(&self, dir: Utf8PathBuf) -> Result<Vec<HarnessImageAttachment>> {
+        if self.composer.image_attachments.is_empty() {
+            return Ok(Vec::new());
+        }
+        fs::create_dir_all(&dir).with_context(|| format!("creating attachment directory {dir}"))?;
+        self.composer
+            .image_attachments
+            .iter()
+            .enumerate()
+            .map(|(index, attachment)| {
+                let file_name = format!("image-{:02}.png", index + 1);
+                let path = dir.join(file_name);
+                fs::write(&path, &attachment.png_bytes)
+                    .with_context(|| format!("writing image attachment {path}"))?;
+                Ok(HarnessImageAttachment {
+                    name: attachment.name.clone(),
+                    path,
+                    mime_type: "image/png".to_owned(),
+                    width: attachment.width,
+                    height: attachment.height,
+                    size_bytes: attachment.size_bytes,
+                })
+            })
+            .collect()
+    }
+
+    fn validate_interactive_image_capability(
+        &mut self,
+        harness: InteractiveHarness,
+        model: Option<&str>,
+        has_image_attachments: bool,
+    ) -> bool {
+        if !has_image_attachments || harness != InteractiveHarness::Codex {
+            return true;
+        }
+        if self
+            .model_catalog
+            .model_is_text_only(HarnessKind::Codex, model)
+        {
+            let model = model.unwrap_or("the resolved Codex model");
+            self.error_message = Some(format!(
+                "Codex model '{model}' is advertised as text-only and cannot receive image attachments"
+            ));
+            return false;
+        }
+        true
+    }
+
+    fn validate_workflow_image_capability_preflight(
+        &mut self,
+        target: &Utf8Path,
+        graph: &WorkflowGraph,
+        options: &TaskOptions,
+    ) -> Result<bool> {
+        if self.composer.image_attachments.is_empty() {
+            return Ok(true);
+        }
+        let repo = GitRepo::discover(target)?
+            .ok_or_else(|| anyhow!("workflow tasks require a git target: {target}"))?;
+        let config = load_validated_forgra_config(&repo.root)
+            .with_context(|| format!("loading Forgra config from git root '{}'", repo.root))?;
+        let (config, _trust) = gate_repo_codex_config(&repo.root, config)?;
+        for step in graph
+            .steps()
+            .iter()
+            .filter(|step| matches!(&step.kind, StepKind::Harness))
+            .filter(|step| !options.bypass_steps().contains(&step.id))
+        {
+            let (harness, harness_options) = crate::task_runner::resolved_step_harness_options(
+                step,
+                options,
+                &config,
+                &self.model_catalog,
+            );
+            if harness.real_kind() == HarnessKind::Codex
+                && self
+                    .model_catalog
+                    .model_is_text_only(HarnessKind::Codex, harness_options.model.as_deref())
+            {
+                let model = harness_options
+                    .model
+                    .as_deref()
+                    .unwrap_or("the resolved Codex model");
+                self.error_message = Some(format!(
+                    "Codex model '{model}' is advertised as text-only and cannot receive image attachments"
+                ));
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn workflow_composer_run_options(&self) -> TaskOptions {
+        self.workflow_options(&self.composer.workflow_id)
+    }
+
+    fn composer_target_entries(&self) -> Vec<String> {
+        match self.composer.mode {
+            ComposerMode::Workflow => self
+                .workflows
+                .iter()
+                .map(|workflow| workflow.id.clone())
+                .collect(),
+            ComposerMode::Interactive => InteractiveHarness::all()
+                .map(|harness| harness.label().to_owned())
+                .collect(),
+        }
+    }
+
+    fn composer_model_entries(&self) -> Vec<PickerEntry> {
+        let harness = self.composer.active_harness();
+        let target_config = self.composer.active_target_config();
+        let mut entries = self
+            .model_catalog
+            .selectable_models_for_harness(harness.harness_kind())
+            .into_iter()
+            .map(model_picker_entry)
+            .collect::<Vec<_>>();
+        for preset in target_config.model_presets {
+            push_composer_picker_entry(&mut entries, preset);
+        }
+        entries
+    }
+
+    fn effective_composer_target_config(
+        &self,
+        harness: InteractiveHarness,
+        preset: InteractivePreset,
+    ) -> ComposerTargetConfig {
+        let mut config = self
+            .composer
+            .targets
+            .get(&harness)
+            .cloned()
+            .unwrap_or_default();
+        let harness_kind = harness.harness_kind();
+        if config.model.is_none() {
+            config.model = self.model_catalog.default_model_for_harness(harness_kind);
+        }
+        if config.effort.is_none() {
+            config.effort = if harness_kind == HarnessKind::Antigravity && config.model.is_none() {
+                None
+            } else if harness_kind == HarnessKind::Antigravity {
+                antigravity_default_effort(&self.model_catalog, config.model.as_deref())
+            } else if harness_kind == HarnessKind::Codex {
+                Some(self.model_catalog.codex_default_effort_for_model(
+                    config.model.as_deref(),
+                    default_effort_for_harness_role(harness_kind, interactive_preset_role(preset)),
+                ))
+            } else {
+                Some(self.model_catalog.default_effort_for_model(
+                    harness_kind,
+                    config.model.as_deref(),
+                    default_effort_for_harness_role(harness_kind, interactive_preset_role(preset)),
+                ))
+            };
+        }
+        config
+    }
+
+    pub(super) fn interactive_harness_options(
+        &self,
+        harness: InteractiveHarness,
+        preset: InteractivePreset,
+    ) -> HarnessOptions {
+        let mut options = self
+            .effective_composer_target_config(harness, preset)
+            .harness_options();
+        if harness_supports_approval_policy(harness.harness_kind()) {
+            let role = interactive_preset_role(preset);
+            let (config, _warning) = load_forgra_config(&self.state_dir);
+            let config = gate_repo_codex_config(&self.state_dir, config.clone())
+                .map(|(config, _trust)| config)
+                .unwrap_or(config);
+            let profile = profile_for_role_or_default(&config, role);
+            options.approval_policy = profile.approval_policy;
+            options.codex_sandbox = profile.codex_sandbox;
+        }
+        options
+    }
+
+    fn composer_effort_entries(&self) -> Vec<PickerEntry> {
+        let harness = self.composer.active_harness();
+        let target_config =
+            self.effective_composer_target_config(harness, self.composer.interactive_preset);
+        effort_picker_entries(
+            &self.model_catalog,
+            harness.harness_kind(),
+            target_config.model.as_deref(),
+            target_config.effort.as_deref(),
+        )
+    }
+
+    pub(super) fn persist_composer_config(&mut self) {
+        if !self.ensure_workspace_owner("update composer settings") {
+            return;
+        }
+        match save_tui_composer_config(&self.state_dir, &self.composer.config()) {
+            Ok(()) => self.config_warning = None,
+            Err(error) => self.config_warning = Some(format!("TUI config save failed: {error:#}")),
+        }
+    }
+
+    pub(super) fn record_composer_prompt_history(&mut self) {
+        if self.composer.record_prompt_history() {
+            self.persist_tui_state();
+        }
+    }
+
+    pub(super) fn scroll_composer_workflow_preview(&mut self, delta: isize) {
+        const STEP: usize = 8;
+        if delta > 0 {
+            self.composer.workflow_preview_scroll_x = self
+                .composer
+                .workflow_preview_scroll_x
+                .saturating_add(STEP.saturating_mul(delta as usize));
+        } else if delta < 0 {
+            self.composer.workflow_preview_scroll_x = self
+                .composer
+                .workflow_preview_scroll_x
+                .saturating_sub(STEP.saturating_mul(delta.unsigned_abs()));
+        }
+    }
+}
+
+pub(super) fn composer_chip_style(
+    chip: ComposerChip,
+    focused: bool,
+    palette: ThemePalette,
+) -> Style {
+    let color = match chip {
+        ComposerChip::Mode => palette.accent,
+        ComposerChip::Target => palette.renamed,
+        ComposerChip::Preset => palette.skipped,
+        ComposerChip::Model => palette.warning,
+        ComposerChip::Effort => palette.success,
+    };
+    let style = Style::default().fg(color);
+    if focused {
+        style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    } else {
+        style
+    }
+}
+
+fn warning_icon(mode: IconMode) -> &'static str {
+    match mode {
+        IconMode::Nerd => "",
+        IconMode::Unicode | IconMode::Ascii => "!",
+    }
+}
+
+fn image_icon(mode: IconMode) -> &'static str {
+    match mode {
+        IconMode::Ascii => "img",
+        IconMode::Unicode => "▣",
+        IconMode::Nerd => "",
+    }
+}
+
+fn image_dimensions_label(attachment: &ComposerImageAttachment) -> String {
+    format!("{}x{}", attachment.width, attachment.height)
+}
+
+fn format_attachment_bytes(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    if bytes >= MB {
+        format!("{:.1}MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1}KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+fn encode_clipboard_image_as_png(image: ClipboardImage) -> Result<ComposerImageAttachment> {
+    let width = u32::try_from(image.width).context("clipboard image width is too large")?;
+    let height = u32::try_from(image.height).context("clipboard image height is too large")?;
+    let expected_len = image
+        .width
+        .checked_mul(image.height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| anyhow!("clipboard image dimensions are too large"))?;
+    if image.bytes.len() != expected_len {
+        bail!(
+            "clipboard image byte length {} does not match {}x{} RGBA data",
+            image.bytes.len(),
+            image.width,
+            image.height
+        );
+    }
+    let buffer =
+        image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(width, height, image.bytes)
+            .ok_or_else(|| anyhow!("clipboard image data could not be decoded as RGBA"))?;
+    let mut cursor = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(buffer)
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .context("encoding clipboard image as PNG")?;
+    let png_bytes = cursor.into_inner();
+    Ok(ComposerImageAttachment {
+        name: "image.png".to_owned(),
+        width,
+        height,
+        size_bytes: png_bytes.len() as u64,
+        png_bytes,
+    })
+}
+
+pub(super) fn parse_composer_mode(value: Option<String>) -> Result<ComposerMode> {
+    value
+        .map(|mode| {
+            ComposerMode::from_id(&mode).ok_or_else(|| anyhow!("unknown composer mode '{mode}'"))
+        })
+        .transpose()
+        .map(|mode| mode.unwrap_or(ComposerMode::Workflow))
+}
+
+pub(super) fn parse_composer_harness(value: Option<String>) -> Result<InteractiveHarness> {
+    value
+        .map(|harness| {
+            InteractiveHarness::from_id(&harness)
+                .ok_or_else(|| anyhow!("unknown composer interactive harness '{harness}'"))
+        })
+        .transpose()
+        .map(|harness| harness.unwrap_or(InteractiveHarness::Codex))
+}
+
+pub(super) fn parse_interactive_preset(value: Option<String>) -> Result<InteractivePreset> {
+    value
+        .map(|preset| {
+            InteractivePreset::from_id(&preset)
+                .ok_or_else(|| anyhow!("unknown composer interactive preset '{preset}'"))
+        })
+        .transpose()
+        .map(|preset| preset.unwrap_or_default())
+}
+
+pub(super) fn parse_composer_target_config(
+    model: Option<String>,
+    effort: Option<String>,
+    model_presets: Vec<String>,
+) -> ComposerTargetConfig {
+    ComposerTargetConfig {
+        model: normalized_optional_value(model.as_deref()),
+        effort: normalized_optional_value(effort.as_deref()),
+        model_presets: model_presets
+            .into_iter()
+            .filter_map(|preset| normalized_optional_value(Some(&preset)))
+            .collect(),
+    }
+}
+
+pub(super) fn composer_focus_for_chip(chip: ComposerChip) -> ComposerFocus {
+    match chip {
+        ComposerChip::Mode => ComposerFocus::Mode,
+        ComposerChip::Target => ComposerFocus::Target,
+        ComposerChip::Preset => ComposerFocus::Preset,
+        ComposerChip::Model => ComposerFocus::Model,
+        ComposerChip::Effort => ComposerFocus::Effort,
+    }
+}
+
+pub(super) fn composer_height_for_mode(mode: ComposerMode) -> u16 {
+    match mode {
+        ComposerMode::Workflow => COMPOSER_WORKFLOW_HEIGHT,
+        ComposerMode::Interactive => COMPOSER_HEIGHT,
+    }
+}
+
+pub(super) fn dynamic_composer_height_for_area(
+    composer: &ComposerState,
+    mode: ComposerMode,
+    area_width: u16,
+    area_height: u16,
+    content_reserve_rows: u16,
+    tiny_terminal_reserve_rows: u16,
+) -> u16 {
+    if area_height == 0 {
+        return 0;
+    }
+    let minimum_height = composer_height_for_mode(mode);
+    let desired_height = composer_fixed_rows_for_mode(mode)
+        .saturating_add(desired_composer_prompt_rows(composer, area_width));
+    if area_height >= minimum_height.saturating_add(content_reserve_rows) {
+        return desired_height
+            .min(area_height.saturating_sub(content_reserve_rows))
+            .max(minimum_height);
+    }
+    minimum_height.min(area_height.saturating_sub(tiny_terminal_reserve_rows))
+}
+
+fn composer_fixed_rows_for_mode(mode: ComposerMode) -> u16 {
+    match mode {
+        ComposerMode::Workflow => COMPOSER_HEADER_ROWS + COMPOSER_WORKFLOW_PREVIEW_ROWS,
+        ComposerMode::Interactive => COMPOSER_HEADER_ROWS,
+    }
+}
+
+fn desired_composer_prompt_rows(composer: &ComposerState, area_width: u16) -> u16 {
+    let prompt_width = usize::from(area_width).saturating_sub(COMPOSER_PROMPT_PREFIX_WIDTH);
+    let display_model = composer_prompt_display_model(composer);
+    let row_count = prompt_visual_rows_for_viewport(&display_model.text, prompt_width, None)
+        .len()
+        .max(COMPOSER_PROMPT_ROW_COUNT);
+    row_count.min(usize::from(u16::MAX)) as u16
+}
+
+pub(super) fn next_composer_focus_for_mode(
+    focus: ComposerFocus,
+    mode: ComposerMode,
+) -> ComposerFocus {
+    cycle_composer_focus(focus, composer_focus_order(mode), true)
+}
+
+pub(super) fn previous_composer_focus_for_mode(
+    focus: ComposerFocus,
+    mode: ComposerMode,
+) -> ComposerFocus {
+    cycle_composer_focus(focus, composer_focus_order(mode), false)
+}
+
+fn composer_focus_order(mode: ComposerMode) -> &'static [ComposerFocus] {
+    match mode {
+        ComposerMode::Workflow => WORKFLOW_COMPOSER_FOCUS_ORDER,
+        ComposerMode::Interactive => INTERACTIVE_COMPOSER_FOCUS_ORDER,
+    }
+}
+
+fn cycle_composer_focus(
+    focus: ComposerFocus,
+    order: &'static [ComposerFocus],
+    forward: bool,
+) -> ComposerFocus {
+    let fallback = if forward { order.first() } else { order.last() };
+    let Some(index) = order.iter().position(|candidate| *candidate == focus) else {
+        return *fallback.expect("composer focus order is non-empty");
+    };
+    let next = if forward {
+        (index + 1) % order.len()
+    } else {
+        (index + order.len() - 1) % order.len()
+    };
+    order[next]
+}
+
+fn composer_mode_entries() -> Vec<String> {
+    ComposerMode::all()
+        .map(|mode| mode.label().to_owned())
+        .collect()
+}
+
+fn composer_preset_entries() -> Vec<String> {
+    InteractivePreset::all()
+        .map(|preset| preset.label().to_owned())
+        .collect()
+}
+
+fn push_composer_picker_entry(entries: &mut Vec<PickerEntry>, value: String) {
+    let Some(value) = normalized_optional_value(Some(&value)) else {
+        return;
+    };
+    if entries.iter().any(|entry| entry.value == value) {
+        return;
+    }
+    entries.push(PickerEntry {
+        label: value.clone(),
+        value,
+    });
+}
+
+fn normalize_audit_codebase_modules(
+    modules: Vec<AuditCodebaseModule>,
+    max_modules: usize,
+) -> Result<Vec<AuditCodebaseModuleReview>> {
+    if modules.is_empty() {
+        bail!("/audit-codebase returned no modules");
+    }
+    let mut normalized = Vec::new();
+    let mut seen_names = BTreeSet::new();
+    for module in modules {
+        let name = module.name.trim().to_owned();
+        let description = module.description.trim().to_owned();
+        let rationale = module.rationale.trim().to_owned();
+        let paths = module
+            .paths
+            .into_iter()
+            .map(|path| path.trim().trim_matches('/').trim_matches('\\').to_owned())
+            .filter(|path| !path.is_empty())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if name.is_empty() || description.is_empty() || rationale.is_empty() || paths.is_empty() {
+            bail!("/audit-codebase returned a module with blank fields");
+        }
+        let key = name.to_lowercase();
+        if !seen_names.insert(key) {
+            continue;
+        }
+        normalized.push(AuditCodebaseModuleReview {
+            name,
+            description,
+            paths,
+            rationale,
+            module_index: normalized.len() + 1,
+        });
+        if normalized.len() >= max_modules {
+            break;
+        }
+    }
+    if normalized.is_empty() {
+        bail!("/audit-codebase returned no usable modules");
+    }
+    Ok(normalized)
+}
+
+fn is_audit_codebase_summary_metadata(metadata: &TaskMetadata) -> bool {
+    metadata.workflow_id == AUDIT_CODEBASE_SUMMARY_WORKFLOW_ID
+        && metadata
+            .input
+            .as_ref()
+            .and_then(|input| input.input.as_ref())
+            .and_then(|input| input.get("audit_codebase"))
+            .and_then(|audit| audit.get("kind"))
+            .and_then(serde_json::Value::as_str)
+            == Some("summary")
+}
+
+fn audit_findings_action_from_summary_metadata(
+    metadata: &TaskMetadata,
+) -> Result<AuditFindingsAction> {
+    metadata
+        .input
+        .as_ref()
+        .and_then(|input| input.input.as_ref())
+        .and_then(|input| input.get("audit_codebase"))
+        .and_then(|audit| audit.get("findings_action"))
+        .and_then(serde_json::Value::as_str)
+        .map(AuditFindingsAction::parse)
+        .transpose()
+        .map(|action| action.unwrap_or_default())
+}
+
+fn audit_min_severity_from_summary_metadata(
+    metadata: &TaskMetadata,
+) -> Result<Option<AuditSeverity>> {
+    metadata
+        .input
+        .as_ref()
+        .and_then(|input| input.input.as_ref())
+        .and_then(|input| input.get("audit_codebase"))
+        .and_then(|audit| audit.get("min_severity"))
+        .and_then(serde_json::Value::as_str)
+        .map(AuditSeverity::parse)
+        .transpose()
+}
+
+fn audit_findings_status_message(
+    findings_action: AuditFindingsAction,
+    success_count: usize,
+    failure_count: usize,
+) -> String {
+    match findings_action {
+        AuditFindingsAction::Dialog => "audit findings ready".to_owned(),
+        AuditFindingsAction::Backlog => format_audit_findings_action_status(
+            "created",
+            success_count,
+            "backlog item",
+            failure_count,
+        ),
+        AuditFindingsAction::QueueNow => {
+            format_audit_findings_action_status("queued", success_count, "fix task", failure_count)
+        }
+    }
+}
+
+fn format_audit_findings_action_status(
+    verb: &str,
+    success_count: usize,
+    noun: &str,
+    failure_count: usize,
+) -> String {
+    let noun = pluralize(noun, success_count);
+    if failure_count == 0 {
+        format!("audit findings ready; {verb} {success_count} {noun}")
+    } else {
+        format!("audit findings ready; {verb} {success_count} {noun}, {failure_count} failed")
+    }
+}
+
+fn pluralize(noun: &str, count: usize) -> String {
+    if count == 1 {
+        noun.to_owned()
+    } else {
+        format!("{noun}s")
+    }
+}
+
+fn audit_findings_dialog_from_summary(
+    summary_task_id: Uuid,
+    metadata: &TaskMetadata,
+    output: serde_json::Value,
+) -> Result<AuditFindingsDialog> {
+    let output: AuditCodebaseSummaryResult = serde_json::from_value(output)
+        .with_context(|| "reading V2 /audit-codebase summary artifact")?;
+    let audit = metadata
+        .input
+        .as_ref()
+        .and_then(|input| input.input.as_ref())
+        .and_then(|input| input.get("audit_codebase"))
+        .ok_or_else(|| anyhow!("/audit-codebase summary metadata is missing audit_codebase"))?;
+    let workflow_id = audit
+        .get("selected_workflow_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_COMPOSER_WORKFLOW)
+        .to_owned();
+    let options = audit
+        .get("selected_task_options")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .with_context(|| "reading captured /audit-codebase workflow options")?
+        .unwrap_or_default();
+    let min_severity = audit_min_severity_from_summary_metadata(metadata)?;
+    let findings = output
+        .findings
+        .into_iter()
+        .map(|finding| AuditFindingDialogItem {
+            finding,
+            created: None,
+        })
+        .collect::<Vec<_>>();
+
+    Ok(AuditFindingsDialog {
+        summary_task_id,
+        target: metadata.target.clone(),
+        workflow_id,
+        options,
+        summary: output.summary,
+        empty_message: Some("No actionable audit findings were reported.".to_owned()),
+        min_severity,
+        findings,
+        gaps: output.gaps,
+        filter: AuditCardFilter::Actionable,
+        selected: 0,
+        selected_action: AuditFindingAction::Backlog,
+        scroll: 0,
+    })
+}
+
+pub(in crate::tui) fn audit_codebase_finding_meets_min_severity(
+    finding: &AuditCodebaseFinding,
+    min_severity: Option<AuditSeverity>,
+) -> bool {
+    match min_severity {
+        None => true,
+        Some(min_severity) => AuditSeverity::from_label(finding.severity.as_str())
+            .is_some_and(|severity| severity >= min_severity),
+    }
+}
+
+pub(super) fn audit_codebase_categories(deep: bool) -> Vec<AuditCategory> {
+    let mut categories = vec![
+        AuditCategory {
+            slug: "correctness",
+            title: "correctness/defect detection",
+            prompt_focus: "Find likely correctness bugs, missed edge cases, broken invariants, data-loss risks, and behavior regressions.",
+        },
+        AuditCategory {
+            slug: "security",
+            title: "security bugs/trust boundaries",
+            prompt_focus: "Inspect trust boundaries, input validation, credential handling, command execution, filesystem access, and permission assumptions.",
+        },
+        AuditCategory {
+            slug: "architecture",
+            title: "architecture/maintainability",
+            prompt_focus: "Evaluate module boundaries, ownership, coupling, duplication, abstractions, naming, and long-term change risk.",
+        },
+        AuditCategory {
+            slug: "tests",
+            title: "tests/verification gaps",
+            prompt_focus: "Identify missing tests, brittle coverage, fake/live behavior gaps, fixtures that hide regressions, and checks that should be added.",
+        },
+        AuditCategory {
+            slug: "reliability",
+            title: "reliability/performance/operability",
+            prompt_focus: "Review concurrency, cancellation, retries, persistence, resource use, performance hotspots, observability, and operational failure modes.",
+        },
+    ];
+    if deep {
+        categories.extend([
+            AuditCategory {
+                slug: "api_ux",
+                title: "API/UX/workflow ergonomics",
+                prompt_focus: "Review user and developer workflows, CLI/TUI affordances, error messages, defaults, discoverability, and friction.",
+            },
+            AuditCategory {
+                slug: "docs",
+                title: "documentation/onboarding/supportability",
+                prompt_focus: "Review docs, onboarding paths, examples, support diagnostics, troubleshooting guidance, and maintenance handoffs.",
+            },
+        ]);
+    }
+    categories
+}
+
+pub(super) fn audit_codebase_generated_task_count(batch: &AuditCodebaseBatch) -> usize {
+    let audit_pairs = batch.modules.len() * batch.categories.len();
+    let prompt_refiners = if batch.request.deep { audit_pairs } else { 0 };
+    1 + prompt_refiners + audit_pairs + 1
+}
+
+fn dedup_task_ids(task_ids: impl IntoIterator<Item = Uuid>) -> Vec<Uuid> {
+    let mut seen = BTreeSet::new();
+    let mut deduped = Vec::new();
+    for task_id in task_ids {
+        if seen.insert(task_id) {
+            deduped.push(task_id);
+        }
+    }
+    deduped
+}
+
+pub(super) fn audit_codebase_confirmation_message(
+    batch: &AuditCodebaseBatch,
+    count: usize,
+) -> String {
+    if batch.request.deep {
+        format!(
+            "/audit-codebase will enqueue {count} task(s): inventory plus {} prompt-refinement task(s), {} module(s) x {} audit categories, plus summary. Continue?",
+            batch.modules.len() * batch.categories.len(),
+            batch.modules.len(),
+            batch.categories.len()
+        )
+    } else {
+        format!(
+            "/audit-codebase will enqueue {count} task(s): inventory plus {} module(s) x {} audit categories plus summary. Continue?",
+            batch.modules.len(),
+            batch.categories.len()
+        )
+    }
+}
+
+fn audit_codebase_child_metadata(
+    batch: &AuditCodebaseBatch,
+    kind: &str,
+    module: Option<&AuditCodebaseModuleReview>,
+    category: Option<&AuditCategory>,
+) -> serde_json::Value {
+    let mut value = serde_json::json!({
+        "audit_codebase": {
+            "extractor_task_id": batch.extractor_task_id.to_string(),
+            "kind": kind,
+            "focus": &batch.request.focus,
+            "deep": batch.request.deep,
+            "max_modules": batch.request.max_modules,
+            "module_count": batch.modules.len(),
+            "category_count": batch.categories.len(),
+        }
+    });
+    if let Some(object) = value
+        .get_mut("audit_codebase")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        if let Some(module) = module {
+            object.insert("module".to_owned(), serde_json::json!(module.name));
+            object.insert(
+                "module_index".to_owned(),
+                serde_json::json!(module.module_index),
+            );
+            object.insert("paths".to_owned(), serde_json::json!(&module.paths));
+        }
+        if let Some(category) = category {
+            object.insert("category".to_owned(), serde_json::json!(category.slug));
+            object.insert(
+                "category_title".to_owned(),
+                serde_json::json!(category.title),
+            );
+        }
+    }
+    value
+}
+
+fn add_audit_min_severity(value: &mut serde_json::Value, min_severity: Option<AuditSeverity>) {
+    if let Some(min_severity) = min_severity
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert(
+            "min_severity".to_owned(),
+            serde_json::json!(min_severity.as_str()),
+        );
+    }
+}
+
+fn audit_codebase_audit_metadata(
+    batch: &AuditCodebaseBatch,
+    module: &AuditCodebaseModuleReview,
+    category: &AuditCategory,
+    prompt_refinement: Option<(Uuid, &Utf8Path)>,
+) -> serde_json::Value {
+    let mut value = audit_codebase_child_metadata(batch, "audit", Some(module), Some(category));
+    if let Some((task_id, artifact_path)) = prompt_refinement
+        && let Some(object) = value
+            .get_mut("audit_codebase")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        object.insert(
+            "prompt_refinement_task_id".to_owned(),
+            serde_json::json!(task_id.to_string()),
+        );
+        object.insert(
+            "prompt_refinement_artifact".to_owned(),
+            serde_json::json!(artifact_path.as_str()),
+        );
+    }
+    value
+}
+
+fn audit_codebase_prompt_artifact_path(task_dir: &Utf8Path) -> Utf8PathBuf {
+    task_dir
+        .join("01-audit-codebase-prompt")
+        .join("output.json")
+}
+
+fn audit_codebase_inventory_prompt(batch: &AuditCodebaseBatch) -> String {
+    let focus = if batch.request.focus.trim().is_empty() {
+        "No specific focus was provided.".to_owned()
+    } else {
+        format!("Focus: {}", batch.request.focus.trim())
+    };
+    let modules = audit_codebase_module_lines(&batch.modules);
+    let categories = audit_codebase_category_lines(&batch.categories);
+    format!(
+        r#"Prepare a Markdown inventory for a parallel Forgra codebase audit.
+
+{focus}
+
+Extractor task ID: {extractor}
+
+Modules:
+{modules}
+
+Audit categories:
+{categories}
+
+Write a concise inventory that explains the subsystem boundaries, important paths, likely cross-module dependencies, and how auditors should interpret duplicate or conflicting findings. Do not edit files."#,
+        extractor = batch.extractor_task_id
+    )
+}
+
+fn audit_codebase_prompt_refinement_prompt(
+    batch: &AuditCodebaseBatch,
+    module: &AuditCodebaseModuleReview,
+    category: &AuditCategory,
+) -> String {
+    let focus = if batch.request.focus.trim().is_empty() {
+        "No specific overall audit focus was provided.".to_owned()
+    } else {
+        format!("Overall audit focus: {}", batch.request.focus.trim())
+    };
+    let paths = module
+        .paths
+        .iter()
+        .map(|path| format!("- {path}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        r#"Refine the audit search prompt for one Forgra codebase audit task.
+
+{focus}
+
+Module: {module_name}
+Description: {description}
+Rationale: {rationale}
+
+Relevant paths:
+{paths}
+
+Audit category: {category_title}
+Category focus: {category_focus}
+
+Inspect the relevant repository code, docs, tests, manifests, and configuration for this module/category pair. Produce a codebase-specific prompt that the paired audit task can use to find concrete issues in this exact repository. Do not edit files."#,
+        module_name = module.name,
+        description = module.description,
+        rationale = module.rationale,
+        category_title = category.title,
+        category_focus = category.prompt_focus
+    )
+}
+
+fn audit_codebase_audit_prompt(
+    batch: &AuditCodebaseBatch,
+    module: &AuditCodebaseModuleReview,
+    category: &AuditCategory,
+    prompt_refinement_artifact: Option<&Utf8Path>,
+) -> String {
+    let focus = if batch.request.focus.trim().is_empty() {
+        "No specific focus was provided.".to_owned()
+    } else {
+        format!("Overall audit focus: {}", batch.request.focus.trim())
+    };
+    let paths = module
+        .paths
+        .iter()
+        .map(|path| format!("- {path}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let refinement_section = prompt_refinement_artifact
+        .map(|artifact| {
+            format!(
+                r#"Prompt refinement:
+- Read the paired refiner JSON artifact at `{artifact}`.
+- Extract `improved_prompt` and use it as the primary search prompt for this audit.
+- The paired refiner is a required dependency; do not fall back to a generic audit if the artifact is missing or invalid.
+
+"#
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        r#"Run a read-only code audit for one subsystem and one audit category.
+
+{focus}
+
+Module: {module_name}
+Description: {description}
+Rationale: {rationale}
+
+Relevant paths:
+{paths}
+
+Audit category: {category_title}
+Category focus: {category_focus}
+
+{refinement_section}
+Inspect the relevant code, docs, tests, and configuration before answering. Return Markdown with prioritized findings, file/line references where possible, confidence, impact, and concrete follow-up recommendations. Separate high-confidence issues from speculative gaps. Do not change files."#,
+        module_name = module.name,
+        description = module.description,
+        rationale = module.rationale,
+        category_title = category.title,
+        category_focus = category.prompt_focus,
+        refinement_section = refinement_section
+    )
+}
+
+fn audit_codebase_summary_prompt(
+    batch: &AuditCodebaseBatch,
+    child_task_refs: &[AuditCodebaseTaskRef],
+) -> String {
+    let modules = audit_codebase_module_lines(&batch.modules);
+    let categories = audit_codebase_category_lines(&batch.categories);
+    let children = child_task_refs
+        .iter()
+        .map(|task_ref| {
+            format!(
+                "- {} | {} | expected artifact: {}",
+                task_ref.task_id,
+                task_ref.title,
+                task_ref.task_dir.join("01-ask").join("output.md")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let severity_filter = batch
+        .request
+        .min_severity
+        .map(|min_severity| {
+            format!(
+                r#"
+Minimum severity: {level}
+Return all supported findings so the user can inspect them. The {level} threshold is runtime-owned and applies only to batch Backlog/Queue eligibility; do not filter the result. Rank severities as low < medium < high < critical < blocker. Treat aliases as equivalent for ranking: info/note = low, warning/warn = medium, error = high, blocking = blocker. Prefer canonical severity labels: low, medium, high, critical, blocker.
+"#,
+                level = min_severity.as_str()
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        r#"Synthesize the completed Forgra codebase audit.
+
+Focus: {focus}
+Extractor task ID: {extractor}
+
+Modules:
+{modules}
+
+Audit categories:
+{categories}
+
+Child task outputs:
+{children}
+{severity_filter}
+
+Resolve and read the latest `output.md` from each child task's recorded execution. Synthesize duplicate themes, high-confidence fixes, low-confidence gaps, and recommended follow-up work.
+
+Return structured JSON, not Markdown. Each actionable finding must include:
+- title
+- severity
+- confidence
+- affected_module
+- category
+- evidence
+- location
+- impact
+- recommendation
+- fix_prompt
+
+Make each `fix_prompt` a standalone implementation prompt for the selected workflow. It should include the observed evidence, exact files or areas to inspect, the intended fix, and validation checks. Call out missing child outputs in `summary` and only create findings for actionable codebase work."#,
+        focus = if batch.request.focus.trim().is_empty() {
+            "No specific focus was provided."
+        } else {
+            batch.request.focus.trim()
+        },
+        extractor = batch.extractor_task_id,
+        severity_filter = severity_filter
+    )
+}
+
+fn audit_codebase_module_lines(modules: &[AuditCodebaseModuleReview]) -> String {
+    modules
+        .iter()
+        .map(|module| {
+            format!(
+                "- {}. {}: {} Paths: {} Rationale: {}",
+                module.module_index,
+                module.name,
+                module.description,
+                module.paths.join(", "),
+                module.rationale
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn audit_codebase_category_lines(categories: &[AuditCategory]) -> String {
+    categories
+        .iter()
+        .map(|category| format!("- {}: {}", category.title, category.prompt_focus))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn for_each_item_metadata(
+    batch: &ForEachResolvedBatch,
+    index: usize,
+    item: &str,
+) -> serde_json::Value {
+    let mut metadata = serde_json::json!({
+        "for_each": {
+            "batch_id": batch.batch_id.to_string(),
+            "item_index": index,
+            "item_number": index + 1,
+            "item_count": batch.items.len(),
+            "item": item,
+            "source": batch.source.label(),
+            "serial": batch.serial,
+            "max_items": batch.max_items,
+            "prompt_template": &batch.prompt_template,
+        }
+    });
+    if let ForEachSource::Prompt { prompt } = &batch.source
+        && let Some(object) = metadata
+            .get_mut("for_each")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        object.insert("source_prompt".to_owned(), serde_json::json!(prompt));
+    }
+    metadata
+}
+
+fn feature_suggestions_dialog(
+    task_id: Uuid,
+    output: FeatureSuggestionsResult,
+) -> Result<FeatureSuggestionsDialog> {
+    let features = output
+        .features
+        .into_iter()
+        .map(|feature| FeatureSuggestion {
+            title: feature.title.trim().to_owned(),
+            rationale: feature.rationale.trim().to_owned(),
+            score: feature.score,
+            evidence: feature.evidence,
+        })
+        .collect::<Vec<_>>();
+    if features
+        .iter()
+        .any(|feature| feature.title.is_empty() || feature.rationale.is_empty())
+    {
+        bail!("/suggest-features returned an invalid feature with a blank title or reason");
+    }
+    Ok(FeatureSuggestionsDialog {
+        task_id,
+        features: features
+            .into_iter()
+            .take(10)
+            .map(|suggestion| FeatureSuggestionDialogItem {
+                suggestion,
+                added: false,
+            })
+            .collect(),
+        filter: FeatureSuggestionFilter::All,
+        selected: 0,
+        scroll: 0,
+    })
+}
+
+pub(super) fn try_load_discovered_skill_names(base: &Utf8Path) -> Result<Vec<String>> {
+    SkillRegistry::discover(base).map(|registry| registry.names().map(str::to_owned).collect())
+}
+
+#[cfg(test)]
+pub(super) fn interactive_command_args(
+    harness: InteractiveHarness,
+    options: &InteractiveLaunchOptions,
+) -> Vec<String> {
+    interactive_command_launch(harness, options).args
+}
+
+pub(super) fn interactive_command_launch(
+    harness: InteractiveHarness,
+    options: &InteractiveLaunchOptions,
+) -> InteractiveCommandLaunch {
+    let mut args = Vec::new();
+    let launch_prompt = interactive_launch_prompt_for_harness(harness, options);
+    let prompt = apply_skill_prompt(
+        harness.harness_kind(),
+        options.skill.as_deref(),
+        &launch_prompt,
+    );
+    let has_skill = options.skill.is_some();
+    let mut initial_input = None;
+    match harness {
+        InteractiveHarness::Codex => {
+            let _ = (prompt, has_skill, options);
+        }
+        InteractiveHarness::Claude => {
+            push_optional_arg(
+                &mut args,
+                "--model",
+                options.harness_options.model.as_deref(),
+            );
+            push_optional_arg(
+                &mut args,
+                "--effort",
+                options.harness_options.effort.as_deref(),
+            );
+            if options.preset.read_only_intent() {
+                args.push("--permission-mode".to_owned());
+                args.push("plan".to_owned());
+            }
+            if !prompt.trim().is_empty() {
+                args.push(prompt);
+            }
+        }
+        InteractiveHarness::Antigravity => {
+            if let Some(model) = options.harness_options.model.as_deref() {
+                args.push("--model".to_owned());
+                args.push(antigravity_model_arg(
+                    model,
+                    options.harness_options.effort.as_deref(),
+                ));
+            }
+            if options.harness_options.approval_policy == Some(ApprovalPolicy::FullAccess) {
+                args.push("--dangerously-skip-permissions".to_owned());
+            } else if options.preset.read_only_intent() {
+                args.push("--sandbox".to_owned());
+            }
+            if let Some(skill) = options.skill.as_deref() {
+                initial_input = Some(interactive_skill_initial_input(
+                    harness.harness_kind(),
+                    skill,
+                    &launch_prompt,
+                ));
+            } else {
+                let prompt = launch_prompt.trim();
+                if !prompt.is_empty() {
+                    initial_input = Some(interactive_prompt_initial_input(prompt));
+                }
+            }
+        }
+        InteractiveHarness::OpenCode => {
+            args.push("run".to_owned());
+            args.push("--interactive".to_owned());
+            if options.preset == InteractivePreset::Plan {
+                args.push("--agent".to_owned());
+                args.push("plan".to_owned());
+            }
+            push_optional_arg(
+                &mut args,
+                "--model",
+                options.harness_options.model.as_deref(),
+            );
+            push_optional_arg(
+                &mut args,
+                "--variant",
+                options.harness_options.effort.as_deref(),
+            );
+            if let Some(skill) = options.skill.as_deref() {
+                initial_input = Some(interactive_skill_initial_input(
+                    harness.harness_kind(),
+                    skill,
+                    &launch_prompt,
+                ));
+            } else {
+                match options.preset {
+                    InteractivePreset::Default | InteractivePreset::Plan => {
+                        let prompt = launch_prompt.trim();
+                        if !prompt.is_empty() {
+                            args.push(prompt.to_owned());
+                        }
+                    }
+                    InteractivePreset::Review => {
+                        initial_input = Some(opencode_review_initial_input(&launch_prompt));
+                    }
+                }
+            }
+        }
+    }
+    let transcript_header_command = shell_quote_command_line(harness.command(), &args);
+    InteractiveCommandLaunch {
+        args,
+        initial_input,
+        transcript_header_command,
+    }
+}
+
+fn interactive_skill_initial_input(harness: HarnessKind, skill: &str, prompt: &str) -> String {
+    let token = skill_command_token(harness, skill);
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        format!("{token}\r")
+    } else {
+        format!("{token} {}\r", bracketed_paste(prompt))
+    }
+}
+
+pub(super) fn interactive_launch_prompt(options: &InteractiveLaunchOptions) -> String {
+    options.prompt.trim().to_owned()
+}
+
+pub(super) fn catalog_interactive_launch_options(
+    target: &Utf8Path,
+    options: InteractiveLaunchOptions,
+) -> Result<(InteractiveLaunchOptions, Box<PromptSnapshot>)> {
+    let catalog = PromptCatalog::load_for_target(target)?;
+    let snapshot = Box::new(catalog.snapshot_for_interactive());
+    catalog_interactive_launch_options_from_snapshot(target, options, snapshot)
+}
+
+pub(super) fn catalog_interactive_launch_options_from_snapshot(
+    target: &Utf8Path,
+    mut options: InteractiveLaunchOptions,
+    snapshot: Box<PromptSnapshot>,
+) -> Result<(InteractiveLaunchOptions, Box<PromptSnapshot>)> {
+    let catalog = PromptCatalog::load_for_target(target)?;
+    let id = match options.preset {
+        InteractivePreset::Plan => Some("tui.interactive.plan"),
+        InteractivePreset::Review => Some("tui.interactive.review"),
+        InteractivePreset::Default => None,
+    };
+    if let Some(id) = id {
+        options.prompt = catalog.render(
+            id,
+            Some(&snapshot),
+            &crate::prompt_catalog::PromptValues::new().with("user_prompt", options.prompt.trim()),
+        )?;
+    }
+    Ok((options, snapshot))
+}
+
+fn interactive_launch_prompt_for_harness(
+    harness: InteractiveHarness,
+    options: &InteractiveLaunchOptions,
+) -> String {
+    let prompt = match harness {
+        InteractiveHarness::Codex | InteractiveHarness::Claude => {
+            interactive_launch_prompt(options)
+        }
+        InteractiveHarness::Antigravity => interactive_launch_prompt(options),
+        InteractiveHarness::OpenCode => options.prompt.trim().to_owned(),
+    };
+    if harness == InteractiveHarness::Codex {
+        prompt
+    } else {
+        crate::harness_adapters::prompt_with_image_attachments(prompt, &options.image_attachments)
+    }
+}
+
+pub(super) fn interactive_preset_role(preset: InteractivePreset) -> HarnessRole {
+    match preset {
+        InteractivePreset::Plan => HarnessRole::WorkflowPlan,
+        InteractivePreset::Review => HarnessRole::WorkflowReview,
+        InteractivePreset::Default => HarnessRole::WorkflowImplement,
+    }
+}
+
+fn opencode_review_initial_input(prompt: &str) -> String {
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        "/review\r".to_owned()
+    } else {
+        format!("/review {}\r", bracketed_paste(prompt))
+    }
+}
+
+fn interactive_prompt_initial_input(prompt: &str) -> String {
+    format!("{}\r", bracketed_paste(prompt))
+}
+
+fn bracketed_paste(text: &str) -> String {
+    format!("\x1b[200~{text}\x1b[201~")
+}
+
+fn push_optional_arg(args: &mut Vec<String>, flag: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        args.push(flag.to_owned());
+        args.push(value.to_owned());
+    }
+}
+
+fn push_raw(spans: &mut Vec<Span<'static>>, x: &mut u16, text: &'static str) {
+    spans.push(Span::raw(text));
+    *x = x.saturating_add(display_width(text).min(usize::from(u16::MAX)) as u16);
+}
+
+fn push_styled(spans: &mut Vec<Span<'static>>, x: &mut u16, text: &'static str, style: Style) {
+    spans.push(Span::styled(text, style));
+    *x = x.saturating_add(display_width(text).min(usize::from(u16::MAX)) as u16);
+}
+
+fn display_width_range(text: &str, start: usize, end: usize) -> String {
+    if start >= end {
+        return String::new();
+    }
+
+    let mut value = String::new();
+    let mut x = 0usize;
+    for ch in text.chars() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        let ch_start = x;
+        let ch_end = x.saturating_add(width);
+        if ch_start >= end {
+            break;
+        }
+        if ch_start < end && ch_end > start {
+            value.push(ch);
+        }
+        x = ch_end;
+    }
+    value
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ComposerWorkflowConnectorLabelCandidate {
+    x_start: usize,
+    x_end_exclusive: usize,
+    y: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ComposerWorkflowFinalAutomationIcon {
+    pub(super) step_id: String,
+    pub(super) label: String,
+    pub(super) x: usize,
+    pub(super) y: usize,
+    pub(super) width: usize,
+}
+
+fn composer_workflow_preview_content_width(
+    graph: &WorkflowGraph,
+    composer_layout: &ComposerWorkflowGraphLayout,
+) -> usize {
+    let mut width = composer_layout.layout.width;
+    if let Some(icon) = composer_workflow_final_automation_icon(graph, composer_layout) {
+        width = width.max(icon.x.saturating_add(icon.width));
+    }
+    width
+}
+
+pub(super) fn composer_workflow_final_automation_icon(
+    graph: &WorkflowGraph,
+    composer_layout: &ComposerWorkflowGraphLayout,
+) -> Option<ComposerWorkflowFinalAutomationIcon> {
+    let final_step = graph.final_step_id()?;
+    let final_index = graph
+        .steps()
+        .iter()
+        .position(|step| step.id == final_step)?;
+    if composer_layout
+        .layout
+        .edges
+        .iter()
+        .any(|edge| edge.from == final_index)
+    {
+        return None;
+    }
+
+    let node_layout = composer_layout
+        .layout
+        .nodes
+        .iter()
+        .find(|node| node.step_index == final_index)?;
+    let node = composer_layout.nodes.get(final_index)?;
+    if node.step_id != final_step {
+        return None;
+    }
+    let label = node.connector_label.clone();
+    Some(ComposerWorkflowFinalAutomationIcon {
+        step_id: node.step_id.clone(),
+        width: display_width(&label).max(1),
+        label,
+        x: node_layout.x.saturating_add(node_layout.width),
+        y: node_layout.y.saturating_add(1),
+    })
+}
+
+fn composer_workflow_connector_label_candidates(
+    lines: &[Line<'static>],
+    node_layouts: &[WorkflowGraphNodeLayout],
+    label: &str,
+) -> Vec<ComposerWorkflowConnectorLabelCandidate> {
+    if label.is_empty() {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (y, line) in lines.iter().enumerate() {
+        let text = composer_workflow_line_text(line);
+        for (byte_index, _) in text.match_indices(label) {
+            let x_start = display_width(&text[..byte_index]);
+            let width = composer_workflow_connector_label_hit_width(label);
+            let x_end_exclusive = x_start.saturating_add(width);
+            if composer_workflow_label_overlaps_node(x_start, x_end_exclusive, y, node_layouts) {
+                continue;
+            }
+            if seen.insert((y, x_start, x_end_exclusive)) {
+                candidates.push(ComposerWorkflowConnectorLabelCandidate {
+                    x_start,
+                    x_end_exclusive,
+                    y,
+                });
+            }
+        }
+    }
+    candidates
+}
+
+fn composer_workflow_connector_label_hit_width(label: &str) -> usize {
+    match label {
+        "✋" | "⚡" => 1,
+        _ => display_width(label).max(1),
+    }
+}
+
+fn composer_workflow_line_text(line: &Line<'static>) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect::<String>()
+}
+
+fn composer_workflow_label_overlaps_node(
+    x_start: usize,
+    x_end_exclusive: usize,
+    y: usize,
+    node_layouts: &[WorkflowGraphNodeLayout],
+) -> bool {
+    node_layouts.iter().any(|node| {
+        let node_x_end = node.x.saturating_add(node.width);
+        let node_y_end = node.y.saturating_add(node.height);
+        y >= node.y && y < node_y_end && x_start < node_x_end && x_end_exclusive > node.x
+    })
+}
+
+fn composer_workflow_connector_label_distance(
+    candidate: &ComposerWorkflowConnectorLabelCandidate,
+    edge: &WorkflowGraphEdge,
+    node_layouts: &[WorkflowGraphNodeLayout],
+) -> usize {
+    let Some(from) = node_layouts
+        .iter()
+        .find(|node| node.step_index == edge.from)
+    else {
+        return usize::MAX;
+    };
+    let Some(to) = node_layouts.iter().find(|node| node.step_index == edge.to) else {
+        return usize::MAX;
+    };
+    let candidate_x = candidate
+        .x_start
+        .saturating_add(candidate.x_end_exclusive.saturating_sub(candidate.x_start) / 2);
+    let candidate_y = candidate.y;
+    let from_center_x = from.x.saturating_add(from.width / 2);
+    let from_center_y = from.y.saturating_add(from.height / 2);
+    let to_center_x = to.x.saturating_add(to.width / 2);
+    let to_center_y = to.y.saturating_add(to.height / 2);
+    let mid_x = from_center_x.saturating_add(to_center_x) / 2;
+    let mid_y = from_center_y.saturating_add(to_center_y) / 2;
+    let min_x = from.x.min(to.x).saturating_sub(1);
+    let max_x = from
+        .x
+        .saturating_add(from.width)
+        .max(to.x.saturating_add(to.width))
+        .saturating_add(1);
+    let min_y = from.y.min(to.y).saturating_sub(1);
+    let max_y = from
+        .y
+        .saturating_add(from.height)
+        .max(to.y.saturating_add(to.height))
+        .saturating_add(1);
+    let outside_distance = axis_distance(candidate_x, min_x, max_x).saturating_add(axis_distance(
+        candidate_y,
+        min_y,
+        max_y,
+    ));
+    candidate_x
+        .abs_diff(mid_x)
+        .saturating_add(candidate_y.abs_diff(mid_y).saturating_mul(4))
+        .saturating_add(outside_distance.saturating_mul(100))
+}
+
+fn axis_distance(value: usize, min: usize, max: usize) -> usize {
+    if value < min {
+        min - value
+    } else {
+        value.saturating_sub(max)
+    }
+}
+
+fn composer_workflow_preview_scroll_y(layout: &WorkflowGraphLayout) -> usize {
+    layout.nodes.iter().map(|node| node.y).min().unwrap_or(0)
+}
+
+fn composer_workflow_title_text_range(title: &str) -> Option<(usize, usize)> {
+    let mut cursor = 0usize;
+    let mut start = None;
+    let mut end = 0usize;
+    for ch in title.chars() {
+        let width = ch.width().unwrap_or(0);
+        let next = cursor.saturating_add(width);
+        if !ch.is_whitespace() {
+            start.get_or_insert(cursor);
+            end = next;
+        }
+        cursor = next;
+    }
+    start.map(|start| (start, end))
+}
+
+fn composer_editor_popover_lines(
+    value: &str,
+    entries: &[PickerEntry],
+    effective_selected: Option<usize>,
+    show_value_line: bool,
+    palette: ThemePalette,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if show_value_line {
+        lines.push(Line::from(Span::styled(
+            value.to_owned(),
+            palette.muted_style(),
+        )));
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        let style = if Some(index) == effective_selected {
+            palette.selection_style()
+        } else {
+            palette.muted_style()
+        };
+        lines.push(Line::from(Span::styled(entry.label.clone(), style)));
+    }
+    lines
+}
+
+fn composer_workflow_title_menu_lines(
+    entries: &[ComposerWorkflowTitleMenuEntry],
+    visible_start: usize,
+    selected: usize,
+    width: usize,
+    icon_mode: IconMode,
+    palette: ThemePalette,
+) -> Vec<Line<'static>> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            composer_workflow_title_menu_line(
+                entry,
+                visible_start + index == selected,
+                width,
+                icon_mode,
+                palette,
+            )
+        })
+        .collect()
+}
+
+fn composer_workflow_title_menu_visible_start(
+    entry_count: usize,
+    selected: usize,
+    viewport_height: usize,
+) -> usize {
+    if entry_count == 0 || viewport_height == 0 {
+        return 0;
+    }
+    selected
+        .min(entry_count - 1)
+        .saturating_add(1)
+        .saturating_sub(viewport_height)
+}
+
+fn workflow_git_delivery_branch_label(branch_mode: TaskDeliveryBranchMode) -> &'static str {
+    match branch_mode {
+        TaskDeliveryBranchMode::CurrentBranch => "current branch",
+        TaskDeliveryBranchMode::TaskBranch => "task branch",
+    }
+}
+
+fn on_off_label(enabled: bool) -> &'static str {
+    if enabled { "on" } else { "off" }
+}
+
+fn composer_workflow_title_menu_line(
+    entry: &ComposerWorkflowTitleMenuEntry,
+    selected: bool,
+    width: usize,
+    icon_mode: IconMode,
+    palette: ThemePalette,
+) -> Line<'static> {
+    let row_style = if selected {
+        palette.selection_style()
+    } else {
+        palette.text_style()
+    };
+    let prefix = if selected { "> " } else { "  " };
+    let prefix_width = display_width(prefix).min(width);
+    let icon = entry
+        .trailing_action
+        .as_ref()
+        .map(|_| composer_workflow_title_menu_delete_icon(icon_mode));
+    let icon_width = icon.map_or(0, |icon| display_width(icon).max(1));
+    let right_padding =
+        composer_workflow_title_menu_trailing_action_right_padding(width, icon_width);
+    let reserved_icon_gap = if icon.is_some() && width > prefix_width + icon_width + right_padding {
+        1
+    } else {
+        0
+    };
+    let label_width = width
+        .saturating_sub(prefix_width)
+        .saturating_sub(reserved_icon_gap)
+        .saturating_sub(icon_width)
+        .saturating_sub(right_padding);
+    let label = truncate_display_width(&entry.label, label_width);
+    let label_width = display_width(&label);
+    let gap_width = width
+        .saturating_sub(prefix_width)
+        .saturating_sub(label_width)
+        .saturating_sub(icon_width)
+        .saturating_sub(right_padding);
+
+    let mut spans = vec![
+        Span::styled(prefix.to_owned(), row_style),
+        Span::styled(label, row_style),
+        Span::styled(" ".repeat(gap_width), row_style),
+    ];
+    if let Some(icon) = icon {
+        spans.push(Span::styled(
+            icon.to_owned(),
+            composer_workflow_title_menu_delete_style(selected, palette),
+        ));
+    }
+    if right_padding > 0 {
+        spans.push(Span::styled(" ".repeat(right_padding), row_style));
+    }
+    Line::from(spans)
+}
+
+fn composer_workflow_title_menu_trailing_action_right_padding(
+    width: usize,
+    icon_width: usize,
+) -> usize {
+    if icon_width > 0 && width > icon_width {
+        1
+    } else {
+        0
+    }
+}
+
+fn composer_workflow_title_menu_delete_style(selected: bool, palette: ThemePalette) -> Style {
+    let style = Style::default().fg(palette.error);
+    if selected {
+        style.bg(palette.selection_bg).add_modifier(Modifier::BOLD)
+    } else {
+        style
+    }
+}
+
+pub(super) fn composer_workflow_title_menu_delete_icon(mode: IconMode) -> &'static str {
+    match mode {
+        IconMode::Ascii => "x",
+        IconMode::Unicode => "🗑",
+        IconMode::Nerd => "",
+    }
+}
+
+fn push_picker_typed_char(value: &mut String, selected_entry: &mut Option<usize>, ch: char) {
+    if selected_entry.is_some() {
+        value.clear();
+    }
+    value.push(ch);
+    *selected_entry = None;
+}
+
+fn push_picker_pasted_text(value: &mut String, selected_entry: &mut Option<usize>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if selected_entry.is_some() {
+        value.clear();
+    }
+    value.push_str(text);
+    *selected_entry = None;
+}

@@ -1,0 +1,1902 @@
+use std::collections::BTreeMap;
+use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use camino::{Utf8Path, Utf8PathBuf};
+use serde_json::Value;
+use tokio::sync::{Mutex as TokioMutex, OwnedMutexGuard, oneshot};
+use uuid::Uuid;
+
+use crate::artifacts::normalize_existing_dir;
+use crate::codex_app_server::{
+    CODEX_APP_SERVER_SHUTDOWN_TIMEOUT, CodexAppServerClient, CodexAppServerInterleavedError,
+    CodexAppServerMessage, CodexAppServerMethodTimeout, CodexAppServerRawJsonlTail,
+    CodexAppServerResponseWithInterleaved, CodexAppServerStderrTail, CodexInitializeInfo,
+    codex_app_server_bounded_fatal_text,
+};
+use crate::project_environment::ProjectCommandEnvironment;
+
+const CODEX_WORKER_SHUTDOWN_REPLY_GRACE: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CodexProcessInfo {
+    pub(crate) key: String,
+    pub(crate) cwd: Utf8PathBuf,
+    pub(crate) environment: ProjectCommandEnvironment,
+    pub(crate) pid: Option<u32>,
+    pub(crate) pool_instance_id: Uuid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CodexProcessCheckoutKind {
+    Spawned,
+    Reused,
+}
+
+impl CodexProcessCheckoutKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Spawned => "spawned",
+            Self::Reused => "reused",
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CodexProcessPoolStats {
+    pub(crate) entries: usize,
+    pub(crate) live_workers: usize,
+    pub(crate) owners: usize,
+    pub(crate) borrowers: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct CodexProcessPool {
+    inner: Mutex<BTreeMap<String, CodexProcessPoolEntry>>,
+    instance_id: Uuid,
+}
+
+#[derive(Debug)]
+struct CodexProcessPoolEntry {
+    cwd: Utf8PathBuf,
+    environment: ProjectCommandEnvironment,
+    owners: usize,
+    borrowers: usize,
+    worker: Option<Arc<CodexWorkerHandle>>,
+}
+
+#[derive(Debug)]
+pub struct CodexProcessOwner {
+    pool: Weak<CodexProcessPool>,
+    key: String,
+}
+
+pub(crate) struct CodexPooledClient {
+    pool: Arc<CodexProcessPool>,
+    key: String,
+    worker: Arc<CodexWorkerHandle>,
+    checkout_kind: CodexProcessCheckoutKind,
+    _serialization: OwnedMutexGuard<()>,
+    lease: CodexPooledClientLease,
+    poisoned: Option<String>,
+}
+
+enum CodexPooledClientLease {
+    Owned { _owner: Arc<CodexProcessOwner> },
+    Borrowed,
+}
+
+impl CodexPooledClientLease {
+    fn release_kind(&self) -> Option<CodexProcessPoolLease> {
+        match self {
+            Self::Owned { .. } => None,
+            Self::Borrowed => Some(CodexProcessPoolLease::Borrower),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CodexProcessPoolLease {
+    Owner,
+    Borrower,
+}
+
+impl CodexProcessPoolEntry {
+    fn new(cwd: Utf8PathBuf, environment: ProjectCommandEnvironment) -> Self {
+        Self {
+            cwd,
+            environment,
+            owners: 0,
+            borrowers: 0,
+            worker: None,
+        }
+    }
+
+    fn retain(&mut self, lease: CodexProcessPoolLease) {
+        match lease {
+            CodexProcessPoolLease::Owner => {
+                self.owners = self.owners.saturating_add(1);
+            }
+            CodexProcessPoolLease::Borrower => {
+                self.borrowers = self.borrowers.saturating_add(1);
+            }
+        }
+    }
+
+    fn release(&mut self, lease: CodexProcessPoolLease) -> bool {
+        match lease {
+            CodexProcessPoolLease::Owner => {
+                self.owners = self.owners.saturating_sub(1);
+            }
+            CodexProcessPoolLease::Borrower => {
+                self.borrowers = self.borrowers.saturating_sub(1);
+            }
+        }
+        self.owners == 0 && self.borrowers == 0
+    }
+}
+
+#[derive(Debug)]
+struct CodexWorkerHandle {
+    sender: std_mpsc::Sender<CodexWorkerCommand>,
+    lock: Arc<TokioMutex<()>>,
+}
+
+type CodexWorkerReply<T> = oneshot::Sender<Result<T>>;
+
+enum CodexWorkerCommand {
+    Initialize {
+        reply: CodexWorkerReply<CodexInitializeInfo>,
+    },
+    ReadAccount {
+        refresh_token: bool,
+        timeout: Duration,
+        reply: CodexWorkerReply<Value>,
+    },
+    ReadRateLimits {
+        timeout: Duration,
+        reply: CodexWorkerReply<Value>,
+    },
+    ListModels {
+        include_hidden: bool,
+        limit: Option<u64>,
+        cursor: Option<String>,
+        timeout: Duration,
+        reply: CodexWorkerReply<Value>,
+    },
+    ThreadStart {
+        params: Value,
+        timeout: Duration,
+        reply: CodexWorkerReply<Value>,
+    },
+    ThreadResume {
+        params: Value,
+        timeout: Duration,
+        reply: CodexWorkerReply<Value>,
+    },
+    ThreadRead {
+        thread_id: String,
+        timeout: Duration,
+        reply: CodexWorkerReply<CodexAppServerResponseWithInterleaved>,
+    },
+    ThreadUnsubscribe {
+        thread_id: String,
+        timeout: Duration,
+        reply: CodexWorkerReply<Value>,
+    },
+    TurnStart {
+        params: Value,
+        timeout: Duration,
+        reply: CodexWorkerReply<Value>,
+    },
+    TurnInterrupt {
+        thread_id: String,
+        turn_id: String,
+        timeout: Duration,
+        reply: CodexWorkerReply<Value>,
+    },
+    ReadMessage {
+        timeout: Duration,
+        reply: CodexWorkerReply<Option<CodexAppServerMessage>>,
+    },
+    RespondResult {
+        id: Value,
+        result: Value,
+        reply: CodexWorkerReply<()>,
+    },
+    RespondUnsupported {
+        id: Value,
+        method: String,
+        reply: CodexWorkerReply<()>,
+    },
+    TakeRawJsonl {
+        reply: CodexWorkerReply<CodexAppServerRawJsonlTail>,
+    },
+    TakeStderr {
+        reply: CodexWorkerReply<CodexAppServerStderrTail>,
+    },
+    ProcessInfo {
+        reply: CodexWorkerReply<CodexProcessInfo>,
+    },
+    Shutdown {
+        reply: std_mpsc::Sender<Result<CodexAppServerStderrTail>>,
+    },
+}
+
+impl CodexProcessPool {
+    pub(crate) fn global() -> Arc<Self> {
+        static GLOBAL: OnceLock<Arc<CodexProcessPool>> = OnceLock::new();
+        GLOBAL.get_or_init(Self::new).clone()
+    }
+
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(BTreeMap::new()),
+            instance_id: Uuid::new_v4(),
+        })
+    }
+
+    pub(crate) fn acquire_owner(
+        self: &Arc<Self>,
+        cwd: &Utf8Path,
+    ) -> Result<Arc<CodexProcessOwner>> {
+        self.acquire_owner_with_environment(cwd, ProjectCommandEnvironment::default())
+    }
+
+    pub(crate) fn acquire_owner_with_environment(
+        self: &Arc<Self>,
+        cwd: &Utf8Path,
+        environment: ProjectCommandEnvironment,
+    ) -> Result<Arc<CodexProcessOwner>> {
+        let normalized = normalize_codex_process_cwd(cwd)?;
+        let key = codex_process_key_for_normalized_with_environment(&normalized, &environment);
+        self.retain_entry(&key, normalized, environment, CodexProcessPoolLease::Owner);
+        Ok(Arc::new(CodexProcessOwner {
+            pool: Arc::downgrade(self),
+            key,
+        }))
+    }
+
+    pub(crate) async fn checkout_owned(
+        self: &Arc<Self>,
+        owner: Arc<CodexProcessOwner>,
+    ) -> Result<CodexPooledClient> {
+        let (worker, serialization) = self.checkout_current_worker(&owner.key).await?;
+        Ok(CodexPooledClient {
+            pool: self.clone(),
+            key: owner.key.clone(),
+            worker: worker.handle,
+            checkout_kind: worker.kind,
+            _serialization: serialization,
+            lease: CodexPooledClientLease::Owned { _owner: owner },
+            poisoned: None,
+        })
+    }
+
+    pub(crate) async fn borrow(self: &Arc<Self>, cwd: &Utf8Path) -> Result<CodexPooledClient> {
+        self.borrow_with_environment(cwd, ProjectCommandEnvironment::default())
+            .await
+    }
+
+    pub(crate) async fn borrow_with_environment(
+        self: &Arc<Self>,
+        cwd: &Utf8Path,
+        environment: ProjectCommandEnvironment,
+    ) -> Result<CodexPooledClient> {
+        let normalized = normalize_codex_process_cwd(cwd)?;
+        let key = codex_process_key_for_normalized_with_environment(&normalized, &environment);
+        self.retain_entry(
+            &key,
+            normalized,
+            environment,
+            CodexProcessPoolLease::Borrower,
+        );
+        let (worker, serialization) = match self.checkout_current_worker(&key).await {
+            Ok(checkout) => checkout,
+            Err(error) => {
+                self.release_entry(&key, CodexProcessPoolLease::Borrower);
+                return Err(error);
+            }
+        };
+        Ok(CodexPooledClient {
+            pool: self.clone(),
+            key,
+            worker: worker.handle,
+            checkout_kind: worker.kind,
+            _serialization: serialization,
+            lease: CodexPooledClientLease::Borrowed,
+            poisoned: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> CodexProcessPoolStats {
+        let entries = self.inner.lock().expect("codex process pool lock");
+        CodexProcessPoolStats {
+            entries: entries.len(),
+            live_workers: entries
+                .values()
+                .filter(|entry| entry.worker.is_some())
+                .count(),
+            owners: entries.values().map(|entry| entry.owners).sum(),
+            borrowers: entries.values().map(|entry| entry.borrowers).sum(),
+        }
+    }
+
+    fn ensure_worker_locked(
+        &self,
+        key: &str,
+        entry: &mut CodexProcessPoolEntry,
+    ) -> Result<CodexWorkerCheckout> {
+        if let Some(worker) = entry.worker.as_ref() {
+            return Ok(CodexWorkerCheckout {
+                handle: worker.clone(),
+                kind: CodexProcessCheckoutKind::Reused,
+            });
+        }
+        let info = CodexProcessInfo {
+            key: key.to_owned(),
+            cwd: entry.cwd.clone(),
+            environment: entry.environment.clone(),
+            pid: None,
+            pool_instance_id: self.instance_id,
+        };
+        let worker = CodexWorkerHandle::spawn(info)?;
+        entry.worker = Some(worker.clone());
+        Ok(CodexWorkerCheckout {
+            handle: worker,
+            kind: CodexProcessCheckoutKind::Spawned,
+        })
+    }
+
+    fn evict_worker(&self, key: &str, worker: &Arc<CodexWorkerHandle>) {
+        let shutdown = {
+            let mut entries = self.inner.lock().expect("codex process pool lock");
+            let Some(entry) = entries.get_mut(key) else {
+                return;
+            };
+            if entry
+                .worker
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, worker))
+            {
+                entry.worker.take()
+            } else {
+                None
+            }
+        };
+        if let Some(worker) = shutdown {
+            worker.shutdown_detached();
+        }
+    }
+
+    fn shutdown_owner_worker(&self, key: &str) -> Result<()> {
+        let shutdown = {
+            let mut entries = self.inner.lock().expect("codex process pool lock");
+            entries.get_mut(key).and_then(|entry| entry.worker.take())
+        };
+        if let Some(worker) = shutdown {
+            worker.shutdown_blocking()?;
+        }
+        Ok(())
+    }
+
+    fn retain_entry(
+        &self,
+        key: &str,
+        cwd: Utf8PathBuf,
+        environment: ProjectCommandEnvironment,
+        lease: CodexProcessPoolLease,
+    ) {
+        let mut entries = self.inner.lock().expect("codex process pool lock");
+        entries
+            .entry(key.to_owned())
+            .or_insert_with(|| CodexProcessPoolEntry::new(cwd, environment))
+            .retain(lease);
+    }
+
+    fn release_entry(&self, key: &str, lease: CodexProcessPoolLease) {
+        let shutdown = {
+            let mut entries = self.inner.lock().expect("codex process pool lock");
+            let Some(entry) = entries.get_mut(key) else {
+                return;
+            };
+            if entry.release(lease) {
+                entries.remove(key).and_then(|entry| entry.worker)
+            } else {
+                None
+            }
+        };
+        if let Some(worker) = shutdown
+            && let Err(error) = worker.shutdown_blocking()
+        {
+            tracing::error!(error = %error, "Codex worker shutdown failed");
+        }
+    }
+
+    async fn checkout_current_worker(
+        self: &Arc<Self>,
+        key: &str,
+    ) -> Result<(CodexWorkerCheckout, OwnedMutexGuard<()>)> {
+        loop {
+            let worker = {
+                let mut entries = self.inner.lock().expect("codex process pool lock");
+                let entry = entries.get_mut(key).ok_or_else(|| {
+                    anyhow!("codex process pool entry disappeared during checkout")
+                })?;
+                self.ensure_worker_locked(key, entry)?
+            };
+            let serialization = worker.handle.lock.clone().lock_owned().await;
+            if self.worker_is_current(key, &worker.handle)? {
+                return Ok((worker, serialization));
+            }
+        }
+    }
+
+    fn worker_is_current(&self, key: &str, worker: &Arc<CodexWorkerHandle>) -> Result<bool> {
+        let entries = self.inner.lock().expect("codex process pool lock");
+        let entry = entries
+            .get(key)
+            .ok_or_else(|| anyhow!("codex process pool entry disappeared during checkout"))?;
+        Ok(entry
+            .worker
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, worker)))
+    }
+}
+
+#[derive(Debug)]
+struct CodexWorkerCheckout {
+    handle: Arc<CodexWorkerHandle>,
+    kind: CodexProcessCheckoutKind,
+}
+
+impl CodexProcessOwner {
+    pub(crate) fn pool(&self) -> Result<Arc<CodexProcessPool>> {
+        self.pool
+            .upgrade()
+            .ok_or_else(|| anyhow!("codex process pool was dropped"))
+    }
+
+    pub(crate) fn shutdown_worker(&self) -> Result<()> {
+        self.pool()?.shutdown_owner_worker(&self.key)
+    }
+}
+
+impl Drop for CodexProcessOwner {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.upgrade() {
+            pool.release_entry(&self.key, CodexProcessPoolLease::Owner);
+        }
+    }
+}
+
+impl CodexPooledClient {
+    pub(crate) fn checkout_kind(&self) -> CodexProcessCheckoutKind {
+        self.checkout_kind
+    }
+
+    pub(crate) async fn initialize(&mut self) -> Result<CodexInitializeInfo> {
+        self.call(|reply| CodexWorkerCommand::Initialize { reply })
+            .await
+    }
+
+    pub(crate) async fn read_account(
+        &mut self,
+        refresh_token: bool,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.call(|reply| CodexWorkerCommand::ReadAccount {
+            refresh_token,
+            timeout,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn read_rate_limits(&mut self, timeout: Duration) -> Result<Value> {
+        self.call(|reply| CodexWorkerCommand::ReadRateLimits { timeout, reply })
+            .await
+    }
+
+    pub(crate) async fn list_models(
+        &mut self,
+        include_hidden: bool,
+        limit: Option<u64>,
+        cursor: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.call(|reply| CodexWorkerCommand::ListModels {
+            include_hidden,
+            limit,
+            cursor: cursor.map(str::to_owned),
+            timeout,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn thread_start(&mut self, params: Value, timeout: Duration) -> Result<Value> {
+        self.call(|reply| CodexWorkerCommand::ThreadStart {
+            params,
+            timeout,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn thread_resume(
+        &mut self,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.call(|reply| CodexWorkerCommand::ThreadResume {
+            params,
+            timeout,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn thread_read(
+        &mut self,
+        thread_id: &str,
+        timeout: Duration,
+    ) -> Result<CodexAppServerResponseWithInterleaved> {
+        self.call_with_fatal_policy(
+            |reply| CodexWorkerCommand::ThreadRead {
+                thread_id: thread_id.to_owned(),
+                timeout,
+                reply,
+            },
+            codex_thread_read_error_is_fatal,
+        )
+        .await
+    }
+
+    pub(crate) async fn thread_unsubscribe(
+        &mut self,
+        thread_id: &str,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.call(|reply| CodexWorkerCommand::ThreadUnsubscribe {
+            thread_id: thread_id.to_owned(),
+            timeout,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn turn_start(&mut self, params: Value, timeout: Duration) -> Result<Value> {
+        self.call(|reply| CodexWorkerCommand::TurnStart {
+            params,
+            timeout,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn turn_interrupt(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.call(|reply| CodexWorkerCommand::TurnInterrupt {
+            thread_id: thread_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            timeout,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn read_message(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<CodexAppServerMessage>> {
+        self.call(|reply| CodexWorkerCommand::ReadMessage { timeout, reply })
+            .await
+    }
+
+    pub(crate) async fn respond_result(&mut self, id: &Value, result: Value) -> Result<()> {
+        self.call(|reply| CodexWorkerCommand::RespondResult {
+            id: id.clone(),
+            result,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn respond_unsupported(&mut self, id: &Value, method: &str) -> Result<()> {
+        self.call(|reply| CodexWorkerCommand::RespondUnsupported {
+            id: id.clone(),
+            method: method.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn take_raw_jsonl(&mut self) -> Result<CodexAppServerRawJsonlTail> {
+        self.call(|reply| CodexWorkerCommand::TakeRawJsonl { reply })
+            .await
+    }
+
+    pub(crate) async fn take_stderr(&mut self) -> Result<CodexAppServerStderrTail> {
+        self.call(|reply| CodexWorkerCommand::TakeStderr { reply })
+            .await
+    }
+
+    pub(crate) async fn process_info(&mut self) -> Result<CodexProcessInfo> {
+        self.call(|reply| CodexWorkerCommand::ProcessInfo { reply })
+            .await
+    }
+
+    pub(crate) fn evict(&self) {
+        self.pool.evict_worker(&self.key, &self.worker);
+    }
+
+    async fn call<T>(
+        &mut self,
+        command: impl FnOnce(CodexWorkerReply<T>) -> CodexWorkerCommand,
+    ) -> Result<T> {
+        self.call_with_fatal_policy(command, codex_process_error_is_fatal)
+            .await
+    }
+
+    async fn call_with_fatal_policy<T>(
+        &mut self,
+        command: impl FnOnce(CodexWorkerReply<T>) -> CodexWorkerCommand,
+        error_is_fatal: fn(&anyhow::Error) -> bool,
+    ) -> Result<T> {
+        if let Some(message) = &self.poisoned {
+            return Err(anyhow!("{message}"));
+        }
+        let result = self.worker.call(command).await;
+        if result.as_ref().err().is_some_and(error_is_fatal) {
+            self.evict();
+            self.poisoned = Some(match &result {
+                Err(error) => {
+                    format!(
+                        "Codex app-server worker was evicted after a fatal error: {}",
+                        codex_app_server_bounded_fatal_text(
+                            "Codex app-server fatal error",
+                            &format!("{error:#}")
+                        )
+                    )
+                }
+                Ok(_) => "Codex app-server worker was evicted after a fatal error".to_owned(),
+            });
+        }
+        result
+    }
+}
+
+impl Drop for CodexPooledClient {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.release_kind() {
+            self.pool.release_entry(&self.key, lease);
+        }
+    }
+}
+
+impl CodexWorkerHandle {
+    fn spawn(info: CodexProcessInfo) -> Result<Arc<Self>> {
+        let (sender, receiver) = std_mpsc::channel();
+        let (startup_sender, startup_receiver) = std_mpsc::channel();
+        let thread_name = format!("forgra-codex-{}", info.pool_instance_id);
+        let handle = Arc::new(Self {
+            sender,
+            lock: Arc::new(TokioMutex::new(())),
+        });
+        thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || run_codex_worker(info, receiver, startup_sender))
+            .context("starting Codex app-server worker")?;
+        match startup_receiver.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                return Err(anyhow!("starting Codex worker runtime failed: {error}"));
+            }
+            Err(_) => {
+                return Err(anyhow!("Codex app-server worker stopped during startup"));
+            }
+        }
+        Ok(handle)
+    }
+
+    async fn call<T>(
+        &self,
+        command: impl FnOnce(CodexWorkerReply<T>) -> CodexWorkerCommand,
+    ) -> Result<T> {
+        let (reply, receiver) = oneshot::channel();
+        self.sender
+            .send(command(reply))
+            .map_err(|_| anyhow!("Codex app-server worker stopped"))?;
+        receiver
+            .await
+            .map_err(|_| anyhow!("Codex app-server worker stopped"))?
+    }
+
+    fn shutdown_detached(&self) {
+        let (reply, _receiver) = std_mpsc::channel();
+        let _ = self.sender.send(CodexWorkerCommand::Shutdown { reply });
+    }
+
+    fn shutdown_blocking(&self) -> Result<()> {
+        let (reply, receiver) = std_mpsc::channel();
+        if self
+            .sender
+            .send(CodexWorkerCommand::Shutdown { reply })
+            .is_err()
+        {
+            return Err(anyhow!("Codex app-server worker stopped before shutdown"));
+        }
+        receiver
+            .recv_timeout(CODEX_APP_SERVER_SHUTDOWN_TIMEOUT + CODEX_WORKER_SHUTDOWN_REPLY_GRACE)
+            .map_err(|error| {
+                anyhow!("Codex app-server worker shutdown did not finish: {error}")
+            })??;
+        Ok(())
+    }
+}
+
+fn run_codex_worker(
+    info: CodexProcessInfo,
+    receiver: std_mpsc::Receiver<CodexWorkerCommand>,
+    startup: std_mpsc::Sender<std::io::Result<()>>,
+) {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            let _ = startup.send(Err(error));
+            return;
+        }
+    };
+    if startup.send(Ok(())).is_err() {
+        return;
+    }
+    runtime.block_on(async move {
+        let mut worker = CodexWorker::new(info);
+        for command in receiver {
+            let shutdown = matches!(command, CodexWorkerCommand::Shutdown { .. });
+            worker.handle(command).await;
+            if shutdown {
+                break;
+            }
+        }
+    });
+}
+
+struct CodexWorker {
+    info: CodexProcessInfo,
+    client: Option<CodexAppServerClient>,
+    initialize_info: Option<CodexInitializeInfo>,
+}
+
+impl CodexWorker {
+    fn new(info: CodexProcessInfo) -> Self {
+        Self {
+            info,
+            client: None,
+            initialize_info: None,
+        }
+    }
+
+    async fn handle(&mut self, command: CodexWorkerCommand) {
+        match command {
+            CodexWorkerCommand::Initialize { reply } => {
+                let result = self.initialize().await;
+                send_worker_reply(reply, result);
+            }
+            CodexWorkerCommand::ReadAccount {
+                refresh_token,
+                timeout,
+                reply,
+            } => {
+                let result = async {
+                    self.client_mut()
+                        .await?
+                        .read_account(refresh_token, timeout)
+                        .await
+                }
+                .await;
+                send_worker_reply(reply, result);
+            }
+            CodexWorkerCommand::ReadRateLimits { timeout, reply } => {
+                let result =
+                    async { self.client_mut().await?.read_rate_limits(timeout).await }.await;
+                send_worker_reply(reply, result);
+            }
+            CodexWorkerCommand::ListModels {
+                include_hidden,
+                limit,
+                cursor,
+                timeout,
+                reply,
+            } => {
+                let result = async {
+                    self.client_mut()
+                        .await?
+                        .list_models(include_hidden, limit, cursor.as_deref(), timeout)
+                        .await
+                }
+                .await;
+                send_worker_reply(reply, result);
+            }
+            CodexWorkerCommand::ThreadStart {
+                params,
+                timeout,
+                reply,
+            } => {
+                let result =
+                    async { self.client_mut().await?.thread_start(params, timeout).await }.await;
+                send_worker_reply(reply, result);
+            }
+            CodexWorkerCommand::ThreadResume {
+                params,
+                timeout,
+                reply,
+            } => {
+                let result = async {
+                    self.client_mut()
+                        .await?
+                        .thread_resume(params, timeout)
+                        .await
+                }
+                .await;
+                send_worker_reply(reply, result);
+            }
+            CodexWorkerCommand::ThreadRead {
+                thread_id,
+                timeout,
+                reply,
+            } => {
+                let result = async {
+                    self.client_mut()
+                        .await?
+                        .thread_read(&thread_id, timeout)
+                        .await
+                }
+                .await;
+                send_worker_reply(reply, result);
+            }
+            CodexWorkerCommand::ThreadUnsubscribe {
+                thread_id,
+                timeout,
+                reply,
+            } => {
+                let result = async {
+                    self.client_mut()
+                        .await?
+                        .thread_unsubscribe(&thread_id, timeout)
+                        .await
+                }
+                .await;
+                send_worker_reply(reply, result);
+            }
+            CodexWorkerCommand::TurnStart {
+                params,
+                timeout,
+                reply,
+            } => {
+                let result =
+                    async { self.client_mut().await?.turn_start(params, timeout).await }.await;
+                send_worker_reply(reply, result);
+            }
+            CodexWorkerCommand::TurnInterrupt {
+                thread_id,
+                turn_id,
+                timeout,
+                reply,
+            } => {
+                let result = async {
+                    self.client_mut()
+                        .await?
+                        .turn_interrupt(&thread_id, &turn_id, timeout)
+                        .await
+                }
+                .await;
+                send_worker_reply(reply, result);
+            }
+            CodexWorkerCommand::ReadMessage { timeout, reply } => {
+                let result = self.read_message(timeout).await;
+                send_worker_reply(reply, result);
+            }
+            CodexWorkerCommand::RespondResult { id, result, reply } => {
+                let result = self.respond_result(id, result).await;
+                send_worker_reply(reply, result);
+            }
+            CodexWorkerCommand::RespondUnsupported { id, method, reply } => {
+                let result = self.respond_unsupported(id, method).await;
+                send_worker_reply(reply, result);
+            }
+            CodexWorkerCommand::TakeRawJsonl { reply } => {
+                let result = self.take_raw_jsonl().await;
+                send_worker_reply(reply, result);
+            }
+            CodexWorkerCommand::TakeStderr { reply } => {
+                let result = self.take_stderr().await;
+                send_worker_reply(reply, result);
+            }
+            CodexWorkerCommand::ProcessInfo { reply } => {
+                let result = self.process_info().await;
+                send_worker_reply(reply, result);
+            }
+            CodexWorkerCommand::Shutdown { reply } => {
+                let result = self.shutdown().await;
+                let _ = reply.send(result);
+            }
+        }
+    }
+
+    async fn initialize(&mut self) -> Result<CodexInitializeInfo> {
+        if let Some(info) = &self.initialize_info {
+            return Ok(info.clone());
+        }
+        let info = self.client_mut().await?.initialize().await?;
+        self.initialize_info = Some(info.clone());
+        Ok(info)
+    }
+
+    async fn client_mut(&mut self) -> Result<&mut CodexAppServerClient> {
+        if self.client.is_none() {
+            self.client = Some(
+                CodexAppServerClient::spawn_in_with_environment(
+                    self.info.cwd.as_std_path(),
+                    &self.info.environment,
+                )
+                .await?,
+            );
+        }
+        self.client
+            .as_mut()
+            .ok_or_else(|| anyhow!("Codex app-server client unavailable"))
+    }
+
+    async fn read_message(&mut self, timeout: Duration) -> Result<Option<CodexAppServerMessage>> {
+        let client = self.client_mut().await?;
+        match tokio::time::timeout(timeout, client.read_message()).await {
+            Ok(message) => message.map(Some),
+            Err(_) => Ok(None),
+        }
+    }
+
+    async fn respond_result(&mut self, id: Value, result: Value) -> Result<()> {
+        self.client_mut().await?.respond_result(&id, result).await
+    }
+
+    async fn respond_unsupported(&mut self, id: Value, method: String) -> Result<()> {
+        self.client_mut()
+            .await?
+            .respond_unsupported(&id, &method)
+            .await
+    }
+
+    async fn take_raw_jsonl(&mut self) -> Result<CodexAppServerRawJsonlTail> {
+        Ok(self.client_mut().await?.take_raw_jsonl())
+    }
+
+    async fn take_stderr(&mut self) -> Result<CodexAppServerStderrTail> {
+        tokio::task::yield_now().await;
+        Ok(self.client_mut().await?.take_stderr())
+    }
+
+    async fn process_info(&mut self) -> Result<CodexProcessInfo> {
+        let mut info = self.info.clone();
+        info.pid = self.client_mut().await?.process_id();
+        Ok(info)
+    }
+
+    async fn shutdown(&mut self) -> Result<CodexAppServerStderrTail> {
+        self.initialize_info = None;
+        match self.client.take() {
+            Some(client) => client.shutdown().await,
+            None => Ok(CodexAppServerStderrTail::default()),
+        }
+    }
+}
+
+fn send_worker_reply<T>(reply: CodexWorkerReply<T>, result: Result<T>) {
+    let _ = reply.send(result);
+}
+
+pub(crate) fn normalize_codex_process_cwd(cwd: &Utf8Path) -> Result<Utf8PathBuf> {
+    normalize_existing_dir(cwd, "Codex process cwd")
+}
+
+#[cfg(test)]
+pub(crate) fn codex_process_key_for_normalized(cwd: &Utf8Path) -> String {
+    codex_process_key_for_normalized_with_environment(cwd, &ProjectCommandEnvironment::default())
+}
+
+pub(crate) fn codex_process_key_for_normalized_with_environment(
+    cwd: &Utf8Path,
+    environment: &ProjectCommandEnvironment,
+) -> String {
+    let key = cwd.to_string();
+    let key = {
+        #[cfg(windows)]
+        {
+            key.replace('\\', "/").to_ascii_lowercase()
+        }
+        #[cfg(not(windows))]
+        {
+            key
+        }
+    };
+    if let Some(fingerprint) = environment.fingerprint() {
+        format!("{key}#env={fingerprint}")
+    } else {
+        key
+    }
+}
+
+pub(crate) fn codex_process_log_line(
+    action: CodexProcessCheckoutKind,
+    info: &CodexProcessInfo,
+) -> String {
+    format!(
+        "Codex app-server process {}: key={} cwd={} env={} pid={} pool={}\n",
+        action.label(),
+        info.key,
+        info.cwd,
+        info.environment.fingerprint().unwrap_or("default"),
+        info.pid
+            .map(|pid| pid.to_string())
+            .unwrap_or_else(|| "unknown".to_owned()),
+        info.pool_instance_id
+    )
+}
+
+fn codex_process_error_is_fatal(error: &anyhow::Error) -> bool {
+    if error
+        .downcast_ref::<CodexAppServerMethodTimeout>()
+        .is_some()
+        || error
+            .downcast_ref::<CodexAppServerInterleavedError>()
+            .is_some_and(CodexAppServerInterleavedError::timed_out_request)
+    {
+        return true;
+    }
+    let text = format!("{error:#}").to_ascii_lowercase();
+    text.contains("app-server exited")
+        || text.contains("broken pipe")
+        || text.contains("pipe is being closed")
+        || text.contains("worker stopped")
+}
+
+fn codex_thread_read_error_is_fatal(error: &anyhow::Error) -> bool {
+    if error
+        .downcast_ref::<CodexAppServerInterleavedError>()
+        .is_some_and(CodexAppServerInterleavedError::timed_out_thread_read_with_recoverable_request)
+    {
+        return false;
+    }
+    codex_process_error_is_fatal(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::MutexGuard;
+    use std::time::Instant;
+
+    use serde_json::json;
+    use tempfile::{TempDir, tempdir};
+
+    use super::*;
+    use crate::harness_output::HARNESS_OUTPUT_TAIL_CAP;
+    use crate::test_support::ENV_LOCK;
+
+    const DELAYED_CODEX_APP_SERVER_SOURCE: &str = r#"
+use std::env;
+use std::fs::OpenOptions;
+use std::io::{BufRead, Write};
+use std::thread;
+use std::time::Duration;
+
+const LARGE_DIAGNOSTIC_SIZE: usize = 1024 * 1024 + 8192;
+
+fn json_string(value: &str) -> String {
+    let mut escaped = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            ch if ch.is_control() => escaped.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => escaped.push(ch),
+        }
+    }
+    escaped.push('"');
+    escaped
+}
+
+fn main() {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    if args.len() != 2 || args[0] != "app-server" || args[1] != "--stdio" {
+        std::process::exit(2);
+    }
+    let mode = env::var("FORGRA_CODEX_PROCESS_POOL_MODE").unwrap_or_else(|_| "default".to_owned());
+
+    let record_path = env::var("FORGRA_CODEX_PROCESS_POOL_RECORD")
+        .expect("FORGRA_CODEX_PROCESS_POOL_RECORD");
+    let mut record = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(record_path)
+        .expect("open process record");
+    writeln!(record, "spawned").expect("record process");
+
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    let mut pending_thread_read_id: Option<String> = None;
+    for line in stdin.lock().lines() {
+        let line = line.expect("read stdin");
+        if line.contains("\"id\":\"question_fake\"") && line.contains("\"result\"") {
+            if let Some(thread_read_id) = pending_thread_read_id.take() {
+                write_response(
+                    &mut stdout,
+                    &thread_read_id,
+                    "{\"thread\":{\"id\":\"thread_fake\",\"status\":{\"type\":\"active\"}}}",
+                );
+            }
+            stdout.flush().expect("flush stdout");
+            continue;
+        }
+        let Some(method) = json_method(&line) else {
+            continue;
+        };
+        let Some(id) = json_id(&line) else {
+            continue;
+        };
+        match method.as_str() {
+            "account/read" => {
+                if mode == "large-fatal-error" {
+                    let noise = "fatal-error-noise"
+                        .repeat(LARGE_DIAGNOSTIC_SIZE / "fatal-error-noise".len() + 1);
+                    let message = format!(
+                        "{} app-server exited fatal-error-tail",
+                        &noise[..LARGE_DIAGNOSTIC_SIZE]
+                    );
+                    stdout
+                        .write_all(
+                            format!(
+                                "{{\"id\":{},\"error\":{{\"code\":-32000,\"message\":{}}}}}\n",
+                                id,
+                                json_string(&message)
+                            )
+                            .as_bytes(),
+                        )
+                        .expect("write large fatal error");
+                    stdout.flush().expect("flush stdout");
+                    continue;
+                }
+                thread::sleep(Duration::from_millis(250));
+                write_response(
+                    &mut stdout,
+                    &id,
+                    "{\"account\":null,\"requiresOpenaiAuth\":false}",
+                );
+            }
+            "initialize" => {
+                if mode == "large-stderr" {
+                    let noise = "pooled-stderr"
+                        .repeat(LARGE_DIAGNOSTIC_SIZE / "pooled-stderr".len() + 1);
+                    eprint!("{}", &noise[..LARGE_DIAGNOSTIC_SIZE]);
+                    eprintln!("useful stderr tail");
+                    thread::sleep(Duration::from_millis(50));
+                }
+                write_response(
+                    &mut stdout,
+                    &id,
+                    "{\"userAgent\":\"forgra-test\",\"codexHome\":null,\"platformFamily\":\"test\",\"platformOs\":\"test\"}",
+                );
+            }
+            "account/rateLimits/read" => {
+                write_response(&mut stdout, &id, "{\"rateLimitsByLimitId\":{}}");
+            }
+            "model/list" => {
+                if mode == "notification-spam" {
+                    for index in 0..20_000 {
+                        writeln!(
+                            stdout,
+                            "{{\"method\":\"thread/status/changed\",\"params\":{{\"threadId\":\"thread_fake\",\"sequence\":{}}}}}",
+                            index
+                        )
+                        .expect("write unrelated notification spam");
+                    }
+                } else {
+                    stdout
+                        .write_all(
+                            b"{\"method\":\"thread/status/changed\",\"params\":{\"threadId\":\"thread_fake\"}}\n",
+                        )
+                        .expect("write unrelated notification");
+                }
+                write_response(&mut stdout, &id, "{\"models\":[]}");
+            }
+            "thread/read" => {
+                if mode == "oversized-interleaved" {
+                    let noise = "interleaved-noise"
+                        .repeat(LARGE_DIAGNOSTIC_SIZE / "interleaved-noise".len() + 1);
+                    writeln!(
+                        stdout,
+                        "{{\"method\":\"diagnostic/noise\",\"params\":{{\"message\":{}}}}}",
+                        json_string(&noise[..LARGE_DIAGNOSTIC_SIZE])
+                    )
+                    .expect("write oversized interleaved notification");
+                    stdout
+                        .write_all(
+                            b"{\"id\":\"question_fake\",\"method\":\"item/tool/requestUserInput\",\"params\":{\"questions\":[{\"id\":\"q1\",\"header\":\"Need input\",\"question\":\"Choose an answer\",\"options\":[{\"label\":\"First\",\"description\":\"first option\"},{\"label\":\"Second\",\"description\":\"second option\"}],\"isOther\":false}]}}\n",
+                        )
+                        .expect("write user-input request");
+                    write_response(
+                        &mut stdout,
+                        &id,
+                        "{\"thread\":{\"id\":\"thread_fake\",\"status\":{\"type\":\"active\"}}}",
+                    );
+                    stdout.flush().expect("flush stdout");
+                    continue;
+                }
+                pending_thread_read_id = Some(id);
+                stdout
+                    .write_all(
+                        b"{\"id\":\"question_fake\",\"method\":\"item/tool/requestUserInput\",\"params\":{\"questions\":[{\"id\":\"q1\",\"header\":\"Need input\",\"question\":\"Choose an answer\",\"options\":[{\"label\":\"First\",\"description\":\"first option\"},{\"label\":\"Second\",\"description\":\"second option\"}],\"isOther\":false}]}}\n",
+                    )
+                    .expect("write user-input request");
+            }
+            _ => {
+                write_response(&mut stdout, &id, "{}");
+            }
+        }
+        stdout.flush().expect("flush stdout");
+    }
+}
+
+fn write_response(stdout: &mut std::io::Stdout, id: &str, result: &str) {
+    stdout
+        .write_all(b"{\"id\":")
+        .expect("write response prefix");
+    stdout.write_all(id.as_bytes()).expect("write response id");
+    stdout
+        .write_all(b",\"result\":")
+        .expect("write response result key");
+    stdout
+        .write_all(result.as_bytes())
+        .expect("write response result");
+    stdout.write_all(b"}\n").expect("write response suffix");
+}
+
+fn json_method(line: &str) -> Option<String> {
+    let marker = "\"method\":\"";
+    let start = line.find(marker)? + marker.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+fn json_id(line: &str) -> Option<String> {
+    let marker = "\"id\":";
+    let start = line.find(marker)? + marker.len();
+    let rest = &line[start..];
+    if let Some(rest) = rest.strip_prefix('"') {
+        let end = rest.find('"')?;
+        return Some(format!("\"{}\"", &rest[..end]));
+    }
+    let end = rest.find(',').or_else(|| rest.find('}')).unwrap_or(rest.len());
+    Some(rest[..end].trim().to_owned())
+}
+"#;
+
+    #[test]
+    fn explicit_worker_shutdown_propagates_reported_failure() {
+        let (sender, receiver) = std_mpsc::channel();
+        let worker = CodexWorkerHandle {
+            sender,
+            lock: Arc::new(TokioMutex::new(())),
+        };
+        let responder = thread::spawn(move || match receiver.recv().unwrap() {
+            CodexWorkerCommand::Shutdown { reply } => {
+                let _ = reply.send(Err(anyhow!("forced shutdown failure")));
+            }
+            _ => panic!("expected shutdown command"),
+        });
+
+        let error = worker.shutdown_blocking().unwrap_err();
+
+        responder.join().unwrap();
+        assert!(error.to_string().contains("forced shutdown failure"));
+    }
+
+    #[test]
+    fn explicit_worker_shutdown_waits_for_result_after_app_server_deadline() {
+        let (sender, receiver) = std_mpsc::channel();
+        let worker = CodexWorkerHandle {
+            sender,
+            lock: Arc::new(TokioMutex::new(())),
+        };
+        let responder = thread::spawn(move || match receiver.recv().unwrap() {
+            CodexWorkerCommand::Shutdown { reply } => {
+                thread::sleep(CODEX_APP_SERVER_SHUTDOWN_TIMEOUT + Duration::from_millis(100));
+                let _ = reply.send(Err(anyhow!("delayed shutdown failure")));
+            }
+            _ => panic!("expected shutdown command"),
+        });
+
+        let error = worker.shutdown_blocking().unwrap_err();
+
+        responder.join().unwrap();
+        assert!(error.to_string().contains("delayed shutdown failure"));
+        assert!(!error.to_string().contains("timed out waiting on channel"));
+    }
+
+    struct CodexAppServerShim {
+        _env_guard: PathEnvGuard,
+        _temp: TempDir,
+        record_path: PathBuf,
+    }
+
+    impl CodexAppServerShim {
+        fn new_delayed_method_response() -> Self {
+            Self::new_with_mode("default")
+        }
+
+        fn new_with_mode(mode: &'static str) -> Self {
+            let temp = tempdir().unwrap();
+            let executable = build_delayed_codex_executable(temp.path());
+            expose_fake_codex(temp.path(), &executable);
+            let record_path = temp.path().join("processes.txt");
+            let env_guard = PathEnvGuard::prepend(temp.path(), &record_path, mode);
+
+            Self {
+                _env_guard: env_guard,
+                _temp: temp,
+                record_path,
+            }
+        }
+
+        fn workdir(&self) -> Utf8PathBuf {
+            let workdir = self._temp.path().join("work");
+            fs::create_dir_all(&workdir).unwrap();
+            Utf8PathBuf::from_path_buf(workdir).unwrap()
+        }
+
+        fn process_records(&self) -> Vec<String> {
+            fs::read_to_string(&self.record_path)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn wait_for_process_records(&self, expected: usize) -> Vec<String> {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let records = self.process_records();
+                if records.len() >= expected || Instant::now() >= deadline {
+                    return records;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    struct PathEnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        originals: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl PathEnvGuard {
+        fn prepend(path: &Path, record_path: &Path, mode: &'static str) -> Self {
+            let lock = ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let original_path = env::var_os("PATH");
+            let mut paths = vec![path.to_path_buf()];
+            if let Some(original_path) = &original_path {
+                paths.extend(env::split_paths(original_path));
+            }
+            let joined_path = env::join_paths(paths).expect("join PATH entries");
+            let mut originals = vec![
+                ("PATH", original_path),
+                (
+                    "FORGRA_CODEX_PROCESS_POOL_RECORD",
+                    env::var_os("FORGRA_CODEX_PROCESS_POOL_RECORD"),
+                ),
+                (
+                    "FORGRA_CODEX_PROCESS_POOL_MODE",
+                    env::var_os("FORGRA_CODEX_PROCESS_POOL_MODE"),
+                ),
+            ];
+
+            #[cfg(windows)]
+            {
+                originals.push(("PATHEXT", env::var_os("PATHEXT")));
+            }
+
+            // SAFETY: ENV_LOCK serializes environment mutation for tests and
+            // this guard restores the original values before releasing it.
+            unsafe {
+                env::set_var("PATH", joined_path);
+                env::set_var("FORGRA_CODEX_PROCESS_POOL_RECORD", record_path);
+                env::set_var("FORGRA_CODEX_PROCESS_POOL_MODE", mode);
+            }
+
+            #[cfg(windows)]
+            {
+                // SAFETY: Covered by the same serialized environment mutation.
+                unsafe {
+                    env::set_var("PATHEXT", ".COM;.EXE;.BAT;.CMD");
+                }
+            }
+
+            Self {
+                _lock: lock,
+                originals,
+            }
+        }
+    }
+
+    impl Drop for PathEnvGuard {
+        fn drop(&mut self) {
+            for (name, value) in &self.originals {
+                restore_env(name, value.as_ref());
+            }
+        }
+    }
+
+    fn restore_env(name: &str, value: Option<&OsString>) {
+        // SAFETY: PathEnvGuard holds ENV_LOCK while restoring the environment.
+        unsafe {
+            if let Some(value) = value {
+                env::set_var(name, value);
+            } else {
+                env::remove_var(name);
+            }
+        }
+    }
+
+    fn build_delayed_codex_executable(dir: &Path) -> PathBuf {
+        let source = dir.join("delayed_codex.rs");
+        let executable = dir.join(format!("delayed-codex{}", env::consts::EXE_SUFFIX));
+        fs::write(&source, DELAYED_CODEX_APP_SERVER_SOURCE).unwrap();
+
+        let rustc = env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
+        let output = std::process::Command::new(rustc)
+            .arg("--edition=2021")
+            .arg(&source)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "rustc failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        executable
+    }
+
+    fn expose_fake_codex(dir: &Path, executable: &Path) -> PathBuf {
+        let shim = dir.join(format!("codex{}", env::consts::EXE_SUFFIX));
+        fs::copy(executable, &shim).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mut permissions = fs::metadata(&shim).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&shim, permissions).unwrap();
+        }
+        shim
+    }
+
+    #[test]
+    fn process_key_normalization_uses_exact_directory() {
+        let temp = tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let child = root.join("child");
+        std::fs::create_dir(&child).unwrap();
+
+        let root_key =
+            codex_process_key_for_normalized(&normalize_codex_process_cwd(&root).unwrap());
+        let child_key =
+            codex_process_key_for_normalized(&normalize_codex_process_cwd(&child).unwrap());
+
+        assert_ne!(root_key, child_key);
+        assert!(!root_key.trim().is_empty());
+    }
+
+    #[test]
+    fn process_key_includes_project_environment_fingerprint() {
+        let temp = tempdir().unwrap();
+        let cwd = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let normalized = normalize_codex_process_cwd(&cwd).unwrap();
+        let default_key = codex_process_key_for_normalized(&normalized);
+        let env_key = codex_process_key_for_normalized_with_environment(
+            &normalized,
+            &ProjectCommandEnvironment::for_test_fingerprint("env-a"),
+        );
+
+        assert_ne!(default_key, env_key);
+        assert!(env_key.ends_with("#env=env-a"));
+    }
+
+    #[test]
+    fn owner_refcounting_does_not_spawn_until_checkout() {
+        let temp = tempdir().unwrap();
+        let cwd = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let pool = CodexProcessPool::new();
+
+        let owner = pool.acquire_owner(&cwd).unwrap();
+        assert_eq!(
+            pool.stats(),
+            CodexProcessPoolStats {
+                entries: 1,
+                live_workers: 0,
+                owners: 1,
+                borrowers: 0,
+            }
+        );
+
+        let clone = owner.clone();
+        drop(owner);
+        assert_eq!(pool.stats().owners, 1);
+        drop(clone);
+        assert_eq!(
+            pool.stats(),
+            CodexProcessPoolStats {
+                entries: 0,
+                live_workers: 0,
+                owners: 0,
+                borrowers: 0,
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn owned_checkout_release_removes_idle_worker() {
+        let temp = tempdir().unwrap();
+        let cwd = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let pool = CodexProcessPool::new();
+        let owner = pool.acquire_owner(&cwd).unwrap();
+
+        let client = pool.checkout_owned(owner.clone()).await.unwrap();
+        assert_eq!(pool.stats().live_workers, 1);
+
+        drop(owner);
+        assert_eq!(pool.stats().entries, 1);
+        drop(client);
+
+        assert_eq!(
+            pool.stats(),
+            CodexProcessPoolStats {
+                entries: 0,
+                live_workers: 0,
+                owners: 0,
+                borrowers: 0,
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn same_key_checkout_serializes_until_previous_client_drops() {
+        let temp = tempdir().unwrap();
+        let cwd = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let pool = CodexProcessPool::new();
+        let owner = pool.acquire_owner(&cwd).unwrap();
+
+        let first = pool.checkout_owned(owner.clone()).await.unwrap();
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(25),
+            pool.checkout_owned(owner.clone()),
+        )
+        .await;
+        assert!(blocked.is_err());
+
+        drop(first);
+        let second =
+            tokio::time::timeout(Duration::from_secs(1), pool.checkout_owned(owner.clone()))
+                .await
+                .unwrap()
+                .unwrap();
+
+        drop(second);
+        drop(owner);
+        assert_eq!(pool.stats().entries, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn method_timeout_evicts_worker_and_poisons_checked_out_client() {
+        let shim = CodexAppServerShim::new_delayed_method_response();
+        let cwd = shim.workdir();
+        let pool = CodexProcessPool::new();
+        let owner = pool.acquire_owner(&cwd).unwrap();
+
+        let mut first = pool.checkout_owned(owner.clone()).await.unwrap();
+        assert_eq!(first.checkout_kind(), CodexProcessCheckoutKind::Spawned);
+        first.initialize().await.unwrap();
+        assert_eq!(shim.wait_for_process_records(1).len(), 1);
+
+        let waiting = pool.checkout_owned(owner.clone());
+        tokio::pin!(waiting);
+        tokio::select! {
+            result = &mut waiting => {
+                drop(result);
+                panic!("second checkout completed before first client dropped");
+            }
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+
+        let error = first
+            .read_account(false, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("Codex app-server method account/read timed out"),
+            "{message}"
+        );
+        assert_eq!(pool.stats().live_workers, 0);
+
+        let poison_error = first
+            .read_rate_limits(Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        let poison_message = format!("{poison_error:#}");
+        assert!(
+            poison_message.contains("Codex app-server worker was evicted after a fatal error"),
+            "{poison_message}"
+        );
+        assert_eq!(shim.wait_for_process_records(1).len(), 1);
+
+        drop(first);
+
+        let mut second = tokio::time::timeout(Duration::from_secs(1), &mut waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.checkout_kind(), CodexProcessCheckoutKind::Spawned);
+        second.initialize().await.unwrap();
+        assert_eq!(shim.wait_for_process_records(2).len(), 2);
+        assert_eq!(pool.stats().live_workers, 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn thread_read_timeout_with_recoverable_request_keeps_worker_for_response() {
+        let shim = CodexAppServerShim::new_delayed_method_response();
+        let cwd = shim.workdir();
+        let pool = CodexProcessPool::new();
+        let owner = pool.acquire_owner(&cwd).unwrap();
+
+        let mut client = pool.checkout_owned(owner.clone()).await.unwrap();
+        client.initialize().await.unwrap();
+        assert_eq!(shim.wait_for_process_records(1).len(), 1);
+
+        let error = client
+            .thread_read("thread_fake", Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        let interleaved = error
+            .downcast_ref::<CodexAppServerInterleavedError>()
+            .expect("interleaved thread/read timeout");
+        assert!(interleaved.timed_out_request());
+        assert!(interleaved.timed_out_thread_read_with_recoverable_request());
+        assert!(matches!(
+            interleaved.interleaved(),
+            [CodexAppServerMessage::Request { method, .. }]
+                if method == "item/tool/requestUserInput"
+        ));
+        assert_eq!(pool.stats().live_workers, 1);
+
+        client
+            .respond_result(
+                &json!("question_fake"),
+                json!({ "answers": [{ "questionId": "q1", "answer": "First" }] }),
+            )
+            .await
+            .unwrap();
+        let rate_limits = client
+            .read_rate_limits(Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        assert_eq!(rate_limits, json!({"rateLimitsByLimitId": {}}));
+        assert_eq!(pool.stats().live_workers, 1);
+        assert_eq!(shim.wait_for_process_records(1).len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pooled_worker_stderr_tail_is_bounded_with_marker() {
+        let shim = CodexAppServerShim::new_with_mode("large-stderr");
+        let cwd = shim.workdir();
+        let pool = CodexProcessPool::new();
+        let owner = pool.acquire_owner(&cwd).unwrap();
+
+        let mut client = pool.checkout_owned(owner.clone()).await.unwrap();
+        client.initialize().await.unwrap();
+        let stderr = client.take_stderr().await.unwrap().to_log_text();
+
+        assert!(stderr.contains("Codex app-server stderr truncated/dropped"));
+        assert!(stderr.contains("showing last 1048576 bytes"));
+        assert!(stderr.contains("useful stderr tail"));
+        assert!(stderr.len() <= HARNESS_OUTPUT_TAIL_CAP + 256);
+        assert_eq!(pool.stats().live_workers, 1);
+        assert_eq!(shim.wait_for_process_records(1).len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pooled_worker_raw_jsonl_notification_spam_is_bounded_and_reused() {
+        let shim = CodexAppServerShim::new_with_mode("notification-spam");
+        let cwd = shim.workdir();
+        let pool = CodexProcessPool::new();
+        let owner = pool.acquire_owner(&cwd).unwrap();
+
+        let mut client = pool.checkout_owned(owner.clone()).await.unwrap();
+        client.initialize().await.unwrap();
+        let models = client
+            .list_models(false, None, None, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(models, json!({"models": []}));
+
+        let raw_jsonl = client.take_raw_jsonl().await.unwrap();
+        let marker = raw_jsonl.truncation_marker_line().unwrap();
+        let lines = raw_jsonl.into_lines();
+        let retained_bytes = lines.iter().map(String::len).sum::<usize>();
+        assert!(marker.contains("Codex app-server raw JSONL truncated/dropped"));
+        assert!(marker.contains("showing last 1048576 bytes"));
+        assert!(retained_bytes <= HARNESS_OUTPUT_TAIL_CAP);
+        assert!(
+            lines
+                .last()
+                .is_some_and(|line| line.contains("\"sequence\":19999"))
+        );
+
+        let rate_limits = client
+            .read_rate_limits(Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(rate_limits, json!({"rateLimitsByLimitId": {}}));
+        assert_eq!(pool.stats().live_workers, 1);
+        assert_eq!(shim.wait_for_process_records(1).len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn oversized_interleaved_non_control_message_is_dropped_before_replay() {
+        let shim = CodexAppServerShim::new_with_mode("oversized-interleaved");
+        let cwd = shim.workdir();
+        let pool = CodexProcessPool::new();
+        let owner = pool.acquire_owner(&cwd).unwrap();
+
+        let mut client = pool.checkout_owned(owner.clone()).await.unwrap();
+        client.initialize().await.unwrap();
+        let response = client
+            .thread_read("thread_fake", Duration::from_secs(2))
+            .await
+            .unwrap();
+        let replay = response.interleaved.into_replay_messages();
+
+        assert!(matches!(
+            replay.first(),
+            Some(CodexAppServerMessage::Request { method, .. })
+                if method == "item/tool/requestUserInput"
+        ));
+        assert!(replay.iter().any(|message| matches!(
+            message,
+            CodexAppServerMessage::Invalid { raw }
+                if raw.contains("Codex app-server interleaved JSON-RPC truncated/dropped")
+                    && raw.contains("1 oversized")
+        )));
+        assert!(
+            !replay
+                .iter()
+                .any(|message| message.raw().contains("interleaved-noise"))
+        );
+        assert_eq!(pool.stats().live_workers, 1);
+        assert_eq!(shim.wait_for_process_records(1).len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn large_json_rpc_error_and_fatal_poison_text_are_bounded() {
+        let shim = CodexAppServerShim::new_with_mode("large-fatal-error");
+        let cwd = shim.workdir();
+        let pool = CodexProcessPool::new();
+        let owner = pool.acquire_owner(&cwd).unwrap();
+
+        let mut client = pool.checkout_owned(owner.clone()).await.unwrap();
+        client.initialize().await.unwrap();
+        let error = client
+            .read_account(false, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("Codex app-server JSON-RPC error truncated/dropped"));
+        assert!(message.contains("fatal-error-tail"));
+        assert!(message.len() <= 6 * 1024);
+
+        let poison_error = client
+            .read_rate_limits(Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        let poison_message = format!("{poison_error:#}");
+        assert!(poison_message.contains("Codex app-server worker was evicted after a fatal error"));
+        assert!(poison_message.contains("Codex app-server fatal error truncated/dropped"));
+        assert!(poison_message.contains("fatal-error-tail"));
+        assert!(poison_message.len() <= 7 * 1024);
+        assert_eq!(pool.stats().live_workers, 0);
+        assert_eq!(shim.wait_for_process_records(1).len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn plain_request_drains_unrelated_raw_jsonl_once() {
+        let shim = CodexAppServerShim::new_delayed_method_response();
+        let cwd = shim.workdir();
+        let pool = CodexProcessPool::new();
+        let owner = pool.acquire_owner(&cwd).unwrap();
+
+        let mut client = pool.checkout_owned(owner.clone()).await.unwrap();
+        client.initialize().await.unwrap();
+
+        let models = client
+            .list_models(false, None, None, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(models, json!({"models": []}));
+
+        let raw_jsonl = client.take_raw_jsonl().await.unwrap();
+        assert_eq!(
+            raw_jsonl.into_lines(),
+            vec![r#"{"method":"thread/status/changed","params":{"threadId":"thread_fake"}}"#]
+        );
+        assert!(client.take_raw_jsonl().await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn borrowed_checkout_discards_evicted_worker_waited_on_before_eviction() {
+        let temp = tempdir().unwrap();
+        let cwd = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let pool = CodexProcessPool::new();
+
+        let first = pool.borrow(&cwd).await.unwrap();
+        assert_eq!(first.checkout_kind(), CodexProcessCheckoutKind::Spawned);
+
+        let waiting = pool.borrow(&cwd);
+        tokio::pin!(waiting);
+        tokio::select! {
+            result = &mut waiting => {
+                drop(result);
+                panic!("borrowed checkout completed before first client dropped");
+            }
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+
+        first.evict();
+        assert_eq!(pool.stats().live_workers, 0);
+        drop(first);
+
+        let second = tokio::time::timeout(Duration::from_secs(1), &mut waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.checkout_kind(), CodexProcessCheckoutKind::Spawned);
+        assert_eq!(pool.stats().live_workers, 1);
+
+        drop(second);
+        assert_eq!(pool.stats().entries, 0);
+    }
+}

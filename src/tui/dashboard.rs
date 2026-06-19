@@ -1,0 +1,6173 @@
+use super::*;
+use crate::task_delivery::DeliveryChannel;
+use crate::tui::queue_status::queue_blocker_warning;
+
+const DASHBOARD_CARD_BORDER_HEIGHT: u16 = 2;
+const DASHBOARD_CARD_STATIC_LINES: usize = 4;
+const DASHBOARD_CARD_GAP: u16 = 2;
+const DASHBOARD_GRID_HORIZONTAL_INSET: u16 = 1;
+const DASHBOARD_CARD_HORIZONTAL_PADDING: u16 = 2;
+const DASHBOARD_CARD_MAX_WIDTH: u16 = 120;
+const DASHBOARD_CARD_MIN_WIDTH: u16 = 28;
+const DASHBOARD_CARD_MAX_STEP_LINES: usize = 6;
+const DASHBOARD_SECTION_HEADING_HEIGHT: u16 = 1;
+const DASHBOARD_ACTIVE_TASK_IDLE_VISIBLE_AFTER_SECS: u64 = 60;
+const DASHBOARD_ACTIVE_TASK_IDLE_WARNING_SECS: u64 = 180;
+const DASHBOARD_ACTIVE_TASK_IDLE_ERROR_SECS: u64 = 300;
+const STEP_LABEL_CAP: usize = 12;
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct DashboardCard {
+    pub(in crate::tui) selection: TaskCardSelection,
+    section: DashboardCardSection,
+    name: String,
+    subtask_badge: Option<String>,
+    status: String,
+    status_color: Option<Color>,
+    labels: Vec<String>,
+    favorite: bool,
+    queue_presentation: Option<TaskDeliveryQueuePresentation>,
+    task_id: Option<Uuid>,
+    action_selection: TaskCardSelection,
+    queued_active_fallback: bool,
+    aggregate_metadata: DashboardAggregateMetadata,
+    running: bool,
+    done: bool,
+    actions: Vec<DashboardCardAction>,
+    steps: Vec<DashboardStepSummary>,
+    synthetic_step_state: Option<DashboardSyntheticStepState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DashboardCardSection {
+    Queued,
+    Active,
+    Done,
+}
+
+impl DashboardCardSection {
+    fn heading_label(self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Active => "Active",
+            Self::Done => "Done",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DashboardTaskFeed {
+    Dashboard,
+    Archived,
+}
+
+impl DashboardTaskFeed {
+    fn from_scope(scope: TaskDetailHitScope) -> Option<Self> {
+        match scope {
+            TaskDetailHitScope::Dashboard => Some(Self::Dashboard),
+            TaskDetailHitScope::ArchivedTasks => Some(Self::Archived),
+            TaskDetailHitScope::Tab => None,
+        }
+    }
+
+    fn cache(self, cache: &DashboardFrameCache) -> &Option<Vec<DashboardCard>> {
+        match self {
+            Self::Dashboard => &cache.dashboard_cards,
+            Self::Archived => &cache.archived_task_cards,
+        }
+    }
+
+    fn cache_mut(self, cache: &mut DashboardFrameCache) -> &mut Option<Vec<DashboardCard>> {
+        match self {
+            Self::Dashboard => &mut cache.dashboard_cards,
+            Self::Archived => &mut cache.archived_task_cards,
+        }
+    }
+
+    fn visible(self, app: &TuiApp, run: &RecentTask, now: OffsetDateTime) -> bool {
+        match self {
+            Self::Dashboard => app.dashboard_task_visible(run, now, app.dashboard_max_age_hours),
+            Self::Archived => app.dashboard_task_archived(run, now, app.dashboard_max_age_hours),
+        }
+    }
+
+    fn done(self, app: &TuiApp, snapshot: DashboardRecentCardSnapshot<'_>) -> bool {
+        if snapshot.basis.metadata.id != snapshot.parent.metadata.id {
+            return false;
+        }
+        match self {
+            Self::Dashboard => app.dashboard_recent_task_done(snapshot.parent),
+            Self::Archived => dashboard_task_done(snapshot.parent.metadata.status),
+        }
+    }
+
+    fn non_queued_card_cap(self) -> Option<usize> {
+        match self {
+            Self::Dashboard => Some(24),
+            Self::Archived => None,
+        }
+    }
+
+    fn hides_resume(
+        self,
+        visible_user_question_owner: Option<TaskCardSelection>,
+        selection: TaskCardSelection,
+    ) -> bool {
+        matches!(self, Self::Dashboard) && visible_user_question_owner == Some(selection)
+    }
+
+    fn resume_action_available(self, app: &TuiApp, run: &RecentTask, hide_resume: bool) -> bool {
+        match self {
+            Self::Dashboard => !hide_resume && app.dashboard_task_card_resume_action_available(run),
+            Self::Archived => archived_task_card_resume_action_available(run),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DashboardAggregateMetadata {
+    parts: Vec<DashboardAggregateMetadataPart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DashboardAggregateMetadataPart {
+    text: String,
+    tone: DashboardAggregateMetadataTone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DashboardAggregateMetadataTone {
+    Muted,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+struct DashboardStyledTextSegment {
+    text: String,
+    style: Style,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(in crate::tui) struct DashboardFrameCache {
+    key: Option<DashboardFrameCacheKey>,
+    dashboard_cards: Option<Vec<DashboardCard>>,
+    archived_task_cards: Option<Vec<DashboardCard>>,
+    dashboard_layout: Option<(Rect, DashboardGridLayout)>,
+    archived_task_layout: Option<(Rect, DashboardGridLayout)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DashboardFrameCacheKey {
+    task_generation: u64,
+    queue_generation: u64,
+    runtime_signature: u64,
+    width: u16,
+    icon_mode: IconMode,
+}
+
+impl DashboardFrameCache {
+    pub(in crate::tui) fn clear(&mut self) {
+        self.key = None;
+        self.dashboard_cards = None;
+        self.archived_task_cards = None;
+        self.dashboard_layout = None;
+        self.archived_task_layout = None;
+    }
+
+    fn prepare(&mut self, key: DashboardFrameCacheKey) {
+        if self.key != Some(key) {
+            self.clear();
+            self.key = Some(key);
+        }
+    }
+}
+
+struct DashboardTaskIndexes<'a> {
+    recent_by_id: BTreeMap<Uuid, &'a RecentTask>,
+    active_task_ids: BTreeSet<Uuid>,
+    active_by_task_id: BTreeMap<Uuid, (TaskKey, &'a ActiveTask)>,
+}
+
+impl<'a> DashboardTaskIndexes<'a> {
+    fn new(app: &'a TuiApp) -> Self {
+        let recent_by_id = app
+            .recent_tasks
+            .iter()
+            .map(|run| (run.metadata.id, run))
+            .collect();
+        let active_by_task_id = app
+            .active_tasks
+            .iter()
+            .filter_map(|(task_key, active)| {
+                active.task_id.map(|task_id| (task_id, (*task_key, active)))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let active_task_ids = active_by_task_id.keys().copied().collect();
+        Self {
+            recent_by_id,
+            active_task_ids,
+            active_by_task_id,
+        }
+    }
+
+    fn recent(&self, task_id: Uuid) -> Option<&'a RecentTask> {
+        self.recent_by_id.get(&task_id).copied()
+    }
+
+    fn active_for_run(&self, task_id: Uuid) -> Option<(TaskKey, &'a ActiveTask)> {
+        self.active_by_task_id.get(&task_id).copied()
+    }
+
+    fn active_selection_for_run(&self, task_id: Uuid) -> Option<TaskCardSelection> {
+        self.active_for_run(task_id)
+            .map(|(task_key, _)| TaskCardSelection::Active(task_key))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DashboardRecentCardSnapshot<'a> {
+    parent: &'a RecentTask,
+    display: &'a RecentTask,
+    basis: &'a RecentTask,
+    action_selection: TaskCardSelection,
+    action_run: &'a RecentTask,
+}
+
+impl<'a> DashboardRecentCardSnapshot<'a> {
+    fn new(parent: &'a RecentTask, indexes: &DashboardTaskIndexes<'a>) -> Self {
+        let mut display = parent;
+        if matches!(parent.metadata.kind, TaskKind::SubtaskGroup { .. })
+            && let Some(subtasks) = parent.metadata.subtasks.as_ref()
+        {
+            for child in &subtasks.children {
+                let Some(child_run) = indexes.recent(child.task_id) else {
+                    continue;
+                };
+                display = child_run;
+                if child_run.metadata.status != TaskStatus::Completed
+                    || indexes.active_for_run(child_run.metadata.id).is_some()
+                {
+                    break;
+                }
+            }
+        }
+
+        let basis = if display.metadata.id != parent.metadata.id
+            && (display.metadata.status != TaskStatus::Completed
+                || indexes.active_for_run(display.metadata.id).is_some())
+        {
+            display
+        } else {
+            parent
+        };
+
+        let action_selection = if display.metadata.id == parent.metadata.id {
+            TaskCardSelection::Recent(parent.metadata.id)
+        } else {
+            let active_selection = indexes.active_selection_for_run(display.metadata.id);
+            if display.metadata.status == TaskStatus::Completed && active_selection.is_none() {
+                TaskCardSelection::Recent(parent.metadata.id)
+            } else {
+                active_selection.unwrap_or(TaskCardSelection::Recent(display.metadata.id))
+            }
+        };
+        let action_run = if action_selection == TaskCardSelection::Recent(parent.metadata.id) {
+            parent
+        } else {
+            display
+        };
+
+        Self {
+            parent,
+            display,
+            basis,
+            action_selection,
+            action_run,
+        }
+    }
+
+    fn sort_key(self) -> DashboardTaskSortKey {
+        dashboard_parent_card_sort_key(self.parent, self.basis)
+    }
+}
+
+impl DashboardAggregateMetadata {
+    fn from_parts(parts: Vec<DashboardAggregateMetadataPart>) -> Self {
+        Self { parts }
+    }
+
+    #[cfg(test)]
+    fn text(&self) -> String {
+        self.parts
+            .iter()
+            .map(|part| part.text.as_str())
+            .collect::<Vec<_>>()
+            .join("  ")
+    }
+
+    fn display_width(&self) -> usize {
+        self.parts
+            .iter()
+            .map(|part| display_width(&part.text))
+            .sum::<usize>()
+            .saturating_add(self.parts.len().saturating_sub(1) * 2)
+    }
+
+    fn styled_segments(
+        &self,
+        metadata_style: Style,
+        palette: ThemePalette,
+    ) -> Vec<DashboardStyledTextSegment> {
+        let mut segments = Vec::new();
+        for (index, part) in self.parts.iter().enumerate() {
+            if index > 0 {
+                segments.push(DashboardStyledTextSegment::new("  ", metadata_style));
+            }
+            segments.push(DashboardStyledTextSegment::new(
+                part.text.clone(),
+                part.tone.style(metadata_style, palette),
+            ));
+        }
+        segments
+    }
+}
+
+impl DashboardAggregateMetadataPart {
+    fn muted(text: impl Into<String>) -> Self {
+        Self {
+            text: sanitize_plain_text(&text.into()),
+            tone: DashboardAggregateMetadataTone::Muted,
+        }
+    }
+
+    fn with_tone(text: impl Into<String>, tone: DashboardAggregateMetadataTone) -> Self {
+        Self {
+            text: sanitize_plain_text(&text.into()),
+            tone,
+        }
+    }
+}
+
+impl DashboardAggregateMetadataTone {
+    fn style(self, metadata_style: Style, palette: ThemePalette) -> Style {
+        match self {
+            Self::Muted => metadata_style,
+            Self::Warning => metadata_style.fg(palette.warning),
+            Self::Error => metadata_style.fg(palette.error),
+        }
+    }
+}
+
+impl DashboardStyledTextSegment {
+    fn new(text: impl Into<String>, style: Style) -> Self {
+        Self {
+            text: sanitize_plain_text(&text.into()),
+            style,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DashboardStepSummary {
+    label: String,
+    timer: Option<String>,
+    cost: Option<String>,
+    synthetic_state: Option<DashboardSyntheticStepState>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DashboardSyntheticStepState {
+    task_status: TaskStatus,
+    step_status: crate::artifacts::StepStatus,
+    attempts: u32,
+}
+
+#[derive(Debug, Clone)]
+struct DashboardStepToken {
+    step_index: usize,
+    symbol: String,
+    label: String,
+    timer: Option<String>,
+    cost: Option<String>,
+    style: Style,
+}
+
+impl DashboardStepToken {
+    fn is_real_step(&self) -> bool {
+        self.step_index != usize::MAX && self.label != "..."
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DashboardVisibleCardRenderParts {
+    lines: Vec<Line<'static>>,
+    title_favorite: Option<DashboardTitleFavoriteRenderPart>,
+    action_segments: Vec<DashboardActionSegment>,
+    step_rows: Option<Vec<Vec<DashboardStepToken>>>,
+}
+
+#[derive(Debug, Clone)]
+struct DashboardTitleFavoriteRenderPart {
+    icon: &'static str,
+    style: Style,
+    x_offset: usize,
+    width: usize,
+    action: DashboardCardAction,
+}
+
+#[derive(Debug, Clone)]
+struct DashboardGridLayout {
+    card_widths: Vec<u16>,
+    card_rows: Vec<usize>,
+    card_x_offsets: Vec<u16>,
+    row_heights: Vec<u16>,
+    row_y_offsets: Vec<usize>,
+    max_columns: usize,
+    heading_rows: Vec<DashboardGridHeadingRow>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DashboardGridHeadingRow {
+    section: DashboardCardSection,
+    row: usize,
+}
+
+impl DashboardGridLayout {
+    fn new(area: Rect, cards: &[DashboardCard], icon_mode: IconMode, group_sections: bool) -> Self {
+        if area.width == 0 || cards.is_empty() {
+            return Self {
+                card_widths: vec![0; cards.len()],
+                card_rows: vec![0; cards.len()],
+                card_x_offsets: vec![0; cards.len()],
+                row_heights: Vec::new(),
+                row_y_offsets: vec![0],
+                max_columns: 1,
+                heading_rows: Vec::new(),
+            };
+        }
+        let headings = dashboard_section_headings_before_cards(cards, group_sections);
+        let card_widths = cards
+            .iter()
+            .map(|card| dashboard_card_outer_width(card, area.width, icon_mode))
+            .collect::<Vec<_>>();
+        let card_heights = cards
+            .iter()
+            .zip(card_widths.iter())
+            .map(|(card, width)| dashboard_card_outer_height(card, *width, icon_mode))
+            .collect::<Vec<_>>();
+        let mut card_rows = Vec::with_capacity(cards.len());
+        let mut card_x_offsets = Vec::with_capacity(cards.len());
+        let mut row_heights = Vec::new();
+        let mut row = 0_usize;
+        let mut row_width = 0_u16;
+        let mut row_height = 0_u16;
+        let mut row_count = 0_usize;
+        let mut max_columns = 1_usize;
+        let mut heading_rows = Vec::new();
+        for (index, width) in card_widths.iter().enumerate() {
+            if let Some(section) = headings[index] {
+                if row_count > 0 {
+                    max_columns = max_columns.max(row_count);
+                    row_heights.push(row_height.max(1));
+                    row = row.saturating_add(1);
+                    row_width = 0;
+                    row_height = 0;
+                    row_count = 0;
+                }
+                heading_rows.push(DashboardGridHeadingRow { section, row });
+                row_heights.push(DASHBOARD_SECTION_HEADING_HEIGHT);
+                row = row.saturating_add(1);
+            }
+            let next_width = if row_count == 0 {
+                *width
+            } else {
+                row_width
+                    .saturating_add(DASHBOARD_CARD_GAP)
+                    .saturating_add(*width)
+            };
+            if row_count > 0 && next_width > area.width {
+                max_columns = max_columns.max(row_count);
+                row_heights.push(row_height.max(1));
+                row = row.saturating_add(1);
+                row_width = 0;
+                row_height = 0;
+                row_count = 0;
+            }
+            let x_offset = if row_count == 0 {
+                0
+            } else {
+                row_width.saturating_add(DASHBOARD_CARD_GAP)
+            };
+            card_rows.push(row);
+            card_x_offsets.push(x_offset);
+            row_width = x_offset.saturating_add(*width);
+            row_height = row_height.max(card_heights[index]);
+            row_count = row_count.saturating_add(1);
+        }
+        max_columns = max_columns.max(row_count).max(1);
+        if row_count > 0 {
+            row_heights.push(row_height.max(1));
+        }
+        let row_y_offsets = dashboard_row_y_offsets(&row_heights);
+        Self {
+            card_widths,
+            card_rows,
+            card_x_offsets,
+            row_heights,
+            row_y_offsets,
+            max_columns,
+            heading_rows,
+        }
+    }
+
+    fn visible_cards(&self, cards: &[DashboardCard], start_row: usize, area_height: u16) -> usize {
+        let visible_rows = self.visible_rows_from_viewport(cards, start_row, area_height);
+        self.card_rows
+            .iter()
+            .filter(|row| **row >= start_row && **row < start_row.saturating_add(visible_rows))
+            .count()
+            .max(1)
+    }
+
+    fn visible_rows_from(&self, start_row: usize, area_height: u16) -> usize {
+        visible_dashboard_rows(&self.row_heights, start_row, area_height)
+    }
+
+    fn visible_card_indices(&self, start_row: usize, area_height: u16) -> Vec<usize> {
+        self.card_rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                if *row < start_row {
+                    return None;
+                }
+                self.row_y_offset(start_row, *row)
+                    .filter(|offset| *offset < area_height)
+                    .map(|_| index)
+            })
+            .collect()
+    }
+
+    fn visible_rows_from_viewport(
+        &self,
+        cards: &[DashboardCard],
+        start_row: usize,
+        area_height: u16,
+    ) -> usize {
+        self.visible_rows_from(
+            start_row,
+            self.viewport_content_height(cards, start_row, area_height),
+        )
+    }
+
+    fn viewport_content_height(
+        &self,
+        cards: &[DashboardCard],
+        start_row: usize,
+        area_height: u16,
+    ) -> u16 {
+        if self
+            .sticky_heading_section(cards, start_row, area_height)
+            .is_some()
+        {
+            area_height.saturating_sub(DASHBOARD_SECTION_HEADING_HEIGHT)
+        } else {
+            area_height
+        }
+    }
+
+    fn sticky_heading_section(
+        &self,
+        cards: &[DashboardCard],
+        start_row: usize,
+        area_height: u16,
+    ) -> Option<DashboardCardSection> {
+        if self.heading_rows.is_empty() || area_height <= DASHBOARD_SECTION_HEADING_HEIGHT {
+            return None;
+        }
+        let content_height = area_height.saturating_sub(DASHBOARD_SECTION_HEADING_HEIGHT);
+        let visible_rows = self.visible_rows_from(start_row, content_height);
+        let end_row = start_row.saturating_add(visible_rows);
+        let (card_index, _) = self
+            .card_rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| **row >= start_row && **row < end_row)
+            .min_by_key(|(index, row)| (**row, *index))?;
+        let section = cards.get(card_index)?.section;
+        let heading_row = self
+            .heading_rows
+            .iter()
+            .find(|heading| heading.section == section)?
+            .row;
+        (heading_row < start_row).then_some(section)
+    }
+
+    fn card_centers(&self) -> Vec<u16> {
+        self.card_x_offsets
+            .iter()
+            .zip(self.card_widths.iter())
+            .map(|(x, width)| x.saturating_add(width / 2))
+            .collect()
+    }
+
+    fn card_area(&self, area: Rect, index: usize, start_row: usize) -> Option<Rect> {
+        let width = *self.card_widths.get(index)?;
+        if width == 0 {
+            return None;
+        }
+        let row = *self.card_rows.get(index)?;
+        if row < start_row {
+            return None;
+        }
+        let x_offset = *self.card_x_offsets.get(index)?;
+        if x_offset >= area.width {
+            return None;
+        }
+        let y_offset = self.row_y_offset(start_row, row)?;
+        if y_offset >= area.height {
+            return None;
+        }
+        let row_height = *self.row_heights.get(row)?;
+        Some(Rect {
+            x: area.x.saturating_add(x_offset),
+            y: area.y.saturating_add(y_offset),
+            width: width.min(area.width.saturating_sub(x_offset)),
+            height: row_height.min(area.height.saturating_sub(y_offset)),
+        })
+    }
+
+    fn heading_areas(&self, area: Rect, start_row: usize) -> Vec<(DashboardCardSection, Rect)> {
+        self.heading_rows
+            .iter()
+            .filter_map(|heading| {
+                if heading.row < start_row {
+                    return None;
+                }
+                let y_offset = self.row_y_offset(start_row, heading.row)?;
+                if y_offset >= area.height {
+                    return None;
+                }
+                let height = self
+                    .row_heights
+                    .get(heading.row)
+                    .copied()
+                    .unwrap_or(DASHBOARD_SECTION_HEADING_HEIGHT)
+                    .min(area.height.saturating_sub(y_offset));
+                Some((
+                    heading.section,
+                    Rect {
+                        x: area.x,
+                        y: area.y.saturating_add(y_offset),
+                        width: area.width,
+                        height,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    fn row_y_offset(&self, start_row: usize, row: usize) -> Option<u16> {
+        if row < start_row || row > self.row_heights.len() {
+            return None;
+        }
+        let start = *self.row_y_offsets.get(start_row)?;
+        let target = *self.row_y_offsets.get(row)?;
+        Some(target.saturating_sub(start).min(usize::from(u16::MAX)) as u16)
+    }
+}
+
+impl TuiApp {
+    pub(super) fn render_dashboard(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        pane_id: u64,
+        tab_id: u64,
+        pane_focused: bool,
+    ) {
+        self.render_task_card_grid(
+            frame,
+            area,
+            pane_focused,
+            ContentHitContext {
+                pane_id,
+                tab_id,
+                scope: TaskDetailHitScope::Dashboard,
+            },
+            "Tasks",
+        );
+    }
+
+    pub(super) fn render_archived_tasks(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        pane_id: u64,
+        tab_id: u64,
+        pane_focused: bool,
+    ) {
+        self.render_task_card_grid(
+            frame,
+            area,
+            pane_focused,
+            ContentHitContext {
+                pane_id,
+                tab_id,
+                scope: TaskDetailHitScope::ArchivedTasks,
+            },
+            "Archived Tasks",
+        );
+    }
+
+    fn render_task_card_grid(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        pane_focused: bool,
+        hit: ContentHitContext,
+        title: &'static str,
+    ) {
+        let scope = hit.scope;
+        self.dashboard_frame_cache.prepare(DashboardFrameCacheKey {
+            task_generation: self.task_dashboard_projection.published_generation(),
+            queue_generation: self.queue_projection.published_generation(),
+            runtime_signature: self.dashboard_runtime_signature(),
+            width: area.width,
+            icon_mode: self.icon_mode,
+        });
+        let cards = self.task_cards_for_scope_in_frame(scope);
+        self.ensure_task_card_selection(scope, &cards);
+        if area.height < 5 {
+            frame.render_widget(
+                Paragraph::new(title).block(focused_panel_block(title, pane_focused, self.palette)),
+                area,
+            );
+            return;
+        }
+
+        frame.render_widget(
+            focused_panel_block(
+                title,
+                pane_focused
+                    && (scope != TaskDetailHitScope::Dashboard
+                        || self.dashboard_focus == DashboardFocus::Timeline),
+                self.palette,
+            ),
+            area,
+        );
+
+        let inner = inner_panel_rect(area);
+        let grid_area = dashboard_grid_area(inner);
+        let group_sections = scope == TaskDetailHitScope::Dashboard;
+        let cached_layout = match scope {
+            TaskDetailHitScope::Dashboard => &mut self.dashboard_frame_cache.dashboard_layout,
+            TaskDetailHitScope::ArchivedTasks => {
+                &mut self.dashboard_frame_cache.archived_task_layout
+            }
+            TaskDetailHitScope::Tab => unreachable!("task card grid is not rendered for tabs"),
+        };
+        let grid = cached_layout
+            .as_ref()
+            .filter(|(cached_area, _)| *cached_area == grid_area)
+            .map(|(_, layout)| layout.clone())
+            .unwrap_or_else(|| {
+                let layout =
+                    DashboardGridLayout::new(grid_area, &cards, self.icon_mode, group_sections);
+                *cached_layout = Some((grid_area, layout.clone()));
+                layout
+            });
+        self.set_task_card_grid_metrics(scope, &cards, &grid, grid_area.height);
+        self.ensure_task_card_scroll_for_grid(scope, &cards, &grid, grid_area.height);
+        self.set_task_card_grid_metrics(scope, &cards, &grid, grid_area.height);
+
+        let selected = self.selected_task_card_for_scope(scope);
+        let scroll = self.task_card_scroll(scope);
+        if cards.is_empty() {
+            self.reset_task_card_grid_state(scope);
+            self.clear_dashboard_card_text_selection_for_scope(scope);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    self.task_card_empty_message(scope),
+                    self.palette.muted_style(),
+                ))),
+                grid_area,
+            );
+            return;
+        }
+
+        let sticky_heading = grid.sticky_heading_section(&cards, scroll, grid_area.height);
+        let content_area = dashboard_grid_content_area(grid_area, sticky_heading.is_some());
+        if let Some(section) = sticky_heading {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    section.heading_label(),
+                    self.palette.muted_style().add_modifier(Modifier::BOLD),
+                ))),
+                Rect {
+                    x: grid_area.x,
+                    y: grid_area.y,
+                    width: grid_area.width,
+                    height: DASHBOARD_SECTION_HEADING_HEIGHT.min(grid_area.height),
+                },
+            );
+        }
+
+        for (section, heading_area) in grid.heading_areas(content_area, scroll) {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    section.heading_label(),
+                    self.palette.muted_style().add_modifier(Modifier::BOLD),
+                ))),
+                heading_area,
+            );
+        }
+
+        let mut rendered_selection_target = false;
+        for index in grid.visible_card_indices(scroll, content_area.height) {
+            let Some(card) = cards.get(index) else {
+                continue;
+            };
+            let Some(card_area) = grid.card_area(content_area, index, scroll) else {
+                continue;
+            };
+            let is_selected = selected == Some(card.selection);
+            let run = self.dashboard_task_for_card(card).cloned();
+            let run_ref = run.as_ref();
+            let blink_on = running_blink_on();
+            let border_style = if matches!(card.selection, TaskCardSelection::Session(_)) {
+                dashboard_session_card_border_style(card, is_selected, blink_on, self.palette)
+            } else {
+                card.queue_presentation
+                    .map(|presentation| {
+                        dashboard_card_border_style_for_queue_presentation(
+                            presentation,
+                            run_ref,
+                            is_selected,
+                            card.running,
+                            blink_on,
+                            self.palette,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        dashboard_card_border_style(
+                            run_ref,
+                            is_selected,
+                            card.running,
+                            blink_on,
+                            self.palette,
+                        )
+                    })
+            };
+            let card_inner = inner_panel_rect(card_area);
+            let render_parts =
+                self.dashboard_card_render_parts(card, run_ref, card_inner.width, border_style);
+            self.push_dashboard_card_hit(card_area, hit, card);
+            self.push_dashboard_title_favorite_hit(
+                card_area,
+                hit,
+                card,
+                render_parts.title_favorite.as_ref(),
+            );
+            self.push_dashboard_action_hits(card_area, hit, card, &render_parts.action_segments);
+            self.push_dashboard_step_output_hits(
+                card_area,
+                hit,
+                card,
+                render_parts.step_rows.as_deref(),
+            );
+            frame.render_widget(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(border_style),
+                card_area,
+            );
+            let body = SelectableTextBody::from_exact_text(
+                Text::from(render_parts.lines.clone()),
+                usize::from(card_inner.width),
+            );
+            let row_count = body.row_count();
+            let target = DashboardCardTextSelectionTarget {
+                pane_id: hit.pane_id,
+                tab_id: hit.tab_id,
+                scope,
+                selection: card.selection,
+            };
+            self.push_dashboard_card_text_body_hit(card_inner, hit, target, row_count);
+            if self.dashboard_card_text_selection_target() == Some(target) {
+                rendered_selection_target = true;
+                self.sync_dashboard_card_text_selection_geometry(target, card_inner, 0, row_count);
+            }
+            render_selectable_text_body(
+                frame,
+                card_inner,
+                &body,
+                0,
+                self.dashboard_card_text_selection_range_for(target),
+                self.palette,
+            );
+            render_dashboard_title_favorite(
+                frame,
+                card_inner,
+                render_parts.title_favorite.as_ref(),
+            );
+        }
+        if self
+            .dashboard_card_text_selection
+            .as_ref()
+            .is_some_and(|selection| {
+                selection.target.pane_id == hit.pane_id
+                    && selection.target.tab_id == hit.tab_id
+                    && selection.target.scope == scope
+            })
+            && !rendered_selection_target
+        {
+            self.clear_dashboard_card_text_selection_for_scope(scope);
+        }
+    }
+
+    fn dashboard_runtime_signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for run in &self.recent_tasks {
+            run.metadata.id.hash(&mut hasher);
+            run.metadata
+                .updated_at
+                .unix_timestamp_nanos()
+                .hash(&mut hasher);
+            format!("{:?}", run.metadata.status).hash(&mut hasher);
+            run.metadata.favorite.hash(&mut hasher);
+            run.metadata.labels.hash(&mut hasher);
+            for step in &run.metadata.steps {
+                step.id.hash(&mut hasher);
+                format!("{:?}", step.status).hash(&mut hasher);
+                step.attempts.hash(&mut hasher);
+                step.usage.tokens_read.hash(&mut hasher);
+                step.usage.tokens_written.hash(&mut hasher);
+                step.usage.context_window_compactions.hash(&mut hasher);
+            }
+        }
+        for (task_key, active) in &self.active_tasks {
+            task_key.hash(&mut hasher);
+            active.task_id.hash(&mut hasher);
+            format!("{:?}", active.phase).hash(&mut hasher);
+            active.pending_live_question.is_some().hash(&mut hasher);
+            active.queued_live_questions.len().hash(&mut hasher);
+        }
+        for item in &self.queue_items {
+            item.id.hash(&mut hasher);
+            format!("{:?}", item.status).hash(&mut hasher);
+        }
+        for session in &self.interactive_sessions {
+            session.id.hash(&mut hasher);
+            format!("{:?}", session.status).hash(&mut hasher);
+            session.turns.len().hash(&mut hasher);
+        }
+        format!("{:?}", self.dismissed_user_questions).hash(&mut hasher);
+        format!("{:?}", self.restored_blocked_questions).hash(&mut hasher);
+        format!("{:?}", self.protected_user_question_key).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn dashboard_card_render_parts(
+        &self,
+        card: &DashboardCard,
+        run: Option<&RecentTask>,
+        width: u16,
+        border_style: Style,
+    ) -> DashboardVisibleCardRenderParts {
+        let content_width = dashboard_card_content_line_width(width);
+        let title_style = Style::default()
+            .fg(self.palette.accent)
+            .add_modifier(Modifier::BOLD);
+        let title_favorite = dashboard_title_favorite_render_part(
+            &card.actions,
+            self.icon_mode,
+            content_width,
+            self.palette,
+        );
+        let status_style = card
+            .status_color
+            .or_else(|| run.map(|run| self.dashboard_status_color_for_task(run)))
+            .map(|color| Style::default().fg(color))
+            .unwrap_or_else(|| self.palette.footer_style(FooterTone::Warning));
+        let mut lines = vec![
+            dashboard_title_line(
+                &card.name,
+                card.subtask_badge.as_deref(),
+                content_width,
+                title_style,
+                self.palette.muted_style().add_modifier(Modifier::BOLD),
+                title_favorite.as_ref(),
+            ),
+            dashboard_title_separator_line(width, border_style),
+            dashboard_status_line(
+                card,
+                content_width,
+                status_style,
+                self.palette.muted_style(),
+                self.palette,
+            ),
+        ];
+        if !card.labels.is_empty() {
+            lines.push(dashboard_label_line(
+                &card.labels,
+                &self.label_definitions,
+                content_width,
+                self.palette,
+            ));
+        }
+        let action_segments =
+            dashboard_action_segments(&card.actions, self.icon_mode, content_width);
+        lines.push(self.dashboard_action_line(card, content_width, &action_segments));
+        let mut step_rows = None;
+        let mut diagram_lines = match (run, card.synthetic_step_state) {
+            (None, Some(state)) => {
+                let rows = dashboard_synthetic_step_token_rows(
+                    state,
+                    &card.steps,
+                    content_width,
+                    self.icon_mode,
+                    self.palette,
+                );
+                let arrow = if self.icon_mode == IconMode::Ascii {
+                    " -> "
+                } else {
+                    " → "
+                };
+                let lines =
+                    dashboard_step_row_pair_lines(&rows, arrow, self.icon_mode, self.palette);
+                step_rows = Some(rows);
+                lines
+            }
+            (Some(run), _) if dashboard_step_ids(run).is_empty() => vec![Line::from(vec![
+                Span::raw(dashboard_card_padding()),
+                Span::styled("no steps", self.palette.muted_style()),
+            ])],
+            (Some(run), _) => {
+                let rows = dashboard_step_token_rows(
+                    run,
+                    &card.steps,
+                    content_width,
+                    self.icon_mode,
+                    self.palette,
+                );
+                let arrow = if self.icon_mode == IconMode::Ascii {
+                    " -> "
+                } else {
+                    " → "
+                };
+                let lines =
+                    dashboard_step_row_pair_lines(&rows, arrow, self.icon_mode, self.palette);
+                step_rows = Some(rows);
+                lines
+            }
+            (None, None) => vec![Line::from(vec![
+                Span::raw(dashboard_card_padding()),
+                Span::styled("metadata pending", self.palette.muted_style()),
+            ])],
+        };
+        diagram_lines.truncate(DASHBOARD_CARD_MAX_STEP_LINES);
+        lines.extend(diagram_lines);
+        DashboardVisibleCardRenderParts {
+            lines,
+            title_favorite,
+            action_segments,
+            step_rows,
+        }
+    }
+
+    fn dashboard_card_text_selection_target(&self) -> Option<DashboardCardTextSelectionTarget> {
+        self.dashboard_card_text_selection
+            .as_ref()
+            .map(|selection| selection.target)
+    }
+
+    fn dashboard_card_text_selection_range_for(
+        &self,
+        target: DashboardCardTextSelectionTarget,
+    ) -> Option<SelectableTextRange> {
+        self.dashboard_card_text_selection
+            .as_ref()
+            .filter(|selection| selection.target == target && selection.has_selection())
+            .map(|selection| selection.range())
+    }
+
+    fn clear_dashboard_card_text_selection_for_scope(&mut self, scope: TaskDetailHitScope) {
+        if self
+            .dashboard_card_text_selection
+            .as_ref()
+            .is_some_and(|selection| selection.target.scope == scope)
+        {
+            self.dashboard_card_text_selection = None;
+        }
+        if self
+            .mouse
+            .pending_dashboard_card_click
+            .is_some_and(|target| target.scope == scope)
+        {
+            self.mouse.pending_dashboard_card_click = None;
+        }
+    }
+
+    pub(in crate::tui) fn sync_dashboard_card_text_selection_with_layout(&mut self) {
+        let Some(selection) = self.dashboard_card_text_selection.as_ref() else {
+            return;
+        };
+        if !self
+            .layout
+            .dashboard_card_text_body_hits
+            .iter()
+            .any(|hit| hit.target == selection.target)
+        {
+            self.dashboard_card_text_selection = None;
+        }
+    }
+
+    fn sync_dashboard_card_text_selection_geometry(
+        &mut self,
+        target: DashboardCardTextSelectionTarget,
+        body_area: Rect,
+        scroll: usize,
+        row_count: usize,
+    ) {
+        let Some(selection) = self.dashboard_card_text_selection.as_mut() else {
+            return;
+        };
+        if selection.target != target {
+            return;
+        }
+        if row_count == 0 {
+            self.dashboard_card_text_selection = None;
+            return;
+        }
+        selection.body_area = body_area;
+        selection.scroll = scroll;
+        selection.row_count = row_count;
+        let last_row = row_count.saturating_sub(1);
+        if selection.anchor.row > last_row || selection.focus.row > last_row {
+            self.dashboard_card_text_selection = None;
+        }
+    }
+
+    pub(in crate::tui) fn dashboard_card_text_body_hit_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<DashboardCardTextBodyHit> {
+        self.layout
+            .dashboard_card_text_body_hits
+            .iter()
+            .rev()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .copied()
+    }
+
+    pub(in crate::tui) fn handle_dashboard_card_text_mouse_down(
+        &mut self,
+        hit: &MainContentHit,
+        column: u16,
+        row: u16,
+    ) {
+        let MainContentHitKind::DashboardCard(selection) = hit.kind else {
+            return;
+        };
+        let target = DashboardCardTextSelectionTarget {
+            pane_id: hit.pane_id,
+            tab_id: hit.tab_id,
+            scope: hit.scope,
+            selection,
+        };
+        self.mouse.pending_dashboard_card_click = Some(target);
+        let Some((body, body_area, scroll, row_count)) =
+            self.dashboard_card_text_model_for_target(target)
+        else {
+            self.dashboard_card_text_selection = None;
+            return;
+        };
+        let Some(position) = body.position_at(body_area, scroll, column, row) else {
+            return;
+        };
+        self.dashboard_card_text_selection = Some(DashboardCardTextSelectionState {
+            target,
+            anchor: position,
+            focus: position,
+            dragging: true,
+            body_area,
+            scroll,
+            row_count,
+        });
+    }
+
+    pub(in crate::tui) fn handle_dashboard_card_text_mouse_drag(
+        &mut self,
+        column: u16,
+        row: u16,
+    ) -> bool {
+        let Some(selection) = self.dashboard_card_text_selection.as_ref() else {
+            return false;
+        };
+        if !selection.dragging {
+            return false;
+        }
+        let target = selection.target;
+        let anchor = selection.anchor;
+        let Some((body, body_area, scroll, row_count)) =
+            self.dashboard_card_text_model_for_target(target)
+        else {
+            self.dashboard_card_text_selection = None;
+            self.mouse.pending_dashboard_card_click = None;
+            return true;
+        };
+        self.mouse.pending_dashboard_card_click = None;
+        self.mouse.last_click = None;
+        if let Some(position) = body.position_at(body_area, scroll, column, row) {
+            let focus = body.drag_position_from(anchor, position);
+            if let Some(selection) = self.dashboard_card_text_selection.as_mut() {
+                selection.focus = focus;
+                selection.body_area = body_area;
+                selection.scroll = scroll;
+                selection.row_count = row_count;
+            }
+        }
+        true
+    }
+
+    pub(in crate::tui) fn finish_dashboard_card_text_selection_drag(&mut self) {
+        self.mouse.pending_dashboard_card_click = None;
+        if let Some(selection) = self.dashboard_card_text_selection.as_mut() {
+            selection.dragging = false;
+        }
+        if self
+            .dashboard_card_text_selection
+            .as_ref()
+            .is_some_and(|selection| !selection.has_selection())
+        {
+            self.dashboard_card_text_selection = None;
+        }
+    }
+
+    pub(in crate::tui) fn select_all_dashboard_card_text_for_scope(
+        &mut self,
+        scope: TaskDetailHitScope,
+    ) {
+        let Some(target) = self.focused_dashboard_card_text_target(scope) else {
+            self.status_message = Some("select card text first".to_owned());
+            return;
+        };
+        let Some((body, body_area, scroll, row_count)) =
+            self.dashboard_card_text_model_for_target(target)
+        else {
+            self.status_message = Some("select card text first".to_owned());
+            return;
+        };
+        let Some((anchor, focus)) = body.select_all_positions() else {
+            self.status_message = Some("select card text first".to_owned());
+            return;
+        };
+        self.dashboard_card_text_selection = Some(DashboardCardTextSelectionState {
+            target,
+            anchor,
+            focus,
+            dragging: false,
+            body_area,
+            scroll,
+            row_count,
+        });
+    }
+
+    pub(in crate::tui) fn copy_dashboard_card_text_selection_for_scope(
+        &mut self,
+        scope: TaskDetailHitScope,
+    ) {
+        let Some(selection) = self
+            .dashboard_card_text_selection
+            .as_ref()
+            .filter(|selection| selection.target.scope == scope && selection.has_selection())
+            .cloned()
+        else {
+            self.status_message = Some("select card text first".to_owned());
+            return;
+        };
+        let Some((body, _, _, _)) = self.dashboard_card_text_model_for_target(selection.target)
+        else {
+            self.dashboard_card_text_selection = None;
+            self.status_message = Some("select card text first".to_owned());
+            return;
+        };
+        let Some(text) = body
+            .selected_text(selection.range())
+            .filter(|text| !text.is_empty())
+        else {
+            self.status_message = Some("select card text first".to_owned());
+            return;
+        };
+        match set_clipboard_text(&text) {
+            Ok(()) => {
+                self.error_message = None;
+                self.status_message = Some("copied card text".to_owned());
+            }
+            Err(error) => {
+                self.error_message = Some(format!("clipboard unavailable: {error:#}"));
+            }
+        }
+    }
+
+    fn focused_dashboard_card_text_target(
+        &mut self,
+        scope: TaskDetailHitScope,
+    ) -> Option<DashboardCardTextSelectionTarget> {
+        let cards = self.task_cards_for_scope(scope);
+        self.ensure_task_card_selection(scope, &cards);
+        let tab_id = self.active_pane_tab_id()?;
+        self.selected_task_card_for_scope(scope)
+            .map(|selection| DashboardCardTextSelectionTarget {
+                pane_id: self.active_pane_id,
+                tab_id,
+                scope,
+                selection,
+            })
+    }
+
+    fn dashboard_card_text_model_for_target(
+        &self,
+        target: DashboardCardTextSelectionTarget,
+    ) -> Option<(SelectableTextBody, Rect, usize, usize)> {
+        let hit = self
+            .layout
+            .dashboard_card_text_body_hits
+            .iter()
+            .rev()
+            .find(|hit| hit.target == target)
+            .copied()?;
+        let card = self
+            .task_cards_for_scope(target.scope)
+            .into_iter()
+            .find(|card| card.selection == target.selection)?;
+        let run = self.dashboard_task_for_card(&card).cloned();
+        let run_ref = run.as_ref();
+        let border_style = self.dashboard_card_border_style_for_scope(target.scope, &card, run_ref);
+        let render_parts =
+            self.dashboard_card_render_parts(&card, run_ref, hit.area.width, border_style);
+        let body = SelectableTextBody::from_exact_text(
+            Text::from(render_parts.lines),
+            hit.area.width as usize,
+        );
+        let row_count = body.row_count();
+        Some((body, hit.area, 0, row_count))
+    }
+
+    fn dashboard_card_border_style_for_scope(
+        &self,
+        scope: TaskDetailHitScope,
+        card: &DashboardCard,
+        run: Option<&RecentTask>,
+    ) -> Style {
+        let is_selected = self.selected_task_card_for_scope(scope) == Some(card.selection);
+        card.queue_presentation
+            .map(|presentation| {
+                dashboard_card_border_style_for_queue_presentation(
+                    presentation,
+                    run,
+                    is_selected,
+                    card.running,
+                    running_blink_on(),
+                    self.palette,
+                )
+            })
+            .unwrap_or_else(|| {
+                dashboard_card_border_style(
+                    run,
+                    is_selected,
+                    card.running,
+                    running_blink_on(),
+                    self.palette,
+                )
+            })
+    }
+
+    fn dashboard_action_line(
+        &self,
+        card: &DashboardCard,
+        width: u16,
+        segments: &[DashboardActionSegment],
+    ) -> Line<'static> {
+        let line_width = usize::from(width);
+        if line_width == 0 {
+            return Line::from(Vec::<Span<'static>>::new());
+        }
+        if card.actions.is_empty() {
+            let text = format!("{}metadata pending", dashboard_card_padding());
+            return Line::from(vec![Span::styled(
+                truncate_display_width(&text, line_width),
+                self.palette.muted_style(),
+            )]);
+        }
+        let mut spans = Vec::new();
+        let mut cursor = 0_usize;
+        for segment in segments {
+            if cursor >= line_width {
+                break;
+            }
+            if segment.x_offset > cursor {
+                let spacer_width = segment
+                    .x_offset
+                    .saturating_sub(cursor)
+                    .min(line_width.saturating_sub(cursor));
+                let spacer = " ".repeat(spacer_width);
+                if cursor == 0 {
+                    spans.push(Span::raw(spacer));
+                } else {
+                    spans.push(Span::styled(spacer, self.palette.muted_style()));
+                }
+                cursor = cursor.saturating_add(spacer_width);
+            }
+            if cursor >= line_width {
+                break;
+            }
+            let text = truncate_display_width(&segment.text, line_width.saturating_sub(cursor));
+            let width = display_width(&text);
+            spans.push(Span::styled(
+                text,
+                dashboard_action_style(segment.action, self.palette),
+            ));
+            cursor = cursor.saturating_add(width);
+        }
+        Line::from(spans)
+    }
+
+    fn task_cards_for_scope(&self, scope: TaskDetailHitScope) -> Vec<DashboardCard> {
+        DashboardTaskFeed::from_scope(scope)
+            .map(|feed| self.task_cards_for_feed(feed))
+            .unwrap_or_default()
+    }
+
+    fn task_cards_for_scope_in_frame(&mut self, scope: TaskDetailHitScope) -> Vec<DashboardCard> {
+        let Some(feed) = DashboardTaskFeed::from_scope(scope) else {
+            return Vec::new();
+        };
+        self.task_cards_for_feed_in_frame(feed)
+    }
+
+    pub(in crate::tui) fn task_card_selection_present_in_frame_scope(
+        &mut self,
+        scope: TaskDetailHitScope,
+        selection: TaskCardSelection,
+    ) -> bool {
+        let Some(feed) = DashboardTaskFeed::from_scope(scope) else {
+            return false;
+        };
+        self.ensure_task_cards_for_feed_in_frame(feed);
+        feed.cache(&self.dashboard_frame_cache)
+            .as_ref()
+            .is_some_and(|cards| cards.iter().any(|card| card.selection == selection))
+    }
+
+    pub(in crate::tui) fn dashboard_cards(&self) -> Vec<DashboardCard> {
+        self.task_cards_for_feed(DashboardTaskFeed::Dashboard)
+    }
+
+    pub(in crate::tui) fn archived_task_cards(&self) -> Vec<DashboardCard> {
+        self.task_cards_for_feed(DashboardTaskFeed::Archived)
+    }
+
+    fn task_cards_for_feed_in_frame(&mut self, feed: DashboardTaskFeed) -> Vec<DashboardCard> {
+        self.ensure_task_cards_for_feed_in_frame(feed);
+        feed.cache(&self.dashboard_frame_cache)
+            .clone()
+            .unwrap_or_default()
+    }
+
+    fn ensure_task_cards_for_feed_in_frame(&mut self, feed: DashboardTaskFeed) {
+        if feed.cache(&self.dashboard_frame_cache).is_some() {
+            return;
+        }
+        let cards = self.task_cards_for_feed(feed);
+        *feed.cache_mut(&mut self.dashboard_frame_cache) = Some(cards);
+    }
+
+    fn task_cards_for_feed(&self, feed: DashboardTaskFeed) -> Vec<DashboardCard> {
+        let indexes = DashboardTaskIndexes::new(self);
+        let now = OffsetDateTime::now_utc();
+        let visible_user_question_owner = match feed {
+            DashboardTaskFeed::Dashboard => self.visible_dashboard_user_question_dialog_owner(),
+            DashboardTaskFeed::Archived => None,
+        };
+        let recent_cards =
+            self.recent_task_cards_for_feed(feed, &indexes, now, visible_user_question_owner);
+        let session_cards = self.interactive_session_cards_for_feed(feed, now);
+
+        match feed {
+            DashboardTaskFeed::Dashboard => {
+                let mut cards =
+                    self.dashboard_active_task_cards(&indexes, now, visible_user_question_owner);
+                cards.extend(recent_cards);
+                cards.extend(session_cards);
+                sort_dashboard_cards(&mut cards);
+                cards.into_iter().map(|(_, card)| card).collect()
+            }
+            DashboardTaskFeed::Archived => {
+                let mut cards = recent_cards;
+                cards.extend(session_cards);
+                let (favorites, ordinary): (Vec<_>, Vec<_>) =
+                    cards.into_iter().partition(|(_, card)| card.favorite);
+                favorites
+                    .into_iter()
+                    .chain(ordinary)
+                    .map(|(_, card)| card)
+                    .collect()
+            }
+        }
+    }
+
+    fn interactive_session_cards_for_feed(
+        &self,
+        feed: DashboardTaskFeed,
+        now: OffsetDateTime,
+    ) -> Vec<(DashboardTaskSortKey, DashboardCard)> {
+        self.interactive_sessions
+            .iter()
+            .filter(|record| match feed {
+                DashboardTaskFeed::Dashboard => {
+                    !interactive_session_archived(record, now, self.dashboard_max_age_hours)
+                }
+                DashboardTaskFeed::Archived => {
+                    interactive_session_archived(record, now, self.dashboard_max_age_hours)
+                }
+            })
+            .map(|record| {
+                (
+                    dashboard_interactive_session_sort_key(record),
+                    self.interactive_session_card(record, now),
+                )
+            })
+            .collect()
+    }
+
+    fn interactive_session_card(
+        &self,
+        record: &InteractiveSessionRecord,
+        now: OffsetDateTime,
+    ) -> DashboardCard {
+        let running = record.status.is_running();
+        let done = record.status == InteractiveSessionStatus::Completed;
+        DashboardCard {
+            selection: TaskCardSelection::Session(record.id),
+            section: if done {
+                DashboardCardSection::Done
+            } else {
+                DashboardCardSection::Active
+            },
+            name: record.title.clone(),
+            subtask_badge: None,
+            status: record.status.label().to_owned(),
+            status_color: Some(interactive_session_status_color(
+                record.status,
+                self.palette,
+            )),
+            labels: Vec::new(),
+            favorite: false,
+            queue_presentation: None,
+            task_id: Some(record.id),
+            action_selection: TaskCardSelection::Session(record.id),
+            queued_active_fallback: false,
+            aggregate_metadata: DashboardAggregateMetadata::from_parts(vec![
+                DashboardAggregateMetadataPart::muted(interactive_session_elapsed_text(
+                    record, now,
+                )),
+                DashboardAggregateMetadataPart::muted(
+                    interactive_session_cost_summary(record).text(),
+                ),
+            ]),
+            running,
+            done,
+            actions: if running {
+                vec![DashboardCardAction::Abort]
+            } else {
+                vec![DashboardCardAction::Cleanup]
+            },
+            steps: interactive_session_step_summaries(record, now),
+            synthetic_step_state: Some(interactive_session_step_state(record.status)),
+        }
+    }
+
+    fn dashboard_active_task_cards(
+        &self,
+        indexes: &DashboardTaskIndexes<'_>,
+        now: OffsetDateTime,
+        visible_user_question_owner: Option<TaskCardSelection>,
+    ) -> Vec<(DashboardTaskSortKey, DashboardCard)> {
+        self.active_tasks
+            .iter()
+            .filter_map(|(task_key, active)| {
+                let recent = active.task_id.and_then(|task_id| indexes.recent(task_id));
+                if recent
+                    .and_then(|run| subtask_parent_task(run, indexes))
+                    .is_some()
+                {
+                    return None;
+                }
+                let queued_active_fallback =
+                    active.phase == ActiveTaskPhase::Queued && recent.is_none();
+                let section = dashboard_active_card_section(active.phase);
+                Some((
+                    dashboard_active_task_sort_key(*task_key, recent),
+                    DashboardCard {
+                        selection: TaskCardSelection::Active(*task_key),
+                        section,
+                        name: active_task_display_name(active, recent),
+                        subtask_badge: None,
+                        status: self.dashboard_active_status_text(active, recent),
+                        status_color: recent.map(|run| self.dashboard_status_color_for_task(run)),
+                        labels: recent
+                            .map(|run| run.metadata.labels.clone())
+                            .unwrap_or_default(),
+                        favorite: recent.is_some_and(|run| run.metadata.favorite),
+                        queue_presentation: recent
+                            .and_then(|run| self.task_delivery_queue_presentation_for_run(run)),
+                        task_id: active.task_id,
+                        action_selection: TaskCardSelection::Active(*task_key),
+                        queued_active_fallback,
+                        aggregate_metadata: recent
+                            .map(|run| {
+                                self.dashboard_task_aggregate_metadata(
+                                    run,
+                                    now,
+                                    dashboard_active_task_idle_metadata(active, run, now),
+                                )
+                            })
+                            .unwrap_or_else(dashboard_pending_aggregate_metadata),
+                        running: dashboard_active_card_running(recent),
+                        done: false,
+                        actions: self.dashboard_actions_for_active(
+                            active,
+                            recent,
+                            visible_user_question_owner
+                                == Some(TaskCardSelection::Active(*task_key)),
+                        ),
+                        steps: recent
+                            .map(|run| self.dashboard_step_summaries_for_task(run))
+                            .unwrap_or_default(),
+                        synthetic_step_state: None,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    fn recent_task_cards_for_feed(
+        &self,
+        feed: DashboardTaskFeed,
+        indexes: &DashboardTaskIndexes<'_>,
+        now: OffsetDateTime,
+        visible_user_question_owner: Option<TaskCardSelection>,
+    ) -> Vec<(DashboardTaskSortKey, DashboardCard)> {
+        let mut snapshots = self
+            .recent_tasks
+            .iter()
+            .filter(|run| !indexes.active_task_ids.contains(&run.metadata.id))
+            .filter(|run| run.metadata.parent_subtask.is_none())
+            .map(|run| DashboardRecentCardSnapshot::new(run, indexes))
+            .filter(|snapshot| feed.visible(self, snapshot.basis, now))
+            .collect::<Vec<_>>();
+        snapshots.sort_by_key(|snapshot| std::cmp::Reverse((*snapshot).sort_key()));
+        let mut non_queued_recent_cards = 0_usize;
+        snapshots
+            .into_iter()
+            .filter_map(|snapshot| {
+                if let Some(cap) = feed.non_queued_card_cap() {
+                    let queued = dashboard_card_section_for_basis(snapshot.basis, false, indexes)
+                        == DashboardCardSection::Queued;
+                    if !queued {
+                        if non_queued_recent_cards >= cap {
+                            return None;
+                        }
+                        non_queued_recent_cards = non_queued_recent_cards.saturating_add(1);
+                    }
+                }
+                Some(self.recent_task_card_for_feed(
+                    feed,
+                    snapshot,
+                    now,
+                    indexes,
+                    visible_user_question_owner,
+                ))
+            })
+            .collect()
+    }
+
+    fn recent_task_card_for_feed(
+        &self,
+        feed: DashboardTaskFeed,
+        snapshot: DashboardRecentCardSnapshot<'_>,
+        now: OffsetDateTime,
+        indexes: &DashboardTaskIndexes<'_>,
+        visible_user_question_owner: Option<TaskCardSelection>,
+    ) -> (DashboardTaskSortKey, DashboardCard) {
+        let done = feed.done(self, snapshot);
+        let section = dashboard_card_section_for_basis(snapshot.basis, done, indexes);
+        let hide_resume = feed.hides_resume(visible_user_question_owner, snapshot.action_selection);
+        let mut actions = self.task_card_actions_for_feed(
+            feed,
+            snapshot.action_selection,
+            snapshot.action_run,
+            hide_resume,
+        );
+        if let Some(action) = actions
+            .iter_mut()
+            .find(|action| matches!(action, DashboardCardAction::Favorite(_)))
+        {
+            *action = DashboardCardAction::Favorite(snapshot.parent.metadata.favorite);
+        }
+        (
+            snapshot.sort_key(),
+            DashboardCard {
+                selection: TaskCardSelection::Recent(snapshot.parent.metadata.id),
+                section,
+                name: task_display_name(snapshot.parent),
+                subtask_badge: dashboard_subtask_badge(snapshot.parent, snapshot.display),
+                status: self.dashboard_status_text_for_task(snapshot.display),
+                status_color: Some(self.dashboard_status_color_for_task(snapshot.display)),
+                labels: snapshot.display.metadata.labels.clone(),
+                favorite: snapshot.parent.metadata.favorite,
+                queue_presentation: self.task_delivery_queue_presentation_for_run(snapshot.parent),
+                task_id: Some(snapshot.display.metadata.id),
+                action_selection: snapshot.action_selection,
+                queued_active_fallback: false,
+                aggregate_metadata: self.dashboard_card_aggregate_metadata(
+                    snapshot.parent,
+                    snapshot.display,
+                    now,
+                    None,
+                    indexes,
+                ),
+                running: snapshot.display.metadata.status == TaskStatus::Running,
+                done,
+                actions,
+                steps: self.dashboard_step_summaries_for_task(snapshot.display),
+                synthetic_step_state: None,
+            },
+        )
+    }
+
+    fn dashboard_task_for_card(&self, card: &DashboardCard) -> Option<&RecentTask> {
+        if matches!(card.selection, TaskCardSelection::Session(_)) {
+            return None;
+        }
+        card.task_id
+            .and_then(|task_id| self.recent_task(task_id))
+            .or_else(|| match card.selection {
+                TaskCardSelection::Active(task_key) => self
+                    .active_tasks
+                    .get(&task_key)
+                    .and_then(|active| active.task_id)
+                    .and_then(|task_id| self.recent_task(task_id)),
+                TaskCardSelection::Recent(task_id) => self.recent_task(task_id),
+                TaskCardSelection::Session(_) => None,
+            })
+    }
+
+    fn dashboard_status_text_for_task(&self, run: &RecentTask) -> String {
+        let status = self.task_status_label_for_task(run).to_uppercase();
+        if run.metadata.serial && !matches!(run.metadata.status, TaskStatus::Completed) {
+            format!("SERIAL {status}")
+        } else {
+            status
+        }
+    }
+
+    fn dashboard_active_status_text(
+        &self,
+        active: &ActiveTask,
+        run: Option<&RecentTask>,
+    ) -> String {
+        if active.pending_limit_risk_confirmation.is_some() {
+            return "WAITING FOR LIMIT CONFIRMATION".to_owned();
+        }
+        run.map_or_else(
+            || "starting".to_uppercase(),
+            |run| self.dashboard_status_text_for_task(run),
+        )
+    }
+
+    fn dashboard_status_color_for_task(&self, run: &RecentTask) -> Color {
+        match self.task_delivery_queue_presentation_for_run(run) {
+            Some(TaskDeliveryQueuePresentation::GitQueued) => {
+                self.dashboard_git_queued_status_color_for_task(run)
+            }
+            Some(presentation) => presentation.color(self.palette),
+            None => self.dashboard_base_status_color_for_task(run),
+        }
+    }
+
+    fn dashboard_git_queued_status_color_for_task(&self, run: &RecentTask) -> Color {
+        if dashboard_task_has_retry_warning(run) {
+            self.palette.warning
+        } else {
+            self.dashboard_base_status_color_for_task(run)
+        }
+    }
+
+    fn dashboard_base_status_color_for_task(&self, run: &RecentTask) -> Color {
+        if run.metadata.status == TaskStatus::Running && dashboard_task_has_retried_step(run) {
+            self.palette.warning
+        } else if run.metadata.status == TaskStatus::Running {
+            self.palette.accent
+        } else {
+            status_color(run.metadata.status, self.palette)
+        }
+    }
+
+    fn dashboard_task_visible(
+        &self,
+        run: &RecentTask,
+        now: OffsetDateTime,
+        dashboard_max_age_hours: usize,
+    ) -> bool {
+        run.metadata.status != TaskStatus::Backlog
+            && !self.dashboard_task_archived(run, now, dashboard_max_age_hours)
+    }
+
+    fn dashboard_task_archived(
+        &self,
+        run: &RecentTask,
+        now: OffsetDateTime,
+        dashboard_max_age_hours: usize,
+    ) -> bool {
+        if run.metadata.status != TaskStatus::Completed {
+            return false;
+        }
+        let archive_eligible = DeliveryChannel::from_metadata(&run.metadata).is_some()
+            || !self.task_final_patch_ready(run);
+        if !archive_eligible || dashboard_max_age_hours == 0 {
+            return false;
+        }
+        let max_age = time::Duration::hours(dashboard_max_age_hours as i64);
+        now > run.metadata.updated_at && now - run.metadata.updated_at > max_age
+    }
+
+    pub(in crate::tui) fn dashboard_task_card_resume_action_available(
+        &self,
+        run: &RecentTask,
+    ) -> bool {
+        if task_non_blocked_resume_action_available(run) {
+            return true;
+        }
+        if let Some(projection) = self.dashboard_task_projection(run) {
+            return projection.blocked_recovery.is_some();
+        }
+        #[cfg(test)]
+        return actionable_blocked_task_recovery_for_run(run).is_some();
+        #[cfg(not(test))]
+        false
+    }
+
+    pub(in crate::tui) fn actionable_blocked_task_recovery_in_memory(
+        &self,
+        run: &RecentTask,
+    ) -> Option<ActionableBlockedTaskRecovery> {
+        if let Some(projection) = self.dashboard_task_projection(run) {
+            return projection.blocked_recovery.clone();
+        }
+        #[cfg(test)]
+        return actionable_blocked_task_recovery_for_run(run);
+        #[cfg(not(test))]
+        None
+    }
+
+    fn dashboard_recent_task_done(&self, run: &RecentTask) -> bool {
+        if run.metadata.status != TaskStatus::Completed {
+            return false;
+        }
+        if self.task_has_visible_apply_queue_action_for_card(run)
+            || self.task_delivery_action_available_in_tui(run)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn dashboard_actions_for_active(
+        &self,
+        active: &ActiveTask,
+        run: Option<&RecentTask>,
+        hide_resume: bool,
+    ) -> Vec<DashboardCardAction> {
+        if let Some(run) = run
+            && run.metadata.status == TaskStatus::Blocked
+        {
+            return self.task_card_actions_for_feed(
+                DashboardTaskFeed::Dashboard,
+                TaskCardSelection::Recent(run.metadata.id),
+                run,
+                hide_resume,
+            );
+        }
+        let mut actions = Vec::new();
+        if let Some(run) = run {
+            actions.push(DashboardCardAction::Favorite(run.metadata.favorite));
+        }
+        if !hide_resume
+            && active.task_id.is_some()
+            && (active.pending_live_question.is_some()
+                || !active.queued_live_questions.is_empty()
+                || run.is_some_and(|run| run.metadata.status == TaskStatus::WaitingForUser))
+        {
+            actions.push(DashboardCardAction::Resume);
+        }
+        actions.push(DashboardCardAction::Abort);
+        actions
+    }
+
+    fn task_card_actions_for_feed(
+        &self,
+        feed: DashboardTaskFeed,
+        selection: TaskCardSelection,
+        run: &RecentTask,
+        hide_resume: bool,
+    ) -> Vec<DashboardCardAction> {
+        if let TaskCardSelection::Active(task_key) = selection
+            && let Some(active) = self.active_tasks.get(&task_key)
+        {
+            return self.dashboard_actions_for_active(active, Some(run), hide_resume);
+        }
+        let mut actions = vec![DashboardCardAction::Favorite(run.metadata.favorite)];
+        if feed.resume_action_available(self, run, hide_resume) {
+            actions.push(DashboardCardAction::Resume);
+        }
+        if self.task_has_visible_apply_queue_action_for_card(run) {
+            actions.push(DashboardCardAction::Queue);
+        } else if self.task_delivery_action_available_in_tui(run) {
+            actions.push(DashboardCardAction::Apply);
+        }
+        actions.push(DashboardCardAction::Cleanup);
+        actions
+    }
+
+    fn dashboard_card_aggregate_metadata(
+        &self,
+        run: &RecentTask,
+        display_run: &RecentTask,
+        now: OffsetDateTime,
+        idle: Option<DashboardAggregateMetadataPart>,
+        indexes: &DashboardTaskIndexes<'_>,
+    ) -> DashboardAggregateMetadata {
+        let cost = self
+            .dashboard_subtask_group_cost_summary(run, indexes)
+            .unwrap_or_else(|| self.dashboard_task_cost_summary(display_run))
+            .text();
+        self.dashboard_task_aggregate_metadata_with_cost(display_run, now, idle, cost)
+    }
+
+    fn dashboard_task_projection(&self, run: &RecentTask) -> Option<&DashboardTaskProjection> {
+        self.dashboard_task_projections.get(&run.metadata.id)
+    }
+
+    fn dashboard_task_cost_summary(&self, run: &RecentTask) -> DashboardCostSummary {
+        self.dashboard_task_projection(run)
+            .map(|projection| DashboardCostSummary::from_projection(&projection.cost))
+            .unwrap_or_else(|| dashboard_task_cost_summary(run))
+    }
+
+    fn dashboard_task_context_window_compactions(&self, run: &RecentTask) -> u64 {
+        self.dashboard_task_projection(run).map_or_else(
+            || dashboard_task_context_window_compactions(run),
+            |projection| projection.context_window_compactions,
+        )
+    }
+
+    fn dashboard_task_aggregate_metadata(
+        &self,
+        run: &RecentTask,
+        now: OffsetDateTime,
+        idle: Option<DashboardAggregateMetadataPart>,
+    ) -> DashboardAggregateMetadata {
+        self.dashboard_task_aggregate_metadata_with_cost(
+            run,
+            now,
+            idle,
+            self.dashboard_task_cost_summary(run).text(),
+        )
+    }
+
+    fn dashboard_task_aggregate_metadata_with_cost(
+        &self,
+        run: &RecentTask,
+        now: OffsetDateTime,
+        idle: Option<DashboardAggregateMetadataPart>,
+        cost: String,
+    ) -> DashboardAggregateMetadata {
+        dashboard_aggregate_metadata(
+            dashboard_task_elapsed_text(run, now),
+            cost,
+            idle,
+            self.dashboard_task_context_window_compactions(run),
+        )
+    }
+
+    fn dashboard_step_summaries_for_task(&self, run: &RecentTask) -> Vec<DashboardStepSummary> {
+        let projection = self.dashboard_task_projection(run);
+        dashboard_step_summaries_for_task_with_projection(run, projection)
+    }
+
+    fn dashboard_subtask_group_cost_summary(
+        &self,
+        parent: &RecentTask,
+        indexes: &DashboardTaskIndexes<'_>,
+    ) -> Option<DashboardCostSummary> {
+        if !matches!(parent.metadata.kind, TaskKind::SubtaskGroup { .. }) {
+            return None;
+        }
+        let subtasks = parent.metadata.subtasks.as_ref()?;
+        let mut summary = DashboardCostSummary::default();
+        let mut found_child = false;
+        for child in &subtasks.children {
+            let Some(child_run) = indexes.recent(child.task_id) else {
+                continue;
+            };
+            summary.merge(self.dashboard_task_cost_summary(child_run));
+            found_child = true;
+        }
+        found_child.then_some(summary)
+    }
+
+    pub(super) fn resolved_task_card_selection(&self) -> Option<TaskCardSelection> {
+        match self.selected_task_card {
+            Some(TaskCardSelection::Active(task_key))
+                if self.active_tasks.contains_key(&task_key) =>
+            {
+                Some(TaskCardSelection::Active(task_key))
+            }
+            Some(TaskCardSelection::Recent(task_id)) if self.recent_task(task_id).is_some() => {
+                Some(TaskCardSelection::Recent(task_id))
+            }
+            Some(TaskCardSelection::Session(session_id))
+                if self
+                    .interactive_sessions
+                    .iter()
+                    .any(|record| record.id == session_id) =>
+            {
+                Some(TaskCardSelection::Session(session_id))
+            }
+            _ => None,
+        }
+    }
+
+    fn selected_dashboard_action_selection(&self) -> Option<TaskCardSelection> {
+        let selection = self.resolved_task_card_selection()?;
+        self.dashboard_cards()
+            .into_iter()
+            .find(|card| card.selection == selection)
+            .map(|card| card.action_selection)
+            .or(Some(selection))
+    }
+
+    fn selected_archived_action_selection(&self) -> Option<TaskCardSelection> {
+        let selection = self.resolved_archived_task_card_selection()?;
+        self.archived_task_cards()
+            .into_iter()
+            .find(|card| card.selection == selection)
+            .map(|card| card.action_selection)
+            .or(Some(selection))
+    }
+
+    pub(super) fn move_dashboard_selection(&mut self, delta: isize) {
+        self.move_task_card_selection(TaskDetailHitScope::Dashboard, delta);
+    }
+
+    pub(super) fn move_dashboard_selection_horizontal(&mut self, delta: isize) {
+        self.move_task_card_selection_by(TaskDetailHitScope::Dashboard, delta);
+    }
+
+    pub(super) fn move_archived_tasks_selection(&mut self, delta: isize) {
+        self.move_task_card_selection(TaskDetailHitScope::ArchivedTasks, delta);
+    }
+
+    pub(super) fn move_archived_tasks_selection_horizontal(&mut self, delta: isize) {
+        self.move_task_card_selection_by(TaskDetailHitScope::ArchivedTasks, delta);
+    }
+
+    fn move_task_card_selection(&mut self, scope: TaskDetailHitScope, delta: isize) {
+        let cards = self.task_cards_for_scope(scope);
+        if cards.is_empty() {
+            self.clear_task_card_selection(scope);
+            self.set_task_card_scroll(scope, 0);
+            return;
+        }
+        let current = self
+            .selected_task_card_for_scope(scope)
+            .and_then(|selection| cards.iter().position(|card| card.selection == selection))
+            .unwrap_or(0);
+        if let Some(next) = self.task_card_visual_neighbor_index(scope, current, cards.len(), delta)
+        {
+            self.select_task_card_index(scope, &cards, next);
+            return;
+        }
+        let columns = self.task_card_columns(scope).max(1) as isize;
+        let delta = if delta >= 0 { columns } else { -columns };
+        self.move_task_card_selection_by(scope, delta);
+    }
+
+    fn move_task_card_selection_by(&mut self, scope: TaskDetailHitScope, delta: isize) {
+        let cards = self.task_cards_for_scope(scope);
+        if cards.is_empty() {
+            self.clear_task_card_selection(scope);
+            self.set_task_card_scroll(scope, 0);
+            return;
+        }
+        let current = self
+            .selected_task_card_for_scope(scope)
+            .and_then(|selection| cards.iter().position(|card| card.selection == selection))
+            .unwrap_or(0);
+        let next = move_dashboard_card_index(current, cards.len(), delta);
+        self.select_task_card_index(scope, &cards, next);
+    }
+
+    fn select_task_card_index(
+        &mut self,
+        scope: TaskDetailHitScope,
+        cards: &[DashboardCard],
+        next: usize,
+    ) {
+        self.set_selected_task_card_for_scope(scope, Some(cards[next].selection));
+        self.ensure_task_card_scroll_for_cards(scope, cards);
+    }
+
+    fn task_card_visual_neighbor_index(
+        &self,
+        scope: TaskDetailHitScope,
+        current: usize,
+        len: usize,
+        delta: isize,
+    ) -> Option<usize> {
+        let rows = self.task_card_rows(scope);
+        let centers = self.task_card_centers(scope);
+        if delta == 0 || rows.len() != len || centers.len() != len {
+            return None;
+        }
+        let current_row = *rows.get(current)?;
+        let target_row = if delta > 0 {
+            rows.iter().copied().filter(|row| *row > current_row).min()
+        } else {
+            rows.iter().copied().filter(|row| *row < current_row).max()
+        };
+        let Some(target_row) = target_row else {
+            return Some(current);
+        };
+        let current_center = centers[current];
+        let next = self
+            .task_card_rows(scope)
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| **row == target_row)
+            .min_by_key(|(index, _)| (centers[*index].abs_diff(current_center), *index))
+            .map(|(index, _)| index)
+            .unwrap_or(current);
+        Some(next)
+    }
+
+    fn ensure_task_card_selection(&mut self, scope: TaskDetailHitScope, cards: &[DashboardCard]) {
+        if self
+            .selected_task_card_for_scope(scope)
+            .is_some_and(|selection| cards.iter().any(|card| card.selection == selection))
+        {
+            return;
+        }
+        let selection = cards.first().map(|card| card.selection);
+        self.set_selected_task_card_for_scope(scope, selection);
+        if selection.is_none() {
+            self.set_task_card_scroll(scope, 0);
+        }
+    }
+
+    pub(in crate::tui) fn select_task_card_in_scope(
+        &mut self,
+        scope: TaskDetailHitScope,
+        selection: TaskCardSelection,
+    ) {
+        self.set_selected_task_card_for_scope(scope, Some(selection));
+    }
+
+    fn selected_task_card_for_scope(&self, scope: TaskDetailHitScope) -> Option<TaskCardSelection> {
+        match scope {
+            TaskDetailHitScope::Dashboard => self.selected_task_card,
+            TaskDetailHitScope::ArchivedTasks => self.archived_task_card,
+            TaskDetailHitScope::Tab => None,
+        }
+    }
+
+    fn set_selected_task_card_for_scope(
+        &mut self,
+        scope: TaskDetailHitScope,
+        selection: Option<TaskCardSelection>,
+    ) {
+        match scope {
+            TaskDetailHitScope::Dashboard => self.selected_task_card = selection,
+            TaskDetailHitScope::ArchivedTasks => self.archived_task_card = selection,
+            TaskDetailHitScope::Tab => {}
+        }
+    }
+
+    fn clear_task_card_selection(&mut self, scope: TaskDetailHitScope) {
+        self.set_selected_task_card_for_scope(scope, None);
+    }
+
+    fn task_card_scroll(&self, scope: TaskDetailHitScope) -> usize {
+        match scope {
+            TaskDetailHitScope::Dashboard => self.dashboard_scroll,
+            TaskDetailHitScope::ArchivedTasks => self.archived_tasks_scroll,
+            TaskDetailHitScope::Tab => 0,
+        }
+    }
+
+    fn set_task_card_scroll(&mut self, scope: TaskDetailHitScope, scroll: usize) {
+        match scope {
+            TaskDetailHitScope::Dashboard => self.dashboard_scroll = scroll,
+            TaskDetailHitScope::ArchivedTasks => self.archived_tasks_scroll = scroll,
+            TaskDetailHitScope::Tab => {}
+        }
+    }
+
+    fn task_card_columns(&self, scope: TaskDetailHitScope) -> usize {
+        match scope {
+            TaskDetailHitScope::Dashboard => self.dashboard_columns,
+            TaskDetailHitScope::ArchivedTasks => self.archived_tasks_columns,
+            TaskDetailHitScope::Tab => 1,
+        }
+    }
+
+    fn task_card_visible_rows(&self, scope: TaskDetailHitScope) -> usize {
+        match scope {
+            TaskDetailHitScope::Dashboard => self.dashboard_visible_rows,
+            TaskDetailHitScope::ArchivedTasks => self.archived_tasks_visible_rows,
+            TaskDetailHitScope::Tab => 1,
+        }
+    }
+
+    fn task_card_rows(&self, scope: TaskDetailHitScope) -> &[usize] {
+        match scope {
+            TaskDetailHitScope::Dashboard => &self.dashboard_card_rows,
+            TaskDetailHitScope::ArchivedTasks => &self.archived_tasks_card_rows,
+            TaskDetailHitScope::Tab => &[],
+        }
+    }
+
+    fn task_card_centers(&self, scope: TaskDetailHitScope) -> &[u16] {
+        match scope {
+            TaskDetailHitScope::Dashboard => &self.dashboard_card_centers,
+            TaskDetailHitScope::ArchivedTasks => &self.archived_tasks_card_centers,
+            TaskDetailHitScope::Tab => &[],
+        }
+    }
+
+    fn set_task_card_grid_metrics(
+        &mut self,
+        scope: TaskDetailHitScope,
+        cards: &[DashboardCard],
+        grid: &DashboardGridLayout,
+        area_height: u16,
+    ) {
+        let scroll = self.task_card_scroll(scope);
+        let visible_rows = grid.visible_rows_from_viewport(cards, scroll, area_height);
+        let visible_cards = grid.visible_cards(cards, scroll, area_height);
+        match scope {
+            TaskDetailHitScope::Dashboard => {
+                self.dashboard_columns = grid.max_columns;
+                self.dashboard_card_rows = grid.card_rows.clone();
+                self.dashboard_card_centers = grid.card_centers();
+                self.dashboard_visible_rows = visible_rows;
+                self.dashboard_visible_cards = visible_cards;
+            }
+            TaskDetailHitScope::ArchivedTasks => {
+                self.archived_tasks_columns = grid.max_columns;
+                self.archived_tasks_card_rows = grid.card_rows.clone();
+                self.archived_tasks_card_centers = grid.card_centers();
+                self.archived_tasks_visible_rows = visible_rows;
+                self.archived_tasks_visible_cards = visible_cards;
+            }
+            TaskDetailHitScope::Tab => {}
+        }
+    }
+
+    fn reset_task_card_grid_state(&mut self, scope: TaskDetailHitScope) {
+        match scope {
+            TaskDetailHitScope::Dashboard => {
+                self.dashboard_scroll = 0;
+                self.dashboard_columns = 1;
+                self.dashboard_visible_cards = 1;
+                self.dashboard_visible_rows = 1;
+                self.dashboard_card_rows.clear();
+                self.dashboard_card_centers.clear();
+            }
+            TaskDetailHitScope::ArchivedTasks => {
+                self.archived_tasks_scroll = 0;
+                self.archived_tasks_columns = 1;
+                self.archived_tasks_visible_cards = 1;
+                self.archived_tasks_visible_rows = 1;
+                self.archived_tasks_card_rows.clear();
+                self.archived_tasks_card_centers.clear();
+            }
+            TaskDetailHitScope::Tab => {}
+        }
+    }
+
+    fn ensure_task_card_scroll_for_cards(
+        &mut self,
+        scope: TaskDetailHitScope,
+        cards: &[DashboardCard],
+    ) {
+        if cards.is_empty() {
+            self.set_task_card_scroll(scope, 0);
+            return;
+        }
+        let selected = self
+            .selected_task_card_for_scope(scope)
+            .and_then(|selection| cards.iter().position(|card| card.selection == selection))
+            .unwrap_or(0);
+        let rows = self.task_card_rows(scope).to_vec();
+        let scroll = self.task_card_scroll(scope);
+        let Some(selected_row) = rows.get(selected).copied() else {
+            let columns = self.task_card_columns(scope).max(1);
+            let selected_row = selected / columns;
+            let visible_rows = self.task_card_visible_rows(scope).max(1);
+            let mut next_scroll = scroll;
+            if selected_row < next_scroll {
+                next_scroll = selected_row;
+            } else if selected_row >= next_scroll.saturating_add(visible_rows) {
+                next_scroll = selected_row.saturating_add(1).saturating_sub(visible_rows);
+            }
+            let row_count = cards.len().div_ceil(columns);
+            next_scroll = next_scroll.min(row_count.saturating_sub(visible_rows));
+            self.set_task_card_scroll(scope, next_scroll);
+            return;
+        };
+        let visible_rows = self.task_card_visible_rows(scope).max(1);
+        let mut next_scroll = scroll;
+        if selected_row < next_scroll {
+            next_scroll = selected_row;
+        } else if selected_row >= next_scroll.saturating_add(visible_rows) {
+            next_scroll = selected_row.saturating_add(1).saturating_sub(visible_rows);
+        }
+        let row_count = rows
+            .iter()
+            .copied()
+            .max()
+            .map(|row| row.saturating_add(1))
+            .unwrap_or(1);
+        next_scroll = next_scroll.min(row_count.saturating_sub(visible_rows));
+        self.set_task_card_scroll(scope, next_scroll);
+    }
+
+    fn ensure_task_card_scroll_for_grid(
+        &mut self,
+        scope: TaskDetailHitScope,
+        cards: &[DashboardCard],
+        grid: &DashboardGridLayout,
+        area_height: u16,
+    ) {
+        if cards.is_empty() {
+            self.set_task_card_scroll(scope, 0);
+            return;
+        }
+        let selected = self
+            .selected_task_card_for_scope(scope)
+            .and_then(|selection| cards.iter().position(|card| card.selection == selection))
+            .unwrap_or(0);
+        let Some(selected_row) = grid.card_rows.get(selected).copied() else {
+            self.ensure_task_card_scroll_for_cards(scope, cards);
+            return;
+        };
+        let row_count = grid.row_heights.len().max(1);
+        let mut scroll = self
+            .task_card_scroll(scope)
+            .min(row_count.saturating_sub(1));
+        if selected_row < scroll {
+            scroll = selected_row;
+        }
+        while selected_row
+            >= scroll.saturating_add(grid.visible_rows_from_viewport(cards, scroll, area_height))
+            && scroll < selected_row
+        {
+            scroll = scroll.saturating_add(1);
+        }
+        scroll = scroll.min(row_count.saturating_sub(1));
+        self.set_task_card_scroll(scope, scroll);
+    }
+
+    pub(super) fn open_selected_dashboard_task(&mut self) {
+        if let Some(selection) = self.resolved_task_card_selection() {
+            self.open_task_card_selection(selection);
+        }
+    }
+
+    pub(super) fn open_selected_archived_task(&mut self) {
+        if let Some(selection) = self.resolved_archived_task_card_selection() {
+            self.open_task_card_selection(selection);
+        }
+    }
+
+    pub(super) fn open_dashboard_step_output(
+        &mut self,
+        selection: TaskCardSelection,
+        step_index: usize,
+    ) {
+        self.selected_task_card = Some(selection);
+        self.open_task_card_step_output(selection, step_index);
+    }
+
+    pub(super) fn open_archived_step_output(
+        &mut self,
+        selection: TaskCardSelection,
+        step_index: usize,
+    ) {
+        self.archived_task_card = Some(selection);
+        self.open_task_card_step_output(selection, step_index);
+    }
+
+    fn open_task_card_step_output(&mut self, selection: TaskCardSelection, step_index: usize) {
+        if let TaskCardSelection::Session(session_id) = selection {
+            let _ = step_index;
+            self.open_interactive_session_card(session_id);
+            return;
+        }
+        let Some((task_id, step_id)) = self.task_card_step_output_target(selection, step_index)
+        else {
+            return;
+        };
+        self.open_dashboard_task_step_output_tab(task_id, &step_id);
+    }
+
+    pub(super) fn toggle_selected_dashboard_favorite(&mut self) {
+        if let Some(selection) = self.resolved_task_card_selection() {
+            self.toggle_task_favorite_selection(selection);
+        } else {
+            self.error_message = Some("select a task with loaded metadata".to_owned());
+        }
+    }
+
+    pub(super) fn toggle_selected_archived_task_favorite(&mut self) {
+        if let Some(selection) = self.resolved_archived_task_card_selection() {
+            self.toggle_task_favorite_selection(selection);
+        } else {
+            self.error_message = Some("select a task with loaded metadata".to_owned());
+        }
+    }
+
+    fn toggle_task_favorite_selection(&mut self, selection: TaskCardSelection) {
+        let Some(task_id) = self.task_id_for_task_card_selection(selection) else {
+            self.error_message = Some("task metadata is not available yet".to_owned());
+            return;
+        };
+        match self.toggle_task_favorite(task_id) {
+            Ok(metadata) => {
+                self.refresh_tasks();
+                self.dashboard_frame_cache.clear();
+                let state = if metadata.favorite {
+                    "favorited"
+                } else {
+                    "unfavorited"
+                };
+                self.status_message = Some(format!("task {task_id} {state}"));
+            }
+            Err(error) => self.error_message = Some(format!("{error:#}")),
+        }
+    }
+
+    fn task_id_for_task_card_selection(&self, selection: TaskCardSelection) -> Option<Uuid> {
+        match selection {
+            TaskCardSelection::Active(task_key) => self
+                .active_tasks
+                .get(&task_key)
+                .and_then(|active| active.task_id),
+            TaskCardSelection::Recent(task_id) => Some(task_id),
+            TaskCardSelection::Session(_) => None,
+        }
+    }
+
+    fn toggle_task_favorite(&self, task_id: Uuid) -> Result<TaskMetadata> {
+        let store = ArtifactStore::find_from(&self.state_dir, task_id)?;
+        store.toggle_favorite()
+    }
+
+    fn task_card_step_output_target(
+        &self,
+        selection: TaskCardSelection,
+        step_index: usize,
+    ) -> Option<(Uuid, String)> {
+        let run = match selection {
+            TaskCardSelection::Active(task_key) => self
+                .active_tasks
+                .get(&task_key)
+                .and_then(|active| active.task_id)
+                .and_then(|task_id| self.recent_task(task_id)),
+            TaskCardSelection::Recent(task_id) => {
+                let indexes = DashboardTaskIndexes::new(self);
+                let parent = self.recent_task(task_id)?;
+                Some(DashboardRecentCardSnapshot::new(parent, &indexes).display)
+            }
+            TaskCardSelection::Session(_) => None,
+        }?;
+        let step_id = dashboard_step_ids(run).get(step_index).cloned()?;
+        Some((run.metadata.id, step_id))
+    }
+
+    pub(super) fn open_selected_dashboard_terminal(&mut self) {
+        self.open_selected_dashboard_task();
+    }
+
+    pub(super) fn open_selected_archived_terminal(&mut self) {
+        self.open_selected_archived_task();
+    }
+
+    pub(super) fn activate_dashboard_card_action(
+        &mut self,
+        selection: TaskCardSelection,
+        action: DashboardCardAction,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        self.selected_task_card = Some(selection);
+        match action {
+            DashboardCardAction::Favorite(_) => self.toggle_task_favorite_selection(selection),
+            DashboardCardAction::Abort => match selection {
+                TaskCardSelection::Session(session_id) => {
+                    self.confirm_abort_interactive_session(session_id)
+                }
+                _ => self.confirm_abort_run_selection(selection, true),
+            },
+            DashboardCardAction::Resume => self.resume_selected_dashboard_task(app_tx),
+            DashboardCardAction::Apply => {
+                self.confirm_apply_selected_run();
+                self.start_queue_worker_if_needed(app_tx);
+            }
+            DashboardCardAction::Queue => self.open_queue_for_task_selection(selection),
+            DashboardCardAction::Cleanup => self.confirm_cleanup_selected_run(),
+        }
+    }
+
+    pub(super) fn activate_archived_task_card_action(
+        &mut self,
+        selection: TaskCardSelection,
+        action: DashboardCardAction,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        self.archived_task_card = Some(selection);
+        match action {
+            DashboardCardAction::Favorite(_) => self.toggle_task_favorite_selection(selection),
+            DashboardCardAction::Abort => match selection {
+                TaskCardSelection::Session(session_id) => {
+                    self.confirm_abort_interactive_session(session_id)
+                }
+                _ => self.confirm_abort_run_selection(selection, false),
+            },
+            DashboardCardAction::Resume => self.resume_archived_task_selection(selection, app_tx),
+            DashboardCardAction::Apply => {
+                self.confirm_apply_run_selection(selection);
+                self.start_queue_worker_if_needed(app_tx);
+            }
+            DashboardCardAction::Queue => self.open_queue_for_task_selection(selection),
+            DashboardCardAction::Cleanup => self.confirm_cleanup_task_selection(selection),
+        }
+    }
+
+    pub(super) fn confirm_abort_selected_task(&mut self) {
+        self.confirm_abort_selected_task_with_suppression(false);
+    }
+
+    pub(super) fn confirm_abort_selected_dashboard_task(&mut self) {
+        self.confirm_abort_selected_task_with_suppression(true);
+    }
+
+    fn confirm_abort_selected_task_with_suppression(
+        &mut self,
+        suppress_step_failure_dialog_on_finish: bool,
+    ) {
+        if let Some(selection) = self.selected_dashboard_action_selection() {
+            self.confirm_abort_run_selection(selection, suppress_step_failure_dialog_on_finish);
+        } else {
+            self.error_message = Some("selected task is not active".to_owned());
+        }
+    }
+
+    fn confirm_abort_run_selection(
+        &mut self,
+        selection: TaskCardSelection,
+        suppress_step_failure_dialog_on_finish: bool,
+    ) {
+        if let TaskCardSelection::Active(task_key) = selection {
+            self.confirmation = Some((
+                "Abort this active task? Metadata, logs, artifacts, patches, and worktrees will remain."
+                    .to_owned(),
+                ConfirmAction::AbortTask {
+                    task_key,
+                    suppress_step_failure_dialog_on_finish,
+                },
+            ));
+        } else if let TaskCardSelection::Session(session_id) = selection {
+            self.confirm_abort_interactive_session(session_id);
+        } else {
+            self.error_message = Some("selected task is not active".to_owned());
+        }
+    }
+
+    fn confirm_abort_interactive_session(&mut self, session_id: Uuid) {
+        self.confirmation = Some((
+            "Abort this interactive session?".to_owned(),
+            ConfirmAction::AbortInteractiveSession { session_id },
+        ));
+    }
+
+    pub(super) fn resume_selected_dashboard_task(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        let Some(selection) = self.selected_dashboard_action_selection() else {
+            self.error_message =
+                Some("select a stopped, failed, waiting, or reworkable blocked task".to_owned());
+            return;
+        };
+        self.resume_dashboard_task_selection(selection, app_tx);
+    }
+
+    pub(super) fn resume_selected_archived_task(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        let Some(selection) = self.selected_archived_action_selection() else {
+            self.error_message =
+                Some("select a stopped, failed, waiting, or reworkable blocked task".to_owned());
+            return;
+        };
+        self.resume_archived_task_selection(selection, app_tx);
+    }
+
+    fn resume_dashboard_task_selection(
+        &mut self,
+        selection: TaskCardSelection,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        let Some(task_id) = self.dashboard_resume_task_id_for_selection(selection) else {
+            self.error_message =
+                Some("select a stopped, failed, waiting, or reworkable blocked task".to_owned());
+            return;
+        };
+        if let Err(error) = self.resume_task_or_reopen_user_input(task_id, app_tx) {
+            self.error_message = Some(format!("{error:#}"));
+        }
+    }
+
+    fn resume_archived_task_selection(
+        &mut self,
+        selection: TaskCardSelection,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        let Some(task_id) = self.archived_resume_task_id_for_selection(selection) else {
+            self.error_message = Some("select a stopped, failed, or waiting task".to_owned());
+            return;
+        };
+        if let Err(error) = self.resume_task_or_reopen_user_input(task_id, app_tx) {
+            self.error_message = Some(format!("{error:#}"));
+        }
+    }
+
+    pub(super) fn confirm_apply_selected_run(&mut self) {
+        let Some(selection) = self.selected_dashboard_action_selection() else {
+            self.error_message = Some("select a completed task to deliver".to_owned());
+            return;
+        };
+        self.confirm_apply_run_selection(selection);
+    }
+
+    pub(super) fn confirm_apply_selected_archived_task(&mut self) {
+        let Some(selection) = self.selected_archived_action_selection() else {
+            self.error_message = Some("select a completed task to deliver".to_owned());
+            return;
+        };
+        self.confirm_apply_run_selection(selection);
+    }
+
+    fn confirm_apply_run_selection(&mut self, selection: TaskCardSelection) {
+        let Some(task_id) = self.persisted_task_id_for_selection(selection) else {
+            self.error_message = Some("select a completed task to deliver".to_owned());
+            return;
+        };
+        let Some(run) = self.recent_task(task_id) else {
+            return;
+        };
+        if self.task_has_outstanding_apply_item(task_id) {
+            self.error_message = Some("task is already in the git queue".to_owned());
+            return;
+        }
+        if !self.task_delivery_action_available_in_tui(run) {
+            self.error_message = Some("selected task does not have a final patch ready".to_owned());
+            return;
+        }
+        self.confirmation = Some((
+            format!("Queue final patch application from task {task_id}?"),
+            ConfirmAction::ApplyFinal { task_id },
+        ));
+    }
+
+    pub(super) fn open_queue_for_selected_dashboard_task(&mut self) {
+        let Some(selection) = self.selected_dashboard_action_selection() else {
+            self.error_message = Some("select a task in the git queue".to_owned());
+            return;
+        };
+        self.open_queue_for_task_selection(selection);
+    }
+
+    pub(super) fn open_queue_for_selected_archived_task(&mut self) {
+        let Some(selection) = self.selected_archived_action_selection() else {
+            self.error_message = Some("select a task in the git queue".to_owned());
+            return;
+        };
+        self.open_queue_for_task_selection(selection);
+    }
+
+    pub(super) fn open_queue_for_task(&mut self, task_id: Uuid) {
+        if self.open_queue_tab_for_task_delivery(task_id) {
+            return;
+        }
+        self.error_message = Some("selected task is not in the git queue".to_owned());
+    }
+
+    fn open_queue_for_task_selection(&mut self, selection: TaskCardSelection) {
+        let Some(task_id) = self.task_id_for_queue_action(selection) else {
+            self.error_message = Some("select a task in the git queue".to_owned());
+            return;
+        };
+        if !self.open_queue_tab_for_outstanding_task_delivery(task_id) {
+            self.error_message = Some("select a task in the git queue".to_owned());
+        }
+    }
+
+    pub(super) fn confirm_cleanup_selected_run(&mut self) {
+        let Some(selection) = self.selected_dashboard_action_selection() else {
+            self.error_message = Some("select a persisted task to clean up".to_owned());
+            return;
+        };
+        self.confirm_cleanup_task_selection(selection);
+    }
+
+    pub(super) fn confirm_cleanup_selected_archived_task(&mut self) {
+        let Some(selection) = self.selected_archived_action_selection() else {
+            self.error_message = Some("select a persisted task to clean up".to_owned());
+            return;
+        };
+        self.confirm_cleanup_task_selection(selection);
+    }
+
+    fn confirm_cleanup_task_selection(&mut self, selection: TaskCardSelection) {
+        if let TaskCardSelection::Session(session_id) = selection {
+            let Some(record) = self
+                .interactive_sessions
+                .iter()
+                .find(|record| record.id == session_id)
+            else {
+                self.error_message = Some("select a persisted session to clean up".to_owned());
+                return;
+            };
+            if !record.status.is_terminal() {
+                self.error_message = Some("abort the running session before cleanup".to_owned());
+                return;
+            }
+            self.confirmation = Some((
+                "Confirm cleanup?".to_owned(),
+                ConfirmAction::CleanupInteractiveSession { session_id },
+            ));
+            return;
+        }
+        let Some(task_id) = self.cleanup_task_id_for_selection(selection) else {
+            self.error_message = Some("select a persisted task to clean up".to_owned());
+            return;
+        };
+        self.confirmation = Some((
+            "Confirm cleanup?".to_owned(),
+            ConfirmAction::CleanupSelected { task_id },
+        ));
+    }
+
+    fn open_task_card_selection(&mut self, selection: TaskCardSelection) {
+        if let Some(task_id) = self.artifacts_task_id_for_selection(selection) {
+            let _ = self.open_dashboard_task_output_tab(task_id);
+            return;
+        }
+        if let TaskCardSelection::Session(session_id) = selection {
+            self.open_interactive_session_card(session_id);
+            return;
+        }
+        if let TaskCardSelection::Active(task_key) = selection {
+            self.selected_task_card = Some(TaskCardSelection::Active(task_key));
+            self.open_active_task_tab();
+        }
+    }
+
+    fn resolved_archived_task_card_selection(&self) -> Option<TaskCardSelection> {
+        match self.archived_task_card {
+            Some(TaskCardSelection::Recent(task_id))
+                if self
+                    .archived_task_cards()
+                    .iter()
+                    .any(|card| card.selection == TaskCardSelection::Recent(task_id)) =>
+            {
+                Some(TaskCardSelection::Recent(task_id))
+            }
+            Some(TaskCardSelection::Session(session_id))
+                if self
+                    .archived_task_cards()
+                    .iter()
+                    .any(|card| card.selection == TaskCardSelection::Session(session_id)) =>
+            {
+                Some(TaskCardSelection::Session(session_id))
+            }
+            _ => None,
+        }
+    }
+
+    fn persisted_task_id_for_selection(&self, selection: TaskCardSelection) -> Option<Uuid> {
+        match selection {
+            TaskCardSelection::Recent(task_id) => Some(task_id),
+            TaskCardSelection::Active(_) => None,
+            TaskCardSelection::Session(_) => None,
+        }
+    }
+
+    fn artifacts_task_id_for_selection(&self, selection: TaskCardSelection) -> Option<Uuid> {
+        match selection {
+            TaskCardSelection::Recent(task_id) => Some(task_id),
+            TaskCardSelection::Active(task_key) => self
+                .active_tasks
+                .get(&task_key)
+                .and_then(|active| active.task_id),
+            TaskCardSelection::Session(_) => None,
+        }
+    }
+
+    fn task_id_for_queue_action(&self, selection: TaskCardSelection) -> Option<Uuid> {
+        match selection {
+            TaskCardSelection::Recent(task_id) => Some(task_id),
+            TaskCardSelection::Active(task_key) => self
+                .active_tasks
+                .get(&task_key)
+                .and_then(|active| active.task_id),
+            TaskCardSelection::Session(_) => None,
+        }
+    }
+
+    fn cleanup_task_id_for_selection(&self, selection: TaskCardSelection) -> Option<Uuid> {
+        match selection {
+            TaskCardSelection::Recent(task_id) => Some(task_id),
+            TaskCardSelection::Active(task_key) => self
+                .active_tasks
+                .get(&task_key)
+                .and_then(|active| active.task_id)
+                .filter(|task_id| {
+                    self.recent_task(*task_id)
+                        .is_some_and(|run| run.metadata.status == TaskStatus::Blocked)
+                }),
+            TaskCardSelection::Session(_) => None,
+        }
+    }
+
+    fn dashboard_resume_task_id_for_selection(&self, selection: TaskCardSelection) -> Option<Uuid> {
+        match selection {
+            TaskCardSelection::Recent(task_id) => self
+                .recent_task(task_id)
+                .filter(|run| self.dashboard_task_card_resume_action_available(run))
+                .map(|run| run.metadata.id),
+            TaskCardSelection::Active(task_key) => {
+                let active = self.active_tasks.get(&task_key)?;
+                let task_id = active.task_id?;
+                if active.pending_live_question.is_some()
+                    || !active.queued_live_questions.is_empty()
+                {
+                    return Some(task_id);
+                }
+                self.recent_task(task_id)
+                    .filter(|run| self.dashboard_task_card_resume_action_available(run))
+                    .map(|run| run.metadata.id)
+            }
+            TaskCardSelection::Session(_) => None,
+        }
+    }
+
+    fn archived_resume_task_id_for_selection(&self, selection: TaskCardSelection) -> Option<Uuid> {
+        match selection {
+            TaskCardSelection::Recent(task_id) => self
+                .recent_task(task_id)
+                .filter(|run| archived_task_card_resume_action_available(run))
+                .map(|run| run.metadata.id),
+            TaskCardSelection::Active(_) => None,
+            TaskCardSelection::Session(_) => None,
+        }
+    }
+
+    fn dashboard_empty_message(&self) -> String {
+        if self.recent_tasks.is_empty()
+            && self.active_tasks.is_empty()
+            && self.interactive_sessions.is_empty()
+        {
+            "No workflow tasks yet".to_owned()
+        } else if self.dashboard_max_age_hours == 0 {
+            "No dashboard tasks".to_owned()
+        } else {
+            format!(
+                "No dashboard tasks in the last {}h",
+                self.dashboard_max_age_hours
+            )
+        }
+    }
+
+    fn task_card_empty_message(&self, scope: TaskDetailHitScope) -> String {
+        match scope {
+            TaskDetailHitScope::Dashboard => self.dashboard_empty_message(),
+            TaskDetailHitScope::ArchivedTasks => self.archived_tasks_empty_message(),
+            TaskDetailHitScope::Tab => String::new(),
+        }
+    }
+
+    fn archived_tasks_empty_message(&self) -> String {
+        "No archived tasks".to_owned()
+    }
+
+    pub(super) fn refresh_queue(&mut self) {
+        let store = self.queue_store();
+        let owns_workspace = self.owns_workspace();
+        let reconciliation_warning = if owns_workspace {
+            match reconcile_pending_task_deliveries(&self.state_dir) {
+                Ok(report) if !report.errors.is_empty() => Some(format!(
+                    "Task delivery reconciliation reported {} error(s)",
+                    report.errors.len()
+                )),
+                Ok(_) => None,
+                Err(error) => Some(format!("Task delivery reconciliation failed: {error:#}")),
+            }
+        } else {
+            None
+        };
+        let cleanup_warning = (owns_workspace && !self.queue_worker_active)
+            .then(|| self.scrub_obsolete_queue_codex_trust_warnings(&store))
+            .flatten();
+        self.refresh_queue_from_store(&store, reconciliation_warning.or(cleanup_warning));
+    }
+
+    #[cfg(test)]
+    pub(super) fn refresh_queue_lightweight(&mut self) {
+        let store = self.queue_store();
+        self.refresh_queue_from_store(&store, None);
+    }
+
+    pub(super) fn scrub_obsolete_queue_codex_trust_warnings(
+        &self,
+        store: &QueueStore,
+    ) -> Option<String> {
+        let config = match load_validated_forgra_config(&self.state_dir) {
+            Ok(config) => config,
+            Err(error) => {
+                return Some(format!(
+                    "Queue Codex trust warning cleanup failed: {error:#}"
+                ));
+            }
+        };
+        let evaluation = match evaluate_codex_trust(&self.state_dir, &config) {
+            Ok(evaluation) => evaluation,
+            Err(error) => {
+                return Some(format!(
+                    "Queue Codex trust warning cleanup failed: {error:#}"
+                ));
+            }
+        };
+        match store.scrub_obsolete_codex_trust_warnings(&evaluation) {
+            Ok(_) => None,
+            Err(error) => Some(format!(
+                "Queue Codex trust warning cleanup failed: {error:#}"
+            )),
+        }
+    }
+
+    fn refresh_queue_from_store(&mut self, store: &QueueStore, leading_warning: Option<String>) {
+        match store.list_items() {
+            Ok(items) => {
+                self.queue_items = items;
+                self.queue_paused = store.read_state().is_ok_and(|state| state.paused);
+                self.queue_projection.publish_now(QueueProjectionSnapshot {
+                    items: self.queue_items.clone(),
+                    paused: self.queue_paused,
+                });
+                self.dashboard_frame_cache.clear();
+                if self.selected_queue_item >= self.queue_items.len() {
+                    self.selected_queue_item = self.queue_items.len().saturating_sub(1);
+                }
+                self.queue_warning = leading_warning.or_else(|| {
+                    first_queue_blocker(&self.queue_items)
+                        .map(|blocker| queue_blocker_warning(&blocker, self.icon_mode))
+                });
+            }
+            Err(error) => self.queue_warning = Some(format!("Queue refresh failed: {error:#}")),
+        }
+    }
+
+    pub(super) fn start_queue_worker_if_needed(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        if !self.ensure_workspace_owner("run the queue") {
+            return;
+        }
+        if self.queue_worker_active {
+            return;
+        }
+        if self.queue_paused {
+            return;
+        }
+        if !has_runnable_pending_item(&self.queue_items) {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        self.queue_worker_active = true;
+        let base = self.state_dir.clone();
+        let options = QueueExecutorOptions {
+            remote_push_after_task_delivery: self.remote_push_after_task_delivery,
+            stop_after_rework: true,
+        };
+        let tx = app_tx.clone();
+        tokio::spawn(async move {
+            let result = QueueExecutor::new(base, HarnessAdapterMap::real())
+                .with_options(options)
+                .drain()
+                .await
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(TuiMessage::QueueFinished { result });
+        });
+    }
+
+    pub(super) fn retry_selected_queue_item(&mut self, app_tx: &mpsc::UnboundedSender<TuiMessage>) {
+        if self
+            .mutate_selected_queue_item(
+                "select a queue item to retry",
+                |store, item_id| store.retry_item(item_id),
+                |item_id| format!("retry queued for {item_id}"),
+            )
+            .is_some()
+        {
+            self.start_queue_worker_if_needed(app_tx);
+        }
+    }
+
+    pub(super) fn cancel_selected_queue_item(&mut self) {
+        self.mutate_selected_queue_item(
+            "select a queue item to cancel",
+            |store, item_id| store.cancel_item(item_id),
+            |item_id| format!("cancelled queue item {item_id}"),
+        );
+    }
+
+    pub(super) fn confirm_selected_queue_item(&mut self) {
+        self.mutate_selected_queue_item(
+            "select a queue item",
+            |store, item_id| store.confirm_item(item_id),
+            |item_id| format!("confirmed queue item {item_id}"),
+        );
+    }
+
+    fn mutate_selected_queue_item<F, M>(
+        &mut self,
+        missing_message: &str,
+        mutate: F,
+        success_message: M,
+    ) -> Option<Uuid>
+    where
+        F: FnOnce(&QueueStore, Uuid) -> Result<QueueItem>,
+        M: FnOnce(Uuid) -> String,
+    {
+        if !self.ensure_workspace_owner("mutate queue items") {
+            return None;
+        }
+        let Some(item_id) = self.selected_queue_item_id() else {
+            self.error_message = Some(missing_message.to_owned());
+            return None;
+        };
+        match mutate(&self.queue_store(), item_id) {
+            Ok(_) => {
+                self.status_message = Some(success_message(item_id));
+                self.refresh_queue();
+                Some(item_id)
+            }
+            Err(error) => {
+                self.error_message = Some(format!("{error:#}"));
+                None
+            }
+        }
+    }
+
+    fn selected_queue_item_id(&self) -> Option<Uuid> {
+        self.queue_items
+            .get(self.selected_queue_item)
+            .map(|item| item.id)
+    }
+
+    fn queue_store(&self) -> QueueStore {
+        QueueStore::new(self.state_dir.clone())
+    }
+
+    fn push_dashboard_card_hit(
+        &mut self,
+        area: Rect,
+        hit: ContentHitContext,
+        card: &DashboardCard,
+    ) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        self.layout.main_content_hits.push(MainContentHit {
+            pane_id: hit.pane_id,
+            tab_id: hit.tab_id,
+            scope: hit.scope,
+            area,
+            kind: MainContentHitKind::DashboardCard(card.selection),
+        });
+    }
+
+    fn push_dashboard_card_text_body_hit(
+        &mut self,
+        area: Rect,
+        hit: ContentHitContext,
+        target: DashboardCardTextSelectionTarget,
+        row_count: usize,
+    ) {
+        if area.width == 0 || area.height == 0 || row_count == 0 {
+            return;
+        }
+        self.layout
+            .dashboard_card_text_body_hits
+            .push(DashboardCardTextBodyHit {
+                pane_id: hit.pane_id,
+                tab_id: hit.tab_id,
+                target,
+                area,
+                row_count,
+            });
+    }
+
+    fn push_dashboard_title_favorite_hit(
+        &mut self,
+        area: Rect,
+        hit: ContentHitContext,
+        card: &DashboardCard,
+        favorite: Option<&DashboardTitleFavoriteRenderPart>,
+    ) {
+        let Some(favorite) = favorite else {
+            return;
+        };
+        let inner = inner_panel_rect(area);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let content_right = dashboard_card_content_right(inner);
+        let x_offset = favorite.x_offset.min(usize::from(u16::MAX)) as u16;
+        let width = favorite.width.min(usize::from(u16::MAX)) as u16;
+        let x_start = inner.x.saturating_add(x_offset);
+        if x_start >= content_right {
+            return;
+        }
+        let hit_width = width.min(content_right.saturating_sub(x_start));
+        if hit_width == 0 {
+            return;
+        }
+        self.layout.main_content_hits.push(MainContentHit {
+            pane_id: hit.pane_id,
+            tab_id: hit.tab_id,
+            scope: hit.scope,
+            area: Rect {
+                x: x_start,
+                y: inner.y,
+                width: hit_width,
+                height: 1,
+            },
+            kind: MainContentHitKind::DashboardAction {
+                selection: card.selection,
+                action: favorite.action,
+            },
+        });
+    }
+
+    fn push_dashboard_action_hits(
+        &mut self,
+        area: Rect,
+        hit: ContentHitContext,
+        card: &DashboardCard,
+        segments: &[DashboardActionSegment],
+    ) {
+        let inner = inner_panel_rect(area);
+        let action_y = inner
+            .y
+            .saturating_add(dashboard_card_action_line_index(card) as u16);
+        if action_y >= inner.y.saturating_add(inner.height) {
+            return;
+        }
+        let content_right = dashboard_card_content_right(inner);
+        for segment in segments {
+            let x_offset = segment.x_offset.min(usize::from(u16::MAX)) as u16;
+            let width = segment.width.min(usize::from(u16::MAX)) as u16;
+            let x_start = inner.x.saturating_add(x_offset);
+            if x_start >= content_right {
+                break;
+            }
+            let hit_width = width.min(content_right.saturating_sub(x_start));
+            if hit_width > 0 {
+                let selection = if matches!(segment.action, DashboardCardAction::Favorite(_)) {
+                    card.selection
+                } else {
+                    card.action_selection
+                };
+                self.layout.main_content_hits.push(MainContentHit {
+                    pane_id: hit.pane_id,
+                    tab_id: hit.tab_id,
+                    scope: hit.scope,
+                    area: Rect {
+                        x: x_start,
+                        y: action_y,
+                        width: hit_width,
+                        height: 1,
+                    },
+                    kind: MainContentHitKind::DashboardAction {
+                        selection,
+                        action: segment.action,
+                    },
+                });
+            }
+        }
+    }
+
+    fn push_dashboard_step_output_hits(
+        &mut self,
+        area: Rect,
+        hit: ContentHitContext,
+        card: &DashboardCard,
+        rows: Option<&[Vec<DashboardStepToken>]>,
+    ) {
+        let Some(rows) = rows else {
+            return;
+        };
+        let inner = inner_panel_rect(area);
+        let static_lines = dashboard_card_static_lines(card);
+        if inner.width == 0 || inner.height <= static_lines as u16 {
+            return;
+        }
+        let content_right = dashboard_card_content_right(inner);
+        let arrow = if self.icon_mode == IconMode::Ascii {
+            " -> "
+        } else {
+            " → "
+        };
+        let mut y = inner.y.saturating_add(static_lines as u16);
+        for (row_index, row) in rows.iter().take(2).enumerate() {
+            if y >= inner.y.saturating_add(inner.height) {
+                break;
+            }
+            let continuation = row_index > 0;
+            let mut x = inner.x.saturating_add(DASHBOARD_CARD_HORIZONTAL_PADDING);
+            if continuation {
+                x = x.saturating_add(display_width(if self.icon_mode == IconMode::Ascii {
+                    "v "
+                } else {
+                    "↓ "
+                }) as u16);
+            }
+            for (token_index, token) in row.iter().enumerate() {
+                if token_index > 0 {
+                    x = x.saturating_add(display_width(arrow) as u16);
+                }
+                let token_width =
+                    (display_width(&token.symbol) + 1 + dashboard_step_token_label_width(token))
+                        as u16;
+                if token.is_real_step() && x < content_right {
+                    let width = token_width.min(content_right.saturating_sub(x));
+                    if width > 0 {
+                        self.layout.main_content_hits.push(MainContentHit {
+                            pane_id: hit.pane_id,
+                            tab_id: hit.tab_id,
+                            scope: hit.scope,
+                            area: Rect {
+                                x,
+                                y,
+                                width,
+                                height: 1,
+                            },
+                            kind: MainContentHitKind::DashboardStepOutput {
+                                selection: card.selection,
+                                step_index: token.step_index,
+                            },
+                        });
+                    }
+                }
+                x = x.saturating_add(token_width);
+            }
+            y = y.saturating_add(1);
+            if row.iter().any(|token| token.timer.is_some()) {
+                y = y.saturating_add(1);
+            }
+            if row.iter().any(|token| token.cost.is_some()) {
+                y = y.saturating_add(1);
+            }
+        }
+    }
+}
+
+fn subtask_parent_task<'a>(
+    run: &'a RecentTask,
+    indexes: &DashboardTaskIndexes<'a>,
+) -> Option<&'a RecentTask> {
+    let parent = run.metadata.parent_subtask.as_ref()?;
+    indexes.recent(parent.parent_task_id)
+}
+
+fn dashboard_card_section_for_basis(
+    basis_run: &RecentTask,
+    done: bool,
+    indexes: &DashboardTaskIndexes<'_>,
+) -> DashboardCardSection {
+    if let Some((_, active)) = indexes.active_for_run(basis_run.metadata.id) {
+        return dashboard_active_card_section(active.phase);
+    }
+    dashboard_card_section(done, Some(basis_run.metadata.status), false)
+}
+
+fn dashboard_grid_area(area: Rect) -> Rect {
+    let inset = DASHBOARD_GRID_HORIZONTAL_INSET.min(area.width / 2);
+    Rect {
+        x: area.x.saturating_add(inset),
+        y: area.y,
+        width: area.width.saturating_sub(inset.saturating_mul(2)),
+        height: area.height,
+    }
+}
+
+fn dashboard_grid_content_area(area: Rect, sticky_heading: bool) -> Rect {
+    if !sticky_heading {
+        return area;
+    }
+    Rect {
+        x: area.x,
+        y: area.y.saturating_add(DASHBOARD_SECTION_HEADING_HEIGHT),
+        width: area.width,
+        height: area.height.saturating_sub(DASHBOARD_SECTION_HEADING_HEIGHT),
+    }
+}
+
+fn dashboard_card_padding() -> String {
+    " ".repeat(usize::from(DASHBOARD_CARD_HORIZONTAL_PADDING))
+}
+
+fn dashboard_card_content_line_width(inner_width: u16) -> u16 {
+    inner_width
+        .saturating_sub(DASHBOARD_CARD_HORIZONTAL_PADDING)
+        .max(1)
+}
+
+fn dashboard_card_content_right(inner: Rect) -> u16 {
+    inner.x.saturating_add(
+        inner
+            .width
+            .saturating_sub(DASHBOARD_CARD_HORIZONTAL_PADDING),
+    )
+}
+
+fn dashboard_card_outer_width(card: &DashboardCard, available_width: u16, mode: IconMode) -> u16 {
+    if available_width == 0 {
+        return 0;
+    }
+    let content_width = dashboard_card_content_width(card, mode);
+    let content_width = content_width.min(usize::from(u16::MAX));
+    let preferred = (content_width as u16)
+        .saturating_add(DASHBOARD_CARD_HORIZONTAL_PADDING)
+        .saturating_add(2)
+        .clamp(DASHBOARD_CARD_MIN_WIDTH, DASHBOARD_CARD_MAX_WIDTH);
+    preferred.min(available_width)
+}
+
+fn dashboard_card_outer_height(card: &DashboardCard, width: u16, mode: IconMode) -> u16 {
+    let content_width = dashboard_card_content_line_width(width.saturating_sub(2));
+    let step_lines = dashboard_step_summary_line_count(&card.steps, content_width, mode);
+    let content_height = (dashboard_card_static_lines(card) + step_lines).min(usize::from(
+        u16::MAX.saturating_sub(DASHBOARD_CARD_BORDER_HEIGHT),
+    )) as u16;
+    content_height + DASHBOARD_CARD_BORDER_HEIGHT
+}
+
+fn dashboard_card_static_lines(card: &DashboardCard) -> usize {
+    DASHBOARD_CARD_STATIC_LINES + usize::from(!card.labels.is_empty())
+}
+
+fn dashboard_card_action_line_index(card: &DashboardCard) -> usize {
+    dashboard_card_static_lines(card).saturating_sub(1)
+}
+
+fn dashboard_card_content_width(card: &DashboardCard, mode: IconMode) -> usize {
+    let padding = usize::from(DASHBOARD_CARD_HORIZONTAL_PADDING);
+    let status_width = padding
+        + display_width(
+            &card
+                .task_id
+                .map(short_task_id)
+                .unwrap_or_else(|| "--------".to_owned()),
+        )
+        + 2
+        + card.aggregate_metadata.display_width()
+        + 2
+        + display_width(&card.status);
+    let non_favorite_action_count = card
+        .actions
+        .iter()
+        .filter(|action| !matches!(**action, DashboardCardAction::Favorite(_)))
+        .count();
+    let action_width = if card.actions.is_empty() {
+        padding + display_width("metadata pending")
+    } else if non_favorite_action_count == 0 {
+        0
+    } else {
+        padding
+            + card
+                .actions
+                .iter()
+                .filter(|action| !matches!(**action, DashboardCardAction::Favorite(_)))
+                .map(|action| display_width(&dashboard_action_segment(*action, mode)))
+                .sum::<usize>()
+            + usize::from(DASHBOARD_CARD_GAP)
+                .saturating_mul(non_favorite_action_count.saturating_sub(1))
+    };
+    let labels_width = if card.labels.is_empty() {
+        0
+    } else {
+        padding
+            + display_width("labels ")
+            + card
+                .labels
+                .iter()
+                .map(|label| display_width(&display_label(label)) + 1)
+                .sum::<usize>()
+                .saturating_sub(1)
+    };
+    let step_width = if card.steps.is_empty() {
+        0
+    } else {
+        dashboard_step_strip_width(&card.steps, mode)
+    };
+    status_width
+        .max(action_width)
+        .max(labels_width)
+        .max(step_width)
+}
+
+#[derive(Debug, Clone)]
+struct DashboardActionSegment {
+    action: DashboardCardAction,
+    text: String,
+    width: usize,
+    x_offset: usize,
+}
+
+fn dashboard_action_segments(
+    actions: &[DashboardCardAction],
+    mode: IconMode,
+    content_width: u16,
+) -> Vec<DashboardActionSegment> {
+    let mut segments = actions
+        .iter()
+        .filter(|action| !matches!(**action, DashboardCardAction::Favorite(_)))
+        .map(|action| {
+            let text = dashboard_action_segment(*action, mode);
+            let width = display_width(&text);
+            DashboardActionSegment {
+                action: *action,
+                text,
+                width,
+                x_offset: 0,
+            }
+        })
+        .collect::<Vec<_>>();
+    if segments.is_empty() {
+        return segments;
+    }
+    let inter_segment_gap = usize::from(DASHBOARD_CARD_GAP);
+    let group_width = segments
+        .iter()
+        .map(|segment| segment.width)
+        .sum::<usize>()
+        .saturating_add(inter_segment_gap.saturating_mul(segments.len().saturating_sub(1)));
+    let mut x_offset = usize::from(content_width).saturating_sub(group_width);
+    for segment in &mut segments {
+        segment.x_offset = x_offset;
+        x_offset = x_offset
+            .saturating_add(segment.width)
+            .saturating_add(inter_segment_gap);
+    }
+    segments
+}
+
+fn visible_dashboard_rows(row_heights: &[u16], start_row: usize, area_height: u16) -> usize {
+    if row_heights.is_empty() {
+        return 1;
+    }
+    let mut visible = 0_usize;
+    let mut used = 0_u16;
+    for height in row_heights.iter().skip(start_row) {
+        let height = (*height).max(1);
+        if visible > 0 && used.saturating_add(height) > area_height {
+            break;
+        }
+        visible = visible.saturating_add(1);
+        used = used.saturating_add(height);
+        if used >= area_height {
+            break;
+        }
+    }
+    visible.max(1)
+}
+
+fn dashboard_row_y_offsets(row_heights: &[u16]) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(row_heights.len().saturating_add(1));
+    offsets.push(0);
+    let mut current = 0_usize;
+    for height in row_heights {
+        current = current.saturating_add(usize::from(*height));
+        offsets.push(current);
+    }
+    offsets
+}
+
+fn dashboard_action_segment(action: DashboardCardAction, mode: IconMode) -> String {
+    format!(
+        " {} {} ",
+        dashboard_action_icon(action, mode),
+        dashboard_action_label(action)
+    )
+}
+
+fn dashboard_card_border_style_for_queue_presentation(
+    presentation: TaskDeliveryQueuePresentation,
+    run: Option<&RecentTask>,
+    is_selected: bool,
+    running: bool,
+    blink_on: bool,
+    palette: ThemePalette,
+) -> Style {
+    match presentation {
+        TaskDeliveryQueuePresentation::GitQueued => {
+            let baseline = dashboard_card_border_style(run, is_selected, running, false, palette);
+            if run.is_some_and(|run| {
+                run.metadata.status == TaskStatus::Blocked || dashboard_task_has_retry_warning(run)
+            }) {
+                baseline
+            } else if blink_on {
+                palette.focus_border_style()
+            } else {
+                baseline
+            }
+        }
+        TaskDeliveryQueuePresentation::Applying => Style::default().fg(palette.warning),
+        TaskDeliveryQueuePresentation::QueueBlocked => Style::default().fg(palette.error),
+    }
+}
+
+fn dashboard_session_card_border_style(
+    card: &DashboardCard,
+    is_selected: bool,
+    blink_on: bool,
+    palette: ThemePalette,
+) -> Style {
+    if is_selected {
+        return palette.focus_border_style();
+    }
+    if card.running {
+        return if blink_on {
+            palette.focus_border_style()
+        } else {
+            palette.border_style()
+        };
+    }
+    if card.done {
+        return Style::default().fg(palette.success);
+    }
+    if matches!(card.selection, TaskCardSelection::Session(_)) {
+        return Style::default().fg(palette.error);
+    }
+    palette.border_style()
+}
+
+pub(in crate::tui) fn dashboard_card_border_style(
+    run: Option<&RecentTask>,
+    is_selected: bool,
+    running: bool,
+    blink_on: bool,
+    palette: ThemePalette,
+) -> Style {
+    if run.is_some_and(|run| run.metadata.status == TaskStatus::Blocked) {
+        return Style::default().fg(palette.error);
+    }
+    if running {
+        return if blink_on {
+            palette.focus_border_style()
+        } else {
+            palette.border_style()
+        };
+    }
+    if run.is_some_and(dashboard_task_has_retry_warning) {
+        return Style::default().fg(palette.warning);
+    }
+    if run.is_some_and(|run| matches!(run.metadata.status, TaskStatus::Completed)) {
+        return Style::default().fg(palette.success);
+    }
+    if is_selected {
+        palette.focus_border_style()
+    } else {
+        palette.border_style()
+    }
+}
+
+fn dashboard_task_has_retry_warning(run: &RecentTask) -> bool {
+    run.metadata
+        .steps
+        .iter()
+        .any(|step| step.status == crate::artifacts::StepStatus::Completed && step.attempts > 1)
+}
+
+fn dashboard_task_has_retried_step(run: &RecentTask) -> bool {
+    run.metadata.steps.iter().any(|step| step.attempts > 1)
+}
+
+fn dashboard_task_done(status: TaskStatus) -> bool {
+    matches!(status, TaskStatus::Completed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DashboardTaskSortKey {
+    first_step_started_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
+    created_at: OffsetDateTime,
+    tie_breaker: DashboardTaskSortTieBreaker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DashboardTaskSortTieBreaker {
+    Active(TaskKey),
+    Recent(Uuid),
+    Session(Uuid),
+}
+
+fn dashboard_first_step_sort_key(metadata: &TaskMetadata) -> OffsetDateTime {
+    metadata
+        .steps
+        .first()
+        .and_then(|step| step.started_at)
+        .unwrap_or(metadata.created_at)
+}
+
+fn dashboard_metadata_sort_key(
+    metadata: &TaskMetadata,
+    tie_breaker: DashboardTaskSortTieBreaker,
+) -> DashboardTaskSortKey {
+    DashboardTaskSortKey {
+        first_step_started_at: dashboard_first_step_sort_key(metadata),
+        updated_at: metadata.updated_at,
+        created_at: metadata.created_at,
+        tie_breaker,
+    }
+}
+
+fn dashboard_parent_card_sort_key(
+    parent: &RecentTask,
+    basis_run: &RecentTask,
+) -> DashboardTaskSortKey {
+    dashboard_metadata_sort_key(
+        &basis_run.metadata,
+        DashboardTaskSortTieBreaker::Recent(parent.metadata.id),
+    )
+}
+
+fn dashboard_active_task_sort_key(
+    task_key: TaskKey,
+    run: Option<&RecentTask>,
+) -> DashboardTaskSortKey {
+    run.map_or(
+        DashboardTaskSortKey {
+            first_step_started_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            tie_breaker: DashboardTaskSortTieBreaker::Active(task_key),
+        },
+        |run| {
+            dashboard_metadata_sort_key(
+                &run.metadata,
+                DashboardTaskSortTieBreaker::Active(task_key),
+            )
+        },
+    )
+}
+
+fn dashboard_interactive_session_sort_key(
+    record: &InteractiveSessionRecord,
+) -> DashboardTaskSortKey {
+    DashboardTaskSortKey {
+        first_step_started_at: record.started_at,
+        updated_at: record.updated_at,
+        created_at: record.created_at,
+        tie_breaker: DashboardTaskSortTieBreaker::Session(record.id),
+    }
+}
+
+fn sort_dashboard_cards(cards: &mut [(DashboardTaskSortKey, DashboardCard)]) {
+    cards.sort_by(|(left_key, left_card), (right_key, right_card)| {
+        left_card
+            .section
+            .cmp(&right_card.section)
+            .then_with(|| match left_card.section {
+                DashboardCardSection::Queued => dashboard_queued_sort_key(*left_key, left_card)
+                    .cmp(&dashboard_queued_sort_key(*right_key, right_card)),
+                DashboardCardSection::Active | DashboardCardSection::Done => {
+                    right_key.cmp(left_key)
+                }
+            })
+    });
+}
+
+fn dashboard_queued_sort_key(
+    key: DashboardTaskSortKey,
+    card: &DashboardCard,
+) -> (bool, OffsetDateTime, DashboardTaskSortTieBreaker) {
+    (card.queued_active_fallback, key.created_at, key.tie_breaker)
+}
+
+fn dashboard_card_section(
+    done: bool,
+    status: Option<TaskStatus>,
+    queued_active_fallback: bool,
+) -> DashboardCardSection {
+    if status.is_some_and(dashboard_task_queued) || queued_active_fallback {
+        DashboardCardSection::Queued
+    } else if done {
+        DashboardCardSection::Done
+    } else {
+        DashboardCardSection::Active
+    }
+}
+
+fn dashboard_active_card_section(phase: ActiveTaskPhase) -> DashboardCardSection {
+    match phase {
+        ActiveTaskPhase::Queued => DashboardCardSection::Queued,
+        ActiveTaskPhase::Running => DashboardCardSection::Active,
+    }
+}
+
+fn dashboard_task_queued(status: TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Queued | TaskStatus::WaitingForDependencies
+    )
+}
+
+fn dashboard_section_headings_before_cards(
+    cards: &[DashboardCard],
+    group_sections: bool,
+) -> Vec<Option<DashboardCardSection>> {
+    let mut headings = vec![None; cards.len()];
+    if !group_sections {
+        return headings;
+    }
+    let has_queued = cards
+        .iter()
+        .any(|card| card.section == DashboardCardSection::Queued);
+    let has_active = cards
+        .iter()
+        .any(|card| card.section == DashboardCardSection::Active);
+    let has_done = cards.iter().any(|card| card.done);
+    if has_queued
+        && let Some(index) = cards
+            .iter()
+            .position(|card| card.section == DashboardCardSection::Queued)
+    {
+        headings[index] = Some(DashboardCardSection::Queued);
+    }
+    if has_active
+        && let Some(index) = cards
+            .iter()
+            .position(|card| card.section == DashboardCardSection::Active)
+    {
+        headings[index] = Some(DashboardCardSection::Active);
+    }
+    if has_done && let Some(index) = cards.iter().position(|card| card.done) {
+        headings[index] = Some(DashboardCardSection::Done);
+    }
+    headings
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DashboardCostSummary {
+    total_usd: f64,
+    priceable_count: usize,
+    has_unpriceable_attempt: bool,
+}
+
+impl DashboardCostSummary {
+    fn from_projection(projection: &DashboardCostProjection) -> Self {
+        Self {
+            total_usd: projection.known_usd,
+            priceable_count: projection.priceable_attempts,
+            has_unpriceable_attempt: projection.unpriceable_attempts > 0,
+        }
+    }
+
+    fn add_priceable(&mut self, usd: f64) {
+        self.total_usd += usd;
+        self.priceable_count = self.priceable_count.saturating_add(1);
+    }
+
+    fn add_unpriceable_attempt(&mut self) {
+        self.has_unpriceable_attempt = true;
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.total_usd += other.total_usd;
+        self.priceable_count = self.priceable_count.saturating_add(other.priceable_count);
+        self.has_unpriceable_attempt |= other.has_unpriceable_attempt;
+    }
+
+    fn text(self) -> String {
+        if self.priceable_count == 0 {
+            return "$--".to_owned();
+        }
+        let mut text = format_usd_estimate(self.total_usd);
+        if self.has_unpriceable_attempt {
+            text.push('+');
+        }
+        text
+    }
+}
+
+fn dashboard_pending_aggregate_metadata() -> DashboardAggregateMetadata {
+    dashboard_aggregate_metadata("0s".to_owned(), "$--".to_owned(), None, 0)
+}
+
+fn dashboard_aggregate_metadata(
+    elapsed: String,
+    cost: String,
+    idle: Option<DashboardAggregateMetadataPart>,
+    compactions: u64,
+) -> DashboardAggregateMetadata {
+    let mut parts = vec![
+        DashboardAggregateMetadataPart::muted(elapsed),
+        DashboardAggregateMetadataPart::muted(cost),
+    ];
+    if let Some(idle) = idle {
+        parts.push(idle);
+    }
+    if compactions > 0 {
+        parts.push(DashboardAggregateMetadataPart::muted(format!(
+            "ctx {compactions}"
+        )));
+    }
+    DashboardAggregateMetadata::from_parts(parts)
+}
+
+#[cfg(test)]
+fn dashboard_aggregate_metadata_text(
+    elapsed: String,
+    cost: String,
+    idle: Option<String>,
+    compactions: u64,
+) -> String {
+    dashboard_aggregate_metadata(
+        elapsed,
+        cost,
+        idle.map(DashboardAggregateMetadataPart::muted),
+        compactions,
+    )
+    .text()
+}
+
+fn dashboard_active_task_idle_metadata(
+    active: &ActiveTask,
+    run: &RecentTask,
+    now: OffsetDateTime,
+) -> Option<DashboardAggregateMetadataPart> {
+    if !matches!(
+        run.metadata.status,
+        TaskStatus::Running | TaskStatus::WaitingForDependencies | TaskStatus::WaitingForUser
+    ) {
+        return None;
+    }
+    let last_activity_at = active.last_activity_at?;
+    let elapsed = if now <= last_activity_at {
+        0
+    } else {
+        u64::try_from((now - last_activity_at).whole_seconds()).unwrap_or(u64::MAX)
+    };
+    if elapsed <= DASHBOARD_ACTIVE_TASK_IDLE_VISIBLE_AFTER_SECS {
+        return None;
+    }
+    Some(DashboardAggregateMetadataPart::with_tone(
+        format!("idle {}", compact_duration(elapsed)),
+        dashboard_idle_metadata_tone(elapsed),
+    ))
+}
+
+fn dashboard_idle_metadata_tone(elapsed_secs: u64) -> DashboardAggregateMetadataTone {
+    if elapsed_secs >= DASHBOARD_ACTIVE_TASK_IDLE_ERROR_SECS {
+        DashboardAggregateMetadataTone::Error
+    } else if elapsed_secs >= DASHBOARD_ACTIVE_TASK_IDLE_WARNING_SECS {
+        DashboardAggregateMetadataTone::Warning
+    } else {
+        DashboardAggregateMetadataTone::Muted
+    }
+}
+
+fn dashboard_task_elapsed_text(run: &RecentTask, now: OffsetDateTime) -> String {
+    let Some(started_at) = run
+        .metadata
+        .steps
+        .iter()
+        .filter_map(|step| step.started_at)
+        .min()
+    else {
+        return compact_duration(0);
+    };
+    let end = if dashboard_task_uses_live_elapsed(run.metadata.status) {
+        now
+    } else {
+        run.metadata
+            .steps
+            .iter()
+            .filter_map(|step| step.completed_at)
+            .max()
+            .unwrap_or(run.metadata.updated_at)
+    };
+    if end <= started_at {
+        return compact_duration(0);
+    }
+    compact_duration(u64::try_from((end - started_at).whole_seconds()).unwrap_or(u64::MAX))
+}
+
+fn interactive_session_elapsed_text(
+    record: &InteractiveSessionRecord,
+    now: OffsetDateTime,
+) -> String {
+    compact_duration(interactive_session_turn_elapsed_seconds(record, now))
+}
+
+fn interactive_session_turn_elapsed_seconds(
+    record: &InteractiveSessionRecord,
+    now: OffsetDateTime,
+) -> u64 {
+    record.turns.iter().fold(0_u64, |total, turn| {
+        total.saturating_add(interactive_session_turn_elapsed_seconds_for(
+            record, turn, now,
+        ))
+    })
+}
+
+fn interactive_session_turn_elapsed_seconds_for(
+    record: &InteractiveSessionRecord,
+    turn: &InteractiveSessionTurnRecord,
+    now: OffsetDateTime,
+) -> u64 {
+    let Some(started_at) = turn.started_at else {
+        return 0;
+    };
+    let end = if turn.status.is_running() {
+        now
+    } else {
+        turn.completed_at
+            .or(record.completed_at)
+            .unwrap_or(record.updated_at)
+    };
+    if end <= started_at {
+        return 0;
+    }
+    u64::try_from((end - started_at).whole_seconds()).unwrap_or(u64::MAX)
+}
+
+fn interactive_session_cost_summary(record: &InteractiveSessionRecord) -> DashboardCostSummary {
+    let mut summary = DashboardCostSummary::default();
+    for turn in &record.turns {
+        if turn.status.is_pending() {
+            continue;
+        }
+        if record.harness != InteractiveHarness::Codex {
+            summary.add_unpriceable_attempt();
+            continue;
+        }
+        match estimate_codex_requested_model_usage_cost_usd(
+            turn.requested_model.as_deref(),
+            turn.usage,
+        ) {
+            Some(usd) => summary.add_priceable(usd),
+            None => summary.add_unpriceable_attempt(),
+        }
+    }
+    summary
+}
+
+fn interactive_session_step_summaries(
+    record: &InteractiveSessionRecord,
+    now: OffsetDateTime,
+) -> Vec<DashboardStepSummary> {
+    if record.turns.is_empty() {
+        return vec![DashboardStepSummary {
+            label: record.harness.label().to_owned(),
+            timer: None,
+            cost: Some("$--".to_owned()),
+            synthetic_state: Some(interactive_session_step_state(record.status)),
+        }];
+    }
+    record
+        .turns
+        .iter()
+        .enumerate()
+        .map(|(position, turn)| {
+            let started = turn.started_at.is_some();
+            DashboardStepSummary {
+                label: if position == 0 {
+                    record.harness.label().to_owned()
+                } else {
+                    format!("turn {}", turn.index)
+                },
+                timer: started.then(|| {
+                    compact_duration(interactive_session_turn_elapsed_seconds_for(
+                        record, turn, now,
+                    ))
+                }),
+                cost: started.then(|| interactive_session_turn_cost_text(record, turn)),
+                synthetic_state: Some(interactive_session_turn_step_state(turn.status)),
+            }
+        })
+        .collect()
+}
+
+fn interactive_session_turn_cost_text(
+    record: &InteractiveSessionRecord,
+    turn: &InteractiveSessionTurnRecord,
+) -> String {
+    if record.harness != InteractiveHarness::Codex {
+        return "$--".to_owned();
+    }
+    estimate_codex_requested_model_usage_cost_usd(turn.requested_model.as_deref(), turn.usage)
+        .map(format_usd_estimate)
+        .unwrap_or_else(|| "$--".to_owned())
+}
+
+fn interactive_session_status_color(
+    status: InteractiveSessionStatus,
+    palette: ThemePalette,
+) -> Color {
+    match status {
+        InteractiveSessionStatus::Running => palette.accent,
+        InteractiveSessionStatus::Completed => palette.success,
+        InteractiveSessionStatus::Failed | InteractiveSessionStatus::Killed => palette.error,
+    }
+}
+
+fn interactive_session_step_state(status: InteractiveSessionStatus) -> DashboardSyntheticStepState {
+    match status {
+        InteractiveSessionStatus::Running => DashboardSyntheticStepState {
+            task_status: TaskStatus::Running,
+            step_status: crate::artifacts::StepStatus::Running,
+            attempts: 1,
+        },
+        InteractiveSessionStatus::Completed => DashboardSyntheticStepState {
+            task_status: TaskStatus::Completed,
+            step_status: crate::artifacts::StepStatus::Completed,
+            attempts: 1,
+        },
+        InteractiveSessionStatus::Failed | InteractiveSessionStatus::Killed => {
+            DashboardSyntheticStepState {
+                task_status: TaskStatus::Failed,
+                step_status: crate::artifacts::StepStatus::Failed,
+                attempts: 1,
+            }
+        }
+    }
+}
+
+fn interactive_session_turn_step_state(
+    status: InteractiveSessionTurnStatus,
+) -> DashboardSyntheticStepState {
+    match status {
+        InteractiveSessionTurnStatus::Pending => DashboardSyntheticStepState {
+            task_status: TaskStatus::Queued,
+            step_status: crate::artifacts::StepStatus::Pending,
+            attempts: 0,
+        },
+        InteractiveSessionTurnStatus::Running => DashboardSyntheticStepState {
+            task_status: TaskStatus::Running,
+            step_status: crate::artifacts::StepStatus::Running,
+            attempts: 1,
+        },
+        InteractiveSessionTurnStatus::Completed => DashboardSyntheticStepState {
+            task_status: TaskStatus::Completed,
+            step_status: crate::artifacts::StepStatus::Completed,
+            attempts: 1,
+        },
+        InteractiveSessionTurnStatus::Failed | InteractiveSessionTurnStatus::Killed => {
+            DashboardSyntheticStepState {
+                task_status: TaskStatus::Failed,
+                step_status: crate::artifacts::StepStatus::Failed,
+                attempts: 1,
+            }
+        }
+    }
+}
+
+fn dashboard_task_uses_live_elapsed(status: TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Running | TaskStatus::WaitingForDependencies | TaskStatus::WaitingForUser
+    )
+}
+
+fn dashboard_task_cost_summary(run: &RecentTask) -> DashboardCostSummary {
+    let mut summary = DashboardCostSummary::default();
+    for step in &run.metadata.steps {
+        if dashboard_step_has_attempted_harness(step) {
+            match estimate_step_cost_usd(step) {
+                Some(usd) => summary.add_priceable(usd),
+                None => summary.add_unpriceable_attempt(),
+            }
+        }
+    }
+    summary
+}
+
+fn dashboard_step_has_attempted_harness(step: &crate::artifacts::StepTaskMetadata) -> bool {
+    (step.attempts > 0 && step.harness.is_some()) || step.latest_harness_invocation.is_some()
+}
+
+fn dashboard_task_context_window_compactions(run: &RecentTask) -> u64 {
+    run.metadata.steps.iter().fold(0_u64, |total, step| {
+        total.saturating_add(step.usage.context_window_compactions)
+    })
+}
+
+fn move_dashboard_card_index(current: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if delta >= 0 {
+        current.saturating_add(delta as usize).min(len - 1)
+    } else {
+        current.saturating_sub(delta.unsigned_abs())
+    }
+}
+
+pub(super) fn compact_name_part(text: &str, max_chars: usize) -> String {
+    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let compact = if compact.is_empty() {
+        "untitled".to_owned()
+    } else {
+        compact
+    };
+    if display_width(&compact) <= max_chars {
+        return compact;
+    }
+    truncate_display_width(&compact, max_chars)
+}
+
+fn dashboard_step_summaries_for_task_with_projection(
+    run: &RecentTask,
+    projection: Option<&DashboardTaskProjection>,
+) -> Vec<DashboardStepSummary> {
+    let now = OffsetDateTime::now_utc();
+    let missing_completed_at = if run.metadata.status == TaskStatus::Running {
+        now
+    } else {
+        run.metadata.updated_at
+    };
+    dashboard_step_ids(run)
+        .into_iter()
+        .map(|id| {
+            run.metadata.step(&id).map_or_else(
+                || DashboardStepSummary {
+                    label: compact_name_part(&id, STEP_LABEL_CAP),
+                    timer: None,
+                    cost: None,
+                    synthetic_state: None,
+                },
+                |step| DashboardStepSummary {
+                    label: compact_name_part(&step.id, STEP_LABEL_CAP),
+                    timer: dashboard_step_timer(step, missing_completed_at),
+                    cost: projection
+                        .and_then(|projection| projection.steps.get(&step.id))
+                        .filter(|step| step.cost.priceable_attempts > 0)
+                        .map(|step| DashboardCostSummary::from_projection(&step.cost).text())
+                        .or_else(|| estimate_step_cost_text(step)),
+                    synthetic_state: None,
+                },
+            )
+        })
+        .collect()
+}
+
+fn dashboard_subtask_badge(parent: &RecentTask, display_run: &RecentTask) -> Option<String> {
+    if !matches!(parent.metadata.kind, TaskKind::SubtaskGroup { .. }) {
+        return None;
+    }
+    let subtasks = parent.metadata.subtasks.as_ref()?;
+    let total = subtasks.children.len();
+    if total == 0 {
+        return None;
+    }
+    let index = subtasks
+        .children
+        .iter()
+        .find(|child| child.task_id == display_run.metadata.id)
+        .map(|child| child.index)
+        .unwrap_or(1)
+        .clamp(1, total);
+    Some(format!("{index}/{total}"))
+}
+
+fn dashboard_step_timer(
+    step: &crate::artifacts::StepTaskMetadata,
+    now: OffsetDateTime,
+) -> Option<String> {
+    if step.started_at.is_none() && step.accumulated_elapsed_ms == 0 {
+        return None;
+    }
+    let seconds = step.total_elapsed_ms(now) / 1_000;
+    Some(compact_duration(seconds))
+}
+
+fn compact_duration(seconds: u64) -> String {
+    if seconds < 60 {
+        return format!("{seconds}s");
+    }
+    let minutes = seconds / 60;
+    if minutes < 60 {
+        return format!("{}m{:02}s", minutes, seconds % 60);
+    }
+    format!("{}h{:02}m", minutes / 60, minutes % 60)
+}
+
+fn dashboard_active_card_running(run: Option<&RecentTask>) -> bool {
+    run.is_none_or(|run| run.metadata.status == TaskStatus::Running)
+}
+
+#[cfg(test)]
+pub(in crate::tui) fn task_resume_action_available(run: &RecentTask) -> bool {
+    task_non_blocked_resume_action_available(run)
+        || dashboard_blocked_task_resume_action_available(run)
+}
+
+pub(in crate::tui) fn task_non_blocked_resume_action_available(run: &RecentTask) -> bool {
+    run.metadata.status.is_resumable()
+}
+
+#[cfg(test)]
+pub(in crate::tui) fn dashboard_task_card_resume_action_available(run: &RecentTask) -> bool {
+    task_non_blocked_resume_action_available(run)
+        || dashboard_blocked_task_resume_action_available(run)
+}
+
+pub(in crate::tui) fn archived_task_card_resume_action_available(run: &RecentTask) -> bool {
+    task_non_blocked_resume_action_available(run)
+}
+
+#[cfg(test)]
+pub(in crate::tui) fn dashboard_blocked_task_resume_action_available(run: &RecentTask) -> bool {
+    actionable_blocked_task_recovery_for_run(run).is_some()
+}
+
+#[cfg(test)]
+pub(in crate::tui) fn actionable_blocked_task_recovery_for_run(
+    run: &RecentTask,
+) -> Option<ActionableBlockedTaskRecovery> {
+    if run.metadata.status != TaskStatus::Blocked {
+        return None;
+    }
+    let base = task_base_from_task_dir(&run.task_dir, run.metadata.id).ok()?;
+    let store = ArtifactStore::open(&base, run.metadata.id).ok()?;
+    actionable_blocked_task_recovery(&store, &run.metadata)
+}
+
+fn dashboard_action_icon(action: DashboardCardAction, mode: IconMode) -> &'static str {
+    match mode {
+        IconMode::Ascii => match action {
+            DashboardCardAction::Favorite(false) => "f",
+            DashboardCardAction::Favorite(true) => "*",
+            DashboardCardAction::Abort => "a",
+            DashboardCardAction::Resume => "r",
+            DashboardCardAction::Apply => "p",
+            DashboardCardAction::Queue => "o",
+            DashboardCardAction::Cleanup => "c",
+        },
+        IconMode::Unicode => match action {
+            DashboardCardAction::Favorite(false) => "☆",
+            DashboardCardAction::Favorite(true) => "★",
+            DashboardCardAction::Abort => "✕",
+            DashboardCardAction::Resume => "↻",
+            DashboardCardAction::Apply => "✓",
+            DashboardCardAction::Queue => "▤",
+            DashboardCardAction::Cleanup => "🗑︎",
+        },
+        IconMode::Nerd => match action {
+            DashboardCardAction::Favorite(false) => "",
+            DashboardCardAction::Favorite(true) => "",
+            DashboardCardAction::Abort => "󰜺",
+            DashboardCardAction::Resume => "",
+            DashboardCardAction::Apply => "",
+            DashboardCardAction::Queue => "",
+            DashboardCardAction::Cleanup => "󰃢",
+        },
+    }
+}
+
+fn dashboard_action_label(action: DashboardCardAction) -> &'static str {
+    match action {
+        DashboardCardAction::Favorite(_) => "fav",
+        DashboardCardAction::Abort => "abort",
+        DashboardCardAction::Resume => "resume",
+        DashboardCardAction::Apply => "apply",
+        DashboardCardAction::Queue => "queue",
+        DashboardCardAction::Cleanup => "clean",
+    }
+}
+
+fn dashboard_action_style(action: DashboardCardAction, palette: ThemePalette) -> Style {
+    let bg = match action {
+        DashboardCardAction::Abort | DashboardCardAction::Cleanup => palette.error,
+        DashboardCardAction::Apply | DashboardCardAction::Resume => palette.success,
+        DashboardCardAction::Favorite(_) | DashboardCardAction::Queue => palette.warning,
+    };
+    Style::default()
+        .fg(palette.text)
+        .bg(bg)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn dashboard_step_token_rows(
+    run: &RecentTask,
+    steps: &[DashboardStepSummary],
+    width: u16,
+    icon_mode: IconMode,
+    palette: ThemePalette,
+) -> Vec<Vec<DashboardStepToken>> {
+    let arrow = if icon_mode == IconMode::Ascii {
+        " -> "
+    } else {
+        " → "
+    };
+    let tokens = dashboard_step_tokens(run, steps, icon_mode, palette);
+    let horizontal_width = dashboard_step_tokens_width(&tokens, arrow, icon_mode, false);
+    if horizontal_width <= usize::from(width) {
+        vec![tokens]
+    } else {
+        dashboard_wrapped_step_rows(&tokens, width, icon_mode, palette.muted_style())
+    }
+}
+
+fn dashboard_synthetic_step_token_rows(
+    state: DashboardSyntheticStepState,
+    steps: &[DashboardStepSummary],
+    width: u16,
+    icon_mode: IconMode,
+    palette: ThemePalette,
+) -> Vec<Vec<DashboardStepToken>> {
+    let arrow = if icon_mode == IconMode::Ascii {
+        " -> "
+    } else {
+        " → "
+    };
+    let tokens = dashboard_synthetic_step_tokens(state, steps, icon_mode, palette);
+    let horizontal_width = dashboard_step_tokens_width(&tokens, arrow, icon_mode, false);
+    if horizontal_width <= usize::from(width) {
+        vec![tokens]
+    } else {
+        dashboard_first_plus_latest_step_rows(&tokens, width, icon_mode, palette.muted_style())
+    }
+}
+
+fn dashboard_synthetic_step_tokens(
+    state: DashboardSyntheticStepState,
+    steps: &[DashboardStepSummary],
+    icon_mode: IconMode,
+    palette: ThemePalette,
+) -> Vec<DashboardStepToken> {
+    steps
+        .iter()
+        .enumerate()
+        .map(|(index, summary)| {
+            let state = summary.synthetic_state.unwrap_or(state);
+            DashboardStepToken {
+                step_index: index,
+                symbol: dashboard_step_icon(
+                    state.task_status,
+                    state.step_status,
+                    state.attempts,
+                    icon_mode,
+                )
+                .to_owned(),
+                label: summary.label.clone(),
+                timer: summary.timer.clone(),
+                cost: summary.cost.clone(),
+                style: dashboard_step_style(
+                    state.task_status,
+                    state.step_status,
+                    state.attempts,
+                    palette,
+                ),
+            }
+        })
+        .collect()
+}
+
+fn dashboard_step_tokens(
+    run: &RecentTask,
+    steps: &[DashboardStepSummary],
+    icon_mode: IconMode,
+    palette: ThemePalette,
+) -> Vec<DashboardStepToken> {
+    dashboard_step_ids(run)
+        .iter()
+        .enumerate()
+        .map(|(index, id)| {
+            let status = run
+                .metadata
+                .step(id)
+                .map(|step| (step.status, step.attempts))
+                .unwrap_or((crate::artifacts::StepStatus::Pending, 0));
+            let summary = steps
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| DashboardStepSummary {
+                    label: compact_name_part(id, STEP_LABEL_CAP),
+                    timer: None,
+                    cost: None,
+                    synthetic_state: None,
+                });
+            DashboardStepToken {
+                step_index: index,
+                symbol: dashboard_step_icon(run.metadata.status, status.0, status.1, icon_mode)
+                    .to_owned(),
+                label: summary.label,
+                timer: summary.timer,
+                cost: summary.cost,
+                style: dashboard_step_style(run.metadata.status, status.0, status.1, palette),
+            }
+        })
+        .collect()
+}
+
+fn dashboard_step_ids(run: &RecentTask) -> Vec<String> {
+    if let Some(graph) = &run.metadata.graph {
+        return graph.topological_order();
+    }
+    run.metadata
+        .steps
+        .iter()
+        .map(|step| step.id.clone())
+        .collect()
+}
+
+fn dashboard_step_line(
+    tokens: &[DashboardStepToken],
+    arrow: &str,
+    icon_mode: IconMode,
+    palette: ThemePalette,
+    continuation: bool,
+) -> Line<'static> {
+    let mut spans = vec![Span::raw(dashboard_card_padding())];
+    if continuation {
+        spans.push(Span::styled(
+            if icon_mode == IconMode::Ascii {
+                "v "
+            } else {
+                "↓ "
+            },
+            palette.muted_style(),
+        ));
+    }
+    for (index, token) in tokens.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled(arrow.to_owned(), palette.muted_style()));
+        }
+        spans.push(Span::styled(token.symbol.clone(), token.style));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            pad_display_width(&token.label, dashboard_step_token_label_width(token)),
+            token.style,
+        ));
+    }
+    Line::from(spans)
+}
+
+fn dashboard_step_timer_line(
+    tokens: &[DashboardStepToken],
+    arrow: &str,
+    icon_mode: IconMode,
+    palette: ThemePalette,
+    continuation: bool,
+) -> Line<'static> {
+    dashboard_step_detail_line(tokens, arrow, icon_mode, palette, continuation, |token| {
+        token.timer.as_deref()
+    })
+}
+
+fn dashboard_step_cost_line(
+    tokens: &[DashboardStepToken],
+    arrow: &str,
+    icon_mode: IconMode,
+    palette: ThemePalette,
+    continuation: bool,
+) -> Line<'static> {
+    dashboard_step_detail_line(tokens, arrow, icon_mode, palette, continuation, |token| {
+        token.cost.as_deref()
+    })
+}
+
+fn dashboard_step_detail_line(
+    tokens: &[DashboardStepToken],
+    arrow: &str,
+    icon_mode: IconMode,
+    palette: ThemePalette,
+    continuation: bool,
+    detail: fn(&DashboardStepToken) -> Option<&str>,
+) -> Line<'static> {
+    let mut spans = vec![Span::raw(dashboard_card_padding())];
+    if continuation {
+        spans.push(Span::raw(" ".repeat(display_width(
+            if icon_mode == IconMode::Ascii {
+                "v "
+            } else {
+                "↓ "
+            },
+        ))));
+    }
+    for (index, token) in tokens.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw(" ".repeat(display_width(arrow))));
+        }
+        spans.push(Span::raw(" ".repeat(display_width(&token.symbol))));
+        spans.push(Span::raw(" "));
+        let width = dashboard_step_token_label_width(token);
+        let text = detail(token).unwrap_or("");
+        spans.push(Span::styled(
+            pad_display_width(text, width),
+            palette.muted_style(),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn dashboard_step_row_pair_lines(
+    rows: &[Vec<DashboardStepToken>],
+    arrow: &str,
+    icon_mode: IconMode,
+    palette: ThemePalette,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for (index, row) in rows.iter().take(2).enumerate() {
+        let continuation = index > 0;
+        lines.push(dashboard_step_line(
+            row,
+            arrow,
+            icon_mode,
+            palette,
+            continuation,
+        ));
+        if row.iter().any(|token| token.timer.is_some()) {
+            lines.push(dashboard_step_timer_line(
+                row,
+                arrow,
+                icon_mode,
+                palette,
+                continuation,
+            ));
+        }
+        if row.iter().any(|token| token.cost.is_some()) {
+            lines.push(dashboard_step_cost_line(
+                row,
+                arrow,
+                icon_mode,
+                palette,
+                continuation,
+            ));
+        }
+    }
+    lines
+}
+
+fn dashboard_step_summary_line_count(
+    steps: &[DashboardStepSummary],
+    width: u16,
+    icon_mode: IconMode,
+) -> usize {
+    if steps.is_empty() {
+        return 1;
+    }
+    let tokens = steps
+        .iter()
+        .enumerate()
+        .map(|(index, step)| DashboardStepToken {
+            step_index: index,
+            symbol: pending_step_icon(icon_mode).to_owned(),
+            label: step.label.clone(),
+            timer: step.timer.clone(),
+            cost: step.cost.clone(),
+            style: Style::default(),
+        })
+        .collect::<Vec<_>>();
+    let arrow = if icon_mode == IconMode::Ascii {
+        " -> "
+    } else {
+        " → "
+    };
+    let rows = if dashboard_step_tokens_width(&tokens, arrow, icon_mode, false)
+        <= usize::from(width.max(1))
+    {
+        vec![tokens]
+    } else {
+        dashboard_wrapped_step_rows(&tokens, width.max(1), icon_mode, Style::default())
+    };
+    rows.iter()
+        .take(2)
+        .map(|row| {
+            1 + usize::from(row.iter().any(|token| token.timer.is_some()))
+                + usize::from(row.iter().any(|token| token.cost.is_some()))
+        })
+        .sum::<usize>()
+        .clamp(1, DASHBOARD_CARD_MAX_STEP_LINES)
+}
+
+fn dashboard_wrapped_step_rows(
+    tokens: &[DashboardStepToken],
+    width: u16,
+    icon_mode: IconMode,
+    truncated_style: Style,
+) -> Vec<Vec<DashboardStepToken>> {
+    let arrow = if icon_mode == IconMode::Ascii {
+        " -> "
+    } else {
+        " → "
+    };
+    let mut first = Vec::new();
+    let mut used = usize::from(DASHBOARD_CARD_HORIZONTAL_PADDING);
+    for token in tokens {
+        let prefix_width = if first.is_empty() {
+            0
+        } else {
+            display_width(arrow)
+        };
+        let token_width = prefix_width
+            + display_width(&token.symbol)
+            + 1
+            + dashboard_step_token_label_width(token);
+        if !first.is_empty() && used.saturating_add(token_width) > usize::from(width) {
+            break;
+        }
+        used = used.saturating_add(token_width);
+        first.push(token.clone());
+    }
+    if first.is_empty() {
+        first.push(tokens[0].clone());
+    }
+    let mut remaining = tokens[first.len()..].to_vec();
+    let mut truncated = false;
+    while !remaining.is_empty()
+        && dashboard_step_tokens_width(&remaining, arrow, icon_mode, true) > usize::from(width)
+    {
+        remaining.pop();
+        truncated = true;
+    }
+    let mut rows = vec![first];
+    if !remaining.is_empty() {
+        if truncated {
+            remaining.push(DashboardStepToken {
+                step_index: usize::MAX,
+                symbol: pending_step_icon(icon_mode).to_owned(),
+                label: "...".to_owned(),
+                timer: None,
+                cost: None,
+                style: truncated_style,
+            });
+        }
+        rows.push(remaining);
+    }
+    rows
+}
+
+fn dashboard_first_plus_latest_step_rows(
+    tokens: &[DashboardStepToken],
+    width: u16,
+    icon_mode: IconMode,
+    truncated_style: Style,
+) -> Vec<Vec<DashboardStepToken>> {
+    if tokens.len() <= 1 {
+        return vec![tokens.to_vec()];
+    }
+    let arrow = if icon_mode == IconMode::Ascii {
+        " -> "
+    } else {
+        " → "
+    };
+    let ellipsis = DashboardStepToken {
+        step_index: usize::MAX,
+        symbol: String::new(),
+        label: "...".to_owned(),
+        timer: None,
+        cost: None,
+        style: truncated_style,
+    };
+    let mut one_row = vec![tokens[0].clone(), ellipsis.clone()];
+    for start in 1..tokens.len() {
+        let mut candidate = vec![tokens[0].clone(), ellipsis.clone()];
+        candidate.extend(tokens[start..].iter().cloned());
+        if dashboard_step_tokens_width(&candidate, arrow, icon_mode, false) <= usize::from(width) {
+            one_row = candidate;
+            break;
+        }
+    }
+    if dashboard_step_tokens_width(&one_row, arrow, icon_mode, false) <= usize::from(width) {
+        return vec![one_row];
+    }
+
+    let first = vec![tokens[0].clone()];
+    let mut second = vec![ellipsis.clone()];
+    for start in 1..tokens.len() {
+        let mut candidate = vec![ellipsis.clone()];
+        candidate.extend(tokens[start..].iter().cloned());
+        if dashboard_step_tokens_width(&candidate, arrow, icon_mode, true) <= usize::from(width) {
+            second = candidate;
+            break;
+        }
+    }
+    vec![first, second]
+}
+
+fn dashboard_step_tokens_width(
+    tokens: &[DashboardStepToken],
+    arrow: &str,
+    icon_mode: IconMode,
+    continuation: bool,
+) -> usize {
+    let continuation_width = if continuation {
+        display_width(if icon_mode == IconMode::Ascii {
+            "v "
+        } else {
+            "↓ "
+        })
+    } else {
+        0
+    };
+    usize::from(DASHBOARD_CARD_HORIZONTAL_PADDING)
+        + continuation_width
+        + tokens
+            .iter()
+            .enumerate()
+            .map(|(index, token)| {
+                let prefix = if index == 0 { "" } else { arrow };
+                display_width(prefix)
+                    + display_width(&token.symbol)
+                    + 1
+                    + dashboard_step_token_label_width(token)
+            })
+            .sum::<usize>()
+}
+
+fn dashboard_step_token_label_width(token: &DashboardStepToken) -> usize {
+    display_width(&token.label)
+        .max(
+            token
+                .timer
+                .as_deref()
+                .map(display_width)
+                .unwrap_or_default(),
+        )
+        .max(token.cost.as_deref().map(display_width).unwrap_or_default())
+}
+
+fn dashboard_step_icon(
+    task_status: TaskStatus,
+    status: crate::artifacts::StepStatus,
+    attempts: u32,
+    mode: IconMode,
+) -> &'static str {
+    dashboard_step_icon_for_frame(
+        task_status,
+        status,
+        attempts,
+        mode,
+        tui_running_status_frame(),
+    )
+}
+
+fn dashboard_step_icon_for_frame(
+    task_status: TaskStatus,
+    status: crate::artifacts::StepStatus,
+    attempts: u32,
+    mode: IconMode,
+    frame: usize,
+) -> &'static str {
+    match status {
+        crate::artifacts::StepStatus::Completed => tui_success_status_icon(mode),
+        crate::artifacts::StepStatus::Pending if attempts > 0 => retry_step_icon(mode),
+        crate::artifacts::StepStatus::Pending => pending_step_icon(mode),
+        crate::artifacts::StepStatus::Running if task_status == TaskStatus::Running => {
+            tui_running_status_icon(mode, frame)
+        }
+        crate::artifacts::StepStatus::Running => tui_running_status_icon(mode, 0),
+        crate::artifacts::StepStatus::WaitingForUser => "?",
+        crate::artifacts::StepStatus::Failed | crate::artifacts::StepStatus::Blocked => {
+            tui_failure_status_icon(mode)
+        }
+        crate::artifacts::StepStatus::Skipped => "-",
+    }
+}
+
+fn retry_step_icon(mode: IconMode) -> &'static str {
+    match mode {
+        IconMode::Ascii => "R",
+        IconMode::Unicode => "↻",
+        IconMode::Nerd => "",
+    }
+}
+
+fn pending_step_icon(mode: IconMode) -> &'static str {
+    match mode {
+        IconMode::Ascii => ".",
+        IconMode::Unicode | IconMode::Nerd => "○",
+    }
+}
+
+fn dashboard_step_style(
+    task_status: TaskStatus,
+    status: crate::artifacts::StepStatus,
+    attempts: u32,
+    palette: ThemePalette,
+) -> Style {
+    match status {
+        crate::artifacts::StepStatus::Completed if attempts > 1 => {
+            Style::default().fg(palette.warning)
+        }
+        crate::artifacts::StepStatus::Completed => Style::default().fg(palette.success),
+        crate::artifacts::StepStatus::Failed | crate::artifacts::StepStatus::Blocked => {
+            Style::default().fg(palette.error)
+        }
+        crate::artifacts::StepStatus::Pending if attempts > 0 => {
+            Style::default().fg(palette.warning)
+        }
+        crate::artifacts::StepStatus::Pending => Style::default().fg(Color::DarkGray),
+        crate::artifacts::StepStatus::WaitingForUser => Style::default()
+            .fg(palette.warning)
+            .add_modifier(Modifier::BOLD),
+        crate::artifacts::StepStatus::Skipped => Style::default().fg(palette.skipped),
+        crate::artifacts::StepStatus::Running => {
+            if task_status == TaskStatus::Running {
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(palette.warning)
+            }
+        }
+    }
+}
+
+fn running_blink_on() -> bool {
+    let nanos = OffsetDateTime::now_utc()
+        .unix_timestamp_nanos()
+        .unsigned_abs();
+    (nanos / 500_000_000).is_multiple_of(2)
+}
+
+fn dashboard_title_line(
+    title: &str,
+    badge: Option<&str>,
+    line_width: u16,
+    title_style: Style,
+    badge_style: Style,
+    favorite: Option<&DashboardTitleFavoriteRenderPart>,
+) -> Line<'static> {
+    let title = sanitize_plain_text(title);
+    let badge = badge.map(sanitize_plain_text);
+    let Some(badge) = badge else {
+        let title_width = favorite
+            .map(|favorite| {
+                favorite
+                    .x_offset
+                    .saturating_sub(1)
+                    .saturating_sub(usize::from(DASHBOARD_CARD_HORIZONTAL_PADDING))
+            })
+            .unwrap_or_else(|| {
+                usize::from(line_width.saturating_sub(DASHBOARD_CARD_HORIZONTAL_PADDING))
+            });
+        return Line::from(vec![
+            Span::raw(dashboard_card_padding()),
+            Span::styled(
+                truncate_display_width(&dashboard_card_title_display(&title), title_width),
+                title_style,
+            ),
+        ]);
+    };
+    let line_width = usize::from(line_width);
+    let padding = usize::from(DASHBOARD_CARD_HORIZONTAL_PADDING);
+    let badge_width = display_width(&badge);
+    let badge_end = favorite
+        .map(|favorite| favorite.x_offset.saturating_sub(1))
+        .unwrap_or(line_width);
+    let badge_start = badge_end.saturating_sub(badge_width);
+    let title_width = badge_start.saturating_sub(padding).saturating_sub(1);
+    let title = truncate_display_width(&dashboard_card_title_display(&title), title_width);
+    let title_display_width = display_width(&title);
+    let spacer_width = badge_start
+        .saturating_sub(padding)
+        .saturating_sub(title_display_width)
+        .min(
+            line_width
+                .saturating_sub(padding)
+                .saturating_sub(title_display_width),
+        );
+    Line::from(vec![
+        Span::raw(dashboard_card_padding()),
+        Span::styled(title, title_style),
+        Span::raw(" ".repeat(spacer_width)),
+        Span::styled(badge, badge_style),
+    ])
+}
+
+fn dashboard_title_favorite_render_part(
+    actions: &[DashboardCardAction],
+    mode: IconMode,
+    line_width: u16,
+    palette: ThemePalette,
+) -> Option<DashboardTitleFavoriteRenderPart> {
+    let action = actions
+        .iter()
+        .copied()
+        .find(|action| matches!(action, DashboardCardAction::Favorite(_)))?;
+    let icon = dashboard_action_icon(action, mode);
+    let width = display_width(icon);
+    if width == 0 {
+        return None;
+    }
+    Some(DashboardTitleFavoriteRenderPart {
+        icon,
+        style: dashboard_title_favorite_style(action, palette),
+        x_offset: usize::from(line_width).saturating_sub(width),
+        width,
+        action,
+    })
+}
+
+fn dashboard_title_favorite_style(action: DashboardCardAction, palette: ThemePalette) -> Style {
+    match action {
+        DashboardCardAction::Favorite(true) => Style::default()
+            .fg(palette.warning)
+            .add_modifier(Modifier::BOLD),
+        DashboardCardAction::Favorite(false) => Style::default().fg(palette.muted),
+        _ => Style::default(),
+    }
+}
+
+fn render_dashboard_title_favorite(
+    frame: &mut Frame<'_>,
+    card_inner: Rect,
+    favorite: Option<&DashboardTitleFavoriteRenderPart>,
+) {
+    let Some(favorite) = favorite else {
+        return;
+    };
+    if card_inner.width == 0 || card_inner.height == 0 || favorite.width == 0 {
+        return;
+    }
+    let x_offset = favorite.x_offset.min(usize::from(u16::MAX)) as u16;
+    let x = card_inner.x.saturating_add(x_offset);
+    let y = card_inner.y;
+    let width = favorite.width.min(usize::from(u16::MAX)) as u16;
+    if x >= card_inner.x.saturating_add(card_inner.width) || width == 0 {
+        return;
+    }
+    frame.buffer_mut().set_line(
+        x,
+        y,
+        &Line::from(Span::styled(favorite.icon, favorite.style)),
+        width,
+    );
+}
+
+fn dashboard_label_line(
+    labels: &[String],
+    definitions: &[ConfiguredLabel<Color>],
+    width: u16,
+    palette: ThemePalette,
+) -> Line<'static> {
+    let mut segments = vec![
+        DashboardStyledTextSegment::new(dashboard_card_padding(), palette.muted_style()),
+        DashboardStyledTextSegment::new("labels ", palette.muted_style()),
+    ];
+    for span in task_label_spans(labels, definitions, palette) {
+        segments.push(DashboardStyledTextSegment::new(
+            span.content.into_owned(),
+            span.style,
+        ));
+    }
+    Line::from(dashboard_truncated_styled_spans(
+        segments,
+        usize::from(width),
+    ))
+}
+
+fn dashboard_status_line(
+    card: &DashboardCard,
+    width: u16,
+    status_style: Style,
+    metadata_style: Style,
+    palette: ThemePalette,
+) -> Line<'static> {
+    let line_width = usize::from(width);
+    if line_width == 0 {
+        return Line::from(Vec::<Span<'static>>::new());
+    }
+
+    let status = sanitize_plain_text(&card.status);
+    let status_width = display_width(&status);
+    if status_width >= line_width {
+        return Line::from(Span::styled(
+            truncate_display_width(&status, line_width),
+            status_style,
+        ));
+    }
+
+    let mut metadata_segments = vec![
+        DashboardStyledTextSegment::new("  ", metadata_style),
+        DashboardStyledTextSegment::new(
+            card.task_id
+                .map(short_task_id)
+                .unwrap_or_else(|| "--------".to_owned()),
+            metadata_style,
+        ),
+        DashboardStyledTextSegment::new("  ", metadata_style),
+    ];
+    metadata_segments.extend(
+        card.aggregate_metadata
+            .styled_segments(metadata_style, palette),
+    );
+    let gap_width = 2.min(line_width.saturating_sub(status_width));
+    let metadata_width = line_width
+        .saturating_sub(status_width)
+        .saturating_sub(gap_width);
+    let mut metadata_spans = dashboard_truncated_styled_spans(metadata_segments, metadata_width);
+    let spacer_width = line_width
+        .saturating_sub(usize::from(spans_width(&metadata_spans)))
+        .saturating_sub(status_width);
+
+    metadata_spans.push(Span::styled(" ".repeat(spacer_width), metadata_style));
+    metadata_spans.push(Span::styled(status, status_style));
+    Line::from(metadata_spans)
+}
+
+fn dashboard_truncated_styled_spans(
+    segments: Vec<DashboardStyledTextSegment>,
+    max_width: usize,
+) -> Vec<Span<'static>> {
+    if max_width == 0 {
+        return Vec::new();
+    }
+    if dashboard_styled_segments_display_width(&segments) <= max_width {
+        return segments
+            .into_iter()
+            .filter(|segment| !segment.text.is_empty())
+            .map(|segment| Span::styled(segment.text, segment.style))
+            .collect();
+    }
+
+    let ellipsis = "…";
+    let ellipsis_width = display_width(ellipsis);
+    let default_style = segments
+        .first()
+        .map(|segment| segment.style)
+        .unwrap_or_default();
+    if max_width <= ellipsis_width {
+        return vec![Span::styled(
+            ellipsis.chars().take(max_width).collect::<String>(),
+            default_style,
+        )];
+    }
+
+    let target_width = max_width.saturating_sub(ellipsis_width);
+    let mut spans = Vec::new();
+    let mut used_width = 0usize;
+    let mut ellipsis_style = default_style;
+    'segments: for segment in segments {
+        let mut text = String::new();
+        for ch in segment.text.chars() {
+            let mut buffer = [0; 4];
+            let char_width = display_width(ch.encode_utf8(&mut buffer));
+            if used_width.saturating_add(char_width) > target_width {
+                ellipsis_style = segment.style;
+                break 'segments;
+            }
+            text.push(ch);
+            used_width = used_width.saturating_add(char_width);
+        }
+        if !text.is_empty() {
+            spans.push(Span::styled(text, segment.style));
+        }
+        ellipsis_style = segment.style;
+    }
+    spans.push(Span::styled(ellipsis.to_owned(), ellipsis_style));
+    spans
+}
+
+fn dashboard_styled_segments_display_width(segments: &[DashboardStyledTextSegment]) -> usize {
+    segments
+        .iter()
+        .map(|segment| display_width(&segment.text))
+        .sum()
+}
+
+fn dashboard_card_title_display(title: &str) -> String {
+    let mut rendered = String::new();
+    let mut capitalized = false;
+    for ch in title.chars() {
+        if !capitalized && ch.is_alphabetic() {
+            rendered.extend(ch.to_uppercase());
+            capitalized = true;
+        } else {
+            rendered.push(ch);
+        }
+    }
+    rendered
+}
+
+fn dashboard_title_separator_line(width: u16, border_style: Style) -> Line<'static> {
+    Line::from(Span::styled("─".repeat(width as usize), border_style))
+}
+
+fn dashboard_step_strip_width(steps: &[DashboardStepSummary], icon_mode: IconMode) -> usize {
+    let arrow = if icon_mode == IconMode::Ascii {
+        " -> "
+    } else {
+        " → "
+    };
+    usize::from(DASHBOARD_CARD_HORIZONTAL_PADDING)
+        + steps
+            .iter()
+            .enumerate()
+            .map(|(index, step)| {
+                let prefix = if index == 0 { "" } else { arrow };
+                let label_width = display_width(&step.label)
+                    .max(step.timer.as_deref().map(display_width).unwrap_or_default())
+                    .max(step.cost.as_deref().map(display_width).unwrap_or_default());
+                display_width(prefix)
+                    + display_width(pending_step_icon(icon_mode))
+                    + 1
+                    + label_width
+            })
+            .sum::<usize>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+
+    fn dashboard_test_task(root: &Utf8Path, title: &str, status: TaskStatus) -> RecentTask {
+        let mut metadata =
+            TaskMetadata::new(title, root.to_path_buf(), None, TaskKind::Workflow, 1);
+        metadata.status = status;
+        let task_dir = root.join(short_task_id(metadata.id));
+        RecentTask { metadata, task_dir }
+    }
+
+    fn insert_dashboard_test_active(
+        app: &mut TuiApp,
+        run: &RecentTask,
+        phase: ActiveTaskPhase,
+    ) -> TaskKey {
+        let task_key = app.allocate_task_key();
+        let mut active = ActiveTask::queued(
+            run.metadata.id,
+            run.task_dir.clone(),
+            "plan_implement_review".to_owned(),
+            None,
+            None,
+            HarnessTerminalSize::default(),
+            false,
+        );
+        active.phase = phase;
+        app.active_tasks.insert(task_key, active);
+        task_key
+    }
+
+    fn render_dashboard_test_buffer(app: &mut TuiApp, width: u16, height: u16) -> Buffer {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn dashboard_test_interactive_session(
+        root: &Utf8Path,
+        harness: InteractiveHarness,
+        title: &str,
+        status: InteractiveSessionStatus,
+    ) -> InteractiveSessionRecord {
+        let mut record = InteractiveSessionRecord::new(
+            harness,
+            title.to_owned(),
+            root.to_path_buf(),
+            Some(interactive_transcript_dir(root).join(format!("{}.log", harness.id()))),
+            Vec::new(),
+            Vec::new(),
+            7,
+        );
+        if status != InteractiveSessionStatus::Running {
+            record.mark_terminal(status);
+        }
+        record
+    }
+
+    fn dashboard_session_card(cards: &[DashboardCard], session_id: Uuid) -> &DashboardCard {
+        cards
+            .iter()
+            .find(|card| card.selection == TaskCardSelection::Session(session_id))
+            .expect("session card")
+    }
+
+    #[test]
+    fn dashboard_cards_include_interactive_sessions_by_lifecycle() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.dashboard_max_age_hours = 1;
+        app.dashboard_max_age_hours_config = Some(1);
+
+        let running = dashboard_test_interactive_session(
+            &root,
+            InteractiveHarness::Claude,
+            "Claude investigation",
+            InteractiveSessionStatus::Running,
+        );
+        let completed = dashboard_test_interactive_session(
+            &root,
+            InteractiveHarness::Codex,
+            "Codex followup",
+            InteractiveSessionStatus::Completed,
+        );
+        let mut archived = dashboard_test_interactive_session(
+            &root,
+            InteractiveHarness::OpenCode,
+            "OpenCode archived",
+            InteractiveSessionStatus::Completed,
+        );
+        let old = OffsetDateTime::now_utc() - time::Duration::hours(2);
+        archived.updated_at = old;
+        archived.completed_at = Some(old);
+        let failed = dashboard_test_interactive_session(
+            &root,
+            InteractiveHarness::Antigravity,
+            "Antigravity failed",
+            InteractiveSessionStatus::Failed,
+        );
+        let killed = dashboard_test_interactive_session(
+            &root,
+            InteractiveHarness::Claude,
+            "Claude killed",
+            InteractiveSessionStatus::Killed,
+        );
+
+        app.interactive_sessions = vec![
+            running.clone(),
+            completed.clone(),
+            archived.clone(),
+            failed.clone(),
+            killed.clone(),
+        ];
+
+        let cards = app.dashboard_cards();
+        assert_eq!(
+            cards
+                .iter()
+                .filter(|card| matches!(card.selection, TaskCardSelection::Session(_)))
+                .count(),
+            4
+        );
+        assert!(
+            cards
+                .iter()
+                .all(|card| card.selection != TaskCardSelection::Session(archived.id))
+        );
+
+        let running_card = dashboard_session_card(&cards, running.id);
+        assert_eq!(running_card.section, DashboardCardSection::Active);
+        assert_eq!(running_card.status, "RUNNING");
+        assert_eq!(running_card.actions, vec![DashboardCardAction::Abort]);
+        assert_eq!(running_card.steps.len(), 1);
+        assert_eq!(running_card.steps[0].label, "Claude");
+        assert!(running_card.aggregate_metadata.text().contains("$--"));
+        let running_step = running_card.synthetic_step_state.unwrap();
+        assert_eq!(running_step.task_status, TaskStatus::Running);
+        assert_eq!(
+            running_step.step_status,
+            crate::artifacts::StepStatus::Running
+        );
+
+        let completed_card = dashboard_session_card(&cards, completed.id);
+        assert_eq!(completed_card.section, DashboardCardSection::Done);
+        assert_eq!(completed_card.status, "COMPLETED");
+        assert_eq!(completed_card.actions, vec![DashboardCardAction::Cleanup]);
+        assert!(completed_card.done);
+        assert_eq!(completed_card.steps[0].label, "Codex");
+
+        let failed_card = dashboard_session_card(&cards, failed.id);
+        assert_eq!(failed_card.section, DashboardCardSection::Active);
+        assert_eq!(failed_card.status, "FAILED");
+        assert_eq!(failed_card.actions, vec![DashboardCardAction::Cleanup]);
+        assert!(!failed_card.done);
+        assert_eq!(failed_card.steps[0].label, "Antigravity");
+        assert_eq!(
+            failed_card.synthetic_step_state.unwrap().step_status,
+            crate::artifacts::StepStatus::Failed
+        );
+
+        let killed_card = dashboard_session_card(&cards, killed.id);
+        assert_eq!(killed_card.section, DashboardCardSection::Active);
+        assert_eq!(killed_card.status, "KILLED");
+        assert_eq!(killed_card.actions, vec![DashboardCardAction::Cleanup]);
+        assert_eq!(killed_card.steps[0].label, "Claude");
+        assert_eq!(
+            killed_card.synthetic_step_state.unwrap().task_status,
+            TaskStatus::Failed
+        );
+
+        let archived_cards = app.archived_task_cards();
+        assert_eq!(
+            archived_cards
+                .iter()
+                .filter(|card| matches!(card.selection, TaskCardSelection::Session(_)))
+                .count(),
+            1
+        );
+        let archived_card = dashboard_session_card(&archived_cards, archived.id);
+        assert_eq!(archived_card.section, DashboardCardSection::Done);
+        assert_eq!(archived_card.status, "COMPLETED");
+        assert_eq!(archived_card.actions, vec![DashboardCardAction::Cleanup]);
+        assert_eq!(archived_card.steps[0].label, "OpenCode");
+    }
+
+    #[test]
+    fn interactive_session_first_rendered_turn_uses_harness_label_regardless_of_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut record = dashboard_test_interactive_session(
+            &root,
+            InteractiveHarness::Codex,
+            "Persisted turns",
+            InteractiveSessionStatus::Running,
+        );
+        record.turns = [7, 8]
+            .into_iter()
+            .map(|index| InteractiveSessionTurnRecord {
+                index,
+                status: InteractiveSessionTurnStatus::Pending,
+                turn_generation: None,
+                requested_model: None,
+                started_at: None,
+                completed_at: None,
+                usage: StepUsageMetrics::default(),
+            })
+            .collect();
+
+        let steps = interactive_session_step_summaries(&record, OffsetDateTime::now_utc());
+
+        assert_eq!(
+            steps
+                .iter()
+                .map(|step| step.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Codex", "turn 8"]
+        );
+    }
+
+    #[test]
+    fn dashboard_session_actions_route_to_session_confirmations() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        let running = dashboard_test_interactive_session(
+            &root,
+            InteractiveHarness::Claude,
+            "Running",
+            InteractiveSessionStatus::Running,
+        );
+        let completed = dashboard_test_interactive_session(
+            &root,
+            InteractiveHarness::Codex,
+            "Completed",
+            InteractiveSessionStatus::Completed,
+        );
+        app.interactive_sessions = vec![running.clone(), completed.clone()];
+        let (app_tx, _rx) = mpsc::unbounded_channel();
+
+        app.activate_dashboard_card_action(
+            TaskCardSelection::Session(running.id),
+            DashboardCardAction::Abort,
+            &app_tx,
+        );
+        assert!(matches!(
+            app.confirmation.as_ref().map(|(_, action)| action),
+            Some(ConfirmAction::AbortInteractiveSession { session_id }) if *session_id == running.id
+        ));
+
+        app.confirmation = None;
+        app.confirm_cleanup_task_selection(TaskCardSelection::Session(running.id));
+        assert!(app.confirmation.is_none());
+        assert_eq!(
+            app.error_message.as_deref(),
+            Some("abort the running session before cleanup")
+        );
+
+        app.error_message = None;
+        app.activate_dashboard_card_action(
+            TaskCardSelection::Session(completed.id),
+            DashboardCardAction::Cleanup,
+            &app_tx,
+        );
+        assert!(matches!(
+            app.confirmation.as_ref().map(|(_, action)| action),
+            Some(ConfirmAction::CleanupInteractiveSession { session_id }) if *session_id == completed.id
+        ));
+    }
+
+    fn dashboard_buffer_text(buffer: &Buffer) -> String {
+        let area = buffer.area;
+        let mut text = String::new();
+        for y in area.y..area.y.saturating_add(area.height) {
+            for x in area.x..area.x.saturating_add(area.width) {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    #[test]
+    fn composed_task_display_name_uses_replacement_priority() {
+        assert_eq!(
+            composed_task_display_name("Implement dashboard cards", None, None),
+            "Implement dashboard cards"
+        );
+        assert_eq!(
+            composed_task_display_name("  Implement\n\nwide   dashboard   cards  ", None, None),
+            "Implement"
+        );
+        assert_eq!(
+            composed_task_display_name("Implement dashboard cards. Then update docs.", None, None,),
+            "Implement dashboard cards"
+        );
+        assert_eq!(
+            composed_task_display_name(
+                "Implement dashboard cards",
+                Some("Dashboard Task Cards"),
+                None,
+            ),
+            "Dashboard Task Cards"
+        );
+        assert_eq!(
+            composed_task_display_name(
+                "Implement dashboard cards",
+                Some("Dashboard Task Cards"),
+                Some("Render dashboard task cards")
+            ),
+            "Render dashboard task cards"
+        );
+    }
+
+    #[test]
+    fn dashboard_stress_layout_keeps_visible_hits_and_dialog_owner_coherent() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.side_panel_visible = false;
+        app.focus_pane = FocusPane::Main;
+        app.modal_dialog_reveal_override = true;
+        app.onboarding = None;
+
+        let mut recent = Vec::new();
+        let mut selected = None;
+        for index in 0..24 {
+            let run = dashboard_test_task(
+                &root,
+                &format!("active task {index:02}"),
+                TaskStatus::Running,
+            );
+            let task_key = insert_dashboard_test_active(&mut app, &run, ActiveTaskPhase::Running);
+            if index == 12 {
+                selected = Some(TaskCardSelection::Active(task_key));
+                let message = "Abort selected task?".to_owned();
+                app.confirmation = Some((
+                    message.clone(),
+                    ConfirmAction::AbortTask {
+                        task_key,
+                        suppress_step_failure_dialog_on_finish: false,
+                    },
+                ));
+                app.visible_non_question_modal =
+                    Some(VisibleNonQuestionModal::Confirmation { message });
+            }
+            recent.push(run);
+        }
+        for index in 0..16 {
+            recent.push(dashboard_test_task(
+                &root,
+                &format!("recent task {index:02}"),
+                TaskStatus::Completed,
+            ));
+        }
+        app.recent_tasks = recent;
+        app.selected_task_card = selected;
+        app.dashboard_scroll = 2;
+
+        let buffer = render_dashboard_test_buffer(&mut app, 220, 44);
+        let text = dashboard_buffer_text(&buffer);
+        let card_hits = app
+            .layout
+            .main_content_hits
+            .iter()
+            .filter(|hit| {
+                hit.scope == TaskDetailHitScope::Dashboard
+                    && matches!(hit.kind, MainContentHitKind::DashboardCard(_))
+            })
+            .collect::<Vec<_>>();
+
+        assert!(text.contains("Active"), "{text}");
+        assert!(app.dashboard_columns > 1);
+        assert!(app.dashboard_visible_cards > 0);
+        assert!(
+            card_hits.len()
+                <= app
+                    .dashboard_visible_cards
+                    .saturating_add(app.dashboard_columns)
+        );
+        assert!(
+            card_hits
+                .iter()
+                .all(|hit| hit.area.width > 0 && hit.area.height > 0)
+        );
+        assert!(selected.is_some_and(|selection| {
+            card_hits.iter().any(|hit| {
+                matches!(hit.kind, MainContentHitKind::DashboardCard(existing) if existing == selection)
+            })
+        }));
+        assert!(!app.layout.confirmation_button_hits.is_empty());
+    }
+
+    #[test]
+    fn plan_title_prefers_first_markdown_heading() {
+        assert_eq!(
+            plan_title_from_markdown("\nintro\n# Main Plan\nbody").as_deref(),
+            Some("Main Plan")
+        );
+        assert_eq!(
+            plan_title_from_markdown("\nfirst useful line\n# Later").as_deref(),
+            Some("Later")
+        );
+        assert_eq!(
+            plan_title_from_markdown("\nfirst useful line\nsecond").as_deref(),
+            Some("first useful line")
+        );
+    }
+
+    #[test]
+    fn dashboard_card_border_style_blinks_for_running_and_git_queued_cards() {
+        use crate::artifacts::{StepStatus, StepTaskMetadata, StepUsageMetrics};
+
+        let palette = ThemePalette::default_theme();
+        let run_with_step = |task_status: TaskStatus, step_status: StepStatus, attempts: u32| {
+            let mut metadata = TaskMetadata::new(
+                "border style",
+                Utf8PathBuf::from("."),
+                None,
+                TaskKind::Workflow,
+                1,
+            );
+            metadata.status = task_status;
+            metadata.steps = vec![StepTaskMetadata {
+                id: "implement".to_owned(),
+                harness: None,
+                mode: StepMode::Mutating,
+                status: step_status,
+                attempts,
+                worktree: None,
+                artifact: None,
+                patch: None,
+                pending_question: None,
+                auxiliary_artifacts: Vec::new(),
+                warnings: Vec::new(),
+                latest_harness_invocation: None,
+                usage: StepUsageMetrics::default(),
+                retry_state: Default::default(),
+                error: None,
+                accumulated_elapsed_ms: 0,
+                started_at: None,
+                completed_at: None,
+            }];
+            RecentTask {
+                metadata,
+                task_dir: Utf8PathBuf::from("."),
+            }
+        };
+        let clean_completed = run_with_step(TaskStatus::Completed, StepStatus::Completed, 1);
+        let running_retry = run_with_step(TaskStatus::Running, StepStatus::Completed, 2);
+        let completed_retry = run_with_step(TaskStatus::Completed, StepStatus::Completed, 2);
+        let blocked = run_with_step(TaskStatus::Blocked, StepStatus::Pending, 0);
+
+        assert_eq!(
+            dashboard_card_border_style(None, false, false, true, palette).fg,
+            Some(palette.border)
+        );
+        assert_eq!(
+            dashboard_card_border_style(None, false, true, false, palette).fg,
+            Some(palette.border)
+        );
+        assert_eq!(
+            dashboard_card_border_style(None, false, true, true, palette).fg,
+            Some(palette.accent)
+        );
+        assert_eq!(
+            dashboard_card_border_style(None, true, false, false, palette).fg,
+            Some(palette.accent)
+        );
+        assert_eq!(
+            dashboard_card_border_style(None, true, true, false, palette).fg,
+            Some(palette.border)
+        );
+        assert_eq!(
+            dashboard_card_border_style(None, true, true, true, palette).fg,
+            Some(palette.accent)
+        );
+        assert_eq!(
+            dashboard_card_border_style(Some(&running_retry), false, true, false, palette).fg,
+            Some(palette.border)
+        );
+        assert_eq!(
+            dashboard_card_border_style(Some(&running_retry), false, true, true, palette).fg,
+            Some(palette.accent)
+        );
+        assert_eq!(
+            dashboard_card_border_style(Some(&running_retry), true, true, false, palette).fg,
+            Some(palette.border)
+        );
+        assert_eq!(
+            dashboard_card_border_style(Some(&running_retry), true, true, true, palette).fg,
+            Some(palette.accent)
+        );
+        assert_eq!(
+            dashboard_card_border_style(Some(&completed_retry), false, false, true, palette).fg,
+            Some(palette.warning)
+        );
+        assert_eq!(
+            dashboard_card_border_style_for_queue_presentation(
+                TaskDeliveryQueuePresentation::GitQueued,
+                Some(&clean_completed),
+                false,
+                false,
+                false,
+                palette
+            )
+            .fg,
+            Some(palette.success)
+        );
+        assert_eq!(
+            dashboard_card_border_style_for_queue_presentation(
+                TaskDeliveryQueuePresentation::GitQueued,
+                Some(&clean_completed),
+                false,
+                false,
+                true,
+                palette
+            )
+            .fg,
+            Some(palette.accent)
+        );
+        assert_eq!(
+            dashboard_card_border_style_for_queue_presentation(
+                TaskDeliveryQueuePresentation::GitQueued,
+                Some(&completed_retry),
+                false,
+                false,
+                true,
+                palette
+            )
+            .fg,
+            Some(palette.warning)
+        );
+        assert_eq!(
+            dashboard_card_border_style_for_queue_presentation(
+                TaskDeliveryQueuePresentation::Applying,
+                Some(&clean_completed),
+                false,
+                false,
+                true,
+                palette
+            )
+            .fg,
+            Some(palette.warning)
+        );
+        assert_eq!(
+            dashboard_card_border_style_for_queue_presentation(
+                TaskDeliveryQueuePresentation::QueueBlocked,
+                Some(&clean_completed),
+                false,
+                false,
+                true,
+                palette
+            )
+            .fg,
+            Some(palette.error)
+        );
+        assert_eq!(
+            dashboard_card_border_style(Some(&blocked), false, true, true, palette).fg,
+            Some(palette.error)
+        );
+    }
+
+    #[test]
+    fn dashboard_task_elapsed_uses_now_for_running_and_waiting_tasks() {
+        use crate::artifacts::{StepStatus, StepTaskMetadata, StepUsageMetrics};
+
+        let started_at = OffsetDateTime::UNIX_EPOCH;
+        let completed_at = started_at + time::Duration::seconds(1);
+        let now = started_at + time::Duration::seconds(64);
+        let run_with_status = |status: TaskStatus| {
+            let mut metadata = TaskMetadata::new(
+                "elapsed",
+                Utf8PathBuf::from("."),
+                None,
+                TaskKind::Workflow,
+                1,
+            );
+            metadata.status = status;
+            metadata.updated_at = completed_at;
+            metadata.steps = vec![StepTaskMetadata {
+                id: "step".to_owned(),
+                harness: Some(HarnessKind::FakeCodex),
+                mode: StepMode::ReadOnly,
+                status: StepStatus::Completed,
+                attempts: 1,
+                worktree: None,
+                artifact: None,
+                patch: None,
+                pending_question: None,
+                auxiliary_artifacts: Vec::new(),
+                warnings: Vec::new(),
+                latest_harness_invocation: None,
+                usage: StepUsageMetrics::default(),
+                retry_state: Default::default(),
+                error: None,
+                accumulated_elapsed_ms: 0,
+                started_at: Some(started_at),
+                completed_at: Some(completed_at),
+            }];
+            RecentTask {
+                metadata,
+                task_dir: Utf8PathBuf::from("."),
+            }
+        };
+
+        assert_eq!(
+            dashboard_task_elapsed_text(&run_with_status(TaskStatus::Running), now),
+            "1m04s"
+        );
+        assert_eq!(
+            dashboard_task_elapsed_text(&run_with_status(TaskStatus::WaitingForUser), now),
+            "1m04s"
+        );
+        assert_eq!(
+            dashboard_task_elapsed_text(&run_with_status(TaskStatus::Completed), now),
+            "1s"
+        );
+    }
+
+    fn dashboard_idle_test_run(status: TaskStatus) -> RecentTask {
+        let mut metadata =
+            TaskMetadata::new("idle", Utf8PathBuf::from("."), None, TaskKind::Workflow, 1);
+        metadata.status = status;
+        RecentTask {
+            metadata,
+            task_dir: Utf8PathBuf::from("."),
+        }
+    }
+
+    fn dashboard_idle_test_active(last_activity_at: Option<OffsetDateTime>) -> ActiveTask {
+        let mut active = ActiveTask::queued(
+            Uuid::new_v4(),
+            Utf8PathBuf::from("."),
+            "idle".to_owned(),
+            None,
+            None,
+            HarnessTerminalSize::default(),
+            false,
+        );
+        active.last_activity_at = last_activity_at;
+        active
+    }
+
+    #[test]
+    fn dashboard_active_task_idle_metadata_omits_idle_at_threshold() {
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(60);
+        let active = dashboard_idle_test_active(Some(OffsetDateTime::UNIX_EPOCH));
+        let run = dashboard_idle_test_run(TaskStatus::Running);
+
+        assert_eq!(
+            dashboard_active_task_idle_metadata(&active, &run, now),
+            None
+        );
+    }
+
+    #[test]
+    fn dashboard_active_task_idle_metadata_shows_idle_after_threshold() {
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(61);
+        let active = dashboard_idle_test_active(Some(OffsetDateTime::UNIX_EPOCH));
+        let run = dashboard_idle_test_run(TaskStatus::Running);
+
+        assert_eq!(
+            dashboard_active_task_idle_metadata(&active, &run, now).map(|part| part.text),
+            Some("idle 1m01s".to_owned())
+        );
+    }
+
+    #[test]
+    fn dashboard_active_task_idle_metadata_hides_non_running_and_no_activity() {
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(61);
+        let active_without_activity = dashboard_idle_test_active(None);
+        let running = dashboard_idle_test_run(TaskStatus::Running);
+        let active_with_activity = dashboard_idle_test_active(Some(OffsetDateTime::UNIX_EPOCH));
+        let completed = dashboard_idle_test_run(TaskStatus::Completed);
+
+        assert_eq!(
+            dashboard_active_task_idle_metadata(&active_without_activity, &running, now),
+            None
+        );
+        assert_eq!(
+            dashboard_active_task_idle_metadata(&active_with_activity, &completed, now),
+            None
+        );
+    }
+
+    #[test]
+    fn dashboard_idle_metadata_tone_uses_warning_and_error_thresholds() {
+        assert_eq!(
+            dashboard_idle_metadata_tone(179),
+            DashboardAggregateMetadataTone::Muted
+        );
+        assert_eq!(
+            dashboard_idle_metadata_tone(180),
+            DashboardAggregateMetadataTone::Warning
+        );
+        assert_eq!(
+            dashboard_idle_metadata_tone(299),
+            DashboardAggregateMetadataTone::Warning
+        );
+        assert_eq!(
+            dashboard_idle_metadata_tone(300),
+            DashboardAggregateMetadataTone::Error
+        );
+    }
+
+    #[test]
+    fn dashboard_aggregate_metadata_places_idle_after_cost() {
+        assert_eq!(
+            dashboard_aggregate_metadata_text(
+                "12m".to_owned(),
+                "$1.75".to_owned(),
+                Some("idle 30s".to_owned()),
+                0
+            ),
+            "12m  $1.75  idle 30s"
+        );
+    }
+
+    #[test]
+    fn dashboard_aggregate_metadata_places_idle_before_context() {
+        assert_eq!(
+            dashboard_aggregate_metadata_text(
+                "12m".to_owned(),
+                "$1.75".to_owned(),
+                Some("idle 30s".to_owned()),
+                2
+            ),
+            "12m  $1.75  idle 30s  ctx 2"
+        );
+    }
+
+    #[test]
+    fn dashboard_aggregate_metadata_omits_idle_when_absent() {
+        assert_eq!(
+            dashboard_aggregate_metadata_text("12m".to_owned(), "$1.75".to_owned(), None, 2),
+            "12m  $1.75  ctx 2"
+        );
+    }
+
+    #[test]
+    fn dashboard_status_line_styles_only_idle_metadata_segment() {
+        let palette = ThemePalette {
+            muted: Color::Rgb(1, 2, 3),
+            warning: Color::Rgb(4, 5, 6),
+            error: Color::Rgb(7, 8, 9),
+            success: Color::Rgb(10, 11, 12),
+            ..ThemePalette::default_theme()
+        };
+        let status_style = Style::default().fg(palette.success);
+        let card = DashboardCard {
+            selection: TaskCardSelection::Recent(Uuid::from_u128(1)),
+            section: DashboardCardSection::Active,
+            name: "idle task".to_owned(),
+            subtask_badge: None,
+            status: "RUNNING".to_owned(),
+            status_color: None,
+            labels: Vec::new(),
+            favorite: false,
+            queue_presentation: None,
+            task_id: None,
+            action_selection: TaskCardSelection::Recent(Uuid::from_u128(1)),
+            queued_active_fallback: false,
+            aggregate_metadata: dashboard_aggregate_metadata(
+                "12m".to_owned(),
+                "$1.75".to_owned(),
+                Some(DashboardAggregateMetadataPart::with_tone(
+                    "idle 3m",
+                    DashboardAggregateMetadataTone::Warning,
+                )),
+                2,
+            ),
+            running: true,
+            done: false,
+            actions: Vec::new(),
+            steps: Vec::new(),
+            synthetic_step_state: None,
+        };
+
+        let line = dashboard_status_line(&card, 80, status_style, palette.muted_style(), palette);
+        let text = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+
+        assert_eq!(display_width(&text), 80);
+        assert!(text.starts_with("  --------  12m  $1.75  idle 3m  ctx 2"));
+        assert!(text.ends_with("RUNNING"));
+        for expected in ["--------", "12m", "$1.75", "ctx 2"] {
+            let span = line
+                .spans
+                .iter()
+                .find(|span| span.content.as_ref() == expected)
+                .unwrap();
+            assert_eq!(span.style.fg, Some(palette.muted), "{expected}");
+        }
+        let idle_span = line
+            .spans
+            .iter()
+            .find(|span| span.content.as_ref() == "idle 3m")
+            .unwrap();
+        assert_eq!(idle_span.style.fg, Some(palette.warning));
+        let status_span = line
+            .spans
+            .iter()
+            .find(|span| span.content.as_ref() == "RUNNING")
+            .unwrap();
+        assert_eq!(status_span.style.fg, Some(palette.success));
+    }
+
+    #[test]
+    fn dashboard_step_rows_omit_timer_line_when_no_timers_exist() {
+        let steps = vec![
+            DashboardStepSummary {
+                label: "plan".to_owned(),
+                timer: None,
+                cost: None,
+                synthetic_state: None,
+            },
+            DashboardStepSummary {
+                label: "review".to_owned(),
+                timer: None,
+                cost: None,
+                synthetic_state: None,
+            },
+        ];
+
+        assert_eq!(
+            dashboard_step_summary_line_count(&steps, 80, IconMode::Ascii),
+            1
+        );
+    }
+
+    #[test]
+    fn dashboard_step_icons_follow_status_attempts_and_mode() {
+        use crate::artifacts::StepStatus;
+
+        assert_eq!(
+            dashboard_step_icon_for_frame(
+                TaskStatus::Completed,
+                StepStatus::Completed,
+                1,
+                IconMode::Ascii,
+                0,
+            ),
+            "+"
+        );
+        assert_eq!(
+            dashboard_step_icon_for_frame(
+                TaskStatus::Completed,
+                StepStatus::Completed,
+                1,
+                IconMode::Unicode,
+                0,
+            ),
+            "✓"
+        );
+        assert_eq!(
+            dashboard_step_icon_for_frame(
+                TaskStatus::Completed,
+                StepStatus::Completed,
+                1,
+                IconMode::Nerd,
+                0,
+            ),
+            ""
+        );
+        assert_eq!(
+            dashboard_step_icon_for_frame(
+                TaskStatus::Running,
+                StepStatus::Pending,
+                1,
+                IconMode::Ascii,
+                0,
+            ),
+            "R"
+        );
+        assert_eq!(
+            dashboard_step_icon_for_frame(
+                TaskStatus::Running,
+                StepStatus::Pending,
+                0,
+                IconMode::Unicode,
+                0,
+            ),
+            "○"
+        );
+        assert_eq!(
+            dashboard_step_icon_for_frame(
+                TaskStatus::Running,
+                StepStatus::WaitingForUser,
+                1,
+                IconMode::Unicode,
+                0,
+            ),
+            "?"
+        );
+        assert_eq!(
+            dashboard_step_icon_for_frame(
+                TaskStatus::Failed,
+                StepStatus::Failed,
+                1,
+                IconMode::Nerd,
+                0,
+            ),
+            ""
+        );
+        assert_eq!(
+            dashboard_step_icon_for_frame(
+                TaskStatus::Completed,
+                StepStatus::Skipped,
+                0,
+                IconMode::Unicode,
+                0,
+            ),
+            "-"
+        );
+    }
+
+    #[test]
+    fn dashboard_running_step_icons_advance_by_frame() {
+        use crate::artifacts::StepStatus;
+
+        let ascii = (0..4)
+            .map(|frame| {
+                dashboard_step_icon_for_frame(
+                    TaskStatus::Running,
+                    StepStatus::Running,
+                    1,
+                    IconMode::Ascii,
+                    frame,
+                )
+            })
+            .collect::<Vec<_>>();
+        let unicode = (0..4)
+            .map(|frame| {
+                dashboard_step_icon_for_frame(
+                    TaskStatus::Running,
+                    StepStatus::Running,
+                    1,
+                    IconMode::Unicode,
+                    frame,
+                )
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(ascii, vec!["-", "\\", "|", "/"]);
+        assert_eq!(unicode, vec!["◐", "◓", "◑", "◒"]);
+    }
+
+    #[test]
+    fn dashboard_stale_running_step_icon_uses_stable_frame() {
+        use crate::artifacts::StepStatus;
+
+        let stopped = (0..4)
+            .map(|frame| {
+                dashboard_step_icon_for_frame(
+                    TaskStatus::Stopped,
+                    StepStatus::Running,
+                    1,
+                    IconMode::Unicode,
+                    frame,
+                )
+            })
+            .collect::<Vec<_>>();
+        let failed = (0..4)
+            .map(|frame| {
+                dashboard_step_icon_for_frame(
+                    TaskStatus::Failed,
+                    StepStatus::Running,
+                    1,
+                    IconMode::Ascii,
+                    frame,
+                )
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(stopped, vec!["◐", "◐", "◐", "◐"]);
+        assert_eq!(failed, vec!["-", "-", "-", "-"]);
+    }
+
+    #[test]
+    fn dashboard_active_card_running_uses_persisted_metadata_when_available() {
+        let mut metadata =
+            TaskMetadata::new("test", Utf8PathBuf::from("."), None, TaskKind::Workflow, 1);
+        metadata.status = TaskStatus::Stopped;
+        let stopped = RecentTask {
+            metadata,
+            task_dir: Utf8PathBuf::from("."),
+        };
+
+        assert!(dashboard_active_card_running(None));
+        assert!(!dashboard_active_card_running(Some(&stopped)));
+    }
+}

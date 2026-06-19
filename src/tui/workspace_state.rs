@@ -1,0 +1,354 @@
+use super::*;
+
+mod ids;
+mod panes;
+mod paths;
+mod tabs;
+
+use ids::{
+    focus_pane_id, git_panel_focus_id, parse_focus_pane_id, parse_git_panel_focus_id,
+    parse_side_panel_id, side_panel_id,
+};
+use panes::{
+    PaneRestore, append_unreferenced_tabs_to_first_pane, insert_tab_first_in_first_pane,
+    workspace_pane_node,
+};
+use paths::{path_for_state, path_from_state};
+use tabs::{main_tab_from_state, restored_main_view, workspace_tab_state};
+
+pub(super) struct RestoredWorkspace {
+    pub(super) tabs: Vec<MainTab>,
+    pub(super) active_tab: usize,
+    pub(super) next_tab_id: u64,
+    pub(super) pane_tree: PaneNode,
+    pub(super) active_pane_id: u64,
+    pub(super) next_pane_id: u64,
+    pub(super) main_view: MainView,
+}
+
+pub(in crate::tui) fn validate_tui_state_shape(state: &TuiState) -> Result<()> {
+    validate_optional_id(
+        state.active_side_panel.as_deref(),
+        parse_side_panel_id,
+        "active_side_panel",
+    )?;
+    validate_optional_id(
+        state.focus_pane.as_deref(),
+        parse_focus_pane_id,
+        "focus_pane",
+    )?;
+    validate_optional_id(
+        state.git_panel_focus.as_deref(),
+        parse_git_panel_focus_id,
+        "git_panel_focus",
+    )?;
+    for tab in &state.tabs {
+        validate_workspace_tab_state(tab)?;
+    }
+    if let Some(pane_tree) = &state.pane_tree {
+        validate_workspace_pane_node(pane_tree)?;
+    }
+    Ok(())
+}
+
+fn validate_optional_id<T>(
+    value: Option<&str>,
+    parse: impl Fn(&str) -> Option<T>,
+    field: &str,
+) -> Result<()> {
+    if let Some(value) = value
+        && parse(value).is_none()
+    {
+        bail!("unknown TUI workspace {field} identifier '{value}'");
+    }
+    Ok(())
+}
+
+fn validate_workspace_tab_state(tab: &WorkspaceTabState) -> Result<()> {
+    match &tab.kind {
+        WorkspaceTabKindState::Core { view } => {
+            validate_optional_id(Some(view), ids::parse_main_view_id, "core view")?;
+        }
+        WorkspaceTabKindState::File { view_mode, .. } => {
+            validate_optional_id(
+                view_mode.as_deref(),
+                ids::parse_file_view_mode_id,
+                "file view_mode",
+            )?;
+        }
+        WorkspaceTabKindState::BacklogDetail { .. } => {}
+        WorkspaceTabKindState::GitDiff {
+            target,
+            layout_mode,
+            ..
+        } => {
+            if GitDiffLayoutMode::from_id(layout_mode).is_none() {
+                bail!("unknown TUI workspace Git diff layout_mode '{layout_mode}'");
+            }
+            match target {
+                WorkspaceGitDiffTargetState::Worktree { status, .. } => {
+                    validate_optional_id(
+                        Some(status),
+                        ids::parse_git_file_status_id,
+                        "Git diff status",
+                    )?;
+                }
+                WorkspaceGitDiffTargetState::CommitFile { status, .. } => {
+                    validate_optional_id(
+                        Some(status),
+                        ids::parse_git_commit_file_status_id,
+                        "Git commit diff status",
+                    )?;
+                }
+            }
+        }
+        WorkspaceTabKindState::Task { output_focus, .. } => {
+            validate_optional_id(
+                output_focus.as_deref(),
+                ids::parse_task_output_focus_id,
+                "task output_focus",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_workspace_pane_node(node: &WorkspacePaneNode) -> Result<()> {
+    match node {
+        WorkspacePaneNode::Leaf { .. } => Ok(()),
+        WorkspacePaneNode::Split {
+            axis,
+            first,
+            second,
+        } => {
+            validate_optional_id(Some(axis), ids::parse_pane_axis_id, "pane axis")?;
+            validate_workspace_pane_node(first)?;
+            validate_workspace_pane_node(second)
+        }
+    }
+}
+
+struct WorkspaceRestoreContext<'a> {
+    base_dir: &'a Utf8Path,
+    state_dir: &'a Utf8Path,
+    git_base_dir: &'a Utf8Path,
+    recent_tasks: &'a [RecentTask],
+    backlog_items: &'a [BacklogItem],
+}
+
+pub(super) fn capture_tui_state(app: &TuiApp) -> TuiState {
+    let tabs = app
+        .tabs
+        .iter()
+        .filter_map(|tab| workspace_tab_state(tab, app))
+        .collect::<Vec<_>>();
+    let durable_tab_ids = tabs.iter().map(|tab| tab.id).collect::<BTreeSet<_>>();
+    TuiState {
+        side_panel_visible: Some(app.side_panel_visible),
+        side_panel_auto_hidden: Some(app.side_panel_auto_hidden),
+        active_side_panel: Some(side_panel_id(app.active_side_panel).to_owned()),
+        side_panel_width: Some(app.side_panel_width),
+        focus_pane: Some(focus_pane_id(app.focus_pane).to_owned()),
+        active_pane_id: Some(app.active_pane_id),
+        active_tab_id: app.active_tab_id(),
+        next_tab_id: Some(app.next_tab_id),
+        next_pane_id: Some(app.next_pane_id),
+        explorer_expanded_paths: app
+            .explorer
+            .expanded
+            .iter()
+            .filter(|path| path.starts_with(&app.explorer.root))
+            .map(|path| path_for_state(path, &app.state_dir))
+            .collect(),
+        explorer_selected_path: app
+            .explorer
+            .selected_row()
+            .map(|row| path_for_state(&row.path, &app.state_dir)),
+        explorer_selected_row: Some(app.explorer.selected),
+        git_panel_focus: Some(git_panel_focus_id(app.git_panel_focus).to_owned()),
+        git_selected_line: Some(app.git_selected_line),
+        git_history_selected_line: Some(app.git_history_selected_line),
+        git_history_scroll: Some(app.git_history_scroll),
+        git_history_expanded_commit: app.git_history_expanded_commit.clone(),
+        git_history_height_percent: Some(app.git_history_height_percent),
+        charts: app.charts.filters.clone(),
+        backlog_selected_line: Some(app.backlog_selected_line),
+        backlog_scroll: Some(app.backlog_scroll),
+        tabs,
+        pane_tree: workspace_pane_node(&app.pane_tree, &durable_tab_ids),
+        prompt_history: app.composer.prompt_history.clone(),
+    }
+}
+
+pub(super) fn restore_side_panel(ui_state: &TuiState) -> (bool, bool, SidePanel) {
+    (
+        ui_state.side_panel_visible.unwrap_or(true),
+        ui_state.side_panel_auto_hidden.unwrap_or(false),
+        ui_state
+            .active_side_panel
+            .as_deref()
+            .and_then(parse_side_panel_id)
+            .unwrap_or(SidePanel::Explorer),
+    )
+}
+
+pub(super) fn restore_focus_pane(ui_state: &TuiState, side_panel_visible: bool) -> FocusPane {
+    match ui_state.focus_pane.as_deref().and_then(parse_focus_pane_id) {
+        Some(FocusPane::Side) if !side_panel_visible => FocusPane::Main,
+        Some(focus) => focus,
+        None => FocusPane::Composer,
+    }
+}
+
+pub(super) fn restore_git_panel_focus(ui_state: &TuiState) -> GitPanelFocus {
+    ui_state
+        .git_panel_focus
+        .as_deref()
+        .and_then(parse_git_panel_focus_id)
+        .unwrap_or(GitPanelFocus::Status)
+}
+
+pub(super) fn apply_explorer_workspace_state(
+    explorer: &mut ExplorerState,
+    ui_state: &TuiState,
+    state_dir: &Utf8Path,
+) {
+    let mut expanded = BTreeSet::new();
+    expanded.insert(explorer.root.clone());
+    for path in ui_state
+        .explorer_expanded_paths
+        .iter()
+        .filter_map(|path| path_from_state(path, state_dir))
+    {
+        if path.starts_with(&explorer.root) {
+            expanded.insert(path);
+        }
+    }
+    explorer.expanded = expanded;
+}
+
+pub(super) fn apply_explorer_selection_workspace_state(
+    explorer: &mut ExplorerState,
+    ui_state: &TuiState,
+    state_dir: &Utf8Path,
+) {
+    if let Some(selected_path) = ui_state
+        .explorer_selected_path
+        .as_deref()
+        .and_then(|path| path_from_state(path, state_dir))
+        .filter(|path| path.starts_with(&explorer.root))
+    {
+        explorer.pending_selected_path = Some(selected_path.clone());
+        if let Some(index) = explorer
+            .rows
+            .iter()
+            .position(|row| row.path == selected_path)
+        {
+            explorer.selected = index;
+            explorer.pending_selected_path = None;
+            return;
+        }
+    }
+    if let Some(selected) = ui_state.explorer_selected_row {
+        explorer.selected = selected.min(explorer.rows.len().saturating_sub(1));
+    }
+}
+
+pub(super) fn restore_workspace_state(
+    ui_state: &TuiState,
+    base_dir: &Utf8Path,
+    state_dir: &Utf8Path,
+    git_base_dir: &Utf8Path,
+    recent_tasks: &[RecentTask],
+    backlog_items: &[BacklogItem],
+) -> RestoredWorkspace {
+    let context = WorkspaceRestoreContext {
+        base_dir,
+        state_dir,
+        git_base_dir,
+        recent_tasks,
+        backlog_items,
+    };
+    let mut tabs = Vec::new();
+    let mut seen_tab_ids = BTreeSet::new();
+    let mut dashboard_seen = false;
+    for saved in &ui_state.tabs {
+        if saved.id == 0 || !seen_tab_ids.insert(saved.id) {
+            continue;
+        }
+        let Some(tab) = main_tab_from_state(saved, &context) else {
+            continue;
+        };
+        if matches!(tab.kind, MainTabKind::Core(MainView::Dashboard)) {
+            if dashboard_seen {
+                continue;
+            }
+            dashboard_seen = true;
+        }
+        tabs.push(tab);
+    }
+
+    let valid_tab_ids = tabs.iter().map(|tab| tab.id).collect::<BTreeSet<_>>();
+    let tab_ids = tabs.iter().map(|tab| tab.id).collect::<Vec<_>>();
+    let mut pane_restore = PaneRestore::new(&valid_tab_ids, ui_state);
+    let mut pane_tree = pane_restore.restore(ui_state.pane_tree.as_ref(), &tab_ids);
+    let mut max_pane_id = pane_restore.max_pane_id();
+
+    append_unreferenced_tabs_to_first_pane(&mut pane_tree, &tab_ids);
+
+    if !dashboard_seen {
+        let dashboard_id = next_available_tab_id(&tabs, ui_state.next_tab_id);
+        tabs.insert(
+            0,
+            MainTab::new(dashboard_id, MainTabKind::Core(MainView::Dashboard)),
+        );
+        insert_tab_first_in_first_pane(&mut pane_tree, dashboard_id);
+    }
+
+    if tabs.is_empty() {
+        tabs.push(MainTab::new(1, MainTabKind::Core(MainView::Dashboard)));
+        pane_tree = PaneRestore::fallback_pane_tree(&[1], ui_state);
+        max_pane_id = 1;
+    }
+
+    let active_pane_id = ui_state
+        .active_pane_id
+        .filter(|pane_id| pane_tree.contains_pane(*pane_id))
+        .or_else(|| {
+            ui_state
+                .active_tab_id
+                .and_then(|tab_id| pane_tree.pane_for_tab(tab_id))
+        })
+        .unwrap_or_else(|| pane_tree.first_leaf_id());
+    let active_tab = pane_tree
+        .tab_id_for_pane(active_pane_id)
+        .and_then(|tab_id| tabs.iter().position(|tab| tab.id == tab_id))
+        .unwrap_or(0);
+    let max_tab_id = tabs.iter().map(|tab| tab.id).max().unwrap_or(1);
+    let next_tab_id = ui_state.next_tab_id.unwrap_or(max_tab_id.saturating_add(1));
+    let next_tab_id = next_tab_id.max(max_tab_id.saturating_add(1));
+    let next_pane_id = ui_state
+        .next_pane_id
+        .unwrap_or(max_pane_id.saturating_add(1))
+        .max(max_pane_id.saturating_add(1));
+    let main_view = restored_main_view(&tabs, active_tab);
+
+    RestoredWorkspace {
+        tabs,
+        active_tab,
+        next_tab_id,
+        pane_tree,
+        active_pane_id,
+        next_pane_id,
+        main_view,
+    }
+}
+
+fn next_available_tab_id(tabs: &[MainTab], preferred: Option<u64>) -> u64 {
+    let used = tabs.iter().map(|tab| tab.id).collect::<BTreeSet<_>>();
+    let mut next = preferred.unwrap_or(1).max(1);
+    while used.contains(&next) {
+        next = next.saturating_add(1);
+    }
+    next
+}

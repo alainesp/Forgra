@@ -1,0 +1,466 @@
+use super::super::deps::*;
+use super::super::headless::parse_harness_json;
+use super::super::*;
+use crate::codex_app_server::{CodexAppServerMessage, CodexAppServerRawJsonlTail};
+use crate::codex_semantic::{
+    codex_item_is_agent_or_plan_output, codex_notification_item,
+    codex_notification_transcript_event,
+};
+use crate::harness_output::{BoundedTextTail, append_bytes_lossless};
+
+pub(super) async fn drain_codex_app_server_raw_jsonl(
+    request: &HarnessRequest,
+    stderr: &mut BoundedTextTail,
+    expected_thread_id: &str,
+    expected_turn_id: &str,
+    raw_jsonl: CodexAppServerRawJsonlTail,
+) -> Result<()> {
+    if raw_jsonl.is_empty() {
+        return Ok(());
+    }
+    if let Some(marker) = raw_jsonl.truncation_marker_line() {
+        append_stderr(request, stderr, &format!("{marker}\n")).await?;
+    }
+    for raw in raw_jsonl.into_lines() {
+        match classify_drained_codex_app_server_message(raw) {
+            CodexAppServerMessage::Notification {
+                method,
+                params,
+                raw,
+            } => {
+                if reject_stale_codex_notification(
+                    request,
+                    stderr,
+                    &method,
+                    &params,
+                    expected_thread_id,
+                    expected_turn_id,
+                )
+                .await?
+                {
+                    continue;
+                }
+                append_stderr(request, stderr, &format!("{raw}\n")).await?;
+            }
+            CodexAppServerMessage::Response { raw, .. }
+            | CodexAppServerMessage::Request { raw, .. }
+            | CodexAppServerMessage::Invalid { raw } => {
+                append_stderr(request, stderr, &format!("{raw}\n")).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn classify_drained_codex_app_server_message(raw: String) -> CodexAppServerMessage {
+    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        return CodexAppServerMessage::Invalid { raw };
+    };
+    let Some(object) = value.as_object() else {
+        return CodexAppServerMessage::Invalid { raw };
+    };
+    let id = object.get("id").cloned();
+    let method = object
+        .get("method")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    match (id, method) {
+        (Some(id), Some(method)) => CodexAppServerMessage::Request {
+            id,
+            method,
+            params: object.get("params").cloned().unwrap_or(Value::Null),
+            raw,
+        },
+        (Some(id), None) => CodexAppServerMessage::Response {
+            id,
+            result: object.get("result").cloned(),
+            error: object.get("error").cloned(),
+            raw,
+        },
+        (None, Some(method)) => CodexAppServerMessage::Notification {
+            method,
+            params: object.get("params").cloned().unwrap_or(Value::Null),
+            raw,
+        },
+        (None, None) => CodexAppServerMessage::Invalid { raw },
+    }
+}
+
+pub(super) async fn reject_stale_codex_notification(
+    request: &HarnessRequest,
+    stderr: &mut BoundedTextTail,
+    method: &str,
+    params: &Value,
+    expected_thread_id: &str,
+    expected_turn_id: &str,
+) -> Result<bool> {
+    let staleness =
+        codex_notification_staleness(method, params, expected_thread_id, expected_turn_id);
+    if !staleness.is_stale() {
+        return Ok(false);
+    }
+    append_stderr(
+        request,
+        stderr,
+        &stale_codex_notification_diagnostic(
+            method,
+            expected_thread_id,
+            expected_turn_id,
+            staleness,
+        ),
+    )
+    .await?;
+    Ok(true)
+}
+
+#[derive(Clone, Copy)]
+struct CodexNotificationStaleness<'a> {
+    thread_id: Option<&'a str>,
+    turn_id: Option<&'a str>,
+    stale_thread_id: Option<&'a str>,
+    stale_turn_id: Option<&'a str>,
+}
+
+impl CodexNotificationStaleness<'_> {
+    fn is_stale(self) -> bool {
+        self.stale_thread_id.is_some() || self.stale_turn_id.is_some()
+    }
+}
+
+fn codex_notification_staleness<'a>(
+    method: &str,
+    params: &'a Value,
+    expected_thread_id: &str,
+    expected_turn_id: &str,
+) -> CodexNotificationStaleness<'a> {
+    let thread_ids = [
+        codex_notification_string_field(params, "threadId"),
+        codex_notification_string_field(params, "thread_id"),
+    ];
+    let turn_ids = [
+        codex_notification_string_field(params, "turnId"),
+        codex_notification_string_field(params, "turn_id"),
+        if method == "turn/completed" {
+            params
+                .get("turn")
+                .and_then(|turn| codex_notification_string_field(turn, "id"))
+        } else {
+            None
+        },
+    ];
+    CodexNotificationStaleness {
+        thread_id: first_codex_notification_id(&thread_ids),
+        turn_id: first_codex_notification_id(&turn_ids),
+        stale_thread_id: first_stale_codex_notification_id(&thread_ids, expected_thread_id),
+        stale_turn_id: first_stale_codex_notification_id(&turn_ids, expected_turn_id),
+    }
+}
+
+fn codex_notification_string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+}
+
+fn first_codex_notification_id<'a>(ids: &[Option<&'a str>]) -> Option<&'a str> {
+    ids.iter().find_map(|id| *id)
+}
+
+fn first_stale_codex_notification_id<'a>(
+    ids: &[Option<&'a str>],
+    expected_id: &str,
+) -> Option<&'a str> {
+    ids.iter()
+        .filter_map(|id| *id)
+        .find(|actual_id| *actual_id != expected_id)
+}
+
+fn stale_codex_notification_diagnostic(
+    method: &str,
+    expected_thread_id: &str,
+    expected_turn_id: &str,
+    staleness: CodexNotificationStaleness<'_>,
+) -> String {
+    format!(
+        "Rejected stale Codex app-server notification {method}: expected threadId={expected_thread_id} turnId={expected_turn_id}; actual threadId={} turnId={}\n",
+        codex_notification_id_for_display(staleness.stale_thread_id.or(staleness.thread_id)),
+        codex_notification_id_for_display(staleness.stale_turn_id.or(staleness.turn_id)),
+    )
+}
+
+fn codex_notification_id_for_display(id: Option<&str>) -> &str {
+    id.unwrap_or("<missing>")
+}
+
+pub(super) async fn handle_codex_notification(
+    request: &HarnessRequest,
+    stdout: &mut BoundedTextTail,
+    stderr: &mut BoundedTextTail,
+    final_message: &mut CodexFinalMessageTracker,
+    method: &str,
+    params: &Value,
+    raw: &str,
+) -> Result<()> {
+    if let Some(event) = codex_notification_transcript_event(method, params, raw) {
+        emit_semantic_transcript_event(request, event);
+    }
+    match method {
+        "item/agentMessage/delta" => {
+            if let Some(delta) = params.get("delta").and_then(Value::as_str) {
+                final_message.push_delta(method, params, delta);
+                append_stdout(request, stdout, delta).await?;
+            }
+        }
+        "item/plan/delta" => {
+            if let Some(delta) = params.get("delta").and_then(Value::as_str) {
+                final_message.push_delta(method, params, delta);
+                append_stdout(request, stdout, delta).await?;
+            }
+        }
+        "item/commandExecution/outputDelta"
+        | "command/exec/outputDelta"
+        | "process/outputDelta"
+        | "item/fileChange/outputDelta" => {
+            if let Some(delta) = params
+                .get("delta")
+                .or_else(|| params.get("output"))
+                .and_then(Value::as_str)
+            {
+                append_stdout(request, stdout, delta).await?;
+            }
+        }
+        "warning" | "guardianWarning" | "configWarning" | "deprecationNotice" => {
+            let message = params.get("message").and_then(Value::as_str).unwrap_or(raw);
+            append_stderr(request, stderr, &format!("{message}\n")).await?;
+        }
+        "item/completed" => {
+            if let Some(item) = codex_notification_item(params) {
+                final_message.set_completed_item(item);
+            }
+        }
+        "turn/started"
+        | "turn/completed"
+        | "turn/diff/updated"
+        | "turn/plan/updated"
+        | "thread/started"
+        | "thread/status/changed"
+        | "thread/settings/updated"
+        | "thread/tokenUsage/updated"
+        | "thread/compacted"
+        | "item/started"
+        | "rawResponseItem/completed"
+        | "serverRequest/resolved"
+        | "remoteControl/status/changed"
+        | "account/updated"
+        | "account/rateLimits/updated"
+        | "model/rerouted"
+        | "model/verification" => {}
+        _ => {
+            append_stderr(request, stderr, &format!("{raw}\n")).await?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn parse_codex_app_json_output(text: &str) -> Result<Option<Value>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(Some(value));
+    }
+    parse_harness_json(trimmed)
+}
+
+fn codex_windows_sandbox_process_launch_failed(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("windows sandbox: runner error: createprocessasuserw failed: 5")
+        || lower.contains("createprocessasuserw failed: 5")
+}
+
+fn codex_windows_sandbox_process_launch_hint() -> &'static str {
+    "; transcript shows Codex Windows sandbox process launch failures (CreateProcessAsUserW failed: 5); configure the Codex harness profile with approval_policy: \"full_access\" to run Codex without the Windows sandbox"
+}
+
+pub(super) fn ensure_turn_succeeded(turn: &Value) -> Result<()> {
+    match turn.get("status").and_then(Value::as_str) {
+        Some("completed") => Ok(()),
+        Some("failed") => {
+            let message = turn
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("Codex app-server turn failed");
+            if codex_windows_sandbox_process_launch_failed(message) {
+                bail!("{message}{}", codex_windows_sandbox_process_launch_hint());
+            }
+            bail!("Codex app-server turn failed: {message}")
+        }
+        Some(status) => bail!("Codex app-server turn ended with status {status}"),
+        None => bail!("Codex app-server turn completed notification missing status"),
+    }
+}
+
+pub(super) fn final_turn_text(turn: &Value) -> Option<String> {
+    turn.get("items")?
+        .as_array()?
+        .iter()
+        .rev()
+        .find_map(|item| match item.get("type").and_then(Value::as_str) {
+            Some("agentMessage") => item.get("text").and_then(Value::as_str).map(str::to_owned),
+            Some("plan") => item.get("text").and_then(Value::as_str).map(str::to_owned),
+            _ => None,
+        })
+}
+
+#[derive(Default)]
+pub(super) struct CodexFinalMessageTracker {
+    item_key: Option<String>,
+    text: String,
+}
+
+impl CodexFinalMessageTracker {
+    fn push_delta(&mut self, method: &str, params: &Value, delta: &str) {
+        let item_key = params
+            .get("itemId")
+            .or_else(|| params.get("item_id"))
+            .and_then(Value::as_str)
+            .map(|item_id| format!("{method}:{item_id}"))
+            .unwrap_or_else(|| method.to_owned());
+        if self.item_key.as_deref() != Some(item_key.as_str()) {
+            self.item_key = Some(item_key);
+            self.text.clear();
+        }
+        self.text.push_str(delta);
+    }
+
+    pub(super) fn text(&self) -> Option<String> {
+        let text = self.text.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+
+    fn set_completed_item(&mut self, item: &Value) {
+        let Some(text) = item.get("text").and_then(Value::as_str) else {
+            return;
+        };
+        if codex_item_is_agent_or_plan_output(item) {
+            self.text = text.to_owned();
+        }
+    }
+}
+
+pub(super) fn emit_semantic_transcript_event(
+    request: &HarnessRequest,
+    event: crate::artifacts::TranscriptEvent,
+) {
+    if let Some(sender) = &request.execution.output.event_sender {
+        let _ = sender.send(HarnessStreamEvent::SemanticTranscript {
+            step_id: request.step_id.clone(),
+            event,
+        });
+    }
+}
+
+pub(super) async fn append_stdout(
+    request: &HarnessRequest,
+    stdout: &mut BoundedTextTail,
+    chunk: &str,
+) -> Result<()> {
+    stdout.push(chunk);
+    if let Some(sender) = &request.execution.output.event_sender {
+        let _ = sender.send(HarnessStreamEvent::Stdout {
+            step_id: request.step_id.clone(),
+            chunk: chunk.to_owned(),
+        });
+    }
+    if let Some(path) = &request.execution.output.stdout_log_path {
+        append_bytes_lossless(path, chunk.as_bytes()).await?;
+    }
+    if request.execution.output.event_sender.is_none()
+        && let Some(path) = &request.execution.output.transcript_log_path
+    {
+        append_bytes_lossless(path, chunk.as_bytes()).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn append_stderr(
+    request: &HarnessRequest,
+    stderr: &mut BoundedTextTail,
+    chunk: &str,
+) -> Result<()> {
+    stderr.push(chunk);
+    if let Some(sender) = &request.execution.output.event_sender {
+        let _ = sender.send(HarnessStreamEvent::Stderr {
+            step_id: request.step_id.clone(),
+            chunk: chunk.to_owned(),
+        });
+    }
+    if let Some(path) = &request.execution.output.stderr_log_path {
+        append_bytes_lossless(path, chunk.as_bytes()).await?;
+    }
+    if request.execution.output.event_sender.is_none()
+        && let Some(path) = &request.execution.output.transcript_log_path
+    {
+        append_bytes_lossless(path, chunk.as_bytes()).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn completed_agent_and_plan_items_update_final_message_tracking() {
+        for item_type in ["agentMessage", "agent_message", "plan"] {
+            let mut tracker = CodexFinalMessageTracker::default();
+
+            tracker.set_completed_item(&json!({
+                "type": item_type,
+                "text": format!("completed {item_type}")
+            }));
+
+            assert_eq!(tracker.text(), Some(format!("completed {item_type}")));
+        }
+    }
+
+    #[test]
+    fn codex_notification_staleness_uses_available_thread_and_turn_ids() {
+        assert!(
+            !codex_notification_staleness(
+                "thread/tokenUsage/updated",
+                &json!({"threadId": "thread-1"}),
+                "thread-1",
+                "turn-2",
+            )
+            .is_stale()
+        );
+        assert!(
+            !codex_notification_staleness(
+                "item/agentMessage/delta",
+                &json!({}),
+                "thread-1",
+                "turn-2",
+            )
+            .is_stale()
+        );
+
+        let snake_case_params = json!({"thread_id": "thread-1", "turn_id": "turn-1"});
+        let stale_snake_case = codex_notification_staleness(
+            "item/agentMessage/delta",
+            &snake_case_params,
+            "thread-1",
+            "turn-2",
+        );
+        assert_eq!(stale_snake_case.stale_turn_id, Some("turn-1"));
+
+        let completed_params = json!({"threadId": "thread-1", "turn": {"id": "turn-1"}});
+        let stale_completed =
+            codex_notification_staleness("turn/completed", &completed_params, "thread-1", "turn-2");
+        assert_eq!(stale_completed.stale_turn_id, Some("turn-1"));
+    }
+}

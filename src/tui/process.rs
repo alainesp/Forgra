@@ -1,0 +1,454 @@
+use super::*;
+use crate::command_display::{shell_name_for_display, shell_quote_command_line};
+
+pub(super) const PROCESS_SCROLLBACK_LIMIT: usize = INTERACTIVE_SCROLLBACK_LIMIT;
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShellKind {
+    PowerShell,
+    Cmd,
+    Sh,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ProcessCommandSpec {
+    pub(super) title: String,
+    pub(super) command: PathBuf,
+    pub(super) args: Vec<String>,
+    pub(super) transcript_slug: String,
+    pub(super) transcript_header_command: String,
+    pub(super) refresh_git_on_exit: bool,
+}
+
+impl ProcessCommandSpec {
+    pub(super) fn command_line_label(&self) -> String {
+        std::iter::once(shell_label(&self.command))
+            .chain(self.args.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+pub(super) struct ProcessTab {
+    pub(super) title: String,
+    pub(super) command_line: String,
+    pub(super) cwd: Utf8PathBuf,
+    pub(super) transcript_path: Utf8PathBuf,
+    pub(super) output_buffer: SharedOutputBuffer,
+    pub(super) parser: vt100::Parser,
+    pub(super) writer: Option<PtyWriter>,
+    pub(super) killer: Option<PtyKiller>,
+    pub(super) master: Option<PtyMaster>,
+    pub(super) status: PtyStatus,
+    pub(super) drain_state: PtyDrainState,
+    pub(super) scrollback: usize,
+    pub(super) size: PtySize,
+    pub(super) refresh_git_on_exit: bool,
+}
+
+impl std::fmt::Debug for ProcessTab {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProcessTab")
+            .field("title", &self.title)
+            .field("command_line", &self.command_line)
+            .field("cwd", &self.cwd)
+            .field("transcript_path", &self.transcript_path)
+            .field("status", &self.status)
+            .field("scrollback", &self.scrollback)
+            .field("size", &self.size)
+            .field("refresh_git_on_exit", &self.refresh_git_on_exit)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProcessTab {
+    pub(super) fn is_running(&self) -> bool {
+        self.status.is_running()
+    }
+}
+
+impl TuiApp {
+    pub(super) fn render_process_tab(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        tab_id: u64,
+        pane_focused: bool,
+    ) {
+        let palette = self.palette;
+        let Some(tab) = self.process_tab_mut_by_id(tab_id) else {
+            return;
+        };
+
+        let show_status = !tab.is_running() && area.height >= 5;
+        let (terminal_area, status_area) = if show_status {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(3), Constraint::Length(2)])
+                .split(area);
+            (chunks[0], Some(chunks[1]))
+        } else {
+            (area, None)
+        };
+
+        let terminal_size = PtySize {
+            rows: terminal_area.height.saturating_sub(2).max(1),
+            cols: terminal_area.width.saturating_sub(2).max(1),
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        if terminal_size.rows != tab.size.rows || terminal_size.cols != tab.size.cols {
+            tab.parser
+                .screen_mut()
+                .set_size(terminal_size.rows, terminal_size.cols);
+            if let Some(master) = &tab.master {
+                let _ = master.resize(terminal_size);
+            }
+            tab.size = terminal_size;
+        }
+        tab.parser.screen_mut().set_scrollback(tab.scrollback);
+
+        frame.render_widget(
+            PseudoTerminal::new(tab.parser.screen()).block(focused_panel_block(
+                process_title(tab),
+                pane_focused,
+                palette,
+            )),
+            terminal_area,
+        );
+
+        if let Some(status_area) = status_area {
+            frame.render_widget(
+                Paragraph::new(process_status_line(tab))
+                    .style(palette.muted_style())
+                    .wrap(Wrap { trim: false }),
+                status_area,
+            );
+        }
+    }
+
+    pub(super) fn open_process_tab(
+        &mut self,
+        spec: ProcessCommandSpec,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        let tab_id = self.next_tab_id;
+        let cwd = if spec.refresh_git_on_exit {
+            self.git_base_dir().to_path_buf()
+        } else {
+            self.current_target_dir()?
+        };
+        let project_environment = if spec.refresh_git_on_exit {
+            ProjectCommandEnvironment::default()
+        } else {
+            self.project_environment_for_new_session(&cwd)
+        };
+        let tab = spawn_process_tab(
+            tab_id,
+            &self.state_dir,
+            &cwd,
+            spec,
+            project_environment,
+            app_tx.clone(),
+        )?;
+        let title = tab.title.clone();
+        self.push_tab_with_id(tab_id, MainTabKind::Process(Box::new(tab)));
+        self.status_message = Some(format!("{title} started"));
+        self.focus_pane = FocusPane::Main;
+        Ok(())
+    }
+
+    pub(super) fn live_process_count(&self) -> usize {
+        self.tabs
+            .iter()
+            .filter(|tab| matches!(&tab.kind, MainTabKind::Process(term) if term.is_running()))
+            .count()
+    }
+
+    pub(super) fn scroll_process_by_id(&mut self, tab_id: u64, delta: isize) {
+        let Some(tab) = self.process_tab_mut_by_id(tab_id) else {
+            return;
+        };
+        tab.scrollback =
+            apply_pty_scrollback_delta(tab.scrollback, delta, PROCESS_SCROLLBACK_LIMIT);
+        tab.parser.screen_mut().set_scrollback(tab.scrollback);
+    }
+
+    pub(super) fn handle_process_tab_key(&mut self, key: KeyEvent) {
+        let Some(tab_id) = self.active_pane_tab_id() else {
+            return;
+        };
+        self.handle_process_tab_key_by_id(tab_id, key);
+    }
+
+    pub(super) fn handle_process_tab_key_by_id(&mut self, tab_id: u64, key: KeyEvent) {
+        let Some(tab) = self.process_tab_mut_by_id(tab_id) else {
+            return;
+        };
+        if !tab.is_running() {
+            return;
+        }
+        let Some(bytes) = encode_key_for_process_pty(key) else {
+            return;
+        };
+        if let Err(error) = write_pty_bytes(tab.writer.as_ref(), &bytes) {
+            self.error_message = Some(error);
+        }
+    }
+
+    pub(super) fn handle_process_tab_paste(&mut self, text: &str) {
+        let Some(tab_id) = self.active_pane_tab_id() else {
+            return;
+        };
+        self.handle_process_tab_paste_by_id(tab_id, text);
+    }
+
+    pub(super) fn handle_process_tab_paste_by_id(&mut self, tab_id: u64, text: &str) {
+        let Some(tab) = self.process_tab_mut_by_id(tab_id) else {
+            return;
+        };
+        if !tab.is_running() {
+            return;
+        }
+        if let Err(error) = write_pty_bytes(tab.writer.as_ref(), text.as_bytes()) {
+            self.error_message = Some(error);
+        }
+    }
+
+    fn process_tab_mut_by_id(&mut self, tab_id: u64) -> Option<&mut ProcessTab> {
+        self.tab_mut_by_id(tab_id)
+            .and_then(|tab| match &mut tab.kind {
+                MainTabKind::Process(tab) => Some(tab.as_mut()),
+                _ => None,
+            })
+    }
+
+    pub(super) fn kill_process_tab(&mut self, tab_id: u64) {
+        if let Some(index) = self.tab_index_by_id(tab_id) {
+            if let MainTabKind::Process(tab) = &mut self.tabs[index].kind
+                && tab.is_running()
+                && let Err(error) = kill_running_process(tab)
+            {
+                self.error_message = Some(format!("terminal kill failed: {error}"));
+            }
+            self.remove_tab_by_index(index);
+            self.status_message = Some("terminal process killed".to_owned());
+        }
+    }
+
+    pub(super) fn kill_all_process_tabs(&mut self) {
+        for tab in &mut self.tabs {
+            if let MainTabKind::Process(term) = &mut tab.kind
+                && term.is_running()
+            {
+                let _ = kill_running_process(term);
+            }
+        }
+    }
+
+    pub(super) fn current_target_dir(&self) -> Result<Utf8PathBuf> {
+        codex_session_launch_dir(&self.target_input, &self.base_dir)
+    }
+
+    pub(super) fn project_environment_for_new_session(
+        &mut self,
+        cwd: &Utf8Path,
+    ) -> ProjectCommandEnvironment {
+        let (config, warning) = load_forgra_config(&self.state_dir);
+        if let Some(warning) = warning {
+            self.config_warning = Some(warning);
+            return ProjectCommandEnvironment::default();
+        }
+        let resolution = resolve_project_environment(cwd, &config.project_environment);
+        if let Some(warning) = resolution.warning {
+            self.status_message = Some(warning);
+        }
+        resolution.environment
+    }
+}
+
+pub(super) fn parse_git_args(args: &str) -> Result<Vec<String>> {
+    let args = args.trim();
+    if args.is_empty() {
+        return Ok(vec!["status".to_owned()]);
+    }
+    shell_words::split(args).map_err(|error| anyhow!("git command parse failed: {error}"))
+}
+
+pub(super) fn git_command_spec(args: Vec<String>) -> ProcessCommandSpec {
+    let args = if args.is_empty() {
+        vec!["status".to_owned()]
+    } else {
+        args
+    };
+    ProcessCommandSpec {
+        title: format!("git {}", args.join(" ")),
+        command: PathBuf::from("git"),
+        transcript_header_command: shell_quote_command_line("git", &args),
+        args,
+        transcript_slug: "git".to_owned(),
+        refresh_git_on_exit: true,
+    }
+}
+
+pub(super) fn terminal_command_spec(command_text: Option<&str>) -> ProcessCommandSpec {
+    let (kind, shell_path) = resolve_default_shell();
+    terminal_command_spec_for(kind, shell_path, command_text)
+}
+
+pub(super) fn terminal_command_spec_for(
+    kind: ShellKind,
+    shell_path: impl Into<PathBuf>,
+    command_text: Option<&str>,
+) -> ProcessCommandSpec {
+    let shell_path = shell_path.into();
+    let command_text = command_text
+        .map(str::trim)
+        .filter(|command| !command.is_empty());
+    let args = shell_args_for(kind, command_text);
+    let title = command_text.map_or_else(
+        || "terminal".to_owned(),
+        |command| format!("terminal: {}", truncate_title(command, 48)),
+    );
+    let transcript_header_command = command_text
+        .map(str::to_owned)
+        .unwrap_or_else(|| shell_name_for_display(&shell_path));
+    ProcessCommandSpec {
+        title,
+        command: shell_path,
+        args,
+        transcript_slug: "terminal".to_owned(),
+        transcript_header_command,
+        refresh_git_on_exit: false,
+    }
+}
+
+pub(super) fn shell_args_for(kind: ShellKind, command_text: Option<&str>) -> Vec<String> {
+    match (kind, command_text) {
+        (ShellKind::PowerShell, Some(command)) => vec![
+            "-NoLogo".to_owned(),
+            "-NoProfile".to_owned(),
+            "-Command".to_owned(),
+            command.to_owned(),
+        ],
+        (ShellKind::PowerShell, None) => {
+            vec!["-NoLogo".to_owned(), "-NoProfile".to_owned()]
+        }
+        (ShellKind::Cmd, Some(command)) => vec!["/C".to_owned(), command.to_owned()],
+        (ShellKind::Sh, Some(command)) => vec!["-lc".to_owned(), command.to_owned()],
+        (ShellKind::Cmd | ShellKind::Sh, None) => Vec::new(),
+    }
+}
+
+#[cfg(windows)]
+fn resolve_default_shell() -> (ShellKind, PathBuf) {
+    for command in ["powershell.exe", "powershell"] {
+        if let Ok(path) = which::which(command) {
+            return (ShellKind::PowerShell, path);
+        }
+    }
+    if let Some(comspec) = std::env::var_os("COMSPEC") {
+        return (ShellKind::Cmd, PathBuf::from(comspec));
+    }
+    (ShellKind::Cmd, PathBuf::from("cmd.exe"))
+}
+
+#[cfg(not(windows))]
+fn resolve_default_shell() -> (ShellKind, PathBuf) {
+    std::env::var_os("SHELL")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(|path| (ShellKind::Sh, path))
+        .unwrap_or_else(|| (ShellKind::Sh, PathBuf::from("sh")))
+}
+
+pub(super) fn spawn_process_tab(
+    tab_id: u64,
+    transcript_base: &Utf8Path,
+    cwd: &Utf8Path,
+    spec: ProcessCommandSpec,
+    project_environment: ProjectCommandEnvironment,
+    app_tx: mpsc::UnboundedSender<TuiMessage>,
+) -> Result<ProcessTab> {
+    let command_line = spec.command_line_label();
+    let spawned = spawn_pty_tab(PtySpawnConfig {
+        target: PtyTabTarget::Process { tab_id },
+        transcript_dir: terminal_transcript_dir(transcript_base),
+        transcript_slug: spec.transcript_slug,
+        command_path: spec.command,
+        args: spec.args,
+        cwd: cwd.to_path_buf(),
+        transcript_header_command: spec.transcript_header_command,
+        project_environment,
+        openpty_context: "opening terminal pty",
+        spawn_context: format!("spawning {command_line}"),
+        output_reader_context: "opening terminal output reader",
+        input_writer_context: "opening terminal input writer",
+        read_error_prefix: "terminal read failed",
+        wait_error_prefix: "terminal wait failed",
+        initial_input: None,
+        initial_input_delay: None,
+        initial_input_error_prefix: None,
+        scrollback_limit: PROCESS_SCROLLBACK_LIMIT,
+        app_tx,
+    })?;
+    Ok(ProcessTab {
+        title: spec.title,
+        command_line,
+        cwd: spawned.cwd,
+        transcript_path: spawned.transcript_path,
+        output_buffer: spawned.output_buffer,
+        parser: spawned.parser,
+        writer: Some(spawned.writer),
+        killer: Some(spawned.killer),
+        master: Some(spawned.master),
+        status: spawned.status,
+        drain_state: spawned.drain_state,
+        scrollback: spawned.scrollback,
+        size: spawned.size,
+        refresh_git_on_exit: spec.refresh_git_on_exit,
+    })
+}
+
+pub(super) fn kill_running_process(tab: &mut ProcessTab) -> std::result::Result<(), String> {
+    kill_pty_process_handles(
+        &mut tab.writer,
+        &mut tab.killer,
+        &mut tab.master,
+        &mut tab.status,
+        &mut tab.drain_state,
+    )
+}
+
+pub(super) fn clear_process_handles(tab: &mut ProcessTab) {
+    clear_pty_process_handles(&mut tab.writer, &mut tab.killer, &mut tab.master);
+}
+
+pub(super) fn encode_key_for_process_pty(key: KeyEvent) -> Option<Vec<u8>> {
+    encode_key_for_pty(key)
+}
+
+pub(super) fn terminal_transcript_dir(base: &Utf8Path) -> Utf8PathBuf {
+    forgra_root(base).join("terminal")
+}
+
+fn process_title(tab: &ProcessTab) -> String {
+    tab.status.tab_title(&tab.title, &tab.title)
+}
+
+fn process_status_line(tab: &ProcessTab) -> String {
+    tab.status.transcript_status_line(&tab.transcript_path)
+}
+
+fn shell_label(command: &Path) -> String {
+    command.file_name().map_or_else(
+        || command.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+pub(super) fn truncate_title(value: &str, max_chars: usize) -> String {
+    truncate_display_width_ascii(value, max_chars)
+}

@@ -1,0 +1,1421 @@
+use super::*;
+use unicode_width::UnicodeWidthChar;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct ComposerPromptViewport {
+    pub(in crate::tui) rows: Vec<String>,
+    pub(in crate::tui) row_ranges: Vec<Option<(usize, usize)>>,
+    pub(in crate::tui) marker_row: usize,
+    pub(in crate::tui) end_row: usize,
+    pub(in crate::tui) cursor_row: usize,
+    pub(in crate::tui) cursor_col: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct ComposerPromptMousePosition {
+    pub(in crate::tui) raw_cursor: usize,
+    pub(in crate::tui) selection_target: Option<(usize, usize)>,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct ComposerPromptDisplayModel {
+    pub(in crate::tui) text: String,
+    pub(in crate::tui) marker_ranges: Vec<(usize, usize)>,
+    segments: Vec<ComposerPromptDisplaySegment>,
+}
+
+#[derive(Debug, Clone)]
+struct ComposerPromptDisplaySegment {
+    display_start: usize,
+    display_end: usize,
+    raw_start: usize,
+    raw_end: usize,
+    marker: bool,
+}
+
+impl ComposerPromptDisplayModel {
+    pub(in crate::tui) fn display_cursor_for_raw(&self, prompt: &str, raw_cursor: usize) -> usize {
+        let raw_cursor = clamp_to_char_boundary(prompt, raw_cursor);
+        for segment in &self.segments {
+            if segment.marker && raw_cursor == segment.raw_start {
+                return segment.display_start;
+            }
+            if segment.marker && raw_cursor > segment.raw_start && raw_cursor <= segment.raw_end {
+                return segment.display_end;
+            }
+            if segment.marker || raw_cursor < segment.raw_start || raw_cursor > segment.raw_end {
+                continue;
+            }
+            let offset = raw_cursor.saturating_sub(segment.raw_start);
+            return segment.display_start.saturating_add(clamp_to_char_boundary(
+                &self.text[segment.display_start..segment.display_end],
+                offset,
+            ));
+        }
+        self.text.len()
+    }
+
+    pub(in crate::tui) fn raw_cursor_for_display(&self, display_cursor: usize) -> usize {
+        let display_cursor = clamp_to_char_boundary(&self.text, display_cursor);
+        for segment in &self.segments {
+            if segment.marker
+                && display_cursor >= segment.display_start
+                && display_cursor <= segment.display_end
+            {
+                return segment.raw_end;
+            }
+        }
+        for segment in &self.segments {
+            if segment.marker
+                || display_cursor < segment.display_start
+                || display_cursor > segment.display_end
+            {
+                continue;
+            }
+            let offset = display_cursor.saturating_sub(segment.display_start);
+            return segment.raw_start.saturating_add(clamp_to_char_boundary(
+                &self.text[segment.display_start..segment.display_end],
+                offset,
+            ));
+        }
+        self.segments.last().map_or(0, |segment| segment.raw_end)
+    }
+
+    fn raw_block_for_display(&self, display_cursor: usize) -> Option<(usize, usize)> {
+        let display_cursor = clamp_to_char_boundary(&self.text, display_cursor);
+        self.segments
+            .iter()
+            .find(|segment| {
+                segment.marker
+                    && display_cursor >= segment.display_start
+                    && display_cursor < segment.display_end
+            })
+            .map(|segment| (segment.raw_start, segment.raw_end))
+    }
+
+    fn raw_range_for_display_range(
+        &self,
+        display_start: usize,
+        display_end: usize,
+    ) -> Option<(usize, usize)> {
+        if display_start >= display_end {
+            return None;
+        }
+        self.segments
+            .iter()
+            .filter(|segment| !segment.marker)
+            .find(|segment| {
+                display_start >= segment.display_start && display_end <= segment.display_end
+            })
+            .and_then(|segment| {
+                let text = &self.text[segment.display_start..segment.display_end];
+                let start = segment.raw_start.saturating_add(clamp_to_char_boundary(
+                    text,
+                    display_start.saturating_sub(segment.display_start),
+                ));
+                let end = segment.raw_start.saturating_add(clamp_to_char_boundary(
+                    text,
+                    display_end.saturating_sub(segment.display_start),
+                ));
+                (start < end).then_some((start, end))
+            })
+    }
+
+    pub(in crate::tui) fn display_ranges_for_raw_range(
+        &self,
+        raw_start: usize,
+        raw_end: usize,
+    ) -> Vec<(usize, usize)> {
+        if raw_start >= raw_end {
+            return Vec::new();
+        }
+        let mut ranges = Vec::new();
+        for segment in &self.segments {
+            if raw_start >= segment.raw_end || raw_end <= segment.raw_start {
+                continue;
+            }
+            if segment.marker {
+                ranges.push((segment.display_start, segment.display_end));
+                continue;
+            }
+            let start_offset = raw_start
+                .saturating_sub(segment.raw_start)
+                .min(segment.raw_end.saturating_sub(segment.raw_start));
+            let end_offset = raw_end
+                .saturating_sub(segment.raw_start)
+                .min(segment.raw_end.saturating_sub(segment.raw_start));
+            let display_start = segment.display_start.saturating_add(clamp_to_char_boundary(
+                &self.text[segment.display_start..segment.display_end],
+                start_offset,
+            ));
+            let display_end = segment.display_start.saturating_add(clamp_to_char_boundary(
+                &self.text[segment.display_start..segment.display_end],
+                end_offset,
+            ));
+            if display_start < display_end {
+                ranges.push((display_start, display_end));
+            }
+        }
+        ranges
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct ComposerPromptRenderCacheKey {
+    pub(in crate::tui) prompt: String,
+    pub(in crate::tui) collapsed_pastes: Vec<CollapsedPasteBlock>,
+    pub(in crate::tui) prompt_width: usize,
+    pub(in crate::tui) workflow_ids: Vec<String>,
+    pub(in crate::tui) skill_names: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct ComposerPromptRenderData {
+    pub(in crate::tui) display_model: ComposerPromptDisplayModel,
+    pub(in crate::tui) visual_rows: Vec<ComposerVisualRow>,
+    pub(in crate::tui) mention_ranges: Vec<(usize, usize)>,
+    pub(in crate::tui) syntax_ranges: Vec<ComposerSyntaxRange>,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct ComposerPromptRenderCache {
+    pub(in crate::tui) key: ComposerPromptRenderCacheKey,
+    pub(in crate::tui) data: ComposerPromptRenderData,
+    #[cfg(test)]
+    pub(in crate::tui) generation: u64,
+}
+
+impl ComposerPromptRenderCache {
+    pub(in crate::tui) fn matches(
+        &self,
+        prompt: &str,
+        collapsed_pastes: &[CollapsedPasteBlock],
+        prompt_width: usize,
+        workflow_ids: &[String],
+        skill_names: &[String],
+    ) -> bool {
+        self.key.prompt == prompt
+            && self.key.collapsed_pastes == collapsed_pastes
+            && self.key.prompt_width == prompt_width
+            && self.key.workflow_ids == workflow_ids
+            && self.key.skill_names == skill_names
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn key(&self) -> &ComposerPromptRenderCacheKey {
+        &self.key
+    }
+}
+
+impl ComposerPromptRenderCacheKey {
+    #[cfg(test)]
+    pub(in crate::tui) fn prompt(&self) -> &str {
+        &self.prompt
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn prompt_width(&self) -> usize {
+        self.prompt_width
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn workflow_ids(&self) -> &[String] {
+        &self.workflow_ids
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn skill_names(&self) -> &[String] {
+        &self.skill_names
+    }
+}
+
+pub(in crate::tui) fn composer_prompt_display_model(
+    composer: &ComposerState,
+) -> ComposerPromptDisplayModel {
+    let mut text = String::new();
+    let mut segments = Vec::new();
+    let mut marker_ranges = Vec::new();
+    let mut raw = 0;
+
+    for block in composer_valid_collapsed_pastes(composer) {
+        if raw < block.start {
+            push_prompt_display_text_segment(
+                &composer.prompt,
+                raw,
+                block.start,
+                &mut text,
+                &mut segments,
+            );
+        }
+
+        let marker = format!("[{} lines pasted]", block.line_count);
+        let display_start = text.len();
+        text.push_str(&marker);
+        let display_end = text.len();
+        marker_ranges.push((display_start, display_end));
+        segments.push(ComposerPromptDisplaySegment {
+            display_start,
+            display_end,
+            raw_start: block.start,
+            raw_end: block.end,
+            marker: true,
+        });
+        raw = block.end;
+    }
+
+    if raw < composer.prompt.len() {
+        push_prompt_display_text_segment(
+            &composer.prompt,
+            raw,
+            composer.prompt.len(),
+            &mut text,
+            &mut segments,
+        );
+    }
+
+    ComposerPromptDisplayModel {
+        text,
+        marker_ranges,
+        segments,
+    }
+}
+
+pub(in crate::tui) fn composer_valid_collapsed_pastes(
+    composer: &ComposerState,
+) -> Vec<CollapsedPasteBlock> {
+    let mut blocks = composer
+        .collapsed_pastes
+        .iter()
+        .filter(|block| {
+            block.start < block.end
+                && block.end <= composer.prompt.len()
+                && composer.prompt.is_char_boundary(block.start)
+                && composer.prompt.is_char_boundary(block.end)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    blocks.sort_by_key(|block| (block.start, block.end));
+    blocks
+}
+
+fn push_prompt_display_text_segment(
+    prompt: &str,
+    raw_start: usize,
+    raw_end: usize,
+    text: &mut String,
+    segments: &mut Vec<ComposerPromptDisplaySegment>,
+) {
+    let display_start = text.len();
+    text.push_str(&prompt[raw_start..raw_end]);
+    let display_end = text.len();
+    segments.push(ComposerPromptDisplaySegment {
+        display_start,
+        display_end,
+        raw_start,
+        raw_end,
+        marker: false,
+    });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct ComposerSyntaxRange {
+    start: usize,
+    end: usize,
+    kind: ComposerSyntaxKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComposerSyntaxKind {
+    Command,
+    Flag,
+    Bracket,
+    StringValue,
+    Number,
+    Placeholder,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::tui) struct ComposerPromptStyles {
+    base: Style,
+    selection: Style,
+    mention: Style,
+    command: Style,
+    flag: Style,
+    bracket: Style,
+    string_value: Style,
+    number: Style,
+    placeholder: Style,
+}
+
+impl ComposerPromptStyles {
+    pub(in crate::tui) fn new(base: Style, palette: ThemePalette) -> Self {
+        let bg = palette.composer_bg;
+        Self {
+            base,
+            selection: palette.selection_style(),
+            mention: palette.composer_accent_style(),
+            command: Style::default()
+                .fg(palette.accent)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+            flag: Style::default().fg(palette.warning).bg(bg),
+            bracket: Style::default().fg(palette.skipped).bg(bg),
+            string_value: Style::default().fg(palette.success).bg(bg),
+            number: Style::default().fg(palette.warning).bg(bg),
+            placeholder: Style::default().fg(palette.renamed).bg(bg),
+        }
+    }
+
+    fn syntax_style(self, kind: ComposerSyntaxKind) -> Style {
+        match kind {
+            ComposerSyntaxKind::Command => self.command,
+            ComposerSyntaxKind::Flag => self.flag,
+            ComposerSyntaxKind::Bracket => self.bracket,
+            ComposerSyntaxKind::StringValue => self.string_value,
+            ComposerSyntaxKind::Number => self.number,
+            ComposerSyntaxKind::Placeholder => self.placeholder,
+        }
+    }
+}
+
+pub(in crate::tui) fn composer_prompt_syntax_ranges(
+    prompt: &str,
+    workflows: &[WorkflowSummary],
+    skills: &[String],
+) -> Vec<ComposerSyntaxRange> {
+    let leading_len = prompt.len().saturating_sub(prompt.trim_start().len());
+    let line = &prompt[leading_len..];
+    if !line.starts_with('/') {
+        return Vec::new();
+    }
+
+    let (token, _) = split_slash_command_line(line);
+    if token.is_empty() || !slash_command_token_has_syntax_match(token, workflows, skills) {
+        return Vec::new();
+    }
+
+    let mut ranges = Vec::new();
+    push_composer_syntax_range(
+        &mut ranges,
+        leading_len,
+        leading_len + token.len(),
+        ComposerSyntaxKind::Command,
+    );
+
+    let rest_start = leading_len + token.len();
+    if token == "/for-each" {
+        push_for_each_syntax_ranges(prompt, rest_start, &mut ranges);
+    } else {
+        push_generic_option_syntax_ranges(prompt, rest_start, &mut ranges);
+    }
+    ranges.sort_by_key(|range| (range.start, range.end));
+    ranges
+}
+
+fn slash_command_token_has_syntax_match(
+    token: &str,
+    workflows: &[WorkflowSummary],
+    skills: &[String],
+) -> bool {
+    slash_command_entries_with_skills(workflows, skills)
+        .into_iter()
+        .any(|command| command.name == token || command.name.starts_with(token))
+}
+
+fn push_generic_option_syntax_ranges(
+    prompt: &str,
+    start: usize,
+    ranges: &mut Vec<ComposerSyntaxRange>,
+) {
+    let mut cursor = start;
+    while let Some(word) = next_composer_syntax_word(prompt, cursor) {
+        let raw = &prompt[word.start..word.end];
+        if raw.starts_with('-') && raw.len() > 1 {
+            push_composer_syntax_range(ranges, word.start, word.end, ComposerSyntaxKind::Flag);
+        }
+        cursor = word.end;
+    }
+}
+
+fn push_for_each_syntax_ranges(prompt: &str, start: usize, ranges: &mut Vec<ComposerSyntaxRange>) {
+    let mut cursor = start;
+    let mut leading_depends = true;
+    while let Some(word) = next_composer_syntax_word(prompt, cursor) {
+        let raw = &prompt[word.start..word.end];
+        if leading_depends && raw == "--depends-on" {
+            push_composer_syntax_range(ranges, word.start, word.end, ComposerSyntaxKind::Flag);
+            if let Some(value) = next_composer_syntax_word(prompt, word.end) {
+                push_string_value_ranges_with_placeholders(ranges, prompt, value.start, value.end);
+                cursor = value.end;
+            } else {
+                cursor = word.end;
+            }
+            continue;
+        }
+
+        leading_depends = false;
+        match raw {
+            "--items" => {
+                push_composer_syntax_range(ranges, word.start, word.end, ComposerSyntaxKind::Flag);
+                if let Some((list_start, list_end)) = next_for_each_bracket_list(prompt, word.end) {
+                    push_bracket_list_syntax_ranges(ranges, prompt, list_start, list_end);
+                    cursor = list_end;
+                } else {
+                    cursor = word.end;
+                }
+            }
+            "--from-prompt" | "--do" => {
+                push_composer_syntax_range(ranges, word.start, word.end, ComposerSyntaxKind::Flag);
+                if let Some(value) = next_composer_syntax_word(prompt, word.end) {
+                    push_string_value_ranges_with_placeholders(
+                        ranges,
+                        prompt,
+                        value.start,
+                        value.end,
+                    );
+                    cursor = value.end;
+                } else {
+                    cursor = word.end;
+                }
+            }
+            "--serial" => {
+                push_composer_syntax_range(ranges, word.start, word.end, ComposerSyntaxKind::Flag);
+                cursor = word.end;
+            }
+            "--max-items" => {
+                push_composer_syntax_range(ranges, word.start, word.end, ComposerSyntaxKind::Flag);
+                if let Some(value) = next_composer_syntax_word(prompt, word.end) {
+                    if prompt[value.start..value.end]
+                        .chars()
+                        .all(|ch| ch.is_ascii_digit())
+                    {
+                        push_composer_syntax_range(
+                            ranges,
+                            value.start,
+                            value.end,
+                            ComposerSyntaxKind::Number,
+                        );
+                    }
+                    cursor = value.end;
+                } else {
+                    cursor = word.end;
+                }
+            }
+            _ if for_each_flag_is_known_prefix(raw, leading_depends) => {
+                push_composer_syntax_range(ranges, word.start, word.end, ComposerSyntaxKind::Flag);
+                cursor = word.end;
+            }
+            _ => {
+                cursor = word.end;
+            }
+        }
+    }
+    push_placeholder_syntax_ranges(ranges, prompt, start, prompt.len());
+}
+
+fn for_each_flag_is_known_prefix(raw: &str, leading_depends: bool) -> bool {
+    if raw.len() <= 2 || !raw.starts_with("--") {
+        return false;
+    }
+    [
+        "--items",
+        "--from-prompt",
+        "--do",
+        "--serial",
+        "--max-items",
+    ]
+    .into_iter()
+    .chain(leading_depends.then_some("--depends-on"))
+    .any(|flag| flag.starts_with(raw))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ComposerSyntaxWord {
+    start: usize,
+    end: usize,
+}
+
+fn next_composer_syntax_word(prompt: &str, start: usize) -> Option<ComposerSyntaxWord> {
+    let mut cursor = skip_composer_syntax_whitespace(prompt, start);
+    if cursor >= prompt.len() {
+        return None;
+    }
+
+    let word_start = cursor;
+    let mut quote = None;
+    while cursor < prompt.len() {
+        let ch = prompt[cursor..]
+            .chars()
+            .next()
+            .expect("cursor is within prompt");
+        if let Some(quote_char) = quote {
+            cursor += ch.len_utf8();
+            if ch == quote_char {
+                quote = None;
+            } else if quote_char == '"'
+                && ch == '\\'
+                && let Some(escaped) = prompt[cursor..].chars().next()
+            {
+                cursor += escaped.len_utf8();
+            }
+            continue;
+        }
+
+        if ch.is_whitespace() {
+            break;
+        }
+        cursor += ch.len_utf8();
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '\\' => {
+                if let Some(escaped) = prompt[cursor..].chars().next() {
+                    cursor += escaped.len_utf8();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Some(ComposerSyntaxWord {
+        start: word_start,
+        end: cursor,
+    })
+}
+
+pub(in crate::tui) fn skip_composer_syntax_whitespace(prompt: &str, start: usize) -> usize {
+    let mut cursor = start.min(prompt.len());
+    while cursor < prompt.len() {
+        let ch = prompt[cursor..]
+            .chars()
+            .next()
+            .expect("cursor is within prompt");
+        if !ch.is_whitespace() {
+            break;
+        }
+        cursor += ch.len_utf8();
+    }
+    cursor
+}
+
+fn next_for_each_bracket_list(prompt: &str, start: usize) -> Option<(usize, usize)> {
+    let mut cursor = skip_composer_syntax_whitespace(prompt, start);
+    if !prompt[cursor..].starts_with('[') {
+        return None;
+    }
+
+    let list_start = cursor;
+    cursor += '['.len_utf8();
+    let mut escaped = false;
+    while cursor < prompt.len() {
+        let ch = prompt[cursor..]
+            .chars()
+            .next()
+            .expect("cursor is within prompt");
+        cursor += ch.len_utf8();
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            ']' => return Some((list_start, cursor)),
+            _ => {}
+        }
+    }
+    Some((list_start, prompt.len()))
+}
+
+fn push_bracket_list_syntax_ranges(
+    ranges: &mut Vec<ComposerSyntaxRange>,
+    prompt: &str,
+    start: usize,
+    end: usize,
+) {
+    let mut item_start = start;
+    let mut cursor = start;
+    let mut escaped = false;
+    while cursor < end {
+        let ch = prompt[cursor..]
+            .chars()
+            .next()
+            .expect("cursor is within bracket list");
+        let ch_start = cursor;
+        cursor += ch.len_utf8();
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if matches!(ch, '[' | ']' | ',') {
+            push_trimmed_string_value_range(ranges, prompt, item_start, ch_start);
+            push_composer_syntax_range(ranges, ch_start, cursor, ComposerSyntaxKind::Bracket);
+            item_start = cursor;
+        }
+    }
+    push_trimmed_string_value_range(ranges, prompt, item_start, end);
+}
+
+fn push_trimmed_string_value_range(
+    ranges: &mut Vec<ComposerSyntaxRange>,
+    prompt: &str,
+    start: usize,
+    end: usize,
+) {
+    let mut trimmed_start = start;
+    while trimmed_start < end {
+        let ch = prompt[trimmed_start..]
+            .chars()
+            .next()
+            .expect("trim start is within prompt");
+        if !ch.is_whitespace() {
+            break;
+        }
+        trimmed_start += ch.len_utf8();
+    }
+    let mut trimmed_end = end;
+    while trimmed_end > trimmed_start {
+        let ch = prompt[..trimmed_end]
+            .chars()
+            .next_back()
+            .expect("trim end is within prompt");
+        if !ch.is_whitespace() {
+            break;
+        }
+        trimmed_end -= ch.len_utf8();
+    }
+    push_string_value_ranges_with_placeholders(ranges, prompt, trimmed_start, trimmed_end);
+}
+
+fn push_string_value_ranges_with_placeholders(
+    ranges: &mut Vec<ComposerSyntaxRange>,
+    prompt: &str,
+    start: usize,
+    end: usize,
+) {
+    let mut cursor = start;
+    while let Some((placeholder_start, placeholder_end)) =
+        next_item_placeholder_range(prompt, cursor, end)
+    {
+        push_composer_syntax_range(
+            ranges,
+            cursor,
+            placeholder_start,
+            ComposerSyntaxKind::StringValue,
+        );
+        push_composer_syntax_range(
+            ranges,
+            placeholder_start,
+            placeholder_end,
+            ComposerSyntaxKind::Placeholder,
+        );
+        cursor = placeholder_end;
+    }
+    push_composer_syntax_range(ranges, cursor, end, ComposerSyntaxKind::StringValue);
+}
+
+fn push_placeholder_syntax_ranges(
+    ranges: &mut Vec<ComposerSyntaxRange>,
+    prompt: &str,
+    start: usize,
+    end: usize,
+) {
+    let mut cursor = start;
+    while let Some((placeholder_start, placeholder_end)) =
+        next_item_placeholder_range(prompt, cursor, end)
+    {
+        if !composer_syntax_ranges_overlap(ranges, placeholder_start, placeholder_end) {
+            push_composer_syntax_range(
+                ranges,
+                placeholder_start,
+                placeholder_end,
+                ComposerSyntaxKind::Placeholder,
+            );
+        }
+        cursor = placeholder_end;
+    }
+}
+
+fn next_item_placeholder_range(prompt: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    prompt[start..end]
+        .find(FOR_EACH_ITEM_PLACEHOLDER)
+        .map(|offset| {
+            let range_start = start + offset;
+            (range_start, range_start + FOR_EACH_ITEM_PLACEHOLDER.len())
+        })
+}
+
+fn push_composer_syntax_range(
+    ranges: &mut Vec<ComposerSyntaxRange>,
+    start: usize,
+    end: usize,
+    kind: ComposerSyntaxKind,
+) {
+    if start < end {
+        ranges.push(ComposerSyntaxRange { start, end, kind });
+    }
+}
+
+fn composer_syntax_ranges_overlap(
+    ranges: &[ComposerSyntaxRange],
+    start: usize,
+    end: usize,
+) -> bool {
+    ranges
+        .iter()
+        .any(|range| range.start < end && start < range.end)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::tui) struct ComposerPromptSpanRanges<'a> {
+    pub(in crate::tui) selection: &'a [(usize, usize)],
+    pub(in crate::tui) marker: &'a [(usize, usize)],
+    pub(in crate::tui) mention: &'a [(usize, usize)],
+    pub(in crate::tui) syntax: &'a [ComposerSyntaxRange],
+}
+
+pub(in crate::tui) fn composer_prompt_spans(
+    prompt: &str,
+    start: usize,
+    end: usize,
+    styles: ComposerPromptStyles,
+    ranges: ComposerPromptSpanRanges<'_>,
+) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut cursor = start;
+    while cursor < end {
+        let next_selection_range = ranges
+            .selection
+            .iter()
+            .copied()
+            .find(|(_, selection_end)| *selection_end > cursor);
+        if let Some((selection_start, selection_end)) = next_selection_range
+            && selection_start < end
+        {
+            if cursor < selection_start {
+                let normal_end = selection_start.min(end);
+                spans.extend(composer_prompt_spans(
+                    prompt,
+                    cursor,
+                    normal_end,
+                    styles,
+                    ComposerPromptSpanRanges {
+                        selection: &[],
+                        ..ranges
+                    },
+                ));
+                cursor = normal_end;
+                continue;
+            }
+            let styled_end = selection_end.min(end);
+            spans.push(Span::styled(
+                prompt[cursor..styled_end].to_owned(),
+                styles.selection,
+            ));
+            cursor = styled_end;
+            continue;
+        }
+        let next_marker_range = ranges
+            .marker
+            .iter()
+            .copied()
+            .find(|(_, marker_end)| *marker_end > cursor);
+        if let Some((marker_start, marker_end)) = next_marker_range
+            && marker_start < end
+        {
+            if cursor < marker_start {
+                let normal_end = marker_start.min(end);
+                spans.extend(composer_prompt_spans(
+                    prompt,
+                    cursor,
+                    normal_end,
+                    styles,
+                    ComposerPromptSpanRanges {
+                        selection: &[],
+                        marker: &[],
+                        ..ranges
+                    },
+                ));
+                cursor = normal_end;
+                continue;
+            }
+            let styled_end = marker_end.min(end);
+            spans.push(Span::styled(
+                prompt[cursor..styled_end].to_owned(),
+                styles.mention,
+            ));
+            cursor = styled_end;
+            continue;
+        }
+        let next_range = ranges
+            .mention
+            .iter()
+            .copied()
+            .find(|(_, mention_end)| *mention_end > cursor);
+        if let Some((mention_start, mention_end)) = next_range
+            && mention_start < end
+        {
+            if cursor < mention_start {
+                let normal_end = mention_start.min(end);
+                spans.extend(composer_prompt_spans(
+                    prompt,
+                    cursor,
+                    normal_end,
+                    styles,
+                    ComposerPromptSpanRanges {
+                        selection: &[],
+                        marker: &[],
+                        ..ranges
+                    },
+                ));
+                cursor = normal_end;
+                continue;
+            }
+            let styled_end = mention_end.min(end);
+            spans.push(Span::styled(
+                prompt[cursor..styled_end].to_owned(),
+                styles.mention,
+            ));
+            cursor = styled_end;
+            continue;
+        }
+        let next_syntax_range = ranges
+            .syntax
+            .iter()
+            .copied()
+            .find(|range| range.end > cursor);
+        if let Some(syntax_range) = next_syntax_range
+            && syntax_range.start < end
+        {
+            if cursor < syntax_range.start {
+                let normal_end = syntax_range.start.min(end);
+                spans.push(Span::styled(
+                    prompt[cursor..normal_end].to_owned(),
+                    styles.base,
+                ));
+                cursor = normal_end;
+                continue;
+            }
+            let styled_end = syntax_range.end.min(end);
+            spans.push(Span::styled(
+                prompt[cursor..styled_end].to_owned(),
+                styles.syntax_style(syntax_range.kind),
+            ));
+            cursor = styled_end;
+        } else {
+            spans.push(Span::styled(prompt[cursor..end].to_owned(), styles.base));
+            break;
+        }
+    }
+    spans
+}
+
+#[cfg(test)]
+pub(in crate::tui) fn composer_prompt_viewport_with_rows(
+    prompt: &str,
+    prompt_width: usize,
+    row_count: usize,
+) -> ComposerPromptViewport {
+    text_viewport_at(
+        prompt,
+        prompt_width,
+        prompt.len(),
+        Some(COMPOSER_HINT),
+        row_count,
+        true,
+    )
+}
+
+pub(in crate::tui) fn dialog_text_viewport_at(
+    text: &str,
+    text_width: usize,
+    cursor: usize,
+) -> ComposerPromptViewport {
+    three_row_text_viewport_at(text, text_width, cursor, None, true)
+}
+
+fn three_row_text_viewport_at(
+    text: &str,
+    text_width: usize,
+    cursor: usize,
+    empty_hint: Option<&str>,
+    center_single_row: bool,
+) -> ComposerPromptViewport {
+    text_viewport_at(
+        text,
+        text_width,
+        cursor,
+        empty_hint,
+        COMPOSER_PROMPT_ROW_COUNT,
+        center_single_row,
+    )
+}
+
+fn text_viewport_at(
+    text: &str,
+    text_width: usize,
+    cursor: usize,
+    empty_hint: Option<&str>,
+    row_count: usize,
+    center_single_row: bool,
+) -> ComposerPromptViewport {
+    let cursor = clamp_to_char_boundary(text, cursor);
+    let visual_rows = prompt_visual_rows_for_viewport(text, text_width, empty_hint);
+    composer_prompt_viewport_from_visual_rows(
+        text,
+        &visual_rows,
+        cursor,
+        row_count,
+        center_single_row,
+    )
+}
+
+pub(in crate::tui) fn prompt_visual_rows_for_viewport(
+    text: &str,
+    text_width: usize,
+    empty_hint: Option<&str>,
+) -> Vec<ComposerVisualRow> {
+    if text.is_empty() {
+        vec![ComposerVisualRow {
+            text: empty_hint.unwrap_or_default().to_owned(),
+            start: 0,
+            end: 0,
+        }]
+    } else {
+        prompt_visual_rows(text, text_width)
+    }
+}
+
+pub(in crate::tui) fn composer_prompt_viewport_from_visual_rows(
+    text: &str,
+    visual_rows: &[ComposerVisualRow],
+    cursor: usize,
+    row_count: usize,
+    center_single_row: bool,
+) -> ComposerPromptViewport {
+    let cursor = clamp_to_char_boundary(text, cursor);
+    let mut rows = vec![String::new(); row_count];
+    let mut row_ranges = vec![None; row_count];
+    if row_count == 0 {
+        return ComposerPromptViewport {
+            rows,
+            row_ranges,
+            marker_row: 0,
+            end_row: 0,
+            cursor_row: 0,
+            cursor_col: 0,
+        };
+    }
+    let visual_len = visual_rows.len();
+    let cursor_visual_row = cursor_visual_row(visual_rows, cursor);
+    let (start, marker_row, end_row, cursor_row) = match visual_len {
+        0 | 1 if center_single_row => {
+            let row = (row_count / 2).min(row_count.saturating_sub(1));
+            (0, row, row, row)
+        }
+        0 | 1 => (0, 0, 0, 0),
+        len if len <= row_count => (
+            0,
+            0,
+            len.saturating_sub(1),
+            cursor_visual_row
+                .min(len.saturating_sub(1))
+                .min(row_count.saturating_sub(1)),
+        ),
+        len => {
+            let latest_start = len - row_count;
+            let start = cursor_visual_row.min(latest_start);
+            (
+                start,
+                0,
+                row_count.saturating_sub(1),
+                cursor_visual_row
+                    .saturating_sub(start)
+                    .min(row_count.saturating_sub(1)),
+            )
+        }
+    };
+
+    for (target_row, visual_row) in visual_rows.iter().skip(start).take(row_count).enumerate() {
+        let row_index = if visual_len == 1 && center_single_row {
+            marker_row
+        } else {
+            target_row
+        };
+        if row_index < row_count {
+            rows[row_index] = visual_row.text.clone();
+            row_ranges[row_index] = Some((visual_row.start, visual_row.end));
+        }
+    }
+
+    let cursor_col = row_ranges
+        .get(cursor_row)
+        .and_then(|range| *range)
+        .map_or(0, |(start, end)| {
+            prompt_display_width_between(text, start, cursor.clamp(start, end))
+        });
+
+    ComposerPromptViewport {
+        rows,
+        row_ranges,
+        marker_row,
+        end_row,
+        cursor_row,
+        cursor_col,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct ComposerVisualRow {
+    text: String,
+    start: usize,
+    end: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CurrentPromptRow {
+    chars: Vec<(usize, char)>,
+}
+
+impl CurrentPromptRow {
+    fn is_empty(&self) -> bool {
+        self.chars.is_empty()
+    }
+
+    fn width(&self) -> usize {
+        self.chars
+            .iter()
+            .map(|(_, ch)| ch.width().unwrap_or(0))
+            .sum()
+    }
+
+    fn push(&mut self, index: usize, ch: char) {
+        self.chars.push((index, ch));
+    }
+
+    fn clear(&mut self) {
+        self.chars.clear();
+    }
+
+    fn last_space_index(&self) -> Option<usize> {
+        self.chars.iter().rposition(|(_, ch)| ch.is_whitespace())
+    }
+
+    fn trimmed_end_row(&self) -> Option<ComposerVisualRow> {
+        row_from_chars(trim_trailing_whitespace(self.chars.clone()))
+    }
+
+    fn full_row(&self) -> Option<ComposerVisualRow> {
+        row_from_chars(self.chars.clone())
+    }
+}
+
+fn prompt_visual_rows(prompt: &str, max_width: usize) -> Vec<ComposerVisualRow> {
+    let mut rows = Vec::new();
+    let mut line_start = 0;
+    for line in prompt.split('\n') {
+        rows.extend(wrap_prompt_line(line, line_start, max_width));
+        line_start += line.len().saturating_add(1);
+    }
+    rows
+}
+
+fn wrap_prompt_line(line: &str, line_start: usize, max_width: usize) -> Vec<ComposerVisualRow> {
+    if line.is_empty() {
+        return vec![ComposerVisualRow {
+            text: String::new(),
+            start: line_start,
+            end: line_start,
+        }];
+    }
+    if max_width == 0 {
+        return vec![ComposerVisualRow {
+            text: String::new(),
+            start: line_start,
+            end: line_start,
+        }];
+    }
+
+    let mut rows = Vec::new();
+    let mut current = CurrentPromptRow::default();
+    for (offset, ch) in line.char_indices() {
+        append_wrapped_char(&mut rows, &mut current, line_start + offset, ch, max_width);
+    }
+    if let Some(row) = current.full_row() {
+        rows.push(row);
+    }
+    rows
+}
+
+fn append_wrapped_char(
+    rows: &mut Vec<ComposerVisualRow>,
+    current: &mut CurrentPromptRow,
+    index: usize,
+    ch: char,
+    max_width: usize,
+) {
+    let char_width = ch.width().unwrap_or(0);
+    if current.width().saturating_add(char_width) <= max_width || current.is_empty() {
+        current.push(index, ch);
+        return;
+    }
+
+    if ch.is_whitespace() {
+        if let Some(row) = current.trimmed_end_row()
+            && !row.text.is_empty()
+        {
+            rows.push(row);
+        }
+        current.clear();
+        return;
+    }
+
+    if let Some(space_index) = current.last_space_index() {
+        let row_chars = trim_trailing_whitespace(current.chars[..space_index].to_vec());
+        if let Some(row) = row_from_chars(row_chars)
+            && !row.text.is_empty()
+        {
+            rows.push(row);
+        }
+        current.chars = trim_leading_whitespace(current.chars[space_index + 1..].to_vec());
+        append_wrapped_char(rows, current, index, ch, max_width);
+        return;
+    }
+
+    if let Some(row) = current.full_row() {
+        rows.push(row);
+    }
+    current.clear();
+    current.push(index, ch);
+}
+
+fn trim_trailing_whitespace(mut chars: Vec<(usize, char)>) -> Vec<(usize, char)> {
+    while chars.last().is_some_and(|(_, ch)| ch.is_whitespace()) {
+        chars.pop();
+    }
+    chars
+}
+
+fn trim_leading_whitespace(chars: Vec<(usize, char)>) -> Vec<(usize, char)> {
+    chars
+        .into_iter()
+        .skip_while(|(_, ch)| ch.is_whitespace())
+        .collect()
+}
+
+fn row_from_chars(chars: Vec<(usize, char)>) -> Option<ComposerVisualRow> {
+    let start = chars.first().map(|(index, _)| *index)?;
+    let end = chars
+        .last()
+        .map(|(index, ch)| index.saturating_add(ch.len_utf8()))?;
+    Some(ComposerVisualRow {
+        text: chars.iter().map(|(_, ch)| *ch).collect(),
+        start,
+        end,
+    })
+}
+
+pub(in crate::tui) fn cursor_visual_row(rows: &[ComposerVisualRow], cursor: usize) -> usize {
+    if rows.is_empty() {
+        return 0;
+    }
+    for (index, row) in rows.iter().enumerate() {
+        if cursor >= row.start && cursor <= row.end {
+            return index;
+        }
+        if cursor < row.start {
+            return index.saturating_sub(1);
+        }
+    }
+    rows.len() - 1
+}
+
+fn prompt_display_width_between(prompt: &str, start: usize, end: usize) -> usize {
+    if start >= end || start >= prompt.len() {
+        return 0;
+    }
+    prompt[start..end.min(prompt.len())]
+        .chars()
+        .map(|ch| ch.width().unwrap_or(0))
+        .sum()
+}
+
+pub(in crate::tui) fn normalized_physical_line_count(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let counted = text.strip_suffix('\n').unwrap_or(text);
+    if counted.is_empty() {
+        return 1;
+    }
+    counted.chars().filter(|ch| *ch == '\n').count() + 1
+}
+
+pub(in crate::tui) fn composer_cursor_for_click(
+    prompt: &str,
+    viewport: &ComposerPromptViewport,
+    viewport_row: usize,
+    column: usize,
+) -> usize {
+    if viewport.row_ranges.is_empty() {
+        return prompt.len();
+    }
+    let clamped_row = viewport_row.min(viewport.row_ranges.len().saturating_sub(1));
+    let row_index = if viewport.row_ranges[clamped_row].is_some() {
+        clamped_row
+    } else {
+        viewport
+            .row_ranges
+            .iter()
+            .enumerate()
+            .filter_map(|(index, range)| range.map(|_| index))
+            .min_by_key(|index| index.abs_diff(viewport_row))
+            .unwrap_or(viewport.cursor_row)
+    };
+    let Some((start, end)) = viewport.row_ranges.get(row_index).copied().flatten() else {
+        return prompt.len();
+    };
+    byte_index_for_display_column(prompt, start, end, column)
+}
+
+pub(in crate::tui) fn composer_cursor_for_visual_row_column(
+    prompt: &str,
+    visual_rows: &[ComposerVisualRow],
+    row_index: usize,
+    column: usize,
+) -> usize {
+    let Some(row) = visual_rows.get(row_index.min(visual_rows.len().saturating_sub(1))) else {
+        return prompt.len();
+    };
+    byte_index_for_display_column(prompt, row.start, row.end, column)
+}
+
+pub(in crate::tui) fn composer_display_index_for_click_char(
+    prompt: &str,
+    viewport: &ComposerPromptViewport,
+    viewport_row: usize,
+    column: usize,
+) -> Option<usize> {
+    let (start, end) = viewport.row_ranges.get(viewport_row).copied().flatten()?;
+    byte_index_for_display_character_at_column(prompt, start, end, column)
+}
+
+fn byte_index_for_display_column(
+    prompt: &str,
+    start: usize,
+    end: usize,
+    target_col: usize,
+) -> usize {
+    let mut col = 0;
+    for (offset, ch) in prompt[start..end].char_indices() {
+        if target_col <= col {
+            return start + offset;
+        }
+        col += ch.width().unwrap_or(0);
+        if target_col <= col {
+            return start + offset + ch.len_utf8();
+        }
+    }
+    end
+}
+
+fn byte_index_for_display_character_at_column(
+    prompt: &str,
+    start: usize,
+    end: usize,
+    target_col: usize,
+) -> Option<usize> {
+    let mut col = 0usize;
+    for (offset, ch) in prompt[start..end].char_indices() {
+        let width = ch.width().unwrap_or(0);
+        if target_col < col.saturating_add(width.max(1)) {
+            return Some(start + offset);
+        }
+        col = col.saturating_add(width);
+    }
+    None
+}
+
+pub(in crate::tui) fn composer_prompt_selection_target_for_display_index(
+    model: &ComposerPromptDisplayModel,
+    display_index: usize,
+) -> Option<(usize, usize)> {
+    if let Some(block) = model.raw_block_for_display(display_index) {
+        return Some(block);
+    }
+    let ch = model.text[display_index..].chars().next()?;
+    if !composer_core_word_char(ch) {
+        return None;
+    }
+
+    let mut start = display_index;
+    while let Some((previous, ch)) = model.text[..start].char_indices().last() {
+        if !composer_core_word_char(ch) {
+            break;
+        }
+        start = previous;
+    }
+
+    let mut end = display_index + ch.len_utf8();
+    while end < model.text.len() {
+        let Some(ch) = model.text[end..].chars().next() else {
+            break;
+        };
+        if !composer_core_word_char(ch) {
+            break;
+        }
+        end += ch.len_utf8();
+    }
+
+    model.raw_range_for_display_range(start, end)
+}
+
+fn composer_core_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-')
+}
+
+pub(in crate::tui) fn clamp_to_char_boundary(value: &str, mut index: usize) -> usize {
+    index = index.min(value.len());
+    while index > 0 && !value.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+pub(in crate::tui) fn previous_char_boundary(value: &str, index: usize) -> Option<usize> {
+    let index = clamp_to_char_boundary(value, index);
+    value[..index].char_indices().last().map(|(index, _)| index)
+}
+
+pub(in crate::tui) fn normalize_prompt_history(history: Vec<String>) -> Vec<String> {
+    let mut normalized = Vec::new();
+    for prompt in history {
+        if prompt.trim().is_empty() {
+            continue;
+        }
+        normalized.retain(|entry| entry != &prompt);
+        normalized.push(prompt);
+    }
+    trim_prompt_history(&mut normalized);
+    normalized
+}
+
+pub(in crate::tui) fn trim_prompt_history(history: &mut Vec<String>) {
+    if history.len() > PROMPT_HISTORY_LIMIT {
+        history.drain(..history.len() - PROMPT_HISTORY_LIMIT);
+    }
+}
+
+pub(in crate::tui) fn composer_caret_visible(caret_epoch: Instant, now: Instant) -> bool {
+    let elapsed = now
+        .checked_duration_since(caret_epoch)
+        .unwrap_or(Duration::ZERO);
+    (elapsed.as_millis() / COMPOSER_CARET_BLINK_INTERVAL.as_millis()).is_multiple_of(2)
+}

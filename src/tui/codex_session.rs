@@ -1,0 +1,2618 @@
+use super::*;
+use crate::artifacts::encode_transcript_event;
+use crate::codex_app_server::CodexAppServerMessage;
+use crate::codex_process_pool::{
+    CodexPooledClient, CodexProcessOwner, CodexProcessPool, codex_process_log_line,
+    normalize_codex_process_cwd,
+};
+use crate::codex_semantic::{
+    CodexContextCompactionTracker, codex_notification_transcript_event,
+    codex_request_transcript_event,
+};
+use crate::harness_adapters::CodexUsageTracker;
+use serde_json::{Value, json};
+
+const CODEX_SESSION_METHOD_TIMEOUT: Duration = Duration::from_secs(20);
+const CODEX_SESSION_STOP_BUTTON_ROWS: u16 = 3;
+pub(super) const CODEX_SESSION_LOG_DIR: &str = "codex-sessions";
+
+#[derive(Debug, Clone)]
+pub(super) struct CodexSessionTab {
+    pub(super) session_id: Uuid,
+    pub(super) title: String,
+    pub(super) cwd: Utf8PathBuf,
+    pub(super) thread_id: Option<String>,
+    pub(super) transcript: Vec<String>,
+    pub(super) raw_transcript_version: u64,
+    pub(super) transcript_overflow_bytes: usize,
+    pub(super) transcript_overflow_chunks: usize,
+    pub(super) semantic_transcript: Vec<crate::artifacts::TranscriptEvent>,
+    pub(super) semantic_transcript_version: u64,
+    pub(super) semantic_overflow: SemanticOverflowStats,
+    pub(super) render_cache: Option<CodexSessionRenderCache>,
+    pub(super) output_buffer: SharedCodexSessionOutputBuffer,
+    pub(super) markdown_log_path: Utf8PathBuf,
+    pub(super) jsonl_log_path: Utf8PathBuf,
+    pub(super) status: CodexSessionStatus,
+    pub(super) turn_generation: u64,
+    pub(super) active_turn_generation: Option<u64>,
+    pub(super) active_turn_index: Option<u32>,
+    pub(super) cancellation_token: CancellationToken,
+    pub(super) codex_process_owner: Option<Arc<CodexProcessOwner>>,
+    pub(super) pending_question: Option<CodexSessionPendingQuestion>,
+    pub(super) queued_turns: CodexQueuedTurns,
+    pub(super) scroll: usize,
+    pub(super) follow_tail: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct CodexQueuedTurns {
+    turns: VecDeque<CodexQueuedTurn>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CodexQueuedTurn {
+    pub(super) options: InteractiveLaunchOptions,
+    pub(super) turn_index: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CodexSessionStatus {
+    Running,
+    Idle,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CodexSessionRenderCacheKey {
+    pub(super) semantic_version: u64,
+    pub(super) raw_version: u64,
+    pub(super) fold_signature: u64,
+    pub(super) palette: ThemePalette,
+    pub(super) markdown_options: MarkdownPreviewOptions,
+    pub(super) viewport_width: u16,
+    pub(super) icon_mode: IconMode,
+    pub(super) animation_frame: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CodexSessionRenderCache {
+    pub(super) key: CodexSessionRenderCacheKey,
+    pub(super) body: SelectableTextBody,
+    pub(super) header_lines: Vec<(usize, usize)>,
+    pub(super) rebuild_count: u64,
+    pub(super) has_running_commands: bool,
+}
+
+impl CodexSessionStatus {
+    pub(super) fn is_running(&self) -> bool {
+        matches!(self, Self::Running)
+    }
+}
+
+impl CodexQueuedTurns {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(super) fn push_back(&mut self, options: InteractiveLaunchOptions) {
+        self.push_back_with_turn_index(options, None);
+    }
+
+    pub(super) fn push_back_with_turn_index(
+        &mut self,
+        options: InteractiveLaunchOptions,
+        turn_index: Option<u32>,
+    ) {
+        self.turns.push_back(CodexQueuedTurn {
+            options,
+            turn_index,
+        });
+    }
+
+    pub(super) fn pop_front(&mut self) -> Option<CodexQueuedTurn> {
+        self.turns.pop_front()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.turns.clear();
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.turns.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.turns.is_empty()
+    }
+}
+
+impl std::ops::Index<usize> for CodexQueuedTurns {
+    type Output = InteractiveLaunchOptions;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.turns[index].options
+    }
+}
+
+pub(super) fn codex_session_agent_state(tab: &CodexSessionTab) -> AgentSessionState {
+    match &tab.status {
+        CodexSessionStatus::Running if tab.pending_question.is_some() => {
+            AgentSessionState::WaitingForInput
+        }
+        CodexSessionStatus::Running => AgentSessionState::Working,
+        CodexSessionStatus::Idle => AgentSessionState::Done,
+        CodexSessionStatus::Failed(_) => AgentSessionState::Failed,
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum CodexSessionEvent {
+    Started {
+        thread_id: String,
+    },
+    Output {
+        chunk: String,
+    },
+    #[allow(dead_code)]
+    SemanticTranscript {
+        event: crate::artifacts::TranscriptEvent,
+    },
+    Usage {
+        usage: StepUsageMetrics,
+    },
+    UserQuestion {
+        question: String,
+        options: Vec<UserQuestionOption>,
+        kind: HarnessQuestionKind,
+        answer_sender: mpsc::UnboundedSender<HarnessLiveAnswer>,
+    },
+    Finished,
+    Stopped,
+    Failed {
+        error: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CodexSessionPendingQuestion {
+    pub(super) question: String,
+    pub(super) options: Vec<UserQuestionOption>,
+    pub(super) kind: HarnessQuestionKind,
+    pub(super) answer_sender: mpsc::UnboundedSender<HarnessLiveAnswer>,
+}
+
+impl TuiApp {
+    pub(super) fn open_codex_session_tab(
+        &mut self,
+        options: InteractiveLaunchOptions,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        let cwd = match codex_session_launch_dir(&self.target_input, &self.base_dir) {
+            Ok(cwd) => cwd,
+            Err(error) => {
+                self.error_message = Some(format!("{error:#}"));
+                return;
+            }
+        };
+        let project_environment = self.project_environment_for_new_session(&cwd);
+        let codex_process_owner = match CodexProcessPool::global()
+            .acquire_owner_with_environment(&cwd, project_environment)
+        {
+            Ok(owner) => owner,
+            Err(error) => {
+                self.error_message = Some(format!("{error:#}"));
+                return;
+            }
+        };
+        let tab_id = self.next_tab_id;
+        let log_paths = match codex_session_log_paths(&self.state_dir) {
+            Ok(paths) => paths,
+            Err(error) => {
+                self.error_message = Some(format!("{error:#}"));
+                return;
+            }
+        };
+        let output_buffer =
+            shared_codex_session_output_buffer(tab_id, log_paths.markdown.clone(), app_tx.clone());
+        let session_title = interactive_session_title(InteractiveHarness::Codex, &options);
+        let session_attachments = options.image_attachments.clone();
+        let (options, prompt_snapshot) = match catalog_interactive_launch_options(&cwd, options) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.error_message = Some(format!("{error:#}"));
+                return;
+            }
+        };
+        let mut tab = CodexSessionTab {
+            session_id: Uuid::new_v4(),
+            title: codex_session_title(&options),
+            cwd: cwd.clone(),
+            thread_id: None,
+            transcript: Vec::new(),
+            raw_transcript_version: 0,
+            transcript_overflow_bytes: 0,
+            transcript_overflow_chunks: 0,
+            semantic_transcript: Vec::new(),
+            semantic_transcript_version: 0,
+            semantic_overflow: SemanticOverflowStats::default(),
+            render_cache: None,
+            output_buffer: output_buffer.clone(),
+            markdown_log_path: log_paths.markdown.clone(),
+            jsonl_log_path: log_paths.jsonl.clone(),
+            status: CodexSessionStatus::Idle,
+            turn_generation: 0,
+            active_turn_generation: None,
+            active_turn_index: None,
+            cancellation_token: CancellationToken::new(),
+            codex_process_owner: Some(codex_process_owner.clone()),
+            pending_question: None,
+            queued_turns: CodexQueuedTurns::new(),
+            scroll: 0,
+            follow_tail: true,
+        };
+        let mut record = InteractiveSessionRecord::new(
+            InteractiveHarness::Codex,
+            session_title,
+            cwd,
+            Some(tab.markdown_log_path.clone()),
+            vec![tab.jsonl_log_path.clone()],
+            session_attachments,
+            tab_id,
+        );
+        record.prompt_snapshot = Some(prompt_snapshot);
+        let turn_index = record.push_pending_turn(options.harness_options.model.clone());
+        let launch = begin_codex_session_turn(tab_id, &mut tab, options, Some(turn_index));
+        tab.session_id = record.id;
+        if let Err(error) = self.add_interactive_session(record) {
+            self.error_message = Some(format!("{error:#}"));
+            return;
+        }
+        self.composer.mode = ComposerMode::Interactive;
+        self.composer.interactive_harness = InteractiveHarness::Codex;
+        self.push_tab_with_id_dashboard_pane(tab_id, MainTabKind::CodexSession(Box::new(tab)));
+        self.status_message = Some("Codex app-server session started".to_owned());
+        spawn_codex_session_turn(launch, app_tx.clone());
+    }
+
+    pub(super) fn submit_focused_codex_session_turn(
+        &mut self,
+        options: InteractiveLaunchOptions,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> bool {
+        let Some(tab_id) = self.active_pane_tab_id() else {
+            return false;
+        };
+        let Some(index) = self.tab_index_by_id(tab_id) else {
+            return false;
+        };
+        let MainTabKind::CodexSession(tab) = &self.tabs[index].kind else {
+            return false;
+        };
+        let session_id = tab.session_id;
+        let cwd = tab.cwd.clone();
+        let is_running = tab.status.is_running();
+        let session_title = interactive_session_title(InteractiveHarness::Codex, &options);
+        let existing_snapshot = self
+            .interactive_sessions
+            .iter()
+            .find(|record| record.id == session_id)
+            .and_then(|record| record.prompt_snapshot.clone());
+        let captured_new_snapshot = existing_snapshot.is_none();
+        let prepared = match existing_snapshot {
+            Some(snapshot) => {
+                catalog_interactive_launch_options_from_snapshot(&cwd, options, snapshot)
+            }
+            None => catalog_interactive_launch_options(&cwd, options),
+        };
+        let (options, prompt_snapshot) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.error_message = Some(format!("{error:#}"));
+                return true;
+            }
+        };
+        if captured_new_snapshot {
+            let state_dir = self.state_dir.clone();
+            if let Some(record) = self
+                .interactive_sessions
+                .iter_mut()
+                .find(|record| record.id == session_id)
+            {
+                record.prompt_snapshot = Some(prompt_snapshot);
+                if let Err(error) = save_interactive_session(&state_dir, record) {
+                    self.error_message = Some(format!("{error:#}"));
+                    return true;
+                }
+            }
+        }
+        if is_running {
+            let turn_index = self.add_interactive_session_pending_turn(
+                session_id,
+                options.harness_options.model.clone(),
+            );
+            let MainTabKind::CodexSession(tab) = &mut self.tabs[index].kind else {
+                return false;
+            };
+            tab.queued_turns
+                .push_back_with_turn_index(options, turn_index);
+            tab.follow_tail = true;
+            self.status_message = Some(format!("queued Codex prompt ({})", tab.queued_turns.len()));
+            return true;
+        }
+        let session_attachments = options.image_attachments.clone();
+        let turn_index = self.add_interactive_session_pending_turn(
+            session_id,
+            options.harness_options.model.clone(),
+        );
+        let MainTabKind::CodexSession(tab) = &mut self.tabs[index].kind else {
+            return false;
+        };
+        let launch = begin_codex_session_turn(tab_id, tab, options, turn_index);
+        self.mark_interactive_session_running(
+            session_id,
+            tab_id,
+            Some(session_title),
+            session_attachments,
+        );
+        spawn_codex_session_turn(launch, app_tx.clone());
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn handle_codex_session_event(&mut self, tab_id: u64, event: CodexSessionEvent) {
+        let turn_generation = self
+            .tab_by_id(tab_id)
+            .and_then(|tab| match &tab.kind {
+                MainTabKind::CodexSession(tab) => tab.active_turn_generation,
+                _ => None,
+            })
+            .unwrap_or(0);
+        self.handle_codex_session_event_with_sender(tab_id, turn_generation, event, None);
+    }
+
+    pub(super) fn handle_codex_session_event_with_sender(
+        &mut self,
+        tab_id: u64,
+        turn_generation: u64,
+        event: CodexSessionEvent,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) {
+        if matches!(
+            event,
+            CodexSessionEvent::Finished
+                | CodexSessionEvent::Stopped
+                | CodexSessionEvent::Failed { .. }
+                | CodexSessionEvent::UserQuestion { .. }
+        ) {
+            self.drain_codex_session_output_buffer(tab_id);
+        }
+        let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) else {
+            return;
+        };
+        if tab.active_turn_generation != Some(turn_generation) {
+            return;
+        }
+        let mut clear_transcript_selection = false;
+        match event {
+            CodexSessionEvent::Started { thread_id } => {
+                let session_id = tab.session_id;
+                let turn_index = tab.active_turn_index;
+                tab.thread_id = Some(thread_id);
+                tab.status = CodexSessionStatus::Running;
+                self.mark_interactive_session_turn_running(session_id, turn_index, turn_generation);
+            }
+            CodexSessionEvent::Output { chunk } => {
+                let before = codex_session_retention_marker(tab);
+                append_codex_session_chunk(tab, &chunk);
+                clear_transcript_selection = codex_session_retention_marker(tab) != before;
+            }
+            CodexSessionEvent::SemanticTranscript { event } => {
+                let before = codex_session_retention_marker(tab);
+                append_codex_session_semantic_event(tab, event);
+                clear_transcript_selection = codex_session_retention_marker(tab) != before;
+            }
+            CodexSessionEvent::Usage { usage } => {
+                let session_id = tab.session_id;
+                let turn_index = tab.active_turn_index;
+                self.mark_interactive_session_turn_usage(session_id, turn_index, usage);
+            }
+            CodexSessionEvent::UserQuestion {
+                question,
+                options,
+                kind,
+                answer_sender,
+            } => {
+                let key = UserQuestionKey::codex_session(tab_id, turn_generation);
+                tab.pending_question = Some(CodexSessionPendingQuestion {
+                    question,
+                    options,
+                    kind,
+                    answer_sender,
+                });
+                tab.status = CodexSessionStatus::Running;
+                self.clear_codex_session_question_dialog_state(&key);
+                self.status_message = Some("Codex session is waiting for input".to_owned());
+            }
+            CodexSessionEvent::Finished => {
+                let key = UserQuestionKey::codex_session(tab_id, turn_generation);
+                let session_id = tab.session_id;
+                let completed_turn_index = tab.active_turn_index;
+                finish_active_codex_session_turn(tab);
+                if let Some(app_tx) = app_tx
+                    && let Some(next_turn) = prepare_next_queued_codex_session_turn(tab_id, tab)
+                {
+                    let session_title =
+                        interactive_session_title(InteractiveHarness::Codex, &next_turn.options);
+                    let session_attachments = next_turn.options.image_attachments.clone();
+                    self.mark_interactive_session_turn_completed(session_id, completed_turn_index);
+                    self.mark_interactive_session_running(
+                        session_id,
+                        tab_id,
+                        Some(session_title),
+                        session_attachments,
+                    );
+                    self.clear_codex_session_question_dialog_state(&key);
+                    self.status_message = Some("started queued Codex prompt".to_owned());
+                    spawn_codex_session_turn(next_turn, app_tx.clone());
+                    return;
+                }
+                self.mark_interactive_session_turn_completed(session_id, completed_turn_index);
+                self.mark_interactive_session_completed(session_id);
+                self.clear_codex_session_question_dialog_state(&key);
+                self.status_message = Some("Codex session finished".to_owned());
+            }
+            CodexSessionEvent::Stopped => {
+                let key = UserQuestionKey::codex_session(tab_id, turn_generation);
+                let session_id = tab.session_id;
+                stop_active_codex_session_turn(tab);
+                self.mark_interactive_session_killed(session_id);
+                self.clear_codex_session_question_dialog_state(&key);
+                self.status_message = Some("Codex turn stopped".to_owned());
+            }
+            CodexSessionEvent::Failed { error } => {
+                let key = UserQuestionKey::codex_session(tab_id, turn_generation);
+                let session_id = tab.session_id;
+                fail_active_codex_session_turn(tab, &error);
+                self.mark_interactive_session_failed(session_id);
+                self.clear_codex_session_question_dialog_state(&key);
+                self.error_message = Some(error);
+            }
+        }
+        if clear_transcript_selection {
+            self.clear_codex_session_transcript_selection_for_tab(tab_id);
+        }
+    }
+
+    pub(super) fn drain_codex_session_output_buffer(&mut self, tab_id: u64) {
+        let Some(buffer) = self.tab_by_id(tab_id).and_then(|tab| match &tab.kind {
+            MainTabKind::CodexSession(tab) => Some(tab.output_buffer.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        for batch in drain_codex_session_output(&buffer).batches {
+            let mut clear_transcript_selection = false;
+            {
+                let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) else {
+                    return;
+                };
+                if tab.active_turn_generation != Some(batch.turn_generation) {
+                    continue;
+                }
+                if !batch.output.is_empty() {
+                    let before = codex_session_retention_marker(tab);
+                    let chunk = String::from_utf8_lossy(&batch.output);
+                    append_codex_session_chunk(tab, &chunk);
+                    clear_transcript_selection |= codex_session_retention_marker(tab) != before;
+                }
+                for event in batch.semantic_events {
+                    let before = codex_session_retention_marker(tab);
+                    append_codex_session_semantic_event(tab, event);
+                    clear_transcript_selection |= codex_session_retention_marker(tab) != before;
+                }
+            }
+            if clear_transcript_selection {
+                self.clear_codex_session_transcript_selection_for_tab(tab_id);
+            }
+        }
+    }
+
+    pub(super) fn render_codex_session_tab(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        tab_id: u64,
+        pane_focused: bool,
+    ) {
+        let palette = self.palette;
+        let icon_mode = self.icon_mode;
+        let animation_frame = tui_running_status_frame();
+        let embed_composer = self.focused_codex_session_embeds_composer()
+            && self.active_pane_tab_id() == Some(tab_id);
+        let composer_height = if embed_composer {
+            dynamic_composer_height_for_area(
+                &self.composer,
+                ComposerMode::Interactive,
+                area.width,
+                area.height,
+                COMPOSER_CONTEXT_RESERVE_ROWS,
+                3,
+            )
+        } else {
+            0
+        };
+        let (session_area, composer_area) = if composer_height > 0 {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(1), Constraint::Length(composer_height)])
+                .split(area);
+            (chunks[0], Some(chunks[1]))
+        } else {
+            (area, None)
+        };
+        let fold_state = self
+            .transcript_fold_states
+            .get(&tab_id)
+            .cloned()
+            .unwrap_or_default();
+        let inner = inner_panel_rect(session_area);
+        let markdown_options =
+            Self::markdown_preview_options_for_area(session_area, self.icon_mode);
+        let Some((title, body, header_lines, scroll, row_count)) =
+            self.codex_session_tab_mut_by_id(tab_id).map(|tab| {
+                let transcript_body = codex_session_transcript_body(
+                    tab,
+                    &fold_state,
+                    palette,
+                    markdown_options,
+                    inner.width,
+                    icon_mode,
+                    animation_frame,
+                );
+                let max_scroll = transcript_body.body.max_scroll(inner.height);
+                if tab.follow_tail {
+                    tab.scroll = max_scroll;
+                } else if tab.scroll >= max_scroll {
+                    tab.scroll = max_scroll;
+                    tab.follow_tail = true;
+                } else {
+                    tab.scroll = tab.scroll.min(max_scroll);
+                }
+                let scroll = tab.scroll;
+                let row_count = transcript_body.body.row_count();
+                (
+                    tab.title.clone(),
+                    transcript_body.body,
+                    transcript_body.header_lines,
+                    scroll,
+                    row_count,
+                )
+            })
+        else {
+            return;
+        };
+        self.sync_codex_session_transcript_selection_geometry(tab_id, inner, scroll, row_count);
+        let selection_range = self
+            .codex_session_transcript_selection
+            .as_ref()
+            .filter(|selection| selection.tab_id == tab_id && selection.has_selection())
+            .map(|selection| selection.range());
+        let block = focused_panel_block(
+            title,
+            pane_focused || (embed_composer && self.focus_pane == FocusPane::Composer),
+            palette,
+        );
+        frame.render_widget(
+            Paragraph::new("").block(block).style(palette.text),
+            session_area,
+        );
+        render_selectable_text_body(frame, inner, &body, scroll, selection_range, palette);
+        self.push_codex_session_transcript_body_hit(inner, tab_id, scroll, row_count);
+        self.push_transcript_fold_hits(inner, tab_id, scroll, &header_lines);
+        if let Some(composer_area) = composer_area {
+            self.render_codex_session_embedded_composer(frame, composer_area, tab_id);
+        }
+    }
+
+    fn render_codex_session_embedded_composer(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        tab_id: u64,
+    ) {
+        self.composer.mode = ComposerMode::Interactive;
+        self.composer.interactive_harness = InteractiveHarness::Codex;
+
+        let Some(state) = self.tab_by_id(tab_id).and_then(|tab| match &tab.kind {
+            MainTabKind::CodexSession(session) => Some(codex_session_agent_state(session)),
+            _ => None,
+        }) else {
+            return;
+        };
+        let show_stop = matches!(
+            state,
+            AgentSessionState::Working | AgentSessionState::WaitingForInput
+        );
+        let stop_label = codex_session_stop_button_label(self.icon_mode);
+        let stop_text = format!(" {stop_label} ");
+        let stop_width = if show_stop {
+            display_width(stop_text.as_str()).min(usize::from(u16::MAX)) as u16
+        } else {
+            0
+        };
+        let prompt_area = self.composer_prompt_area(area);
+        let stop_width = stop_width.min(prompt_area.width);
+        self.render_composer_with_prompt_right_gutter(frame, area, stop_width);
+        if !show_stop || stop_width == 0 || prompt_area.width == 0 || prompt_area.height == 0 {
+            return;
+        }
+        let Some(hit_area) = codex_session_stop_button_area(prompt_area, stop_width) else {
+            return;
+        };
+        let button_style = Style::default()
+            .fg(self.palette.composer_bg)
+            .bg(self.palette.error)
+            .add_modifier(Modifier::BOLD);
+        frame.render_widget(Paragraph::new("").style(button_style), hit_area);
+        let label_area = Rect {
+            y: hit_area.y.saturating_add(hit_area.height / 2),
+            height: 1,
+            ..hit_area
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(stop_text, button_style)),
+            label_area,
+        );
+        self.layout
+            .codex_composer_control_hits
+            .push(CodexComposerControlHit {
+                tab_id,
+                area: hit_area,
+                enabled: true,
+            });
+    }
+
+    fn push_codex_session_transcript_body_hit(
+        &mut self,
+        area: Rect,
+        tab_id: u64,
+        scroll: usize,
+        row_count: usize,
+    ) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        self.layout
+            .codex_session_transcript_body_hits
+            .push(CodexSessionTranscriptBodyHit {
+                tab_id,
+                area,
+                scroll,
+                row_count,
+            });
+    }
+
+    fn sync_codex_session_transcript_selection_geometry(
+        &mut self,
+        tab_id: u64,
+        body_area: Rect,
+        scroll: usize,
+        row_count: usize,
+    ) {
+        let Some(selection) = self.codex_session_transcript_selection.as_mut() else {
+            return;
+        };
+        if selection.tab_id != tab_id {
+            return;
+        }
+        if row_count == 0 {
+            self.codex_session_transcript_selection = None;
+            return;
+        }
+        selection.body_area = body_area;
+        selection.scroll = scroll;
+        selection.row_count = row_count;
+        let last_row = row_count.saturating_sub(1);
+        if selection.anchor.row > last_row || selection.focus.row > last_row {
+            self.codex_session_transcript_selection = None;
+        }
+    }
+
+    pub(super) fn scroll_codex_session_by_id(&mut self, tab_id: u64, delta: isize) {
+        let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) else {
+            return;
+        };
+        if delta > 0 {
+            tab.scroll = tab.scroll.saturating_add(delta as usize);
+        } else {
+            tab.follow_tail = false;
+            tab.scroll = tab.scroll.saturating_sub(delta.unsigned_abs());
+        }
+    }
+
+    pub(super) fn toggle_first_visible_codex_session_fold(&mut self, tab_id: u64) -> bool {
+        let fold_state = self
+            .transcript_fold_states
+            .get(&tab_id)
+            .cloned()
+            .unwrap_or_default();
+        let palette = self.palette;
+        let pane_area = self
+            .layout
+            .pane_hits
+            .iter()
+            .find(|pane| pane.tab_id == Some(tab_id))
+            .map(|pane| pane.content)
+            .unwrap_or(Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            });
+        let width = inner_panel_rect(pane_area).width;
+        let markdown_options = Self::markdown_preview_options_for_area(pane_area, self.icon_mode);
+        let icon_mode = self.icon_mode;
+        let animation_frame = tui_running_status_frame();
+        let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) else {
+            return false;
+        };
+        if tab.semantic_transcript.is_empty() {
+            return false;
+        }
+        let scroll = tab.scroll;
+        let header_lines = codex_session_transcript_body(
+            tab,
+            &fold_state,
+            palette,
+            markdown_options,
+            width,
+            icon_mode,
+            animation_frame,
+        )
+        .header_lines;
+        let event_index = header_lines
+            .iter()
+            .find(|(line, _)| *line >= scroll)
+            .or_else(|| header_lines.last())
+            .map(|(_, event_index)| *event_index);
+        if let Some(event_index) = event_index {
+            self.toggle_transcript_fold(tab_id, event_index);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn handle_codex_session_tab_key(&mut self, key: KeyEvent) {
+        let Some(tab_id) = self.active_pane_tab_id() else {
+            return;
+        };
+        if is_ctrl_char(key, 'a') {
+            self.select_all_codex_session_transcript(tab_id);
+            return;
+        }
+        if is_ctrl_char(key, 'c') {
+            self.copy_codex_session_transcript_selection(tab_id);
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.clear_codex_session_transcript_selection_for_tab(tab_id);
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                self.toggle_first_visible_codex_session_fold(tab_id);
+            }
+            KeyCode::Down => self.scroll_codex_session_by_id(tab_id, 1),
+            KeyCode::Up => self.scroll_codex_session_by_id(tab_id, -1),
+            KeyCode::PageDown => self.scroll_codex_session_by_id(tab_id, 10),
+            KeyCode::PageUp => self.scroll_codex_session_by_id(tab_id, -10),
+            _ => {}
+        }
+    }
+
+    fn select_all_codex_session_transcript(&mut self, tab_id: u64) {
+        let Some((body, body_area, scroll, row_count)) =
+            self.codex_session_transcript_model_for_tab(tab_id)
+        else {
+            self.status_message = Some("select transcript text first".to_owned());
+            return;
+        };
+        let Some((anchor, focus)) = body.select_all_positions() else {
+            self.status_message = Some("select transcript text first".to_owned());
+            return;
+        };
+        if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
+            tab.follow_tail = false;
+        }
+        self.codex_session_transcript_selection = Some(CodexSessionTranscriptSelectionState {
+            tab_id,
+            anchor,
+            focus,
+            dragging: false,
+            body_area,
+            scroll,
+            row_count,
+        });
+    }
+
+    fn copy_codex_session_transcript_selection(&mut self, tab_id: u64) {
+        let Some((body, _, _, _)) = self.codex_session_transcript_model_for_tab(tab_id) else {
+            self.status_message = Some("select transcript text first".to_owned());
+            return;
+        };
+        let Some(selection) = self
+            .codex_session_transcript_selection
+            .as_ref()
+            .filter(|selection| selection.tab_id == tab_id && selection.has_selection())
+        else {
+            self.status_message = Some("select transcript text first".to_owned());
+            return;
+        };
+        let Some(text) = body
+            .selected_text(selection.range())
+            .filter(|text| !text.is_empty())
+        else {
+            self.status_message = Some("select transcript text first".to_owned());
+            return;
+        };
+        match set_clipboard_text(&text) {
+            Ok(()) => {
+                self.error_message = None;
+                self.status_message = Some("copied transcript text".to_owned());
+            }
+            Err(error) => {
+                self.error_message = Some(format!("clipboard unavailable: {error:#}"));
+            }
+        }
+    }
+
+    fn codex_session_transcript_model_for_tab(
+        &self,
+        tab_id: u64,
+    ) -> Option<(SelectableTextBody, Rect, usize, usize)> {
+        let hit = self
+            .layout
+            .codex_session_transcript_body_hits
+            .iter()
+            .find(|hit| hit.tab_id == tab_id)
+            .copied()?;
+        let tab = self.tab_by_id(tab_id)?;
+        let MainTabKind::CodexSession(session) = &tab.kind else {
+            return None;
+        };
+        let fold_state = self
+            .transcript_fold_states
+            .get(&tab_id)
+            .cloned()
+            .unwrap_or_default();
+        let markdown_options =
+            codex_session_markdown_options_for_body_area(hit.area, self.icon_mode);
+        let body = codex_session_transcript_body_for_read(
+            session,
+            &fold_state,
+            self.palette,
+            markdown_options,
+            hit.area.width,
+            self.icon_mode,
+            tui_running_status_frame(),
+        )
+        .body;
+        let row_count = body.row_count();
+        Some((body, hit.area, hit.scroll, row_count))
+    }
+
+    pub(in crate::tui) fn clear_codex_session_transcript_selection_for_tab(&mut self, tab_id: u64) {
+        if self
+            .codex_session_transcript_selection
+            .as_ref()
+            .is_some_and(|selection| selection.tab_id == tab_id)
+        {
+            self.codex_session_transcript_selection = None;
+        }
+        if self
+            .mouse
+            .pending_codex_session_fold_click
+            .is_some_and(|click| click.tab_id == tab_id)
+        {
+            self.mouse.pending_codex_session_fold_click = None;
+        }
+    }
+
+    pub(in crate::tui) fn clear_codex_session_transcript_selection_on_outside_mouse_down(
+        &mut self,
+        column: u16,
+        row: u16,
+    ) {
+        let Some(selection) = self.codex_session_transcript_selection.as_ref() else {
+            return;
+        };
+        let inside_selected_transcript = self
+            .layout
+            .codex_session_transcript_body_hits
+            .iter()
+            .any(|hit| hit.tab_id == selection.tab_id && point_in_rect(column, row, hit.area));
+        if !inside_selected_transcript {
+            let tab_id = selection.tab_id;
+            self.clear_codex_session_transcript_selection_for_tab(tab_id);
+        }
+    }
+
+    pub(in crate::tui) fn handle_codex_session_transcript_mouse_down(
+        &mut self,
+        column: u16,
+        row: u16,
+    ) -> bool {
+        let Some(hit) = self.codex_session_transcript_body_hit_at(column, row) else {
+            return false;
+        };
+        self.activate_tab_by_id(hit.tab_id);
+        self.focus_pane = FocusPane::Main;
+        let Some((body, body_area, scroll, row_count)) =
+            self.codex_session_transcript_model_for_tab(hit.tab_id)
+        else {
+            return false;
+        };
+        let Some(position) = body.position_at(body_area, scroll, column, row) else {
+            return false;
+        };
+        let fold_click = self.codex_session_transcript_fold_click_at(hit.tab_id, column, row);
+        if let Some(tab) = self.codex_session_tab_mut_by_id(hit.tab_id) {
+            tab.follow_tail = false;
+        }
+        self.codex_session_transcript_selection = Some(CodexSessionTranscriptSelectionState {
+            tab_id: hit.tab_id,
+            anchor: position,
+            focus: position,
+            dragging: true,
+            body_area,
+            scroll,
+            row_count,
+        });
+        self.mouse.pending_codex_session_fold_click = fold_click;
+        true
+    }
+
+    pub(in crate::tui) fn handle_codex_session_transcript_mouse_drag(
+        &mut self,
+        column: u16,
+        row: u16,
+    ) -> bool {
+        let Some(selection) = self.codex_session_transcript_selection.as_ref() else {
+            return false;
+        };
+        if !selection.dragging {
+            return false;
+        }
+        let tab_id = selection.tab_id;
+        let anchor = selection.anchor;
+        let Some((body, body_area, scroll, row_count)) =
+            self.codex_session_transcript_model_for_tab(tab_id)
+        else {
+            self.clear_codex_session_transcript_selection_for_tab(tab_id);
+            return true;
+        };
+        self.mouse.pending_codex_session_fold_click = None;
+        if let Some(position) = body.position_at(body_area, scroll, column, row) {
+            let focus = body.drag_position_from(anchor, position);
+            if let Some(selection) = self.codex_session_transcript_selection.as_mut() {
+                selection.focus = focus;
+                selection.body_area = body_area;
+                selection.scroll = scroll;
+                selection.row_count = row_count;
+            }
+        }
+        true
+    }
+
+    pub(in crate::tui) fn finish_codex_session_transcript_selection_drag(&mut self) {
+        let pending_fold_click = self.mouse.pending_codex_session_fold_click.take();
+        let mut collapsed_selection_tab = None;
+        if let Some(selection) = self.codex_session_transcript_selection.as_mut() {
+            selection.dragging = false;
+            if !selection.has_selection() {
+                collapsed_selection_tab = Some(selection.tab_id);
+            }
+        }
+        if let Some(click) = pending_fold_click {
+            let should_toggle = self
+                .codex_session_transcript_selection
+                .as_ref()
+                .is_some_and(|selection| {
+                    selection.tab_id == click.tab_id && !selection.has_selection()
+                });
+            if should_toggle {
+                self.clear_codex_session_transcript_selection_for_tab(click.tab_id);
+                self.toggle_transcript_fold(click.tab_id, click.event_index);
+                return;
+            }
+        }
+        if let Some(tab_id) = collapsed_selection_tab {
+            self.clear_codex_session_transcript_selection_for_tab(tab_id);
+        }
+    }
+
+    fn codex_session_transcript_body_hit_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<CodexSessionTranscriptBodyHit> {
+        self.layout
+            .codex_session_transcript_body_hits
+            .iter()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .copied()
+    }
+
+    fn codex_session_transcript_fold_click_at(
+        &self,
+        tab_id: u64,
+        column: u16,
+        row: u16,
+    ) -> Option<CodexSessionFoldClick> {
+        self.layout
+            .main_content_hits
+            .iter()
+            .find_map(|hit| match hit.kind {
+                MainContentHitKind::TranscriptFold(event_index)
+                    if hit.tab_id == tab_id && point_in_rect(column, row, hit.area) =>
+                {
+                    Some(CodexSessionFoldClick {
+                        tab_id,
+                        event_index,
+                    })
+                }
+                _ => None,
+            })
+    }
+
+    pub(super) fn active_codex_session_has_pending_request(&self) -> bool {
+        matches!(
+            self.active_pane_tab().map(|tab| &tab.kind),
+            Some(MainTabKind::CodexSession(tab)) if tab.pending_question.is_some()
+        )
+    }
+
+    pub(super) fn codex_session_user_question_dialog_for(
+        &self,
+        tab_id: u64,
+    ) -> Option<UserQuestionDialog> {
+        let tab = self.tab_by_id(tab_id)?;
+        let MainTabKind::CodexSession(session) = &tab.kind else {
+            return None;
+        };
+        let turn_generation = session.active_turn_generation?;
+        let pending = session.pending_question.as_ref()?;
+        let key = UserQuestionKey::codex_session(tab_id, turn_generation);
+        if self.dismissed_user_questions.contains(&key) {
+            return None;
+        }
+        Some(UserQuestionDialog {
+            key,
+            task_id: Uuid::nil(),
+            step_id: codex_session_question_step_id(tab_id, turn_generation),
+            question: pending.question.clone(),
+            presentation: UserQuestionPresentation::Question,
+            options: pending.options.clone(),
+            checkpoint_body: None,
+            live_task_key: None,
+            question_kind: Some(pending.kind),
+        })
+    }
+
+    pub(super) fn pending_codex_session_user_question_dialog(&self) -> Option<UserQuestionDialog> {
+        let mut candidates = Vec::new();
+        if let Some(tab_id) = self.active_pane_tab_id() {
+            candidates.push(tab_id);
+        }
+        for tab_id in self.pane_tree.active_tab_ids() {
+            if !candidates.contains(&tab_id) {
+                candidates.push(tab_id);
+            }
+        }
+        candidates
+            .into_iter()
+            .find_map(|tab_id| self.codex_session_user_question_dialog_for(tab_id))
+    }
+
+    pub(super) fn pending_codex_session_user_question_keys(&self) -> Vec<UserQuestionKey> {
+        self.tabs
+            .iter()
+            .filter_map(|tab| match &tab.kind {
+                MainTabKind::CodexSession(session) => session
+                    .pending_question
+                    .as_ref()
+                    .zip(session.active_turn_generation)
+                    .map(|(_, turn_generation)| {
+                        UserQuestionKey::codex_session(tab.id, turn_generation)
+                    }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn restore_dismissed_codex_session_question_for_tab(&mut self, tab_id: u64) {
+        let Some(key) = self.codex_session_pending_question_key(tab_id) else {
+            return;
+        };
+        if self.dismissed_user_questions.remove(&key) {
+            self.clear_dialog_button_focus_target(&DialogButtonFocusTarget::UserQuestion(key));
+            self.modal_dialog_reveal_override = true;
+            self.clear_transient_overlays();
+        }
+    }
+
+    pub(super) fn clear_codex_session_question_dialog_state_for_tab(&mut self, tab_id: u64) {
+        if let Some(key) = self.codex_session_pending_question_key(tab_id) {
+            self.clear_codex_session_question_dialog_state(&key);
+        }
+    }
+
+    fn clear_codex_session_question_dialog_state(&mut self, key: &UserQuestionKey) {
+        self.dismissed_user_questions.remove(key);
+        self.saved_user_question_drafts.remove(key);
+        if self
+            .user_question_state
+            .as_ref()
+            .is_some_and(|state| &state.key == key)
+        {
+            self.user_question_state = None;
+        }
+        self.release_protected_user_question(key);
+    }
+
+    fn codex_session_pending_question_key(&self, tab_id: u64) -> Option<UserQuestionKey> {
+        let tab = self.tab_by_id(tab_id)?;
+        let MainTabKind::CodexSession(session) = &tab.kind else {
+            return None;
+        };
+        session
+            .pending_question
+            .as_ref()
+            .zip(session.active_turn_generation)
+            .map(|(_, turn_generation)| UserQuestionKey::codex_session(tab_id, turn_generation))
+    }
+
+    pub(super) fn answer_codex_session_user_question(
+        &mut self,
+        tab_id: u64,
+        turn_generation: u64,
+        answer: HarnessLiveAnswer,
+        answer_text: &str,
+    ) -> Result<()> {
+        let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) else {
+            bail!("Codex session tab is no longer open");
+        };
+        if tab.active_turn_generation != Some(turn_generation) {
+            bail!("Codex session question is stale");
+        }
+        let Some(request) = tab.pending_question.take() else {
+            bail!("Codex session is not waiting for input");
+        };
+        request
+            .answer_sender
+            .send(answer)
+            .map_err(|_| anyhow!("Codex session answer channel closed"))?;
+        let text = answer_text.trim();
+        if !text.is_empty() {
+            if tab.semantic_transcript.is_empty() {
+                append_codex_session_chunk(tab, &format!("\n> {text}\n"));
+            } else if let Some(event) = codex_session_answer_marker_event(turn_generation, text) {
+                append_codex_session_semantic_event(tab, event);
+            } else {
+                append_codex_session_chunk(tab, &format!("\n> {text}\n"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn codex_session_tab_mut_by_id(
+        &mut self,
+        tab_id: u64,
+    ) -> Option<&mut CodexSessionTab> {
+        self.tab_mut_by_id(tab_id)
+            .and_then(|tab| match &mut tab.kind {
+                MainTabKind::CodexSession(tab) => Some(tab.as_mut()),
+                _ => None,
+            })
+    }
+
+    pub(super) fn live_codex_session_count(&self) -> usize {
+        self.tabs
+            .iter()
+            .filter(|tab| matches!(&tab.kind, MainTabKind::CodexSession(session) if session.status.is_running()))
+            .count()
+    }
+
+    pub(super) fn kill_codex_session_tab(&mut self, tab_id: u64) {
+        if let Some(index) = self.tab_index_by_id(tab_id) {
+            self.clear_codex_session_question_dialog_state_for_tab(tab_id);
+            let mut killed_session = None;
+            if let MainTabKind::CodexSession(tab) = &mut self.tabs[index].kind
+                && tab.status.is_running()
+            {
+                killed_session = Some(tab.session_id);
+                kill_running_codex_session(tab);
+            }
+            if let Some(session_id) = killed_session {
+                self.mark_interactive_session_killed(session_id);
+            }
+            self.remove_tab_by_index(index);
+            self.status_message = Some("Codex session killed".to_owned());
+        }
+    }
+
+    pub(super) fn kill_all_codex_session_tabs(&mut self) {
+        let tab_ids = self
+            .tabs
+            .iter()
+            .filter(|tab| matches!(tab.kind, MainTabKind::CodexSession(_)))
+            .map(|tab| tab.id)
+            .collect::<Vec<_>>();
+        for tab_id in tab_ids {
+            self.clear_codex_session_question_dialog_state_for_tab(tab_id);
+        }
+        let mut killed_sessions = Vec::new();
+        for tab in &mut self.tabs {
+            if let MainTabKind::CodexSession(session) = &mut tab.kind
+                && session.status.is_running()
+            {
+                killed_sessions.push(session.session_id);
+                kill_running_codex_session(session);
+            }
+        }
+        for session_id in killed_sessions {
+            self.mark_interactive_session_killed(session_id);
+        }
+    }
+
+    pub(super) fn stop_codex_session_turn(&mut self, tab_id: u64) {
+        let key = self.codex_session_pending_question_key(tab_id);
+        let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) else {
+            return;
+        };
+        if !tab.status.is_running() {
+            return;
+        }
+        let session_id = tab.session_id;
+        tab.cancellation_token.cancel();
+        stop_active_codex_session_turn(tab);
+        tab.follow_tail = true;
+        self.mark_interactive_session_killed(session_id);
+        if let Some(key) = key {
+            self.clear_codex_session_question_dialog_state(&key);
+        }
+        self.status_message = Some("Codex turn stopped".to_owned());
+    }
+}
+
+fn codex_session_question_step_id(tab_id: u64, turn_generation: u64) -> String {
+    format!("codex-session-{tab_id}-{turn_generation}")
+}
+
+fn begin_codex_session_turn(
+    tab_id: u64,
+    tab: &mut CodexSessionTab,
+    options: InteractiveLaunchOptions,
+    turn_index: Option<u32>,
+) -> CodexSessionTurnLaunch {
+    tab.turn_generation = tab.turn_generation.saturating_add(1);
+    tab.active_turn_generation = Some(tab.turn_generation);
+    tab.active_turn_index = turn_index;
+    tab.status = CodexSessionStatus::Running;
+    tab.pending_question = None;
+    tab.follow_tail = true;
+    tab.cancellation_token = CancellationToken::new();
+    if let Some(event) = codex_session_prompt_marker_event(tab.turn_generation, &options.prompt) {
+        append_codex_session_semantic_event(tab, event);
+    }
+    CodexSessionTurnLaunch {
+        identity: CodexSessionTurnIdentity {
+            tab_id,
+            turn_generation: tab.turn_generation,
+        },
+        cwd: tab.cwd.clone(),
+        thread_id: tab.thread_id.clone(),
+        options,
+        cancellation_token: tab.cancellation_token.clone(),
+        codex_process_owner: tab.codex_process_owner.clone(),
+        output_buffer: tab.output_buffer.clone(),
+        log_paths: CodexSessionLogPaths {
+            markdown: tab.markdown_log_path.clone(),
+            jsonl: tab.jsonl_log_path.clone(),
+        },
+    }
+}
+
+pub(super) struct CodexSessionTurnLaunch {
+    pub(super) identity: CodexSessionTurnIdentity,
+    pub(super) cwd: Utf8PathBuf,
+    pub(super) thread_id: Option<String>,
+    pub(super) options: InteractiveLaunchOptions,
+    pub(super) cancellation_token: CancellationToken,
+    pub(super) codex_process_owner: Option<Arc<CodexProcessOwner>>,
+    pub(super) output_buffer: SharedCodexSessionOutputBuffer,
+    pub(super) log_paths: CodexSessionLogPaths,
+}
+
+pub(super) fn prepare_next_queued_codex_session_turn(
+    tab_id: u64,
+    tab: &mut CodexSessionTab,
+) -> Option<CodexSessionTurnLaunch> {
+    let queued_turn = tab.queued_turns.pop_front()?;
+    Some(begin_codex_session_turn(
+        tab_id,
+        tab,
+        queued_turn.options,
+        queued_turn.turn_index,
+    ))
+}
+
+fn finish_active_codex_session_turn(tab: &mut CodexSessionTab) {
+    tab.pending_question = None;
+    tab.active_turn_generation = None;
+    tab.active_turn_index = None;
+    tab.status = CodexSessionStatus::Idle;
+}
+
+fn stop_active_codex_session_turn(tab: &mut CodexSessionTab) {
+    tab.pending_question = None;
+    tab.queued_turns.clear();
+    tab.active_turn_generation = None;
+    tab.active_turn_index = None;
+    tab.status = CodexSessionStatus::Idle;
+}
+
+fn fail_active_codex_session_turn(tab: &mut CodexSessionTab, error: &str) {
+    tab.pending_question = None;
+    tab.queued_turns.clear();
+    tab.active_turn_generation = None;
+    tab.active_turn_index = None;
+    append_codex_session_failure(tab, error);
+    tab.status = CodexSessionStatus::Failed(error.to_owned());
+}
+
+pub(super) fn kill_running_codex_session(tab: &mut CodexSessionTab) {
+    tab.cancellation_token.cancel();
+    stop_active_codex_session_turn(tab);
+    tab.status = CodexSessionStatus::Failed("killed".to_owned());
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CodexSessionTurnIdentity {
+    pub(super) tab_id: u64,
+    pub(super) turn_generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CodexSessionLogPaths {
+    pub(super) markdown: Utf8PathBuf,
+    pub(super) jsonl: Utf8PathBuf,
+}
+
+fn spawn_codex_session_turn(
+    launch: CodexSessionTurnLaunch,
+    app_tx: mpsc::UnboundedSender<TuiMessage>,
+) {
+    let identity = launch.identity;
+    thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let _ = app_tx.send(codex_session_event_message(
+                    identity,
+                    CodexSessionEvent::Failed {
+                        error: format!("starting Codex runtime failed: {error}"),
+                    },
+                ));
+                return;
+            }
+        };
+        let result = runtime.block_on(run_codex_session_turn(launch, app_tx.clone()));
+        match result {
+            Ok(CodexSessionTurnOutcome::Finished) => {}
+            Ok(CodexSessionTurnOutcome::Stopped) => {
+                let _ = app_tx.send(codex_session_event_message(
+                    identity,
+                    CodexSessionEvent::Stopped,
+                ));
+            }
+            Err(error) => {
+                let _ = app_tx.send(codex_session_event_message(
+                    identity,
+                    CodexSessionEvent::Failed {
+                        error: format!("{error:#}"),
+                    },
+                ));
+            }
+        }
+    });
+}
+
+fn codex_session_event_message(
+    identity: CodexSessionTurnIdentity,
+    event: CodexSessionEvent,
+) -> TuiMessage {
+    TuiMessage::Session(TuiSessionMessage::CodexEvent {
+        tab_id: identity.tab_id,
+        turn_generation: identity.turn_generation,
+        event,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodexSessionTurnOutcome {
+    Finished,
+    Stopped,
+}
+
+async fn run_codex_session_turn(
+    launch: CodexSessionTurnLaunch,
+    app_tx: mpsc::UnboundedSender<TuiMessage>,
+) -> Result<CodexSessionTurnOutcome> {
+    let CodexSessionTurnLaunch {
+        identity,
+        cwd,
+        thread_id,
+        options,
+        cancellation_token,
+        codex_process_owner,
+        output_buffer,
+        log_paths,
+    } = launch;
+    let codex_process_owner = match codex_process_owner {
+        Some(owner) => owner,
+        None => CodexProcessPool::global().acquire_owner(&cwd)?,
+    };
+    let pool = codex_process_owner.pool()?;
+    let mut client = pool.checkout_owned(codex_process_owner).await?;
+    client.initialize().await?;
+    let process_info = client.process_info().await?;
+    let mut log_writer = CodexSessionLogWriter::open(&log_paths)?;
+    if let Some(event) =
+        codex_session_prompt_marker_event(identity.turn_generation, &options.prompt)
+    {
+        log_writer.write_semantic_event(&event)?;
+    }
+    push_codex_session_output(
+        &output_buffer,
+        identity.turn_generation,
+        &codex_process_log_line(client.checkout_kind(), &process_info),
+    );
+    if cancellation_token.is_cancelled() {
+        let _ = log_writer.flush();
+        return Ok(CodexSessionTurnOutcome::Stopped);
+    }
+    let thread_id = match thread_id {
+        Some(thread_id) => {
+            client
+                .thread_resume(
+                    json!({
+                        "threadId": thread_id,
+                        "cwd": cwd.as_str(),
+                    }),
+                    CODEX_SESSION_METHOD_TIMEOUT,
+                )
+                .await?;
+            thread_id
+        }
+        None => {
+            let thread = client
+                .thread_start(
+                    codex_session_thread_start_params(&cwd, &options),
+                    CODEX_SESSION_METHOD_TIMEOUT,
+                )
+                .await?;
+            thread
+                .get("thread")
+                .and_then(|thread| thread.get("id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("Codex app-server thread/start response missing thread.id"))?
+                .to_owned()
+        }
+    };
+    let _ = app_tx.send(codex_session_event_message(
+        identity,
+        CodexSessionEvent::Started {
+            thread_id: thread_id.clone(),
+        },
+    ));
+    if cancellation_token.is_cancelled() {
+        let _ = log_writer.flush();
+        return Ok(CodexSessionTurnOutcome::Stopped);
+    }
+    let turn = client
+        .turn_start(
+            codex_session_turn_start_params(&cwd, &options, &thread_id)?,
+            CODEX_SESSION_METHOD_TIMEOUT,
+        )
+        .await?;
+    let turn_id = turn
+        .get("turn")
+        .and_then(|turn| turn.get("id"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("Codex app-server turn/start response missing turn.id"))?
+        .to_owned();
+    let result = wait_for_codex_session_turn(
+        &mut client,
+        CodexSessionTurnContext {
+            identity,
+            base_dir: &cwd,
+            options: &options,
+            cancellation_token,
+            output_buffer: &output_buffer,
+            app_tx: app_tx.clone(),
+        },
+        &mut log_writer,
+        &thread_id,
+        &turn_id,
+    )
+    .await;
+    let _ = log_writer.flush();
+    result
+}
+
+struct CodexSessionTurnContext<'a> {
+    identity: CodexSessionTurnIdentity,
+    base_dir: &'a Utf8Path,
+    options: &'a InteractiveLaunchOptions,
+    cancellation_token: CancellationToken,
+    output_buffer: &'a SharedCodexSessionOutputBuffer,
+    app_tx: mpsc::UnboundedSender<TuiMessage>,
+}
+
+impl<'a> CodexSessionTurnContext<'a> {
+    fn approval_context(&self) -> CodexSessionApprovalContext<'a> {
+        CodexSessionApprovalContext {
+            identity: self.identity,
+            base_dir: self.base_dir,
+            options: self.options,
+            cancellation_token: self.cancellation_token.clone(),
+            output_buffer: Some(self.output_buffer),
+            app_tx: self.app_tx.clone(),
+        }
+    }
+}
+
+pub(super) struct CodexSessionApprovalContext<'a> {
+    pub(super) identity: CodexSessionTurnIdentity,
+    pub(super) base_dir: &'a Utf8Path,
+    pub(super) options: &'a InteractiveLaunchOptions,
+    pub(super) cancellation_token: CancellationToken,
+    pub(super) output_buffer: Option<&'a SharedCodexSessionOutputBuffer>,
+    pub(super) app_tx: mpsc::UnboundedSender<TuiMessage>,
+}
+
+pub(super) struct CodexSessionApprovalRequest<'a> {
+    pub(super) context: CodexSessionApprovalContext<'a>,
+    pub(super) method: &'a str,
+    pub(super) params: &'a Value,
+}
+
+struct CodexSessionLogWriter {
+    markdown: BatchedTranscriptWriter,
+    jsonl: BatchedTranscriptWriter,
+}
+
+impl CodexSessionLogWriter {
+    fn open(paths: &CodexSessionLogPaths) -> Result<Self> {
+        let markdown = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&paths.markdown)
+            .with_context(|| format!("opening Codex session markdown log {}", paths.markdown))?;
+        let jsonl = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&paths.jsonl)
+            .with_context(|| format!("opening Codex session JSONL log {}", paths.jsonl))?;
+        Ok(Self {
+            markdown: BatchedTranscriptWriter::new(markdown),
+            jsonl: BatchedTranscriptWriter::new(jsonl),
+        })
+    }
+
+    fn write_semantic_event(&mut self, event: &crate::artifacts::TranscriptEvent) -> Result<()> {
+        let encoded = encode_transcript_event(event)?;
+        self.markdown
+            .write_all(encoded.as_bytes())
+            .context("writing Codex session markdown log")
+    }
+
+    fn write_raw_message(&mut self, message: &CodexAppServerMessage) -> Result<()> {
+        self.jsonl
+            .write_all(message.raw().as_bytes())
+            .and_then(|_| self.jsonl.write_all(b"\n"))
+            .context("writing Codex session JSONL log")
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.markdown.flush().and_then(|_| self.jsonl.flush())
+    }
+}
+
+async fn wait_for_codex_session_turn(
+    client: &mut CodexPooledClient,
+    context: CodexSessionTurnContext<'_>,
+    log_writer: &mut CodexSessionLogWriter,
+    thread_id: &str,
+    turn_id: &str,
+) -> Result<CodexSessionTurnOutcome> {
+    let mut compaction_notice_tracker = CodexContextCompactionTracker::default();
+    let mut usage_tracker = CodexUsageTracker::default();
+    loop {
+        let message = tokio::select! {
+            _ = context.cancellation_token.cancelled() => {
+                let _ = client
+                    .turn_interrupt(thread_id, turn_id, Duration::from_secs(2))
+                    .await;
+                let _ = log_writer.flush();
+                return Ok(CodexSessionTurnOutcome::Stopped);
+            }
+            message = client.read_message(Duration::from_millis(250)) => message?,
+        };
+        let Some(message) = message else {
+            continue;
+        };
+        log_writer.write_raw_message(&message)?;
+        match message {
+            CodexAppServerMessage::Notification { method, params, .. } => {
+                if let Some(usage) = usage_tracker.observe_notification(&method, &params) {
+                    let _ = context.app_tx.send(codex_session_event_message(
+                        context.identity,
+                        CodexSessionEvent::Usage { usage },
+                    ));
+                }
+                if let Some(key) =
+                    compaction_notice_tracker.observe_notification(method.as_str(), &params)
+                {
+                    let event = key.into_transcript_notice();
+                    log_writer.write_semantic_event(&event)?;
+                    push_codex_session_semantic_event(
+                        context.output_buffer,
+                        context.identity.turn_generation,
+                        event,
+                    );
+                }
+                if let Some(event) =
+                    codex_notification_transcript_event(method.as_str(), &params, "")
+                {
+                    log_writer.write_semantic_event(&event)?;
+                    push_codex_session_semantic_event(
+                        context.output_buffer,
+                        context.identity.turn_generation,
+                        event,
+                    );
+                }
+                if let Some(chunk) = codex_session_notification_output(method.as_str(), &params) {
+                    push_codex_session_output(
+                        context.output_buffer,
+                        context.identity.turn_generation,
+                        chunk,
+                    );
+                }
+                match method.as_str() {
+                    "turn/completed"
+                        if params
+                            .get("turn")
+                            .and_then(|turn| turn.get("id"))
+                            .and_then(Value::as_str)
+                            == Some(turn_id) =>
+                    {
+                        if let Some(turn) = params.get("turn") {
+                            ensure_codex_session_turn_succeeded(turn)?;
+                        } else {
+                            bail!("Codex app-server turn completed notification missing turn");
+                        }
+                        let _ = context.app_tx.send(codex_session_event_message(
+                            context.identity,
+                            CodexSessionEvent::Finished,
+                        ));
+                        let _ = log_writer.flush();
+                        return Ok(CodexSessionTurnOutcome::Finished);
+                    }
+                    "turn/completed" => {}
+                    _ => {}
+                }
+            }
+            CodexAppServerMessage::Request {
+                id, method, params, ..
+            } => {
+                let event = codex_request_transcript_event(&method, &params);
+                log_writer.write_semantic_event(&event)?;
+                push_codex_session_semantic_event(
+                    context.output_buffer,
+                    context.identity.turn_generation,
+                    event,
+                );
+                let result =
+                    handle_codex_session_server_request(client, &context, &id, &method, &params)
+                        .await;
+                if context.cancellation_token.is_cancelled() {
+                    let _ = client
+                        .turn_interrupt(thread_id, turn_id, Duration::from_secs(2))
+                        .await;
+                    let _ = log_writer.flush();
+                    return Ok(CodexSessionTurnOutcome::Stopped);
+                }
+                result?;
+            }
+            CodexAppServerMessage::Response { .. } => {}
+            CodexAppServerMessage::Invalid { raw } => {
+                push_codex_session_output(
+                    context.output_buffer,
+                    context.identity.turn_generation,
+                    &format!("\n{raw}\n"),
+                );
+            }
+        }
+    }
+}
+
+pub(super) fn codex_session_notification_output<'a>(
+    method: &str,
+    params: &'a Value,
+) -> Option<&'a str> {
+    match method {
+        "item/agentMessage/delta"
+        | "item/plan/delta"
+        | "item/commandExecution/outputDelta"
+        | "command/exec/outputDelta"
+        | "process/outputDelta"
+        | "item/fileChange/outputDelta" => params
+            .get("delta")
+            .or_else(|| params.get("output"))
+            .and_then(Value::as_str),
+        _ => None,
+    }
+}
+
+async fn handle_codex_session_server_request(
+    client: &mut CodexPooledClient,
+    context: &CodexSessionTurnContext<'_>,
+    id: &Value,
+    method: &str,
+    params: &Value,
+) -> Result<()> {
+    if method == "item/tool/requestUserInput" {
+        let answers = answer_codex_session_user_input_questions(
+            context.identity,
+            params,
+            context.cancellation_token.clone(),
+            context.app_tx.clone(),
+        )
+        .await?;
+        return client
+            .respond_result(id, json!({ "answers": answers }))
+            .await;
+    }
+
+    if codex_approval_response_payload(method, false, params).is_some() {
+        let approved = resolve_codex_session_approval(CodexSessionApprovalRequest {
+            context: context.approval_context(),
+            method,
+            params,
+        })
+        .await?;
+        let response = codex_approval_response_payload(method, approved, params)
+            .ok_or_else(|| anyhow!("unsupported Codex approval request method '{method}'"))?;
+        return client.respond_result(id, response).await;
+    }
+
+    if method == "mcpServer/elicitation/request" {
+        let accepted = resolve_codex_session_approval(CodexSessionApprovalRequest {
+            context: context.approval_context(),
+            method,
+            params,
+        })
+        .await?;
+        return client
+            .respond_result(id, codex_elicitation_response_payload(accepted))
+            .await;
+    }
+
+    client.respond_unsupported(id, method).await?;
+    push_codex_session_output(
+        context.output_buffer,
+        context.identity.turn_generation,
+        &format!("\nUnsupported Codex request: {method}\n"),
+    );
+    Ok(())
+}
+
+async fn answer_codex_session_user_input_questions(
+    identity: CodexSessionTurnIdentity,
+    params: &Value,
+    cancellation_token: CancellationToken,
+    app_tx: mpsc::UnboundedSender<TuiMessage>,
+) -> Result<Value> {
+    let questions = codex_user_input_questions(params)?;
+    let mut answers = serde_json::Map::new();
+    for question in questions {
+        let question_id = codex_user_question_id(question)?;
+        let options = codex_user_question_options(question);
+        let answer = ask_codex_session_question(
+            identity,
+            codex_user_question_text(question),
+            options.clone(),
+            HarnessQuestionKind::CodexAppServerUserInput,
+            cancellation_token.clone(),
+            app_tx.clone(),
+        )
+        .await?;
+        let answer_text = codex_live_answer_text(&answer, &options);
+        answers.insert(question_id.to_owned(), json!({ "answers": [answer_text] }));
+    }
+    Ok(Value::Object(answers))
+}
+
+async fn ask_codex_session_approval(
+    identity: CodexSessionTurnIdentity,
+    question: String,
+    method: &str,
+    params: &Value,
+    cancellation_token: CancellationToken,
+    app_tx: mpsc::UnboundedSender<TuiMessage>,
+) -> Result<bool> {
+    let options = codex_approval_options(method, params);
+    let answer = ask_codex_session_question(
+        identity,
+        question,
+        options.clone(),
+        HarnessQuestionKind::CodexAppServerApproval,
+        cancellation_token,
+        app_tx,
+    )
+    .await?;
+    Ok(codex_approval_answer_approved(&answer, &options))
+}
+
+pub(super) async fn resolve_codex_session_approval(
+    request: CodexSessionApprovalRequest<'_>,
+) -> Result<bool> {
+    let CodexSessionApprovalRequest {
+        context,
+        method,
+        params,
+    } = request;
+    let CodexSessionApprovalContext {
+        identity,
+        base_dir,
+        options,
+        cancellation_token,
+        output_buffer,
+        app_tx,
+    } = context;
+    let policy = options.harness_options.codex_approval_policy();
+    let decision = codex_approval_decision(policy, method, params, base_dir);
+    if policy != ApprovalPolicy::AskUser {
+        let chunk = format!(
+            "\nCodex approval {}: {}\n",
+            decision.action(),
+            decision.reason()
+        );
+        if let Some(output_buffer) = output_buffer {
+            push_codex_session_output(output_buffer, identity.turn_generation, &chunk);
+        } else {
+            let _ = app_tx.send(codex_session_event_message(
+                identity,
+                CodexSessionEvent::Output { chunk },
+            ));
+        }
+    }
+    if let Some(approved) = decision.approved() {
+        return Ok(approved);
+    }
+    ask_codex_session_approval(
+        identity,
+        codex_approval_question(method, params),
+        method,
+        params,
+        cancellation_token,
+        app_tx,
+    )
+    .await
+}
+
+async fn ask_codex_session_question(
+    identity: CodexSessionTurnIdentity,
+    question: String,
+    options: Vec<UserQuestionOption>,
+    kind: HarnessQuestionKind,
+    cancellation_token: CancellationToken,
+    app_tx: mpsc::UnboundedSender<TuiMessage>,
+) -> Result<HarnessLiveAnswer> {
+    let (answer_sender, mut answer_receiver) = mpsc::unbounded_channel();
+    app_tx
+        .send(codex_session_event_message(
+            identity,
+            CodexSessionEvent::UserQuestion {
+                question,
+                options,
+                kind,
+                answer_sender,
+            },
+        ))
+        .map_err(|_| anyhow!("Codex session answer channel closed"))?;
+    tokio::select! {
+        _ = cancellation_token.cancelled() => bail!("Codex session killed"),
+        answer = answer_receiver.recv() => {
+            answer.ok_or_else(|| anyhow!("Codex session answer channel closed"))
+        }
+    }
+}
+
+pub(super) fn codex_session_thread_start_params(
+    base_dir: &Utf8Path,
+    options: &InteractiveLaunchOptions,
+) -> Value {
+    let mut params = json!({
+        "cwd": base_dir.as_str(),
+        "approvalPolicy": "on-request",
+        "approvalsReviewer": "user",
+        "sandbox": codex_session_sandbox_label(options),
+        "ephemeral": false,
+        "threadSource": "forgra",
+        "reasoningEffort": codex_session_effort(options),
+        "config": {
+            "collaborationMode": {
+                "mode": codex_session_collaboration_mode(options),
+                "settings": {
+                    "model": options.harness_options.model.as_deref().unwrap_or(""),
+                    "reasoning_effort": codex_session_effort(options),
+                    "developer_instructions": null
+                }
+            }
+        }
+    });
+    if let Some(model) = options.harness_options.model.as_deref() {
+        params["model"] = Value::String(model.to_owned());
+    }
+    params
+}
+
+pub(super) fn codex_session_turn_start_params(
+    base_dir: &Utf8Path,
+    options: &InteractiveLaunchOptions,
+    thread_id: &str,
+) -> Result<Value> {
+    Ok(json!({
+        "threadId": thread_id,
+        "input": codex_session_turn_input(base_dir, options)?,
+        "cwd": base_dir.as_str(),
+        "approvalPolicy": "on-request",
+        "approvalsReviewer": "user",
+        "sandboxPolicy": codex_session_sandbox_policy(base_dir, options),
+        "reasoningEffort": codex_session_effort(options),
+    }))
+}
+
+fn codex_session_effort(options: &InteractiveLaunchOptions) -> &str {
+    options
+        .harness_options
+        .codex_effort_for_role(Some(super::composer::interactive_preset_role(
+            options.preset,
+        )))
+}
+
+pub(super) fn codex_session_turn_input(
+    base_dir: &Utf8Path,
+    options: &InteractiveLaunchOptions,
+) -> Result<Vec<Value>> {
+    let mut input = Vec::new();
+    if let Some(skill) = options.skill.as_deref() {
+        let registry = SkillRegistry::discover(&Utf8PathBuf::from(base_dir.as_str()))?;
+        let discovered = registry.require(skill)?;
+        let path = discovered
+            .sources
+            .first()
+            .ok_or_else(|| anyhow!("skill '{skill}' has no source path"))?;
+        input.push(json!({
+            "type": "skill",
+            "name": discovered.name,
+            "path": path.as_str()
+        }));
+    }
+    input.push(json!({
+        "type": "text",
+        "text": interactive_launch_prompt(options),
+        "text_elements": []
+    }));
+    input.extend(options.image_attachments.iter().map(|attachment| {
+        json!({
+            "type": "localImage",
+            "path": attachment.path.as_str(),
+            "detail": null
+        })
+    }));
+    Ok(input)
+}
+
+fn codex_session_sandbox_policy(base_dir: &Utf8Path, options: &InteractiveLaunchOptions) -> Value {
+    match codex_session_sandbox_mode(options) {
+        CodexSandboxMode::ReadOnly => json!({
+            "type": "readOnly",
+            "networkAccess": false
+        }),
+        CodexSandboxMode::WorkspaceWrite => json!({
+            "type": "workspaceWrite",
+            "writableRoots": [base_dir.as_str()],
+            "networkAccess": false,
+            "excludeTmpdirEnvVar": false,
+            "excludeSlashTmp": false
+        }),
+        CodexSandboxMode::DangerFullAccess => json!({
+            "type": "dangerFullAccess"
+        }),
+    }
+}
+
+fn codex_session_sandbox_label(options: &InteractiveLaunchOptions) -> &'static str {
+    codex_session_sandbox_mode(options).cli_value()
+}
+
+fn codex_session_sandbox_mode(options: &InteractiveLaunchOptions) -> CodexSandboxMode {
+    let default = match options.preset {
+        InteractivePreset::Plan | InteractivePreset::Review => CodexSandboxMode::ReadOnly,
+        InteractivePreset::Default => CodexSandboxMode::WorkspaceWrite,
+    };
+    options.harness_options.effective_codex_sandbox(default)
+}
+
+fn codex_session_collaboration_mode(options: &InteractiveLaunchOptions) -> &'static str {
+    match options.preset {
+        InteractivePreset::Plan => "plan",
+        InteractivePreset::Default | InteractivePreset::Review => "default",
+    }
+}
+
+fn codex_session_title(options: &InteractiveLaunchOptions) -> String {
+    match options.preset {
+        InteractivePreset::Plan => "Codex plan".to_owned(),
+        InteractivePreset::Review => "Codex review".to_owned(),
+        InteractivePreset::Default => "Codex session".to_owned(),
+    }
+}
+
+fn codex_session_stop_button_label(mode: IconMode) -> &'static str {
+    match mode {
+        IconMode::Ascii => "Stop",
+        IconMode::Unicode | IconMode::Nerd => "■ Stop",
+    }
+}
+
+pub(super) fn codex_session_launch_dir(
+    target_input: &str,
+    base_dir: &Utf8Path,
+) -> Result<Utf8PathBuf> {
+    let trimmed = target_input.trim();
+    if trimmed.is_empty() {
+        return normalize_codex_process_cwd(base_dir);
+    }
+    normalize_codex_process_cwd(&Utf8PathBuf::from(trimmed))
+}
+
+fn codex_session_log_paths(base_dir: &Utf8Path) -> Result<CodexSessionLogPaths> {
+    let dir = forgra_root(base_dir).join(CODEX_SESSION_LOG_DIR);
+    fs::create_dir_all(&dir).with_context(|| format!("creating Codex session log dir {dir}"))?;
+    let timestamp = OffsetDateTime::now_utc().unix_timestamp_nanos();
+    Ok(CodexSessionLogPaths {
+        markdown: dir.join(format!("{timestamp}-codex-session.md")),
+        jsonl: dir.join(format!("{timestamp}-codex-session.jsonl")),
+    })
+}
+
+fn append_codex_session_chunk(tab: &mut CodexSessionTab, chunk: &str) {
+    if tab.transcript.is_empty() {
+        tab.transcript.push(String::new());
+    }
+    for piece in chunk.split_inclusive('\n') {
+        if let Some(current) = tab.transcript.last_mut() {
+            current.push_str(piece.trim_end_matches('\n'));
+        }
+        if piece.ends_with('\n') {
+            tab.transcript.push(String::new());
+        }
+    }
+    trim_codex_session_transcript(tab, VISIBLE_OUTPUT_CAP_BYTES);
+    tab.raw_transcript_version = tab.raw_transcript_version.wrapping_add(1);
+}
+
+fn trim_codex_session_transcript(tab: &mut CodexSessionTab, cap_bytes: usize) {
+    if tab.transcript_overflow_bytes > 0
+        && tab
+            .transcript
+            .first()
+            .is_some_and(|line| codex_session_transcript_overflow_marker_line(line))
+    {
+        tab.transcript.remove(0);
+    }
+
+    let mut dropped_bytes = 0_usize;
+    let mut dropped_chunks = 0_usize;
+    loop {
+        let marker_bytes = if tab.transcript_overflow_bytes > 0 || dropped_bytes > 0 {
+            let marker =
+                codex_session_transcript_overflow_marker(tab, dropped_bytes, dropped_chunks);
+            marker
+                .len()
+                .saturating_add(usize::from(!tab.transcript.is_empty()))
+        } else {
+            0
+        };
+        let visible_bytes =
+            codex_session_transcript_approx_bytes(&tab.transcript).saturating_add(marker_bytes);
+        if visible_bytes <= cap_bytes {
+            break;
+        }
+        let excess = visible_bytes.saturating_sub(cap_bytes);
+        let Some(dropped) = drop_codex_session_transcript_prefix(&mut tab.transcript, excess)
+        else {
+            break;
+        };
+        dropped_bytes = dropped_bytes.saturating_add(dropped);
+        dropped_chunks = dropped_chunks.saturating_add(1);
+    }
+
+    if dropped_bytes > 0 {
+        tab.transcript_overflow_bytes = tab.transcript_overflow_bytes.saturating_add(dropped_bytes);
+        tab.transcript_overflow_chunks = tab
+            .transcript_overflow_chunks
+            .saturating_add(dropped_chunks);
+    }
+    if tab.transcript_overflow_bytes > 0 {
+        let marker = codex_session_transcript_overflow_marker(tab, 0, 0);
+        tab.transcript.insert(0, marker);
+    }
+}
+
+fn codex_session_transcript_approx_bytes(transcript: &[String]) -> usize {
+    transcript
+        .iter()
+        .map(String::len)
+        .sum::<usize>()
+        .saturating_add(transcript.len().saturating_sub(1))
+}
+
+fn drop_codex_session_transcript_prefix(
+    transcript: &mut Vec<String>,
+    bytes: usize,
+) -> Option<usize> {
+    if transcript.is_empty() {
+        return None;
+    }
+    if transcript[0].is_empty() {
+        if transcript.len() <= 1 {
+            return None;
+        }
+        transcript.remove(0);
+        return Some(1);
+    }
+    if bytes < transcript[0].len() {
+        return Some(trim_string_prefix_to_char_boundary(
+            &mut transcript[0],
+            bytes,
+        ));
+    }
+    let removed = transcript.remove(0);
+    Some(
+        removed
+            .len()
+            .saturating_add(usize::from(!transcript.is_empty())),
+    )
+}
+
+fn codex_session_transcript_overflow_marker(
+    tab: &CodexSessionTab,
+    additional_bytes: usize,
+    additional_chunks: usize,
+) -> String {
+    visible_overflow_marker(
+        &tab.markdown_log_path,
+        tab.transcript_overflow_bytes
+            .saturating_add(additional_bytes),
+        tab.transcript_overflow_chunks
+            .saturating_add(additional_chunks),
+    )
+    .trim()
+    .to_owned()
+}
+
+fn codex_session_transcript_overflow_marker_line(line: &str) -> bool {
+    line.starts_with("Forgra omitted older live output from this view")
+}
+
+fn codex_session_retention_marker(tab: &CodexSessionTab) -> (usize, usize, SemanticOverflowStats) {
+    (
+        tab.transcript_overflow_bytes,
+        tab.transcript_overflow_chunks,
+        tab.semantic_overflow,
+    )
+}
+
+fn append_codex_session_semantic_event(
+    tab: &mut CodexSessionTab,
+    event: crate::artifacts::TranscriptEvent,
+) {
+    append_bounded_semantic_event(
+        &mut tab.semantic_transcript,
+        event,
+        &mut tab.semantic_overflow,
+        tab.markdown_log_path.as_str(),
+    );
+    tab.semantic_transcript_version = tab.semantic_transcript_version.wrapping_add(1);
+}
+
+fn append_codex_session_failure(tab: &mut CodexSessionTab, error: &str) {
+    append_codex_session_chunk(tab, &format!("\n{error}\n"));
+    if tab.semantic_transcript.is_empty() {
+        return;
+    }
+    let body = if matches!(
+        tab.semantic_transcript.last(),
+        Some(crate::artifacts::TranscriptEvent::Agent { .. })
+    ) {
+        format!("\n\n{error}")
+    } else {
+        error.to_owned()
+    };
+    append_codex_session_semantic_event(tab, crate::artifacts::TranscriptEvent::agent(body));
+}
+
+struct CodexSessionTranscriptText {
+    text: Text<'static>,
+    header_lines: Vec<(usize, usize)>,
+    has_running_commands: bool,
+}
+
+struct CodexSessionTranscriptBody {
+    body: SelectableTextBody,
+    header_lines: Vec<(usize, usize)>,
+    has_running_commands: bool,
+}
+
+fn codex_session_stop_button_area(prompt_area: Rect, width: u16) -> Option<Rect> {
+    if prompt_area.width == 0 || prompt_area.height == 0 || width == 0 {
+        return None;
+    }
+    let width = width.min(prompt_area.width);
+    let height = CODEX_SESSION_STOP_BUTTON_ROWS.min(prompt_area.height);
+    Some(Rect {
+        x: prompt_area
+            .x
+            .saturating_add(prompt_area.width.saturating_sub(width)),
+        y: prompt_area
+            .y
+            .saturating_add(prompt_area.height.saturating_sub(height) / 2),
+        width,
+        height,
+    })
+}
+
+fn codex_session_transcript_body(
+    tab: &mut CodexSessionTab,
+    fold_state: &TranscriptFoldState,
+    palette: ThemePalette,
+    markdown_options: MarkdownPreviewOptions,
+    viewport_width: u16,
+    icon_mode: IconMode,
+    animation_frame: usize,
+) -> CodexSessionTranscriptBody {
+    let key = codex_session_render_cache_key(
+        tab,
+        fold_state,
+        palette,
+        markdown_options,
+        viewport_width,
+        icon_mode,
+        animation_frame,
+    );
+    if !tab
+        .render_cache
+        .as_ref()
+        .is_some_and(|cache| cache.key == key)
+    {
+        let transcript_body = build_codex_session_transcript_body(
+            tab,
+            fold_state,
+            palette,
+            markdown_options,
+            viewport_width,
+            icon_mode,
+            animation_frame,
+        );
+        let rebuild_count = tab
+            .render_cache
+            .as_ref()
+            .map_or(1, |cache| cache.rebuild_count.saturating_add(1));
+        let key = CodexSessionRenderCacheKey {
+            animation_frame: transcript_body
+                .has_running_commands
+                .then_some(animation_frame),
+            ..key
+        };
+        tab.render_cache = Some(CodexSessionRenderCache {
+            key,
+            body: transcript_body.body,
+            header_lines: transcript_body.header_lines,
+            rebuild_count,
+            has_running_commands: transcript_body.has_running_commands,
+        });
+    }
+    let cache = tab
+        .render_cache
+        .as_ref()
+        .expect("Codex session render cache was populated");
+    CodexSessionTranscriptBody {
+        body: cache.body.clone(),
+        header_lines: cache.header_lines.clone(),
+        has_running_commands: cache.has_running_commands,
+    }
+}
+
+fn codex_session_transcript_body_for_read(
+    tab: &CodexSessionTab,
+    fold_state: &TranscriptFoldState,
+    palette: ThemePalette,
+    markdown_options: MarkdownPreviewOptions,
+    viewport_width: u16,
+    icon_mode: IconMode,
+    animation_frame: usize,
+) -> CodexSessionTranscriptBody {
+    let key = codex_session_render_cache_key(
+        tab,
+        fold_state,
+        palette,
+        markdown_options,
+        viewport_width,
+        icon_mode,
+        animation_frame,
+    );
+    if let Some(cache) = tab.render_cache.as_ref().filter(|cache| cache.key == key) {
+        return CodexSessionTranscriptBody {
+            body: cache.body.clone(),
+            header_lines: cache.header_lines.clone(),
+            has_running_commands: cache.has_running_commands,
+        };
+    }
+    build_codex_session_transcript_body(
+        tab,
+        fold_state,
+        palette,
+        markdown_options,
+        viewport_width,
+        icon_mode,
+        animation_frame,
+    )
+}
+
+fn build_codex_session_transcript_body(
+    tab: &CodexSessionTab,
+    fold_state: &TranscriptFoldState,
+    palette: ThemePalette,
+    markdown_options: MarkdownPreviewOptions,
+    viewport_width: u16,
+    icon_mode: IconMode,
+    animation_frame: usize,
+) -> CodexSessionTranscriptBody {
+    let transcript = codex_session_transcript_text(
+        tab,
+        fold_state,
+        palette,
+        markdown_options,
+        icon_mode,
+        animation_frame,
+    );
+    let body = SelectableTextBody::from_exact_text(transcript.text, usize::from(viewport_width));
+    let header_lines = transcript
+        .header_lines
+        .into_iter()
+        .flat_map(|(line, event)| {
+            body.rows_for_exact_line(line)
+                .into_iter()
+                .map(move |row| (row, event))
+        })
+        .collect();
+    CodexSessionTranscriptBody {
+        body,
+        header_lines,
+        has_running_commands: transcript.has_running_commands,
+    }
+}
+
+fn codex_session_render_cache_key(
+    tab: &CodexSessionTab,
+    fold_state: &TranscriptFoldState,
+    palette: ThemePalette,
+    markdown_options: MarkdownPreviewOptions,
+    viewport_width: u16,
+    icon_mode: IconMode,
+    animation_frame: usize,
+) -> CodexSessionRenderCacheKey {
+    let has_running_commands = tab
+        .render_cache
+        .as_ref()
+        .is_some_and(|cache| cache.has_running_commands);
+    CodexSessionRenderCacheKey {
+        semantic_version: tab.semantic_transcript_version,
+        raw_version: tab.raw_transcript_version,
+        fold_signature: fold_state.signature(),
+        palette,
+        markdown_options,
+        viewport_width,
+        icon_mode,
+        animation_frame: has_running_commands.then_some(animation_frame),
+    }
+}
+
+fn codex_session_markdown_options_for_body_area(
+    area: Rect,
+    icon_mode: IconMode,
+) -> MarkdownPreviewOptions {
+    MarkdownPreviewOptions {
+        max_width: (area.width > 0).then_some(usize::from(area.width)),
+        ascii: icon_mode == IconMode::Ascii,
+        color: true,
+    }
+}
+
+fn codex_session_transcript_text(
+    tab: &CodexSessionTab,
+    fold_state: &TranscriptFoldState,
+    palette: ThemePalette,
+    markdown_options: MarkdownPreviewOptions,
+    icon_mode: IconMode,
+    animation_frame: usize,
+) -> CodexSessionTranscriptText {
+    if tab.semantic_transcript.is_empty() {
+        return CodexSessionTranscriptText {
+            text: Text::from(
+                tab.transcript
+                    .iter()
+                    .map(|line| Line::raw(line.clone()))
+                    .collect::<Vec<_>>(),
+            ),
+            header_lines: Vec::new(),
+            has_running_commands: false,
+        };
+    }
+    let render = render_semantic_transcript_with_options(
+        &tab.semantic_transcript,
+        fold_state,
+        palette,
+        SemanticTranscriptRenderOptions {
+            agent_markdown: Some(markdown_options),
+            icon_mode,
+            animation_frame,
+            ..SemanticTranscriptRenderOptions::default()
+        },
+    );
+    CodexSessionTranscriptText {
+        text: render.text,
+        header_lines: render.header_lines,
+        has_running_commands: render.has_running_commands,
+    }
+}
+
+pub(super) fn ensure_codex_session_turn_succeeded(turn: &Value) -> Result<()> {
+    match turn.get("status").and_then(Value::as_str) {
+        Some("completed") => Ok(()),
+        Some("failed") => {
+            let message = turn
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("Codex app-server turn failed");
+            bail!("Codex app-server turn failed: {message}")
+        }
+        Some(status) => bail!("Codex app-server turn ended with status {status}"),
+        None => bail!("Codex app-server turn completed notification missing status"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::artifacts::decode_transcript_events;
+
+    use super::*;
+
+    #[test]
+    fn codex_session_log_writer_preserves_full_markdown_and_jsonl() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let paths = CodexSessionLogPaths {
+            markdown: root.join("session.md"),
+            jsonl: root.join("session.jsonl"),
+        };
+        let mut writer = CodexSessionLogWriter::open(&paths).unwrap();
+
+        for index in 0..5 {
+            writer
+                .write_semantic_event(&crate::artifacts::TranscriptEvent::tool_output(
+                    Some(format!("method-{index}")),
+                    Some(format!("name-{index}")),
+                    format!("full semantic {index}"),
+                ))
+                .unwrap();
+        }
+        writer
+            .write_raw_message(&CodexAppServerMessage::Invalid {
+                raw: r#"{"jsonrpc":"2.0","method":"fake"}"#.to_owned(),
+            })
+            .unwrap();
+        writer.flush().unwrap();
+
+        let markdown = fs::read_to_string(&paths.markdown).unwrap();
+        let events = decode_transcript_events(&markdown).unwrap().unwrap();
+        assert!(markdown.contains("forgra:transcript-v3"));
+        assert!(!markdown.contains("forgra:transcript-v2"));
+        assert!(markdown.contains("full semantic 4"));
+        assert_eq!(events.len(), 5);
+        assert!(events.iter().any(|event| event.body() == "full semantic 4"));
+        assert_eq!(
+            fs::read_to_string(&paths.jsonl).unwrap(),
+            "{\"jsonrpc\":\"2.0\",\"method\":\"fake\"}\n"
+        );
+    }
+
+    #[test]
+    fn codex_session_approval_response_preserves_method_shapes() {
+        assert_eq!(
+            codex_approval_response_payload(
+                "item/commandExecution/requestApproval",
+                true,
+                &json!({})
+            )
+            .unwrap(),
+            json!({ "decision": "accept" })
+        );
+        assert_eq!(
+            codex_approval_response_payload("item/fileChange/requestApproval", false, &json!({}))
+                .unwrap(),
+            json!({ "decision": "decline" })
+        );
+        let permission_params = json!({
+            "permissions": { "networkAccess": true },
+            "scope": "session",
+            "strictAutoReview": false
+        });
+        assert_eq!(
+            codex_approval_response_payload(
+                "item/permissions/requestApproval",
+                true,
+                &permission_params
+            )
+            .unwrap(),
+            json!({
+                "permissions": { "networkAccess": true },
+                "scope": "session",
+                "strictAutoReview": false
+            })
+        );
+        assert_eq!(
+            codex_approval_response_payload(
+                "item/permissions/requestApproval",
+                false,
+                &permission_params
+            )
+            .unwrap(),
+            json!({ "decision": "denied" })
+        );
+        assert!(codex_approval_response_payload("execCommandApproval", true, &json!({})).is_none());
+        assert!(codex_approval_response_payload("applyPatchApproval", false, &json!({})).is_none());
+        assert!(codex_approval_response_payload("unknown", false, &json!({})).is_none());
+        assert_eq!(
+            codex_elicitation_response_payload(true),
+            json!({ "action": "accept", "content": {} })
+        );
+        assert_eq!(
+            codex_elicitation_response_payload(false),
+            json!({ "action": "decline" })
+        );
+    }
+}

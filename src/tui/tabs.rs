@@ -1,0 +1,146 @@
+use super::*;
+
+const BACKLOG_DETAIL_TITLE_DISPLAY_WIDTH: usize = 60;
+
+#[derive(Debug)]
+pub(super) struct MainTab {
+    pub(super) id: u64,
+    pub(super) kind: MainTabKind,
+}
+
+#[derive(Debug)]
+pub(super) enum MainTabKind {
+    Core(MainView),
+    File(FileTab),
+    BacklogDetail(BacklogDetailTab),
+    GitDiff(GitDiffTab),
+    Task(TaskTab),
+    ActiveTask(ActiveTaskTab),
+    Interactive(Box<InteractiveTab>),
+    CodexSession(Box<CodexSessionTab>),
+    Process(Box<ProcessTab>),
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct FileTab {
+    pub(super) path: Utf8PathBuf,
+    pub(super) title: String,
+    pub(super) content: FileContent,
+    pub(super) view_mode: FileViewMode,
+    pub(super) scroll: usize,
+    pub(super) horizontal_scroll: usize,
+    pub(super) markdown_preview_cache: Option<MarkdownPreviewCache>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FileViewMode {
+    Source,
+    Preview,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum FileContent {
+    Text(Vec<String>),
+    Binary,
+    TooLarge(u64),
+    Unreadable(String),
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct BacklogDetailTab {
+    pub(super) item_id: Uuid,
+    pub(super) title: String,
+    pub(super) scroll: usize,
+    pub(super) markdown_preview_cache: Option<MarkdownPreviewCache>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct TaskTab {
+    pub(super) task_id: Uuid,
+    pub(super) output: TaskOutputViewState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TaskOutputFocus {
+    List,
+    Content,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TaskOutputSelectionKey {
+    Folder { key: String },
+    File { path: String },
+    LiveTranscript { step_id: String },
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct TaskOutputViewState {
+    pub(super) focus: TaskOutputFocus,
+    pub(super) selected: usize,
+    pub(super) selected_key: Option<TaskOutputSelectionKey>,
+    pub(super) content_scroll: usize,
+    pub(super) transcript_scroll: usize,
+    pub(super) expanded_folders: BTreeSet<String>,
+}
+
+impl TaskOutputViewState {
+    pub(super) fn saved_default() -> Self {
+        Self {
+            focus: TaskOutputFocus::Content,
+            selected: 0,
+            selected_key: None,
+            content_scroll: 0,
+            transcript_scroll: 0,
+            expanded_folders: BTreeSet::new(),
+        }
+    }
+
+    pub(super) fn active_default() -> Self {
+        Self {
+            selected: 1,
+            ..Self::saved_default()
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ActiveTaskTab {
+    pub(super) task_key: Option<TaskKey>,
+    pub(super) workflow_id: String,
+    pub(super) task_id: Option<Uuid>,
+    pub(super) selected_step: usize,
+    pub(super) detail_focus: DetailFocus,
+    pub(super) output: TaskOutputViewState,
+    pub(super) output_selection_locked: bool,
+    pub(super) follow_tail: bool,
+}
+
+impl MainTab {
+    pub(super) fn new(id: u64, kind: MainTabKind) -> Self {
+        Self { id, kind }
+    }
+
+    pub(super) fn title(&self) -> String {
+        match &self.kind {
+            MainTabKind::Core(view) => view.title().to_owned(),
+            MainTabKind::File(file) => file.title.clone(),
+            MainTabKind::BacklogDetail(detail) => backlog_detail_tab_label(&detail.title),
+            MainTabKind::GitDiff(diff) => diff.title.clone(),
+            MainTabKind::Task(run) => format!("Artifacts: {}", short_task_id(run.task_id)),
+            MainTabKind::ActiveTask(run) => run.task_id.map_or_else(
+                || format!("Running: {}", task_title_display(&run.workflow_id)),
+                |id| format!("Task: {}", short_task_id(id)),
+            ),
+            MainTabKind::Interactive(tab) => format!("{} terminal", tab.harness.label()),
+            MainTabKind::CodexSession(tab) => tab.title.clone(),
+            MainTabKind::Process(tab) => tab.title.clone(),
+        }
+    }
+}
+
+pub(super) fn backlog_detail_tab_label(title: &str) -> String {
+    format!(
+        "Backlog: {}",
+        truncate_display_width(title, BACKLOG_DETAIL_TITLE_DISPLAY_WIDTH)
+    )
+}

@@ -5284,6 +5284,46 @@ fn dashboard_active_blocked_cleanup_resolves_task_id_and_clears_stale_active() {
 }
 
 #[test]
+fn dashboard_cleanup_refuses_active_execution_owner_and_keeps_task_until_retry() {
+    let (_temp, root) = temp_root();
+    let mut metadata = TaskMetadata::new("test", root.clone(), None, TaskKind::Workflow, 1);
+    metadata.status = TaskStatus::Stopped;
+    let store = ArtifactStore::create(&root, &metadata).unwrap();
+    let task_id = metadata.id;
+    let run = RecentTask {
+        metadata,
+        task_dir: store.root().to_path_buf(),
+    };
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.recent_tasks = vec![run.clone()];
+    let task_key =
+        insert_scheduler_task(&mut app, &run, super::scheduler::ActiveTaskPhase::Running);
+    let execution_lock = store.try_acquire_execution_lock().unwrap().unwrap();
+
+    assert!(
+        !app.execute_confirmed(ConfirmAction::CleanupSelected { task_id }, &app_tx, &log_tx,)
+            .unwrap()
+    );
+    assert!(
+        app.error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("active execution owner"))
+    );
+    assert!(store.root().exists());
+    assert!(app.active_tasks.contains_key(&task_key));
+
+    drop(execution_lock);
+    app.error_message = None;
+    assert!(
+        !app.execute_confirmed(ConfirmAction::CleanupSelected { task_id }, &app_tx, &log_tx,)
+            .unwrap()
+    );
+    assert!(app.error_message.is_none());
+    assert!(!store.root().exists());
+    assert!(!app.active_tasks.contains_key(&task_key));
+}
+
+#[test]
 fn dashboard_active_blocked_resume_clears_stale_active_and_enqueues_resume() {
     let (_temp, root) = temp_root();
     let run = reworkable_git_conflict_blocked_task(&root);

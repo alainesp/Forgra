@@ -8927,25 +8927,47 @@ fn complete_existing_step_artifact(
 }
 
 pub fn cleanup_task(base: &Utf8Path, task_id: Uuid) -> Result<()> {
-    cleanup_task_inner(base, task_id, false)
+    cleanup_task_inner(base, task_id, CleanupTaskMode::Normal).map(|_| ())
 }
 
 pub fn cleanup_task_forced(base: &Utf8Path, task_id: Uuid) -> Result<()> {
-    cleanup_task_inner(base, task_id, true)
+    cleanup_task_inner(base, task_id, CleanupTaskMode::Forced).map(|_| ())
 }
 
-fn cleanup_task_inner(base: &Utf8Path, task_id: Uuid, force: bool) -> Result<()> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CleanupTaskMode {
+    Normal,
+    Forced,
+    Age,
+}
+
+fn cleanup_task_inner(base: &Utf8Path, task_id: Uuid, mode: CleanupTaskMode) -> Result<bool> {
     let store = ArtifactStore::find_from(base, task_id)?;
+    let execution_lock = match store.try_acquire_execution_lock()? {
+        Some(lock) => Some(lock),
+        None if mode == CleanupTaskMode::Forced => None,
+        None if mode == CleanupTaskMode::Age => return Ok(false),
+        None => bail!(
+            "refusing to clean task '{task_id}' while it has an active execution owner; wait for the task to finish and retry"
+        ),
+    };
     let metadata = store.read_metadata()?;
     let is_running = metadata.status.is_running();
-    if is_running && !force {
-        bail!("refusing to clean running task '{task_id}'");
+    if is_running && mode != CleanupTaskMode::Forced {
+        return match mode {
+            CleanupTaskMode::Age => Ok(false),
+            CleanupTaskMode::Normal => bail!("refusing to clean running task '{task_id}'"),
+            CleanupTaskMode::Forced => unreachable!(),
+        };
     }
-    if !is_running && let Ok(repo) = GitRepo::require(&metadata.target) {
+    if !is_running
+        && execution_lock.is_some()
+        && let Ok(repo) = GitRepo::require(&metadata.target)
+    {
         repo.release_pooled_worktrees_for_run(task_id)?;
     }
     std::fs::remove_dir_all(store.root())?;
-    Ok(())
+    Ok(true)
 }
 
 pub fn cleanup_tasks_older_than(base: &Utf8Path, cutoff: OffsetDateTime) -> Result<usize> {
@@ -8973,9 +8995,10 @@ pub fn cleanup_tasks_older_than(base: &Utf8Path, cutoff: OffsetDateTime) -> Resu
         if metadata.status.is_running() {
             continue;
         }
-        if metadata.updated_at < cutoff {
-            cleanup_task(base, metadata.id)
-                .with_context(|| format!("cleaning task {}", metadata.id))?;
+        if metadata.updated_at < cutoff
+            && cleanup_task_inner(base, metadata.id, CleanupTaskMode::Age)
+                .with_context(|| format!("cleaning task {}", metadata.id))?
+        {
             removed += 1;
         }
     }
@@ -29017,6 +29040,59 @@ exit 1
     }
 
     #[test]
+    fn cleanup_refuses_terminal_task_with_active_execution_owner_then_allows_retry() {
+        let (_temp, target) = temp_git_repo();
+        let mut metadata =
+            TaskMetadata::new("stopped", target.clone(), None, TaskKind::Workflow, 1);
+        metadata.status = TaskStatus::Stopped;
+        let store = ArtifactStore::create(&target, &metadata).unwrap();
+        let execution_lock = store.try_acquire_execution_lock().unwrap().unwrap();
+
+        let error = cleanup_task(&target, metadata.id).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            format!(
+                "refusing to clean task '{}' while it has an active execution owner; wait for the task to finish and retry",
+                metadata.id
+            )
+        );
+        assert!(store.root().exists());
+
+        drop(execution_lock);
+        cleanup_task(&target, metadata.id).unwrap();
+        assert!(!store.root().exists());
+    }
+
+    #[test]
+    fn age_cleanup_skips_terminal_task_with_active_execution_owner() {
+        let (_temp, target) = temp_git_repo();
+        let old = OffsetDateTime::now_utc() - time::Duration::days(10);
+
+        let mut busy = TaskMetadata::new("busy", target.clone(), None, TaskKind::Workflow, 1);
+        busy.status = TaskStatus::Stopped;
+        busy.updated_at = old;
+        let busy_store = ArtifactStore::create(&target, &busy).unwrap();
+        let execution_lock = busy_store.try_acquire_execution_lock().unwrap().unwrap();
+
+        let mut eligible =
+            TaskMetadata::new("eligible", target.clone(), None, TaskKind::Workflow, 1);
+        eligible.status = TaskStatus::Completed;
+        eligible.updated_at = old;
+        ArtifactStore::create(&target, &eligible).unwrap();
+
+        let removed =
+            cleanup_tasks_older_than(&target, OffsetDateTime::now_utc() - time::Duration::days(1))
+                .unwrap();
+        assert_eq!(removed, 1);
+        assert!(busy_store.root().exists());
+        assert!(ArtifactStore::open(&target, eligible.id).is_err());
+
+        drop(execution_lock);
+        cleanup_task(&target, busy.id).unwrap();
+        assert!(!busy_store.root().exists());
+    }
+
+    #[test]
     fn cleanup_preserves_per_run_worktree_directory() {
         let (_temp, target) = temp_git_repo();
         let repo = GitRepo::require(&target).unwrap();
@@ -29089,6 +29165,32 @@ exit 1
             .unwrap();
         assert_ne!(next, worktree);
         assert!(worktree.exists());
+    }
+
+    #[test]
+    fn force_cleanup_of_busy_terminal_task_preserves_retained_pool_lease() {
+        let (_temp, target) = temp_git_repo();
+        let repo = GitRepo::require(&target).unwrap();
+        let mut metadata =
+            TaskMetadata::new("stopped", target.clone(), None, TaskKind::Workflow, 1);
+        metadata.status = TaskStatus::Stopped;
+        let worktree = repo
+            .acquire_pooled_worktree(metadata.id, "implement")
+            .unwrap();
+        let store = ArtifactStore::create(&target, &metadata).unwrap();
+        let execution_lock = store.try_acquire_execution_lock().unwrap().unwrap();
+
+        cleanup_task_forced(&target, metadata.id).unwrap();
+        assert!(!store.root().exists());
+        assert!(worktree.exists());
+
+        let next = repo
+            .acquire_pooled_worktree(Uuid::new_v4(), "implement")
+            .unwrap();
+        assert_ne!(next, worktree);
+        assert!(worktree.exists());
+
+        drop(execution_lock);
     }
 
     #[test]

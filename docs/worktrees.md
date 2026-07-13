@@ -107,9 +107,9 @@ When TUI setting `git.remote_push_after_task_delivery` is enabled, the TUI worke
 | Failed, stopped, blocked, waiting, interrupted | Retain task record and leased worktree. |
 | Successful/ordinary failed rehearsal | Release resolver when recovery evidence is no longer needed. |
 | Blocked or conflicted rehearsal | Retain resolver metadata and lease for retry/cancel cleanup. |
-| Normal task cleanup | Refuse running tasks; remove only `.forgra/tasks/<task_id>/`; release safe pooled ownership but keep all worktree directories. |
-| Forced running-task cleanup | Remove the task record but preserve its pooled owner and lease so a still-running process cannot race with reuse. |
-| Age cleanup | Remove eligible non-running records; it cannot be combined with force. |
+| Normal task cleanup | Refuse running tasks and tasks with an active execution owner; remove only `.forgra/tasks/<task_id>/`; release safe pooled ownership but keep all worktree directories. |
+| Forced task cleanup | Remove the task record even when it has an active execution owner, but preserve its pooled owner and lease so a surviving worker cannot race with reuse. |
+| Age cleanup | Remove eligible non-running records, skip running or actively owned tasks, and continue with other eligible records; it cannot be combined with force. |
 | Worktree prune | Remove only idle pooled directories through the explicit prune path. |
 
 Cleanup never edits tracked ignore files. `.forgra/` remains excluded through `.git/info/exclude`. Retained logs and patches are inspectable recovery evidence; cleanup does not rewrite older output to apply newer redaction rules.

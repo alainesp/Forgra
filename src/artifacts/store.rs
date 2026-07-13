@@ -625,21 +625,23 @@ impl ArtifactStore {
 
     pub fn read_logs(&self, step_id: &str) -> Result<(String, String)> {
         validate_step_id(step_id)?;
+        let execution = self.latest_execution(step_id)?;
         Ok((
-            read_text_or_empty(&self.stdout_path(step_id), "stdout log")?,
-            read_text_or_empty(&self.stderr_path(step_id), "stderr log")?,
+            read_text_or_empty(&execution.stdout_path(), "stdout log")?,
+            read_text_or_empty(&execution.stderr_path(), "stderr log")?,
         ))
     }
 
     pub fn read_log_tails(&self, step_id: &str) -> Result<(String, String)> {
         validate_step_id(step_id)?;
+        let execution = self.latest_execution(step_id)?;
         Ok((
             crate::harness_output::read_utf8_lossy_tail(
-                self.stdout_path(step_id).as_path(),
+                execution.stdout_path().as_path(),
                 crate::harness_output::HARNESS_OUTPUT_TAIL_CAP,
             )?,
             crate::harness_output::read_utf8_lossy_tail(
-                self.stderr_path(step_id).as_path(),
+                execution.stderr_path().as_path(),
                 crate::harness_output::HARNESS_OUTPUT_TAIL_CAP,
             )?,
         ))

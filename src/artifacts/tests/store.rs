@@ -465,6 +465,29 @@ fn artifact_store_covers_runtime_files() {
 }
 
 #[test]
+fn artifact_log_reads_return_errors_when_task_metadata_is_deleted() {
+    let (_temp, target) = temp_target();
+    let mut metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    let step = Step::harness::<GateResult>(
+        "plan",
+        crate::workflows::types::HarnessKind::FakeCodex,
+        "test",
+        Vec::new(),
+        crate::workflows::types::StepMode::ReadOnly,
+        std::time::Duration::from_secs(1),
+        crate::workflows::types::PermissionPosture::ReadOnly,
+    )
+    .unwrap();
+    metadata.steps = vec![StepTaskMetadata::pending(&step)];
+    let store = ArtifactStore::create(&target, &metadata).unwrap();
+    store.write_logs("plan", "stdout", "stderr").unwrap();
+    fs::remove_file(store.metadata_path()).unwrap();
+
+    assert!(store.read_logs("plan").is_err());
+    assert!(store.read_log_tails("plan").is_err());
+}
+
+#[test]
 fn artifact_store_covers_numbered_records() {
     let (_temp, target) = temp_target();
     let metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);

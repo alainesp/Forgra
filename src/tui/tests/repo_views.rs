@@ -3817,11 +3817,11 @@ fn audit_findings_queue_now_uses_captured_workflow_options_and_summary_dependenc
         BTreeSet::from([dependency, summary_task_id])
     );
     let ask_step = metadata.graph.as_ref().unwrap().step("ask").unwrap();
-    assert_eq!(ask_step.harness_role, None);
     assert_eq!(
-        ask_step.harness_profile_role,
-        Some(HarnessRole::WorkflowPlan)
+        ask_step.harness_role,
+        Some(HarnessRole::WorkflowAsk)
     );
+    assert_eq!(ask_step.harness_profile_role, None);
     let manifest =
         super::scheduler::read_tui_launch_manifest(active.task_dir.as_ref().unwrap()).unwrap();
     assert_eq!(

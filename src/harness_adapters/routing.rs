@@ -103,6 +103,11 @@ const HARNESS_BACKEND_ROUTES: &[HarnessBackendRoute] = &[
     },
     HarnessBackendRoute {
         harness: HarnessKind::Claude,
+        role: Some(HarnessRole::WorkflowAsk),
+        backend: ResolvedHarnessBackend::NativeCli,
+    },
+    HarnessBackendRoute {
+        harness: HarnessKind::Claude,
         role: Some(HarnessRole::WorkflowPlan),
         backend: ResolvedHarnessBackend::NativeCli,
     },
@@ -138,6 +143,11 @@ const HARNESS_BACKEND_ROUTES: &[HarnessBackendRoute] = &[
     },
     HarnessBackendRoute {
         harness: HarnessKind::Antigravity,
+        role: Some(HarnessRole::WorkflowAsk),
+        backend: ResolvedHarnessBackend::HeadlessPty,
+    },
+    HarnessBackendRoute {
+        harness: HarnessKind::Antigravity,
         role: Some(HarnessRole::WorkflowPlan),
         backend: ResolvedHarnessBackend::HeadlessPty,
     },
@@ -159,6 +169,11 @@ const HARNESS_BACKEND_ROUTES: &[HarnessBackendRoute] = &[
     HarnessBackendRoute {
         harness: HarnessKind::OpenCode,
         role: Some(HarnessRole::Git),
+        backend: ResolvedHarnessBackend::Prompt,
+    },
+    HarnessBackendRoute {
+        harness: HarnessKind::OpenCode,
+        role: Some(HarnessRole::WorkflowAsk),
         backend: ResolvedHarnessBackend::Prompt,
     },
     HarnessBackendRoute {

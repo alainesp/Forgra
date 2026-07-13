@@ -3022,6 +3022,13 @@ fn for_each_from_prompt_extractor_is_non_serial_and_items_default_parallel() {
     assert_eq!(extractor_for_each["serial"], json!(false));
     assert!(extractor_for_each.get("parallel").is_none());
     let store = ArtifactStore::find_from(&app.state_dir, extractor_task_id).unwrap();
+    let mut extractor_metadata = store.read_metadata().unwrap();
+    extractor_metadata.record_step_execution_start(
+        crate::workflows::FOR_EACH_EXTRACTOR_STEP_ID,
+        1,
+        OffsetDateTime::now_utc(),
+    );
+    store.replace_metadata(&extractor_metadata).unwrap();
     write_json(
         store.artifact_path(crate::workflows::FOR_EACH_EXTRACTOR_STEP_ID),
         &json!({ "items": ["api", "cli"] }),

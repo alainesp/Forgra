@@ -27718,7 +27718,7 @@ exit 1
     }
 
     #[tokio::test]
-    async fn ask_workflow_uses_plan_profile_without_runtime_role_or_inherited_approval() {
+    async fn ask_workflow_uses_ask_default_without_plan_profile_fallback() {
         let (_temp, target) = temp_git_repo();
         fs::create_dir_all(config_path(&target).parent().unwrap()).unwrap();
         fs::write(
@@ -27766,24 +27766,27 @@ exit 1
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].step_id, "ask");
         assert_eq!(requests[0].harness, HarnessKind::Codex);
-        assert_eq!(requests[0].harness_role, None);
+        assert_eq!(requests[0].harness_role, Some(HarnessRole::WorkflowAsk));
         assert_eq!(
             requests[0].options.model.as_deref(),
-            Some("configured-ask-model")
+            Some(crate::harness_catalog::CODEX_FALLBACK_MODEL)
         );
-        assert_eq!(requests[0].options.effort.as_deref(), Some("low"));
-        assert_eq!(requests[0].options.approval_policy, None);
+        assert_eq!(requests[0].options.effort.as_deref(), Some("xhigh"));
+        assert_eq!(
+            requests[0].options.approval_policy,
+            Some(ApprovalPolicy::AskUser)
+        );
 
         let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
         let audit = store.read_harness_invocations("ask").unwrap();
         assert_eq!(audit.len(), 1);
         assert_eq!(audit[0].harness, HarnessKind::Codex);
-        assert_eq!(audit[0].role, None);
+        assert_eq!(audit[0].role, Some(HarnessRole::WorkflowAsk));
         assert_eq!(
             audit[0].requested_model.as_deref(),
-            Some("configured-ask-model")
+            Some(crate::harness_catalog::CODEX_FALLBACK_MODEL)
         );
-        assert_eq!(audit[0].requested_effort.as_deref(), Some("low"));
+        assert_eq!(audit[0].requested_effort.as_deref(), Some("xhigh"));
         assert_eq!(audit[0].requested_approval.as_deref(), Some("ask_user"));
         assert_eq!(audit[0].status, HarnessInvocationStatus::Completed);
     }
@@ -27810,17 +27813,30 @@ exit 1
                 },
                 1,
                 TaskControl::default(),
-                TaskOptions::with_step_harness_overrides([(
-                    "ask".to_owned(),
-                    StepHarnessOverride {
-                        harness: None,
-                        model: None,
-                        effort: None,
-                        codex_sandbox: Some(CodexSandboxMode::WorkspaceWrite),
-                        approval_policy: Some(ApprovalPolicy::Auto),
-                        skill: None,
-                    },
-                )]),
+                TaskOptions::with_runtime_overrides(
+                    [(
+                        "ask".to_owned(),
+                        StepHarnessOverride {
+                            harness: None,
+                            model: None,
+                            effort: None,
+                            codex_sandbox: Some(CodexSandboxMode::WorkspaceWrite),
+                            approval_policy: Some(ApprovalPolicy::Auto),
+                            skill: None,
+                        },
+                    )],
+                    [],
+                    [(
+                        HarnessRole::WorkflowAsk,
+                        HarnessProfile {
+                            harness: HarnessKind::Codex,
+                            model: Some("task-ask-model".to_owned()),
+                            effort: Some("high".to_owned()),
+                            codex_sandbox: None,
+                            approval_policy: Some(ApprovalPolicy::AskUser),
+                        },
+                    )],
+                ),
             )
             .await
             .unwrap();
@@ -27828,7 +27844,9 @@ exit 1
         assert_eq!(outcome.status, TaskStatus::Completed);
         let requests = fake.requests();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].harness_role, None);
+        assert_eq!(requests[0].harness_role, Some(HarnessRole::WorkflowAsk));
+        assert_eq!(requests[0].options.model.as_deref(), Some("task-ask-model"));
+        assert_eq!(requests[0].options.effort.as_deref(), Some("high"));
         assert_eq!(
             requests[0].options.codex_sandbox,
             Some(CodexSandboxMode::WorkspaceWrite)
@@ -27840,7 +27858,7 @@ exit 1
 
         let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
         let audit = store.read_harness_invocations("ask").unwrap();
-        assert_eq!(audit[0].role, None);
+        assert_eq!(audit[0].role, Some(HarnessRole::WorkflowAsk));
         assert_eq!(audit[0].requested_approval.as_deref(), Some("auto"));
         assert_eq!(
             audit[0].requested_sandbox.as_deref(),
@@ -27849,7 +27867,7 @@ exit 1
     }
 
     #[tokio::test]
-    async fn nested_ask_target_uses_plan_profile_model_effort_without_trust_warning() {
+    async fn untrusted_ask_full_access_is_gated_and_warned_for_nested_target() {
         let (_temp, repo_root) = temp_git_repo();
         let nested_target = repo_root.join("Hash_Suite");
         fs::create_dir_all(&nested_target).unwrap();
@@ -27869,7 +27887,7 @@ exit 1
                     }
                 },
                 "roles": {
-                    "plan": "root_full_access"
+                    "ask": "root_full_access"
                 }
             }"#,
         )
@@ -27902,13 +27920,16 @@ exit 1
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].step_id, "ask");
         assert_eq!(requests[0].harness, HarnessKind::Codex);
-        assert_eq!(requests[0].harness_role, None);
+        assert_eq!(requests[0].harness_role, Some(HarnessRole::WorkflowAsk));
         assert_eq!(
             requests[0].options.model.as_deref(),
             Some("configured-root-model")
         );
         assert_eq!(requests[0].options.effort.as_deref(), Some("low"));
-        assert_eq!(requests[0].options.approval_policy, None);
+        assert_eq!(
+            requests[0].options.approval_policy,
+            Some(ApprovalPolicy::AskUser)
+        );
         assert_ne!(requests[0].cwd, expected_target);
         assert!(requests[0].cwd.as_str().contains(".forgra"));
         assert!(requests[0].cwd.as_str().contains("worktrees"));
@@ -27917,19 +27938,29 @@ exit 1
         let store = ArtifactStore::open(&repo_root, outcome.task_id).unwrap();
         let metadata = store.read_metadata().unwrap();
         assert_eq!(metadata.target, expected_target);
-        assert!(metadata.step("ask").unwrap().warnings.is_empty());
+        assert!(
+            metadata
+                .step("ask")
+                .unwrap()
+                .warnings
+                .iter()
+                .any(|warning| {
+                    warning.contains("untrusted repo Codex dangerous config")
+                        && warning.contains("role 'ask'")
+                })
+        );
         let audit = store.read_harness_invocations("ask").unwrap();
         assert_eq!(audit.len(), 1);
-        assert_eq!(audit[0].role, None);
+        assert_eq!(audit[0].role, Some(HarnessRole::WorkflowAsk));
         assert_eq!(audit[0].requested_approval.as_deref(), Some("ask_user"));
         assert_eq!(audit[0].requested_sandbox.as_deref(), Some("read-only"));
         assert_eq!(audit[0].status, HarnessInvocationStatus::Completed);
         let transcript = fs::read_to_string(store.transcript_path()).unwrap();
-        assert!(!transcript.contains("untrusted repo Codex dangerous config"));
+        assert!(transcript.contains("untrusted repo Codex dangerous config"));
     }
 
     #[tokio::test]
-    async fn acknowledged_plan_profile_full_access_is_not_inherited_by_ask() {
+    async fn trusted_ask_full_access_is_applied_without_approval_question() {
         let (_temp, target) = temp_git_repo();
         fs::create_dir_all(config_path(&target).parent().unwrap()).unwrap();
         fs::write(
@@ -27939,12 +27970,11 @@ exit 1
                     "trusted_full_access": {
                         "harness": "codex",
                         "model": "trusted-model",
-                        "approval_policy": "full_access",
-                        "codex_sandbox": "danger_full_access"
+                        "approval_policy": "full_access"
                     }
                 },
                 "roles": {
-                    "plan": "trusted_full_access"
+                    "ask": "trusted_full_access"
                 }
             }"#,
         )
@@ -27977,18 +28007,33 @@ exit 1
         assert_eq!(outcome.status, TaskStatus::Completed);
         let requests = fake.requests();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].harness_role, None);
-        assert_eq!(requests[0].options.approval_policy, None);
+        assert_eq!(requests[0].harness_role, Some(HarnessRole::WorkflowAsk));
+        assert_eq!(
+            requests[0].options.approval_policy,
+            Some(ApprovalPolicy::FullAccess)
+        );
         assert_eq!(requests[0].options.codex_sandbox, None);
+        assert_eq!(
+            requests[0]
+                .options
+                .effective_codex_sandbox(
+                    CodexSandboxMode::from_permission(requests[0].permission,)
+                ),
+            CodexSandboxMode::DangerFullAccess
+        );
         let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
         let audit = store.read_harness_invocations("ask").unwrap();
-        assert_eq!(audit[0].role, None);
-        assert_eq!(audit[0].requested_approval.as_deref(), Some("ask_user"));
-        assert_eq!(audit[0].requested_sandbox.as_deref(), Some("read-only"));
+        assert_eq!(audit[0].role, Some(HarnessRole::WorkflowAsk));
+        assert_eq!(audit[0].requested_approval.as_deref(), Some("full_access"));
+        assert_eq!(
+            audit[0].requested_sandbox.as_deref(),
+            Some("danger-full-access")
+        );
+        assert!(!store.question_path("ask").exists());
     }
 
     #[tokio::test]
-    async fn profile_trusted_codex_full_access_plan_is_not_inherited_by_ask() {
+    async fn trusted_ask_full_access_still_surfaces_genuine_model_questions() {
         let (_temp, target) = temp_git_repo();
         fs::create_dir_all(config_path(&target).parent().unwrap()).unwrap();
         fs::write(
@@ -28003,7 +28048,7 @@ exit 1
                     }
                 },
                 "roles": {
-                    "plan": "ui_full_access"
+                    "ask": "ui_full_access"
                 }
             }"#,
         )
@@ -28012,7 +28057,15 @@ exit 1
         crate::codex_trust::trust_codex_profile(&target, &config, "ui_full_access").unwrap();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([(
             "ask".into(),
-            vec![FakeAction::text("# Answer\n".to_owned())],
+            vec![FakeAction::ask_user(HarnessUserQuestion {
+                question: "Which explanation should I provide?".to_owned(),
+                options: vec![UserQuestionOption {
+                    label: "Architecture".to_owned(),
+                    description: "Explain the repository architecture.".to_owned(),
+                    recommended: true,
+                }],
+                kind: HarnessQuestionKind::Clarification,
+            })],
         )]));
         let mut adapters = HarnessAdapterMap::new();
         adapters.insert(HarnessKind::Codex, fake.clone());
@@ -28033,16 +28086,99 @@ exit 1
             .await
             .unwrap();
 
-        assert_eq!(outcome.status, TaskStatus::Completed);
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser);
         let requests = fake.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(
             requests[0].options.model.as_deref(),
             Some("trusted-ui-model")
         );
+        assert_eq!(requests[0].harness_role, Some(HarnessRole::WorkflowAsk));
+        assert_eq!(
+            requests[0].options.approval_policy,
+            Some(ApprovalPolicy::FullAccess)
+        );
+        assert_eq!(
+            requests[0].options.codex_sandbox,
+            Some(CodexSandboxMode::DangerFullAccess)
+        );
+        let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
+        assert!(store.question_path("ask").exists());
+    }
+
+    #[tokio::test]
+    async fn persisted_legacy_ask_profile_selector_keeps_plan_lookup_only_semantics() {
+        let (_temp, target) = temp_git_repo();
+        fs::create_dir_all(config_path(&target).parent().unwrap()).unwrap();
+        fs::write(
+            config_path(&target),
+            r#"{
+                "harness_profiles": {
+                    "legacy_ask": {
+                        "harness": "codex",
+                        "model": "legacy-model",
+                        "effort": "low",
+                        "approval_policy": "full_access",
+                        "codex_sandbox": "danger_full_access"
+                    }
+                },
+                "roles": {
+                    "plan": "legacy_ask"
+                }
+            }"#,
+        )
+        .unwrap();
+        let legacy_step = Step::harness_markdown(
+            "ask",
+            HarnessKind::Codex,
+            "workflow.ask.ask",
+            Vec::new(),
+            StepMode::ReadOnly,
+            Duration::ZERO,
+            PermissionPosture::ReadOnly,
+        )
+        .unwrap()
+        .with_harness_profile_role(HarnessRole::WorkflowPlan)
+        .without_checkpoint();
+        let persisted_step: Step =
+            serde_json::from_value(serde_json::to_value(legacy_step).unwrap()).unwrap();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "ask".into(),
+            vec![FakeAction::text("# Legacy answer\n".to_owned())],
+        )]));
+        let mut adapters = HarnessAdapterMap::new();
+        adapters.insert(HarnessKind::Codex, fake.clone());
+        let runner = TaskRunner::new(
+            WorkflowRegistry::new(vec![Box::new(SingleStepWorkflow {
+                step: persisted_step,
+            }) as Box<dyn Workflow>])
+            .unwrap(),
+            adapters,
+        );
+
+        let outcome = runner
+            .start_controlled(
+                "single",
+                workflow_input(&target, "legacy ask"),
+                1,
+                TaskControl::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.status, TaskStatus::Completed);
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].harness_role, None);
+        assert_eq!(requests[0].options.model.as_deref(), Some("legacy-model"));
+        assert_eq!(requests[0].options.effort.as_deref(), Some("low"));
         assert_eq!(requests[0].options.approval_policy, None);
         assert_eq!(requests[0].options.codex_sandbox, None);
+        let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
+        let audit = store.read_harness_invocations("ask").unwrap();
+        assert_eq!(audit[0].role, None);
+        assert_eq!(audit[0].requested_approval.as_deref(), Some("ask_user"));
+        assert_eq!(audit[0].requested_sandbox.as_deref(), Some("read-only"));
     }
 
     #[tokio::test]

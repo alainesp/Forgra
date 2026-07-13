@@ -686,6 +686,38 @@ mod tests {
     }
 
     #[test]
+    fn untrusted_ask_full_access_is_gated_and_scoped_to_ask_role() {
+        let (_temp, repo_root) = temp_git_repo();
+        let config = parse_forgra_config(
+            r#"{
+                "harness_profiles": {
+                    "ask_danger": {
+                        "harness": "codex",
+                        "approval_policy": "full_access",
+                        "codex_sandbox": "danger_full_access"
+                    }
+                },
+                "roles": { "ask": "ask_danger" }
+            }"#,
+        )
+        .unwrap();
+
+        let (gated, evaluation) = gate_repo_codex_config(&repo_root, config).unwrap();
+
+        assert!(evaluation.affects_role(HarnessRole::WorkflowAsk));
+        assert!(!evaluation.affects_role(HarnessRole::WorkflowPlan));
+        assert!(
+            evaluation
+                .role_warning(HarnessRole::WorkflowAsk)
+                .unwrap()
+                .contains("role 'ask'")
+        );
+        let profile = gated.harness_profiles.get("ask_danger").unwrap();
+        assert_eq!(profile.approval_policy, Some(ApprovalPolicy::AskUser));
+        assert_eq!(profile.codex_sandbox, None);
+    }
+
+    #[test]
     fn trust_noop_does_not_write_without_dangerous_entries() {
         let (_temp, repo_root) = temp_git_repo();
         let report = trust_codex_config(&repo_root, &safe_config()).unwrap();

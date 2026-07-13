@@ -20,7 +20,7 @@ impl Workflow for AskWorkflow {
     }
 
     fn description(&self) -> &'static str {
-        "Uses the plan profile for harness/model/effort, runs as a default read-only ask, and saves Markdown."
+        "Uses the Ask role, runs as a default read-only ask, and saves Markdown."
     }
 
     fn completion_dialog(&self) -> Option<WorkflowCompletionDialog> {
@@ -41,7 +41,7 @@ impl Workflow for AskWorkflow {
                 ASK_STEP_TIMEOUT,
                 PermissionPosture::ReadOnly,
             )?
-            .with_harness_profile_role(HarnessRole::WorkflowPlan)
+            .with_harness_role(HarnessRole::WorkflowAsk)
             .without_checkpoint()
             .with_description("Answer the ask prompt"),
         ])
@@ -57,7 +57,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn graph_is_single_read_only_plan_markdown_ask_step_without_checkpoint() {
+    fn graph_is_single_read_only_markdown_ask_role_step_without_checkpoint() {
         assert_eq!(AskWorkflow.id(), ASK_WORKFLOW_ID);
 
         let graph = AskWorkflow
@@ -76,8 +76,8 @@ mod tests {
         assert_eq!(step.mode, StepMode::ReadOnly);
         assert_eq!(step.permission, PermissionPosture::ReadOnly);
         assert_eq!(step.harness, HarnessKind::Codex);
-        assert_eq!(step.harness_role, None);
-        assert_eq!(step.harness_profile_role, Some(HarnessRole::WorkflowPlan));
+        assert_eq!(step.harness_role, Some(HarnessRole::WorkflowAsk));
+        assert_eq!(step.harness_profile_role, None);
         assert_eq!(step.automation, StepAutomationMode::Automatic);
         assert_eq!(step.artifact_format, StepArtifactFormat::Markdown);
         assert!(step.timeout().is_zero());

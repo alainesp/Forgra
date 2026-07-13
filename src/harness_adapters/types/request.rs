@@ -178,6 +178,10 @@ mod tests {
 
         assert_eq!(options.codex_effort(), DEFAULT_REASONING_EFFORT);
         assert_eq!(
+            options.codex_effort_for_role(Some(HarnessRole::WorkflowAsk)),
+            "xhigh"
+        );
+        assert_eq!(
             options.codex_effort_for_role(Some(HarnessRole::WorkflowPlan)),
             "xhigh"
         );

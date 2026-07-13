@@ -7504,7 +7504,7 @@ fn passive_settings_popover_submits_preserve_values_and_block_trust_changes() {
                 }
             },
             "roles": {
-                "plan": "danger"
+                "ask": "danger"
             }
         }"#,
     );
@@ -27908,6 +27908,7 @@ async fn onboarding_apply_writes_roles_harnesses_checks_and_overrides_after_veri
         "git_conflict_resolution"
     );
     assert!(forgra_config["roles"].get("triage").is_none());
+    assert_eq!(forgra_config["roles"]["ask"], "ask");
     assert_eq!(forgra_config["roles"]["plan"], "plan");
     assert_eq!(forgra_config["roles"]["implement"], "implement");
     assert_eq!(forgra_config["roles"]["review"], "review");
@@ -27918,6 +27919,7 @@ async fn onboarding_apply_writes_roles_harnesses_checks_and_overrides_after_veri
     for profile_name in [
         "git",
         "git_conflict_resolution",
+        "ask",
         "plan",
         "implement",
         "review",
@@ -28004,6 +28006,7 @@ async fn onboarding_auto_codex_apply_creates_trust_for_written_profiles() {
     for profile_name in [
         "git",
         "git_conflict_resolution",
+        "ask",
         "plan",
         "implement",
         "review",
@@ -32855,6 +32858,7 @@ fn settings_table_renders_roles_and_edits_durable_role_profile() {
     assert!(!text.contains("triage"));
     assert!(text.contains("git"));
     assert!(text.contains("git_conflict_resolution"), "{text}");
+    assert!(text.contains("ask"), "{text}");
     assert!(text.contains("implement"));
     assert!(text.contains("Harness"));
     assert!(text.contains("Model"));
@@ -33009,7 +33013,7 @@ fn settings_reselecting_ignored_codex_full_access_trusts_profile() {
                 }
             },
             "roles": {
-                "plan": "danger"
+                "ask": "danger"
             }
         }"#,
     );
@@ -33022,7 +33026,7 @@ fn settings_reselecting_ignored_codex_full_access_trusts_profile() {
     app.settings.selection = SettingsSelection::Role(
         settings_roles()
             .iter()
-            .position(|info| info.role == HarnessRole::WorkflowPlan)
+            .position(|info| info.role == HarnessRole::WorkflowAsk)
             .unwrap(),
     );
     app.settings.selected_column = SettingsColumn::Approval;
@@ -33044,6 +33048,38 @@ fn settings_reselecting_ignored_codex_full_access_trusts_profile() {
     assert!(text.contains("Full Access"), "{text}");
     let (config, warning) = crate::harness_config::load_forgra_config(&root);
     assert_eq!(warning, None);
+    assert_eq!(config.roles[&HarnessRole::WorkflowAsk], "danger");
+    assert!(
+        !crate::codex_trust::evaluate_codex_trust(&root, &config)
+            .unwrap()
+            .has_untrusted_dangerous_config()
+    );
+}
+
+#[test]
+fn settings_creates_and_trusts_dedicated_ask_profile() {
+    let (_temp, root) = temp_root();
+    init_git_repo(&root);
+    let mut app = test_app(root.clone());
+
+    app.set_role_profile(
+        HarnessRole::WorkflowAsk,
+        HarnessProfile {
+            harness: HarnessKind::Codex,
+            model: Some("ask-model".to_owned()),
+            effort: Some("xhigh".to_owned()),
+            codex_sandbox: Some(CodexSandboxMode::DangerFullAccess),
+            approval_policy: Some(ApprovalPolicy::FullAccess),
+        },
+    );
+
+    let (config, warning) = crate::harness_config::load_forgra_config(&root);
+    assert_eq!(warning, None);
+    assert_eq!(config.roles[&HarnessRole::WorkflowAsk], "ask");
+    let profile = config.harness_profiles.get("ask").unwrap();
+    assert_eq!(profile.model.as_deref(), Some("ask-model"));
+    assert_eq!(profile.effort.as_deref(), Some("xhigh"));
+    assert_eq!(profile.approval_policy, Some(ApprovalPolicy::FullAccess));
     assert!(
         !crate::codex_trust::evaluate_codex_trust(&root, &config)
             .unwrap()
@@ -36784,11 +36820,8 @@ fn audit_findings_queue_now_uses_captured_workflow_options_and_summary_dependenc
         BTreeSet::from([dependency, summary_task_id])
     );
     let ask_step = metadata.graph.as_ref().unwrap().step("ask").unwrap();
-    assert_eq!(ask_step.harness_role, None);
-    assert_eq!(
-        ask_step.harness_profile_role,
-        Some(HarnessRole::WorkflowPlan)
-    );
+    assert_eq!(ask_step.harness_role, Some(HarnessRole::WorkflowAsk));
+    assert_eq!(ask_step.harness_profile_role, None);
     let manifest =
         super::scheduler::read_tui_launch_manifest(active.task_dir.as_ref().unwrap()).unwrap();
     assert_eq!(
@@ -39109,12 +39142,18 @@ fn for_each_from_prompt_extractor_is_non_serial_and_items_default_parallel() {
     assert_eq!(extractor_for_each["serial"], json!(false));
     assert!(extractor_for_each.get("parallel").is_none());
     let store = ArtifactStore::find_from(&app.state_dir, extractor_task_id).unwrap();
+    let mut extractor_metadata = store.read_metadata().unwrap();
+    extractor_metadata.record_step_execution_start(
+        crate::workflows::FOR_EACH_EXTRACTOR_STEP_ID,
+        1,
+        OffsetDateTime::now_utc(),
+    );
+    store.replace_metadata(&extractor_metadata).unwrap();
     write_json(
         store.artifact_path(crate::workflows::FOR_EACH_EXTRACTOR_STEP_ID),
         &json!({ "items": ["api", "cli"] }),
     )
     .unwrap();
-    let mut extractor_metadata = store.read_metadata().unwrap();
     store
         .set_task_status(&mut extractor_metadata, TaskStatus::Completed)
         .unwrap();

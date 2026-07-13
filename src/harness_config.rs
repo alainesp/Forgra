@@ -26,7 +26,7 @@ const CODEX_WORKFLOW_DEEP_REASONING_EFFORT: &str = "xhigh";
 const CODEX_WORKFLOW_IMPLEMENT_REASONING_EFFORT: &str = "high";
 pub const DEFAULT_QUEUE_CHECK_TIMEOUT_SECONDS: u64 = 60 * 30;
 
-pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 5] = [
+pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 6] = [
     HarnessRoleInfo {
         role: HarnessRole::Git,
         id: "git",
@@ -35,6 +35,11 @@ pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 5] = [
     HarnessRoleInfo {
         role: HarnessRole::ConflictResolution,
         id: "git_conflict_resolution",
+        default_harness: DEFAULT_ROLE_HARNESS,
+    },
+    HarnessRoleInfo {
+        role: HarnessRole::WorkflowAsk,
+        id: "ask",
         default_harness: DEFAULT_ROLE_HARNESS,
     },
     HarnessRoleInfo {
@@ -656,6 +661,7 @@ pub fn default_effort_for_role(role: HarnessRole) -> &'static str {
         HarnessRole::ConflictResolution => GIT_CONFLICT_REASONING_EFFORT,
         HarnessRole::Git
         | HarnessRole::LegacyTriage
+        | HarnessRole::WorkflowAsk
         | HarnessRole::WorkflowPlan
         | HarnessRole::WorkflowImplement
         | HarnessRole::WorkflowReview => DEFAULT_REASONING_EFFORT,
@@ -664,7 +670,7 @@ pub fn default_effort_for_role(role: HarnessRole) -> &'static str {
 
 pub fn codex_default_effort_for_role(role: HarnessRole) -> &'static str {
     match role {
-        HarnessRole::WorkflowPlan | HarnessRole::WorkflowReview => {
+        HarnessRole::WorkflowAsk | HarnessRole::WorkflowPlan | HarnessRole::WorkflowReview => {
             CODEX_WORKFLOW_DEEP_REASONING_EFFORT
         }
         HarnessRole::WorkflowImplement => CODEX_WORKFLOW_IMPLEMENT_REASONING_EFFORT,
@@ -691,7 +697,7 @@ pub fn default_profile_for_role(role: HarnessRole) -> HarnessProfile {
         model: None,
         effort: None,
         codex_sandbox: None,
-        approval_policy: None,
+        approval_policy: (role == HarnessRole::WorkflowAsk).then_some(ApprovalPolicy::AskUser),
     }
 }
 
@@ -1427,6 +1433,7 @@ mod tests {
             [
                 "git",
                 "git_conflict_resolution",
+                "ask",
                 "plan",
                 "implement",
                 "review"
@@ -1444,6 +1451,13 @@ mod tests {
 
     #[test]
     fn default_roles_preserve_built_in_harnesses() {
+        let ask = default_profile_for_role(HarnessRole::WorkflowAsk);
+        assert_eq!(ask.harness, HarnessKind::Codex);
+        assert_eq!(ask.approval_policy, Some(ApprovalPolicy::AskUser));
+        assert_eq!(
+            codex_default_effort_for_role(HarnessRole::WorkflowAsk),
+            "xhigh"
+        );
         assert_eq!(
             default_profile_for_role(HarnessRole::WorkflowPlan).harness,
             HarnessKind::Codex
@@ -1585,6 +1599,25 @@ mod tests {
         assert!(profile.effort.is_none());
         assert!(profile.codex_sandbox.is_none());
         assert!(profile.approval_policy.is_none());
+
+        let config = parse_forgra_config(
+            r#"{
+                "harness_profiles": {
+                    "configured_plan": {
+                        "harness": "claude",
+                        "model": "plan-model",
+                        "effort": "high"
+                    }
+                },
+                "roles": { "plan": "configured_plan" }
+            }"#,
+        )
+        .unwrap();
+        let ask = profile_for_role_or_default(&config, HarnessRole::WorkflowAsk);
+        assert_eq!(ask.harness, HarnessKind::Codex);
+        assert_eq!(ask.model, None);
+        assert_eq!(ask.effort, None);
+        assert_eq!(ask.approval_policy, Some(ApprovalPolicy::AskUser));
     }
 
     #[test]
@@ -1616,6 +1649,13 @@ mod tests {
         assert_effective_role(
             &config,
             &catalog,
+            HarnessRole::WorkflowAsk,
+            Some("gpt-5.6-sol"),
+            Some("xhigh"),
+        );
+        assert_effective_role(
+            &config,
+            &catalog,
             HarnessRole::WorkflowPlan,
             Some("gpt-5.6-sol"),
             Some("xhigh"),
@@ -1638,6 +1678,10 @@ mod tests {
 
     #[test]
     fn codex_role_effort_helpers_keep_non_codex_defaults_unchanged() {
+        assert_eq!(
+            codex_default_effort_for_role(HarnessRole::WorkflowAsk),
+            "xhigh"
+        );
         assert_eq!(
             codex_default_effort_for_role(HarnessRole::WorkflowPlan),
             "xhigh"
@@ -2120,6 +2164,26 @@ mod tests {
         fs::write(&path, r#"{"queue":{"checks":[["cargo","test"]]}}"#).unwrap();
         let validated = load_validated_forgra_config(&root).unwrap();
         assert_eq!(validated.queue.checks, vec![vec!["cargo", "test"]]);
+    }
+
+    #[test]
+    fn loading_existing_config_does_not_create_or_migrate_ask_role() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let before = r#"{
+            "harness_profiles": {
+                "plan": { "harness": "codex", "model": "plan-model" }
+            },
+            "roles": { "plan": "plan" }
+        }"#;
+        fs::write(&path, before).unwrap();
+
+        let (config, warning) = load_forgra_config(&root);
+
+        assert_eq!(warning, None);
+        assert!(profile_for_role(&config, HarnessRole::WorkflowAsk).is_none());
+        assert_eq!(fs::read_to_string(path).unwrap(), before);
     }
 
     #[test]

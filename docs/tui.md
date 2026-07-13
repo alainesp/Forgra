@@ -64,6 +64,8 @@ Contract-defining TUI defaults:
 
 `.forgra/config.json` and `.forgra/tui.json` are recursively strict current-version schemas. Unknown top-level or nested fields produce ordinary parse errors. Loaders warn and use defaults; settings writes refuse to rewrite an invalid existing file.
 
+General Settings exposes `git`, `git_conflict_resolution`, `ask`, `plan`, `implement`, and `review` role profiles with harness, model, effort, and supported approval pickers. Editing Ask persists `roles.ask` and its profile through the same trust synchronization used by the other roles. An untrusted Codex Full Access selection is shown as ignored until explicitly reselected and trusted.
+
 The supported project environment recipe is `project_environment.setup.kind = "visual_studio_dev_shell"` on Windows, with installation/host/target architecture fields. It is resolved through Visual Studio tooling and injected into project-facing checks, harnesses, Codex app-server workers, and local terminals. Resolution failure warns and continues without injection. Internal git plumbing and queued `/git` commands do not receive it.
 
 Connectors are canonical in [Connectors](connectors.md); worktree reuse and delivery are canonical in [Worktrees](worktrees.md); automation settings are canonical in [Automation](automation.md).
@@ -190,6 +192,6 @@ The task-cost histogram uses positive known-cost filtered tasks only, reports ex
 
 ## Onboarding and validation
 
-First-use onboarding detects harness availability and project check commands, maps manual/semi-auto/auto posture to approval and remote-push defaults, verifies checks before saving, and may use the configured Plan profile once to replace a failed detected check set. Visual Studio C++ detection precedes .NET and can save the Developer Shell recipe. Rerunning onboarding preserves unrelated overrides and removes a stale project-environment recipe when no environment is detected.
+First-use onboarding detects harness availability and project check commands, maps manual/semi-auto/auto posture to approval and remote-push defaults, writes profiles for every configurable role including the dedicated Ask role, verifies checks before saving, and may use the configured Plan profile once to replace a failed detected check set. Visual Studio C++ detection precedes .NET and can save the Developer Shell recipe. Rerunning onboarding preserves unrelated overrides and removes a stale project-environment recipe when no environment is detected. Merely loading an existing repository configuration does not add `roles.ask`, rewrite the file, or migrate persisted legacy Ask graphs; new Ask launches use the standalone default until the role is configured.
 
 For TUI behavior changes, add focused tests and run the risk-based probe from [AGENTS.md](../AGENTS.md). For latency investigations, begin with [Profiling](profiling.md). Render/input changes must keep action hitboxes limited to the visible glyph or text rather than trailing padding.

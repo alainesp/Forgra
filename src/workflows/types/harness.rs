@@ -92,6 +92,8 @@ pub enum HarnessRole {
     LegacyTriage,
     #[serde(rename = "git_conflict_resolution")]
     ConflictResolution,
+    #[serde(rename = "ask")]
+    WorkflowAsk,
     #[serde(rename = "plan")]
     WorkflowPlan,
     #[serde(rename = "implement")]
@@ -229,6 +231,10 @@ mod tests {
             json!("git_conflict_resolution")
         );
         assert_eq!(
+            serde_json::to_value(HarnessRole::WorkflowAsk).unwrap(),
+            json!("ask")
+        );
+        assert_eq!(
             serde_json::to_value(HarnessRole::WorkflowPlan).unwrap(),
             json!("plan")
         );
@@ -242,6 +248,10 @@ mod tests {
         );
         assert!(serde_json::from_value::<HarnessRole>(json!("fast_planning")).is_err());
         assert!(serde_json::from_value::<HarnessRole>(json!("workflow_plan")).is_err());
+        assert_eq!(
+            serde_json::from_value::<HarnessRole>(json!("ask")).unwrap(),
+            HarnessRole::WorkflowAsk
+        );
     }
 
     #[test]

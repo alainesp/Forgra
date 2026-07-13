@@ -1509,11 +1509,11 @@ fn main() {
     }
 
     #[test]
-    fn codex_app_server_non_plan_uses_reasoning_effort_for_thread_and_turn() {
+    fn codex_app_server_ask_uses_default_collaboration_mode() {
         let (_temp, cwd) = temp_utf8_dir();
         let request = harness_request_for_command_contract(
             cwd,
-            Some(HarnessRole::WorkflowImplement),
+            Some(HarnessRole::WorkflowAsk),
             HarnessOptions {
                 model: Some("codex-model".to_owned()),
                 effort: Some("medium".to_owned()),
@@ -1586,6 +1586,7 @@ fn main() {
     fn codex_app_server_infers_role_default_effort_when_unset() {
         let (_temp, cwd) = temp_utf8_dir();
         for (role, expected_effort) in [
+            (HarnessRole::WorkflowAsk, "xhigh"),
             (HarnessRole::WorkflowPlan, "xhigh"),
             (HarnessRole::WorkflowImplement, "high"),
             (HarnessRole::WorkflowReview, "xhigh"),
@@ -2741,6 +2742,7 @@ fn main() {
             Some(HarnessRole::Git),
             Some(HarnessRole::ConflictResolution),
             Some(HarnessRole::LegacyTriage),
+            Some(HarnessRole::WorkflowAsk),
             Some(HarnessRole::WorkflowPlan),
             Some(HarnessRole::WorkflowImplement),
             Some(HarnessRole::WorkflowReview),
@@ -2777,6 +2779,10 @@ fn main() {
                 ResolvedHarnessBackend::NativeCli,
             ),
             (
+                Some(HarnessRole::WorkflowAsk),
+                ResolvedHarnessBackend::NativeCli,
+            ),
+            (
                 Some(HarnessRole::WorkflowPlan),
                 ResolvedHarnessBackend::NativeCli,
             ),
@@ -2805,6 +2811,10 @@ fn main() {
             (Some(HarnessRole::Git), Some(ResolvedHarnessBackend::Prompt)),
             (Some(HarnessRole::ConflictResolution), None),
             (Some(HarnessRole::LegacyTriage), None),
+            (
+                Some(HarnessRole::WorkflowAsk),
+                Some(ResolvedHarnessBackend::Prompt),
+            ),
             (
                 Some(HarnessRole::WorkflowPlan),
                 Some(ResolvedHarnessBackend::NativeCli),
@@ -3380,7 +3390,7 @@ fn main() {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn codex_app_server_full_access_accepts_mcp_elicitation() {
+    async fn codex_app_server_ask_full_access_accepts_mcp_elicitation() {
         let shim = HarnessCliShim::new(ShimMode::RequestMcpElicitation);
         let cwd = workdir(&shim);
         let codex = CodexAdapter;
@@ -3392,8 +3402,8 @@ fn main() {
         let response = codex
             .execute(HarnessRequest {
                 harness: HarnessKind::Codex,
-                harness_role: Some(HarnessRole::WorkflowReview),
-                step_id: "review".into(),
+                harness_role: Some(HarnessRole::WorkflowAsk),
+                step_id: "ask".into(),
                 skill: None,
                 skill_source: None,
                 prompt: TEST_PROMPT.into(),

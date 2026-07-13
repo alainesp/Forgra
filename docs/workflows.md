@@ -30,7 +30,7 @@ Graph construction rejects empty graphs, invalid or duplicate IDs, missing artif
 
 | ID | Shape and result |
 | --- | --- |
-| `ask` | One read-only Markdown step writing `output.md` in its execution directory. It looks up the `plan` profile but has no workflow role on the invocation and no checkpoint. |
+| `ask` | One read-only Markdown step writing `output.md` in its execution directory. It uses the dedicated `ask` role, runs automatically, and has no checkpoint. |
 | `plan_implement_review` | `plan` -> `implement` -> `checks` -> `review` -> `git`. The plan writes execution `plan.md`; plan and review are manual checkpoints by default; implementation is mutating; checks and review inspect the same worktree; `git` replays onto current target `HEAD` and produces commit-message JSON as the final artifact. |
 
 Hidden workflows are registered support mechanisms, not public launch choices:
@@ -49,13 +49,18 @@ The hidden workflows remain ordinary validated workflow graphs. Deep-audit promp
 
 Harness profiles in `.forgra/config.json` can select `codex`, `claude`, `antigravity`, or `opencode`. The parser accepts `agy` as an Antigravity alias but writes and displays `antigravity`.
 
-- Codex workflow steps always use `codex app-server --stdio`.
+The public Ask workflow has a standalone `roles.ask` mapping. When that mapping is absent, Ask uses its own Codex profile with `xhigh` reasoning and `ask_user` approval; it never falls back to `roles.plan`. Explicit Ask profiles, task role overrides, and step overrides follow the normal precedence. A trusted Ask profile with `approval_policy: "full_access"` gives Codex the effective `danger-full-access` sandbox and automatically approves supported command, file-change, and permission requests. Repository trust gates an untrusted Full Access profile back to Ask the User and records the role warning. Model user-input questions remain interactive.
+
+- Codex workflow steps always use `codex app-server --stdio`; Ask uses the default collaboration mode rather than Plan mode.
 - Claude Code, Antigravity, and opencode route automatically to supported native or headless PTY execution. Antigravity executes through `agy`; Forgra does not use `agy --print` or the Python SDK.
+- For Ask specifically, Claude uses its native CLI mode, Antigravity uses the headless PTY path, and opencode uses prompt routing.
 - Antigravity profiles preserve `approval_policy: full_access` and pass `--dangerously-skip-permissions` to both headless workflow and interactive TUI launches. This flag takes precedence over the read-only posture's `--sandbox` flag.
 - Project environment setup is resolved before project-facing checks, harnesses, and Codex app-server processes. Internal git plumbing does not inherit it.
 - Skills are resolved from project and global skill roots, validated, and converted to a harness-specific prompt/command prefix.
 
 `TaskOptions` can override a single task's step harness, model, effort, Codex sandbox, automation mode, skill, checks, bypass state, and role profile. It also carries dependencies, labels, serial/subtask state, tracker source, images, and delivery settings. The durable options snapshot is restored for start, resume, retry, checkpoint answers, and harness-question answers. Effective invocation metadata records runtime overrides.
+
+Only newly compiled Ask graphs carry `harness_role: "ask"`. Existing task graphs that persisted the former Plan profile-selector retain their lookup-only behavior, including stripped inherited approval/sandbox policy; loading configuration or task state does not migrate or reinterpret them.
 
 The retired `__subtask_planner` workflow is likewise absent from the registry. Historical planner tasks may resume from their embedded graph and render `workflow.__subtask_planner.plan_subtasks` only from their persisted prompt snapshot. The current prompt catalog has no active definition for that ID, so old configured overrides are inert orphan entries. Planner completion has no review or group-creation follow-up.
 

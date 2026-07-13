@@ -4489,7 +4489,7 @@ fn review_checkpoint_body_text(
             "advisory"
         };
         let selected_style = if index == selected {
-            Style::default().bg(palette.selection_bg)
+            Style::default().fg(palette.selection_bg)
         } else {
             Style::default()
         };

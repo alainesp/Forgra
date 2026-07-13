@@ -12399,7 +12399,8 @@ fn review_checkpoint_dialog_renders_blocking_review_content() {
 
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
-    let text = render_to_text(&mut app, 100, 30);
+    let buffer = render_to_buffer(&mut app, 100, 30);
+    let text = buffer_to_text(&buffer);
 
     assert!(!text.contains("Review Checkpoint"));
     assert!(text.contains("Review found blocking issues"));
@@ -12415,6 +12416,24 @@ fn review_checkpoint_dialog_renders_blocking_review_content() {
     assert!(!text.contains("\"verdict\""));
     assert!(!text.contains("\"findings\""));
     assert!(!text.contains("{"));
+    for selected_text in [
+        "[must-fix]",
+        "[CRITICAL]",
+        "[correctness]",
+        "This can panic on empty input.",
+        "Disposition:",
+        "Location:",
+        "src/lib.rs:42",
+        "Issue:",
+        "Evidence:",
+        "The empty branch indexes the first element.",
+        "Recommendation:",
+        "Handle empty input before indexing.",
+    ] {
+        let position = text_position(&buffer, selected_text).unwrap();
+        assert_eq!(buffer[position].fg, app.palette.selection_bg);
+        assert_eq!(buffer[position].bg, Color::Reset);
+    }
 
     app.handle_key(
         KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
@@ -12435,10 +12454,38 @@ fn review_checkpoint_dialog_renders_blocking_review_content() {
         &log_tx,
     )
     .unwrap();
-    let text = render_to_text(&mut app, 100, 30);
+    let buffer = render_to_buffer(&mut app, 100, 30);
+    let text = buffer_to_text(&buffer);
     assert!(text.contains("src/main.rs:7"));
     assert!(text.contains("The returned error omits operation context."));
     assert!(text.contains("Add operation context to the error."));
+    for selected_text in [
+        "[advisory]",
+        "[MEDIUM]",
+        "[maintainability]",
+        "This path is hard to diagnose.",
+        "Disposition:",
+        "Location:",
+        "src/main.rs:7",
+        "Issue:",
+        "Evidence:",
+        "The returned error omits operation context.",
+        "Recommendation:",
+        "Add operation context to the error.",
+    ] {
+        let position = text_position(&buffer, selected_text).unwrap();
+        assert_eq!(buffer[position].fg, app.palette.selection_bg);
+        assert_eq!(buffer[position].bg, Color::Reset);
+    }
+    let previous_disposition = text_position(&buffer, "[must-fix]").unwrap();
+    assert_eq!(buffer[previous_disposition].fg, app.palette.error);
+    assert_eq!(buffer[previous_disposition].bg, Color::Reset);
+    let previous_category = text_position(&buffer, "[correctness]").unwrap();
+    assert_eq!(buffer[previous_category].fg, app.palette.muted);
+    assert_eq!(buffer[previous_category].bg, Color::Reset);
+    let previous_issue = text_position(&buffer, "This can panic on empty input.").unwrap();
+    assert_eq!(buffer[previous_issue].fg, app.palette.text);
+    assert_eq!(buffer[previous_issue].bg, Color::Reset);
 
     let body = app.layout.approval_body_hit.as_ref().unwrap().clone();
     let (_, first_start, _) = body.review_card_ranges[0];

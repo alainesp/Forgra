@@ -1,18 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 
 use anyhow::{Context, Result, anyhow, bail};
 use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::artifacts::{forgra_root, write_json};
 use crate::github::{GitHubPrMode, GitHubRepo, GitHubSettings, infer_repo_from_origin};
+use crate::runtime_config::tui_document::{
+    self, CodeHostConnectorConfigWire, CodeHostProviderWire, ConnectorConfigWire, GitHubPrModeWire,
+    GitHubRepoWire, TrackerConnectorConfigWire, TrackerProviderWire,
+};
 
 use super::jira::{default_jira_issue_type, default_jira_sync_jql, normalize_jira_site_url};
 
-pub(super) const TUI_CONFIG_FILE: &str = "tui.json";
 const DEFAULT_SYNC_INTERVAL_MINUTES: u64 = 15;
+#[cfg(test)]
+pub(super) use tui_document::TUI_CONFIG_FILE;
 pub(super) const DEFAULT_WORKFLOW_ID: &str = "plan_implement_review";
 pub const DEFAULT_GITHUB_CONNECTOR_ID: &str = "github";
 
@@ -138,13 +141,18 @@ impl TrackerConnectorConfig {
         self.default_issue_create_labels =
             normalize_case_insensitive_values(self.default_issue_create_labels);
         self.default_create_labels = normalize_case_insensitive_values(self.default_create_labels);
+        if self.provider == TrackerProvider::Jira {
+            tui_document::validate_enabled_jira_fields(
+                self.enabled,
+                self.site_url.as_deref(),
+                self.project_key.as_deref(),
+            )?;
+        }
         if self.provider == TrackerProvider::Jira && self.enabled {
-            let project_key = self.project_key.as_deref().ok_or_else(|| {
-                anyhow!("Jira tracker connector requires project_key when enabled")
-            })?;
-            if self.site_url.is_none() {
-                bail!("Jira tracker connector requires site_url when enabled");
-            }
+            let project_key = self
+                .project_key
+                .as_deref()
+                .expect("validated enabled Jira connector has a project key");
             if self.sync_jql.is_none() {
                 self.sync_jql = Some(default_jira_sync_jql(project_key));
             }
@@ -267,25 +275,8 @@ pub struct ResolvedCodeHostConnector {
     pub config: CodeHostConnectorConfig,
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct RawTuiConfig {
-    #[serde(default)]
-    connectors: Option<ConnectorConfig>,
-}
-
 pub fn load_connector_config(base: &Utf8Path) -> Result<ConnectorConfig> {
-    let path = forgra_root(base).join(TUI_CONFIG_FILE);
-    let raw = match fs::read_to_string(&path) {
-        Ok(text) => {
-            crate::tui::config::validate_tui_config(&text)
-                .map_err(|error| anyhow!("parsing {path}: {error:#}"))?;
-            serde_json::from_str::<RawTuiConfig>(&text)
-                .with_context(|| format!("parsing {path}"))?
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => RawTuiConfig::default(),
-        Err(error) => return Err(error).with_context(|| format!("reading {path}")),
-    };
-    raw.connectors.unwrap_or_default().normalized()
+    ConnectorConfig::from(tui_document::read_connectors(base)?).normalized()
 }
 
 pub fn save_connector_config(base: &Utf8Path, config: &ConnectorConfig) -> Result<()> {
@@ -293,22 +284,185 @@ pub fn save_connector_config(base: &Utf8Path, config: &ConnectorConfig) -> Resul
         .clone()
         .normalized()
         .context("validating connector configuration")?;
-    let path = forgra_root(base).join(TUI_CONFIG_FILE);
-    let mut root = match fs::read_to_string(&path) {
-        Ok(text) => {
-            crate::tui::config::validate_tui_config(&text)
-                .map_err(|error| anyhow!("parsing existing TUI config at {path}: {error:#}"))?;
-            serde_json::from_str::<Value>(&text)
-                .with_context(|| format!("parsing existing TUI config at {path}"))?
+    tui_document::update_connectors(base, &ConnectorConfigWire::from(config.clone()))
+}
+
+impl From<TrackerProviderWire> for TrackerProvider {
+    fn from(provider: TrackerProviderWire) -> Self {
+        match provider {
+            TrackerProviderWire::GitHub => Self::GitHub,
+            TrackerProviderWire::Linear => Self::Linear,
+            TrackerProviderWire::Jira => Self::Jira,
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(error) => return Err(error).with_context(|| format!("reading {path}")),
-    };
-    root.as_object_mut()
-        .expect("validated TUI config is an object")
-        .insert("connectors".to_owned(), serde_json::to_value(config)?);
-    crate::tui::config::validate_tui_config(&serde_json::to_string(&root)?)?;
-    write_json(path, &root)
+    }
+}
+
+impl From<TrackerProvider> for TrackerProviderWire {
+    fn from(provider: TrackerProvider) -> Self {
+        match provider {
+            TrackerProvider::GitHub => Self::GitHub,
+            TrackerProvider::Linear => Self::Linear,
+            TrackerProvider::Jira => Self::Jira,
+        }
+    }
+}
+
+impl From<CodeHostProviderWire> for CodeHostProvider {
+    fn from(provider: CodeHostProviderWire) -> Self {
+        match provider {
+            CodeHostProviderWire::GitHub => Self::GitHub,
+        }
+    }
+}
+
+impl From<CodeHostProvider> for CodeHostProviderWire {
+    fn from(provider: CodeHostProvider) -> Self {
+        match provider {
+            CodeHostProvider::GitHub => Self::GitHub,
+        }
+    }
+}
+
+impl From<GitHubPrModeWire> for GitHubPrMode {
+    fn from(mode: GitHubPrModeWire) -> Self {
+        match mode {
+            GitHubPrModeWire::DirectApply => Self::DirectApply,
+            GitHubPrModeWire::PullRequest => Self::PullRequest,
+        }
+    }
+}
+
+impl From<GitHubPrMode> for GitHubPrModeWire {
+    fn from(mode: GitHubPrMode) -> Self {
+        match mode {
+            GitHubPrMode::DirectApply => Self::DirectApply,
+            GitHubPrMode::PullRequest => Self::PullRequest,
+        }
+    }
+}
+
+impl From<GitHubRepoWire> for GitHubRepo {
+    fn from(repo: GitHubRepoWire) -> Self {
+        Self {
+            owner: repo.owner,
+            name: repo.name,
+        }
+    }
+}
+
+impl From<GitHubRepo> for GitHubRepoWire {
+    fn from(repo: GitHubRepo) -> Self {
+        Self {
+            owner: repo.owner,
+            name: repo.name,
+        }
+    }
+}
+
+impl From<TrackerConnectorConfigWire> for TrackerConnectorConfig {
+    fn from(config: TrackerConnectorConfigWire) -> Self {
+        Self {
+            enabled: config.enabled,
+            provider: config.provider.into(),
+            sync_interval_minutes: config.sync_interval_minutes,
+            default_workflow_id: config.default_workflow_id,
+            auto_start_label: config.auto_start_label,
+            repo: config.repo.map(Into::into),
+            team: config.team,
+            team_id: config.team_id,
+            default_issue_create_labels: config.default_issue_create_labels,
+            default_create_labels: config.default_create_labels,
+            site_url: config.site_url,
+            project_key: config.project_key,
+            sync_jql: config.sync_jql,
+            issue_type: config.issue_type,
+            create_fields: config.create_fields,
+        }
+    }
+}
+
+impl From<TrackerConnectorConfig> for TrackerConnectorConfigWire {
+    fn from(config: TrackerConnectorConfig) -> Self {
+        Self {
+            enabled: config.enabled,
+            provider: config.provider.into(),
+            sync_interval_minutes: config.sync_interval_minutes,
+            default_workflow_id: config.default_workflow_id,
+            auto_start_label: config.auto_start_label,
+            repo: config.repo.map(Into::into),
+            team: config.team,
+            team_id: config.team_id,
+            default_issue_create_labels: config.default_issue_create_labels,
+            default_create_labels: config.default_create_labels,
+            site_url: config.site_url,
+            project_key: config.project_key,
+            sync_jql: config.sync_jql,
+            issue_type: config.issue_type,
+            create_fields: config.create_fields,
+        }
+    }
+}
+
+impl From<CodeHostConnectorConfigWire> for CodeHostConnectorConfig {
+    fn from(config: CodeHostConnectorConfigWire) -> Self {
+        Self {
+            enabled: config.enabled,
+            provider: config.provider.into(),
+            repo: config.repo.map(Into::into),
+            pr_mode: config.pr_mode.into(),
+            base_branch: config.base_branch,
+        }
+    }
+}
+
+impl From<CodeHostConnectorConfig> for CodeHostConnectorConfigWire {
+    fn from(config: CodeHostConnectorConfig) -> Self {
+        Self {
+            enabled: config.enabled,
+            provider: config.provider.into(),
+            repo: config.repo.map(Into::into),
+            pr_mode: config.pr_mode.into(),
+            base_branch: config.base_branch,
+        }
+    }
+}
+
+impl From<ConnectorConfigWire> for ConnectorConfig {
+    fn from(config: ConnectorConfigWire) -> Self {
+        Self {
+            default_tracker: config.default_tracker,
+            default_code_host: config.default_code_host,
+            trackers: config
+                .trackers
+                .into_iter()
+                .map(|(id, config)| (id, config.into()))
+                .collect(),
+            code_hosts: config
+                .code_hosts
+                .into_iter()
+                .map(|(id, config)| (id, config.into()))
+                .collect(),
+        }
+    }
+}
+
+impl From<ConnectorConfig> for ConnectorConfigWire {
+    fn from(config: ConnectorConfig) -> Self {
+        Self {
+            default_tracker: config.default_tracker,
+            default_code_host: config.default_code_host,
+            trackers: config
+                .trackers
+                .into_iter()
+                .map(|(id, config)| (id, config.into()))
+                .collect(),
+            code_hosts: config
+                .code_hosts
+                .into_iter()
+                .map(|(id, config)| (id, config.into()))
+                .collect(),
+        }
+    }
 }
 
 fn deserialize_strict_optional_github_repo<'de, D>(
@@ -343,12 +497,7 @@ pub fn default_code_host_pr_mode(base: &Utf8Path) -> Result<Option<GitHubPrMode>
 }
 
 pub(super) fn normalize_connector_id(id: &str) -> Option<String> {
-    let trimmed = id.trim();
-    if is_safe_connector_id_segment(trimmed) {
-        Some(trimmed.to_owned())
-    } else {
-        None
-    }
+    tui_document::normalize_connector_id(id)
 }
 
 fn normalize_connector_configs<T, F>(
@@ -410,14 +559,6 @@ fn default_connector_config<T: Clone>(
     let id = default.as_ref()?;
     let config = configs.get(id)?;
     Some((id.clone(), config.clone()))
-}
-
-fn is_safe_connector_id_segment(id: &str) -> bool {
-    !id.is_empty()
-        && !id.contains("..")
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 fn normalized_optional_value(value: Option<&str>) -> Option<String> {

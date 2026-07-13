@@ -6,6 +6,10 @@ Accepted on 2026-07-13. This record accepts Program 2 from the boundary assessme
 documented boundaries and selectively move misowned responsibilities into existing owners. The
 migration slices below are planned; accepting this ADR does not itself change Rust behavior.
 
+Migration status: All five slices are implemented: automation owns placeholder vocabulary, runtime
+configuration owns the shared TUI document, git isolation owns task working-directory mapping,
+artifacts owns the neutral descendant reset, and task checks owns check-specific rework policy.
+
 ## Context
 
 Forgra's documented architecture separates workflow execution, durable task state, git isolation,

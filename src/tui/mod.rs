@@ -101,9 +101,7 @@ mod deps {
         reconcile_pending_task_deliveries,
     };
     pub(super) use crate::registry::WorkflowSummary;
-    pub(super) use crate::skills::{
-        SkillRegistry, apply_skill_prompt, skill_command_token, validate_skill_name,
-    };
+    pub(super) use crate::skills::{SkillRegistry, apply_skill_prompt, skill_command_token};
     pub(super) use crate::task_dependencies::evaluate_task_dependencies;
     pub(super) use crate::task_runner::{
         ActionableBlockedTaskRecovery, StepHarnessOverride, StepSkillOverride, TaskControl,

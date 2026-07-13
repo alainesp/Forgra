@@ -21,6 +21,7 @@ mod metadata;
 mod paths;
 mod persistence;
 mod records;
+mod rework;
 mod store;
 mod transcript;
 
@@ -49,6 +50,7 @@ pub use self::records::{
     CheckRework, FailureRetry, PlanRevision, ReviewRework, StepRetryFeedback, StepUserAnswer,
     StepUserAnswerKind, TaskHistoryEvent,
 };
+pub(crate) use self::rework::reset_rework_descendants;
 pub(crate) use self::store::TaskExecutionLock;
 pub use self::store::{ArtifactStore, ExecutionArtifactStore};
 pub(crate) use self::transcript::{

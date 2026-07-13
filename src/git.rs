@@ -2,6 +2,7 @@ mod commands;
 mod patch;
 mod repo;
 mod status;
+mod task_cwd;
 #[cfg(test)]
 mod test_support;
 mod worktrees;
@@ -19,6 +20,9 @@ pub(crate) use status::{GitNameStatusEntry, parse_nul_terminated_paths};
 pub(crate) use status::{
     GitStatusEntry, parse_git_name_status_z, parse_git_status_porcelain_z,
     status_entries_dirty_paths,
+};
+pub(crate) use task_cwd::{
+    ensure_task_process_cwd, existing_task_process_cwd, mirrored_task_process_cwd,
 };
 pub(crate) use worktrees::worktree_inventory;
 pub use worktrees::{

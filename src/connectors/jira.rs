@@ -505,23 +505,8 @@ pub(super) fn normalize_jira_site_url(site_url: &str) -> Result<String> {
 
 fn parse_jira_site_url(site_url: &str) -> Result<Url> {
     let trimmed = site_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        bail!("Jira site_url must not be empty");
-    }
-    let parsed = Url::parse(trimmed).context("Jira site_url must be an absolute URL")?;
-    if parsed.scheme() != "https" {
-        bail!("Jira site_url must use https");
-    }
-    if parsed.host_str().is_none() {
-        bail!("Jira site_url must include a host");
-    }
-    if parsed.username() != "" || parsed.password().is_some() {
-        bail!("Jira site_url must not include userinfo");
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        bail!("Jira site_url must not include a query string or fragment");
-    }
-    Ok(parsed)
+    crate::runtime_config::tui_document::validate_jira_site_url(trimmed)?;
+    Ok(Url::parse(trimmed).expect("validated Jira URL parses"))
 }
 
 pub(crate) fn jira_site_url<'a>(

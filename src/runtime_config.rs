@@ -1,3 +1,5 @@
+pub(crate) mod tui_document;
+
 pub fn default_max_active_tasks() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }

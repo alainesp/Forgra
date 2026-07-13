@@ -951,6 +951,59 @@ mod tests {
     }
 
     #[test]
+    fn connector_config_save_rejects_unknown_theme_without_rewrite() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = forgra_root(&root).join(TUI_CONFIG_FILE);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = b"{\n  \"theme\": \"unknown\"\n}\n";
+        fs::write(&path, original).unwrap();
+        let mut config = ConnectorConfig::default();
+        config
+            .trackers
+            .insert("linear-main".to_owned(), linear_tracker_config());
+
+        let error = save_connector_config(&root, &config).unwrap_err();
+
+        assert!(format!("{error:#}").contains("unknown theme 'unknown'"));
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    fn connector_repository_forms_load_and_save_with_existing_wire_shape() {
+        for repo in [
+            json!("owner/repo"),
+            json!({"owner": "owner", "name": "repo"}),
+        ] {
+            let (_temp, root) = temp_utf8_dir();
+            let path = forgra_root(&root).join(TUI_CONFIG_FILE);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            write_json(
+                &path,
+                &json!({
+                    "connectors": {
+                        "trackers": {
+                            "github": {"provider": "github", "repo": repo}
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+
+            let config = load_connector_config(&root).unwrap();
+            assert_eq!(
+                config.trackers["github"].repo.as_ref().unwrap().slug(),
+                "owner/repo"
+            );
+            save_connector_config(&root, &config).unwrap();
+            let saved: Value = read_json(path).unwrap();
+            assert_eq!(
+                saved["connectors"]["trackers"]["github"]["repo"],
+                json!({"owner": "owner", "name": "repo"})
+            );
+        }
+    }
+
+    #[test]
     fn connector_config_rejects_unsafe_ids_and_defaults() {
         let mut config = ConnectorConfig::default();
         config

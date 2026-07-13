@@ -4,18 +4,303 @@ use std::fs;
 use anyhow::{Context, Result, bail};
 use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::artifacts::{
-    ArtifactStore, StepStatus, TaskKind, TaskMetadata, TaskStatus, task_metadata_path, tasks_root,
+    ArtifactStore, StepStatus, TaskKind, TaskMetadata, TaskStatus, reset_rework_descendants,
+    task_metadata_path, tasks_root,
 };
 use crate::harness_config::load_validated_forgra_config;
 use crate::launch_manifest::{resume_tui_launch_manifest, write_tui_launch_manifest};
 use crate::task_options::restore_task_options;
 use crate::tui::tui_workspace_lock_is_held;
-use crate::workflows::types::{StepKind, ToolSpec};
+use crate::workflows::types::{RunChecksResult, Step, StepKind, ToolSpec, WorkflowGraph};
 
 const HISTORY_KIND: &str = "task_checks_migration";
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TaskCheckReworkRequest<'a> {
+    AutomaticFailure {
+        check_step: &'a str,
+    },
+    ExplicitRetry {
+        requested_step: &'a str,
+    },
+    ManualCheckpointRejection {
+        check_step: &'a str,
+        feedback: &'a str,
+    },
+    CheckpointClassification {
+        check_step: &'a str,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreparedCheckRework {
+    pub check_step: String,
+    pub implement_step: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TaskCheckReworkOutcome {
+    Applied(PreparedCheckRework),
+    Applicable(PreparedCheckRework),
+    NotApplicable,
+    AutomaticBudgetExhausted(PreparedCheckRework),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QueueCheckRework {
+    pub check_step: String,
+    pub implement_step: String,
+}
+
+pub(crate) fn prepare_task_check_rework(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    graph: &WorkflowGraph,
+    request: TaskCheckReworkRequest<'_>,
+) -> Result<TaskCheckReworkOutcome> {
+    match request {
+        TaskCheckReworkRequest::AutomaticFailure { check_step } => {
+            let Some(prepared) = check_rework_candidate(graph, check_step)? else {
+                return Ok(TaskCheckReworkOutcome::NotApplicable);
+            };
+            if !automatic_check_rework_budget_available(store, &prepared.check_step)? {
+                return Ok(TaskCheckReworkOutcome::AutomaticBudgetExhausted(prepared));
+            }
+            apply_check_rework(store, metadata, graph, &prepared, true, None, None)?;
+            Ok(TaskCheckReworkOutcome::Applied(prepared))
+        }
+        TaskCheckReworkRequest::ExplicitRetry { requested_step } => {
+            if metadata.status != TaskStatus::Blocked {
+                return Ok(TaskCheckReworkOutcome::NotApplicable);
+            }
+            let Some(prepared) = graph.steps().iter().find_map(|step| {
+                let step_meta = metadata.step(&step.id)?;
+                (step_meta.status == StepStatus::Blocked)
+                    .then(|| classify_failed_check(store, graph, &step.id).ok().flatten())
+                    .flatten()
+            }) else {
+                return Ok(TaskCheckReworkOutcome::NotApplicable);
+            };
+            if requested_step != prepared.check_step && requested_step != prepared.implement_step {
+                return Ok(TaskCheckReworkOutcome::NotApplicable);
+            }
+            apply_check_rework(store, metadata, graph, &prepared, false, None, None)?;
+            Ok(TaskCheckReworkOutcome::Applied(prepared))
+        }
+        TaskCheckReworkRequest::ManualCheckpointRejection {
+            check_step,
+            feedback,
+        } => {
+            let Some(prepared) = classify_failed_check(store, graph, check_step)? else {
+                return Ok(TaskCheckReworkOutcome::NotApplicable);
+            };
+            apply_check_rework(
+                store,
+                metadata,
+                graph,
+                &prepared,
+                false,
+                Some(feedback),
+                None,
+            )?;
+            Ok(TaskCheckReworkOutcome::Applied(prepared))
+        }
+        TaskCheckReworkRequest::CheckpointClassification { check_step } => {
+            Ok(match classify_failed_check(store, graph, check_step)? {
+                Some(prepared) => TaskCheckReworkOutcome::Applicable(prepared),
+                None => TaskCheckReworkOutcome::NotApplicable,
+            })
+        }
+    }
+}
+
+pub(crate) fn prepare_queue_check_rework(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    checks: &RunChecksResult,
+) -> Result<QueueCheckRework> {
+    if !matches!(metadata.kind, TaskKind::Workflow) {
+        bail!("queue-check rework is only supported for workflow tasks");
+    }
+    let graph = metadata
+        .graph
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("workflow task metadata is missing its graph"))?;
+    let check_step = queue_rework_check_step(&graph)?;
+    let prepared = PreparedCheckRework {
+        check_step: check_step.id.clone(),
+        implement_step: check_rework_implement_step(&graph, check_step)?,
+    };
+    apply_check_rework(
+        store,
+        metadata,
+        &graph,
+        &prepared,
+        false,
+        None,
+        Some(serde_json::to_value(checks)?),
+    )?;
+    let manifest = resume_tui_launch_manifest(store.root(), restore_task_options(metadata))?;
+    write_tui_launch_manifest(store.root(), &manifest)?;
+    store.set_task_status(metadata, TaskStatus::Queued)?;
+    Ok(QueueCheckRework {
+        check_step: prepared.check_step,
+        implement_step: prepared.implement_step,
+    })
+}
+
+fn classify_failed_check(
+    store: &ArtifactStore,
+    graph: &WorkflowGraph,
+    check_step: &str,
+) -> Result<Option<PreparedCheckRework>> {
+    let Some(prepared) = check_rework_candidate(graph, check_step)? else {
+        return Ok(None);
+    };
+    let Ok(checks_value) = store.read_artifact(&prepared.check_step) else {
+        return Ok(None);
+    };
+    let Ok(checks) = serde_json::from_value::<RunChecksResult>(checks_value) else {
+        return Ok(None);
+    };
+    if checks.passed {
+        return Ok(None);
+    }
+    Ok(Some(prepared))
+}
+
+fn check_rework_candidate(
+    graph: &WorkflowGraph,
+    check_step: &str,
+) -> Result<Option<PreparedCheckRework>> {
+    let Some(step) = graph.step(check_step) else {
+        return Ok(None);
+    };
+    if !matches!(
+        step.kind,
+        StepKind::Tool {
+            tool: ToolSpec::RunChecks { .. }
+        }
+    ) {
+        return Ok(None);
+    }
+    let Ok(implement_step) = check_rework_implement_step(graph, step) else {
+        return Ok(None);
+    };
+    Ok(Some(PreparedCheckRework {
+        check_step: step.id.clone(),
+        implement_step,
+    }))
+}
+
+fn apply_check_rework(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    graph: &WorkflowGraph,
+    prepared: &PreparedCheckRework,
+    automatic: bool,
+    user_feedback: Option<&str>,
+    checks: Option<Value>,
+) -> Result<()> {
+    let checks = checks
+        .map(Ok)
+        .unwrap_or_else(|| store.read_artifact(&prepared.check_step))?;
+    let mut feedback = checks_rework_feedback(&checks)?;
+    if let Some(user_feedback) = user_feedback
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        feedback = format!("{user_feedback}\n\n{feedback}");
+    }
+    store.append_check_rework_from_value(
+        &prepared.check_step,
+        &prepared.implement_step,
+        &feedback,
+        automatic,
+        checks,
+    )?;
+    reset_rework_descendants(store, metadata, graph, &prepared.implement_step)
+}
+
+fn check_rework_implement_step(graph: &WorkflowGraph, check_step: &Step) -> Result<String> {
+    let mut mutating = graph.mutating_ancestor_step_ids(&check_step.id)?;
+    if mutating.len() == 1 {
+        return Ok(mutating.remove(0));
+    }
+    bail!(
+        "run_checks step '{}' must have exactly one mutating ancestor to request implementation rework; found {}",
+        check_step.id,
+        mutating.len()
+    )
+}
+
+fn checks_rework_feedback(checks: &Value) -> Result<String> {
+    let summary = checks
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|summary| !summary.is_empty())
+        .unwrap_or("Workflow checks failed.");
+    let checks = serde_json::to_string_pretty(checks)?;
+    Ok(format!(
+        "{summary}\n\nComplete failed checks artifact:\n{checks}"
+    ))
+}
+
+fn automatic_check_rework_budget_available(
+    store: &ArtifactStore,
+    check_step: &str,
+) -> Result<bool> {
+    Ok(store
+        .check_reworks_for_step(check_step)?
+        .into_iter()
+        .all(|rework| !rework.automatic))
+}
+
+fn queue_rework_check_step(graph: &WorkflowGraph) -> Result<&Step> {
+    if let Some(final_step) = graph.final_step()
+        && let StepKind::Tool {
+            tool: ToolSpec::Git { checks_step, .. },
+        } = &final_step.kind
+    {
+        return graph
+            .step(checks_step)
+            .ok_or_else(|| anyhow::anyhow!("git checks_step '{checks_step}' is missing"));
+    }
+
+    if let Some(checks_step) = graph.steps().iter().find_map(|step| {
+        if let StepKind::Tool {
+            tool: ToolSpec::Git { checks_step, .. },
+        } = &step.kind
+        {
+            graph.step(checks_step)
+        } else {
+            None
+        }
+    }) {
+        return Ok(checks_step);
+    }
+
+    let mut run_checks_steps = graph.steps().iter().filter(|step| {
+        matches!(
+            step.kind,
+            StepKind::Tool {
+                tool: ToolSpec::RunChecks { .. }
+            }
+        )
+    });
+    let Some(check_step) = run_checks_steps.next() else {
+        bail!("workflow graph has no run-checks step for queue-check rework");
+    };
+    if run_checks_steps.next().is_some() {
+        bail!("workflow graph has multiple run-checks steps and no git checks_step");
+    }
+    Ok(check_step)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TaskChecksMigrationOptions {

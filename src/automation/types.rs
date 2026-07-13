@@ -136,7 +136,7 @@ impl AutomationTriggerConfig {
         }
     }
 
-    pub(super) fn supported_placeholders(&self) -> &'static [&'static str] {
+    pub(crate) fn supported_placeholders(&self) -> &'static [&'static str] {
         match self {
             Self::Schedule { .. } => &["schedule.due_at"],
             Self::TrackerIssue { .. } => &[

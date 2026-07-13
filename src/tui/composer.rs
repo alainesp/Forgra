@@ -77,6 +77,7 @@ impl ComposerMode {
         COMPOSER_MODE_INFOS.iter().map(|info| info.mode)
     }
 
+    #[cfg(test)]
     pub(super) fn from_id(id: &str) -> Option<Self> {
         COMPOSER_MODE_INFOS
             .iter()
@@ -6487,50 +6488,6 @@ fn encode_clipboard_image_as_png(image: ClipboardImage) -> Result<ComposerImageA
         size_bytes: png_bytes.len() as u64,
         png_bytes,
     })
-}
-
-pub(super) fn parse_composer_mode(value: Option<String>) -> Result<ComposerMode> {
-    value
-        .map(|mode| {
-            ComposerMode::from_id(&mode).ok_or_else(|| anyhow!("unknown composer mode '{mode}'"))
-        })
-        .transpose()
-        .map(|mode| mode.unwrap_or(ComposerMode::Workflow))
-}
-
-pub(super) fn parse_composer_harness(value: Option<String>) -> Result<InteractiveHarness> {
-    value
-        .map(|harness| {
-            InteractiveHarness::from_id(&harness)
-                .ok_or_else(|| anyhow!("unknown composer interactive harness '{harness}'"))
-        })
-        .transpose()
-        .map(|harness| harness.unwrap_or(InteractiveHarness::Codex))
-}
-
-pub(super) fn parse_interactive_preset(value: Option<String>) -> Result<InteractivePreset> {
-    value
-        .map(|preset| {
-            InteractivePreset::from_id(&preset)
-                .ok_or_else(|| anyhow!("unknown composer interactive preset '{preset}'"))
-        })
-        .transpose()
-        .map(|preset| preset.unwrap_or_default())
-}
-
-pub(super) fn parse_composer_target_config(
-    model: Option<String>,
-    effort: Option<String>,
-    model_presets: Vec<String>,
-) -> ComposerTargetConfig {
-    ComposerTargetConfig {
-        model: normalized_optional_value(model.as_deref()),
-        effort: normalized_optional_value(effort.as_deref()),
-        model_presets: model_presets
-            .into_iter()
-            .filter_map(|preset| normalized_optional_value(Some(&preset)))
-            .collect(),
-    }
 }
 
 pub(super) fn composer_focus_for_chip(chip: ComposerChip) -> ComposerFocus {

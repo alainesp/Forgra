@@ -2,6 +2,10 @@ use super::*;
 use crate::artifacts::write_json;
 use crate::connectors::ConnectorConfig;
 use crate::github::github_settings_from_connector_config;
+use crate::runtime_config::tui_document::{
+    self, ColorToken, ColorValue, ComposerModeId, FooterFieldId, IconModeId, InteractiveHarnessId,
+    InteractivePresetId, ThemeId, ValidatedTuiDocument,
+};
 
 pub(super) use crate::runtime_config::{default_max_active_tasks, effective_max_active_tasks};
 
@@ -9,15 +13,12 @@ pub(super) const DEFAULT_SIDE_PANEL_WIDTH: u16 = 32;
 pub(super) const MIN_SIDE_PANEL_WIDTH: u16 = 20;
 pub(super) const MAX_SIDE_PANEL_WIDTH: u16 = 56;
 pub(super) const DEFAULT_MAX_AUTO_OPEN_PANES: usize = 6;
-pub(super) const MIN_MAX_AUTO_OPEN_PANES: usize = 1;
-pub(super) const MAX_MAX_AUTO_OPEN_PANES: usize = 12;
 pub(super) const DEFAULT_REMOTE_PUSH_AFTER_TASK_APPLY: bool = false;
 pub(super) const MIN_MAX_ACTIVE_TASKS: usize = 1;
 pub(super) const DEFAULT_DASHBOARD_MAX_AGE_HOURS: usize = 1;
 pub(super) const MIN_DASHBOARD_MAX_AGE_HOURS: usize = 0;
 pub(super) const MAX_DASHBOARD_MAX_AGE_HOURS: usize = 168;
 pub(super) const ONBOARDING_VERSION: u32 = 1;
-const TUI_CONFIG_FILE: &str = "tui.json";
 const TUI_STATE_FILE: &str = "tui-state.json";
 pub(super) const ICON_MODE_INFOS: &[IconModeInfo] = &[
     IconModeInfo {
@@ -151,6 +152,7 @@ impl Default for IconMode {
 }
 
 impl IconMode {
+    #[cfg(test)]
     pub(super) fn from_id(id: &str) -> Option<Self> {
         ICON_MODE_INFOS
             .iter()
@@ -440,31 +442,6 @@ impl ThemePalette {
         }
     }
 
-    pub(super) fn apply_override(&mut self, token: &str, color: Color) -> Result<()> {
-        match token {
-            "text" => self.text = color,
-            "muted" => self.muted = color,
-            "border" => self.border = color,
-            "separator" => self.separator = color,
-            "accent" => self.accent = color,
-            "composer_bg" => self.composer_bg = color,
-            "composer_hint" => self.composer_hint = color,
-            "footer_bg" => self.footer_bg = color,
-            "selection_fg" => self.selection_fg = color,
-            "selection_bg" => self.selection_bg = color,
-            "success" => self.success = color,
-            "warning" => self.warning = color,
-            "error" => self.error = color,
-            "renamed" => self.renamed = color,
-            "skipped" => self.skipped = color,
-            "diff_add_bg" => self.diff_add_bg = color,
-            "diff_modify_bg" => self.diff_modify_bg = color,
-            "diff_delete_bg" => self.diff_delete_bg = color,
-            _ => bail!("unknown color token '{token}'"),
-        }
-        Ok(())
-    }
-
     pub(super) fn text_style(self) -> Style {
         Style::default().fg(self.text)
     }
@@ -558,6 +535,7 @@ pub(super) enum FooterField {
 }
 
 impl FooterField {
+    #[cfg(test)]
     pub(super) fn from_id(id: &str) -> Option<Self> {
         if id == "run_status" {
             return Some(Self::TaskStatus);
@@ -612,127 +590,6 @@ impl ThemePalette {
             FooterTone::Error => self.error,
         };
         Style::default().fg(color).bg(self.footer_bg)
-    }
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RawTuiConfig {
-    #[serde(default)]
-    pub(super) footer: Option<RawFooterConfig>,
-    pub(super) icons: Option<String>,
-    pub(super) theme: Option<String>,
-    pub(super) colors: Option<BTreeMap<String, String>>,
-    pub(super) composer: Option<RawComposerConfig>,
-    pub(super) panes: Option<RawPaneConfig>,
-    pub(super) tasks: Option<RawTaskConfig>,
-    pub(super) git: Option<RawGitConfig>,
-    pub(super) labels: Option<Vec<RawLabelDefinition>>,
-    pub(super) connectors: Option<ConnectorConfig>,
-    pub(super) workflow_overrides:
-        Option<BTreeMap<String, BTreeMap<String, RawWorkflowNodeOverride>>>,
-    pub(super) workflow_git_delivery: Option<BTreeMap<String, RawTaskDeliveryOptions>>,
-    pub(super) onboarding: Option<RawOnboardingConfig>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RawFooterConfig {
-    pub(super) fields: Option<Vec<String>>,
-    pub(super) right_fields: Option<Vec<String>>,
-    pub(super) model_label: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RawComposerConfig {
-    pub(super) mode: Option<String>,
-    pub(super) workflow: Option<String>,
-    pub(super) interactive_harness: Option<String>,
-    pub(super) interactive_preset: Option<String>,
-    pub(super) targets: Option<BTreeMap<String, RawComposerTargetConfig>>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RawComposerTargetConfig {
-    pub(super) model: Option<String>,
-    pub(super) effort: Option<String>,
-    #[serde(default)]
-    pub(super) model_presets: Vec<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RawWorkflowNodeOverride {
-    pub(super) harness: Option<String>,
-    pub(super) model: Option<String>,
-    pub(super) effort: Option<String>,
-    pub(super) approval_policy: Option<ApprovalPolicy>,
-    #[serde(default, deserialize_with = "deserialize_raw_skill_override")]
-    pub(super) skill: RawSkillOverride,
-    pub(super) commands: Option<Vec<Vec<String>>>,
-    pub(super) automation: Option<String>,
-    pub(super) bypass: Option<bool>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) enum RawSkillOverride {
-    #[default]
-    Inherit,
-    None,
-    Skill(String),
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RawPaneConfig {
-    pub(super) max_auto_open: Option<usize>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RawTaskConfig {
-    pub(super) max_active: Option<usize>,
-    pub(super) dashboard_max_age_hours: Option<usize>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RawGitConfig {
-    pub(super) remote_push_after_task_delivery: Option<bool>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RawLabelDefinition {
-    pub(super) name: String,
-    pub(super) color: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RawOnboardingConfig {
-    pub(super) completed_version: Option<u32>,
-    pub(super) completed_at: Option<String>,
-    pub(super) skipped: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RawTaskDeliveryOptions {
-    pub(super) branch_mode: crate::artifacts::TaskDeliveryBranchMode,
-    pub(super) push: bool,
-    pub(super) pull_request: bool,
-}
-
-impl From<RawTaskDeliveryOptions> for TaskDeliveryOptions {
-    fn from(raw: RawTaskDeliveryOptions) -> Self {
-        Self {
-            branch_mode: raw.branch_mode,
-            push: raw.push,
-            pull_request: raw.pull_request,
-        }
     }
 }
 
@@ -892,14 +749,9 @@ pub(super) enum WorkspacePaneNode {
 
 pub(super) fn load_tui_config(base: &Utf8Path) -> (TuiConfig, Option<String>) {
     let path = tui_config_path(base);
-    let text = match read_optional_tui_file(&path, "TUI config") {
-        Ok(Some(text)) => text,
-        Ok(None) => return (TuiConfig::default(), None),
-        Err(warning) => return (TuiConfig::default(), Some(warning)),
-    };
-
-    match parse_tui_config(&text) {
-        Ok(config) => (config, None),
+    match tui_document::read_strict(base) {
+        Ok(Some(document)) => (tui_config_from_document(document), None),
+        Ok(None) => (TuiConfig::default(), None),
         Err(error) => (
             TuiConfig::default(),
             Some(format!("TUI config ignored at {path}: {error}")),
@@ -907,358 +759,218 @@ pub(super) fn load_tui_config(base: &Utf8Path) -> (TuiConfig, Option<String>) {
     }
 }
 
+#[cfg(test)]
 pub(super) fn parse_tui_config(text: &str) -> Result<TuiConfig> {
-    let raw: RawTuiConfig = serde_json::from_str(text)?;
-    let footer = match raw.footer {
-        Some(footer) => FooterConfig {
+    Ok(tui_config_from_document(
+        tui_document::parse_and_validate_strict(text)?,
+    ))
+}
+
+fn tui_config_from_document(document: ValidatedTuiDocument) -> TuiConfig {
+    let footer = document
+        .footer
+        .map_or_else(FooterConfig::default, |footer| FooterConfig {
             fields: footer
                 .fields
-                .map(parse_footer_fields)
-                .transpose()?
+                .map(|fields| fields.into_iter().map(footer_field_from_id).collect())
                 .unwrap_or_else(default_footer_fields),
             right_fields: footer
                 .right_fields
-                .map(parse_footer_fields)
-                .transpose()?
+                .map(|fields| fields.into_iter().map(footer_field_from_id).collect())
                 .unwrap_or_default(),
             model_label: footer.model_label,
-        },
-        None => FooterConfig::default(),
-    };
-    let icon_mode = raw
+        });
+    let icon_mode = document
         .icons
-        .map(|icons| {
-            IconMode::from_id(&icons).ok_or_else(|| anyhow!("unknown icon mode '{icons}'"))
-        })
-        .transpose()?
-        .unwrap_or_default();
-    let theme_id = raw.theme.unwrap_or_else(|| default_theme_id().to_owned());
-    let mut theme =
-        ThemePalette::from_id(&theme_id).ok_or_else(|| anyhow!("unknown theme '{theme_id}'"))?;
-    if let Some(colors) = raw.colors {
-        for (token, value) in colors {
-            let color = parse_config_color(&value)
-                .with_context(|| format!("invalid color value for '{token}'"))?;
-            theme.apply_override(&token, color)?;
-        }
+        .map_or_else(IconMode::default, |mode| match mode {
+            IconModeId::Nerd => IconMode::Nerd,
+            IconModeId::Unicode => IconMode::Unicode,
+            IconModeId::Ascii => IconMode::Ascii,
+        });
+    let theme_id = document
+        .theme
+        .map_or_else(default_theme_id, ThemeId::id)
+        .to_owned();
+    let mut theme = ThemePalette::from_id(&theme_id).expect("validated theme id exists");
+    for (token, value) in document.colors {
+        apply_color_override(&mut theme, token, color_from_value(value));
     }
-    let composer = raw
+    let composer = document
         .composer
-        .map(parse_raw_composer_config)
-        .transpose()?
-        .unwrap_or_default();
-    let panes = raw
-        .panes
-        .map(parse_raw_pane_config)
-        .transpose()?
-        .unwrap_or_default();
-    let tasks = raw
-        .tasks
-        .map(parse_raw_task_config)
-        .transpose()?
-        .unwrap_or_default();
-    let git = raw.git.map(parse_raw_git_config).unwrap_or_default();
-    let labels = raw
+        .map_or_else(ComposerConfig::default, |composer| ComposerConfig {
+            mode: match composer.mode {
+                ComposerModeId::Workflow => ComposerMode::Workflow,
+                ComposerModeId::Interactive => ComposerMode::Interactive,
+            },
+            workflow_id: composer.workflow,
+            interactive_harness: interactive_harness_from_id(composer.interactive_harness),
+            interactive_preset: match composer.interactive_preset {
+                InteractivePresetId::Default => InteractivePreset::Default,
+                InteractivePresetId::Plan => InteractivePreset::Plan,
+                InteractivePresetId::Review => InteractivePreset::Review,
+            },
+            targets: composer
+                .targets
+                .into_iter()
+                .map(|(harness, target)| {
+                    (
+                        interactive_harness_from_id(harness),
+                        ComposerTargetConfig {
+                            model: target.model,
+                            effort: target.effort,
+                            model_presets: target.model_presets,
+                        },
+                    )
+                })
+                .collect(),
+            role_overrides: BTreeMap::new(),
+        });
+    let labels = document
         .labels
-        .map(parse_raw_label_definitions)
-        .transpose()?
-        .unwrap_or_else(default_label_definitions);
-    let connectors = raw.connectors.unwrap_or_default();
-    let github = github_settings_from_connector_config(connectors)?;
-    let workflow_overrides = raw
+        .map_or_else(default_label_definitions, |labels| {
+            labels
+                .into_iter()
+                .map(|label| ConfiguredLabel {
+                    name: label.name,
+                    color: color_from_value(label.color),
+                })
+                .collect()
+        });
+    let connectors = ConnectorConfig::from(document.connectors)
+        .normalized()
+        .expect("strictly validated connectors normalize");
+    let github = github_settings_from_connector_config(connectors)
+        .expect("strictly validated connectors project to GitHub settings");
+    let workflow_overrides = document
         .workflow_overrides
-        .map(parse_workflow_overrides)
-        .transpose()?
-        .unwrap_or_default();
-    let workflow_git_delivery = raw
-        .workflow_git_delivery
-        .map(parse_workflow_git_delivery)
-        .transpose()?
-        .unwrap_or_default();
-    let onboarding = raw
-        .onboarding
-        .map(parse_raw_onboarding_config)
-        .unwrap_or_default();
-    Ok(TuiConfig {
+        .into_iter()
+        .map(|(workflow_id, steps)| {
+            (
+                workflow_id,
+                steps
+                    .into_iter()
+                    .map(|(step_id, node)| {
+                        (
+                            step_id,
+                            WorkflowNodeOverride {
+                                harness: node.harness,
+                                model: node.model,
+                                effort: node.effort,
+                                approval_policy: node.approval_policy,
+                                skill: node.skill,
+                                commands: node.commands,
+                                automation: node.automation,
+                                bypass: node.bypass,
+                            },
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    TuiConfig {
         footer,
         icon_mode,
         theme_id,
         theme,
         composer,
-        panes,
-        tasks,
-        git,
+        panes: PaneConfig {
+            max_auto_open: document.max_auto_open_panes,
+        },
+        tasks: TaskConfig {
+            max_active: document.max_active_tasks,
+            dashboard_max_age_hours: document.dashboard_max_age_hours,
+        },
+        git: GitConfig {
+            remote_push_after_task_delivery: document.remote_push_after_task_delivery,
+        },
         labels,
         github,
         workflow_overrides,
-        workflow_git_delivery,
-        onboarding,
-    })
-}
-
-pub(crate) fn validate_tui_config(text: &str) -> Result<()> {
-    parse_tui_config(text).map(|_| ())
-}
-fn parse_raw_onboarding_config(raw: RawOnboardingConfig) -> OnboardingConfig {
-    OnboardingConfig {
-        completed_version: raw.completed_version,
-        completed_at: normalized_optional_value(raw.completed_at.as_deref()),
-        skipped: raw.skipped.unwrap_or(false),
+        workflow_git_delivery: document.workflow_git_delivery,
+        onboarding: OnboardingConfig {
+            completed_version: document.onboarding.completed_version,
+            completed_at: document.onboarding.completed_at,
+            skipped: document.onboarding.skipped,
+        },
     }
 }
 
-fn parse_raw_git_config(raw: RawGitConfig) -> GitConfig {
-    GitConfig {
-        remote_push_after_task_delivery: raw
-            .remote_push_after_task_delivery
-            .unwrap_or(DEFAULT_REMOTE_PUSH_AFTER_TASK_APPLY),
+fn footer_field_from_id(field: FooterFieldId) -> FooterField {
+    match field {
+        FooterFieldId::Workspace => FooterField::Workspace,
+        FooterFieldId::WorkspacePath => FooterField::WorkspacePath,
+        FooterFieldId::GitBranch => FooterField::GitBranch,
+        FooterFieldId::GitStatus => FooterField::GitStatus,
+        FooterFieldId::DoctorStatus => FooterField::DoctorStatus,
+        FooterFieldId::Worktrees => FooterField::Worktrees,
+        FooterFieldId::HarnessLimits => FooterField::HarnessLimits,
+        FooterFieldId::View => FooterField::View,
+        FooterFieldId::Workflow => FooterField::Workflow,
+        FooterFieldId::TaskStatus => FooterField::TaskStatus,
+        FooterFieldId::Harness => FooterField::Harness,
+        FooterFieldId::Model => FooterField::Model,
+        FooterFieldId::Message => FooterField::Message,
     }
 }
 
-fn parse_workflow_overrides(
-    raw: BTreeMap<String, BTreeMap<String, RawWorkflowNodeOverride>>,
-) -> Result<WorkflowOverrides> {
-    let mut workflows = BTreeMap::new();
-    for (workflow_id, steps) in raw {
-        let workflow_id = workflow_id.trim();
-        if workflow_id.is_empty() {
-            bail!("workflow_overrides contains an empty workflow id");
-        }
-        let mut parsed_steps = BTreeMap::new();
-        for (step_id, raw_override) in steps {
-            let step_id = step_id.trim();
-            if step_id.is_empty() {
-                bail!("workflow_overrides.{workflow_id} contains an empty step id");
-            }
-            let harness = raw_override
-                .harness
-                .map(|harness| {
-                    HarnessKind::from_harness_id(&harness)
-                        .ok_or_else(|| anyhow!("unknown harness '{harness}'"))
-                })
-                .transpose()
-                .with_context(|| {
-                    format!("invalid workflow override for '{workflow_id}.{step_id}'")
-                })?;
-            let commands = raw_override
-                .commands
-                .map(validate_workflow_override_commands)
-                .transpose()
-                .with_context(|| {
-                    format!("invalid run_checks commands for '{workflow_id}.{step_id}'")
-                })?;
-            let automation = raw_override
-                .automation
-                .as_deref()
-                .map(parse_step_automation_mode)
-                .transpose()
-                .with_context(|| {
-                    format!("invalid automation override for '{workflow_id}.{step_id}'")
-                })?;
-            let skill = parse_workflow_skill_override(raw_override.skill)
-                .with_context(|| format!("invalid skill override for '{workflow_id}.{step_id}'"))?;
-            let node = WorkflowNodeOverride {
-                harness,
-                model: normalized_optional_value(raw_override.model.as_deref()),
-                effort: normalized_optional_value(raw_override.effort.as_deref()),
-                approval_policy: raw_override.approval_policy,
-                skill,
-                commands,
-                automation,
-                bypass: raw_override.bypass.unwrap_or(false),
-            };
-            if !node.is_empty() {
-                parsed_steps.insert(step_id.to_owned(), node);
-            }
-        }
-        if !parsed_steps.is_empty() {
-            workflows.insert(workflow_id.to_owned(), parsed_steps);
-        }
+fn interactive_harness_from_id(harness: InteractiveHarnessId) -> InteractiveHarness {
+    match harness {
+        InteractiveHarnessId::Codex => InteractiveHarness::Codex,
+        InteractiveHarnessId::Claude => InteractiveHarness::Claude,
+        InteractiveHarnessId::Antigravity => InteractiveHarness::Antigravity,
+        InteractiveHarnessId::OpenCode => InteractiveHarness::OpenCode,
     }
-    Ok(workflows)
 }
 
-fn parse_workflow_git_delivery(
-    raw: BTreeMap<String, RawTaskDeliveryOptions>,
-) -> Result<WorkflowGitDelivery> {
-    let mut workflows = BTreeMap::new();
-    for (workflow_id, delivery) in raw {
-        let workflow_id = workflow_id.trim();
-        if workflow_id.is_empty() {
-            bail!("workflow_git_delivery contains an empty workflow id");
-        }
-        workflows.insert(
-            workflow_id.to_owned(),
-            TaskDeliveryOptions::from(delivery).normalized(),
-        );
-    }
-    Ok(workflows)
-}
-
-fn deserialize_raw_skill_override<'de, D>(
-    deserializer: D,
-) -> std::result::Result<RawSkillOverride, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = serde_json::Value::deserialize(deserializer)?;
+fn color_from_value(value: ColorValue) -> Color {
     match value {
-        serde_json::Value::Null => Ok(RawSkillOverride::None),
-        serde_json::Value::String(skill) => Ok(RawSkillOverride::Skill(skill)),
-        other => Err(serde::de::Error::custom(format!(
-            "skill override must be null or string, got {other}"
-        ))),
+        ColorValue::Reset => Color::Reset,
+        ColorValue::Black => Color::Black,
+        ColorValue::Red => Color::Red,
+        ColorValue::Green => Color::Green,
+        ColorValue::Yellow => Color::Yellow,
+        ColorValue::Blue => Color::Blue,
+        ColorValue::Magenta => Color::Magenta,
+        ColorValue::Cyan => Color::Cyan,
+        ColorValue::Gray => Color::Gray,
+        ColorValue::DarkGray => Color::DarkGray,
+        ColorValue::LightRed => Color::LightRed,
+        ColorValue::LightGreen => Color::LightGreen,
+        ColorValue::LightYellow => Color::LightYellow,
+        ColorValue::LightBlue => Color::LightBlue,
+        ColorValue::LightMagenta => Color::LightMagenta,
+        ColorValue::LightCyan => Color::LightCyan,
+        ColorValue::White => Color::White,
+        ColorValue::Rgb(red, green, blue) => Color::Rgb(red, green, blue),
     }
 }
 
-fn parse_workflow_skill_override(raw: RawSkillOverride) -> Result<Option<StepSkillOverride>> {
-    match raw {
-        RawSkillOverride::Inherit => Ok(None),
-        RawSkillOverride::None => Ok(Some(StepSkillOverride::None)),
-        RawSkillOverride::Skill(skill) => {
-            let skill = skill.trim().to_owned();
-            validate_skill_name(&skill)?;
-            Ok(Some(StepSkillOverride::Skill(skill)))
-        }
+fn apply_color_override(theme: &mut ThemePalette, token: ColorToken, color: Color) {
+    match token {
+        ColorToken::Text => theme.text = color,
+        ColorToken::Muted => theme.muted = color,
+        ColorToken::Border => theme.border = color,
+        ColorToken::Separator => theme.separator = color,
+        ColorToken::Accent => theme.accent = color,
+        ColorToken::ComposerBg => theme.composer_bg = color,
+        ColorToken::ComposerHint => theme.composer_hint = color,
+        ColorToken::FooterBg => theme.footer_bg = color,
+        ColorToken::SelectionFg => theme.selection_fg = color,
+        ColorToken::SelectionBg => theme.selection_bg = color,
+        ColorToken::Success => theme.success = color,
+        ColorToken::Warning => theme.warning = color,
+        ColorToken::Error => theme.error = color,
+        ColorToken::Renamed => theme.renamed = color,
+        ColorToken::Skipped => theme.skipped = color,
+        ColorToken::DiffAddBg => theme.diff_add_bg = color,
+        ColorToken::DiffModifyBg => theme.diff_modify_bg = color,
+        ColorToken::DiffDeleteBg => theme.diff_delete_bg = color,
     }
-}
-
-fn parse_step_automation_mode(value: &str) -> Result<StepAutomationMode> {
-    match value.trim() {
-        "manual" => Ok(StepAutomationMode::Manual),
-        "auto" => Ok(StepAutomationMode::Automatic),
-        other => bail!("unknown step automation mode '{other}'"),
-    }
-}
-
-fn validate_workflow_override_commands(commands: Vec<Vec<String>>) -> Result<Vec<Vec<String>>> {
-    for command in &commands {
-        if command.is_empty() {
-            continue;
-        }
-        if command.iter().any(|part| part.trim().is_empty()) {
-            bail!("command arguments cannot be empty");
-        }
-    }
-    Ok(commands)
-}
-
-fn parse_raw_pane_config(raw: RawPaneConfig) -> Result<PaneConfig> {
-    let max_auto_open = raw.max_auto_open.unwrap_or(DEFAULT_MAX_AUTO_OPEN_PANES);
-    if !(MIN_MAX_AUTO_OPEN_PANES..=MAX_MAX_AUTO_OPEN_PANES).contains(&max_auto_open) {
-        bail!(
-            "panes.max_auto_open must be between {MIN_MAX_AUTO_OPEN_PANES} and {MAX_MAX_AUTO_OPEN_PANES}"
-        );
-    }
-    Ok(PaneConfig { max_auto_open })
-}
-
-fn parse_raw_task_config(raw: RawTaskConfig) -> Result<TaskConfig> {
-    let max_active = raw.max_active;
-    if let Some(max_active) = max_active {
-        let cpu_default = default_max_active_tasks();
-        if !(MIN_MAX_ACTIVE_TASKS..=cpu_default).contains(&max_active) {
-            bail!("tasks.max_active must be between {MIN_MAX_ACTIVE_TASKS} and {cpu_default}");
-        }
-    }
-    let dashboard_max_age_hours = raw.dashboard_max_age_hours;
-    if let Some(dashboard_max_age_hours) = dashboard_max_age_hours
-        && !(MIN_DASHBOARD_MAX_AGE_HOURS..=MAX_DASHBOARD_MAX_AGE_HOURS)
-            .contains(&dashboard_max_age_hours)
-    {
-        bail!(
-            "tasks.dashboard_max_age_hours must be between {MIN_DASHBOARD_MAX_AGE_HOURS} and {MAX_DASHBOARD_MAX_AGE_HOURS}"
-        );
-    }
-    Ok(TaskConfig {
-        max_active,
-        dashboard_max_age_hours,
-    })
-}
-
-pub(super) fn parse_raw_label_definitions(
-    raw: Vec<RawLabelDefinition>,
-) -> Result<Vec<ConfiguredLabel<Color>>> {
-    let mut definitions = Vec::new();
-    for definition in raw {
-        let name = normalize_label(&definition.name)
-            .with_context(|| format!("invalid label definition '{}'", definition.name))?;
-        if configured_label_color(&definitions, &name).is_some() {
-            continue;
-        }
-        let color = parse_config_color(&definition.color)
-            .with_context(|| format!("invalid color for label '{name}'"))?;
-        definitions.push(ConfiguredLabel { name, color });
-    }
-    Ok(definitions)
-}
-
-fn parse_raw_composer_config(raw: RawComposerConfig) -> Result<ComposerConfig> {
-    let mut targets = BTreeMap::new();
-    if let Some(raw_targets) = raw.targets {
-        for (target, config) in raw_targets {
-            let harness = InteractiveHarness::from_id(&target)
-                .ok_or_else(|| anyhow!("unknown composer target '{target}'"))?;
-            targets.insert(
-                harness,
-                parse_composer_target_config(config.model, config.effort, config.model_presets),
-            );
-        }
-    }
-    Ok(ComposerConfig {
-        mode: parse_composer_mode(raw.mode)?,
-        workflow_id: raw
-            .workflow
-            .unwrap_or_else(|| DEFAULT_COMPOSER_WORKFLOW.to_owned()),
-        interactive_harness: parse_composer_harness(raw.interactive_harness)?,
-        interactive_preset: parse_interactive_preset(raw.interactive_preset)?,
-        targets,
-        role_overrides: BTreeMap::new(),
-    })
-}
-
-fn parse_footer_fields(fields: Vec<String>) -> Result<Vec<FooterField>> {
-    fields
-        .into_iter()
-        .map(|field| {
-            FooterField::from_id(&field).ok_or_else(|| anyhow!("unknown footer field '{field}'"))
-        })
-        .collect()
 }
 
 pub(super) fn parse_config_color(value: &str) -> Result<Color> {
-    let trimmed = value.trim();
-    if let Some(hex) = trimmed.strip_prefix('#') {
-        if hex.len() != 6 || !hex.is_ascii() {
-            bail!("hex colors must use #RRGGBB");
-        }
-        let red = u8::from_str_radix(&hex[0..2], 16)?;
-        let green = u8::from_str_radix(&hex[2..4], 16)?;
-        let blue = u8::from_str_radix(&hex[4..6], 16)?;
-        return Ok(Color::Rgb(red, green, blue));
-    }
-
-    let normalized = trimmed.to_ascii_lowercase().replace([' ', '-'], "_");
-    match normalized.as_str() {
-        "reset" => Ok(Color::Reset),
-        "black" => Ok(Color::Black),
-        "red" => Ok(Color::Red),
-        "green" => Ok(Color::Green),
-        "yellow" => Ok(Color::Yellow),
-        "blue" => Ok(Color::Blue),
-        "magenta" => Ok(Color::Magenta),
-        "cyan" => Ok(Color::Cyan),
-        "gray" | "grey" => Ok(Color::Gray),
-        "dark_gray" | "dark_grey" => Ok(Color::DarkGray),
-        "light_red" => Ok(Color::LightRed),
-        "light_green" => Ok(Color::LightGreen),
-        "light_yellow" => Ok(Color::LightYellow),
-        "light_blue" => Ok(Color::LightBlue),
-        "light_magenta" => Ok(Color::LightMagenta),
-        "light_cyan" => Ok(Color::LightCyan),
-        "white" => Ok(Color::White),
-        _ => bail!("unknown color '{value}'"),
-    }
+    tui_document::ColorValue::parse(value).map(color_from_value)
 }
 
 pub(super) fn load_tui_state(base: &Utf8Path) -> (TuiState, Option<String>) {
@@ -1297,41 +1009,27 @@ pub(super) fn save_tui_state(base: &Utf8Path, state: TuiState) -> Result<()> {
 }
 
 pub(super) fn save_tui_composer_config(base: &Utf8Path, composer: &ComposerConfig) -> Result<()> {
-    update_tui_config_file(base, |object| {
-        object.insert("composer".to_owned(), composer_config_value(composer));
-    })
+    tui_document::update_composer(base, composer_config_value(composer))
 }
 
 pub(super) fn save_tui_workflow_overrides_config(
     base: &Utf8Path,
     overrides: &WorkflowOverrides,
 ) -> Result<()> {
-    update_tui_config_file(base, |object| {
-        if overrides.is_empty() {
-            object.remove("workflow_overrides");
-        } else {
-            object.insert(
-                "workflow_overrides".to_owned(),
-                workflow_overrides_config_value(overrides),
-            );
-        }
-    })
+    tui_document::update_workflow_overrides(
+        base,
+        (!overrides.is_empty()).then(|| workflow_overrides_config_value(overrides)),
+    )
 }
 
 pub(super) fn save_tui_workflow_git_delivery_config(
     base: &Utf8Path,
     delivery: &WorkflowGitDelivery,
 ) -> Result<()> {
-    update_tui_config_file(base, |object| {
-        if delivery.is_empty() {
-            object.remove("workflow_git_delivery");
-        } else {
-            object.insert(
-                "workflow_git_delivery".to_owned(),
-                workflow_git_delivery_config_value(delivery),
-            );
-        }
-    })
+    tui_document::update_workflow_git_delivery(
+        base,
+        (!delivery.is_empty()).then(|| workflow_git_delivery_config_value(delivery)),
+    )
 }
 
 pub(super) fn save_tui_onboarding_marker_config(
@@ -1339,18 +1037,7 @@ pub(super) fn save_tui_onboarding_marker_config(
     skipped: bool,
     completed_at: &str,
 ) -> Result<()> {
-    update_tui_config_file(base, |object| {
-        let onboarding_object = config_section_object(object, "onboarding");
-        onboarding_object.insert(
-            "completed_version".to_owned(),
-            serde_json::Value::Number(ONBOARDING_VERSION.into()),
-        );
-        onboarding_object.insert(
-            "completed_at".to_owned(),
-            serde_json::Value::String(completed_at.to_owned()),
-        );
-        onboarding_object.insert("skipped".to_owned(), serde_json::Value::Bool(skipped));
-    })
+    tui_document::update_onboarding_marker(base, ONBOARDING_VERSION, skipped, completed_at)
 }
 
 pub(super) fn save_tui_onboarding_apply_config(
@@ -1359,114 +1046,69 @@ pub(super) fn save_tui_onboarding_apply_config(
     overrides: &WorkflowOverrides,
     git: GitConfig,
 ) -> Result<()> {
-    update_tui_config_file(base, |object| {
-        let onboarding_object = config_section_object(object, "onboarding");
-        set_optional_config_value(
-            onboarding_object,
-            "completed_version",
-            onboarding.completed_version.map(serde_json::Value::from),
-        );
-        set_optional_config_value(
-            onboarding_object,
-            "completed_at",
-            onboarding.completed_at.map(serde_json::Value::from),
-        );
-        onboarding_object.insert(
-            "skipped".to_owned(),
-            serde_json::Value::Bool(onboarding.skipped),
-        );
-        if overrides.is_empty() {
-            object.remove("workflow_overrides");
-        } else {
-            object.insert(
-                "workflow_overrides".to_owned(),
-                workflow_overrides_config_value(overrides),
-            );
-        }
-        write_git_config_object(object, git);
-    })
+    tui_document::update_onboarding_apply(
+        base,
+        onboarding_config_value(onboarding),
+        (!overrides.is_empty()).then(|| workflow_overrides_config_value(overrides)),
+        git_config_value(git),
+    )
 }
 
 pub(super) fn save_tui_task_config(base: &Utf8Path, tasks: TaskConfig) -> Result<()> {
-    update_tui_config_file(base, |object| {
-        let tasks_object = config_section_object(object, "tasks");
-        set_optional_config_value(
-            tasks_object,
-            "max_active",
-            tasks.max_active.map(serde_json::Value::from),
-        );
-        set_optional_config_value(
-            tasks_object,
-            "dashboard_max_age_hours",
-            tasks.dashboard_max_age_hours.map(serde_json::Value::from),
-        );
-    })
+    tui_document::update_tasks(base, task_config_value(tasks))
 }
 
 pub(super) fn save_tui_git_config(base: &Utf8Path, git: GitConfig) -> Result<()> {
-    update_tui_config_file(base, |object| {
-        write_git_config_object(object, git);
-    })
+    tui_document::update_git(base, git_config_value(git))
 }
 
 pub(super) fn save_tui_label_definitions_config(
     base: &Utf8Path,
     labels: &[ConfiguredLabel<Color>],
 ) -> Result<()> {
-    update_tui_config_file(base, |object| {
-        object.insert(
-            "labels".to_owned(),
-            serde_json::Value::Array(
-                labels
-                    .iter()
-                    .map(|definition| {
-                        serde_json::json!({
-                            "name": definition.name,
-                            "color": config_color_value(definition.color),
-                        })
+    tui_document::update_labels(
+        base,
+        serde_json::Value::Array(
+            labels
+                .iter()
+                .map(|definition| {
+                    serde_json::json!({
+                        "name": definition.name,
+                        "color": config_color_value(definition.color),
                     })
-                    .collect(),
-            ),
-        );
+                })
+                .collect(),
+        ),
+    )
+}
+
+fn git_config_value(git: GitConfig) -> serde_json::Value {
+    serde_json::json!({
+        "remote_push_after_task_delivery": git.remote_push_after_task_delivery,
     })
 }
 
-fn write_git_config_object(
-    object: &mut serde_json::Map<String, serde_json::Value>,
-    git: GitConfig,
-) {
-    let git_object = config_section_object(object, "git");
-    git_object.insert(
-        "remote_push_after_task_delivery".to_owned(),
-        serde_json::Value::Bool(git.remote_push_after_task_delivery),
-    );
+fn onboarding_config_value(onboarding: OnboardingConfig) -> serde_json::Value {
+    let mut value = serde_json::Map::new();
+    if let Some(completed_version) = onboarding.completed_version {
+        value.insert("completed_version".to_owned(), completed_version.into());
+    }
+    if let Some(completed_at) = onboarding.completed_at {
+        value.insert("completed_at".to_owned(), completed_at.into());
+    }
+    value.insert("skipped".to_owned(), onboarding.skipped.into());
+    serde_json::Value::Object(value)
 }
 
-fn config_section_object<'a>(
-    object: &'a mut serde_json::Map<String, serde_json::Value>,
-    section: &str,
-) -> &'a mut serde_json::Map<String, serde_json::Value> {
-    let entry = object
-        .entry(section.to_owned())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    if !entry.is_object() {
-        *entry = serde_json::Value::Object(serde_json::Map::new());
+fn task_config_value(tasks: TaskConfig) -> serde_json::Value {
+    let mut value = serde_json::Map::new();
+    if let Some(max_active) = tasks.max_active {
+        value.insert("max_active".to_owned(), max_active.into());
     }
-    entry
-        .as_object_mut()
-        .expect("config section was normalized to an object")
-}
-
-fn set_optional_config_value(
-    object: &mut serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    value: Option<serde_json::Value>,
-) {
-    if let Some(value) = value {
-        object.insert(key.to_owned(), value);
-    } else {
-        object.remove(key);
+    if let Some(max_age) = tasks.dashboard_max_age_hours {
+        value.insert("dashboard_max_age_hours".to_owned(), max_age.into());
     }
+    serde_json::Value::Object(value)
 }
 
 pub(super) fn config_color_value(color: Color) -> String {
@@ -1493,45 +1135,12 @@ pub(super) fn config_color_value(color: Color) -> String {
     }
 }
 
-fn update_tui_config_file(
-    base: &Utf8Path,
-    update: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
-) -> Result<()> {
-    let path = ensure_tui_file_path(tui_config_path(base))?;
-    let mut root = read_tui_config_root(&path)?;
-    validate_tui_config_value(&root)?;
-    update(
-        root.as_object_mut()
-            .expect("TUI config root was normalized to an object"),
-    );
-    write_json(path, &root)
-}
-
-fn validate_tui_config_value(value: &serde_json::Value) -> Result<()> {
-    let text = serde_json::to_string(value)?;
-    validate_tui_config(&text)
-}
-
-fn read_tui_config_root(path: &Utf8Path) -> Result<serde_json::Value> {
-    let root = match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
-            .with_context(|| format!("reading existing TUI config at {path}"))?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(error) => return Err(error).with_context(|| format!("reading {path}")),
-    };
-    Ok(root)
-}
-
-fn tui_file_path(base: &Utf8Path, file_name: &str) -> Utf8PathBuf {
-    forgra_root(base).join(file_name)
-}
-
 pub fn tui_config_path(base: &Utf8Path) -> Utf8PathBuf {
-    tui_file_path(base, TUI_CONFIG_FILE)
+    tui_document::tui_config_path(base)
 }
 
 pub fn tui_state_path(base: &Utf8Path) -> Utf8PathBuf {
-    tui_file_path(base, TUI_STATE_FILE)
+    forgra_root(base).join(TUI_STATE_FILE)
 }
 
 fn ensure_tui_file_path(path: Utf8PathBuf) -> Result<Utf8PathBuf> {

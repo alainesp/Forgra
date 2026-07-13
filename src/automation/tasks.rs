@@ -3,11 +3,10 @@ use std::fs;
 
 use anyhow::{Context, Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
-use serde_json::Value;
 
 use crate::artifacts::{
-    TaskMetadata, TaskStatus, forgra_root, read_execution_task_metadata_or_quarantine, read_json,
-    task_metadata_path, tasks_root,
+    TaskMetadata, TaskStatus, read_execution_task_metadata_or_quarantine, task_metadata_path,
+    tasks_root,
 };
 use crate::launch_manifest::tui_launch_manifest_path;
 
@@ -109,15 +108,7 @@ pub(super) fn load_task_metadata(base: &Utf8Path) -> Result<Vec<TaskMetadataEntr
 }
 
 pub(super) fn read_remote_push_after_task_delivery(base: &Utf8Path) -> bool {
-    let path = forgra_root(base).join("tui.json");
-    let Ok(value) = read_json::<Value>(&path) else {
-        return false;
-    };
-    value
-        .get("git")
-        .and_then(|git| git.get("remote_push_after_task_delivery"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
+    crate::runtime_config::tui_document::read_remote_push_after_task_delivery(base)
 }
 
 fn automation_task_has_launch_manifest(entry: &TaskMetadataEntry) -> bool {

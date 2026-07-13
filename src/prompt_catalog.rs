@@ -2273,7 +2273,7 @@ fn configured_automation_definitions(owner_root: &Utf8Path) -> Vec<PromptDefinit
         .iter()
         .filter_map(|rule| {
             let id = format!("automation.{}.action", rule.id);
-            let allowed = automation_variables_for_rule(&rule.trigger);
+            let allowed = rule.trigger.supported_placeholders();
             let allowed_set = allowed.iter().map(|name| (*name).to_owned()).collect();
             parse_template(&rule.action.prompt_template, &allowed_set).ok()?;
             Some(make_definition(
@@ -2290,24 +2290,6 @@ fn configured_automation_definitions(owner_root: &Utf8Path) -> Vec<PromptDefinit
             ))
         })
         .collect()
-}
-
-fn automation_variables_for_rule(
-    trigger: &crate::automation::AutomationTriggerConfig,
-) -> &'static [&'static str] {
-    match trigger {
-        crate::automation::AutomationTriggerConfig::Schedule { .. } => &["schedule.due_at"],
-        crate::automation::AutomationTriggerConfig::TrackerIssue { .. } => &[
-            "issue.key",
-            "issue.id",
-            "issue.title",
-            "issue.body",
-            "issue.labels",
-            "issue.url",
-            "tracker.provider",
-            "tracker.connector_id",
-        ],
-    }
 }
 
 fn validate_definition_set<'a>(
@@ -3516,6 +3498,66 @@ mod tests {
         assert!(save_automation_template(&root, "automation.daily.action", "after").is_err());
         let after: Value = read_json(&path).unwrap();
         assert_eq!(after, before);
+    }
+
+    #[test]
+    fn configured_automation_definitions_use_trigger_owned_placeholders() {
+        let temp = tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        write_json(
+            forgra_root(&root).join("config.json"),
+            &json!({
+                "automation": {
+                    "rules": [
+                        {
+                            "id": "daily",
+                            "trigger": { "type": "schedule", "daily_at": "03:30" },
+                            "action": {
+                                "workflow_id": "ask",
+                                "prompt_template": "At {{schedule.due_at}}"
+                            }
+                        },
+                        {
+                            "id": "issues",
+                            "trigger": {
+                                "type": "tracker_issue",
+                                "connector_id": "github"
+                            },
+                            "action": {
+                                "workflow_id": "ask",
+                                "prompt_template": "Handle {{issue.key}} from {{tracker.provider}}"
+                            }
+                        }
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+
+        let config = load_forgra_config(&root).0;
+        let definitions = configured_automation_definitions(&root);
+        assert_eq!(definitions.len(), config.automation.rules.len());
+        for rule in &config.automation.rules {
+            let definition = definitions
+                .iter()
+                .find(|definition| definition.id == format!("automation.{}.action", rule.id))
+                .unwrap();
+            let expected = rule
+                .trigger
+                .supported_placeholders()
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<BTreeSet<_>>();
+            assert_eq!(definition.supported_variable_names(), expected);
+            assert_eq!(
+                definition
+                    .recommended_variables
+                    .iter()
+                    .cloned()
+                    .collect::<BTreeSet<_>>(),
+                expected
+            );
+        }
     }
 
     #[test]

@@ -34,7 +34,8 @@ use crate::connectors::{
     tracker_pr_body_with_github_closing_issue,
 };
 use crate::git::{
-    GitCommandOutput, GitRepo, GitStatusEntry, run_git_at, run_git_checked_at, run_git_raw_at,
+    GitCommandOutput, GitRepo, GitStatusEntry, existing_task_process_cwd,
+    mirrored_task_process_cwd, run_git_at, run_git_checked_at, run_git_raw_at,
 };
 use crate::github::{
     GitHubPrMode, GitHubRepo, GitHubTaskSource, SharedGitHubApi, UpsertGitHubPullRequest,
@@ -52,13 +53,11 @@ use crate::harness_config::{
 use crate::log_redaction::{redact_command_args, redact_secrets};
 use crate::project_environment::{ProjectCommandEnvironment, resolve_project_environment};
 use crate::prompt_catalog::{PromptCatalog, PromptSnapshot, PromptValues};
+use crate::task_checks::prepare_queue_check_rework;
 use crate::task_delivery::{
     DeliveryChannel, TaskDeliveryState, classify_task_delivery_for_metadata,
     delivery_queue_item_matches, delivery_queue_status_is_historical, final_patch_is_real,
     task_delivery_status_ready,
-};
-use crate::task_runner::{
-    existing_task_process_cwd, mirrored_task_process_cwd, prepare_queue_check_rework,
 };
 use crate::workflows::types::{
     CheckCommandResult, CommitMessage, ConflictBlockerKind, ConflictResolutionResult,

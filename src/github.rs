@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::env;
+#[cfg(test)]
 use std::fs;
 use std::sync::Arc;
 
@@ -14,6 +15,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+#[cfg(test)]
 use crate::artifacts::forgra_root;
 use crate::bounded_http::{self, HttpRetryPolicy};
 use crate::connectors::{
@@ -35,7 +37,8 @@ pub const GITHUB_API_VERSION: &str = "2026-03-10";
 const GITHUB_ACCEPT: &str = "application/vnd.github+json";
 const DEFAULT_SYNC_INTERVAL_MINUTES: u64 = 15;
 const DEFAULT_WORKFLOW_ID: &str = "plan_implement_review";
-const TUI_CONFIG_FILE: &str = "tui.json";
+#[cfg(test)]
+use crate::runtime_config::tui_document::TUI_CONFIG_FILE;
 const GITHUB_ISSUE_PAGE_SIZE: usize = 100;
 const GITHUB_ISSUE_MAX_PAGES: usize = 20;
 const GITHUB_ISSUE_MAX_ITEMS: usize = GITHUB_ISSUE_PAGE_SIZE * GITHUB_ISSUE_MAX_PAGES;
@@ -479,17 +482,6 @@ fn github_link_value_has_next_page(value: &str) -> bool {
     })
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct RawTuiConfig {
-    #[serde(default)]
-    tasks: Option<RawTaskConfig>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct RawTaskConfig {
-    max_active: Option<usize>,
-}
-
 pub fn load_github_settings(base: &Utf8Path) -> Result<GitHubSettings> {
     Ok(load_github_connector_settings(base)?.settings)
 }
@@ -718,16 +710,7 @@ fn normalize_github_label_list(labels: Vec<String>) -> Result<Vec<String>> {
 }
 
 pub fn read_tui_max_active_tasks(base: &Utf8Path) -> Result<Option<usize>> {
-    let path = forgra_root(base).join(TUI_CONFIG_FILE);
-    match fs::read_to_string(&path) {
-        Ok(text) => {
-            let raw: RawTuiConfig =
-                serde_json::from_str(&text).with_context(|| format!("parsing {path}"))?;
-            Ok(raw.tasks.and_then(|tasks| tasks.max_active))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("reading {path}")),
-    }
+    crate::runtime_config::tui_document::read_tui_max_active_tasks(base)
 }
 
 pub fn github_token_from_env() -> Option<String> {

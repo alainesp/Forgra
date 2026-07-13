@@ -29,9 +29,9 @@ use crate::artifacts::{
     TaskStatus, TaskSubtaskRef, TaskSubtasks, TranscriptEvent, TranscriptStreamCapture,
     TranscriptStreamKind, decode_transcript_events_lossy, forgra_root, insert_patch_output_fields,
     normalize_existing_dir, read_execution_task_metadata_or_quarantine, read_json,
-    task_metadata_path, tasks_root, transcript_source_has_semantic_markers,
-    transcript_stderr_for_harness_response, transcript_stdout_for_harness_response, utf8_path_buf,
-    validate_json,
+    reset_rework_descendants, task_metadata_path, tasks_root,
+    transcript_source_has_semantic_markers, transcript_stderr_for_harness_response,
+    transcript_stdout_for_harness_response, utf8_path_buf, validate_json,
 };
 
 use crate::bounded_process::{
@@ -42,7 +42,9 @@ use crate::codex_trust::{CodexTrustEvaluation, gate_repo_codex_config};
 use crate::conflict_resolution_prompt::{
     ConflictResolutionPromptInput, conflict_resolution_prompt_values, task_conflict_context,
 };
-use crate::git::{GitRepo, UntrackedPathCaptureBudgetExceeded};
+use crate::git::{
+    GitRepo, UntrackedPathCaptureBudgetExceeded, ensure_task_process_cwd, mirrored_task_process_cwd,
+};
 use crate::harness_adapters::{
     CodexJsonlDisplayFormatter, HarnessAdapterMap, HarnessExecution, HarnessExecutionControl,
     HarnessExecutionOutput, HarnessExecutionTerminal, HarnessExecutionWorkspace, HarnessLiveAnswer,
@@ -54,9 +56,7 @@ use crate::harness_config::{
     ForgraConfig, HarnessProfile, WorktreeConfig, effective_profile_from_base,
     effective_profile_with_effort, load_validated_forgra_config, profile_for_role,
 };
-use crate::launch_manifest::{
-    TUI_LAUNCH_MANIFEST, resume_tui_launch_manifest, write_tui_launch_manifest,
-};
+use crate::launch_manifest::TUI_LAUNCH_MANIFEST;
 use crate::line_diff::line_diff_stats;
 use crate::log_redaction::{redact_command_args, redact_secrets};
 use crate::path_containment::ContainmentRoots;
@@ -73,6 +73,9 @@ use crate::rate_limits::{
 };
 use crate::registry::WorkflowRegistry;
 use crate::skills::{PinnedSkillSource, SkillRegistry, validate_skill_name};
+use crate::task_checks::{
+    TaskCheckReworkOutcome, TaskCheckReworkRequest, prepare_task_check_rework,
+};
 use crate::task_dependencies::{
     DEPENDENCY_POLL_INTERVAL, evaluate_task_dependencies, validate_task_dependencies,
 };
@@ -238,12 +241,6 @@ fn effective_prepared_graph(
     _options: &TaskOptions,
 ) -> Result<WorkflowGraph> {
     Ok(graph)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct QueueCheckRework {
-    pub check_step: String,
-    pub implement_step: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2233,15 +2230,22 @@ impl TaskRunner {
         persist_runtime_options_snapshot(&store, &mut metadata, &run_options)?;
         let recover_original_patch_step =
             explicit_git_retry_original_patch_step(&store, &metadata, &graph, step_id);
-        let effective_retry_step =
-            match prepare_retry_step_checks_rework(&store, &mut metadata, &graph, step_id)? {
-                Some(retry_step) => retry_step,
-                None => {
-                    let step = metadata.step_mut(step_id)?;
-                    step.reset_for_retry();
-                    step_id.to_owned()
-                }
-            };
+        let effective_retry_step = match prepare_task_check_rework(
+            &store,
+            &mut metadata,
+            &graph,
+            TaskCheckReworkRequest::ExplicitRetry {
+                requested_step: step_id,
+            },
+        )? {
+            TaskCheckReworkOutcome::Applied(rework) => rework.implement_step,
+            TaskCheckReworkOutcome::NotApplicable => {
+                let step = metadata.step_mut(step_id)?;
+                step.reset_for_retry();
+                step_id.to_owned()
+            }
+            outcome => bail!("unexpected explicit check-rework outcome: {outcome:?}"),
+        };
         let metadata_target = metadata.target.clone();
         if reconcile_pinned_skill_sources(
             &metadata_target,
@@ -5059,7 +5063,7 @@ fn handle_completed_step(
                         &feedback,
                         true,
                     )?;
-                    reset_rework_steps(store, metadata, graph, &implement_step)?;
+                    reset_rework_descendants(store, metadata, graph, &implement_step)?;
                     *automatic_review_reworks += 1;
                     Ok(StepDisposition::ReworkFrom(implement_step))
                 }
@@ -5665,31 +5669,6 @@ fn review_rework_implement_step(graph: &WorkflowGraph, review_step: &Step) -> Re
         })
 }
 
-fn check_rework_implement_step(graph: &WorkflowGraph, check_step: &Step) -> Result<String> {
-    let mut mutating = graph.mutating_ancestor_step_ids(&check_step.id)?;
-    if mutating.len() == 1 {
-        return Ok(mutating.remove(0));
-    }
-    bail!(
-        "run_checks step '{}' must have exactly one mutating ancestor to request implementation rework; found {}",
-        check_step.id,
-        mutating.len()
-    )
-}
-
-fn checks_rework_feedback(checks: &Value) -> Result<String> {
-    let summary = checks
-        .get("summary")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|summary| !summary.is_empty())
-        .unwrap_or("Workflow checks failed.");
-    let checks = serde_json::to_string_pretty(checks)?;
-    Ok(format!(
-        "{summary}\n\nComplete failed checks artifact:\n{checks}"
-    ))
-}
-
 fn handle_failed_checks_step(
     step: &Step,
     graph: &WorkflowGraph,
@@ -5697,9 +5676,31 @@ fn handle_failed_checks_step(
     metadata: &mut TaskMetadata,
     automatic: bool,
 ) -> Result<StepDisposition> {
-    let implement_step = match check_rework_implement_step(graph, step) {
-        Ok(implement_step) => implement_step,
-        Err(_) => {
+    let request = if automatic {
+        TaskCheckReworkRequest::AutomaticFailure {
+            check_step: &step.id,
+        }
+    } else {
+        TaskCheckReworkRequest::CheckpointClassification {
+            check_step: &step.id,
+        }
+    };
+    match prepare_task_check_rework(store, metadata, graph, request)? {
+        TaskCheckReworkOutcome::Applied(rework) => {
+            Ok(StepDisposition::ReworkFrom(rework.implement_step))
+        }
+        TaskCheckReworkOutcome::Applicable(_)
+        | TaskCheckReworkOutcome::AutomaticBudgetExhausted(_) => {
+            reset_descendant_steps_after_checkpoint(store, metadata, graph, &step.id)?;
+            queue_checkpoint(
+                store,
+                metadata,
+                step,
+                "Workflow checks failed. Continue to accept the failed checks artifact, retry/rework, or stop the task.",
+                checkpoint_presentation(step),
+            )
+        }
+        TaskCheckReworkOutcome::NotApplicable => {
             if automatic {
                 let prior_automatic_retries = store
                     .failure_retries_for_step(&step.id)?
@@ -5717,40 +5718,15 @@ fn handle_failed_checks_step(
                 }
             }
             reset_descendant_steps_after_checkpoint(store, metadata, graph, &step.id)?;
-            return queue_checkpoint(
+            queue_checkpoint(
                 store,
                 metadata,
                 step,
                 "Workflow checks failed. Continue to accept the failed checks artifact, retry checks, or stop the task.",
                 checkpoint_presentation(step),
-            );
+            )
         }
-    };
-    if automatic && automatic_check_rework_budget_available(store, &step.id)? {
-        let checks = store.read_artifact(&step.id)?;
-        let feedback = checks_rework_feedback(&checks)?;
-        store.append_check_rework(&step.id, &implement_step, &feedback, true)?;
-        reset_rework_steps(store, metadata, graph, &implement_step)?;
-        return Ok(StepDisposition::ReworkFrom(implement_step));
     }
-    reset_descendant_steps_after_checkpoint(store, metadata, graph, &step.id)?;
-    queue_checkpoint(
-        store,
-        metadata,
-        step,
-        "Workflow checks failed. Continue to accept the failed checks artifact, retry/rework, or stop the task.",
-        checkpoint_presentation(step),
-    )
-}
-
-fn automatic_check_rework_budget_available(
-    store: &ArtifactStore,
-    check_step: &str,
-) -> Result<bool> {
-    Ok(store
-        .check_reworks_for_step(check_step)?
-        .into_iter()
-        .all(|rework| !rework.automatic))
 }
 
 fn handle_post_conflict_failed_checks(
@@ -5773,7 +5749,17 @@ fn handle_post_conflict_failed_checks(
         &HarnessOutput::Json(checks_value),
     )?;
 
-    if check_rework_implement_step(graph, check_step).is_err() {
+    if matches!(
+        prepare_task_check_rework(
+            store,
+            metadata,
+            graph,
+            TaskCheckReworkRequest::CheckpointClassification {
+                check_step: &check_step.id,
+            },
+        )?,
+        TaskCheckReworkOutcome::NotApplicable
+    ) {
         reset_descendant_steps_after_checkpoint(store, metadata, graph, &check_step.id)?;
         return queue_checkpoint(
             store,
@@ -5796,80 +5782,6 @@ fn handle_post_conflict_failed_checks(
         ),
         disposition => Ok(disposition),
     }
-}
-
-pub(crate) fn prepare_queue_check_rework(
-    store: &ArtifactStore,
-    metadata: &mut TaskMetadata,
-    checks: &RunChecksResult,
-) -> Result<QueueCheckRework> {
-    if !matches!(metadata.kind, TaskKind::Workflow) {
-        bail!("queue-check rework is only supported for workflow tasks");
-    }
-    let graph = metadata
-        .graph
-        .clone()
-        .ok_or_else(|| anyhow!("workflow task metadata is missing its graph"))?;
-    let check_step = queue_rework_check_step(&graph)?;
-    let implement_step = check_rework_implement_step(&graph, check_step)?;
-    let checks_value = serde_json::to_value(checks)?;
-    let feedback = checks_rework_feedback(&checks_value)?;
-    store.append_check_rework_from_value(
-        &check_step.id,
-        &implement_step,
-        &feedback,
-        false,
-        checks_value,
-    )?;
-    reset_rework_steps(store, metadata, &graph, &implement_step)?;
-    let manifest = resume_tui_launch_manifest(store.root(), restore_task_options(metadata))?;
-    write_tui_launch_manifest(store.root(), &manifest)?;
-    store.set_task_status(metadata, TaskStatus::Queued)?;
-    Ok(QueueCheckRework {
-        check_step: check_step.id.clone(),
-        implement_step,
-    })
-}
-
-fn queue_rework_check_step(graph: &WorkflowGraph) -> Result<&Step> {
-    if let Some(final_step) = graph.final_step()
-        && let StepKind::Tool {
-            tool: ToolSpec::Git { checks_step, .. },
-        } = &final_step.kind
-    {
-        return graph
-            .step(checks_step)
-            .ok_or_else(|| anyhow!("git checks_step '{checks_step}' is missing"));
-    }
-
-    if let Some(checks_step) = graph.steps().iter().find_map(|step| {
-        if let StepKind::Tool {
-            tool: ToolSpec::Git { checks_step, .. },
-        } = &step.kind
-        {
-            graph.step(checks_step)
-        } else {
-            None
-        }
-    }) {
-        return Ok(checks_step);
-    }
-
-    let mut run_checks_steps = graph.steps().iter().filter(|step| {
-        matches!(
-            step.kind,
-            StepKind::Tool {
-                tool: ToolSpec::RunChecks { .. }
-            }
-        )
-    });
-    let Some(check_step) = run_checks_steps.next() else {
-        bail!("workflow graph has no run-checks step for queue-check rework");
-    };
-    if run_checks_steps.next().is_some() {
-        bail!("workflow graph has multiple run-checks steps and no git checks_step");
-    }
-    Ok(check_step)
 }
 
 pub(crate) fn prepare_blocked_resume_rework(
@@ -6045,92 +5957,6 @@ fn git_step_has_conflict_recovery_evidence(step: &StepTaskMetadata) -> bool {
             artifact.path.ends_with("conflict_resolution_output.json")
                 || artifact.path.ends_with("conflict_resolution_prompt.md")
         })
-}
-
-fn prepare_retry_step_checks_rework(
-    store: &ArtifactStore,
-    metadata: &mut TaskMetadata,
-    graph: &WorkflowGraph,
-    requested_step: &str,
-) -> Result<Option<String>> {
-    if metadata.status != TaskStatus::Blocked {
-        return Ok(None);
-    }
-    let Some((check_step, implement_step, checks)) = graph.steps().iter().find_map(|step| {
-        if !matches!(
-            step.kind,
-            StepKind::Tool {
-                tool: ToolSpec::RunChecks { .. }
-            }
-        ) {
-            return None;
-        }
-        let step_meta = metadata.step(&step.id)?;
-        if step_meta.status != StepStatus::Blocked {
-            return None;
-        }
-        let checks_value = store.read_artifact(&step.id).ok()?;
-        let checks: RunChecksResult = serde_json::from_value(checks_value.clone()).ok()?;
-        if checks.passed {
-            return None;
-        }
-        check_rework_implement_step(graph, step)
-            .ok()
-            .map(|implement_step| (step.id.clone(), implement_step, checks_value))
-    }) else {
-        return Ok(None);
-    };
-    if requested_step != check_step && requested_step != implement_step {
-        return Ok(None);
-    }
-    let feedback = checks_rework_feedback(&checks)?;
-    store.append_check_rework(&check_step, &implement_step, &feedback, false)?;
-    reset_rework_steps(store, metadata, graph, &implement_step)?;
-    Ok(Some(implement_step))
-}
-
-fn failed_checks_checkpoint_implement_step(
-    store: &ArtifactStore,
-    graph: &WorkflowGraph,
-    step: &Step,
-) -> Result<Option<String>> {
-    if !matches!(
-        step.kind,
-        StepKind::Tool {
-            tool: ToolSpec::RunChecks { .. }
-        }
-    ) {
-        return Ok(None);
-    }
-    let Ok(checks_value) = store.read_artifact(&step.id) else {
-        return Ok(None);
-    };
-    let Ok(checks) = serde_json::from_value::<RunChecksResult>(checks_value) else {
-        return Ok(None);
-    };
-    if checks.passed {
-        return Ok(None);
-    }
-    match check_rework_implement_step(graph, step) {
-        Ok(implement_step) => Ok(Some(implement_step)),
-        Err(_) => Ok(None),
-    }
-}
-
-fn reset_rework_steps(
-    store: &ArtifactStore,
-    metadata: &mut TaskMetadata,
-    graph: &WorkflowGraph,
-    implement_step: &str,
-) -> Result<()> {
-    let reset_ids = graph.descendant_step_ids_inclusive(implement_step)?;
-    for step_id in reset_ids {
-        metadata.update_step(&step_id, |step_meta| {
-            step_meta.reset_for_retry();
-        })?;
-        store.remove_question(&step_id)?;
-    }
-    store.write_runtime_metadata_preserving_user_fields(metadata)
 }
 
 fn reset_descendant_steps_after_checkpoint(
@@ -8477,19 +8303,21 @@ pub fn reject_plan_approval(
                 feedback.to_owned()
             };
             store.append_review_rework(&step.id, &implement_step, &feedback)?;
-            reset_rework_steps(&store, &mut metadata, &graph, &implement_step)?;
+            reset_rework_descendants(&store, &mut metadata, &graph, &implement_step)?;
         }
-        WaitingCheckpointStep::Checks {
-            step,
-            implement_step,
-        } => {
-            let checks = store.read_artifact(&step.id)?;
-            let mut check_feedback = checks_rework_feedback(&checks)?;
-            if !feedback.is_empty() {
-                check_feedback = format!("{feedback}\n\n{check_feedback}");
+        WaitingCheckpointStep::Checks { step, .. } => {
+            let outcome = prepare_task_check_rework(
+                &store,
+                &mut metadata,
+                &graph,
+                TaskCheckReworkRequest::ManualCheckpointRejection {
+                    check_step: &step.id,
+                    feedback,
+                },
+            )?;
+            if !matches!(outcome, TaskCheckReworkOutcome::Applied(_)) {
+                bail!("step '{}' is no longer eligible for check rework", step.id);
             }
-            store.append_check_rework(&step.id, &implement_step, &check_feedback, false)?;
-            reset_rework_steps(&store, &mut metadata, &graph, &implement_step)?;
         }
         WaitingCheckpointStep::Failure { step } => {
             let error = metadata
@@ -8631,7 +8459,7 @@ fn load_waiting_approval_step(
     WaitingCheckpointStep,
     ApprovalStepState,
 )> {
-    let (store, metadata, graph, step, state) = load_approval_step(base, task_id, step_id)?;
+    let (store, mut metadata, graph, step, state) = load_approval_step(base, task_id, step_id)?;
     if state == ApprovalStepState::Blocked {
         let approval = blocked_checkpoint_step(&store, &metadata, &graph, &step)?
             .or_else(|| {
@@ -8718,8 +8546,14 @@ fn load_waiting_approval_step(
                 state,
             ))
         }
-        None if let Some(implement_step) =
-            failed_checks_checkpoint_implement_step(&store, &graph, &step)? =>
+        None if let TaskCheckReworkOutcome::Applicable(rework) = prepare_task_check_rework(
+            &store,
+            &mut metadata,
+            &graph,
+            TaskCheckReworkRequest::CheckpointClassification {
+                check_step: &step.id,
+            },
+        )? =>
         {
             Ok((
                 store,
@@ -8727,7 +8561,7 @@ fn load_waiting_approval_step(
                 graph,
                 WaitingCheckpointStep::Checks {
                     step,
-                    implement_step,
+                    implement_step: rework.implement_step,
                 },
                 state,
             ))
@@ -8806,10 +8640,18 @@ fn blocked_checkpoint_step(
         }
         None => {}
     }
-    if let Some(implement_step) = failed_checks_checkpoint_implement_step(store, graph, step)? {
+    let mut classification_metadata = metadata.clone();
+    if let TaskCheckReworkOutcome::Applicable(rework) = prepare_task_check_rework(
+        store,
+        &mut classification_metadata,
+        graph,
+        TaskCheckReworkRequest::CheckpointClassification {
+            check_step: &step.id,
+        },
+    )? {
         return Ok(Some(WaitingCheckpointStep::Checks {
             step: step.clone(),
-            implement_step,
+            implement_step: rework.implement_step,
         }));
     }
     if step_meta.error.as_deref() == Some("checkpoint blocked the workflow") {
@@ -9175,47 +9017,6 @@ fn run_worktree(
     } else {
         repo.create_worktree(metadata.id, TASK_WORKTREE_STEP_ID)
     }
-}
-
-pub(crate) fn mirrored_task_process_cwd(
-    repo_root: &Utf8Path,
-    worktree_root: &Utf8Path,
-    target: &Utf8Path,
-) -> Result<Utf8PathBuf> {
-    let relative = task_target_relative_path(repo_root, target)?;
-    let cwd = worktree_root.join(&relative);
-    ensure_task_process_cwd(&cwd)?;
-    Ok(cwd)
-}
-
-fn ensure_task_process_cwd(cwd: &Utf8Path) -> Result<()> {
-    if cwd.exists() {
-        if !cwd.is_dir() {
-            bail!("mirrored task cwd is not a directory: {cwd}");
-        }
-    } else {
-        fs::create_dir_all(cwd).with_context(|| format!("creating mirrored task cwd {cwd}"))?;
-    }
-    Ok(())
-}
-
-pub(crate) fn existing_task_process_cwd(
-    repo_root: &Utf8Path,
-    target: &Utf8Path,
-) -> Result<Utf8PathBuf> {
-    let relative = task_target_relative_path(repo_root, target)?;
-    let cwd = repo_root.join(&relative);
-    if !cwd.is_dir() {
-        bail!("task launch cwd no longer exists in target checkout: {cwd}");
-    }
-    Ok(cwd)
-}
-
-fn task_target_relative_path(repo_root: &Utf8Path, target: &Utf8Path) -> Result<Utf8PathBuf> {
-    let relative = target.strip_prefix(repo_root).with_context(|| {
-        format!("task target '{target}' is not inside repository root '{repo_root}'")
-    })?;
-    Ok(relative.to_path_buf())
 }
 
 fn single_retained_worktree(metadata: &TaskMetadata) -> Option<Utf8PathBuf> {
@@ -22505,24 +22306,24 @@ exit 1
         let (_temp, target) = temp_utf8_dir();
         let mut metadata =
             TaskMetadata::new("check_budget", target.clone(), None, TaskKind::Workflow, 1);
-        metadata.graph = Some(
-            WorkflowGraph::new(vec![
-                mutating_step::<ImplementationResult>(
-                    "implement",
-                    HarnessKind::FakeCodex,
-                    Vec::new(),
-                )
+        let graph = WorkflowGraph::new(vec![
+            mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, Vec::new())
                 .unwrap(),
-                Step::tool::<RunChecksResult>(
-                    "checks",
-                    ToolSpec::RunChecks { commands: vec![] },
-                    vec!["implement".into()],
-                    StepMode::ReadOnly,
-                )
-                .unwrap(),
-            ])
+            Step::tool::<RunChecksResult>(
+                "checks",
+                ToolSpec::RunChecks { commands: vec![] },
+                vec!["implement".into()],
+                StepMode::ReadOnly,
+            )
             .unwrap(),
-        );
+        ])
+        .unwrap();
+        metadata.steps = graph
+            .steps()
+            .iter()
+            .map(StepTaskMetadata::pending)
+            .collect();
+        metadata.graph = Some(graph.clone());
         let store = ArtifactStore::create(&target, &metadata).unwrap();
         store
             .write_artifact(
@@ -22542,15 +22343,33 @@ exit 1
             )
             .unwrap();
 
-        assert!(automatic_check_rework_budget_available(&store, "checks").unwrap());
         store
             .append_check_rework("checks", "implement", "manual", false)
             .unwrap();
-        assert!(automatic_check_rework_budget_available(&store, "checks").unwrap());
-        store
-            .append_check_rework("checks", "implement", "automatic", true)
-            .unwrap();
-        assert!(!automatic_check_rework_budget_available(&store, "checks").unwrap());
+        assert!(matches!(
+            prepare_task_check_rework(
+                &store,
+                &mut metadata,
+                &graph,
+                TaskCheckReworkRequest::AutomaticFailure {
+                    check_step: "checks",
+                },
+            )
+            .unwrap(),
+            TaskCheckReworkOutcome::Applied(_)
+        ));
+        assert!(matches!(
+            prepare_task_check_rework(
+                &store,
+                &mut metadata,
+                &graph,
+                TaskCheckReworkRequest::AutomaticFailure {
+                    check_step: "checks",
+                },
+            )
+            .unwrap(),
+            TaskCheckReworkOutcome::AutomaticBudgetExhausted(_)
+        ));
     }
 
     #[tokio::test]
@@ -22805,6 +22624,11 @@ exit 1
         let graph = WorkflowGraph::new(vec![implement.clone(), checks]).unwrap();
         let mut metadata =
             TaskMetadata::new("checks_prompt", target.clone(), None, TaskKind::Workflow, 1);
+        metadata.steps = graph
+            .steps()
+            .iter()
+            .map(StepTaskMetadata::pending)
+            .collect();
         metadata.graph = Some(graph.clone());
         let store = ArtifactStore::create(&target, &metadata).unwrap();
         let failed_checks = json!({
@@ -22818,11 +22642,22 @@ exit 1
                 "stderr": "persistent failed stderr"
             }]
         });
-        let feedback = checks_rework_feedback(&failed_checks).unwrap();
-        assert!(feedback.contains("Complete failed checks artifact"));
         store
-            .append_check_rework_from_value("checks", "implement", &feedback, false, failed_checks)
+            .write_artifact("checks", &failed_checks, &json!({"type": "object"}))
             .unwrap();
+        assert!(matches!(
+            prepare_task_check_rework(
+                &store,
+                &mut metadata,
+                &graph,
+                TaskCheckReworkRequest::ManualCheckpointRejection {
+                    check_step: "checks",
+                    feedback: "",
+                },
+            )
+            .unwrap(),
+            TaskCheckReworkOutcome::Applied(_)
+        ));
 
         let prompt = render_prompt(&implement, &graph, &store).unwrap();
         assert!(prompt.contains("Checks rework request"));

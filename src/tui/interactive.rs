@@ -17,29 +17,24 @@ pub(super) enum InteractiveHarness {
 struct InteractiveHarnessInfo {
     harness: InteractiveHarness,
     kind: HarnessKind,
-    aliases: &'static [&'static str],
 }
 
 const INTERACTIVE_AGENT_INFOS: &[InteractiveHarnessInfo] = &[
     InteractiveHarnessInfo {
         harness: InteractiveHarness::Codex,
         kind: HarnessKind::Codex,
-        aliases: &[],
     },
     InteractiveHarnessInfo {
         harness: InteractiveHarness::Claude,
         kind: HarnessKind::Claude,
-        aliases: &[],
     },
     InteractiveHarnessInfo {
         harness: InteractiveHarness::Antigravity,
         kind: HarnessKind::Antigravity,
-        aliases: &["agy"],
     },
     InteractiveHarnessInfo {
         harness: InteractiveHarness::OpenCode,
         kind: HarnessKind::OpenCode,
-        aliases: &[],
     },
 ];
 
@@ -48,10 +43,15 @@ impl InteractiveHarness {
         INTERACTIVE_AGENT_INFOS.iter().map(|info| info.harness)
     }
 
+    #[cfg(test)]
     pub(super) fn from_id(id: &str) -> Option<Self> {
-        INTERACTIVE_AGENT_INFOS.iter().find_map(|info| {
-            (info.kind.harness_id() == id || info.aliases.contains(&id)).then_some(info.harness)
-        })
+        match id {
+            "codex" => Some(Self::Codex),
+            "claude" => Some(Self::Claude),
+            "antigravity" | "agy" => Some(Self::Antigravity),
+            "opencode" => Some(Self::OpenCode),
+            _ => None,
+        }
     }
 
     pub(super) fn id(self) -> &'static str {
@@ -116,6 +116,7 @@ impl InteractivePreset {
         INTERACTIVE_PRESET_INFOS.iter().map(|info| info.preset)
     }
 
+    #[cfg(test)]
     pub(super) fn from_id(id: &str) -> Option<Self> {
         INTERACTIVE_PRESET_INFOS
             .iter()

@@ -16950,49 +16950,54 @@ exit 1
             "temporary harness failure\n{}\ntruncated-away-marker",
             "x".repeat(1500)
         );
-        let adapter =
-            Arc::new(ScriptedHarnessAdapter::with_actions([(
-                "implement".into(),
-                vec![
-                    scripted_action({
-                        let long_error = long_error.clone();
-                        move |request| {
-                            assert_eq!(request.execution.control.attempt, 1);
-                            assert!(!request.prompt.contains("Implementation retry context"));
-                            Err(anyhow!(long_error.clone()))
-                        }
-                    }),
-                    scripted_action(|request| {
-                        assert_eq!(request.execution.control.attempt, 2);
-                        assert!(request.prompt.contains("Implementation retry context"));
-                        assert!(request.prompt.contains(
-                            "existing implementation worktree, not a fresh implementation"
-                        ));
-                        assert!(request.prompt.contains("Inspect the current diff first"));
-                        assert!(request.prompt.contains("preserve useful prior edits"));
-                        assert!(request.prompt.contains("fix only what is wrong"));
-                        assert!(request.prompt.contains("Keep the approved plan fixed"));
-                        assert!(request.prompt.contains("git status --short"));
-                        assert!(request.prompt.contains("Previous failure/error note"));
-                        assert!(request.prompt.contains("temporary harness failure"));
-                        assert!(request.prompt.contains("... <truncated>"));
-                        assert!(!request.prompt.contains("truncated-away-marker"));
-                        assert!(request.prompt.contains("`file_line_stats`"));
-                        assert!(
-                            request
-                                .prompt
-                                .contains("`patch_artifact` null placeholders")
-                        );
-                        assert!(!request.prompt.contains("ImplementationResult V2"));
-                        fs::write(request.cwd.join("README.md"), "process retry fix\n")?;
-                        scripted_json_response(json!({
-                            "changed_files": [],
-                            "summary": "implementation complete",
-                            "validation_summary": "not run"
-                        }))
-                    }),
-                ],
-            )]));
+        let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([(
+            "implement".into(),
+            vec![
+                scripted_action({
+                    let long_error = long_error.clone();
+                    move |request| {
+                        assert_eq!(request.execution.control.attempt, 1);
+                        assert!(!request.prompt.contains("Implementation retry context"));
+                        Err(anyhow!(long_error.clone()))
+                    }
+                }),
+                scripted_action(|request| {
+                    assert_eq!(request.execution.control.attempt, 2);
+                    assert!(request.prompt.contains("Implementation retry context"));
+                    assert!(
+                        request
+                            .prompt
+                            .contains("without restarting the accepted plan")
+                    );
+                    assert!(
+                        request
+                            .prompt
+                            .contains("Inspect git status --short and git diff")
+                    );
+                    assert!(
+                        request
+                            .prompt
+                            .contains("preserve useful and unrelated edits")
+                    );
+                    assert!(request.prompt.contains("Fix only the failure"));
+                    assert!(request.prompt.contains("keep the plan fixed"));
+                    assert!(request.prompt.contains("git status --short"));
+                    assert!(request.prompt.contains("Previous failure/error note"));
+                    assert!(request.prompt.contains("temporary harness failure"));
+                    assert!(request.prompt.contains("... <truncated>"));
+                    assert!(!request.prompt.contains("truncated-away-marker"));
+                    assert!(request.prompt.contains("`file_line_stats`"));
+                    assert!(request.prompt.contains("`patch_artifact` stay null"));
+                    assert!(!request.prompt.contains("ImplementationResult V2"));
+                    fs::write(request.cwd.join("README.md"), "process retry fix\n")?;
+                    scripted_json_response(json!({
+                        "changed_files": [],
+                        "summary": "implementation complete",
+                        "validation_summary": "not run"
+                    }))
+                }),
+            ],
+        )]));
         let runner = scripted_runner(Box::new(SingleStepWorkflow { step: implement }), adapter);
 
         let outcome = runner
@@ -17709,7 +17714,7 @@ exit 1
         let prompt = fs::read_to_string(store.prompt_path("implement")).unwrap();
         assert!(!prompt.contains("without producing any worktree changes"));
         assert!(!prompt.contains("returned valid JSON"));
-        assert!(!prompt.contains("Apply real edits in the current git worktree"));
+        assert!(!prompt.contains("Apply real edits in the current worktree"));
         assert!(prompt.contains("git status --short"));
         assert!(!prompt.contains("not valid for the required JSON schema"));
     }
@@ -17728,7 +17733,7 @@ exit 1
                     assert!(
                         !request
                             .prompt
-                            .contains("Apply real edits in the current git worktree")
+                            .contains("Apply real edits in the current worktree")
                     );
                     scripted_json_response(json!({
                         "changed_files": [],
@@ -17737,12 +17742,12 @@ exit 1
                     }))
                 }),
                 scripted_action(|request| {
-                    assert!(request.prompt.contains("returned valid JSON"));
+                    assert!(request.prompt.contains("Forgra found no worktree changes"));
                     assert!(!request.prompt.contains("Implementation retry context"));
                     assert!(
                         request
                             .prompt
-                            .contains("Apply real edits in the current git worktree")
+                            .contains("Apply real edits in the current worktree")
                     );
                     assert!(
                         request
@@ -20241,13 +20246,13 @@ exit 1
         let prompt = render_prompt(&implement, &graph, &store).unwrap();
 
         assert!(prompt.starts_with("## Objective\nImplement the accepted plan"));
-        assert!(prompt.contains("Accepted plan checkpoint (binding):\n# Approved Plan"));
+        assert!(prompt.contains("Binding accepted plan: # Approved Plan"));
         assert_eq!(prompt.matches(ACCEPTED_PLAN_SENTINEL).count(), 1);
         assert!(!prompt.contains(ORIGINAL_GOAL_SENTINEL));
         assert!(!prompt.contains(AGGREGATE_ARTIFACT_SENTINEL));
         assert!(prompt.contains("Return exactly one JSON object"));
-        assert!(prompt.contains("`summary` and `validation_summary` must be non-empty"));
-        assert!(prompt.contains("`file_line_stats` and `patch_artifact` null placeholders"));
+        assert!(prompt.contains("`summary` and `validation_summary` are non-empty"));
+        assert!(prompt.contains("`file_line_stats` and `patch_artifact` stay null"));
         assert!(!prompt.contains("ImplementationResult V2"));
         assert!(prompt.contains("User answers to harness questions"));
         assert!(prompt.contains("Use the narrow path"));
@@ -20441,18 +20446,16 @@ exit 1
             ["plan", "implement", "checks"].map(str::to_owned)
         );
         assert!(prompt.starts_with("## Objective\nReview the implementation"));
-        assert!(prompt.contains("Accepted plan checkpoint (binding):"));
+        assert!(prompt.contains("Binding accepted plan:"));
         assert_eq!(prompt.matches(ACCEPTED_PLAN_SENTINEL).count(), 1);
         assert!(!prompt.contains(ORIGINAL_GOAL_SENTINEL));
         assert!(!prompt.contains(IMPLEMENTATION_RESULT_SENTINEL));
         assert!(!prompt.contains(CHECKS_RESULT_SENTINEL));
         assert!(!prompt.contains(PATCH_SENTINEL));
-        assert!(
-            prompt.contains("Inspect the current isolated worktree and its git diff directly.")
-        );
+        assert!(prompt.contains("Inspect the isolated worktree and git diff directly"));
         assert!(prompt.contains("User answers to harness questions"));
         assert!(prompt.contains("Use the accepted plan"));
-        assert!(prompt.contains("`verdict` (`pass` or `block`)"));
+        assert!(prompt.contains("`verdict` is `pass` or `block`"));
         assert!(prompt.contains("`line_start`"));
         assert!(prompt.contains("A `block` verdict requires at least one blocking finding"));
         assert!(!prompt.contains("ReviewResult V2"));
@@ -20557,8 +20560,8 @@ exit 1
 
         assert!(prompt.starts_with("## Objective\nWrite the commit message"));
         assert!(prompt.contains("Return exactly one JSON object"));
-        assert!(prompt.contains("`subject` and `body`"));
-        assert!(prompt.contains("1 to 72 Unicode characters"));
+        assert!(prompt.contains("`subject` is"));
+        assert!(prompt.contains("1–72 Unicode characters"));
         assert!(!prompt.contains("CommitMessage V2"));
         assert!(!prompt.contains("Task:"));
         assert!(prompt.contains("## implement"));
@@ -23618,21 +23621,21 @@ exit 1
         assert!(read_latest_auxiliary_text(&store, "git", "git_apply.log").contains("stderr:"));
         let prompt = read_latest_auxiliary_text(&store, "git", "conflict_resolution_prompt.md");
         assert!(prompt.contains("Resolve the git apply conflicts"));
-        assert!(prompt.contains("## Task intent"));
+        assert!(prompt.contains("Task intent:"));
         assert!(prompt.contains("Workflow: review_approval"));
-        assert!(prompt.contains("Original user request:\ntest"));
-        assert!(prompt.contains("## Approved plan excerpt"));
+        assert!(prompt.contains("Request:\ntest"));
+        assert!(prompt.contains("Approved plan:"));
         assert!(prompt.contains("Plan"));
-        assert!(prompt.contains("## Implementation result context"));
+        assert!(prompt.contains("Implementation result:"));
         assert!(prompt.contains("Validation summary: not run"));
         assert!(prompt.contains("Changed files:\n- README.md"));
         assert!(prompt.contains("Conflicted paths:\n- README.md"));
         assert!(prompt.contains("Patch-touched paths:\n- README.md"));
-        assert!(prompt.contains("## git diff --cc conflict context"));
+        assert!(prompt.contains("Conflict diff:"));
         assert!(prompt.contains("diff --cc README.md"));
-        assert!(prompt.contains("Do not blindly choose ours/theirs"));
+        assert!(prompt.contains("never choose ours/theirs blindly"));
         assert!(prompt.contains("`remaining_paths`"));
-        assert!(prompt.contains("An `intent_ambiguity` blocker requires"));
+        assert!(prompt.contains("ambiguity requires a non-empty question"));
         assert!(!prompt.contains("ConflictResolutionResult V2"));
         let conflict_output: serde_json::Value =
             read_latest_auxiliary_json(&store, "git", "conflict_resolution_output.json");
@@ -25669,9 +25672,7 @@ exit 1
 
         let prompt = render_prompt(&implement, &graph, &store).unwrap();
         let latest_pos = prompt.find("Review rework request").unwrap();
-        let past_pos = prompt
-            .find("## Past review feedback to avoid repeating")
-            .unwrap();
+        let past_pos = prompt.find("## Prior review feedback").unwrap();
         assert!(past_pos > latest_pos);
         assert!(prompt.contains("## Blocking review artifact"));
         assert!(prompt.contains("second manual reviewer feedback"));

@@ -9963,19 +9963,15 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].cwd, root);
         assert!(requests[0].prompt.contains(case.label()));
-        assert!(requests[0].prompt.contains("## Source context"));
+        assert!(requests[0].prompt.contains("Source context:"));
         assert!(
             requests[0]
                 .prompt
                 .contains(&format!("git {}", args.join(" ")))
         );
-        assert!(
-            requests[0]
-                .prompt
-                .contains("## git diff --cc conflict context")
-        );
+        assert!(requests[0].prompt.contains("Conflict diff:"));
         assert!(requests[0].prompt.contains("diff --cc README.md"));
-        assert!(!requests[0].prompt.contains("Original user request:"));
+        assert!(!requests[0].prompt.contains("Task intent:"));
     }
 
     #[tokio::test]
@@ -11565,24 +11561,20 @@ mod tests {
         assert!(resolver_request.timeout.is_zero());
         assert!(resolver_request.cwd.as_str().contains(".forgra"));
         assert!(resolver_request.cwd.as_str().contains("pool"));
-        assert!(resolver_request.prompt.contains("## Task intent"));
+        assert!(resolver_request.prompt.contains("Task intent:"));
         assert!(
             resolver_request
                 .prompt
-                .contains("Original user request:\nqueue task delivery prompt")
+                .contains("Request:\nqueue task delivery prompt")
         );
         assert!(resolver_request.prompt.contains("Workflow: workflow"));
-        assert!(resolver_request.prompt.contains("## Approved plan excerpt"));
+        assert!(resolver_request.prompt.contains("Approved plan:"));
         assert!(
             resolver_request
                 .prompt
                 .contains("preserve target and task edits")
         );
-        assert!(
-            resolver_request
-                .prompt
-                .contains("## Implementation result context")
-        );
+        assert!(resolver_request.prompt.contains("Implementation result:"));
         assert!(
             resolver_request
                 .prompt
@@ -11603,11 +11595,7 @@ mod tests {
                 .prompt
                 .contains("Patch-touched paths:\n- README.md")
         );
-        assert!(
-            resolver_request
-                .prompt
-                .contains("## git diff --cc conflict context")
-        );
+        assert!(resolver_request.prompt.contains("Conflict diff:"));
         assert!(resolver_request.prompt.contains("diff --cc README.md"));
         let commit_request = requests
             .iter()

@@ -2308,6 +2308,7 @@ fn prompt_confirmation_label(confirmation: &PromptSettingsConfirmation) -> &'sta
 #[cfg(test)]
 mod tests {
     use ratatui::backend::TestBackend;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::test_support::temp_git_repo;
@@ -3296,6 +3297,63 @@ mod tests {
         write_json(path, &file).unwrap();
         app.detect_external_prompt_change();
         assert!(app.settings.prompts.external_conflict);
+    }
+
+    #[test]
+    fn prompt_settings_legacy_autosave_replaces_the_document_without_conflict() {
+        let (_temp, root) = temp_git_repo();
+        let path = crate::prompt_catalog::prompts_path(&root);
+        write_json(
+            &path,
+            &json!({
+                "version": 2,
+                "unknown_field": "discard",
+                "overrides": {
+                    "retired.prompt": {
+                        "template": "legacy orphan",
+                        "base_hash": "legacy"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let mut app = TuiApp::new(root).unwrap();
+        app.open_prompt_settings();
+        assert!(
+            app.settings
+                .prompts
+                .catalog
+                .as_ref()
+                .unwrap()
+                .warnings()
+                .iter()
+                .any(|warning| warning.contains("next successful save or reset"))
+        );
+        app.settings.prompts.filter = "workflow.ask.ask".to_owned();
+        app.load_selected_prompt_draft(0).unwrap();
+        app.settings.prompts.region = PromptSettingsRegion::Editor;
+        app.insert_prompt_text("Be concise.\n");
+        app.settings.prompts.last_edit =
+            Some(std::time::Instant::now() - PROMPT_AUTOSAVE_DEBOUNCE - Duration::from_millis(1));
+
+        app.maybe_autosave_prompt_draft();
+
+        assert!(!app.settings.prompts.external_conflict);
+        assert!(app.error_message.is_none());
+        let document: Value = read_json(path).unwrap();
+        assert_eq!(
+            document["version"],
+            crate::prompt_catalog::PROMPT_OVERRIDES_VERSION
+        );
+        assert_eq!(document.as_object().unwrap().len(), 2);
+        assert!(document.get("unknown_field").is_none());
+        assert!(document["overrides"].get("retired.prompt").is_none());
+        assert!(
+            document["overrides"]["workflow.ask.ask"]["template"]
+                .as_str()
+                .unwrap()
+                .contains("Be concise.")
+        );
     }
 
     #[test]

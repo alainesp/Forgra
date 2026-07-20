@@ -442,12 +442,12 @@ mod tests {
         for fragment in [
             "## Objective",
             "## Authoritative Context",
-            "## Task intent",
+            "Task intent:",
             "## Evidence/Data Context",
-            "## Source context",
-            "## Recovery context",
-            "## Git output",
-            "## git diff --cc conflict context",
+            "Source context:",
+            "Scope:",
+            "Git output:",
+            "Conflict diff:",
             "## Constraints",
             "## Uncertainty",
             "## Output Contract",
@@ -483,11 +483,11 @@ mod tests {
         let prompt = render_test_prompt(&cwd, None, None, &[]);
 
         for absent in [
-            "## Task intent",
-            "## Source context",
-            "## Approved plan excerpt",
-            "## Implementation result context",
-            "## Task patch excerpt",
+            "Task intent:",
+            "Source context:",
+            "Approved plan:",
+            "Implementation result:",
+            "Task patch:",
             "Patch-touched paths:",
         ] {
             assert!(!prompt.contains(absent), "unexpected {absent}\n{prompt}");

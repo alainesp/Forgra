@@ -3594,7 +3594,11 @@ async fn onboarding_failed_initial_checks_can_persist_harness_repaired_commands(
     assert_eq!(requests[0].harness_role, Some(HarnessRole::Triage));
     assert_eq!(requests[0].cwd, root);
     assert!(requests[0].prompt.contains("Do not edit files"));
-    assert!(requests[0].prompt.contains("full replacement command list"));
+    assert!(
+        requests[0]
+            .prompt
+            .contains("`commands` is a non-empty replacement array")
+    );
 }
 
 #[tokio::test]

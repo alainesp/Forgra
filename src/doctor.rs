@@ -294,7 +294,7 @@ fn command_version_with_timeout(
         ProcessOptions {
             deadline: Instant::now() + timeout,
             timeout,
-            termination: ProcessTermination::ChildOnly,
+            termination: ProcessTermination::ProcessTree,
         },
     )
     .ok()?;
@@ -648,13 +648,22 @@ mod tests {
     fn command_version_timeout_returns_promptly() {
         let temp = tempdir().unwrap();
         let hanging = write_hanging_version_script(temp.path(), "hanging-version");
+        let marker = temp.path().join("hanging-version-descendant-alive.txt");
+        let ready = temp.path().join("hanging-version-descendant-ready.txt");
         let started = Instant::now();
 
         assert!(
             command_version_with_timeout(&hanging, &["--version"], Duration::from_millis(100))
                 .is_none()
         );
-        assert!(started.elapsed() < Duration::from_secs(2));
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "probe took {elapsed:?}");
+        assert!(ready.exists(), "version-probe descendant did not start");
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(
+            !marker.exists(),
+            "version-probe descendant survived the timeout"
+        );
     }
 
     enum ScriptMode {
@@ -685,7 +694,22 @@ mod tests {
     #[cfg(windows)]
     fn write_hanging_version_script(dir: &Path, name: &str) -> PathBuf {
         let path = dir.join(format!("{name}.cmd"));
-        fs::write(&path, "@echo off\r\nping -n 6 127.0.0.1 >nul\r\n").unwrap();
+        let descendant = dir.join(format!("{name}-descendant.cmd"));
+        fs::write(
+            &descendant,
+            format!(
+                "@echo off\r\necho ready>\"%~dp0{name}-descendant-ready.txt\"\r\nping -n 2 127.0.0.1 >nul\r\necho alive>\"%~dp0{name}-descendant-alive.txt\"\r\nping -n 30 127.0.0.1 >nul\r\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &path,
+            format!(
+                "@echo off\r\nstart \"\" /b \"%ComSpec%\" /d /c call \"{}\"\r\nping -n 6 127.0.0.1 >nul\r\n",
+                descendant.display()
+            ),
+        )
+        .unwrap();
         path
     }
 
@@ -694,10 +718,27 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let path = dir.join(name);
-        fs::write(&path, "#!/bin/sh\nsleep 5\n").unwrap();
-        let mut permissions = fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&path, permissions).unwrap();
+        let descendant = dir.join(format!("{name}-descendant"));
+        fs::write(
+            &descendant,
+            format!(
+                "#!/bin/sh\nprintf ready > \"$(dirname \"$0\")/{name}-descendant-ready.txt\"\nsleep 1\nprintf alive > \"$(dirname \"$0\")/{name}-descendant-alive.txt\"\nsleep 30\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\n\"$(dirname \"$0\")/{}\" &\nsleep 5\n",
+                descendant.file_name().unwrap().to_string_lossy()
+            ),
+        )
+        .unwrap();
+        for executable in [&path, &descendant] {
+            let mut permissions = fs::metadata(executable).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(executable, permissions).unwrap();
+        }
         path
     }
 

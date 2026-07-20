@@ -6,7 +6,7 @@ use camino::Utf8Path;
 use serde_json::Value;
 
 use crate::artifacts::{ArtifactStore, TaskMetadata};
-use crate::git::run_git_raw_at;
+use crate::git::{GitCommandOutput, run_git_raw_at};
 use crate::prompt_catalog::PromptValues;
 #[cfg(test)]
 use crate::prompt_catalog::{CONFLICT_RESOLUTION_PROMPT_TEMPLATE, render_template};
@@ -247,20 +247,21 @@ fn conflict_diff_context(cwd: &Utf8Path, conflicted_paths: &[String]) -> Result<
     let mut args = vec!["diff".to_owned(), "--cc".to_owned(), "--".to_owned()];
     args.extend(conflicted_paths.iter().cloned());
     let output = run_git_raw_at(cwd, &args)?;
-    let mut text = String::new();
-    if !output.stdout.trim().is_empty() {
-        text.push_str(output.stdout.trim());
-    }
-    if !output.stderr.trim().is_empty() {
+    Ok(format_conflict_diff_output(&output))
+}
+
+fn format_conflict_diff_output(output: &GitCommandOutput) -> String {
+    let mut text = output.stdout.trim().to_owned();
+    if !output.success && !output.stderr.trim().is_empty() {
         if !text.is_empty() {
             text.push_str("\n\nstderr:\n");
         }
         text.push_str(output.stderr.trim());
     }
     if text.trim().is_empty() {
-        Ok("[no git diff --cc output]".to_owned())
+        "[no git diff --cc output]".to_owned()
     } else {
-        Ok(text)
+        text
     }
 }
 
@@ -394,6 +395,36 @@ mod tests {
         ] {
             assert_eq!(values.get(name), Some(expected), "unexpected {name}");
         }
+    }
+
+    #[test]
+    fn successful_conflict_diff_ignores_git_warnings() {
+        let output = GitCommandOutput {
+            status_code: Some(0),
+            stdout: String::new(),
+            stderr: "warning: deprecated Git configuration".to_owned(),
+            success: true,
+        };
+
+        assert_eq!(
+            format_conflict_diff_output(&output),
+            "[no git diff --cc output]"
+        );
+    }
+
+    #[test]
+    fn failed_conflict_diff_retains_stderr() {
+        let output = GitCommandOutput {
+            status_code: Some(128),
+            stdout: String::new(),
+            stderr: "fatal: invalid pathspec".to_owned(),
+            success: false,
+        };
+
+        assert_eq!(
+            format_conflict_diff_output(&output),
+            "fatal: invalid pathspec"
+        );
     }
 
     #[test]

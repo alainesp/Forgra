@@ -11,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
-use crate::bounded_process::{AsyncProcessTree, ProcessTermination};
+use crate::bounded_process::{AsyncProcessTree, ProcessTermination, configure_async_process_group};
 use crate::commands::resolve_command;
 use crate::harness_output::HARNESS_OUTPUT_TAIL_CAP;
 use crate::project_environment::ProjectCommandEnvironment;
@@ -564,6 +564,7 @@ impl CodexAppServerClient {
         command.stdout(Stdio::piped());
         command.stderr(Stdio::piped());
         command.kill_on_drop(true);
+        configure_async_process_group(&mut command, ProcessTermination::ProcessTree);
         let mut child = command
             .spawn()
             .context("spawning codex app-server --stdio")?;
@@ -964,7 +965,9 @@ impl CodexAppServerClient {
             .await
             .context("Codex app-server shutdown did not finish within 5 seconds")?
             .context("waiting for Codex app-server shutdown")?;
-        self.process_tree.root_exited();
+        self.process_tree
+            .root_exited()
+            .context("terminating surviving Codex app-server descendants")?;
         if let Err(error) = termination {
             return Err(error).context("terminating Codex app-server process tree");
         }
@@ -985,7 +988,16 @@ impl CodexAppServerClient {
     async fn current_stderr(&mut self) -> CodexAppServerStderrTail {
         match self.child.try_wait() {
             Ok(Some(_)) => {
-                self.process_tree.root_exited();
+                if let Err(error) = self.process_tree.root_exited() {
+                    return CodexAppServerStderrTail::new(
+                        codex_app_server_bounded_fatal_text(
+                            "Codex app-server descendant termination error",
+                            &error.to_string(),
+                        ),
+                        0,
+                        HARNESS_OUTPUT_TAIL_CAP,
+                    );
+                }
                 match (&mut self.stderr_task).await {
                     Ok(Ok(())) => self.take_stderr(),
                     Ok(Err(error)) => CodexAppServerStderrTail::new(

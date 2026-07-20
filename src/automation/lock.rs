@@ -284,6 +284,7 @@ fn format_lock_age(age: Duration) -> String {
     }
 }
 
+#[cfg(windows)]
 fn process_liveness(pid: u32) -> ProcessLiveness {
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND, GetLastError,

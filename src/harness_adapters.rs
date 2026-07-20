@@ -19,7 +19,9 @@ mod deps {
     pub(super) use tokio_util::sync::CancellationToken;
 
     pub(super) use crate::artifacts::validate_json;
-    pub(super) use crate::bounded_process::{AsyncProcessTree, ProcessTermination, PtyProcessTree};
+    pub(super) use crate::bounded_process::{
+        AsyncProcessTree, ProcessTermination, PtyProcessTree, configure_async_process_group,
+    };
     pub(super) use crate::commands::resolve_command;
     pub(super) use crate::harness_catalog::antigravity_model_arg;
     pub(super) use crate::skills::apply_skill_prompt;
@@ -162,7 +164,7 @@ fn read_quit_keys() -> String {
     String::from_utf8_lossy(&input).into_owned()
 }
 
-fn read_until_continue() -> String {
+fn read_recovery_prompt() -> String {
     let mut input = Vec::new();
     let mut stdin = std::io::stdin();
     let mut buffer = [0_u8; 1];
@@ -171,7 +173,7 @@ fn read_until_continue() -> String {
             Ok(0) | Err(_) => break,
             Ok(_) => {
                 input.push(buffer[0]);
-                if String::from_utf8_lossy(&input).contains("continue\r") {
+                if String::from_utf8_lossy(&input).contains("FORGRA_JSON_RESPONSE_BEGIN") {
                     break;
                 }
             }
@@ -798,10 +800,12 @@ fn main() {
             thread::sleep(Duration::from_secs(30));
         }
         "headless-json" => {
+            let _prompt = read_until_marker();
             println!("\u{1b}[32mready\u{1b}[0m");
             println!("{{\"harness\":{},\"ok\":true}}", json_string(&harness));
         }
         "headless-nonzero-after-json" => {
+            let _prompt = read_until_marker();
             println!("{{\"harness\":{},\"ok\":true}}", json_string(&harness));
             std::process::exit(23);
         }
@@ -848,11 +852,10 @@ fn main() {
         }
         "headless-idle-then-continue" => {
             let _prompt = read_until_marker();
-            let continuation = read_until_continue();
+            let _recovery_prompt = read_recovery_prompt();
             println!(
-                "{{\"harness\":{},\"ok\":true,\"continued\":{}}}",
-                json_string(&harness),
-                continuation.contains("continue\r")
+                "{{\"harness\":{},\"ok\":true,\"continued\":true}}",
+                json_string(&harness)
             );
             let _ = read_quit_keys();
         }

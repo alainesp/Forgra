@@ -579,7 +579,9 @@ pub(super) fn run_headless_pty_blocking(mut request: HarnessRequest) -> Result<H
                     .try_wait()
                     .with_context(|| "checking headless pty process")?
                 {
-                    process_tree.root_exited();
+                    process_tree
+                        .root_exited()
+                        .with_context(|| "terminating surviving headless pty descendants")?;
                     let chunk = state.flush_terminal_queries();
                     if !chunk.is_empty() {
                         emit_headless_chunk(&request, &chunk)?;
@@ -607,7 +609,9 @@ pub(super) fn run_headless_pty_blocking(mut request: HarnessRequest) -> Result<H
             .try_wait()
             .with_context(|| "checking headless pty process")?
         {
-            process_tree.root_exited();
+            process_tree
+                .root_exited()
+                .with_context(|| "terminating surviving headless pty descendants")?;
             while let Ok(chunk) = chunk_rx.try_recv() {
                 let chunk = state.visible_terminal_chunk(&chunk, &mut writer)?;
                 if !chunk.is_empty() {
@@ -1645,6 +1649,7 @@ async fn run_process_attempt(
     } else {
         command.stdin(Stdio::null());
     }
+    configure_async_process_group(&mut command, ProcessTermination::ProcessTree);
     let mut child = command
         .spawn()
         .with_context(|| "spawning harness process")?;
@@ -1731,7 +1736,9 @@ async fn run_process_attempt(
         tokio::select! {
             status = child.wait() => {
                 let status = status.with_context(|| "waiting for harness process")?;
-                process_tree.root_exited();
+                process_tree
+                    .root_exited()
+                    .with_context(|| "terminating surviving harness descendants")?;
                 let (stdout, stderr) =
                     drain_process_streams(stdout_task, stderr_task, stdout_state, stderr_state)
                         .await?;

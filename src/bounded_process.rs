@@ -58,8 +58,12 @@ pub(crate) enum ProcessTermination {
 }
 
 impl ProcessTermination {
-    fn should_wait_for_output_after_termination(self) -> bool {
+    fn is_process_tree(self) -> bool {
         matches!(self, Self::ProcessTree)
+    }
+
+    fn should_wait_for_output_after_termination(self) -> bool {
+        self.is_process_tree()
     }
 }
 
@@ -76,7 +80,7 @@ pub(crate) fn run_blocking_command(
     options: ProcessOptions<StdInstant>,
 ) -> Result<Output> {
     let label = label.into();
-    configure_blocking_command(&mut command);
+    configure_blocking_command(&mut command, options.termination);
     let mut child = command
         .spawn()
         .with_context(|| format!("running {label}"))?;
@@ -88,13 +92,16 @@ pub(crate) fn run_blocking_command(
             .try_wait()
             .with_context(|| format!("waiting for {label}"))?
         {
-            process_tree.root_exited();
+            process_tree
+                .root_exited()
+                .with_context(|| format!("terminating surviving descendants of {label}"))?;
             break status;
         }
         if StdInstant::now() >= options.deadline {
-            let _ = process_tree.terminate(&mut child, &label);
+            let termination = process_tree.terminate(&mut child, &label);
             let _ = child.wait();
             let (stdout, stderr) = readers.collect_after_termination(options.termination);
+            termination.with_context(|| format!("terminating {label}"))?;
             return Err(BoundedProcessTimeout::new(label, options.timeout, stdout, stderr).into());
         }
         thread::sleep(
@@ -120,7 +127,7 @@ pub(crate) async fn run_async_command(
     cancellation_token: Option<&CancellationToken>,
 ) -> Result<Output> {
     let label = label.into();
-    configure_async_command(&mut command);
+    configure_async_command(&mut command, options.termination);
     let mut child = command
         .spawn()
         .with_context(|| format!("running {label}"))?;
@@ -143,12 +150,15 @@ pub(crate) async fn run_async_command(
             // cancelled. In particular, Windows can keep built executables
             // locked until the process handle has observed termination.
             let _ = child.wait().await;
-            process_tree.root_exited();
+            let _ = process_tree.root_exited();
             readers.abort();
             return Err(error);
         }
     };
-    process_tree.root_exited();
+    if let Err(error) = process_tree.root_exited() {
+        readers.abort();
+        return Err(error).with_context(|| format!("terminating surviving descendants of {label}"));
+    }
 
     let (stdout, stderr) = readers
         .read_after_exit(
@@ -165,19 +175,52 @@ pub(crate) async fn run_async_command(
     })
 }
 
-fn configure_blocking_command(command: &mut StdCommand) {
+fn configure_blocking_command(command: &mut StdCommand, termination: ProcessTermination) {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    configure_blocking_process_group(command, termination);
 }
 
-fn configure_async_command(command: &mut TokioCommand) {
+fn configure_async_command(command: &mut TokioCommand, termination: ProcessTermination) {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    configure_async_process_group(command, termination);
+}
+
+#[cfg(unix)]
+fn configure_blocking_process_group(command: &mut StdCommand, termination: ProcessTermination) {
+    use std::os::unix::process::CommandExt;
+
+    if termination.is_process_tree() {
+        command.process_group(0);
+    }
+}
+
+#[cfg(not(unix))]
+fn configure_blocking_process_group(_command: &mut StdCommand, _termination: ProcessTermination) {}
+
+#[cfg(unix)]
+pub(crate) fn configure_async_process_group(
+    command: &mut TokioCommand,
+    termination: ProcessTermination,
+) {
+    if termination.is_process_tree() {
+        use std::os::unix::process::CommandExt;
+
+        command.as_std_mut().process_group(0);
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn configure_async_process_group(
+    _command: &mut TokioCommand,
+    _termination: ProcessTermination,
+) {
 }
 
 struct BlockingOutputReaders {
@@ -389,11 +432,15 @@ async fn wait_for_async_status(
 
     tokio::select! {
         _ = &mut cancellation => {
-            let _ = process_tree.terminate(child, label);
+            process_tree
+                .terminate(child, label)
+                .with_context(|| format!("terminating {label} after cancellation"))?;
             Err(anyhow!("aborted by user"))
         }
         _ = &mut timeout_sleep => {
-            let _ = process_tree.terminate(child, label);
+            process_tree
+                .terminate(child, label)
+                .with_context(|| format!("terminating {label} after timeout"))?;
             Err(BoundedProcessTimeout::new(
                 label,
                 options.timeout,
@@ -472,6 +519,14 @@ enum ProcessRoot<'a> {
 struct ProcessTreeCore {
     #[cfg(windows)]
     job: Option<WindowsProcessJob>,
+    #[cfg(unix)]
+    process_group: Option<libc::pid_t>,
+    #[cfg(unix)]
+    termination: ProcessTermination,
+    #[cfg(unix)]
+    termination_attempted: bool,
+    #[cfg(unix)]
+    label: String,
 }
 
 impl ProcessTreeCore {
@@ -494,20 +549,29 @@ impl ProcessTreeCore {
             Self { job }
         }
 
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
-            match root {
-                ProcessRoot::Blocking(child) => {
-                    let _ = child;
-                }
-                ProcessRoot::Async(child) => {
-                    let _ = child;
-                }
-                ProcessRoot::Pty(child) => {
-                    let _ = child;
-                }
+            let process_group = termination
+                .is_process_tree()
+                .then(|| unix_process_group_id(root))
+                .flatten();
+            if termination.is_process_tree() && process_group.is_none() {
+                tracing::warn!(
+                    command = %label,
+                    "process exited before Unix process-group tracking; falling back to child-only termination"
+                );
             }
-            let _ = (label, termination);
+            Self {
+                process_group,
+                termination,
+                termination_attempted: false,
+                label: label.to_owned(),
+            }
+        }
+
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (root, label, termination);
             Self {}
         }
     }
@@ -540,19 +604,104 @@ impl ProcessTreeCore {
             Ok(())
         }
 
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            if !self.termination.is_process_tree() {
+                return fallback();
+            }
+            if self.termination_attempted {
+                return Ok(());
+            }
+            if self.process_group.is_none() {
+                self.termination_attempted = true;
+                return fallback();
+            }
+            match self.terminate_unix_process_group() {
+                None => Ok(()),
+                Some(Ok(())) => Ok(()),
+                Some(Err(error)) => {
+                    tracing::warn!(
+                        command = %label,
+                        error = %error,
+                        "failed to terminate Unix process group; falling back to child-only termination"
+                    );
+                    if let Err(fallback_error) = fallback() {
+                        tracing::warn!(
+                            command = %label,
+                            error = %fallback_error,
+                            "child-only fallback termination also failed"
+                        );
+                    }
+                    Err(error)
+                }
+            }
+        }
+
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = label;
             fallback()
         }
     }
 
-    fn root_exited(&mut self) {
+    fn root_exited(&mut self) -> io::Result<()> {
         #[cfg(windows)]
         if let Some(job) = self.job.as_mut() {
             job.close();
         }
+
+        #[cfg(unix)]
+        if let Some(result) = self.terminate_unix_process_group() {
+            return result;
+        }
+
+        Ok(())
     }
+
+    #[cfg(unix)]
+    fn terminate_unix_process_group(&mut self) -> Option<io::Result<()>> {
+        if !self.termination.is_process_tree() || self.termination_attempted {
+            return None;
+        }
+        self.termination_attempted = true;
+        let process_group = self.process_group.take()?;
+        let result = unsafe { libc::kill(-process_group, libc::SIGKILL) };
+        if result == 0 {
+            return Some(Ok(()));
+        }
+
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Some(Ok(()))
+        } else {
+            Some(Err(error))
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessTreeCore {
+    fn drop(&mut self) {
+        if let Some(Err(error)) = self.terminate_unix_process_group() {
+            tracing::warn!(
+                command = %self.label,
+                error = %error,
+                "failed to terminate Unix process group while dropping its owner"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+fn unix_process_group_id(root: ProcessRoot<'_>) -> Option<libc::pid_t> {
+    let process_id = match root {
+        ProcessRoot::Blocking(child) => Some(child.id()),
+        ProcessRoot::Async(child) => child.id(),
+        ProcessRoot::Pty(child) => child.process_id(),
+    }?;
+    libc::pid_t::try_from(process_id)
+        .ok()
+        .filter(|process_group| *process_group > 0)
 }
 
 pub(crate) struct BlockingProcessTree {
@@ -570,8 +719,8 @@ impl BlockingProcessTree {
         self.core.terminate(label, || child.kill())
     }
 
-    pub(crate) fn root_exited(&mut self) {
-        self.core.root_exited();
+    pub(crate) fn root_exited(&mut self) -> io::Result<()> {
+        self.core.root_exited()
     }
 }
 
@@ -590,8 +739,8 @@ impl AsyncProcessTree {
         self.core.terminate(label, || terminate_tokio_child(child))
     }
 
-    pub(crate) fn root_exited(&mut self) {
-        self.core.root_exited();
+    pub(crate) fn root_exited(&mut self) -> io::Result<()> {
+        self.core.root_exited()
     }
 }
 
@@ -626,8 +775,8 @@ impl PtyProcessTree {
         self.core.terminate(label, || killer.kill())
     }
 
-    pub(crate) fn root_exited(&mut self) {
-        self.core.root_exited();
+    pub(crate) fn root_exited(&mut self) -> io::Result<()> {
+        self.core.root_exited()
     }
 }
 
@@ -826,6 +975,7 @@ mod tests {
         let timeout = Duration::from_secs(30);
         let cancellation_token = CancellationToken::new();
         cancellation_token.cancel();
+        let started = StdInstant::now();
 
         let error = run_async_command(
             async_shell_command(wait_script()),
@@ -841,6 +991,51 @@ mod tests {
         .expect_err("command should be cancelled");
 
         assert!(format!("{error:#}").contains("aborted by user"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancellation took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn child_only_command_preserves_stdout_and_stderr() {
+        let timeout = Duration::from_secs(5);
+        let output = run_blocking_command(
+            blocking_shell_command(output_script()),
+            "child-only output test",
+            ProcessOptions {
+                deadline: StdInstant::now() + timeout,
+                timeout,
+                termination: ProcessTermination::ChildOnly,
+            },
+        )
+        .expect("command should succeed");
+
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains(STDOUT_MARKER));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(STDERR_MARKER));
+    }
+
+    #[tokio::test]
+    async fn async_process_tree_command_preserves_stdout_and_stderr() {
+        let timeout = Duration::from_secs(5);
+        let output = run_async_command(
+            async_shell_command(output_script()),
+            "async process-tree output test",
+            ProcessOptions {
+                deadline: TokioInstant::now() + timeout,
+                timeout,
+                termination: ProcessTermination::ProcessTree,
+            },
+            None,
+        )
+        .await
+        .expect("command should succeed");
+
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains(STDOUT_MARKER));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(STDERR_MARKER));
     }
 
     #[cfg(windows)]
@@ -910,21 +1105,20 @@ mod tests {
             .expect("descendant lock should be released before bounded command returns");
     }
 
-    #[cfg(windows)]
     #[test]
-    fn windows_process_tree_termination_kills_descendants() {
+    fn blocking_process_tree_termination_kills_descendants() {
         let temp = tempfile::tempdir().expect("temp dir");
         let ready_path = temp.path().join("ready.txt");
         let marker_path = temp.path().join("descendant-alive.txt");
         let timeout = Duration::from_secs(2);
-        let mut command =
-            test_binary_command("bounded_process::tests::windows_process_tree_parent_helper");
+        let mut command = test_binary_command("bounded_process::tests::process_tree_parent_helper");
         command.env("FORGRA_BOUNDED_PROCESS_READY", &ready_path);
         command.env("FORGRA_BOUNDED_PROCESS_MARKER", &marker_path);
+        command.env("FORGRA_BOUNDED_PROCESS_DELAY_MS", "4000");
 
         let error = run_blocking_command(
             command,
-            "windows process tree test",
+            "blocking process tree test",
             ProcessOptions {
                 deadline: StdInstant::now() + timeout,
                 timeout,
@@ -940,10 +1134,182 @@ mod tests {
             ready_path.exists(),
             "parent helper did not start descendant before timeout"
         );
-        thread::sleep(Duration::from_secs(4));
+        thread::sleep(Duration::from_millis(2500));
         assert!(
             !marker_path.exists(),
             "descendant survived process-tree termination"
+        );
+    }
+
+    #[tokio::test]
+    async fn async_process_tree_cancellation_kills_descendants() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let ready_path = temp.path().join("ready.txt");
+        let marker_path = temp.path().join("descendant-alive.txt");
+        let mut command = TokioCommand::new(std::env::current_exe().expect("test binary path"));
+        command.args([
+            "--ignored",
+            "--exact",
+            "bounded_process::tests::process_tree_parent_helper",
+        ]);
+        command.env("FORGRA_BOUNDED_PROCESS_READY", &ready_path);
+        command.env("FORGRA_BOUNDED_PROCESS_MARKER", &marker_path);
+        command.env("FORGRA_BOUNDED_PROCESS_DELAY_MS", "1000");
+        let cancellation_token = CancellationToken::new();
+        let task_token = cancellation_token.clone();
+        let timeout = Duration::from_secs(30);
+        let task = tokio::spawn(async move {
+            run_async_command(
+                command,
+                "async process tree test",
+                ProcessOptions {
+                    deadline: TokioInstant::now() + timeout,
+                    timeout,
+                    termination: ProcessTermination::ProcessTree,
+                },
+                Some(&task_token),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !ready_path.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("parent helper should start descendant");
+        cancellation_token.cancel();
+        let error = task
+            .await
+            .expect("bounded command task should join")
+            .expect_err("parent helper should be cancelled");
+        assert!(format!("{error:#}").contains("aborted by user"));
+
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            !marker_path.exists(),
+            "descendant survived async process-tree termination"
+        );
+    }
+
+    #[test]
+    fn normal_root_exit_terminates_surviving_descendants() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let ready_path = temp.path().join("ready.txt");
+        let marker_path = temp.path().join("descendant-alive.txt");
+        let timeout = Duration::from_secs(5);
+        let mut command = test_binary_command("bounded_process::tests::process_tree_parent_helper");
+        command.env("FORGRA_BOUNDED_PROCESS_READY", &ready_path);
+        command.env("FORGRA_BOUNDED_PROCESS_MARKER", &marker_path);
+        command.env("FORGRA_BOUNDED_PROCESS_DELAY_MS", "1000");
+        command.env("FORGRA_BOUNDED_PROCESS_PARENT_EXIT", "1");
+
+        let output = run_blocking_command(
+            command,
+            "normal root exit process tree test",
+            ProcessOptions {
+                deadline: StdInstant::now() + timeout,
+                timeout,
+                termination: ProcessTermination::ProcessTree,
+            },
+        )
+        .expect("parent helper should exit normally");
+        assert!(output.status.success());
+        assert!(
+            ready_path.exists(),
+            "parent helper did not start descendant"
+        );
+
+        thread::sleep(Duration::from_millis(1500));
+        assert!(
+            !marker_path.exists(),
+            "descendant survived normal root exit"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_process_tree_owner_terminates_group() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let ready_path = temp.path().join("ready.txt");
+        let marker_path = temp.path().join("descendant-alive.txt");
+        let mut command = test_binary_command("bounded_process::tests::process_tree_parent_helper");
+        command.env("FORGRA_BOUNDED_PROCESS_READY", &ready_path);
+        command.env("FORGRA_BOUNDED_PROCESS_MARKER", &marker_path);
+        command.env("FORGRA_BOUNDED_PROCESS_DELAY_MS", "1000");
+        configure_blocking_process_group(&mut command, ProcessTermination::ProcessTree);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().expect("spawn parent helper");
+        let process_tree = BlockingProcessTree::attach(
+            &child,
+            "process tree drop test",
+            ProcessTermination::ProcessTree,
+        );
+        wait_for_path(&ready_path);
+
+        drop(process_tree);
+        child.wait().expect("wait for terminated parent");
+        thread::sleep(Duration::from_millis(1500));
+        assert!(
+            !marker_path.exists(),
+            "descendant survived process-tree owner drop"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_pty_process_tree_termination_kills_group() {
+        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let ready_path = temp.path().join("ready.txt");
+        let marker_path = temp.path().join("descendant-alive.txt");
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open pty");
+        let mut command = CommandBuilder::new(
+            std::env::current_exe()
+                .expect("test binary path")
+                .as_os_str(),
+        );
+        command.args([
+            "--ignored",
+            "--exact",
+            "bounded_process::tests::process_tree_parent_helper",
+        ]);
+        command.env("FORGRA_BOUNDED_PROCESS_READY", &ready_path);
+        command.env("FORGRA_BOUNDED_PROCESS_MARKER", &marker_path);
+        command.env("FORGRA_BOUNDED_PROCESS_DELAY_MS", "1000");
+        let mut child = pair
+            .slave
+            .spawn_command(command)
+            .expect("spawn pty parent helper");
+        let mut process_tree = PtyProcessTree::attach(
+            child.as_ref(),
+            "Unix pty process tree test",
+            ProcessTermination::ProcessTree,
+        );
+        let mut killer = child.clone_killer();
+        wait_for_path(&ready_path);
+
+        process_tree
+            .terminate(killer.as_mut(), "Unix pty process tree test")
+            .expect("terminate pty process group");
+        child.wait().expect("wait for terminated pty parent");
+        thread::sleep(Duration::from_millis(1500));
+        assert!(
+            !marker_path.exists(),
+            "descendant survived pty process-group termination"
         );
     }
 
@@ -968,10 +1334,9 @@ mod tests {
         let _ = child.wait();
     }
 
-    #[cfg(windows)]
     #[test]
     #[ignore]
-    fn windows_process_tree_parent_helper() {
+    fn process_tree_parent_helper() {
         let Some(ready_path) = std::env::var_os("FORGRA_BOUNDED_PROCESS_READY") else {
             return;
         };
@@ -979,23 +1344,34 @@ mod tests {
             return;
         };
         let mut command =
-            test_binary_command("bounded_process::tests::windows_process_tree_descendant_helper");
+            test_binary_command("bounded_process::tests::process_tree_descendant_helper");
         command.env("FORGRA_BOUNDED_PROCESS_MARKER", marker_path);
+        if let Some(delay) = std::env::var_os("FORGRA_BOUNDED_PROCESS_DELAY_MS") {
+            command.env("FORGRA_BOUNDED_PROCESS_DELAY_MS", delay);
+        }
         let mut child = command.spawn().expect("spawn descendant helper");
         std::fs::write(ready_path, b"ready").expect("write ready marker");
+        if std::env::var_os("FORGRA_BOUNDED_PROCESS_PARENT_EXIT").is_some() {
+            std::mem::forget(child);
+            std::process::exit(0);
+        }
         thread::sleep(Duration::from_secs(30));
         let _ = child.kill();
         let _ = child.wait();
     }
 
-    #[cfg(windows)]
     #[test]
     #[ignore]
-    fn windows_process_tree_descendant_helper() {
+    fn process_tree_descendant_helper() {
         let Some(marker_path) = std::env::var_os("FORGRA_BOUNDED_PROCESS_MARKER") else {
             return;
         };
-        thread::sleep(Duration::from_secs(4));
+        let delay = std::env::var("FORGRA_BOUNDED_PROCESS_DELAY_MS")
+            .ok()
+            .and_then(|delay| delay.parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or_else(|| Duration::from_secs(4));
+        thread::sleep(delay);
         std::fs::write(marker_path, b"alive").expect("write descendant marker");
         thread::sleep(Duration::from_secs(30));
     }
@@ -1060,6 +1436,19 @@ mod tests {
         command
     }
 
+    #[cfg(unix)]
+    fn wait_for_path(path: &std::path::Path) {
+        let deadline = StdInstant::now() + Duration::from_secs(5);
+        while !path.exists() {
+            assert!(
+                StdInstant::now() < deadline,
+                "timed out waiting for {}",
+                path.display()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[cfg(windows)]
     fn shell_program() -> &'static str {
         "cmd"
@@ -1091,6 +1480,16 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn output_script() -> &'static str {
+        "echo forgra-bounded-stdout& echo forgra-bounded-stderr 1>&2"
+    }
+
+    #[cfg(not(windows))]
+    fn output_script() -> &'static str {
+        "printf 'forgra-bounded-stdout\\n'; printf 'forgra-bounded-stderr\\n' >&2"
+    }
+
+    #[cfg(windows)]
     fn wait_script() -> &'static str {
         "ping -n 30 127.0.0.1 >NUL"
     }
@@ -1100,7 +1499,6 @@ mod tests {
         "sleep 30"
     }
 
-    #[cfg(windows)]
     fn test_binary_command(test_name: &str) -> StdCommand {
         let mut command = StdCommand::new(std::env::current_exe().expect("test binary path"));
         command.args(["--ignored", "--exact", test_name]);

@@ -94,6 +94,19 @@ impl TuiApp {
                         self.palette,
                     ),
                     settings_cell(
+                        if profile.harness.real_kind() == HarnessKind::Codex {
+                            profile
+                                .codex_service_tier
+                                .map(CodexServiceTier::display_label)
+                                .unwrap_or("Default")
+                                .to_owned()
+                        } else {
+                            "n/a".to_owned()
+                        },
+                        selected && self.settings.selected_column == SettingsColumn::Speed,
+                        self.palette,
+                    ),
+                    settings_cell(
                         self.settings_approval_label_for_role(info.role, &profile),
                         selected && self.settings.selected_column == SettingsColumn::Approval,
                         self.palette,
@@ -101,15 +114,18 @@ impl TuiApp {
                 ])
             })
             .collect::<Vec<_>>();
-        let header = Row::new(["Role", "Harness", "Model", "Effort", "Approval"])
+        let header = Row::new(["Role", "Harness", "Model", "Effort", "Speed", "Approval"])
             .style(Style::default().add_modifier(Modifier::BOLD));
-        let table = Table::new(rows, SETTINGS_TABLE_COLUMNS)
-            .header(header)
-            .block(focused_panel_block(
-                "Settings · General",
-                pane_focused,
-                self.palette,
-            ));
+        let table = Table::new(
+            rows,
+            settings_table_columns(chunks[0].width.saturating_sub(2)),
+        )
+        .header(header)
+        .block(focused_panel_block(
+            "Settings · General",
+            pane_focused,
+            self.palette,
+        ));
         self.push_settings_cell_hits(chunks[0], pane_id, tab_id);
         frame.render_widget(table, chunks[0]);
 
@@ -321,7 +337,7 @@ impl TuiApp {
         }
         let columns = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints(SETTINGS_TABLE_COLUMNS)
+            .constraints(settings_table_columns(inner.width))
             .split(inner);
         for role_index in 0..settings_roles().len() {
             let y = inner.y.saturating_add(1).saturating_add(role_index as u16);
@@ -332,7 +348,8 @@ impl TuiApp {
                 (SettingsColumn::Harness, columns[1]),
                 (SettingsColumn::Model, columns[2]),
                 (SettingsColumn::Effort, columns[3]),
-                (SettingsColumn::Approval, columns[4]),
+                (SettingsColumn::Speed, columns[4]),
+                (SettingsColumn::Approval, columns[5]),
             ] {
                 self.layout.main_content_hits.push(MainContentHit {
                     pane_id,

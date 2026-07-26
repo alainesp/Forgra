@@ -61,10 +61,10 @@ mod deps {
         ignore_issue_for_backlog_source, load_github_settings, save_github_settings,
     };
     pub(super) use crate::harness_adapters::{
-        ApprovalPolicy, CodexSandboxMode, HarnessAdapterMap, HarnessExecution,
-        HarnessExecutionControl, HarnessExecutionOutput, HarnessExecutionTerminal,
-        HarnessExecutionWorkspace, HarnessLiveAnswer, HarnessOptions, HarnessQuestionKind,
-        HarnessRequest, HarnessTerminalSize, codex_approval_answer_approved,
+        ApprovalPolicy, CodexSandboxMode, CodexServiceTier, CodexServiceTierOverride,
+        HarnessAdapterMap, HarnessExecution, HarnessExecutionControl, HarnessExecutionOutput,
+        HarnessExecutionTerminal, HarnessExecutionWorkspace, HarnessLiveAnswer, HarnessOptions,
+        HarnessQuestionKind, HarnessRequest, HarnessTerminalSize, codex_approval_answer_approved,
         codex_approval_answer_text, codex_approval_decision, codex_approval_options,
         codex_approval_question, codex_approval_response_payload,
         codex_elicitation_response_payload, codex_live_answer_text, codex_user_input_questions,
@@ -72,8 +72,8 @@ mod deps {
         normalize_codex_jsonl_display_text,
     };
     pub(super) use crate::harness_catalog::{
-        CatalogRefresh, DEFAULT_REASONING_EFFORT, HarnessCatalog, HarnessModel,
-        antigravity_model_arg, load_tui_model_catalog, refresh_tui_model_catalog,
+        CatalogRefresh, CodexFastCapability, DEFAULT_REASONING_EFFORT, HarnessCatalog,
+        HarnessModel, antigravity_model_arg, load_tui_model_catalog, refresh_tui_model_catalog,
         tui_model_catalog_path,
     };
     pub(super) use crate::harness_config::{

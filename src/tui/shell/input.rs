@@ -1538,6 +1538,10 @@ impl TuiApp {
                     ));
                 }
             }
+            PopoverHitKind::SettingsSpeedEntry(index) => {
+                self.settings.popover = Some(SettingsPopover::Speed { selected: index });
+                self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
             PopoverHitKind::SettingsApprovalEntry(index) => {
                 self.settings.popover = Some(SettingsPopover::Approval { selected: index });
                 self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -1581,9 +1585,14 @@ impl TuiApp {
                     ));
                 }
             }
+            PopoverHitKind::ComposerSpeedEntry(index) => {
+                self.composer.popover = Some(ComposerPopover::Speed { selected: index });
+                self.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
             kind @ (PopoverHitKind::ComposerWorkflowHarnessEntry(_)
             | PopoverHitKind::ComposerWorkflowModelEntry(_)
             | PopoverHitKind::ComposerWorkflowEffortEntry(_)
+            | PopoverHitKind::ComposerWorkflowSpeedEntry(_)
             | PopoverHitKind::ComposerWorkflowApprovalEntry(_)
             | PopoverHitKind::ComposerWorkflowTitleMenuEntry(_)
             | PopoverHitKind::ComposerWorkflowTitleMenuTrailingAction(_)

@@ -297,6 +297,13 @@ impl HarnessCatalog {
             .all(|modality| modality.eq_ignore_ascii_case("text"))
     }
 
+    pub fn codex_fast_capability(&self, model: Option<&str>) -> CodexFastCapability {
+        model
+            .and_then(|model| self.model_for_harness(HarnessKind::Codex, model))
+            .map(|model| model.codex_fast)
+            .unwrap_or(CodexFastCapability::Unknown)
+    }
+
     fn model_for_harness(&self, harness: HarnessKind, model: &str) -> Option<HarnessModel> {
         self.harness(harness)
             .models
@@ -340,6 +347,23 @@ pub struct HarnessModel {
     pub efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "CodexFastCapability::is_unknown")]
+    pub codex_fast: CodexFastCapability,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexFastCapability {
+    Supported,
+    Unsupported,
+    #[default]
+    Unknown,
+}
+
+impl CodexFastCapability {
+    pub fn is_unknown(&self) -> bool {
+        *self == Self::Unknown
+    }
 }
 
 impl HarnessModel {
@@ -352,6 +376,7 @@ impl HarnessModel {
             input_modalities: Vec::new(),
             efforts: Vec::new(),
             default_effort: None,
+            codex_fast: CodexFastCapability::Unknown,
         }
     }
 }
@@ -746,7 +771,9 @@ fn collect_codex_model(object: &Map<String, Value>, models: &mut Vec<HarnessMode
     )
     .map(efforts_from_value)
     .unwrap_or_default();
-    models.push(discovered_model(object, slug, efforts));
+    let mut model = discovered_model(object, slug, efforts);
+    model.codex_fast = codex_fast_capability_from_object(object);
+    models.push(model);
 }
 
 fn collect_open_code_models(value: &Value, models: &mut Vec<HarnessModel>) {
@@ -833,6 +860,41 @@ fn discovered_model(
         input_modalities: input_modalities_from_object(object),
         efforts,
         default_effort: first_string(object, MODEL_DEFAULT_EFFORT_KEYS),
+        codex_fast: CodexFastCapability::Unknown,
+    }
+}
+
+fn codex_fast_capability_from_object(object: &Map<String, Value>) -> CodexFastCapability {
+    const KEYS: &[&str] = &[
+        "serviceTiers",
+        "service_tiers",
+        "additionalSpeedTiers",
+        "additional_speed_tiers",
+    ];
+    let tier_metadata = KEYS.iter().find_map(|key| object.get(*key)).or_else(|| {
+        ["model", "metadata", "capabilities"]
+            .iter()
+            .filter_map(|key| object.get(*key).and_then(Value::as_object))
+            .find_map(|nested| KEYS.iter().find_map(|key| nested.get(*key)))
+    });
+    let Some(tiers) = tier_metadata else {
+        return CodexFastCapability::Unknown;
+    };
+    if value_mentions_fast_tier(tiers) {
+        CodexFastCapability::Supported
+    } else {
+        CodexFastCapability::Unsupported
+    }
+}
+
+fn value_mentions_fast_tier(value: &Value) -> bool {
+    match value {
+        Value::String(value) => value.eq_ignore_ascii_case("fast"),
+        Value::Array(values) => values.iter().any(value_mentions_fast_tier),
+        Value::Object(object) => object.iter().any(|(key, value)| {
+            key.eq_ignore_ascii_case("fast") || value_mentions_fast_tier(value)
+        }),
+        _ => false,
     }
 }
 
@@ -1266,6 +1328,54 @@ mod tests {
         assert!(model.display.is_none());
         assert!(model.context_window_tokens.is_none());
         assert!(model.input_modalities.is_empty());
+        assert_eq!(model.codex_fast, CodexFastCapability::Unknown);
+    }
+
+    #[test]
+    fn codex_fast_capability_distinguishes_modern_deprecated_and_absent_metadata() {
+        let models = codex_models_from_value(&serde_json::json!([
+            {
+                "id": "modern-fast",
+                "serviceTiers": [{"id": "fast", "name": "Fast", "description": "Fast"}]
+            },
+            {
+                "id": "modern-standard-only",
+                "serviceTiers": [{"id": "default", "name": "Standard", "description": "Standard"}]
+            },
+            {
+                "id": "deprecated-fast",
+                "additionalSpeedTiers": ["fast"]
+            },
+            {
+                "id": "legacy-cache"
+            }
+        ]));
+        let capabilities = models
+            .iter()
+            .map(|model| (model.value.as_str(), model.codex_fast))
+            .collect::<BTreeMap<_, _>>();
+
+        assert_eq!(capabilities["modern-fast"], CodexFastCapability::Supported);
+        assert_eq!(
+            capabilities["modern-standard-only"],
+            CodexFastCapability::Unsupported
+        );
+        assert_eq!(
+            capabilities["deprecated-fast"],
+            CodexFastCapability::Supported
+        );
+        assert_eq!(capabilities["legacy-cache"], CodexFastCapability::Unknown);
+    }
+
+    #[test]
+    fn older_cached_catalog_defaults_fast_capability_to_unknown() {
+        let model: HarnessModel = serde_json::from_value(serde_json::json!({
+            "value": "cached",
+            "efforts": []
+        }))
+        .unwrap();
+
+        assert_eq!(model.codex_fast, CodexFastCapability::Unknown);
     }
 
     #[test]
@@ -1346,6 +1456,7 @@ mod tests {
                             input_modalities: Vec::new(),
                             efforts: vec!["low".to_owned(), "medium".to_owned()],
                             default_effort: Some("low".to_owned()),
+                            codex_fast: CodexFastCapability::Unknown,
                         },
                         HarnessModel {
                             value: "basic".to_owned(),
@@ -1355,6 +1466,7 @@ mod tests {
                             input_modalities: Vec::new(),
                             efforts: vec!["low".to_owned(), "medium".to_owned()],
                             default_effort: None,
+                            codex_fast: CodexFastCapability::Unknown,
                         },
                     ],
                     fallback_efforts: vec![
@@ -1615,6 +1727,7 @@ mod tests {
                         input_modalities: Vec::new(),
                         efforts: vec!["high".to_owned()],
                         default_effort: None,
+                        codex_fast: CodexFastCapability::Unknown,
                     }],
                     fallback_efforts: vec!["high".to_owned()],
                 },
@@ -1694,6 +1807,7 @@ mod tests {
                             input_modalities: Vec::new(),
                             efforts: Vec::new(),
                             default_effort: None,
+                            codex_fast: CodexFastCapability::Unknown,
                         }],
                         fallback_efforts: Vec::new(),
                     },
@@ -1709,6 +1823,7 @@ mod tests {
                             input_modalities: Vec::new(),
                             efforts: vec!["High".to_owned()],
                             default_effort: None,
+                            codex_fast: CodexFastCapability::Unknown,
                         }],
                         fallback_efforts: Vec::new(),
                     },
@@ -1724,6 +1839,7 @@ mod tests {
                             input_modalities: Vec::new(),
                             efforts: Vec::new(),
                             default_effort: None,
+                            codex_fast: CodexFastCapability::Unknown,
                         }],
                         fallback_efforts: Vec::new(),
                     },
@@ -1763,6 +1879,7 @@ mod tests {
                         input_modalities: Vec::new(),
                         efforts: Vec::new(),
                         default_effort: None,
+                        codex_fast: CodexFastCapability::Unknown,
                     }],
                     fallback_efforts: Vec::new(),
                 },
@@ -1837,6 +1954,7 @@ mod tests {
                         input_modalities: Vec::new(),
                         efforts: vec!["low".to_owned()],
                         default_effort: None,
+                        codex_fast: CodexFastCapability::Unknown,
                     }],
                     fallback_efforts: vec!["low".to_owned()],
                 },
@@ -1872,6 +1990,7 @@ mod tests {
                         input_modalities: Vec::new(),
                         efforts: vec!["medium".to_owned()],
                         default_effort: Some("medium".to_owned()),
+                        codex_fast: CodexFastCapability::Unknown,
                     }],
                     fallback_efforts: vec!["medium".to_owned()],
                 },

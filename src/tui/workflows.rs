@@ -204,6 +204,9 @@ impl TuiApp {
             if override_config.effort.is_some() {
                 profile.effort = override_config.effort.clone();
             }
+            if let Some(service_tier) = override_config.codex_service_tier {
+                profile.codex_service_tier = service_tier.profile_tier();
+            }
         }
         if let Some(approval_policy) = self
             .workflow_node_override(workflow_id, &step.id)
@@ -225,6 +228,7 @@ impl TuiApp {
         if profile.harness != harness {
             profile.model = None;
             profile.effort = None;
+            profile.codex_service_tier = None;
         }
         profile.harness = harness;
         effective_profile_with_effort(
@@ -310,6 +314,7 @@ impl TuiApp {
                             harness: override_config.harness,
                             model: override_config.model.clone(),
                             effort: override_config.effort.clone(),
+                            codex_service_tier: override_config.codex_service_tier,
                             codex_sandbox: None,
                             approval_policy: override_config.approval_policy,
                             skill: override_config.skill.clone(),
@@ -556,6 +561,7 @@ fn fallback_profile_for_step(step: &Step) -> HarnessProfile {
             harness: step.harness,
             model: None,
             effort: None,
+            codex_service_tier: None,
             codex_sandbox: None,
             approval_policy: None,
         })

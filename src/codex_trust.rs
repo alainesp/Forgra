@@ -889,6 +889,7 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model: None,
                 effort: None,
+                codex_service_tier: None,
                 codex_sandbox: None,
                 approval_policy: Some(ApprovalPolicy::FullAccess),
             },

@@ -101,6 +101,8 @@ pub struct HarnessInvocationActual {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_process_key: Option<String>,
@@ -122,6 +124,7 @@ impl HarnessInvocationActual {
         fill_missing(&mut self.turn_id, other.turn_id);
         fill_missing(&mut self.model, other.model);
         fill_missing(&mut self.effort, other.effort);
+        fill_missing(&mut self.service_tier, other.service_tier);
         fill_missing(&mut self.provider, other.provider);
         fill_missing(&mut self.codex_process_key, other.codex_process_key);
         fill_missing(&mut self.codex_process_cwd, other.codex_process_cwd);
@@ -202,6 +205,8 @@ pub struct HarnessInvocationAudit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_sandbox: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_approval: Option<String>,
@@ -238,9 +243,13 @@ pub struct StepHarnessInvocationSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_service_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -275,8 +284,10 @@ impl From<&HarnessInvocationAudit> for StepHarnessInvocationSummary {
             status: audit.status,
             requested_model: audit.requested_model.clone(),
             requested_effort: audit.requested_effort.clone(),
+            requested_service_tier: audit.requested_service_tier.clone(),
             actual_model: actual.and_then(|actual| actual.model.clone()),
             actual_effort: actual.and_then(|actual| actual.effort.clone()),
+            actual_service_tier: actual.and_then(|actual| actual.service_tier.clone()),
             actual_provider: actual.and_then(|actual| actual.provider.clone()),
             actual_thread_id: actual.and_then(|actual| actual.thread_id.clone()),
             actual_turn_id: actual.and_then(|actual| actual.turn_id.clone()),
@@ -1069,6 +1080,7 @@ mod tests {
             turn_id: None,
             model: Some("gpt-5".to_owned()),
             effort: Some("medium".to_owned()),
+            service_tier: None,
             provider: Some("openai".to_owned()),
             codex_process_key: Some("pool-key".to_owned()),
             codex_process_cwd: Some(Utf8PathBuf::from("worktree")),
@@ -1089,6 +1101,7 @@ mod tests {
             turn_id: Some("turn-filled".to_owned()),
             model: Some("gpt-5.1".to_owned()),
             effort: None,
+            service_tier: None,
             provider: None,
             codex_process_key: None,
             codex_process_cwd: None,

@@ -108,6 +108,7 @@ pub(super) enum ComposerFocus {
     Preset,
     Model,
     Effort,
+    Speed,
 }
 
 const INTERACTIVE_COMPOSER_FOCUS_ORDER: &[ComposerFocus] = &[
@@ -117,6 +118,7 @@ const INTERACTIVE_COMPOSER_FOCUS_ORDER: &[ComposerFocus] = &[
     ComposerFocus::Preset,
     ComposerFocus::Model,
     ComposerFocus::Effort,
+    ComposerFocus::Speed,
 ];
 const WORKFLOW_COMPOSER_FOCUS_ORDER: &[ComposerFocus] = &[
     ComposerFocus::Prompt,
@@ -131,6 +133,7 @@ pub(super) enum ComposerChip {
     Preset,
     Model,
     Effort,
+    Speed,
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +179,7 @@ struct ComposerWorkflowPreviewRender<'a> {
 pub(super) struct ComposerTargetConfig {
     pub(super) model: Option<String>,
     pub(super) effort: Option<String>,
+    pub(super) codex_service_tier: Option<CodexServiceTierOverride>,
     pub(super) model_presets: Vec<String>,
 }
 
@@ -184,6 +188,7 @@ impl ComposerTargetConfig {
         HarnessOptions {
             model: normalized_optional_value(self.model.as_deref()),
             effort: normalized_optional_value(self.effort.as_deref()),
+            codex_service_tier: self.codex_service_tier,
             codex_sandbox: None,
             approval_policy: None,
         }
@@ -788,6 +793,9 @@ pub(super) enum ComposerPopover {
         value: String,
         selected_entry: Option<usize>,
     },
+    Speed {
+        selected: usize,
+    },
     WorkflowHarness {
         step_id: String,
         selected: usize,
@@ -801,6 +809,10 @@ pub(super) enum ComposerPopover {
         step_id: String,
         value: String,
         selected_entry: Option<usize>,
+    },
+    WorkflowSpeed {
+        step_id: String,
+        selected: usize,
     },
     WorkflowApproval {
         step_id: String,
@@ -837,6 +849,7 @@ enum ComposerWorkflowTitleMenuAction {
     EditHarness,
     EditModel,
     EditEffort,
+    EditSpeed,
     EditApproval,
     EditSkill,
     ResetSkill,
@@ -1337,6 +1350,20 @@ impl TuiApp {
                     ComposerChip::Effort,
                     target_config.effort.unwrap_or_default(),
                 );
+                if self.composer.interactive_harness == InteractiveHarness::Codex {
+                    self.push_composer_header_separator(&mut spans, &mut x);
+                    self.push_composer_control(
+                        &mut spans,
+                        &mut x,
+                        y,
+                        ComposerChip::Speed,
+                        target_config
+                            .codex_service_tier
+                            .map(CodexServiceTierOverride::display_label)
+                            .unwrap_or("Profile default")
+                            .to_owned(),
+                    );
+                }
             }
         }
         self.push_composer_image_chips(&mut spans, &mut x);
@@ -1893,6 +1920,24 @@ impl TuiApp {
                     },
                 );
             }
+            ComposerPopover::Speed { selected } => {
+                let entries = self.composer_speed_entries();
+                let labels = entries
+                    .iter()
+                    .map(|(label, _, _)| label.clone())
+                    .collect::<Vec<_>>();
+                self.render_composer_list_popover(
+                    frame,
+                    area,
+                    ComposerChip::Speed,
+                    ListPopoverRender {
+                        title: "Speed",
+                        entries: &labels,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::ComposerSpeedEntry,
+                    },
+                );
+            }
             ComposerPopover::Preset { selected } => {
                 let entries = composer_preset_entries();
                 self.render_composer_list_popover(
@@ -1990,6 +2035,27 @@ impl TuiApp {
                         selected_entry: *selected_entry,
                         entries: &entries,
                         hit_kind: PopoverHitKind::ComposerWorkflowEffortEntry,
+                    },
+                );
+            }
+            ComposerPopover::WorkflowSpeed { step_id, selected } => {
+                let entries = self
+                    .composer_workflow_step(step_id)
+                    .map(|step| self.workflow_speed_entries(&self.composer.workflow_id, &step))
+                    .unwrap_or_default();
+                let labels = entries
+                    .iter()
+                    .map(|(label, _, _)| label.clone())
+                    .collect::<Vec<_>>();
+                self.render_composer_workflow_title_list_popover(
+                    frame,
+                    area,
+                    step_id,
+                    ListPopoverRender {
+                        title: "Speed",
+                        entries: &labels,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::ComposerWorkflowSpeedEntry,
                     },
                 );
             }
@@ -2804,6 +2870,24 @@ impl TuiApp {
             });
         }
 
+        if composer_workflow_step_has_profile(step)
+            && self
+                .effective_workflow_step_profile(workflow_id, step)
+                .harness
+                .real_kind()
+                == HarnessKind::Codex
+        {
+            let configured = override_config
+                .and_then(|override_config| override_config.codex_service_tier)
+                .map(CodexServiceTierOverride::display_label)
+                .unwrap_or("Profile default");
+            entries.push(ComposerWorkflowTitleMenuEntry {
+                label: format!("Speed: {configured}"),
+                action: ComposerWorkflowTitleMenuAction::EditSpeed,
+                trailing_action: None,
+            });
+        }
+
         entries
     }
 
@@ -2868,6 +2952,12 @@ impl TuiApp {
                 self.composer.clear_selection();
                 self.composer.focus =
                     next_composer_focus_for_mode(self.composer.focus, self.composer.mode);
+                if self.composer.focus == ComposerFocus::Speed
+                    && self.composer.interactive_harness != InteractiveHarness::Codex
+                {
+                    self.composer.focus =
+                        next_composer_focus_for_mode(self.composer.focus, self.composer.mode);
+                }
                 self.composer.reset_caret_blink();
             }
             KeyCode::BackTab => {
@@ -2876,6 +2966,12 @@ impl TuiApp {
                 self.composer.clear_selection();
                 self.composer.focus =
                     previous_composer_focus_for_mode(self.composer.focus, self.composer.mode);
+                if self.composer.focus == ComposerFocus::Speed
+                    && self.composer.interactive_harness != InteractiveHarness::Codex
+                {
+                    self.composer.focus =
+                        previous_composer_focus_for_mode(self.composer.focus, self.composer.mode);
+                }
                 self.composer.reset_caret_blink();
             }
             KeyCode::Enter => {
@@ -3386,10 +3482,23 @@ impl TuiApp {
                     selected_entry,
                 })
             }
+            ComposerFocus::Speed
+                if self.composer.mode == ComposerMode::Interactive
+                    && self.composer.interactive_harness == InteractiveHarness::Codex =>
+            {
+                let tier = self.composer.active_target_config().codex_service_tier;
+                let entries = self.composer_speed_entries();
+                let selected = entries
+                    .iter()
+                    .position(|(_, candidate, _)| *candidate == tier)
+                    .unwrap_or(0);
+                Some(ComposerPopover::Speed { selected })
+            }
             ComposerFocus::Prompt
             | ComposerFocus::Preset
             | ComposerFocus::Model
-            | ComposerFocus::Effort => None,
+            | ComposerFocus::Effort
+            | ComposerFocus::Speed => None,
         };
     }
 
@@ -3443,6 +3552,21 @@ impl TuiApp {
                     step_id: step.id.clone(),
                     field: ComposerWorkflowField::Effort,
                     area: Rect::default(),
+                });
+                true
+            }
+            ComposerWorkflowTitleMenuAction::EditSpeed => {
+                let entries = self.workflow_speed_entries(workflow_id, step);
+                let current = self
+                    .workflow_node_override(workflow_id, &step.id)
+                    .and_then(|override_config| override_config.codex_service_tier);
+                let selected = entries
+                    .iter()
+                    .position(|(_, tier, _)| *tier == current)
+                    .unwrap_or(0);
+                self.composer.popover = Some(ComposerPopover::WorkflowSpeed {
+                    step_id: step.id.clone(),
+                    selected,
                 });
                 true
             }
@@ -3526,6 +3650,9 @@ impl TuiApp {
                     override_config.harness = Some(harness);
                     override_config.model = profile.model;
                     override_config.effort = profile.effort;
+                    if harness.real_kind() != HarnessKind::Codex {
+                        override_config.codex_service_tier = None;
+                    }
                     if !harness_supports_approval_policy(harness) {
                         override_config.approval_policy = None;
                     }
@@ -3540,8 +3667,23 @@ impl TuiApp {
             return false;
         }
         let workflow_id = self.composer.workflow_id.clone();
+        let reset_fast = self.composer_workflow_step(step_id).is_some_and(|step| {
+            let mut profile = self.effective_workflow_step_profile(&workflow_id, &step);
+            profile.model = normalized_optional_value(Some(model));
+            self.workflow_node_override(&workflow_id, step_id)
+                .is_some_and(|override_config| {
+                    override_config.codex_service_tier == Some(CodexServiceTierOverride::Fast)
+                })
+                && self
+                    .model_catalog
+                    .codex_fast_capability(profile.model.as_deref())
+                    == CodexFastCapability::Unsupported
+        });
         self.update_workflow_node_override(&workflow_id, step_id, |override_config| {
             override_config.model = normalized_optional_value(Some(model));
+            if reset_fast {
+                override_config.codex_service_tier = None;
+            }
         })
     }
 
@@ -3693,6 +3835,30 @@ impl TuiApp {
                     self.composer.popover = previous;
                 }
             }
+            PopoverHitKind::ComposerWorkflowSpeedEntry(index) => {
+                let previous = self.composer.popover.clone();
+                let Some(ComposerPopover::WorkflowSpeed { step_id, .. }) = previous.clone() else {
+                    return;
+                };
+                let entries = self
+                    .composer_workflow_step(&step_id)
+                    .map(|step| self.workflow_speed_entries(&self.composer.workflow_id, &step))
+                    .unwrap_or_default();
+                if let Some((_, tier, true)) = entries.get(index)
+                    && self.ensure_workspace_owner("update workflow overrides")
+                {
+                    let workflow_id = self.composer.workflow_id.clone();
+                    self.update_workflow_node_override(&workflow_id, &step_id, |override_config| {
+                        override_config.codex_service_tier = *tier;
+                    });
+                    self.composer.popover = Some(ComposerPopover::WorkflowSpeed {
+                        step_id,
+                        selected: index,
+                    });
+                } else {
+                    self.composer.popover = previous;
+                }
+            }
             PopoverHitKind::ComposerWorkflowApprovalEntry(index) => {
                 let previous = self.composer.popover.clone();
                 let Some(ComposerPopover::WorkflowApproval { step_id, .. }) = previous.clone()
@@ -3828,6 +3994,22 @@ impl TuiApp {
                             }
                             ComposerMode::Interactive => {
                                 if let Some(harness) = InteractiveHarness::all().nth(selected) {
+                                    if harness != InteractiveHarness::Codex {
+                                        if self.composer.interactive_harness
+                                            == InteractiveHarness::Codex
+                                        {
+                                            self.composer
+                                                .targets
+                                                .entry(InteractiveHarness::Codex)
+                                                .or_default()
+                                                .codex_service_tier = None;
+                                        }
+                                        self.composer
+                                            .targets
+                                            .entry(harness)
+                                            .or_default()
+                                            .codex_service_tier = None;
+                                    }
                                     self.composer.interactive_harness = harness;
                                 }
                             }
@@ -3909,6 +4091,15 @@ impl TuiApp {
                         .unwrap_or(value);
                     self.composer.active_target_config_mut().model =
                         normalized_optional_value(Some(&model));
+                    let active = self.composer.active_target_config();
+                    if active.codex_service_tier == Some(CodexServiceTierOverride::Fast)
+                        && self
+                            .model_catalog
+                            .codex_fast_capability(active.model.as_deref())
+                            == CodexFastCapability::Unsupported
+                    {
+                        self.composer.active_target_config_mut().codex_service_tier = None;
+                    }
                     self.persist_composer_config();
                 }
                 _ => {
@@ -3975,6 +4166,33 @@ impl TuiApp {
                             selected_entry,
                         });
                     }
+                }
+            }
+            ComposerPopover::Speed { mut selected } => {
+                let entries = self.composer_speed_entries();
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Down | KeyCode::Tab => {
+                        selected = next_index(selected, entries.len());
+                        self.composer.popover = Some(ComposerPopover::Speed { selected });
+                    }
+                    KeyCode::Up | KeyCode::BackTab => {
+                        selected = previous_index(selected, entries.len());
+                        self.composer.popover = Some(ComposerPopover::Speed { selected });
+                    }
+                    KeyCode::Enter => {
+                        if !self.ensure_workspace_owner("update composer settings") {
+                            self.composer.popover = Some(ComposerPopover::Speed { selected });
+                            return;
+                        }
+                        if let Some((_, tier, true)) = entries.get(selected) {
+                            self.composer.active_target_config_mut().codex_service_tier = *tier;
+                            self.persist_composer_config();
+                        } else {
+                            self.composer.popover = Some(ComposerPopover::Speed { selected });
+                        }
+                    }
+                    _ => self.composer.popover = Some(ComposerPopover::Speed { selected }),
                 }
             }
             ComposerPopover::WorkflowHarness {
@@ -4155,6 +4373,52 @@ impl TuiApp {
                             value,
                             selected_entry,
                         });
+                    }
+                }
+            }
+            ComposerPopover::WorkflowSpeed {
+                step_id,
+                mut selected,
+            } => {
+                let entries = self
+                    .composer_workflow_step(&step_id)
+                    .map(|step| self.workflow_speed_entries(&self.composer.workflow_id, &step))
+                    .unwrap_or_default();
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Down | KeyCode::Tab => {
+                        selected = next_index(selected, entries.len());
+                        self.composer.popover =
+                            Some(ComposerPopover::WorkflowSpeed { step_id, selected });
+                    }
+                    KeyCode::Up | KeyCode::BackTab => {
+                        selected = previous_index(selected, entries.len());
+                        self.composer.popover =
+                            Some(ComposerPopover::WorkflowSpeed { step_id, selected });
+                    }
+                    KeyCode::Enter => {
+                        if !self.ensure_workspace_owner("update workflow overrides") {
+                            self.composer.popover =
+                                Some(ComposerPopover::WorkflowSpeed { step_id, selected });
+                            return;
+                        }
+                        if let Some((_, tier, true)) = entries.get(selected) {
+                            let workflow_id = self.composer.workflow_id.clone();
+                            self.update_workflow_node_override(
+                                &workflow_id,
+                                &step_id,
+                                |override_config| {
+                                    override_config.codex_service_tier = *tier;
+                                },
+                            );
+                        } else {
+                            self.composer.popover =
+                                Some(ComposerPopover::WorkflowSpeed { step_id, selected });
+                        }
+                    }
+                    _ => {
+                        self.composer.popover =
+                            Some(ComposerPopover::WorkflowSpeed { step_id, selected });
                     }
                 }
             }
@@ -6317,6 +6581,9 @@ impl TuiApp {
             .cloned()
             .unwrap_or_default();
         let harness_kind = harness.harness_kind();
+        if harness_kind != HarnessKind::Codex {
+            config.codex_service_tier = None;
+        }
         if config.model.is_none() {
             config.model = self.model_catalog.default_model_for_harness(harness_kind);
         }
@@ -6358,6 +6625,9 @@ impl TuiApp {
             let profile = profile_for_role_or_default(&config, role);
             options.approval_policy = profile.approval_policy;
             options.codex_sandbox = profile.codex_sandbox;
+            if options.codex_service_tier.is_none() {
+                options.codex_service_tier = profile.codex_service_tier.map(Into::into);
+            }
         }
         options
     }
@@ -6372,6 +6642,79 @@ impl TuiApp {
             target_config.model.as_deref(),
             target_config.effort.as_deref(),
         )
+    }
+
+    fn composer_speed_entries(&self) -> Vec<(String, Option<CodexServiceTierOverride>, bool)> {
+        if self.composer.interactive_harness != InteractiveHarness::Codex {
+            return Vec::new();
+        }
+        let target = self.effective_composer_target_config(
+            InteractiveHarness::Codex,
+            self.composer.interactive_preset,
+        );
+        let fast_supported = self
+            .model_catalog
+            .codex_fast_capability(target.model.as_deref())
+            != CodexFastCapability::Unsupported;
+        vec![
+            ("Profile default".to_owned(), None, true),
+            (
+                "Codex default".to_owned(),
+                Some(CodexServiceTierOverride::CodexDefault),
+                true,
+            ),
+            (
+                "Standard".to_owned(),
+                Some(CodexServiceTierOverride::Standard),
+                true,
+            ),
+            (
+                if fast_supported {
+                    "Fast".to_owned()
+                } else {
+                    "Fast (unsupported by model)".to_owned()
+                },
+                Some(CodexServiceTierOverride::Fast),
+                fast_supported,
+            ),
+        ]
+    }
+
+    fn workflow_speed_entries(
+        &self,
+        workflow_id: &str,
+        step: &Step,
+    ) -> Vec<(String, Option<CodexServiceTierOverride>, bool)> {
+        let profile = self.effective_workflow_step_profile(workflow_id, step);
+        if profile.harness.real_kind() != HarnessKind::Codex {
+            return Vec::new();
+        }
+        let fast_supported = self
+            .model_catalog
+            .codex_fast_capability(profile.model.as_deref())
+            != CodexFastCapability::Unsupported;
+        vec![
+            ("Profile default".to_owned(), None, true),
+            (
+                "Codex default".to_owned(),
+                Some(CodexServiceTierOverride::CodexDefault),
+                true,
+            ),
+            (
+                "Standard".to_owned(),
+                Some(CodexServiceTierOverride::Standard),
+                true,
+            ),
+            (
+                if fast_supported {
+                    "Fast".to_owned()
+                } else {
+                    "Fast (unsupported by model)".to_owned()
+                },
+                Some(CodexServiceTierOverride::Fast),
+                fast_supported,
+            ),
+        ]
     }
 
     pub(super) fn persist_composer_config(&mut self) {
@@ -6417,6 +6760,7 @@ pub(super) fn composer_chip_style(
         ComposerChip::Preset => palette.skipped,
         ComposerChip::Model => palette.warning,
         ComposerChip::Effort => palette.success,
+        ComposerChip::Speed => palette.accent,
     };
     let style = Style::default().fg(color);
     if focused {
@@ -6497,6 +6841,7 @@ pub(super) fn composer_focus_for_chip(chip: ComposerChip) -> ComposerFocus {
         ComposerChip::Preset => ComposerFocus::Preset,
         ComposerChip::Model => ComposerFocus::Model,
         ComposerChip::Effort => ComposerFocus::Effort,
+        ComposerChip::Speed => ComposerFocus::Speed,
     }
 }
 

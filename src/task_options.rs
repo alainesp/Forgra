@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::artifacts::{AutomationTaskSource, TaskDeliveryOptions, TaskMetadata};
-use crate::harness_adapters::{ApprovalPolicy, CodexSandboxMode};
+use crate::harness_adapters::{ApprovalPolicy, CodexSandboxMode, CodexServiceTierOverride};
 use crate::harness_config::HarnessProfile;
 use crate::labels::normalize_labels;
 use crate::workflows::types::{
@@ -16,6 +16,8 @@ pub struct StepHarnessOverride {
     pub harness: Option<HarnessKind>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_service_tier: Option<CodexServiceTierOverride>,
     pub codex_sandbox: Option<CodexSandboxMode>,
     pub approval_policy: Option<ApprovalPolicy>,
     pub skill: Option<StepSkillOverride>,
@@ -26,6 +28,7 @@ impl StepHarnessOverride {
         self.harness.is_none()
             && self.model.is_none()
             && self.effort.is_none()
+            && self.codex_service_tier.is_none()
             && self.codex_sandbox.is_none()
             && self.approval_policy.is_none()
             && self.skill.is_none()
@@ -345,6 +348,36 @@ mod tests {
             options.harness_override_for_step("model"),
             Some(&model_override)
         );
+    }
+
+    #[test]
+    fn service_tier_override_round_trips_and_legacy_json_defaults() {
+        let options = TaskOptions::with_step_harness_overrides([(
+            "plan".to_owned(),
+            StepHarnessOverride {
+                codex_service_tier: Some(CodexServiceTierOverride::Fast),
+                ..StepHarnessOverride::default()
+            },
+        )]);
+        let value = serde_json::to_value(&options).unwrap();
+        let restored: TaskOptions = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            restored
+                .harness_override_for_step("plan")
+                .and_then(|override_config| override_config.codex_service_tier),
+            Some(CodexServiceTierOverride::Fast)
+        );
+
+        let legacy: StepHarnessOverride = serde_json::from_value(serde_json::json!({
+            "harness": null,
+            "model": null,
+            "effort": null,
+            "codex_sandbox": null,
+            "approval_policy": null,
+            "skill": null
+        }))
+        .unwrap();
+        assert_eq!(legacy.codex_service_tier, None);
     }
 
     #[test]

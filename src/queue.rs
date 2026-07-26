@@ -12257,6 +12257,7 @@ mod tests {
                     harness: HarnessKind::Claude,
                     model: Some("sonnet".to_owned()),
                     effort: Some("max".to_owned()),
+                    codex_service_tier: None,
                     codex_sandbox: None,
                     approval_policy: None,
                 },

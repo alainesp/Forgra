@@ -47,7 +47,7 @@ Keep the four configuration/state files separate:
 
 | File | Authority |
 | --- | --- |
-| `.forgra/config.json` | Harness profiles, models/efforts, approval and Codex sandbox policy, queue checks, worktree reuse, automation, and project environment setup. |
+| `.forgra/config.json` | Harness profiles, models/efforts, Codex service tier, approval and Codex sandbox policy, queue checks, worktree reuse, automation, and project environment setup. |
 | `.forgra/prompts.json` | Project-scoped prompt overrides, versioned independently and written with the same crash-safe atomic persistence used by task artifacts. |
 | `.forgra/tui.json` | User-facing TUI preferences, workflow overrides/delivery snapshots, scheduler settings, connectors, labels, Git behavior, and onboarding. |
 | `.forgra/tui-state.json` | Runtime workspace restoration listed above. |
@@ -64,7 +64,7 @@ Contract-defining TUI defaults:
 
 `.forgra/config.json` and `.forgra/tui.json` are recursively strict current-version schemas. Unknown top-level or nested fields produce ordinary parse errors. Loaders warn and use defaults; settings writes refuse to rewrite an invalid existing file.
 
-General Settings exposes `git`, `git_conflict_resolution`, `ask`, `plan`, `implement`, and `review` role profiles with harness, model, effort, and supported approval pickers. Editing Ask persists `roles.ask` and its profile through the same trust synchronization used by the other roles. An untrusted Codex Full Access selection is shown as ignored until explicitly reselected and trusted.
+General Settings exposes `git`, `git_conflict_resolution`, `ask`, `plan`, `implement`, and `review` role profiles with harness, model, effort, Speed, and supported approval pickers. Speed is shown only for Codex profiles and offers Inherit (Codex default), Standard, and Fast. Fast is disabled with a capability explanation for catalog-known unsupported models but remains selectable when capability is unknown. Editing Ask persists `roles.ask` and its profile through the same trust synchronization used by the other roles. An untrusted Codex Full Access selection is shown as ignored until explicitly reselected and trusted.
 
 The supported project environment recipe is `project_environment.setup.kind = "visual_studio_dev_shell"` on Windows, with installation/host/target architecture fields. It is resolved through Visual Studio tooling and injected into project-facing checks, harnesses, Codex app-server workers, and local terminals. Resolution failure warns and continues without injection. Internal git plumbing and queued `/git` commands do not receive it.
 
@@ -115,6 +115,8 @@ Dashboard automatic archiving uses `TaskMetadata.updated_at`. Only completed, de
 ## Composer workflows
 
 Workflow mode launches registered workflow graphs; interactive mode opens Codex app-server or supported harness PTY sessions. Workflow selectors and skill commands are generated from the registry and discovered skill roots.
+
+Codex workflow steps and interactive composer targets expose a Speed chip with Profile default, Codex default, Standard, and Fast. Non-Codex targets omit it. User-driven harness or model changes clear a Codex-only value or reset known-unsupported Fast to the appropriate default; loading a catalog does not rewrite persisted choices. Chips continue to show configured values, while task and interactive-session details separately show requested and app-server-effective tiers, using unknown when telemetry is absent.
 
 | Surface | Durable behavior |
 | --- | --- |

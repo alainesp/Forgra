@@ -39,11 +39,13 @@ use crate::doctor::{DoctorReport, HarnessCapability, ToolCheck};
 use crate::git::{GitRepo, WorktreePruneReport};
 use crate::github::{GitHubBacklogSource, GitHubPrMode, GitHubRepo, GitHubTaskSource};
 use crate::harness_adapters::{
-    ApprovalPolicy, CodexSandboxMode, FakeAction, FakeHarnessAdapter, HarnessAdapterMap,
-    HarnessLiveAnswer, HarnessOptions, HarnessQuestionKind, HarnessTerminalSize,
+    ApprovalPolicy, CodexSandboxMode, CodexServiceTierOverride, FakeAction, FakeHarnessAdapter,
+    HarnessAdapterMap, HarnessLiveAnswer, HarnessOptions, HarnessQuestionKind, HarnessTerminalSize,
     HarnessUserQuestion,
 };
-use crate::harness_catalog::{HarnessCatalog, HarnessCatalogEntry, HarnessModel};
+use crate::harness_catalog::{
+    CodexFastCapability, HarnessCatalog, HarnessCatalogEntry, HarnessModel,
+};
 use crate::harness_config::{HarnessProfile, config_path as forgra_config_path};
 use crate::prompt_catalog::{PromptCatalog, PromptValues};
 use crate::queue::{
@@ -552,6 +554,8 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
             status: InteractiveSessionTurnStatus::Completed,
             turn_generation: Some(1),
             requested_model: Some("gpt-5.3-codex".to_owned()),
+            requested_service_tier: None,
+            effective_service_tier: None,
             started_at: Some(base),
             completed_at: Some(base + time::Duration::seconds(60)),
             usage: StepUsageMetrics {
@@ -564,6 +568,8 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
             status: InteractiveSessionTurnStatus::Completed,
             turn_generation: Some(2),
             requested_model: Some("gpt-5.3-codex".to_owned()),
+            requested_service_tier: None,
+            effective_service_tier: None,
             started_at: Some(base + time::Duration::seconds(70)),
             completed_at: Some(base + time::Duration::seconds(100)),
             usage: StepUsageMetrics {
@@ -576,6 +582,8 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
             status: InteractiveSessionTurnStatus::Pending,
             turn_generation: None,
             requested_model: Some("gpt-5.3-codex".to_owned()),
+            requested_service_tier: None,
+            effective_service_tier: None,
             started_at: None,
             completed_at: None,
             usage: StepUsageMetrics::default(),
@@ -675,6 +683,8 @@ fn dashboard_interactive_turns_truncate_to_first_ellipsis_and_latest() {
             status: InteractiveSessionTurnStatus::Pending,
             turn_generation: None,
             requested_model: Some("gpt-5.3-codex".to_owned()),
+            requested_service_tier: None,
+            effective_service_tier: None,
             started_at: None,
             completed_at: None,
             usage: StepUsageMetrics::default(),
@@ -6158,7 +6168,7 @@ fn composer_focus_cycles_by_mode_order() {
     );
     assert_eq!(
         previous_composer_focus_for_mode(ComposerFocus::Prompt, ComposerMode::Interactive),
-        ComposerFocus::Effort
+        ComposerFocus::Speed
     );
     assert_eq!(
         next_composer_focus_for_mode(ComposerFocus::Target, ComposerMode::Workflow),
@@ -6176,6 +6186,30 @@ fn composer_focus_cycles_by_mode_order() {
         previous_composer_focus_for_mode(ComposerFocus::Effort, ComposerMode::Workflow),
         ComposerFocus::Target
     );
+}
+
+#[test]
+fn non_codex_interactive_focus_skips_codex_speed_control() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.composer.mode = ComposerMode::Interactive;
+    app.composer.interactive_harness = InteractiveHarness::Claude;
+    app.composer.focus = ComposerFocus::Effort;
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(app.composer.focus, ComposerFocus::Prompt);
+    app.handle_key(
+        KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(app.composer.focus, ComposerFocus::Effort);
 }
 
 #[test]
@@ -6298,9 +6332,112 @@ fn interactive_harness_metadata_round_trips() {
 fn form_and_settings_focus_cycle_in_declared_order() {
     assert_eq!(SettingsColumn::Harness.next(), SettingsColumn::Model);
     assert_eq!(SettingsColumn::Model.next(), SettingsColumn::Effort);
-    assert_eq!(SettingsColumn::Effort.next(), SettingsColumn::Approval);
+    assert_eq!(SettingsColumn::Effort.next(), SettingsColumn::Speed);
+    assert_eq!(SettingsColumn::Speed.next(), SettingsColumn::Approval);
     assert_eq!(SettingsColumn::Approval.next(), SettingsColumn::Harness);
     assert_eq!(SettingsColumn::Harness.previous(), SettingsColumn::Approval);
+}
+
+#[test]
+fn settings_speed_picker_gates_fast_persists_standard_and_clears_for_non_codex() {
+    let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        r#"{
+            "harness_profiles": {
+                "git": { "harness": "codex", "model": "standard-only" }
+            },
+            "roles": { "git": "git" }
+        }"#,
+    );
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Role(0);
+    app.settings.selected_column = SettingsColumn::Speed;
+    app.model_catalog = HarnessCatalog {
+        harnesses: BTreeMap::from([(
+            HarnessKind::Codex,
+            HarnessCatalogEntry {
+                models: vec![HarnessModel {
+                    value: "standard-only".to_owned(),
+                    display: None,
+                    is_default: true,
+                    context_window_tokens: None,
+                    input_modalities: Vec::new(),
+                    efforts: Vec::new(),
+                    default_effort: None,
+                    codex_fast: CodexFastCapability::Unsupported,
+                }],
+                fallback_efforts: Vec::new(),
+            },
+        )]),
+    };
+
+    assert_eq!(
+        app.settings_speed_entries(HarnessRole::Git),
+        vec![
+            ("Inherit (Codex default)".to_owned(), None, true),
+            (
+                "Standard".to_owned(),
+                Some(crate::harness_adapters::CodexServiceTier::Standard),
+                true,
+            ),
+            (
+                "Fast (unsupported by model)".to_owned(),
+                Some(crate::harness_adapters::CodexServiceTier::Fast),
+                false,
+            ),
+        ]
+    );
+    let text = render_to_text(&mut app, 120, 24);
+    assert!(text.contains("Speed"), "{text}");
+
+    app.settings.popover = Some(SettingsPopover::Speed { selected: 2 });
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::Speed { selected: 2 })
+    ));
+
+    app.settings.popover = Some(SettingsPopover::Speed { selected: 1 });
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let value: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(forgra_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(
+        value["harness_profiles"]["git"]["codex_service_tier"],
+        "standard"
+    );
+
+    let selected = app
+        .harness_picker_entries(HarnessKind::Codex)
+        .iter()
+        .position(|harness| *harness == HarnessKind::Claude)
+        .unwrap();
+    app.settings.popover = Some(SettingsPopover::Harness { selected });
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let value: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(forgra_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(value["harness_profiles"]["git"]["harness"], "claude");
+    assert!(
+        value["harness_profiles"]["git"]
+            .get("codex_service_tier")
+            .is_none()
+    );
 }
 
 #[test]
@@ -8110,6 +8247,7 @@ fn startup_recovery_converts_start_manifest_to_resume_and_preserves_run_options(
                 harness: Some(HarnessKind::Claude),
                 model: Some("sonnet-preserved".to_owned()),
                 effort: Some("high".to_owned()),
+                codex_service_tier: None,
                 codex_sandbox: Some(CodexSandboxMode::WorkspaceWrite),
                 approval_policy: Some(ApprovalPolicy::Auto),
                 skill: Some(StepSkillOverride::Skill("reviewer".to_owned())),
@@ -18817,6 +18955,7 @@ fn task_detail_shows_latest_harness_invocation_summary_and_audit_artifact() {
         cwd: root.clone(),
         requested_model: Some("gpt-5.5".to_owned()),
         requested_effort: Some("xhigh".to_owned()),
+        requested_service_tier: Some("fast".to_owned()),
         requested_sandbox: Some("read-only".to_owned()),
         requested_approval: Some("ask_user".to_owned()),
         image_attachments: Vec::new(),
@@ -28560,6 +28699,7 @@ async fn onboarding_ai_requests_use_configured_plan_profile_and_launch_directory
                         input_modalities: Vec::new(),
                         efforts: Vec::new(),
                         default_effort: None,
+                        codex_fast: CodexFastCapability::Unknown,
                     }],
                     fallback_efforts: Vec::new(),
                 },
@@ -28575,6 +28715,7 @@ async fn onboarding_ai_requests_use_configured_plan_profile_and_launch_directory
                         input_modalities: Vec::new(),
                         efforts: Vec::new(),
                         default_effort: None,
+                        codex_fast: CodexFastCapability::Unknown,
                     }],
                     fallback_efforts: Vec::new(),
                 },
@@ -30250,6 +30391,7 @@ fn saving_composer_config_preserves_existing_fields() {
         ComposerTargetConfig {
             model: Some("anthropic/claude-sonnet".to_owned()),
             effort: Some("high".to_owned()),
+            codex_service_tier: None,
             model_presets: vec!["anthropic/claude-sonnet".to_owned()],
         },
     );
@@ -30259,6 +30401,7 @@ fn saving_composer_config_preserves_existing_fields() {
             harness: HarnessKind::OpenCode,
             model: Some("opencode/gpt-5.5".to_owned()),
             effort: Some("none".to_owned()),
+            codex_service_tier: None,
             codex_sandbox: None,
             approval_policy: None,
         },
@@ -30269,6 +30412,7 @@ fn saving_composer_config_preserves_existing_fields() {
             harness: HarnessKind::Codex,
             model: None,
             effort: None,
+            codex_service_tier: None,
             codex_sandbox: None,
             approval_policy: Some(ApprovalPolicy::FullAccess),
         },
@@ -33428,6 +33572,7 @@ fn settings_creates_and_trusts_dedicated_ask_profile() {
             harness: HarnessKind::Codex,
             model: Some("ask-model".to_owned()),
             effort: Some("xhigh".to_owned()),
+            codex_service_tier: None,
             codex_sandbox: Some(CodexSandboxMode::DangerFullAccess),
             approval_policy: Some(ApprovalPolicy::FullAccess),
         },
@@ -34125,6 +34270,7 @@ fn model_picker_entry_uses_model_value_as_label() {
         input_modalities: Vec::new(),
         efforts: vec![],
         default_effort: None,
+        codex_fast: CodexFastCapability::Unknown,
     });
 
     assert_eq!(
@@ -35715,6 +35861,7 @@ fn composer_workflow_image_submit_blocks_known_text_only_codex_model_before_pers
                     input_modalities: vec!["text".to_owned()],
                     efforts: Vec::new(),
                     default_effort: None,
+                    codex_fast: CodexFastCapability::Unknown,
                 }],
                 fallback_efforts: Vec::new(),
             },
@@ -42844,7 +42991,7 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
         app.composer.popover,
         Some(ComposerPopover::WorkflowTitleMenu {
             ref step_id,
-            selected: 1,
+            selected: 2,
         }) if step_id == "plan"
     ));
     popover_hit(&app, |kind| {
@@ -44172,6 +44319,76 @@ fn workflow_composer_approval_rows_follow_effective_harness_support() {
 }
 
 #[test]
+fn workflow_composer_speed_picker_persists_and_clears_on_non_codex_switch() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let workflow_id = app.composer.workflow_id.clone();
+    let entries = app.composer_workflow_title_menu_entries_for_step_id("plan");
+    assert!(
+        format!("{entries:?}").contains("Speed: Profile default"),
+        "{entries:?}"
+    );
+
+    app.composer.popover = Some(ComposerPopover::WorkflowTitleMenu {
+        step_id: "plan".to_owned(),
+        selected: entries.len() - 1,
+    });
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowSpeed {
+            ref step_id,
+            selected: 0,
+        }) if step_id == "plan"
+    ));
+
+    app.composer.popover = Some(ComposerPopover::WorkflowSpeed {
+        step_id: "plan".to_owned(),
+        selected: 3,
+    });
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.workflow_node_override(&workflow_id, "plan")
+            .and_then(|override_config| override_config.codex_service_tier),
+        Some(CodexServiceTierOverride::Fast)
+    );
+    assert_eq!(
+        app.workflow_options(&workflow_id)
+            .harness_override_for_step("plan")
+            .and_then(|override_config| override_config.codex_service_tier),
+        Some(CodexServiceTierOverride::Fast)
+    );
+    let config: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(
+        config["workflow_overrides"][workflow_id.as_str()]["plan"]["codex_service_tier"],
+        "fast"
+    );
+
+    let selected = settings_harness_entries()
+        .iter()
+        .position(|harness| *harness == HarnessKind::Claude)
+        .unwrap();
+    app.composer.popover = Some(ComposerPopover::WorkflowHarness {
+        step_id: "plan".to_owned(),
+        selected,
+    });
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.workflow_node_override(&workflow_id, "plan")
+            .and_then(|override_config| override_config.codex_service_tier),
+        None
+    );
+    let config: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert!(
+        config["workflow_overrides"][workflow_id.as_str()]["plan"]
+            .get("codex_service_tier")
+            .is_none()
+    );
+}
+
+#[test]
 fn workflow_composer_approval_picker_persists_and_harness_switches_apply_policy_rules() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
@@ -44833,6 +45050,7 @@ fn interactive_composer_model_chip_uses_discovered_default_without_args() {
                         input_modalities: Vec::new(),
                         efforts: vec![],
                         default_effort: None,
+                        codex_fast: CodexFastCapability::Unknown,
                     },
                     HarnessModel {
                         value: "gpt-default".to_owned(),
@@ -44842,6 +45060,7 @@ fn interactive_composer_model_chip_uses_discovered_default_without_args() {
                         input_modalities: Vec::new(),
                         efforts: vec![],
                         default_effort: None,
+                        codex_fast: CodexFastCapability::Unknown,
                     },
                 ],
                 fallback_efforts: vec![],
@@ -44980,6 +45199,7 @@ fn workflow_composer_run_options_include_step_overrides_without_role_overrides()
                 harness: Some(HarnessKind::Claude),
                 model: Some("node-sonnet".to_owned()),
                 effort: Some("max".to_owned()),
+                codex_service_tier: None,
                 approval_policy: Some(ApprovalPolicy::Auto),
                 skill: None,
                 commands: None,
@@ -46019,6 +46239,7 @@ fn composer_model_combo_accepts_custom_text_and_presets() {
         ComposerTargetConfig {
             model: None,
             effort: None,
+            codex_service_tier: None,
             model_presets: vec!["preset-a".to_owned(), "preset-b".to_owned()],
         },
     );
@@ -46105,6 +46326,109 @@ fn composer_model_combo_accepts_custom_text_and_presets() {
             .get(&InteractiveHarness::Codex)
             .and_then(|target| target.model.as_deref()),
         Some("preset-a")
+    );
+}
+
+#[test]
+fn interactive_composer_speed_chip_gates_and_resets_fast_on_user_edits() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.composer.mode = ComposerMode::Interactive;
+    app.composer.interactive_harness = InteractiveHarness::Codex;
+    app.composer.targets.insert(
+        InteractiveHarness::Codex,
+        ComposerTargetConfig {
+            model: Some("standard-only".to_owned()),
+            effort: None,
+            codex_service_tier: Some(CodexServiceTierOverride::Fast),
+            model_presets: Vec::new(),
+        },
+    );
+    app.model_catalog = HarnessCatalog {
+        harnesses: BTreeMap::from([(
+            HarnessKind::Codex,
+            HarnessCatalogEntry {
+                models: vec![HarnessModel {
+                    value: "standard-only".to_owned(),
+                    display: None,
+                    is_default: true,
+                    context_window_tokens: None,
+                    input_modalities: Vec::new(),
+                    efforts: Vec::new(),
+                    default_effort: None,
+                    codex_fast: CodexFastCapability::Unsupported,
+                }],
+                fallback_efforts: Vec::new(),
+            },
+        )]),
+    };
+
+    let text = render_to_text(&mut app, 120, 20);
+    assert!(
+        app.layout
+            .composer_control_hits
+            .iter()
+            .any(|hit| hit.control == ComposerChip::Speed),
+        "{text}"
+    );
+    app.composer.popover = Some(ComposerPopover::Speed { selected: 3 });
+    let text = render_to_text(&mut app, 120, 20);
+    assert!(text.contains("Fast (unsupported by model)"), "{text}");
+
+    app.composer.popover = Some(ComposerPopover::Model {
+        value: "standard-only".to_owned(),
+        selected_preset: Some(0),
+    });
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        app.composer
+            .targets
+            .get(&InteractiveHarness::Codex)
+            .and_then(|target| target.codex_service_tier),
+        None
+    );
+
+    app.composer
+        .targets
+        .get_mut(&InteractiveHarness::Codex)
+        .unwrap()
+        .codex_service_tier = Some(CodexServiceTierOverride::Fast);
+    let selected = InteractiveHarness::all()
+        .position(|harness| harness == InteractiveHarness::Claude)
+        .unwrap();
+    app.composer.popover = Some(ComposerPopover::Target { selected });
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        app.composer
+            .targets
+            .get(&InteractiveHarness::Codex)
+            .and_then(|target| target.codex_service_tier),
+        None
+    );
+    let text = render_to_text(&mut app, 120, 20);
+    assert!(
+        !app.layout
+            .composer_control_hits
+            .iter()
+            .any(|hit| hit.control == ComposerChip::Speed),
+        "{text}"
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert!(
+        value["composer"]["targets"]["codex"]
+            .get("codex_service_tier")
+            .is_none()
     );
 }
 
@@ -46233,6 +46557,7 @@ fn interactive_composer_args_include_prompt_model_and_effort() {
         harness_options: HarnessOptions {
             model: Some("model-a".to_owned()),
             effort: Some("high".to_owned()),
+            codex_service_tier: None,
             codex_sandbox: None,
             approval_policy: None,
         },
@@ -46353,6 +46678,56 @@ fn codex_session_start_params_default_to_implement_effort() {
 }
 
 #[test]
+fn codex_session_service_tier_params_use_omit_null_and_fast() {
+    let (_temp, root) = temp_root();
+    for (tier, expected) in [
+        (None, None),
+        (Some(CodexServiceTierOverride::CodexDefault), None),
+        (Some(CodexServiceTierOverride::Standard), Some(json!(null))),
+        (Some(CodexServiceTierOverride::Fast), Some(json!("fast"))),
+    ] {
+        let options = InteractiveLaunchOptions {
+            prompt: String::new(),
+            skill: None,
+            preset: InteractivePreset::Default,
+            harness_options: HarnessOptions {
+                codex_service_tier: tier,
+                ..HarnessOptions::default()
+            },
+            image_attachments: Vec::new(),
+        };
+
+        let thread_params = codex_session_thread_start_params(&root, &options);
+        let turn_params = codex_session_turn_start_params(&root, &options, "thread_fake").unwrap();
+        assert_eq!(thread_params.get("serviceTier").cloned(), expected);
+        assert_eq!(turn_params.get("serviceTier").cloned(), expected);
+    }
+}
+
+#[test]
+fn resumed_codex_default_maps_runtime_config_to_wire_tier() {
+    for (configured, expected) in [
+        (json!({}), json!(null)),
+        (json!({"config": {"service_tier": null}}), json!(null)),
+        (json!({"config": {"service_tier": "default"}}), json!(null)),
+        (json!({"config": {"service_tier": "standard"}}), json!(null)),
+        (json!({"config": {"service_tier": "fast"}}), json!("fast")),
+        (json!({"config": {"service_tier": "flex"}}), json!("flex")),
+    ] {
+        assert_eq!(
+            runtime_effective_service_tier_from_config_read(&configured).unwrap(),
+            expected
+        );
+    }
+    assert!(
+        runtime_effective_service_tier_from_config_read(&json!({"config": {"service_tier": 42}}))
+            .unwrap_err()
+            .to_string()
+            .contains("malformed config.service_tier")
+    );
+}
+
+#[test]
 fn codex_session_start_params_infer_plan_and_preserve_explicit_effort() {
     let (_temp, root) = temp_root();
     let plan = InteractiveLaunchOptions {
@@ -46444,6 +46819,7 @@ fn interactive_codex_image_submit_blocks_known_text_only_model() {
         ComposerTargetConfig {
             model: Some("text-only".to_owned()),
             effort: None,
+            codex_service_tier: None,
             model_presets: Vec::new(),
         },
     );
@@ -46459,6 +46835,7 @@ fn interactive_codex_image_submit_blocks_known_text_only_model() {
                     input_modalities: vec!["text".to_owned()],
                     efforts: Vec::new(),
                     default_effort: None,
+                    codex_fast: CodexFastCapability::Unknown,
                 }],
                 fallback_efforts: Vec::new(),
             },
@@ -46536,6 +46913,7 @@ fn interactive_composer_args_omit_empty_prompt_but_keep_options() {
         harness_options: HarnessOptions {
             model: Some("model-a".to_owned()),
             effort: Some("high".to_owned()),
+            codex_service_tier: None,
             codex_sandbox: None,
             approval_policy: None,
         },
@@ -46573,6 +46951,7 @@ fn interactive_composer_args_omit_whitespace_only_prompt_but_keep_options() {
         harness_options: HarnessOptions {
             model: Some("model-a".to_owned()),
             effort: Some("high".to_owned()),
+            codex_service_tier: None,
             codex_sandbox: None,
             approval_policy: None,
         },
@@ -46613,6 +46992,7 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
             harness_options: HarnessOptions {
                 model: Some("model-a".to_owned()),
                 effort: Some("high".to_owned()),
+                codex_service_tier: None,
                 codex_sandbox: None,
                 approval_policy: None,
             },
@@ -51055,7 +51435,7 @@ fn codex_session_terminal_event_atomically_updates_only_active_turn_record() {
     ))));
     let (session_id, turn_index, turn_generation) =
         attach_codex_session_record_for_tab(&mut app, tab_id, "gpt-5.3-codex");
-    app.add_interactive_session_pending_turn(session_id, Some("gpt-5.3-codex".to_owned()));
+    app.add_interactive_session_pending_turn(session_id, Some("gpt-5.3-codex".to_owned()), None);
 
     app.handle_codex_session_event_with_sender(
         tab_id,
@@ -51134,7 +51514,7 @@ fn codex_terminal_metadata_save_failure_blocks_queued_turn_and_preserves_recover
     let (session_id, turn_index, turn_generation) =
         attach_codex_session_record_for_tab(&mut app, tab_id, "gpt-5.3-codex");
     let queued_turn_index = app
-        .add_interactive_session_pending_turn(session_id, Some("gpt-5.3-codex".to_owned()))
+        .add_interactive_session_pending_turn(session_id, Some("gpt-5.3-codex".to_owned()), None)
         .expect("persisted queued turn");
     let mut queued_options = codex_launch_options("queued prompt");
     queued_options.harness_options.model = Some("gpt-5.3-codex".to_owned());
@@ -56144,7 +56524,7 @@ fn attach_codex_session_record_for_tab(
         tab_id,
     );
     record.id = session_id;
-    let turn_index = record.push_pending_turn(Some(requested_model.to_owned()));
+    let turn_index = record.push_pending_turn(Some(requested_model.to_owned()), None);
     record.mark_turn_running(Some(turn_index), turn_generation);
     app.add_interactive_session(record).unwrap();
     let index = app.tab_index_by_id(tab_id).expect("Codex tab index");
@@ -57541,8 +57921,10 @@ fn dashboard_priced_step(
         status: HarnessInvocationStatus::Completed,
         requested_model: Some(model.to_owned()),
         requested_effort: None,
+        requested_service_tier: None,
         actual_model: Some(model.to_owned()),
         actual_effort: None,
+        actual_service_tier: None,
         actual_provider: Some("openai".to_owned()),
         actual_thread_id: None,
         actual_turn_id: None,
@@ -57660,6 +58042,7 @@ fn dashboard_harness_invocation_audit(
         cwd: Utf8PathBuf::from("."),
         requested_model: Some(model.to_owned()),
         requested_effort: None,
+        requested_service_tier: None,
         requested_sandbox: None,
         requested_approval: None,
         image_attachments: Vec::new(),

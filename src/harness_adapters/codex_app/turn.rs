@@ -392,6 +392,11 @@ async fn handle_codex_turn_message(
             {
                 emit_semantic_transcript_event(runtime.request, key.into_transcript_notice());
             }
+            if method == "thread/settings/updated"
+                && let Some(service_tier) = effective_service_tier_from_settings(&params)
+            {
+                runtime.actual_invocation.service_tier = Some(service_tier);
+            }
             handle_codex_notification(
                 runtime.request,
                 runtime.stdout,
@@ -700,6 +705,7 @@ fn actual_invocation_from_thread_start(value: &Value) -> HarnessInvocationActual
             .or_else(|| string_field(value, "effort"))
             .or_else(|| nested_string_field(thread, "reasoningEffort"))
             .or_else(|| nested_string_field(thread, "effort")),
+        service_tier: service_tier_field(value).or_else(|| thread.and_then(service_tier_field)),
         provider: string_field(value, "modelProvider")
             .or_else(|| string_field(value, "provider"))
             .or_else(|| nested_string_field(thread, "modelProvider"))
@@ -725,6 +731,7 @@ fn actual_invocation_from_turn_start(value: &Value) -> HarnessInvocationActual {
             .or_else(|| string_field(value, "effort"))
             .or_else(|| nested_string_field(turn, "reasoningEffort"))
             .or_else(|| nested_string_field(turn, "effort")),
+        service_tier: service_tier_field(value).or_else(|| turn.and_then(service_tier_field)),
         provider: string_field(value, "modelProvider")
             .or_else(|| string_field(value, "provider"))
             .or_else(|| nested_string_field(turn, "modelProvider"))
@@ -742,6 +749,7 @@ fn actual_invocation_from_process_info(info: &CodexProcessInfo) -> HarnessInvoca
         turn_id: None,
         model: None,
         effort: None,
+        service_tier: None,
         provider: None,
         codex_process_key: Some(info.key.clone()),
         codex_process_cwd: Some(info.cwd.clone()),
@@ -759,4 +767,52 @@ fn nested_string_field(value: Option<&Value>, key: &str) -> Option<String> {
         .and_then(|value| value.get(key))
         .and_then(Value::as_str)
         .map(str::to_owned)
+}
+
+fn service_tier_field(value: &Value) -> Option<String> {
+    match value.get("serviceTier")? {
+        Value::String(value) => Some(value.clone()),
+        Value::Null => Some("standard".to_owned()),
+        _ => None,
+    }
+}
+
+fn effective_service_tier_from_settings(params: &Value) -> Option<String> {
+    params
+        .get("threadSettings")
+        .and_then(service_tier_field)
+        .or_else(|| service_tier_field(params))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_tier_telemetry_preserves_unknown_strings_and_maps_null() {
+        let fast = actual_invocation_from_thread_start(&serde_json::json!({
+            "thread": {"id": "thread"},
+            "serviceTier": "future-fast"
+        }));
+        let standard = actual_invocation_from_turn_start(&serde_json::json!({
+            "turn": {"id": "turn"},
+            "serviceTier": null
+        }));
+
+        assert_eq!(fast.service_tier.as_deref(), Some("future-fast"));
+        assert_eq!(standard.service_tier.as_deref(), Some("standard"));
+        assert_eq!(
+            effective_service_tier_from_settings(&serde_json::json!({
+                "threadSettings": {"serviceTier": "flex"}
+            }))
+            .as_deref(),
+            Some("flex")
+        );
+        assert_eq!(
+            effective_service_tier_from_settings(&serde_json::json!({
+                "threadSettings": {}
+            })),
+            None
+        );
+    }
 }

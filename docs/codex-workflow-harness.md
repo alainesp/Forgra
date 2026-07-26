@@ -53,6 +53,7 @@ After observation, encode the smallest deterministic protocol fixture and focuse
 - Messages are newline-delimited JSON-RPC 2.0. Responses, notifications, and server requests may interleave. Unknown notifications are retained as raw JSONL and ignored; unsupported server requests receive an explicit unsupported-method error.
 - Plan steps use native plan collaboration mode and save completed turn text as the plan artifact.
 - Structured steps send `outputSchema` and still pass local schema validation plus normal repair retry. Stream formatting never becomes the validation or extraction source.
+- `serviceTier` follows the app-server request contract exactly: Codex default is omitted on a fresh thread, Standard is explicit JSON `null`, and Fast is `"fast"`. Forgra does not retry or fall back when the app-server rejects a tier.
 - `item/tool/requestUserInput` batches become one Forgra live question and are answered once with every requested question ID.
 - Supported approvals include current command-execution, file-change, and permission requests. App-server launches request on-demand user-reviewed approvals; Forgra answers according to the resolved profile policy. Unsupported request methods receive the normal JSON-RPC unsupported-method response.
 - `ask_user` surfaces approval. `auto` approves direct read-only inspection, `cargo fmt --check`, and request-scoped writes that stay inside the workspace without sensitive paths or existing symlink ancestors. Build/test/package scripts, network, broad/session grants, full access, or ambiguous writes ask; escaping, dangerous, or sensitive requests are rejected. `full_access` approves supported requests.
@@ -66,9 +67,15 @@ After observation, encode the smallest deterministic protocol fixture and focuse
 
 `.forgra/config.json` Codex profiles may set `codex_sandbox` to `read_only`, `workspace_write`, or `danger_full_access`. The field is rejected on non-Codex profiles. When omitted, Forgra derives sandbox policy from step permissions.
 
+Codex profiles may also set `codex_service_tier` to `"standard"` or `"fast"`; omission means the Codex runtime-effective default. Workflow-step and interactive targets use the same field with `"codex-default"`, `"standard"`, or `"fast"`; omission means profile default. Resolution is explicit step/session override, then role profile, then Codex's runtime-effective global setting. Flex is intentionally not selectable, though an effective tier such as Flex is retained in diagnostics when Codex reports it.
+
+Fresh Codex threads omit `serviceTier` for Codex default. Existing interactive threads cannot safely infer that default from the original launch, so Forgra calls `config/read` for the current working directory before every resumed Codex-default turn and sends the returned runtime-effective tier; a missing global tier becomes explicit `null`. Resolution failure leaves the existing thread intact and fails the turn visibly.
+
+Model discovery treats modern `serviceTiers` and deprecated `additionalSpeedTiers` as capability evidence. Metadata containing Fast marks it supported; explicit tier metadata without Fast marks it unsupported; absent metadata remains unknown and launchable. The UI disables Fast only for known-unsupported models. A user-driven model or harness edit resets an incompatible Fast selection, while catalog refresh and launch never rewrite stale or hand-authored configuration.
+
 Profiles also select ask/auto/full-access approval behavior. Regardless of that selection, the app-server request uses `approvalPolicy: on-request` and `approvalsReviewer: user`; Forgra's approval module decides each server request.
 
-TUI and CLI resume/retry must restore step harness, model, effort, Codex sandbox, automation, skill, check-command, bypass, role-profile, serial, dependency, label, and tracker-source options. The stored graph remains the source shape, so verify effective behavior from invocation and step metadata rather than expecting runtime overrides to rewrite the graph snapshot.
+TUI and CLI resume/retry must restore step harness, model, effort, Codex service tier, Codex sandbox, automation, skill, check-command, bypass, role-profile, serial, dependency, label, and tracker-source options. The stored graph remains the source shape, so verify effective behavior from invocation and step metadata rather than expecting runtime overrides to rewrite the graph snapshot. Invocation audits and summaries store both the requested and app-server-effective service tier. Unrecognized reported strings are preserved; missing telemetry is shown as unknown and never changes an otherwise successful turn.
 
 Answering a harness question persists the answer beside the owning execution and freezes that execution's prompt, logs, transcript, audit, question, and any partial output as prior evidence. The reset step continues in a later execution whose prompt includes a `User answers to harness questions` section.
 
@@ -76,11 +83,11 @@ Answering a harness question persists the answer beside the owning execution and
 
 The probe fake models the observed app-server boundary, including:
 
-- `initialize`, account/rate-limit/model reads, thread start/resume/unsubscribe, and turn start/interrupt;
+- `initialize`, account/rate-limit/model/config reads, thread start/resume/unsubscribe, and turn start/interrupt;
 - interleaved turn notifications, completion, user-input requests, and approval requests;
 - schema-matching JSON for structured steps and Markdown text completion;
 - implementation-only fixture mutation;
-- captured argv, thread/turn parameters, collaboration mode, sandbox, approval policy, model, effort, and prompt excerpts; and
+- captured argv, thread/turn parameters, collaboration mode, sandbox, approval policy, model, effort, service tier, and prompt excerpts; and
 - response-shape validation for command, file-change, permission, and question answers.
 
 Run broad validation with:

@@ -173,6 +173,16 @@ fn run_fake_codex_app_server() -> Result<()> {
                     }),
                 )?;
             }
+            "config/read" => {
+                write_codex_app_response(
+                    &mut stdout,
+                    id,
+                    json!({
+                        "config": { "service_tier": null },
+                        "origins": {}
+                    }),
+                )?;
+            }
             "model/list" => {
                 write_codex_app_response(
                     &mut stdout,
@@ -191,13 +201,30 @@ fn run_fake_codex_app_server() -> Result<()> {
                             ],
                             "defaultReasoningEffort": "medium",
                             "isDefault": true,
-                            "inputModalities": ["text", "image"]
+                            "inputModalities": ["text", "image"],
+                            "serviceTiers": [{
+                                "id": "fast",
+                                "name": "Fast",
+                                "description": "Fast service"
+                            }]
                         }],
                         "nextCursor": null
                     }),
                 )?;
             }
             "thread/start" | "thread/resume" => {
+                let service_tier = request
+                    .get("params")
+                    .and_then(|params| params.get("serviceTier"))
+                    .and_then(Value::as_str)
+                    .map(|tier| {
+                        if tier.eq_ignore_ascii_case("fast") {
+                            "priority"
+                        } else {
+                            tier
+                        }
+                    })
+                    .unwrap_or("default");
                 write_codex_app_response(
                     &mut stdout,
                     id,
@@ -209,7 +236,8 @@ fn run_fake_codex_app_server() -> Result<()> {
                             "ephemeral": true,
                             "status": { "type": "idle" },
                             "turns": []
-                        }
+                        },
+                        "serviceTier": service_tier
                     }),
                 )?;
             }

@@ -1,12 +1,30 @@
 use super::*;
 
-pub(in crate::tui) const SETTINGS_TABLE_COLUMNS: [Constraint; 5] = [
+const SETTINGS_TABLE_COLUMNS_WIDE: [Constraint; 6] = [
     Constraint::Length(24),
     Constraint::Length(12),
-    Constraint::Percentage(34),
-    Constraint::Percentage(18),
+    Constraint::Min(16),
+    Constraint::Length(10),
+    Constraint::Length(14),
     Constraint::Length(24),
 ];
+
+const SETTINGS_TABLE_COLUMNS_NARROW: [Constraint; 6] = [
+    Constraint::Length(24),
+    Constraint::Length(11),
+    Constraint::Length(5),
+    Constraint::Length(6),
+    Constraint::Length(5),
+    Constraint::Length(21),
+];
+
+pub(in crate::tui) fn settings_table_columns(width: u16) -> [Constraint; 6] {
+    if width < 110 {
+        SETTINGS_TABLE_COLUMNS_NARROW
+    } else {
+        SETTINGS_TABLE_COLUMNS_WIDE
+    }
+}
 
 const SETTINGS_APPROVAL_ENTRIES: [ApprovalPolicy; 3] = [
     ApprovalPolicy::AskUser,

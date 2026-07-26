@@ -35,6 +35,10 @@ pub(super) struct InteractiveSessionTurnRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) requested_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) requested_service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) effective_service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) started_at: Option<OffsetDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) completed_at: Option<OffsetDateTime>,
@@ -127,20 +131,31 @@ impl InteractiveSessionTurnStatus {
 }
 
 impl InteractiveSessionTurnRecord {
-    fn pending(index: u32, requested_model: Option<String>) -> Self {
+    fn pending(
+        index: u32,
+        requested_model: Option<String>,
+        requested_service_tier: Option<String>,
+    ) -> Self {
         Self {
             index,
             status: InteractiveSessionTurnStatus::Pending,
             turn_generation: None,
             requested_model,
+            requested_service_tier,
+            effective_service_tier: None,
             started_at: None,
             completed_at: None,
             usage: StepUsageMetrics::default(),
         }
     }
 
-    fn running(index: u32, requested_model: Option<String>, now: OffsetDateTime) -> Self {
-        let mut turn = Self::pending(index, requested_model);
+    fn running(
+        index: u32,
+        requested_model: Option<String>,
+        requested_service_tier: Option<String>,
+        now: OffsetDateTime,
+    ) -> Self {
+        let mut turn = Self::pending(index, requested_model, requested_service_tier);
         turn.mark_running(None, now);
         turn
     }
@@ -215,22 +230,32 @@ impl InteractiveSessionRecord {
         }
     }
 
-    pub(super) fn push_pending_turn(&mut self, requested_model: Option<String>) -> u32 {
+    pub(super) fn push_pending_turn(
+        &mut self,
+        requested_model: Option<String>,
+        requested_service_tier: Option<String>,
+    ) -> u32 {
         let index = self.next_turn_index();
         self.turns.push(InteractiveSessionTurnRecord::pending(
             index,
             normalized_optional_value(requested_model.as_deref()),
+            normalized_optional_value(requested_service_tier.as_deref()),
         ));
         self.updated_at = OffsetDateTime::now_utc();
         index
     }
 
-    pub(super) fn push_running_turn(&mut self, requested_model: Option<String>) -> u32 {
+    pub(super) fn push_running_turn(
+        &mut self,
+        requested_model: Option<String>,
+        requested_service_tier: Option<String>,
+    ) -> u32 {
         let now = OffsetDateTime::now_utc();
         let index = self.next_turn_index();
         self.turns.push(InteractiveSessionTurnRecord::running(
             index,
             normalized_optional_value(requested_model.as_deref()),
+            normalized_optional_value(requested_service_tier.as_deref()),
             now,
         ));
         self.status = InteractiveSessionStatus::Running;
@@ -269,6 +294,22 @@ impl InteractiveSessionRecord {
         }
         if let Some(turn) = self.turn_for_update(turn_index) {
             turn.usage = usage;
+            self.updated_at = OffsetDateTime::now_utc();
+        }
+    }
+
+    pub(super) fn update_turn_service_tiers(
+        &mut self,
+        turn_index: Option<u32>,
+        requested: Option<String>,
+        effective: Option<String>,
+    ) {
+        if let Some(turn) = self.turn_for_update(turn_index) {
+            turn.requested_service_tier = normalized_optional_value(requested.as_deref())
+                .or_else(|| turn.requested_service_tier.clone());
+            if effective.is_some() {
+                turn.effective_service_tier = normalized_optional_value(effective.as_deref());
+            }
             self.updated_at = OffsetDateTime::now_utc();
         }
     }
@@ -689,9 +730,10 @@ impl TuiApp {
         &mut self,
         session_id: Uuid,
         requested_model: Option<String>,
+        requested_service_tier: Option<String>,
     ) -> Option<u32> {
         self.update_interactive_session(session_id, |record| {
-            record.push_pending_turn(requested_model)
+            record.push_pending_turn(requested_model, requested_service_tier)
         })
         .and_then(|update| update.persistence.ok().map(|()| update.result))
     }
@@ -720,6 +762,18 @@ impl TuiApp {
         };
         update.persistence?;
         Ok(update.result)
+    }
+
+    pub(super) fn mark_interactive_session_turn_service_tiers(
+        &mut self,
+        session_id: Uuid,
+        turn_index: Option<u32>,
+        requested: Option<String>,
+        effective: Option<String>,
+    ) {
+        self.update_interactive_session(session_id, |record| {
+            record.update_turn_service_tiers(turn_index, requested, effective);
+        });
     }
 
     pub(super) fn detach_interactive_session_live_tab(&mut self, session_id: Uuid) {
@@ -1028,7 +1082,7 @@ mod tests {
             Vec::new(),
             7,
         );
-        let turn_index = record.push_pending_turn(Some("gpt-5.3-codex".to_owned()));
+        let turn_index = record.push_pending_turn(Some("gpt-5.3-codex".to_owned()), None);
         record.mark_turn_running(Some(turn_index), 42);
         record.update_turn_usage(
             Some(turn_index),
@@ -1080,7 +1134,7 @@ mod tests {
             Vec::new(),
             11,
         );
-        let matching_turn = matching.push_pending_turn(Some("gpt-5.3-codex".to_owned()));
+        let matching_turn = matching.push_pending_turn(Some("gpt-5.3-codex".to_owned()), None);
         matching.mark_turn_running(Some(matching_turn), 7);
         save_interactive_session(&root, &matching).unwrap();
         save_interactive_session_terminal_result(
@@ -1105,7 +1159,7 @@ mod tests {
             Vec::new(),
             12,
         );
-        let mismatched_turn = mismatched.push_pending_turn(Some("gpt-5.3-codex".to_owned()));
+        let mismatched_turn = mismatched.push_pending_turn(Some("gpt-5.3-codex".to_owned()), None);
         mismatched.mark_turn_running(Some(mismatched_turn), 9);
         save_interactive_session(&root, &mismatched).unwrap();
         save_interactive_session_terminal_result(
@@ -1130,7 +1184,7 @@ mod tests {
             Vec::new(),
             13,
         );
-        legacy.push_running_turn(Some("sonnet".to_owned()));
+        legacy.push_running_turn(Some("sonnet".to_owned()), None);
         save_interactive_session(&root, &legacy).unwrap();
 
         let terminal_statuses = [
@@ -1149,7 +1203,7 @@ mod tests {
                 Vec::new(),
                 14,
             );
-            let turn = terminal.push_pending_turn(Some("gpt-5.3-codex".to_owned()));
+            let turn = terminal.push_pending_turn(Some("gpt-5.3-codex".to_owned()), None);
             terminal.mark_turn_running(Some(turn), 10);
             terminal.mark_terminal(status);
             save_interactive_session(&root, &terminal).unwrap();
@@ -1203,7 +1257,7 @@ mod tests {
             Vec::new(),
             17,
         );
-        let turn_index = record.push_pending_turn(Some("gpt-5.3-codex".to_owned()));
+        let turn_index = record.push_pending_turn(Some("gpt-5.3-codex".to_owned()), None);
         record.mark_turn_running(Some(turn_index), 3);
         save_interactive_session(&root, &record).unwrap();
 
@@ -1233,7 +1287,7 @@ mod tests {
             Vec::new(),
             21,
         );
-        let turn_index = record.push_pending_turn(Some("gpt-5.3-codex".to_owned()));
+        let turn_index = record.push_pending_turn(Some("gpt-5.3-codex".to_owned()), None);
         record.mark_turn_running(Some(turn_index), 5);
         let session_id = record.id;
         app.add_interactive_session(record).unwrap();
@@ -1307,7 +1361,7 @@ mod tests {
             Vec::new(),
             7,
         );
-        record.push_running_turn(Some("sonnet".to_owned()));
+        record.push_running_turn(Some("sonnet".to_owned()), None);
 
         record.mark_terminal(InteractiveSessionStatus::Completed);
 

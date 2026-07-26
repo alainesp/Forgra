@@ -4033,7 +4033,7 @@ fn interactive_session_step_summaries(
                     record.harness.label().to_owned()
                 } else {
                     format!("turn {}", turn.index)
-                },
+                } + &interactive_session_turn_speed_detail(record, turn),
                 timer: started.then(|| {
                     compact_duration(interactive_session_turn_elapsed_seconds_for(
                         record, turn, now,
@@ -4044,6 +4044,22 @@ fn interactive_session_step_summaries(
             }
         })
         .collect()
+}
+
+fn interactive_session_turn_speed_detail(
+    record: &InteractiveSessionRecord,
+    turn: &InteractiveSessionTurnRecord,
+) -> String {
+    if record.harness != InteractiveHarness::Codex
+        || (turn.requested_service_tier.is_none() && turn.effective_service_tier.is_none())
+    {
+        return String::new();
+    }
+    format!(
+        " · speed {}/{}",
+        turn.requested_service_tier.as_deref().unwrap_or("unknown"),
+        turn.effective_service_tier.as_deref().unwrap_or("unknown")
+    )
 }
 
 fn interactive_session_turn_cost_text(
@@ -5377,6 +5393,8 @@ mod tests {
                 status: InteractiveSessionTurnStatus::Pending,
                 turn_generation: None,
                 requested_model: None,
+                requested_service_tier: None,
+                effective_service_tier: None,
                 started_at: None,
                 completed_at: None,
                 usage: StepUsageMetrics::default(),
@@ -5391,6 +5409,17 @@ mod tests {
                 .map(|step| step.label.as_str())
                 .collect::<Vec<_>>(),
             vec!["Codex", "turn 8"]
+        );
+
+        record.turns[0].requested_service_tier = Some("fast".to_owned());
+        assert_eq!(
+            interactive_session_turn_speed_detail(&record, &record.turns[0]),
+            " · speed fast/unknown"
+        );
+        record.turns[0].effective_service_tier = Some("priority".to_owned());
+        assert_eq!(
+            interactive_session_turn_speed_detail(&record, &record.turns[0]),
+            " · speed fast/priority"
         );
     }
 

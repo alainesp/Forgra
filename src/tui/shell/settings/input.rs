@@ -219,6 +219,7 @@ impl TuiApp {
                                 || profile.harness != HarnessKind::Codex
                             {
                                 profile.codex_sandbox = None;
+                                profile.codex_service_tier = None;
                             }
                             if !harness_supports_approval_policy(harness)
                                 || !harness_supports_approval_policy(profile.harness)
@@ -290,6 +291,14 @@ impl TuiApp {
                             .unwrap_or(value);
                         let mut profile = self.effective_role_profile(role);
                         profile.model = normalized_optional_value(Some(&model));
+                        if profile.codex_service_tier == Some(CodexServiceTier::Fast)
+                            && self
+                                .model_catalog
+                                .codex_fast_capability(profile.model.as_deref())
+                                == CodexFastCapability::Unsupported
+                        {
+                            profile.codex_service_tier = None;
+                        }
                         self.set_role_profile(role, profile);
                     }
                     _ => {
@@ -362,6 +371,37 @@ impl TuiApp {
                             selected_entry,
                         });
                     }
+                }
+            }
+            SettingsPopover::Speed { mut selected } => {
+                let role = self.selected_settings_role();
+                let entries = self.settings_speed_entries(role);
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Down | KeyCode::Tab => {
+                        selected = next_index(selected, entries.len());
+                        self.settings.popover = Some(SettingsPopover::Speed { selected });
+                    }
+                    KeyCode::Up | KeyCode::BackTab => {
+                        selected = previous_index(selected, entries.len());
+                        self.settings.popover = Some(SettingsPopover::Speed { selected });
+                    }
+                    KeyCode::Enter => {
+                        if !self.ensure_workspace_owner("update settings profile") {
+                            self.settings.popover = Some(SettingsPopover::Speed { selected });
+                            return;
+                        }
+                        if let Some((_, tier, true)) = entries.get(selected) {
+                            let mut profile = self.effective_role_profile(role);
+                            if profile.harness.real_kind() == HarnessKind::Codex {
+                                profile.codex_service_tier = *tier;
+                                self.set_role_profile(role, profile);
+                            }
+                        } else {
+                            self.settings.popover = Some(SettingsPopover::Speed { selected });
+                        }
+                    }
+                    _ => self.settings.popover = Some(SettingsPopover::Speed { selected }),
                 }
             }
             SettingsPopover::Approval { mut selected } => {

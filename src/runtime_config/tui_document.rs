@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::artifacts::{TaskDeliveryOptions, forgra_root, write_json};
-use crate::harness_adapters::ApprovalPolicy;
+use crate::harness_adapters::{ApprovalPolicy, CodexServiceTierOverride};
 use crate::labels::normalize_label;
 use crate::skills::validate_skill_name;
 use crate::task_options::StepSkillOverride;
@@ -281,6 +281,7 @@ pub(crate) struct ValidatedComposerConfig {
 pub(crate) struct ValidatedComposerTargetConfig {
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
+    pub(crate) codex_service_tier: Option<CodexServiceTierOverride>,
     pub(crate) model_presets: Vec<String>,
 }
 
@@ -298,6 +299,7 @@ pub(crate) struct ValidatedWorkflowNodeOverride {
     pub(crate) harness: Option<HarnessKind>,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
+    pub(crate) codex_service_tier: Option<CodexServiceTierOverride>,
     pub(crate) approval_policy: Option<ApprovalPolicy>,
     pub(crate) skill: Option<StepSkillOverride>,
     pub(crate) commands: Option<Vec<Vec<String>>>,
@@ -310,6 +312,7 @@ impl ValidatedWorkflowNodeOverride {
         self.harness.is_none()
             && self.model.is_none()
             && self.effort.is_none()
+            && self.codex_service_tier.is_none()
             && self.approval_policy.is_none()
             && self.skill.is_none()
             && self.commands.is_none()
@@ -498,6 +501,7 @@ struct RawComposerConfig {
 struct RawComposerTargetConfig {
     model: Option<String>,
     effort: Option<String>,
+    codex_service_tier: Option<CodexServiceTierOverride>,
     #[serde(default)]
     model_presets: Vec<String>,
 }
@@ -508,6 +512,7 @@ struct RawWorkflowNodeOverride {
     harness: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    codex_service_tier: Option<CodexServiceTierOverride>,
     approval_policy: Option<ApprovalPolicy>,
     #[serde(default, deserialize_with = "deserialize_raw_skill_override")]
     skill: RawSkillOverride,
@@ -692,11 +697,17 @@ fn validate_composer(raw: RawComposerConfig) -> Result<ValidatedComposerConfig> 
     let mut targets = BTreeMap::new();
     for (target, config) in raw.targets.unwrap_or_default() {
         let harness = parse_interactive_harness(&target, "composer target")?;
+        if harness != InteractiveHarnessId::Codex && config.codex_service_tier.is_some() {
+            bail!(
+                "composer target '{target}' sets codex_service_tier, but codex_service_tier is only valid for codex targets"
+            );
+        }
         targets.insert(
             harness,
             ValidatedComposerTargetConfig {
                 model: normalized_optional_value(config.model.as_deref()),
                 effort: normalized_optional_value(config.effort.as_deref()),
+                codex_service_tier: config.codex_service_tier,
                 model_presets: config
                     .model_presets
                     .iter()
@@ -768,6 +779,13 @@ fn validate_workflow_overrides(
                 .with_context(|| {
                     format!("invalid workflow override for '{workflow_id}.{step_id}'")
                 })?;
+            if harness.is_some_and(|harness| harness.real_kind() != HarnessKind::Codex)
+                && raw_override.codex_service_tier.is_some()
+            {
+                bail!(
+                    "workflow override '{workflow_id}.{step_id}' sets codex_service_tier with an explicit non-Codex harness"
+                );
+            }
             let commands = raw_override
                 .commands
                 .map(validate_commands)
@@ -802,6 +820,7 @@ fn validate_workflow_overrides(
                 harness,
                 model: normalized_optional_value(raw_override.model.as_deref()),
                 effort: normalized_optional_value(raw_override.effort.as_deref()),
+                codex_service_tier: raw_override.codex_service_tier,
                 approval_policy: raw_override.approval_policy,
                 skill,
                 commands,

@@ -77,6 +77,7 @@ fn rendered_hitboxes_use_terminal_display_width() {
         ComposerTargetConfig {
             model: Some("界界".to_owned()),
             effort: None,
+            codex_service_tier: None,
             model_presets: Vec::new(),
         },
     );

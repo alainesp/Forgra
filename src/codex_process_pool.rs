@@ -161,6 +161,11 @@ enum CodexWorkerCommand {
         timeout: Duration,
         reply: CodexWorkerReply<Value>,
     },
+    ReadConfig {
+        cwd: Utf8PathBuf,
+        timeout: Duration,
+        reply: CodexWorkerReply<Value>,
+    },
     ListModels {
         include_hidden: bool,
         limit: Option<u64>,
@@ -503,6 +508,15 @@ impl CodexPooledClient {
             .await
     }
 
+    pub(crate) async fn read_config(&mut self, cwd: &Utf8Path, timeout: Duration) -> Result<Value> {
+        self.call(|reply| CodexWorkerCommand::ReadConfig {
+            cwd: cwd.to_owned(),
+            timeout,
+            reply,
+        })
+        .await
+    }
+
     pub(crate) async fn list_models(
         &mut self,
         include_hidden: bool,
@@ -813,6 +827,15 @@ impl CodexWorker {
             CodexWorkerCommand::ReadRateLimits { timeout, reply } => {
                 let result =
                     async { self.client_mut().await?.read_rate_limits(timeout).await }.await;
+                send_worker_reply(reply, result);
+            }
+            CodexWorkerCommand::ReadConfig {
+                cwd,
+                timeout,
+                reply,
+            } => {
+                let result =
+                    async { self.client_mut().await?.read_config(&cwd, timeout).await }.await;
                 send_worker_reply(reply, result);
             }
             CodexWorkerCommand::ListModels {

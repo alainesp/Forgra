@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -675,6 +675,15 @@ impl CodexAppServerClient {
 
     pub(crate) async fn read_rate_limits(&mut self, timeout: Duration) -> Result<Value> {
         self.request("account/rateLimits/read", None, timeout).await
+    }
+
+    pub(crate) async fn read_config(&mut self, cwd: &Utf8Path, timeout: Duration) -> Result<Value> {
+        self.request(
+            "config/read",
+            Some(json!({ "cwd": cwd.as_str(), "includeLayers": false })),
+            timeout,
+        )
+        .await
     }
 
     pub(crate) async fn list_models(

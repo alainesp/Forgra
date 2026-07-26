@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::artifacts::{forgra_root, write_json};
 use crate::automation::{AutomationConfig, validate_automation_config};
-use crate::harness_adapters::{ApprovalPolicy, CodexSandboxMode, HarnessOptions};
+use crate::harness_adapters::{ApprovalPolicy, CodexSandboxMode, CodexServiceTier, HarnessOptions};
 use crate::harness_catalog::{
     DEFAULT_REASONING_EFFORT, GIT_CONFLICT_REASONING_EFFORT, HarnessCatalog,
 };
@@ -75,6 +75,8 @@ pub struct HarnessProfile {
     pub harness: HarnessKind,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_service_tier: Option<CodexServiceTier>,
     pub codex_sandbox: Option<CodexSandboxMode>,
     pub approval_policy: Option<ApprovalPolicy>,
 }
@@ -84,6 +86,7 @@ impl HarnessProfile {
         HarnessOptions {
             model: normalized_optional_value(self.model.as_deref()),
             effort: normalized_optional_value(self.effort.as_deref()),
+            codex_service_tier: self.codex_service_tier.map(Into::into),
             codex_sandbox: self.codex_sandbox,
             approval_policy: self.approval_policy,
         }
@@ -210,6 +213,8 @@ struct RawHarnessProfile {
     harness: String,
     model: Option<String>,
     effort: Option<String>,
+    #[serde(default)]
+    codex_service_tier: Option<CodexServiceTier>,
     codex_sandbox: Option<CodexSandboxMode>,
     approval_policy: Option<ApprovalPolicy>,
 }
@@ -312,6 +317,12 @@ fn parse_harness_profile(name: &str, profile: RawHarnessProfile) -> Result<Harne
             name
         );
     }
+    if profile.codex_service_tier.is_some() && harness != HarnessKind::Codex {
+        bail!(
+            "harness profile '{}' sets codex_service_tier, but codex_service_tier is only valid for codex profiles",
+            name
+        );
+    }
     if profile.approval_policy.is_some() && !harness_supports_approval_policy(harness) {
         bail!(
             "harness profile '{}' sets approval_policy, but approval_policy is only valid for codex or antigravity profiles",
@@ -322,6 +333,7 @@ fn parse_harness_profile(name: &str, profile: RawHarnessProfile) -> Result<Harne
         harness,
         model: normalized_optional_value(profile.model.as_deref()),
         effort: normalized_optional_value(profile.effort.as_deref()),
+        codex_service_tier: profile.codex_service_tier,
         codex_sandbox: profile.codex_sandbox,
         approval_policy: profile.approval_policy,
     })
@@ -487,6 +499,16 @@ fn write_role_profile_to_root(
     );
     set_optional_profile_field(profile_object, "model", profile.model.as_deref());
     set_optional_profile_field(profile_object, "effort", profile.effort.as_deref());
+    let codex_service_tier = (profile.harness == HarnessKind::Codex)
+        .then(|| {
+            profile
+                .codex_service_tier
+                .map(serde_json::to_value)
+                .transpose()
+        })
+        .transpose()?
+        .flatten();
+    set_optional_json_field(profile_object, "codex_service_tier", codex_service_tier);
     let codex_sandbox = (profile.harness == HarnessKind::Codex)
         .then(|| profile.codex_sandbox.map(serde_json::to_value).transpose())
         .transpose()?
@@ -628,6 +650,9 @@ pub fn effective_profile_with_effort(
     mut profile: HarnessProfile,
     preferred_effort: &str,
 ) -> HarnessProfile {
+    if profile.harness.real_kind() != HarnessKind::Codex {
+        profile.codex_service_tier = None;
+    }
     let explicit_effort = normalized_optional_value(profile.effort.as_deref());
     profile.model = normalized_optional_value(profile.model.as_deref())
         .or_else(|| catalog.default_model_for_harness(profile.harness));
@@ -696,6 +721,7 @@ pub fn default_profile_for_role(role: HarnessRole) -> HarnessProfile {
         },
         model: None,
         effort: None,
+        codex_service_tier: None,
         codex_sandbox: None,
         approval_policy: (role == HarnessRole::WorkflowAsk).then_some(ApprovalPolicy::AskUser),
     }
@@ -758,6 +784,7 @@ pub fn harness_supports_approval_policy(harness: HarnessKind) -> bool {
 fn normalize_harness_profile_fields(profile: &mut HarnessProfile) {
     if profile.harness != HarnessKind::Codex {
         profile.codex_sandbox = None;
+        profile.codex_service_tier = None;
     }
     if !harness_supports_approval_policy(profile.harness) {
         profile.approval_policy = None;
@@ -1474,6 +1501,7 @@ mod tests {
             harness: HarnessKind::Codex,
             model: Some("   ".to_owned()),
             effort: Some(" high ".to_owned()),
+            codex_service_tier: None,
             codex_sandbox: None,
             approval_policy: None,
         };
@@ -1483,6 +1511,65 @@ mod tests {
         assert_eq!(options.model, None);
         assert_eq!(options.effort.as_deref(), Some("high"));
         assert_eq!(options.codex_sandbox, None);
+    }
+
+    #[test]
+    fn codex_service_tier_parses_and_maps_to_harness_options() {
+        let config = parse_forgra_config(
+            r#"{
+                "harness_profiles": {
+                    "fast": {
+                        "harness": "codex",
+                        "codex_service_tier": "fast"
+                    }
+                },
+                "roles": {"plan": "fast"}
+            }"#,
+        )
+        .unwrap();
+        let profile = profile_for_role(&config, HarnessRole::WorkflowPlan).unwrap();
+
+        assert_eq!(profile.codex_service_tier, Some(CodexServiceTier::Fast));
+        assert_eq!(
+            profile.harness_options().codex_service_tier,
+            Some(crate::harness_adapters::CodexServiceTierOverride::Fast)
+        );
+    }
+
+    #[test]
+    fn codex_service_tier_is_rejected_for_non_codex_profile() {
+        let error = parse_forgra_config(
+            r#"{
+                "harness_profiles": {
+                    "wrong": {
+                        "harness": "claude",
+                        "codex_service_tier": "fast"
+                    }
+                }
+            }"#,
+        )
+        .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("codex_service_tier is only valid for codex profiles"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn legacy_harness_profile_json_defaults_service_tier() {
+        let profile: HarnessProfile = serde_json::from_value(serde_json::json!({
+            "harness": "codex",
+            "model": null,
+            "effort": null,
+            "codex_sandbox": null,
+            "approval_policy": null
+        }))
+        .unwrap();
+
+        assert_eq!(profile.codex_service_tier, None);
     }
 
     #[test]
@@ -1724,6 +1811,7 @@ mod tests {
                         input_modalities: Vec::new(),
                         efforts: vec!["low".to_owned(), "medium".to_owned()],
                         default_effort: Some("low".to_owned()),
+                        codex_fast: crate::harness_catalog::CodexFastCapability::Unknown,
                     }],
                     fallback_efforts: vec!["low".to_owned(), "medium".to_owned()],
                 },
@@ -1787,6 +1875,7 @@ mod tests {
                             input_modalities: Vec::new(),
                             efforts: vec!["low".to_owned(), "medium".to_owned()],
                             default_effort: Some("low".to_owned()),
+                            codex_fast: crate::harness_catalog::CodexFastCapability::Unknown,
                         },
                         HarnessModel {
                             value: "basic-codex".to_owned(),
@@ -1796,6 +1885,7 @@ mod tests {
                             input_modalities: Vec::new(),
                             efforts: vec!["low".to_owned(), "medium".to_owned()],
                             default_effort: None,
+                            codex_fast: crate::harness_catalog::CodexFastCapability::Unknown,
                         },
                     ],
                     fallback_efforts: vec![
@@ -1842,6 +1932,7 @@ mod tests {
                         input_modalities: Vec::new(),
                         efforts: vec!["low".to_owned(), "medium".to_owned()],
                         default_effort: Some("low".to_owned()),
+                        codex_fast: crate::harness_catalog::CodexFastCapability::Unknown,
                     }],
                     fallback_efforts: vec!["low".to_owned(), "medium".to_owned()],
                 },
@@ -1914,6 +2005,7 @@ mod tests {
                         input_modalities: Vec::new(),
                         efforts: vec!["High".to_owned(), "Low".to_owned()],
                         default_effort: None,
+                        codex_fast: crate::harness_catalog::CodexFastCapability::Unknown,
                     }],
                     fallback_efforts: Vec::new(),
                 },

@@ -64,10 +64,71 @@ impl ApprovalPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CodexServiceTier {
+    Standard,
+    Fast,
+}
+
+impl CodexServiceTier {
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Fast => "Fast",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CodexServiceTierOverride {
+    CodexDefault,
+    Standard,
+    Fast,
+}
+
+impl CodexServiceTierOverride {
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::CodexDefault => "Codex default",
+            Self::Standard => "Standard",
+            Self::Fast => "Fast",
+        }
+    }
+
+    pub fn requested_label(self) -> &'static str {
+        match self {
+            Self::CodexDefault => "codex-default",
+            Self::Standard => "standard",
+            Self::Fast => "fast",
+        }
+    }
+
+    pub fn profile_tier(self) -> Option<CodexServiceTier> {
+        match self {
+            Self::CodexDefault => None,
+            Self::Standard => Some(CodexServiceTier::Standard),
+            Self::Fast => Some(CodexServiceTier::Fast),
+        }
+    }
+}
+
+impl From<CodexServiceTier> for CodexServiceTierOverride {
+    fn from(value: CodexServiceTier) -> Self {
+        match value {
+            CodexServiceTier::Standard => Self::Standard,
+            CodexServiceTier::Fast => Self::Fast,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessOptions {
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_service_tier: Option<CodexServiceTierOverride>,
     pub codex_sandbox: Option<CodexSandboxMode>,
     pub approval_policy: Option<ApprovalPolicy>,
 }

@@ -46,10 +46,10 @@ use crate::git::{
     GitRepo, UntrackedPathCaptureBudgetExceeded, ensure_task_process_cwd, mirrored_task_process_cwd,
 };
 use crate::harness_adapters::{
-    CodexJsonlDisplayFormatter, HarnessAdapterMap, HarnessExecution, HarnessExecutionControl,
-    HarnessExecutionOutput, HarnessExecutionTerminal, HarnessExecutionWorkspace, HarnessLiveAnswer,
-    HarnessOptions, HarnessOutput, HarnessQuestionKind, HarnessRequest, HarnessResponse,
-    HarnessStreamEvent, HarnessUserQuestion,
+    CodexJsonlDisplayFormatter, CodexServiceTierOverride, HarnessAdapterMap, HarnessExecution,
+    HarnessExecutionControl, HarnessExecutionOutput, HarnessExecutionTerminal,
+    HarnessExecutionWorkspace, HarnessLiveAnswer, HarnessOptions, HarnessOutput,
+    HarnessQuestionKind, HarnessRequest, HarnessResponse, HarnessStreamEvent, HarnessUserQuestion,
 };
 use crate::harness_catalog::{DEFAULT_REASONING_EFFORT, HarnessCatalog, load_tui_model_catalog};
 use crate::harness_config::{
@@ -444,6 +444,7 @@ pub(crate) fn resolved_step_harness_options(
             harness: step.harness,
             model: None,
             effort: None,
+            codex_service_tier: None,
             codex_sandbox: None,
             approval_policy: None,
         });
@@ -461,12 +462,18 @@ pub(crate) fn resolved_step_harness_options(
         if explicit.effort.is_some() {
             profile.effort = explicit.effort.clone();
         }
+        if let Some(service_tier) = explicit.codex_service_tier {
+            profile.codex_service_tier = service_tier.profile_tier();
+        }
         if explicit.codex_sandbox.is_some() {
             profile.codex_sandbox = explicit.codex_sandbox;
         }
         if explicit.approval_policy.is_some() {
             profile.approval_policy = explicit.approval_policy;
         }
+    }
+    if profile.harness.real_kind() != HarnessKind::Codex {
+        profile.codex_service_tier = None;
     }
     let profile = profile_role
         .map(|role| effective_profile_from_base(catalog, role, profile.clone()))
@@ -1312,6 +1319,7 @@ fn begin_harness_invocation_audit(
         cwd: request.cwd.clone(),
         requested_model: request.options.model.clone(),
         requested_effort: requested_effort_for_audit(request),
+        requested_service_tier: requested_service_tier_for_audit(request),
         requested_sandbox: requested_sandbox_for_audit(request),
         requested_approval: requested_approval_for_audit(request),
         image_attachments: request.image_attachments.clone(),
@@ -1535,6 +1543,17 @@ fn requested_effort_for_audit(request: &HarnessRequest) -> Option<String> {
     } else {
         request.options.effort.clone()
     }
+}
+
+fn requested_service_tier_for_audit(request: &HarnessRequest) -> Option<String> {
+    (request.harness.real_kind() == HarnessKind::Codex).then(|| {
+        request
+            .options
+            .codex_service_tier
+            .map(CodexServiceTierOverride::requested_label)
+            .unwrap_or("codex-default")
+            .to_owned()
+    })
 }
 
 fn requested_sandbox_for_audit(request: &HarnessRequest) -> Option<String> {
@@ -11076,6 +11095,7 @@ mod tests {
                             input_modalities: vec!["text".to_owned()],
                             efforts: Vec::new(),
                             default_effort: None,
+                            codex_fast: crate::harness_catalog::CodexFastCapability::Unknown,
                         },
                         HarnessModel {
                             value: "vision".to_owned(),
@@ -11085,6 +11105,7 @@ mod tests {
                             input_modalities: vec!["text".to_owned(), "image".to_owned()],
                             efforts: Vec::new(),
                             default_effort: None,
+                            codex_fast: crate::harness_catalog::CodexFastCapability::Unknown,
                         },
                     ],
                     fallback_efforts: Vec::new(),
@@ -15430,6 +15451,7 @@ exit 1
             harness: None,
             model: Some("step-model".to_owned()),
             effort: Some("high".to_owned()),
+            codex_service_tier: None,
             codex_sandbox: None,
             approval_policy: None,
             skill: None,
@@ -15438,6 +15460,7 @@ exit 1
             harness: HarnessKind::FakeClaude,
             model: Some("role-model".to_owned()),
             effort: Some("max".to_owned()),
+            codex_service_tier: None,
             codex_sandbox: None,
             approval_policy: None,
         };
@@ -15513,6 +15536,7 @@ exit 1
             harness: Some(HarnessKind::FakeOpenCode),
             model: Some("runtime-model".to_owned()),
             effort: Some("high".to_owned()),
+            codex_service_tier: None,
             codex_sandbox: Some(CodexSandboxMode::DangerFullAccess),
             approval_policy: Some(ApprovalPolicy::FullAccess),
             skill: Some(StepSkillOverride::Skill("runtime-skill".to_owned())),
@@ -27512,6 +27536,7 @@ exit 1
                         harness: HarnessKind::FakeClaude,
                         model: Some("role-model".to_owned()),
                         effort: Some("max".to_owned()),
+                        codex_service_tier: None,
                         codex_sandbox: None,
                         approval_policy: None,
                     },
@@ -27675,6 +27700,7 @@ exit 1
                             harness: None,
                             model: None,
                             effort: None,
+                            codex_service_tier: None,
                             codex_sandbox: Some(CodexSandboxMode::WorkspaceWrite),
                             approval_policy: Some(ApprovalPolicy::Auto),
                             skill: None,
@@ -27687,6 +27713,7 @@ exit 1
                             harness: HarnessKind::Codex,
                             model: Some("task-ask-model".to_owned()),
                             effort: Some("high".to_owned()),
+                            codex_service_tier: None,
                             codex_sandbox: None,
                             approval_policy: Some(ApprovalPolicy::AskUser),
                         },
@@ -28214,6 +28241,7 @@ exit 1
                             harness: Some(HarnessKind::FakeClaude),
                             model: Some("node-model".to_owned()),
                             effort: Some("max".to_owned()),
+                            codex_service_tier: None,
                             codex_sandbox: None,
                             approval_policy: None,
                             skill: None,
@@ -28226,6 +28254,7 @@ exit 1
                             harness: HarnessKind::FakeCodex,
                             model: Some("role-model".to_owned()),
                             effort: Some("low".to_owned()),
+                            codex_service_tier: None,
                             codex_sandbox: None,
                             approval_policy: None,
                         },
@@ -28280,6 +28309,7 @@ exit 1
             harness: Some(harness),
             model: Some("gpt-5.5".to_owned()),
             effort: Some("xhigh".to_owned()),
+            codex_service_tier: None,
             codex_sandbox: None,
             approval_policy: None,
             skill: None,

@@ -364,7 +364,7 @@ impl TuiApp {
             tab_id,
         );
         record.prompt_snapshot = Some(prompt_snapshot);
-        record.push_running_turn(requested_model);
+        record.push_running_turn(requested_model, None);
         tab.session_id = record.id;
         if let Err(error) = self.add_interactive_session(record) {
             let _ = kill_running_interactive(&mut tab);

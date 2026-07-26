@@ -352,6 +352,15 @@ fn step_harness_invocation_summary_text(step: &crate::artifacts::StepTaskMetadat
     if let Some(effort) = summary.requested_effort.as_deref() {
         requested.push(format!("effort {effort}"));
     }
+    if summary.harness.real_kind() == crate::workflows::types::HarnessKind::Codex {
+        requested.push(format!(
+            "speed {}",
+            summary
+                .requested_service_tier
+                .as_deref()
+                .unwrap_or("unknown")
+        ));
+    }
     lines.push(format!("requested: {}", requested.join(", ")));
 
     let mut actual = Vec::new();
@@ -360,6 +369,12 @@ fn step_harness_invocation_summary_text(step: &crate::artifacts::StepTaskMetadat
     }
     if let Some(effort) = summary.actual_effort.as_deref() {
         actual.push(format!("effort {effort}"));
+    }
+    if summary.harness.real_kind() == crate::workflows::types::HarnessKind::Codex {
+        actual.push(format!(
+            "speed {}",
+            summary.actual_service_tier.as_deref().unwrap_or("unknown")
+        ));
     }
     if let Some(provider) = summary.actual_provider.as_deref() {
         actual.push(format!("provider {provider}"));

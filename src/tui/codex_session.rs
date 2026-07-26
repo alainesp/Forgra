@@ -152,6 +152,11 @@ pub(super) fn codex_session_agent_state(tab: &CodexSessionTab) -> AgentSessionSt
 pub(super) enum CodexSessionEvent {
     Started {
         thread_id: String,
+        requested_service_tier: String,
+        effective_service_tier: Option<String>,
+    },
+    ServiceTierUpdated {
+        effective_service_tier: String,
     },
     Output {
         chunk: String,
@@ -266,7 +271,10 @@ impl TuiApp {
             tab_id,
         );
         record.prompt_snapshot = Some(prompt_snapshot);
-        let turn_index = record.push_pending_turn(options.harness_options.model.clone());
+        let turn_index = record.push_pending_turn(
+            options.harness_options.model.clone(),
+            Some(codex_requested_service_tier_label(&options).to_owned()),
+        );
         tab.session_id = record.id;
         let launch = begin_codex_session_turn(tab_id, &mut tab, options, Some(turn_index));
         if let Err(error) = self.add_interactive_session(record) {
@@ -336,6 +344,7 @@ impl TuiApp {
             let turn_index = self.add_interactive_session_pending_turn(
                 session_id,
                 options.harness_options.model.clone(),
+                Some(codex_requested_service_tier_label(&options).to_owned()),
             );
             let MainTabKind::CodexSession(tab) = &mut self.tabs[index].kind else {
                 return false;
@@ -350,6 +359,7 @@ impl TuiApp {
         let turn_index = self.add_interactive_session_pending_turn(
             session_id,
             options.harness_options.model.clone(),
+            Some(codex_requested_service_tier_label(&options).to_owned()),
         );
         let MainTabKind::CodexSession(tab) = &mut self.tabs[index].kind else {
             return false;
@@ -401,12 +411,34 @@ impl TuiApp {
         }
         let mut clear_transcript_selection = false;
         match event {
-            CodexSessionEvent::Started { thread_id } => {
+            CodexSessionEvent::Started {
+                thread_id,
+                requested_service_tier,
+                effective_service_tier,
+            } => {
                 let session_id = tab.session_id;
                 let turn_index = tab.active_turn_index;
                 tab.thread_id = Some(thread_id);
                 tab.status = CodexSessionStatus::Running;
                 self.mark_interactive_session_turn_running(session_id, turn_index, turn_generation);
+                self.mark_interactive_session_turn_service_tiers(
+                    session_id,
+                    turn_index,
+                    Some(requested_service_tier),
+                    effective_service_tier,
+                );
+            }
+            CodexSessionEvent::ServiceTierUpdated {
+                effective_service_tier,
+            } => {
+                let session_id = tab.session_id;
+                let turn_index = tab.active_turn_index;
+                self.mark_interactive_session_turn_service_tiers(
+                    session_id,
+                    turn_index,
+                    None,
+                    Some(effective_service_tier),
+                );
             }
             CodexSessionEvent::Output { chunk } => {
                 let before = codex_session_retention_marker(tab);
@@ -1526,18 +1558,21 @@ async fn run_codex_session_turn(
         let _ = log_writer.flush();
         return Ok(CodexSessionTurnOutcome::Stopped);
     }
-    let thread_id = match thread_id {
+    let requested_service_tier = codex_requested_service_tier_label(&options).to_owned();
+    let (thread_id, turn_service_tier, effective_service_tier) = match thread_id {
         Some(thread_id) => {
-            client
-                .thread_resume(
-                    json!({
-                        "threadId": thread_id,
-                        "cwd": cwd.as_str(),
-                    }),
-                    CODEX_SESSION_METHOD_TIMEOUT,
-                )
+            let service_tier =
+                resolve_resumed_codex_session_service_tier(&mut client, &cwd, &options).await?;
+            let mut params = json!({
+                "threadId": thread_id,
+                "cwd": cwd.as_str(),
+            });
+            params["serviceTier"] = service_tier.clone();
+            let resumed = client
+                .thread_resume(params, CODEX_SESSION_METHOD_TIMEOUT)
                 .await?;
-            thread_id
+            let effective = effective_service_tier_from_value(&resumed);
+            (thread_id, Some(service_tier), effective)
         }
         None => {
             let thread = client
@@ -1546,18 +1581,23 @@ async fn run_codex_session_turn(
                     CODEX_SESSION_METHOD_TIMEOUT,
                 )
                 .await?;
-            thread
+            let thread_id = thread
                 .get("thread")
                 .and_then(|thread| thread.get("id"))
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow!("Codex app-server thread/start response missing thread.id"))?
-                .to_owned()
+                .to_owned();
+            let service_tier = configured_codex_session_service_tier(&options);
+            let effective = effective_service_tier_from_value(&thread);
+            (thread_id, service_tier, effective)
         }
     };
     let _ = app_tx.send(codex_session_event_message(
         identity,
         CodexSessionEvent::Started {
             thread_id: thread_id.clone(),
+            requested_service_tier,
+            effective_service_tier: effective_service_tier.clone(),
         },
     ));
     if cancellation_token.is_cancelled() {
@@ -1566,10 +1606,23 @@ async fn run_codex_session_turn(
     }
     let turn = client
         .turn_start(
-            codex_session_turn_start_params(&cwd, &options, &thread_id)?,
+            codex_session_turn_start_params_with_service_tier(
+                &cwd,
+                &options,
+                &thread_id,
+                turn_service_tier,
+            )?,
             CODEX_SESSION_METHOD_TIMEOUT,
         )
         .await?;
+    if let Some(effective) = effective_service_tier_from_value(&turn) {
+        let _ = app_tx.send(codex_session_event_message(
+            identity,
+            CodexSessionEvent::ServiceTierUpdated {
+                effective_service_tier: effective,
+            },
+        ));
+    }
     let turn_id = turn
         .get("turn")
         .and_then(|turn| turn.get("id"))
@@ -1739,6 +1792,17 @@ async fn wait_for_codex_session_turn(
         log_writer.write_raw_message(&message)?;
         match message {
             CodexAppServerMessage::Notification { method, params, .. } => {
+                if method == "thread/settings/updated"
+                    && let Some(effective_service_tier) =
+                        effective_service_tier_from_settings(&params)
+                {
+                    let _ = context.app_tx.send(codex_session_event_message(
+                        context.identity,
+                        CodexSessionEvent::ServiceTierUpdated {
+                            effective_service_tier,
+                        },
+                    ));
+                }
                 usage_tracker.observe_notification(&method, &params);
                 if let Some(key) =
                     compaction_notice_tracker.observe_notification(method.as_str(), &params)
@@ -2049,15 +2113,33 @@ pub(super) fn codex_session_thread_start_params(
     if let Some(model) = options.harness_options.model.as_deref() {
         params["model"] = Value::String(model.to_owned());
     }
+    if let Some(service_tier) = configured_codex_session_service_tier(options) {
+        params["serviceTier"] = service_tier;
+    }
     params
 }
 
+#[cfg(test)]
 pub(super) fn codex_session_turn_start_params(
     base_dir: &Utf8Path,
     options: &InteractiveLaunchOptions,
     thread_id: &str,
 ) -> Result<Value> {
-    Ok(json!({
+    codex_session_turn_start_params_with_service_tier(
+        base_dir,
+        options,
+        thread_id,
+        configured_codex_session_service_tier(options),
+    )
+}
+
+fn codex_session_turn_start_params_with_service_tier(
+    base_dir: &Utf8Path,
+    options: &InteractiveLaunchOptions,
+    thread_id: &str,
+    service_tier: Option<Value>,
+) -> Result<Value> {
+    let mut params = json!({
         "threadId": thread_id,
         "input": codex_session_turn_input(base_dir, options)?,
         "cwd": base_dir.as_str(),
@@ -2065,7 +2147,79 @@ pub(super) fn codex_session_turn_start_params(
         "approvalsReviewer": "user",
         "sandboxPolicy": codex_session_sandbox_policy(base_dir, options),
         "reasoningEffort": codex_session_effort(options),
-    }))
+    });
+    if let Some(service_tier) = service_tier {
+        params["serviceTier"] = service_tier;
+    }
+    Ok(params)
+}
+
+fn configured_codex_session_service_tier(options: &InteractiveLaunchOptions) -> Option<Value> {
+    match options.harness_options.codex_service_tier {
+        None | Some(CodexServiceTierOverride::CodexDefault) => None,
+        Some(CodexServiceTierOverride::Standard) => Some(Value::Null),
+        Some(CodexServiceTierOverride::Fast) => Some(Value::String("fast".to_owned())),
+    }
+}
+
+fn codex_requested_service_tier_label(options: &InteractiveLaunchOptions) -> &'static str {
+    options
+        .harness_options
+        .codex_service_tier
+        .map(CodexServiceTierOverride::requested_label)
+        .unwrap_or("codex-default")
+}
+
+async fn resolve_resumed_codex_session_service_tier(
+    client: &mut CodexPooledClient,
+    cwd: &Utf8Path,
+    options: &InteractiveLaunchOptions,
+) -> Result<Value> {
+    if let Some(service_tier) = configured_codex_session_service_tier(options) {
+        return Ok(service_tier);
+    }
+    let response = client
+        .read_config(cwd, CODEX_SESSION_METHOD_TIMEOUT)
+        .await
+        .context("resolving runtime-effective Codex service tier for resumed thread")?;
+    runtime_effective_service_tier_from_config_read(&response)
+}
+
+pub(super) fn runtime_effective_service_tier_from_config_read(response: &Value) -> Result<Value> {
+    let configured = response
+        .get("config")
+        .and_then(|config| config.get("service_tier"));
+    Ok(match configured {
+        Some(Value::String(value))
+            if !value.eq_ignore_ascii_case("default")
+                && !value.eq_ignore_ascii_case("standard") =>
+        {
+            Value::String(value.clone())
+        }
+        Some(Value::String(_)) | Some(Value::Null) | None => Value::Null,
+        Some(_) => bail!("Codex app-server config/read returned malformed config.service_tier"),
+    })
+}
+
+fn effective_service_tier_from_value(value: &Value) -> Option<String> {
+    service_tier_value(value)
+        .or_else(|| value.get("thread").and_then(service_tier_value))
+        .or_else(|| value.get("turn").and_then(service_tier_value))
+}
+
+fn effective_service_tier_from_settings(params: &Value) -> Option<String> {
+    params
+        .get("threadSettings")
+        .and_then(service_tier_value)
+        .or_else(|| service_tier_value(params))
+}
+
+fn service_tier_value(value: &Value) -> Option<String> {
+    match value.get("serviceTier")? {
+        Value::String(value) => Some(value.clone()),
+        Value::Null => Some("standard".to_owned()),
+        _ => None,
+    }
 }
 
 fn codex_session_effort(options: &InteractiveLaunchOptions) -> &str {

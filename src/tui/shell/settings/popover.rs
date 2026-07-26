@@ -58,6 +58,23 @@ impl TuiApp {
                     },
                 );
             }
+            SettingsPopover::Speed { selected } => {
+                let entries = self.settings_speed_entries(self.selected_settings_role());
+                let labels = entries
+                    .iter()
+                    .map(|(label, _, _)| label.clone())
+                    .collect::<Vec<_>>();
+                self.render_settings_list_popover(
+                    frame,
+                    area,
+                    ListPopoverRender {
+                        title: "Speed",
+                        entries: &labels,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::SettingsSpeedEntry,
+                    },
+                );
+            }
             SettingsPopover::Approval { selected } => self.render_settings_list_popover(
                 frame,
                 area,
@@ -267,6 +284,18 @@ impl TuiApp {
                     value,
                     selected_entry,
                 })
+            }
+            SettingsColumn::Speed => {
+                let entries = self.settings_speed_entries(role);
+                if entries.is_empty() {
+                    None
+                } else {
+                    let selected = entries
+                        .iter()
+                        .position(|(_, tier, _)| *tier == profile.codex_service_tier)
+                        .unwrap_or(0);
+                    Some(SettingsPopover::Speed { selected })
+                }
             }
             SettingsColumn::Approval => {
                 if harness_supports_approval_policy(profile.harness) {

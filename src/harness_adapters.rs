@@ -238,6 +238,14 @@ fn requested_reasoning_effort(line: &str) -> String {
         .unwrap_or_else(|| "low".to_owned())
 }
 
+fn requested_service_tier_json(line: &str) -> &'static str {
+    if line.contains("\"serviceTier\":\"fast\"") {
+        "\"priority\""
+    } else {
+        "\"default\""
+    }
+}
+
 fn fake_codex_app_output(mode: &str) -> String {
     match mode {
         "success-json" => "{\"harness\":\"codex\",\"ok\":true}".to_owned(),
@@ -348,20 +356,43 @@ fn run_fake_codex_app_server(mode: &str) {
                 id
             )
             .unwrap();
-        } else if line.contains("\"method\":\"model/list\"") {
+        } else if line.contains("\"method\":\"config/read\"") {
             writeln!(
                 stdout,
-                "{{\"id\":{},\"result\":{{\"data\":[{{\"id\":\"shim-codex\",\"model\":\"shim-codex\",\"displayName\":\"Shim Codex\",\"hidden\":false,\"supportedReasoningEfforts\":[{{\"reasoningEffort\":\"low\",\"description\":\"low\"}}],\"defaultReasoningEffort\":\"low\",\"isDefault\":true,\"description\":\"fake\",\"upgrade\":null,\"upgradeInfo\":null,\"availabilityNux\":null,\"inputModalities\":[\"text\",\"image\"],\"supportsPersonality\":false,\"additionalSpeedTiers\":[],\"serviceTiers\":[],\"defaultServiceTier\":null}}],\"nextCursor\":null}}}}",
+                "{{\"id\":{},\"result\":{{\"config\":{{\"service_tier\":null}},\"origins\":{{}}}}}}",
                 id
             )
             .unwrap();
-        } else if line.contains("\"method\":\"thread/start\"") {
-            let requested_effort = requested_reasoning_effort(&line);
-            let requested_effort_json = json_string(&requested_effort);
+        } else if line.contains("\"method\":\"model/list\"") {
             writeln!(
                 stdout,
-                "{{\"id\":{},\"result\":{{\"thread\":{{\"id\":\"thread_fake\",\"sessionId\":\"session_fake\",\"forkedFromId\":null,\"parentThreadId\":null,\"preview\":\"fake\",\"ephemeral\":true,\"modelProvider\":\"openai\",\"createdAt\":0,\"updatedAt\":0,\"status\":{{\"type\":\"idle\"}},\"path\":null,\"cwd\":\"C:\\\\\\\\fake\",\"cliVersion\":\"0.0.0\",\"source\":\"app-server\",\"threadSource\":\"forgra\",\"agentNickname\":null,\"agentRole\":null,\"gitInfo\":null,\"name\":null,\"turns\":[]}},\"model\":\"shim-codex\",\"modelProvider\":\"openai\",\"serviceTier\":null,\"cwd\":\"C:\\\\\\\\fake\",\"instructionSources\":[],\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"user\",\"sandbox\":{{\"mode\":\"read-only\"}},\"reasoningEffort\":{}}}}}",
+                "{{\"id\":{},\"result\":{{\"data\":[{{\"id\":\"shim-codex\",\"model\":\"shim-codex\",\"displayName\":\"Shim Codex\",\"hidden\":false,\"supportedReasoningEfforts\":[{{\"reasoningEffort\":\"low\",\"description\":\"low\"}}],\"defaultReasoningEffort\":\"low\",\"isDefault\":true,\"description\":\"fake\",\"upgrade\":null,\"upgradeInfo\":null,\"availabilityNux\":null,\"inputModalities\":[\"text\",\"image\"],\"supportsPersonality\":false,\"additionalSpeedTiers\":[],\"serviceTiers\":[{{\"id\":\"fast\",\"name\":\"Fast\",\"description\":\"Fast service\"}}],\"defaultServiceTier\":null}}],\"nextCursor\":null}}}}",
+                id
+            )
+            .unwrap();
+        } else if line.contains("\"method\":\"thread/start\"")
+            || line.contains("\"method\":\"thread/resume\"")
+        {
+            if mode == "codex-app-service-tier-error"
+                && line.contains("\"serviceTier\":\"fast\"")
+            {
+                writeln!(
+                    stdout,
+                    "{{\"id\":{},\"error\":{{\"code\":-32602,\"message\":\"fast service tier unavailable\"}}}}",
+                    id
+                )
+                .unwrap();
+                stdout.flush().unwrap();
+                continue;
+            }
+            let requested_effort = requested_reasoning_effort(&line);
+            let requested_effort_json = json_string(&requested_effort);
+            let requested_service_tier_json = requested_service_tier_json(&line);
+            writeln!(
+                stdout,
+                "{{\"id\":{},\"result\":{{\"thread\":{{\"id\":\"thread_fake\",\"sessionId\":\"session_fake\",\"forkedFromId\":null,\"parentThreadId\":null,\"preview\":\"fake\",\"ephemeral\":true,\"modelProvider\":\"openai\",\"createdAt\":0,\"updatedAt\":0,\"status\":{{\"type\":\"idle\"}},\"path\":null,\"cwd\":\"C:\\\\\\\\fake\",\"cliVersion\":\"0.0.0\",\"source\":\"app-server\",\"threadSource\":\"forgra\",\"agentNickname\":null,\"agentRole\":null,\"gitInfo\":null,\"name\":null,\"turns\":[]}},\"model\":\"shim-codex\",\"modelProvider\":\"openai\",\"serviceTier\":{},\"cwd\":\"C:\\\\\\\\fake\",\"instructionSources\":[],\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"user\",\"sandbox\":{{\"mode\":\"read-only\"}},\"reasoningEffort\":{}}}}}",
                 id,
+                requested_service_tier_json,
                 requested_effort_json
             )
             .unwrap();
@@ -896,6 +927,7 @@ fn main() {
         CodexAppHeartbeatReadError,
         CodexAppHeartbeatSystemErrorRestart,
         CodexAppContextCompaction,
+        CodexAppServiceTierError,
         NativeIdleThenSuccess,
         #[cfg(not(windows))]
         HeadlessIdleThenContinue,
@@ -946,6 +978,7 @@ fn main() {
                     "codex-app-heartbeat-system-error-restart"
                 }
                 Self::CodexAppContextCompaction => "codex-app-context-compaction",
+                Self::CodexAppServiceTierError => "codex-app-service-tier-error",
                 Self::NativeIdleThenSuccess => "native-idle-then-success",
                 #[cfg(not(windows))]
                 Self::HeadlessIdleThenContinue => "headless-idle-then-continue",
@@ -1469,6 +1502,7 @@ fn main() {
             HarnessOptions {
                 model: Some("codex-model".to_owned()),
                 effort: Some("high".to_owned()),
+                codex_service_tier: None,
                 codex_sandbox: None,
                 approval_policy: None,
             },
@@ -1512,6 +1546,71 @@ fn main() {
     }
 
     #[test]
+    fn codex_app_server_service_tier_params_use_omit_null_and_fast() {
+        let (_temp, cwd) = temp_utf8_dir();
+        for (tier, expected) in [
+            (None, None),
+            (Some(CodexServiceTierOverride::CodexDefault), None),
+            (Some(CodexServiceTierOverride::Standard), Some(Value::Null)),
+            (
+                Some(CodexServiceTierOverride::Fast),
+                Some(Value::String("fast".to_owned())),
+            ),
+        ] {
+            let request = harness_request_for_command_contract(
+                cwd.clone(),
+                Some(HarnessRole::WorkflowPlan),
+                HarnessOptions {
+                    codex_service_tier: tier,
+                    ..HarnessOptions::default()
+                },
+                PermissionPosture::ReadOnly,
+                StepArtifactFormat::Markdown,
+            );
+            let thread = codex_thread_start_params(&request);
+            let turn = codex_turn_start_params(&request, "thread", Vec::new());
+
+            assert_eq!(thread.get("serviceTier").cloned(), expected);
+            assert_eq!(turn.get("serviceTier").cloned(), expected);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn codex_app_server_service_tier_rejection_is_not_retried_or_downgraded() {
+        let shim = HarnessCliShim::new(ShimMode::CodexAppServiceTierError);
+        let cwd = workdir(&shim);
+        let error = CodexAdapter
+            .execute(HarnessRequest {
+                harness: HarnessKind::Codex,
+                harness_role: Some(HarnessRole::WorkflowPlan),
+                step_id: "plan".to_owned(),
+                skill: None,
+                skill_source: None,
+                prompt: TEST_PROMPT.to_owned(),
+                image_attachments: Vec::new(),
+                cwd,
+                output_schema: json!({}),
+                output_format: StepArtifactFormat::Markdown,
+                timeout: Duration::from_secs(5),
+                mode: StepMode::ReadOnly,
+                permission: PermissionPosture::ReadOnly,
+                options: HarnessOptions {
+                    codex_service_tier: Some(CodexServiceTierOverride::Fast),
+                    ..HarnessOptions::default()
+                },
+                execution: HarnessExecution::default(),
+            })
+            .await
+            .unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("fast service tier unavailable"),
+            "{error:#}"
+        );
+        assert_eq!(shim.records().len(), 1);
+    }
+
+    #[test]
     fn codex_app_server_ask_uses_default_collaboration_mode() {
         let (_temp, cwd) = temp_utf8_dir();
         let request = harness_request_for_command_contract(
@@ -1520,6 +1619,7 @@ fn main() {
             HarnessOptions {
                 model: Some("codex-model".to_owned()),
                 effort: Some("medium".to_owned()),
+                codex_service_tier: None,
                 codex_sandbox: None,
                 approval_policy: None,
             },
@@ -1555,6 +1655,7 @@ fn main() {
             HarnessOptions {
                 model: Some("codex-model".to_owned()),
                 effort: Some("medium".to_owned()),
+                codex_service_tier: None,
                 codex_sandbox: None,
                 approval_policy: None,
             },
@@ -1603,6 +1704,7 @@ fn main() {
                 HarnessOptions {
                     model: Some("codex-model".to_owned()),
                     effort: None,
+                    codex_service_tier: None,
                     codex_sandbox: None,
                     approval_policy: None,
                 },
@@ -2001,6 +2103,7 @@ fn main() {
             HarnessOptions {
                 model: Some("codex-model".into()),
                 effort: Some("medium".into()),
+                codex_service_tier: None,
                 codex_sandbox: Some(CodexSandboxMode::DangerFullAccess),
                 approval_policy: None,
             },
@@ -2020,6 +2123,7 @@ fn main() {
             HarnessOptions {
                 model: Some("claude-model".into()),
                 effort: Some("max".into()),
+                codex_service_tier: None,
                 codex_sandbox: None,
                 approval_policy: None,
             },
@@ -2038,6 +2142,7 @@ fn main() {
             HarnessOptions {
                 model: Some("opencode-model".into()),
                 effort: Some("review".into()),
+                codex_service_tier: None,
                 codex_sandbox: None,
                 approval_policy: None,
             },
@@ -2312,6 +2417,7 @@ fn main() {
             HarnessOptions {
                 model: Some("codex-model".into()),
                 effort: Some("high".into()),
+                codex_service_tier: None,
                 codex_sandbox: None,
                 approval_policy: None,
             },
@@ -2462,6 +2568,7 @@ fn main() {
             HarnessOptions {
                 model: Some("Gemini 3.5 Flash".to_owned()),
                 effort: Some("High".to_owned()),
+                codex_service_tier: None,
                 codex_sandbox: None,
                 approval_policy: Some(ApprovalPolicy::AskUser),
             },
@@ -4138,6 +4245,7 @@ fn main() {
             HarnessOptions {
                 model: None,
                 effort: None,
+                codex_service_tier: None,
                 codex_sandbox: Some(CodexSandboxMode::WorkspaceWrite),
                 approval_policy: None,
             },

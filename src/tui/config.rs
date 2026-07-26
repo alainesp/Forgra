@@ -246,6 +246,7 @@ pub(super) struct WorkflowNodeOverride {
     pub(super) harness: Option<HarnessKind>,
     pub(super) model: Option<String>,
     pub(super) effort: Option<String>,
+    pub(super) codex_service_tier: Option<CodexServiceTierOverride>,
     pub(super) approval_policy: Option<ApprovalPolicy>,
     pub(super) skill: Option<StepSkillOverride>,
     pub(super) commands: Option<Vec<Vec<String>>>,
@@ -258,6 +259,7 @@ impl WorkflowNodeOverride {
         self.harness.is_some()
             || self.model.is_some()
             || self.effort.is_some()
+            || self.codex_service_tier.is_some()
             || self.approval_policy.is_some()
             || self.skill.is_some()
     }
@@ -818,6 +820,7 @@ fn tui_config_from_document(document: ValidatedTuiDocument) -> TuiConfig {
                         ComposerTargetConfig {
                             model: target.model,
                             effort: target.effort,
+                            codex_service_tier: target.codex_service_tier,
                             model_presets: target.model_presets,
                         },
                     )
@@ -856,6 +859,7 @@ fn tui_config_from_document(document: ValidatedTuiDocument) -> TuiConfig {
                                 harness: node.harness,
                                 model: node.model,
                                 effort: node.effort,
+                                codex_service_tier: node.codex_service_tier,
                                 approval_policy: node.approval_policy,
                                 skill: node.skill,
                                 commands: node.commands,
@@ -1164,6 +1168,12 @@ fn composer_config_value(composer: &ComposerConfig) -> serde_json::Value {
                 serde_json::Value::String(effort.clone()),
             );
         }
+        if let Some(service_tier) = config.codex_service_tier {
+            target.insert(
+                "codex_service_tier".to_owned(),
+                serde_json::to_value(service_tier).expect("Codex service-tier overrides serialize"),
+            );
+        }
         if !config.model_presets.is_empty() {
             target.insert(
                 "model_presets".to_owned(),
@@ -1212,6 +1222,13 @@ fn workflow_overrides_config_value(overrides: &WorkflowOverrides) -> serde_json:
                 value.insert(
                     "effort".to_owned(),
                     serde_json::Value::String(effort.clone()),
+                );
+            }
+            if let Some(service_tier) = override_config.codex_service_tier {
+                value.insert(
+                    "codex_service_tier".to_owned(),
+                    serde_json::to_value(service_tier)
+                        .expect("Codex service-tier overrides serialize"),
                 );
             }
             if let Some(approval_policy) = override_config.approval_policy {

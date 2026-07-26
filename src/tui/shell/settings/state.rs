@@ -60,11 +60,18 @@ pub(in crate::tui) enum SettingsColumn {
     Harness,
     Model,
     Effort,
+    Speed,
     Approval,
 }
 
 impl SettingsColumn {
-    const ORDER: [Self; 4] = [Self::Harness, Self::Model, Self::Effort, Self::Approval];
+    const ORDER: [Self; 5] = [
+        Self::Harness,
+        Self::Model,
+        Self::Effort,
+        Self::Speed,
+        Self::Approval,
+    ];
 
     pub(in crate::tui) fn next(self) -> Self {
         cycle_value(&Self::ORDER, self, 1)
@@ -260,6 +267,9 @@ pub(in crate::tui) enum SettingsPopover {
     Effort {
         value: String,
         selected_entry: Option<usize>,
+    },
+    Speed {
+        selected: usize,
     },
     Approval {
         selected: usize,

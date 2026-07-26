@@ -88,6 +88,37 @@ impl TuiApp {
         )
     }
 
+    pub(in crate::tui) fn settings_speed_entries(
+        &self,
+        role: HarnessRole,
+    ) -> Vec<(String, Option<CodexServiceTier>, bool)> {
+        let profile = self.effective_role_profile(role);
+        if profile.harness.real_kind() != HarnessKind::Codex {
+            return Vec::new();
+        }
+        let fast_supported = self
+            .model_catalog
+            .codex_fast_capability(profile.model.as_deref())
+            != CodexFastCapability::Unsupported;
+        vec![
+            ("Inherit (Codex default)".to_owned(), None, true),
+            (
+                "Standard".to_owned(),
+                Some(CodexServiceTier::Standard),
+                true,
+            ),
+            (
+                if fast_supported {
+                    "Fast".to_owned()
+                } else {
+                    "Fast (unsupported by model)".to_owned()
+                },
+                Some(CodexServiceTier::Fast),
+                fast_supported,
+            ),
+        ]
+    }
+
     pub(in crate::tui) fn apply_github_settings_field(
         &mut self,
         field: GitHubSettingsField,

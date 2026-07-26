@@ -175,8 +175,15 @@ fn run_git_command(mut command: Command, args: &[std::ffi::OsString]) -> Result<
     .with_context(|| "running git in queue context")
 }
 
-pub(super) fn git_command(cwd: &Utf8Path) -> Command {
+pub(crate) fn git_command(cwd: &Utf8Path) -> Command {
+    git_command_for_platform(cwd, cfg!(windows))
+}
+
+fn git_command_for_platform(cwd: &Utf8Path, windows: bool) -> Command {
     let mut command = Command::new("git");
+    if windows {
+        command.args(["-c", "core.longPaths=true"]);
+    }
     command.arg("-C").arg(cwd.as_str());
     if active_git_execution_context().is_some_and(|context| !context.terminal_prompt) {
         command.env("GIT_TERMINAL_PROMPT", "0");
@@ -210,4 +217,28 @@ fn git_command_label(args: &[std::ffi::OsString]) -> String {
 
 pub(crate) fn run_git_status_at<const N: usize>(cwd: &Utf8Path, args: [&str; N]) -> Result<()> {
     run_git_at(cwd, args).map(|_| ())
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    pub(in crate::git) fn git_command_long_paths_override_is_windows_only() {
+        let cwd = Utf8Path::new("repository");
+
+        let windows_args = git_command_for_platform(cwd, true)
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            windows_args,
+            ["-c", "core.longPaths=true", "-C", cwd.as_str()]
+        );
+
+        let non_windows_args = git_command_for_platform(cwd, false)
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(non_windows_args, ["-C", cwd.as_str()]);
+    }
 }

@@ -1182,7 +1182,7 @@ fn fallback_implementation_loc_stats(run: &RecentTask) -> Option<ChartLocStats> 
 }
 
 fn count_source_loc(base_dir: &Utf8Path) -> Option<u64> {
-    let output = std::process::Command::new("git")
+    let output = crate::git::git_command(base_dir)
         .args([
             "ls-files",
             "--cached",
@@ -1190,7 +1190,6 @@ fn count_source_loc(base_dir: &Utf8Path) -> Option<u64> {
             "--exclude-standard",
             "-z",
         ])
-        .current_dir(base_dir.as_std_path())
         .output()
         .ok()?;
     if !output.status.success() {

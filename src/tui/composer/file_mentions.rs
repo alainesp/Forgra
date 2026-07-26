@@ -71,7 +71,7 @@ pub(in crate::tui) fn load_file_mention_candidates(
     else {
         return Vec::new();
     };
-    let Ok(output) = std::process::Command::new("git")
+    let Ok(output) = crate::git::git_command(base)
         .args([
             "ls-files",
             "--cached",
@@ -79,7 +79,6 @@ pub(in crate::tui) fn load_file_mention_candidates(
             "--exclude-standard",
             "-z",
         ])
-        .current_dir(base)
         .output()
     else {
         return Vec::new();

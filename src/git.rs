@@ -10,8 +10,8 @@ mod worktrees;
 pub(crate) use patch::UntrackedPathCaptureBudgetExceeded;
 
 pub(crate) use commands::{
-    GitCommandOutput, run_git_at, run_git_bytes_at, run_git_checked_at, run_git_raw_at,
-    run_git_status_at, with_queue_git_context,
+    GitCommandOutput, git_command, run_git_at, run_git_bytes_at, run_git_checked_at,
+    run_git_raw_at, run_git_status_at, with_queue_git_context,
 };
 pub use repo::GitRepo;
 pub(crate) use repo::discover_forgra_state_root;
@@ -32,6 +32,13 @@ pub use worktrees::{
 
 #[cfg(test)]
 mod tests {
+    mod commands {
+        #[test]
+        fn git_command_long_paths_override_is_windows_only() {
+            super::super::commands::tests::git_command_long_paths_override_is_windows_only();
+        }
+    }
+
     mod repo {
         #[test]
         fn forgra_state_root_resolves_normal_nested_git_directory_to_repo_root() {
@@ -152,6 +159,12 @@ mod tests {
         #[test]
         fn patch_helpers_report_missing_files_and_clean_conflicts() {
             super::super::patch::tests::patch_helpers_report_missing_files_and_clean_conflicts();
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn reset_worktree_removes_long_windows_paths_without_persisting_config() {
+            super::super::patch::tests::reset_worktree_removes_long_windows_paths_without_persisting_config();
         }
     }
 

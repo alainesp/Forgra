@@ -92,9 +92,7 @@ where
         .into_iter()
         .map(|arg| arg.as_ref().to_os_string())
         .collect::<Vec<_>>();
-    let mut child = std::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd.as_str())
+    let mut child = crate::git::git_command(cwd)
         .args(&args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

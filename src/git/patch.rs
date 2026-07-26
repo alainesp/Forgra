@@ -807,4 +807,30 @@ pub(super) mod tests {
                 .contains("does not exist")
         );
     }
+
+    #[cfg(windows)]
+    pub(in crate::git) fn reset_worktree_removes_long_windows_paths_without_persisting_config() {
+        let (_temp, repo) = temp_git_repo();
+        let mut long_directory = repo.root.join("long-path-reset");
+        let mut segment = 0_u8;
+        while long_directory.join("remove-me.txt").as_str().len() <= 300 {
+            long_directory = long_directory.join(format!("{segment:02}-{}", "x".repeat(60)));
+            segment += 1;
+        }
+        let long_file = long_directory.join("remove-me.txt");
+        fs::create_dir_all(&long_directory).unwrap();
+        fs::write(&long_file, "remove me\n").unwrap();
+        assert!(long_file.as_str().len() > 260, "{long_file}");
+
+        GitRepo::reset_worktree_to(&repo.root, "HEAD").unwrap();
+
+        assert!(!repo.root.join("long-path-reset").exists());
+        let persisted = run_git_raw_at(
+            &repo.root,
+            ["config", "--local", "--get-all", "core.longPaths"],
+        )
+        .unwrap();
+        assert!(!persisted.success);
+        assert!(persisted.stdout.trim().is_empty());
+    }
 }

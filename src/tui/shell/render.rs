@@ -513,9 +513,10 @@ impl TuiApp {
             VisibleModalDialog::StepFailure => self
                 .pending_step_failure_dialog()
                 .and_then(|dialog| self.task_card_selection_for_task_id(dialog.task_id)),
-            VisibleModalDialog::CompletionResult
-            | VisibleModalDialog::FeatureSuggestions
-            | VisibleModalDialog::AuditFindings => None,
+            VisibleModalDialog::CompletionResult => self
+                .pending_completion_result_dialog()
+                .and_then(|dialog| self.task_card_selection_for_task_id(dialog.task_id)),
+            VisibleModalDialog::FeatureSuggestions | VisibleModalDialog::AuditFindings => None,
         }?;
         self.task_card_selection_present_in_frame_scope(TaskDetailHitScope::Dashboard, selection)
             .then_some(selection)

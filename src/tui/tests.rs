@@ -14409,17 +14409,130 @@ fn completed_ask_run_enqueues_and_renders_markdown_result_dialog() {
     let task_key = seed_active_task_for_finished_task(&mut app, task_id, task_dir.clone());
 
     finish_task_ok(&mut app, task_key, task_id, task_dir, TaskStatus::Completed);
+    let mut owner = app
+        .recent_task(task_id)
+        .cloned()
+        .expect("completed Ask task");
+    owner.metadata.updated_at = OffsetDateTime::UNIX_EPOCH + time::Duration::days(1_000_000);
+    let filler = (0..5)
+        .map(|index| {
+            dashboard_recent_task(&root, &format!("filler {index}"), TaskStatus::Completed)
+        })
+        .collect::<Vec<_>>();
+    let unrelated_task_id = filler[0].metadata.id;
+    app.recent_tasks = filler;
+    app.recent_tasks.push(owner);
+    app.selected_task_card = Some(TaskCardSelection::Recent(unrelated_task_id));
+    app.icon_mode = IconMode::Ascii;
     show_dashboard_for_modal(&mut app);
-    let text = render_to_text(&mut app, 120, 28);
+    let buffer = render_to_buffer(&mut app, 520, 40);
+    let text = buffer_to_text(&buffer);
+    let owner_card = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == task_id
+        )
+    });
+    let unrelated_card = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id))
+                if *id == unrelated_task_id
+        )
+    });
+    let body = app
+        .layout
+        .completion_result_body_hit
+        .as_ref()
+        .expect("completion result body");
 
     assert_eq!(app.completion_result_dialogs.len(), 1);
-    assert!(text.contains("Ask"), "{text}");
+    assert_eq!(
+        app.selected_task_card,
+        Some(TaskCardSelection::Recent(task_id))
+    );
+    assert_eq!(
+        buffer[(owner_card.area.x, owner_card.area.y)].fg,
+        app.palette.success
+    );
+    assert!(
+        !buffer[(owner_card.area.x, owner_card.area.y)]
+            .modifier
+            .contains(Modifier::DIM)
+    );
+    assert!(
+        buffer[(unrelated_card.area.x, unrelated_card.area.y)]
+            .modifier
+            .contains(Modifier::DIM)
+    );
+    assert!(
+        text_position_in_row(&buffer, "Ask", body.dialog_area.y).is_some(),
+        "{text}"
+    );
     assert!(!text.contains("Ask result"), "{text}");
     assert!(!text.contains("Explain the diff"), "{text}");
     assert!(text.contains("Result Heading"), "{text}");
     assert!(text.contains("markdown bullet"), "{text}");
     assert!(text.contains("[ Open Task ]"), "{text}");
     assert!(text.contains("[ Close ]"), "{text}");
+    assert!(
+        body.dialog_area.y > owner_card.area.y.saturating_add(owner_card.area.height),
+        "card: {:?}, dialog: {:?}",
+        owner_card.area,
+        body.dialog_area
+    );
+    let connector_x = owner_card.area.x.saturating_add(owner_card.area.width / 2);
+    let connector_start = owner_card.area.y.saturating_add(owner_card.area.height);
+    assert!(
+        (connector_start..body.dialog_area.y).any(|y| buffer[(connector_x, y)].symbol() == "|"),
+        "{}",
+        buffer_column_text(
+            &buffer,
+            connector_start,
+            connector_x,
+            body.dialog_area.y.saturating_sub(connector_start)
+        )
+    );
+    assert_ne!(
+        body.dialog_area,
+        centered_rect(
+            body.dialog_area.width,
+            body.dialog_area.height,
+            Rect::new(0, 0, 520, 40)
+        )
+    );
+}
+
+#[test]
+fn completion_result_dialog_is_centered_when_dashboard_owner_is_unavailable() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (task_id, task_dir) =
+        write_completed_ask_task(&root, "ask", "Unavailable owner", "# Centered result");
+    let task_key = seed_active_task_for_finished_task(&mut app, task_id, task_dir.clone());
+
+    finish_task_ok(&mut app, task_key, task_id, task_dir, TaskStatus::Completed);
+    app.recent_tasks.retain(|run| run.metadata.id != task_id);
+    show_dashboard_for_modal(&mut app);
+    let buffer = render_to_buffer(&mut app, 120, 28);
+    let text = buffer_to_text(&buffer);
+    let body = app
+        .layout
+        .completion_result_body_hit
+        .as_ref()
+        .expect("completion result body");
+
+    assert!(text.contains("Centered result"), "{text}");
+    assert!(text.contains("[ Open Task ]"), "{text}");
+    assert!(text.contains("[ Close ]"), "{text}");
+    assert_eq!(
+        body.dialog_area,
+        centered_rect(
+            body.dialog_area.width,
+            body.dialog_area.height,
+            Rect::new(0, 0, 120, 28)
+        )
+    );
 }
 
 #[test]

@@ -45,6 +45,12 @@ pub(in crate::tui) struct ProjectionStore<T> {
     warning: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct ProjectionRefreshOutcome {
+    pub(in crate::tui) published: bool,
+    pub(in crate::tui) follow_up: bool,
+}
+
 impl<T: Default> Default for ProjectionStore<T> {
     fn default() -> Self {
         Self {
@@ -123,18 +129,23 @@ impl<T> ProjectionStore<T> {
 
     /// Publishes a worker result if it still belongs to the current generation.
     ///
-    /// Returns true when an invalidation arrived while the worker was running and a
-    /// follow-up refresh should be scheduled. Failures retain the last good snapshot.
+    /// Reports whether the result was published and whether an invalidation arrived
+    /// while the worker was running, requiring a follow-up refresh. Failures retain
+    /// the last good snapshot.
     pub(in crate::tui) fn finish_refresh(
         &mut self,
         generation: u64,
         result: std::result::Result<T, String>,
-    ) -> bool {
+    ) -> ProjectionRefreshOutcome {
         if !self.loading {
-            return false;
+            return ProjectionRefreshOutcome {
+                published: false,
+                follow_up: false,
+            };
         }
         self.loading = false;
         let stale = generation != self.generation;
+        let mut published = false;
         if !stale {
             match result {
                 Ok(snapshot) => {
@@ -142,13 +153,17 @@ impl<T> ProjectionStore<T> {
                     self.published_generation = generation;
                     self.loaded = true;
                     self.warning = None;
+                    published = true;
                 }
                 Err(error) => self.warning = Some(error),
             }
         }
         let refresh_again = stale || self.refresh_again;
         self.refresh_again = false;
-        refresh_again
+        ProjectionRefreshOutcome {
+            published,
+            follow_up: refresh_again,
+        }
     }
 }
 
@@ -616,15 +631,23 @@ impl TuiApp {
     ) {
         match message {
             TuiProjectionMessage::TaskDashboard { generation, result } => {
-                let follow_up = self
+                let outcome = self
                     .task_dashboard_projection
                     .finish_refresh(generation, result.map(|snapshot| *snapshot));
-                if self.task_dashboard_projection.published_generation() == generation
-                    && self.task_dashboard_projection.warning().is_none()
-                {
+                if outcome.published {
                     let snapshot = self.task_dashboard_projection.snapshot();
                     self.recent_tasks = snapshot.tasks.clone();
+                    let live_tabs = self
+                        .interactive_sessions
+                        .iter()
+                        .filter_map(|record| record.live_tab_id.map(|tab_id| (record.id, tab_id)))
+                        .collect::<BTreeMap<_, _>>();
                     self.interactive_sessions = snapshot.interactive_sessions.clone();
+                    for record in &mut self.interactive_sessions {
+                        if let Some(tab_id) = live_tabs.get(&record.id) {
+                            record.live_tab_id = Some(*tab_id);
+                        }
+                    }
                     self.recent_task_cache = snapshot.recent_cache.clone();
                     self.dashboard_audit_cache = snapshot.audit_cache.clone();
                     self.dashboard_task_projections = snapshot.dashboard.clone();
@@ -650,15 +673,15 @@ impl TuiApp {
                 } else if self.task_dashboard_projection.is_loaded() {
                     self.projection_warning = None;
                 }
-                if follow_up && let Some(app_tx) = app_tx {
+                if outcome.follow_up
+                    && let Some(app_tx) = app_tx
+                {
                     self.start_task_dashboard_projection_worker(app_tx);
                 }
             }
             TuiProjectionMessage::Queue { generation, result } => {
-                let follow_up = self.queue_projection.finish_refresh(generation, result);
-                if self.queue_projection.published_generation() == generation
-                    && self.queue_projection.warning().is_none()
-                {
+                let outcome = self.queue_projection.finish_refresh(generation, result);
+                if outcome.published {
                     let snapshot = self.queue_projection.snapshot();
                     self.queue_items = snapshot.items.clone();
                     self.queue_paused = snapshot.paused;
@@ -672,25 +695,27 @@ impl TuiApp {
                 if let Some(error) = self.queue_projection.warning() {
                     self.queue_warning = Some(format!("Queue projection refresh failed: {error}"));
                 }
-                if follow_up && let Some(app_tx) = app_tx {
+                if outcome.follow_up
+                    && let Some(app_tx) = app_tx
+                {
                     self.start_queue_projection_worker(app_tx);
                 }
             }
             TuiProjectionMessage::ConnectorConfig { generation, result } => {
-                let follow_up = self
+                let outcome = self
                     .connector_config_projection
                     .finish_refresh(generation, result);
-                if follow_up && let Some(app_tx) = app_tx {
+                if outcome.follow_up
+                    && let Some(app_tx) = app_tx
+                {
                     self.start_connector_config_projection_worker(app_tx);
                 }
             }
             TuiProjectionMessage::RepositoryIndex { generation, result } => {
-                let follow_up = self
+                let outcome = self
                     .repository_index_projection
                     .finish_refresh(generation, result);
-                if self.repository_index_projection.published_generation() == generation
-                    && self.repository_index_projection.warning().is_none()
-                {
+                if outcome.published {
                     self.file_mention_candidates = self
                         .repository_index_projection
                         .snapshot()
@@ -710,7 +735,9 @@ impl TuiApp {
                 } else if self.repository_index_projection.is_loaded() {
                     self.projection_warning = None;
                 }
-                if follow_up && let Some(app_tx) = app_tx {
+                if outcome.follow_up
+                    && let Some(app_tx) = app_tx
+                {
                     self.start_repository_index_projection_worker(app_tx);
                 }
             }
@@ -772,10 +799,22 @@ mod tests {
         let generation = store.begin_refresh().unwrap();
         store.invalidate();
         assert!(store.begin_refresh().is_none());
-        assert!(store.finish_refresh(generation, Ok(vec![1])));
+        assert_eq!(
+            store.finish_refresh(generation, Ok(vec![1])),
+            ProjectionRefreshOutcome {
+                published: false,
+                follow_up: true,
+            }
+        );
         assert!(!store.is_loaded());
         let current = store.begin_refresh().unwrap();
-        assert!(!store.finish_refresh(current, Ok(vec![2])));
+        assert_eq!(
+            store.finish_refresh(current, Ok(vec![2])),
+            ProjectionRefreshOutcome {
+                published: true,
+                follow_up: false,
+            }
+        );
         assert_eq!(store.snapshot().as_slice(), &[2]);
     }
 
@@ -783,15 +822,19 @@ mod tests {
     fn failure_retains_last_good_snapshot_and_recovery_clears_warning() {
         let mut store = ProjectionStore::<Vec<u8>>::default();
         let first = store.begin_refresh().unwrap();
-        store.finish_refresh(first, Ok(vec![7]));
+        assert!(store.finish_refresh(first, Ok(vec![7])).published);
         store.invalidate();
         let failed = store.begin_refresh().unwrap();
-        store.finish_refresh(failed, Err("broken".to_owned()));
+        assert!(
+            !store
+                .finish_refresh(failed, Err("broken".to_owned()))
+                .published
+        );
         assert_eq!(store.snapshot().as_slice(), &[7]);
         assert_eq!(store.warning(), Some("broken"));
         store.invalidate();
         let recovered = store.begin_refresh().unwrap();
-        store.finish_refresh(recovered, Ok(vec![8]));
+        assert!(store.finish_refresh(recovered, Ok(vec![8])).published);
         assert_eq!(store.snapshot().as_slice(), &[8]);
         assert_eq!(store.warning(), None);
     }

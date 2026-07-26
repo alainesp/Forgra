@@ -359,6 +359,24 @@ fn write_fake_codex_turn(
         stdout,
         json!({
             "jsonrpc": "2.0",
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "threadId": "probe-thread",
+                "turnId": turn_id,
+                "tokenUsage": {
+                    "total": {
+                        "inputTokens": 4_000,
+                        "cachedInputTokens": 1_000,
+                        "outputTokens": 500
+                    }
+                }
+            }
+        }),
+    )?;
+    write_codex_app_json_line(
+        stdout,
+        json!({
+            "jsonrpc": "2.0",
             "method": "turn/completed",
             "params": {
                 "threadId": "probe-thread",

@@ -21,6 +21,7 @@ pub(super) struct CodexSessionTab {
     pub(super) session_id: Uuid,
     pub(super) title: String,
     pub(super) cwd: Utf8PathBuf,
+    pub(super) state_dir: Utf8PathBuf,
     pub(super) thread_id: Option<String>,
     pub(super) transcript: Vec<String>,
     pub(super) raw_transcript_version: u64,
@@ -123,7 +124,6 @@ impl CodexQueuedTurns {
         self.turns.len()
     }
 
-    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.turns.is_empty()
     }
@@ -160,16 +160,18 @@ pub(super) enum CodexSessionEvent {
     SemanticTranscript {
         event: crate::artifacts::TranscriptEvent,
     },
-    Usage {
-        usage: StepUsageMetrics,
-    },
     UserQuestion {
         question: String,
         options: Vec<UserQuestionOption>,
         kind: HarnessQuestionKind,
         answer_sender: mpsc::UnboundedSender<HarnessLiveAnswer>,
     },
-    Finished,
+    Finished {
+        turn_index: u32,
+        requested_model: Option<String>,
+        usage: StepUsageMetrics,
+        completed_at: OffsetDateTime,
+    },
     Stopped,
     Failed {
         error: String,
@@ -230,6 +232,7 @@ impl TuiApp {
             session_id: Uuid::new_v4(),
             title: codex_session_title(&options),
             cwd: cwd.clone(),
+            state_dir: self.state_dir.clone(),
             thread_id: None,
             transcript: Vec::new(),
             raw_transcript_version: 0,
@@ -264,8 +267,8 @@ impl TuiApp {
         );
         record.prompt_snapshot = Some(prompt_snapshot);
         let turn_index = record.push_pending_turn(options.harness_options.model.clone());
-        let launch = begin_codex_session_turn(tab_id, &mut tab, options, Some(turn_index));
         tab.session_id = record.id;
+        let launch = begin_codex_session_turn(tab_id, &mut tab, options, Some(turn_index));
         if let Err(error) = self.add_interactive_session(record) {
             self.error_message = Some(format!("{error:#}"));
             return;
@@ -326,6 +329,7 @@ impl TuiApp {
                     self.error_message = Some(format!("{error:#}"));
                     return true;
                 }
+                self.invalidate_task_dashboard_projection(None);
             }
         }
         if is_running {
@@ -382,7 +386,7 @@ impl TuiApp {
     ) {
         if matches!(
             event,
-            CodexSessionEvent::Finished
+            CodexSessionEvent::Finished { .. }
                 | CodexSessionEvent::Stopped
                 | CodexSessionEvent::Failed { .. }
                 | CodexSessionEvent::UserQuestion { .. }
@@ -414,11 +418,6 @@ impl TuiApp {
                 append_codex_session_semantic_event(tab, event);
                 clear_transcript_selection = codex_session_retention_marker(tab) != before;
             }
-            CodexSessionEvent::Usage { usage } => {
-                let session_id = tab.session_id;
-                let turn_index = tab.active_turn_index;
-                self.mark_interactive_session_turn_usage(session_id, turn_index, usage);
-            }
             CodexSessionEvent::UserQuestion {
                 question,
                 options,
@@ -436,33 +435,65 @@ impl TuiApp {
                 self.clear_codex_session_question_dialog_state(&key);
                 self.status_message = Some("Codex session is waiting for input".to_owned());
             }
-            CodexSessionEvent::Finished => {
+            CodexSessionEvent::Finished {
+                turn_index,
+                requested_model,
+                usage,
+                completed_at,
+            } => {
                 let key = UserQuestionKey::codex_session(tab_id, turn_generation);
                 let session_id = tab.session_id;
-                let completed_turn_index = tab.active_turn_index;
-                finish_active_codex_session_turn(tab);
-                if let Some(app_tx) = app_tx
-                    && let Some(next_turn) = prepare_next_queued_codex_session_turn(tab_id, tab)
-                {
+                let continuation = app_tx.filter(|_| !tab.queued_turns.is_empty()).map(|_| {
+                    let next_options = &tab.queued_turns[0];
                     let session_title =
-                        interactive_session_title(InteractiveHarness::Codex, &next_turn.options);
-                    let session_attachments = next_turn.options.image_attachments.clone();
-                    self.mark_interactive_session_turn_completed(session_id, completed_turn_index);
-                    self.mark_interactive_session_running(
+                        interactive_session_title(InteractiveHarness::Codex, next_options);
+                    let session_attachments = next_options.image_attachments.clone();
+                    (tab_id, session_title, session_attachments)
+                });
+                let terminal_update = self.mark_interactive_session_turn_finished(
+                    InteractiveSessionTerminalResult::successful(
                         session_id,
-                        tab_id,
-                        Some(session_title),
-                        session_attachments,
-                    );
-                    self.clear_codex_session_question_dialog_state(&key);
+                        turn_index,
+                        turn_generation,
+                        requested_model,
+                        completed_at,
+                        usage,
+                    ),
+                    continuation,
+                );
+                match terminal_update {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
+                            finish_active_codex_session_turn(tab);
+                        }
+                        self.clear_codex_session_question_dialog_state(&key);
+                        self.error_message =
+                            Some("ignored stale or mismatched Codex terminal result".to_owned());
+                        return;
+                    }
+                    Err(error) => {
+                        let error =
+                            format!("persisting Codex terminal session update failed: {error:#}");
+                        if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
+                            fail_active_codex_session_turn(tab, &error);
+                        }
+                        self.clear_codex_session_question_dialog_state(&key);
+                        self.error_message = Some(error);
+                        return;
+                    }
+                }
+                let next_turn = self.codex_session_tab_mut_by_id(tab_id).and_then(|tab| {
+                    finish_active_codex_session_turn(tab);
+                    app_tx.and_then(|_| prepare_next_queued_codex_session_turn(tab_id, tab))
+                });
+                self.clear_codex_session_question_dialog_state(&key);
+                if let (Some(app_tx), Some(next_turn)) = (app_tx, next_turn) {
                     self.status_message = Some("started queued Codex prompt".to_owned());
                     spawn_codex_session_turn(next_turn, app_tx.clone());
-                    return;
+                } else {
+                    self.status_message = Some("Codex session finished".to_owned());
                 }
-                self.mark_interactive_session_turn_completed(session_id, completed_turn_index);
-                self.mark_interactive_session_completed(session_id);
-                self.clear_codex_session_question_dialog_state(&key);
-                self.status_message = Some("Codex session finished".to_owned());
             }
             CodexSessionEvent::Stopped => {
                 let key = UserQuestionKey::codex_session(tab_id, turn_generation);
@@ -1311,9 +1342,12 @@ fn begin_codex_session_turn(
     CodexSessionTurnLaunch {
         identity: CodexSessionTurnIdentity {
             tab_id,
+            session_id: tab.session_id,
+            turn_index: turn_index.unwrap_or(0),
             turn_generation: tab.turn_generation,
         },
         cwd: tab.cwd.clone(),
+        state_dir: tab.state_dir.clone(),
         thread_id: tab.thread_id.clone(),
         options,
         cancellation_token: tab.cancellation_token.clone(),
@@ -1329,6 +1363,7 @@ fn begin_codex_session_turn(
 pub(super) struct CodexSessionTurnLaunch {
     pub(super) identity: CodexSessionTurnIdentity,
     pub(super) cwd: Utf8PathBuf,
+    pub(super) state_dir: Utf8PathBuf,
     pub(super) thread_id: Option<String>,
     pub(super) options: InteractiveLaunchOptions,
     pub(super) cancellation_token: CancellationToken,
@@ -1383,6 +1418,8 @@ pub(super) fn kill_running_codex_session(tab: &mut CodexSessionTab) {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CodexSessionTurnIdentity {
     pub(super) tab_id: u64,
+    pub(super) session_id: Uuid,
+    pub(super) turn_index: u32,
     pub(super) turn_generation: u64,
 }
 
@@ -1458,6 +1495,7 @@ async fn run_codex_session_turn(
     let CodexSessionTurnLaunch {
         identity,
         cwd,
+        state_dir,
         thread_id,
         options,
         cancellation_token,
@@ -1543,6 +1581,7 @@ async fn run_codex_session_turn(
         CodexSessionTurnContext {
             identity,
             base_dir: &cwd,
+            state_dir: &state_dir,
             options: &options,
             cancellation_token,
             output_buffer: &output_buffer,
@@ -1560,6 +1599,7 @@ async fn run_codex_session_turn(
 struct CodexSessionTurnContext<'a> {
     identity: CodexSessionTurnIdentity,
     base_dir: &'a Utf8Path,
+    state_dir: &'a Utf8Path,
     options: &'a InteractiveLaunchOptions,
     cancellation_token: CancellationToken,
     output_buffer: &'a SharedCodexSessionOutputBuffer,
@@ -1636,6 +1676,43 @@ impl CodexSessionLogWriter {
     }
 }
 
+fn persist_codex_session_terminal_success(
+    context: &CodexSessionTurnContext<'_>,
+    log_writer: &mut CodexSessionLogWriter,
+    usage: StepUsageMetrics,
+) -> Result<CodexSessionEvent> {
+    log_writer
+        .flush()
+        .context("flushing retained Codex session output before terminal checkpoint")?;
+    let completed_at = OffsetDateTime::now_utc();
+    let requested_model =
+        normalized_optional_value(context.options.harness_options.model.as_deref());
+    let terminal_result = InteractiveSessionTerminalResult::successful(
+        context.identity.session_id,
+        context.identity.turn_index,
+        context.identity.turn_generation,
+        requested_model.clone(),
+        completed_at,
+        usage,
+    );
+    save_interactive_session_terminal_result(context.state_dir, &terminal_result).with_context(
+        || {
+            format!(
+                "persisting Codex terminal checkpoint for session {} turn {} generation {}",
+                context.identity.session_id,
+                context.identity.turn_index,
+                context.identity.turn_generation
+            )
+        },
+    )?;
+    Ok(CodexSessionEvent::Finished {
+        turn_index: context.identity.turn_index,
+        requested_model,
+        usage,
+        completed_at,
+    })
+}
+
 async fn wait_for_codex_session_turn(
     client: &mut CodexPooledClient,
     context: CodexSessionTurnContext<'_>,
@@ -1662,12 +1739,7 @@ async fn wait_for_codex_session_turn(
         log_writer.write_raw_message(&message)?;
         match message {
             CodexAppServerMessage::Notification { method, params, .. } => {
-                if let Some(usage) = usage_tracker.observe_notification(&method, &params) {
-                    let _ = context.app_tx.send(codex_session_event_message(
-                        context.identity,
-                        CodexSessionEvent::Usage { usage },
-                    ));
-                }
+                usage_tracker.observe_notification(&method, &params);
                 if let Some(key) =
                     compaction_notice_tracker.observe_notification(method.as_str(), &params)
                 {
@@ -1709,11 +1781,15 @@ async fn wait_for_codex_session_turn(
                         } else {
                             bail!("Codex app-server turn completed notification missing turn");
                         }
+                        let terminal_event = persist_codex_session_terminal_success(
+                            &context,
+                            log_writer,
+                            usage_tracker.snapshot(),
+                        )?;
                         let _ = context.app_tx.send(codex_session_event_message(
                             context.identity,
-                            CodexSessionEvent::Finished,
+                            terminal_event,
                         ));
-                        let _ = log_writer.flush();
                         return Ok(CodexSessionTurnOutcome::Finished);
                     }
                     "turn/completed" => {}
@@ -2517,9 +2593,19 @@ pub(super) fn ensure_codex_session_turn_succeeded(turn: &Value) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::artifacts::decode_transcript_events;
+    use crate::artifacts::{decode_transcript_events, set_before_persist_fault_hook};
 
     use super::*;
+
+    fn test_codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
+        InteractiveLaunchOptions {
+            prompt: prompt.to_owned(),
+            skill: None,
+            preset: InteractivePreset::Default,
+            harness_options: HarnessOptions::default(),
+            image_attachments: Vec::new(),
+        }
+    }
 
     #[test]
     fn codex_session_log_writer_preserves_full_markdown_and_jsonl() {
@@ -2557,6 +2643,135 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&paths.jsonl).unwrap(),
             "{\"jsonrpc\":\"2.0\",\"method\":\"fake\"}\n"
+        );
+    }
+
+    #[test]
+    fn terminal_success_flushes_logs_and_persists_checkpoint_before_returning_event() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let session_id = Uuid::new_v4();
+        let paths = CodexSessionLogPaths {
+            markdown: root.join("session.md"),
+            jsonl: root.join("session.jsonl"),
+        };
+        let mut writer = CodexSessionLogWriter::open(&paths).unwrap();
+        writer
+            .write_raw_message(&CodexAppServerMessage::Invalid {
+                raw: r#"{"method":"turn/completed"}"#.to_owned(),
+            })
+            .unwrap();
+        let (app_tx, _app_rx) = mpsc::unbounded_channel();
+        let output_buffer =
+            shared_codex_session_output_buffer(7, paths.markdown.clone(), app_tx.clone());
+        let mut options = test_codex_launch_options("finish safely");
+        options.harness_options.model = Some("gpt-5.3-codex".to_owned());
+        let context = CodexSessionTurnContext {
+            identity: CodexSessionTurnIdentity {
+                tab_id: 7,
+                session_id,
+                turn_index: 2,
+                turn_generation: 4,
+            },
+            base_dir: &root,
+            state_dir: &root,
+            options: &options,
+            cancellation_token: CancellationToken::new(),
+            output_buffer: &output_buffer,
+            app_tx,
+        };
+        let usage = StepUsageMetrics {
+            tokens_read: 1_200,
+            tokens_cached: 200,
+            tokens_written: 80,
+            ..StepUsageMetrics::default()
+        };
+
+        let event = persist_codex_session_terminal_success(&context, &mut writer, usage).unwrap();
+
+        assert!(matches!(
+            event,
+            CodexSessionEvent::Finished {
+                turn_index: 2,
+                requested_model: Some(ref model),
+                usage: event_usage,
+                ..
+            } if model == "gpt-5.3-codex" && event_usage == usage
+        ));
+        assert_eq!(
+            fs::read_to_string(&paths.jsonl).unwrap(),
+            "{\"method\":\"turn/completed\"}\n"
+        );
+        let terminal_result: InteractiveSessionTerminalResult =
+            read_json(interactive_session_terminal_result_path(&root, session_id)).unwrap();
+        assert_eq!(terminal_result.format_version, 1);
+        assert_eq!(terminal_result.session_id, session_id);
+        assert_eq!(terminal_result.turn_index, 2);
+        assert_eq!(terminal_result.turn_generation, 4);
+        assert_eq!(
+            terminal_result.requested_model.as_deref(),
+            Some("gpt-5.3-codex")
+        );
+        assert_eq!(terminal_result.usage, usage);
+    }
+
+    #[test]
+    fn terminal_checkpoint_failure_prevents_success_event_after_flushing_logs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let session_id = Uuid::new_v4();
+        let paths = CodexSessionLogPaths {
+            markdown: root.join("failed-session.md"),
+            jsonl: root.join("failed-session.jsonl"),
+        };
+        let mut writer = CodexSessionLogWriter::open(&paths).unwrap();
+        writer
+            .write_raw_message(&CodexAppServerMessage::Invalid {
+                raw: r#"{"method":"turn/completed","status":"completed"}"#.to_owned(),
+            })
+            .unwrap();
+        let (app_tx, _app_rx) = mpsc::unbounded_channel();
+        let output_buffer =
+            shared_codex_session_output_buffer(9, paths.markdown.clone(), app_tx.clone());
+        let options = test_codex_launch_options("checkpoint failure");
+        let context = CodexSessionTurnContext {
+            identity: CodexSessionTurnIdentity {
+                tab_id: 9,
+                session_id,
+                turn_index: 1,
+                turn_generation: 1,
+            },
+            base_dir: &root,
+            state_dir: &root,
+            options: &options,
+            cancellation_token: CancellationToken::new(),
+            output_buffer: &output_buffer,
+            app_tx,
+        };
+        let terminal_path = interactive_session_terminal_result_path(&root, session_id);
+        let expected_path = terminal_path.as_std_path().to_path_buf();
+        let _fault = set_before_persist_fault_hook(move |path| {
+            if path == expected_path {
+                bail!("injected terminal checkpoint failure");
+            }
+            Ok(())
+        });
+
+        let error = persist_codex_session_terminal_success(
+            &context,
+            &mut writer,
+            StepUsageMetrics::default(),
+        )
+        .unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("injected terminal checkpoint failure"),
+            "{error:#}"
+        );
+        assert!(!terminal_path.exists());
+        assert_eq!(
+            fs::read_to_string(&paths.jsonl).unwrap(),
+            "{\"method\":\"turn/completed\",\"status\":\"completed\"}\n"
         );
     }
 

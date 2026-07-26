@@ -50902,7 +50902,12 @@ fn stale_codex_turn_events_do_not_mutate_restarted_session() {
     app.handle_codex_session_event_with_sender(
         tab_id,
         stale_generation,
-        CodexSessionEvent::Finished,
+        CodexSessionEvent::Finished {
+            turn_index: 1,
+            requested_model: None,
+            usage: StepUsageMetrics::default(),
+            completed_at: OffsetDateTime::now_utc(),
+        },
         None,
     );
     app.handle_codex_session_event_with_sender(
@@ -51041,7 +51046,7 @@ fn codex_running_composer_enter_enqueues_prompt_without_rendering_until_turn_sta
 }
 
 #[test]
-fn codex_session_usage_snapshots_update_only_active_turn_record() {
+fn codex_session_terminal_event_atomically_updates_only_active_turn_record() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     clear_startup_tab(&mut app);
@@ -51054,24 +51059,47 @@ fn codex_session_usage_snapshots_update_only_active_turn_record() {
 
     app.handle_codex_session_event_with_sender(
         tab_id,
+        turn_generation.saturating_add(1),
+        CodexSessionEvent::Finished {
+            turn_index,
+            requested_model: Some("gpt-5.3-codex".to_owned()),
+            usage: StepUsageMetrics {
+                tokens_read: 9_999,
+                ..StepUsageMetrics::default()
+            },
+            completed_at: OffsetDateTime::now_utc(),
+        },
+        None,
+    );
+    let before_completion = app
+        .interactive_sessions
+        .iter()
+        .find(|record| record.id == session_id)
+        .unwrap();
+    assert_eq!(before_completion.status, InteractiveSessionStatus::Running);
+    assert_eq!(
+        before_completion
+            .turns
+            .iter()
+            .find(|turn| turn.index == turn_index)
+            .unwrap()
+            .usage,
+        StepUsageMetrics::default()
+    );
+
+    let completed_at = OffsetDateTime::now_utc();
+    app.handle_codex_session_event_with_sender(
+        tab_id,
         turn_generation,
-        CodexSessionEvent::Usage {
+        CodexSessionEvent::Finished {
+            turn_index,
+            requested_model: Some("gpt-5.3-codex".to_owned()),
             usage: StepUsageMetrics {
                 tokens_read: 1_000,
                 tokens_written: 200,
                 ..StepUsageMetrics::default()
             },
-        },
-        None,
-    );
-    app.handle_codex_session_event_with_sender(
-        tab_id,
-        turn_generation.saturating_add(1),
-        CodexSessionEvent::Usage {
-            usage: StepUsageMetrics {
-                tokens_read: 9_999,
-                ..StepUsageMetrics::default()
-            },
+            completed_at,
         },
         None,
     );
@@ -51081,20 +51109,152 @@ fn codex_session_usage_snapshots_update_only_active_turn_record() {
         .iter()
         .find(|record| record.id == session_id)
         .unwrap();
-    assert_eq!(record.turns.len(), 2);
+    assert_eq!(record.status, InteractiveSessionStatus::Completed);
+    assert_eq!(record.completed_at, Some(completed_at));
+    assert_eq!(record.turns.len(), 1);
     let active = record
         .turns
         .iter()
         .find(|turn| turn.index == turn_index)
         .unwrap();
-    let pending = record
-        .turns
-        .iter()
-        .find(|turn| turn.index != turn_index)
-        .unwrap();
+    assert_eq!(active.status, InteractiveSessionTurnStatus::Completed);
+    assert_eq!(active.completed_at, Some(completed_at));
     assert_eq!(active.usage.tokens_read, 1_000);
     assert_eq!(active.usage.tokens_written, 200);
-    assert_eq!(pending.usage, StepUsageMetrics::default());
+}
+
+#[test]
+fn codex_terminal_metadata_save_failure_blocks_queued_turn_and_preserves_recovery() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, _log_tx) = test_app_with_channels(root.clone());
+    clear_startup_tab(&mut app);
+    let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(codex_session_stub(
+        "Codex session",
+    ))));
+    let (session_id, turn_index, turn_generation) =
+        attach_codex_session_record_for_tab(&mut app, tab_id, "gpt-5.3-codex");
+    let queued_turn_index = app
+        .add_interactive_session_pending_turn(session_id, Some("gpt-5.3-codex".to_owned()))
+        .expect("persisted queued turn");
+    let mut queued_options = codex_launch_options("queued prompt");
+    queued_options.harness_options.model = Some("gpt-5.3-codex".to_owned());
+    let tab = app
+        .codex_session_tab_mut_by_id(tab_id)
+        .expect("Codex session tab");
+    tab.queued_turns
+        .push_back_with_turn_index(queued_options, Some(queued_turn_index));
+
+    let completed_at = OffsetDateTime::now_utc();
+    let usage = StepUsageMetrics {
+        tokens_read: 1_500,
+        tokens_written: 300,
+        ..StepUsageMetrics::default()
+    };
+    save_interactive_session_terminal_result(
+        &root,
+        &InteractiveSessionTerminalResult::successful(
+            session_id,
+            turn_index,
+            turn_generation,
+            Some("gpt-5.3-codex".to_owned()),
+            completed_at,
+            usage,
+        ),
+    )
+    .unwrap();
+    let metadata_path = interactive_session_metadata_path(&root, session_id);
+    let expected_path = metadata_path.as_std_path().to_path_buf();
+    let fault = set_before_persist_fault_hook(move |path| {
+        if path == expected_path {
+            anyhow::bail!("injected terminal metadata failure");
+        }
+        Ok(())
+    });
+
+    app.handle_codex_session_event_with_sender(
+        tab_id,
+        turn_generation,
+        CodexSessionEvent::Finished {
+            turn_index,
+            requested_model: Some("gpt-5.3-codex".to_owned()),
+            usage,
+            completed_at,
+        },
+        Some(&app_tx),
+    );
+
+    let tab = codex_session_tab_ref(&app, tab_id);
+    assert!(matches!(
+        &tab.status,
+        CodexSessionStatus::Failed(error)
+            if error.contains("injected terminal metadata failure")
+    ));
+    assert!(tab.queued_turns.is_empty());
+    assert_eq!(tab.active_turn_generation, None);
+    assert!(
+        app.error_message
+            .as_deref()
+            .is_some_and(|error| error.contains("injected terminal metadata failure"))
+    );
+    let in_memory = app
+        .interactive_sessions
+        .iter()
+        .find(|record| record.id == session_id)
+        .unwrap();
+    assert_eq!(in_memory.status, InteractiveSessionStatus::Running);
+    assert_eq!(
+        in_memory
+            .turns
+            .iter()
+            .find(|turn| turn.index == turn_index)
+            .unwrap()
+            .status,
+        InteractiveSessionTurnStatus::Running
+    );
+    assert_eq!(
+        in_memory
+            .turns
+            .iter()
+            .find(|turn| turn.index == queued_turn_index)
+            .unwrap()
+            .status,
+        InteractiveSessionTurnStatus::Pending
+    );
+    let persisted: InteractiveSessionRecord = read_json(&metadata_path).unwrap();
+    assert_eq!(persisted.status, InteractiveSessionStatus::Running);
+    assert_eq!(persisted.turns.len(), 2);
+    assert_eq!(
+        persisted
+            .turns
+            .iter()
+            .find(|turn| turn.index == turn_index)
+            .unwrap()
+            .status,
+        InteractiveSessionTurnStatus::Running
+    );
+    assert_eq!(
+        persisted
+            .turns
+            .iter()
+            .find(|turn| turn.index == queued_turn_index)
+            .unwrap()
+            .status,
+        InteractiveSessionTurnStatus::Pending
+    );
+    let checkpoint: InteractiveSessionTerminalResult =
+        read_json(interactive_session_terminal_result_path(&root, session_id)).unwrap();
+    assert_eq!(checkpoint.usage, usage);
+
+    drop(fault);
+    assert_eq!(
+        recover_running_interactive_sessions_on_startup(&root).unwrap(),
+        1
+    );
+    let recovered: InteractiveSessionRecord = read_json(metadata_path).unwrap();
+    assert_eq!(recovered.status, InteractiveSessionStatus::Completed);
+    assert_eq!(recovered.completed_at, Some(completed_at));
+    assert_eq!(recovered.turns.len(), 1);
+    assert_eq!(recovered.turns[0].usage, usage);
 }
 
 #[test]
@@ -52368,6 +52528,8 @@ async fn codex_session_auto_approval_policy_resolves_allowlisted_command_without
         context: CodexSessionApprovalContext {
             identity: CodexSessionTurnIdentity {
                 tab_id: 7,
+                session_id: uuid::Uuid::new_v4(),
+                turn_index: 1,
                 turn_generation: 3,
             },
             base_dir: &root,
@@ -52406,6 +52568,8 @@ async fn codex_session_auto_approval_policy_prompts_when_decision_asks() {
         context: CodexSessionApprovalContext {
             identity: CodexSessionTurnIdentity {
                 tab_id: 8,
+                session_id: uuid::Uuid::new_v4(),
+                turn_index: 1,
                 turn_generation: 4,
             },
             base_dir: &root,
@@ -52481,6 +52645,8 @@ async fn codex_session_approval_ask_user_policy_prompts_even_for_allowlisted_com
         context: CodexSessionApprovalContext {
             identity: CodexSessionTurnIdentity {
                 tab_id: 9,
+                session_id: uuid::Uuid::new_v4(),
+                turn_index: 1,
                 turn_generation: 5,
             },
             base_dir: &root,
@@ -52539,6 +52705,8 @@ async fn codex_session_approval_approves_selected_approve_with_notes() {
         context: CodexSessionApprovalContext {
             identity: CodexSessionTurnIdentity {
                 tab_id: 10,
+                session_id: uuid::Uuid::new_v4(),
+                turn_index: 1,
                 turn_generation: 6,
             },
             base_dir: &root,
@@ -55886,6 +56054,7 @@ fn interactive_stub(root: &Utf8Path, harness: InteractiveHarness) -> Interactive
 
 fn codex_session_stub(title: &str) -> CodexSessionTab {
     let cwd = crate::artifacts::current_utf8_dir().unwrap();
+    let state_dir = cwd.clone();
     let markdown_log_path = forgra_root(&cwd)
         .join("codex-sessions")
         .join("stub-codex-session.md");
@@ -55897,6 +56066,7 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
         session_id: uuid::Uuid::new_v4(),
         title: title.to_owned(),
         cwd,
+        state_dir,
         thread_id: Some("thread_stub".to_owned()),
         transcript: Vec::new(),
         raw_transcript_version: 0,

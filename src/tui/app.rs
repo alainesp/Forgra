@@ -203,6 +203,13 @@ impl TuiApp {
         } else {
             None
         };
+        let interactive_session_warning = if owns_workspace {
+            recover_running_interactive_sessions_on_startup(&state_dir)
+                .err()
+                .map(|error| format!("Interactive session recovery failed: {error:#}"))
+        } else {
+            None
+        };
         if owns_workspace {
             match reconcile_pending_task_deliveries(&state_dir) {
                 Ok(report) if !report.errors.is_empty() => {
@@ -235,7 +242,6 @@ impl TuiApp {
             ..TaskDashboardSnapshot::default()
         });
         let interactive_sessions = Vec::new();
-        let interactive_session_warning = None;
         let (usage_limit_estimate_snapshot, usage_limit_estimate_warning) =
             load_usage_limit_estimate_snapshot(&state_dir);
         let (config, config_warning) = load_tui_config(&state_dir);

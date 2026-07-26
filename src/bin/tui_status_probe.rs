@@ -2467,6 +2467,30 @@ fn run_codex_powershell_command_scenario(ctx: &ProbeContext, state: &mut Report)
         true,
         assert_new_codex_raw_log_contains(ctx, &codex_logs_before, FAKE_CODEX_POWERSHELL_COMMAND),
     );
+    wait_for_capture_step(
+        ctx,
+        state,
+        &mut scenario,
+        &session,
+        "Codex terminal checkpoint completes before dashboard return",
+        &[
+            FAKE_CODEX_POWERSHELL_PAYLOAD_MARKER,
+            "Codex session finished",
+        ],
+        true,
+        ctx.timeout.min(Duration::from_secs(20)),
+    )?;
+    session.send(b"\x17")?;
+    wait_for_capture_step(
+        ctx,
+        state,
+        &mut scenario,
+        &session,
+        "completed Codex dashboard card retains usage and cost",
+        &[FAKE_CODEX_POWERSHELL_PROMPT, "COMPLETED", "$0.01"],
+        true,
+        ctx.timeout.min(Duration::from_secs(20)),
+    )?;
 
     let _ = send_escape_then_quit(&session);
     wait_for_exit_step(
@@ -3701,7 +3725,10 @@ fn write_workflow_probe_tui_config(
             "composer": {
                 "mode": "workflow",
                 "workflow": "plan_implement_review",
-                "interactive_harness": "codex"
+                "interactive_harness": "codex",
+                "targets": {
+                    "codex": { "model": "gpt-5.3-codex" }
+                }
             },
             "connectors": {
                 "default_code_host": "github",
@@ -4649,7 +4676,10 @@ fn create_fixture(ctx: &ProbeContext) -> Result<()> {
             "composer": {
                 "mode": "workflow",
                 "workflow": "plan_implement_review",
-                "interactive_harness": "codex"
+                "interactive_harness": "codex",
+                "targets": {
+                    "codex": { "model": "gpt-5.3-codex" }
+                }
             },
             "onboarding": {
                 "completed_version": 1,

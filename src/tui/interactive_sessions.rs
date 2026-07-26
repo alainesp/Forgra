@@ -4,6 +4,8 @@ use super::*;
 
 const INTERACTIVE_SESSIONS_DIR: &str = "sessions";
 const INTERACTIVE_SESSION_METADATA_FILE: &str = "session.json";
+const INTERACTIVE_SESSION_TERMINAL_RESULT_FILE: &str = "terminal-result.json";
+const INTERACTIVE_SESSION_TERMINAL_RESULT_FORMAT_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -64,6 +66,22 @@ pub(super) struct InteractiveSessionRecord {
     pub(super) turns: Vec<InteractiveSessionTurnRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) prompt_snapshot: Option<Box<PromptSnapshot>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct InteractiveSessionTerminalResult {
+    pub(super) format_version: u32,
+    pub(super) session_id: Uuid,
+    pub(super) turn_index: u32,
+    pub(super) turn_generation: u64,
+    pub(super) requested_model: Option<String>,
+    pub(super) completed_at: OffsetDateTime,
+    pub(super) usage: StepUsageMetrics,
+}
+
+struct InteractiveSessionUpdate<R> {
+    result: R,
+    persistence: Result<()>,
 }
 
 impl InteractiveSessionStatus {
@@ -146,6 +164,27 @@ impl InteractiveSessionTurnRecord {
     }
 }
 
+impl InteractiveSessionTerminalResult {
+    pub(super) fn successful(
+        session_id: Uuid,
+        turn_index: u32,
+        turn_generation: u64,
+        requested_model: Option<String>,
+        completed_at: OffsetDateTime,
+        usage: StepUsageMetrics,
+    ) -> Self {
+        Self {
+            format_version: INTERACTIVE_SESSION_TERMINAL_RESULT_FORMAT_VERSION,
+            session_id,
+            turn_index,
+            turn_generation,
+            requested_model: normalized_optional_value(requested_model.as_deref()),
+            completed_at,
+            usage,
+        }
+    }
+}
+
 impl InteractiveSessionRecord {
     pub(super) fn new(
         harness: InteractiveHarness,
@@ -210,6 +249,7 @@ impl InteractiveSessionRecord {
         self.completed_at = None;
     }
 
+    #[cfg(test)]
     pub(super) fn mark_turn_terminal(
         &mut self,
         turn_index: Option<u32>,
@@ -222,6 +262,7 @@ impl InteractiveSessionRecord {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn update_turn_usage(&mut self, turn_index: Option<u32>, usage: StepUsageMetrics) {
         if usage.is_empty() {
             return;
@@ -260,6 +301,52 @@ impl InteractiveSessionRecord {
             }
         }
         self.turns.retain(|turn| !turn.status.is_pending());
+    }
+
+    fn apply_successful_terminal_result(
+        &mut self,
+        terminal_result: &InteractiveSessionTerminalResult,
+        continuation: Option<(u64, String, Vec<HarnessImageAttachment>)>,
+    ) -> bool {
+        if self.status != InteractiveSessionStatus::Running
+            || terminal_result.format_version != INTERACTIVE_SESSION_TERMINAL_RESULT_FORMAT_VERSION
+            || terminal_result.session_id != self.id
+        {
+            return false;
+        }
+        let Some(turn) = self.turns.iter_mut().find(|turn| {
+            turn.index == terminal_result.turn_index
+                && turn.turn_generation == Some(terminal_result.turn_generation)
+                && turn.status == InteractiveSessionTurnStatus::Running
+        }) else {
+            return false;
+        };
+        turn.status = InteractiveSessionTurnStatus::Completed;
+        turn.requested_model = terminal_result
+            .requested_model
+            .clone()
+            .or_else(|| turn.requested_model.clone());
+        turn.usage = terminal_result.usage;
+        if turn.started_at.is_none() {
+            turn.started_at = Some(terminal_result.completed_at);
+        }
+        turn.completed_at = Some(terminal_result.completed_at);
+
+        self.updated_at = terminal_result.completed_at;
+        if let Some((tab_id, title, attachments)) = continuation {
+            self.status = InteractiveSessionStatus::Running;
+            self.completed_at = None;
+            self.live_tab_id = Some(tab_id);
+            if !title.trim().is_empty() {
+                self.title = title;
+            }
+            self.extend_attachments(attachments);
+        } else {
+            self.status = InteractiveSessionStatus::Completed;
+            self.completed_at = Some(terminal_result.completed_at);
+            self.turns.retain(|turn| !turn.status.is_pending());
+        }
+        true
     }
 
     pub(super) fn attach_live_tab(&mut self, tab_id: u64) {
@@ -331,6 +418,13 @@ pub(super) fn interactive_session_metadata_path(base: &Utf8Path, session_id: Uui
     interactive_session_dir(base, session_id).join(INTERACTIVE_SESSION_METADATA_FILE)
 }
 
+pub(super) fn interactive_session_terminal_result_path(
+    base: &Utf8Path,
+    session_id: Uuid,
+) -> Utf8PathBuf {
+    interactive_session_dir(base, session_id).join(INTERACTIVE_SESSION_TERMINAL_RESULT_FILE)
+}
+
 pub(super) fn interactive_session_dir(base: &Utf8Path, session_id: Uuid) -> Utf8PathBuf {
     interactive_sessions_dir(base).join(session_id.to_string())
 }
@@ -362,12 +456,6 @@ pub(super) fn load_interactive_sessions(base: &Utf8Path) -> Result<Vec<Interacti
         }
         let mut record: InteractiveSessionRecord = read_json(&path)?;
         record.live_tab_id = None;
-        if record.status == InteractiveSessionStatus::Running {
-            record.mark_terminal(InteractiveSessionStatus::Killed);
-            save_interactive_session(base, &record).with_context(|| {
-                format!("marking stale interactive session {} killed", record.id)
-            })?;
-        }
         sessions.push(record);
     }
     sessions.sort_by_key(|record| std::cmp::Reverse(record.updated_at));
@@ -379,6 +467,59 @@ pub(super) fn save_interactive_session(
     record: &InteractiveSessionRecord,
 ) -> Result<()> {
     crate::artifacts::write_json(interactive_session_metadata_path(base, record.id), record)
+}
+
+pub(super) fn save_interactive_session_terminal_result(
+    base: &Utf8Path,
+    terminal_result: &InteractiveSessionTerminalResult,
+) -> Result<()> {
+    crate::artifacts::write_json(
+        interactive_session_terminal_result_path(base, terminal_result.session_id),
+        terminal_result,
+    )
+}
+
+pub(super) fn recover_running_interactive_sessions_on_startup(base: &Utf8Path) -> Result<usize> {
+    let dir = interactive_sessions_dir(base);
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut recovered = 0;
+    for entry in fs::read_dir(&dir).with_context(|| format!("reading {dir}"))? {
+        let entry = entry.with_context(|| format!("reading {dir} entry"))?;
+        if !entry
+            .file_type()
+            .with_context(|| format!("reading file type in {dir}"))?
+            .is_dir()
+        {
+            continue;
+        }
+        let session_dir = Utf8PathBuf::from_path_buf(entry.path())
+            .map_err(|path| anyhow!("interactive session path is not UTF-8: {}", path.display()))?;
+        let metadata_path = session_dir.join(INTERACTIVE_SESSION_METADATA_FILE);
+        if !metadata_path.exists() {
+            continue;
+        }
+        let mut record: InteractiveSessionRecord = read_json(&metadata_path)?;
+        if record.status != InteractiveSessionStatus::Running {
+            continue;
+        }
+        let terminal_result = read_json::<InteractiveSessionTerminalResult>(
+            session_dir.join(INTERACTIVE_SESSION_TERMINAL_RESULT_FILE),
+        )
+        .ok();
+        let completed = terminal_result
+            .as_ref()
+            .is_some_and(|result| record.apply_successful_terminal_result(result, None));
+        if !completed {
+            record.mark_terminal(InteractiveSessionStatus::Killed);
+        }
+        record.detach_live_tab();
+        save_interactive_session(base, &record)
+            .with_context(|| format!("recovering stale interactive session {}", record.id))?;
+        recovered += 1;
+    }
+    Ok(recovered)
 }
 
 pub(super) fn cleanup_interactive_session(base: &Utf8Path, session_id: Uuid) -> Result<()> {
@@ -429,6 +570,10 @@ pub(super) fn cleanup_interactive_session(base: &Utf8Path, session_id: Uuid) -> 
     for dir in attachment_dirs {
         let _ = fs::remove_dir(&dir);
     }
+    let terminal_result_path = interactive_session_terminal_result_path(base, session_id);
+    crate::artifacts::remove_file_if_exists(&terminal_result_path).with_context(|| {
+        format!("removing interactive session terminal result {terminal_result_path}")
+    })?;
     crate::artifacts::remove_file_if_exists(&path)
         .with_context(|| format!("removing interactive session metadata {path}"))?;
     let session_dir = interactive_session_dir(base, session_id);
@@ -500,7 +645,7 @@ impl TuiApp {
     ) -> Result<()> {
         save_interactive_session(&self.state_dir, &record)?;
         self.interactive_sessions.push(record);
-        self.dashboard_frame_cache.clear();
+        self.invalidate_task_dashboard_projection(None);
         self.interactive_session_warning = None;
         Ok(())
     }
@@ -548,6 +693,7 @@ impl TuiApp {
         self.update_interactive_session(session_id, |record| {
             record.push_pending_turn(requested_model)
         })
+        .and_then(|update| update.persistence.ok().map(|()| update.result))
     }
 
     pub(super) fn mark_interactive_session_turn_running(
@@ -561,25 +707,19 @@ impl TuiApp {
         });
     }
 
-    pub(super) fn mark_interactive_session_turn_completed(
+    pub(super) fn mark_interactive_session_turn_finished(
         &mut self,
-        session_id: Uuid,
-        turn_index: Option<u32>,
-    ) {
-        self.update_interactive_session(session_id, |record| {
-            record.mark_turn_terminal(turn_index, InteractiveSessionTurnStatus::Completed);
-        });
-    }
-
-    pub(super) fn mark_interactive_session_turn_usage(
-        &mut self,
-        session_id: Uuid,
-        turn_index: Option<u32>,
-        usage: StepUsageMetrics,
-    ) {
-        self.update_interactive_session(session_id, |record| {
-            record.update_turn_usage(turn_index, usage);
-        });
+        terminal_result: InteractiveSessionTerminalResult,
+        continuation: Option<(u64, String, Vec<HarnessImageAttachment>)>,
+    ) -> Result<bool> {
+        let session_id = terminal_result.session_id;
+        let Some(update) = self.update_interactive_session(session_id, |record| {
+            record.apply_successful_terminal_result(&terminal_result, continuation)
+        }) else {
+            return Ok(false);
+        };
+        update.persistence?;
+        Ok(update.result)
     }
 
     pub(super) fn detach_interactive_session_live_tab(&mut self, session_id: Uuid) {
@@ -618,6 +758,7 @@ impl TuiApp {
                     self.archived_task_card = None;
                 }
                 self.dashboard_frame_cache.clear();
+                self.invalidate_task_dashboard_projection(None);
                 self.status_message = Some(format!("removed interactive session {session_id}"));
                 self.interactive_session_warning = None;
             }
@@ -689,24 +830,30 @@ impl TuiApp {
         &mut self,
         session_id: Uuid,
         update: impl FnOnce(&mut InteractiveSessionRecord) -> R,
-    ) -> Option<R> {
+    ) -> Option<InteractiveSessionUpdate<R>> {
         let index = self
             .interactive_sessions
             .iter()
             .position(|record| record.id == session_id)?;
-        let result = update(&mut self.interactive_sessions[index]);
-        let record = self.interactive_sessions[index].clone();
-        match save_interactive_session(&self.state_dir, &record) {
+        let mut record = self.interactive_sessions[index].clone();
+        let result = update(&mut record);
+        let persistence = save_interactive_session(&self.state_dir, &record)
+            .with_context(|| format!("saving interactive session {session_id}"));
+        match &persistence {
             Ok(()) => {
+                self.interactive_sessions[index] = record;
                 self.interactive_session_warning = None;
-                self.dashboard_frame_cache.clear();
+                self.invalidate_task_dashboard_projection(None);
             }
             Err(error) => {
                 self.interactive_session_warning =
                     Some(format!("Interactive session save failed: {error:#}"));
             }
         }
-        Some(result)
+        Some(InteractiveSessionUpdate {
+            result,
+            persistence,
+        })
     }
 
     fn session_tab_matches(&self, tab_id: u64, session_id: Uuid) -> bool {
@@ -825,15 +972,15 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, session_id);
         assert_eq!(loaded[0].live_tab_id, None);
-        assert_eq!(loaded[0].status, InteractiveSessionStatus::Killed);
-        assert!(loaded[0].completed_at.is_some());
+        assert_eq!(loaded[0].status, InteractiveSessionStatus::Running);
+        assert!(loaded[0].completed_at.is_none());
         let persisted_after_load: InteractiveSessionRecord =
             read_json(interactive_session_metadata_path(&root, session_id)).unwrap();
         assert_eq!(
             persisted_after_load.status,
-            InteractiveSessionStatus::Killed
+            InteractiveSessionStatus::Running
         );
-        assert_eq!(persisted_after_load.live_tab_id, None);
+        assert_eq!(persisted_after_load.live_tab_id, Some(7));
 
         record.mark_terminal(InteractiveSessionStatus::Completed);
         record.updated_at = OffsetDateTime::UNIX_EPOCH;
@@ -848,10 +995,24 @@ mod tests {
             OffsetDateTime::UNIX_EPOCH + time::Duration::hours(25),
             0,
         ));
+        let terminal_result_path = interactive_session_terminal_result_path(&root, session_id);
+        save_interactive_session_terminal_result(
+            &root,
+            &InteractiveSessionTerminalResult::successful(
+                session_id,
+                1,
+                1,
+                None,
+                OffsetDateTime::now_utc(),
+                StepUsageMetrics::default(),
+            ),
+        )
+        .unwrap();
 
         cleanup_interactive_session(&root, session_id).unwrap();
         assert!(!transcript.exists());
         assert!(!attachment_path.exists());
+        assert!(!terminal_result_path.exists());
         assert!(!interactive_session_metadata_path(&root, session_id).exists());
     }
 
@@ -897,6 +1058,241 @@ mod tests {
         assert_eq!(turn.usage.tokens_read, 1_000);
         assert_eq!(turn.usage.tokens_cached, 100);
         assert_eq!(turn.usage.tokens_written, 50);
+    }
+
+    #[test]
+    fn startup_recovery_applies_only_matching_terminal_results() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let completed_at = OffsetDateTime::UNIX_EPOCH + time::Duration::hours(2);
+        let usage = StepUsageMetrics {
+            tokens_read: 2_000,
+            tokens_cached: 400,
+            tokens_written: 250,
+            ..StepUsageMetrics::default()
+        };
+
+        let mut matching = InteractiveSessionRecord::new(
+            InteractiveHarness::Codex,
+            "Matching".to_owned(),
+            root.clone(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            11,
+        );
+        let matching_turn = matching.push_pending_turn(Some("gpt-5.3-codex".to_owned()));
+        matching.mark_turn_running(Some(matching_turn), 7);
+        save_interactive_session(&root, &matching).unwrap();
+        save_interactive_session_terminal_result(
+            &root,
+            &InteractiveSessionTerminalResult::successful(
+                matching.id,
+                matching_turn,
+                7,
+                Some("gpt-5.3-codex".to_owned()),
+                completed_at,
+                usage,
+            ),
+        )
+        .unwrap();
+
+        let mut mismatched = InteractiveSessionRecord::new(
+            InteractiveHarness::Codex,
+            "Mismatched".to_owned(),
+            root.clone(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            12,
+        );
+        let mismatched_turn = mismatched.push_pending_turn(Some("gpt-5.3-codex".to_owned()));
+        mismatched.mark_turn_running(Some(mismatched_turn), 9);
+        save_interactive_session(&root, &mismatched).unwrap();
+        save_interactive_session_terminal_result(
+            &root,
+            &InteractiveSessionTerminalResult::successful(
+                mismatched.id,
+                mismatched_turn,
+                8,
+                Some("gpt-5.3-codex".to_owned()),
+                completed_at,
+                usage,
+            ),
+        )
+        .unwrap();
+
+        let mut legacy = InteractiveSessionRecord::new(
+            InteractiveHarness::Claude,
+            "Legacy".to_owned(),
+            root.clone(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            13,
+        );
+        legacy.push_running_turn(Some("sonnet".to_owned()));
+        save_interactive_session(&root, &legacy).unwrap();
+
+        let terminal_statuses = [
+            InteractiveSessionStatus::Completed,
+            InteractiveSessionStatus::Failed,
+            InteractiveSessionStatus::Killed,
+        ];
+        let mut terminal_ids = Vec::new();
+        for status in terminal_statuses {
+            let mut terminal = InteractiveSessionRecord::new(
+                InteractiveHarness::Codex,
+                format!("{status:?}"),
+                root.clone(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                14,
+            );
+            let turn = terminal.push_pending_turn(Some("gpt-5.3-codex".to_owned()));
+            terminal.mark_turn_running(Some(turn), 10);
+            terminal.mark_terminal(status);
+            save_interactive_session(&root, &terminal).unwrap();
+            terminal_ids.push((terminal.id, status));
+        }
+
+        assert_eq!(
+            recover_running_interactive_sessions_on_startup(&root).unwrap(),
+            3
+        );
+
+        let recovered_matching: InteractiveSessionRecord =
+            read_json(interactive_session_metadata_path(&root, matching.id)).unwrap();
+        assert_eq!(
+            recovered_matching.status,
+            InteractiveSessionStatus::Completed
+        );
+        assert_eq!(recovered_matching.completed_at, Some(completed_at));
+        assert_eq!(recovered_matching.live_tab_id, None);
+        assert_eq!(
+            recovered_matching.turns[0].status,
+            InteractiveSessionTurnStatus::Completed
+        );
+        assert_eq!(recovered_matching.turns[0].usage, usage);
+
+        for session_id in [mismatched.id, legacy.id] {
+            let recovered: InteractiveSessionRecord =
+                read_json(interactive_session_metadata_path(&root, session_id)).unwrap();
+            assert_eq!(recovered.status, InteractiveSessionStatus::Killed);
+            assert_eq!(recovered.live_tab_id, None);
+        }
+        for (session_id, status) in terminal_ids {
+            let recovered: InteractiveSessionRecord =
+                read_json(interactive_session_metadata_path(&root, session_id)).unwrap();
+            assert_eq!(recovered.status, status);
+        }
+    }
+
+    #[test]
+    fn passive_tui_startup_does_not_classify_owner_session_as_stale() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let owner = TuiApp::new(root.clone()).unwrap();
+        assert!(owner.owns_workspace());
+
+        let mut record = InteractiveSessionRecord::new(
+            InteractiveHarness::Codex,
+            "Owned live session".to_owned(),
+            root.clone(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            17,
+        );
+        let turn_index = record.push_pending_turn(Some("gpt-5.3-codex".to_owned()));
+        record.mark_turn_running(Some(turn_index), 3);
+        save_interactive_session(&root, &record).unwrap();
+
+        let passive = TuiApp::new(root.clone()).unwrap();
+        assert!(!passive.owns_workspace());
+        let persisted: InteractiveSessionRecord =
+            read_json(interactive_session_metadata_path(&root, record.id)).unwrap();
+        assert_eq!(persisted.status, InteractiveSessionStatus::Running);
+    }
+
+    #[test]
+    fn stale_dashboard_projection_cannot_replace_terminal_usage() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        let stale_generation = app.task_dashboard_projection.begin_refresh().unwrap();
+        assert_eq!(
+            stale_generation,
+            app.task_dashboard_projection.published_generation()
+        );
+        let stale_snapshot = TaskDashboardSnapshot::default();
+        let mut record = InteractiveSessionRecord::new(
+            InteractiveHarness::Codex,
+            "Projection race".to_owned(),
+            root,
+            None,
+            Vec::new(),
+            Vec::new(),
+            21,
+        );
+        let turn_index = record.push_pending_turn(Some("gpt-5.3-codex".to_owned()));
+        record.mark_turn_running(Some(turn_index), 5);
+        let session_id = record.id;
+        app.add_interactive_session(record).unwrap();
+
+        let usage = StepUsageMetrics {
+            tokens_read: 4_000,
+            tokens_cached: 1_000,
+            tokens_written: 500,
+            ..StepUsageMetrics::default()
+        };
+        assert!(
+            app.mark_interactive_session_turn_finished(
+                InteractiveSessionTerminalResult::successful(
+                    session_id,
+                    turn_index,
+                    5,
+                    Some("gpt-5.3-codex".to_owned()),
+                    OffsetDateTime::now_utc(),
+                    usage,
+                ),
+                None,
+            )
+            .unwrap()
+        );
+        app.handle_projection_message(
+            TuiProjectionMessage::TaskDashboard {
+                generation: stale_generation,
+                result: Ok(Box::new(stale_snapshot)),
+            },
+            None,
+        );
+        let current_generation = app.task_dashboard_projection.begin_refresh().unwrap();
+        let fresh_snapshot = TaskDashboardSnapshot {
+            interactive_sessions: load_interactive_sessions(&app.state_dir).unwrap(),
+            ..TaskDashboardSnapshot::default()
+        };
+        app.handle_projection_message(
+            TuiProjectionMessage::TaskDashboard {
+                generation: current_generation,
+                result: Ok(Box::new(fresh_snapshot)),
+            },
+            None,
+        );
+
+        let current = app
+            .interactive_sessions
+            .iter()
+            .find(|record| record.id == session_id)
+            .unwrap();
+        assert_eq!(current.status, InteractiveSessionStatus::Completed);
+        assert_eq!(current.turns[0].usage, usage);
+        assert_eq!(current.live_tab_id, Some(21));
+        let persisted: InteractiveSessionRecord = read_json(interactive_session_metadata_path(
+            &app.state_dir,
+            session_id,
+        ))
+        .unwrap();
+        assert_eq!(persisted.status, InteractiveSessionStatus::Completed);
+        assert_eq!(persisted.turns[0].usage, usage);
     }
 
     #[test]

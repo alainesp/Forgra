@@ -12110,7 +12110,12 @@ fn stale_codex_turn_events_do_not_mutate_restarted_session() {
     app.handle_codex_session_event_with_sender(
         tab_id,
         stale_generation,
-        CodexSessionEvent::Finished,
+        CodexSessionEvent::Finished {
+            turn_index: 1,
+            requested_model: None,
+            usage: StepUsageMetrics::default(),
+            completed_at: OffsetDateTime::now_utc(),
+        },
         None,
     );
     app.handle_codex_session_event_with_sender(
@@ -12870,6 +12875,8 @@ async fn codex_session_auto_approval_policy_resolves_allowlisted_command_without
         context: CodexSessionApprovalContext {
             identity: CodexSessionTurnIdentity {
                 tab_id: 7,
+                session_id: uuid::Uuid::new_v4(),
+                turn_index: 1,
                 turn_generation: 3,
             },
             base_dir: &root,
@@ -12908,6 +12915,8 @@ async fn codex_session_auto_approval_policy_prompts_when_decision_asks() {
         context: CodexSessionApprovalContext {
             identity: CodexSessionTurnIdentity {
                 tab_id: 8,
+                session_id: uuid::Uuid::new_v4(),
+                turn_index: 1,
                 turn_generation: 4,
             },
             base_dir: &root,
@@ -12983,6 +12992,8 @@ async fn codex_session_approval_ask_user_policy_prompts_even_for_allowlisted_com
         context: CodexSessionApprovalContext {
             identity: CodexSessionTurnIdentity {
                 tab_id: 9,
+                session_id: uuid::Uuid::new_v4(),
+                turn_index: 1,
                 turn_generation: 5,
             },
             base_dir: &root,
@@ -13041,6 +13052,8 @@ async fn codex_session_approval_approves_selected_approve_with_notes() {
         context: CodexSessionApprovalContext {
             identity: CodexSessionTurnIdentity {
                 tab_id: 10,
+                session_id: uuid::Uuid::new_v4(),
+                turn_index: 1,
                 turn_generation: 6,
             },
             base_dir: &root,

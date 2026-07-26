@@ -270,11 +270,6 @@ pub(super) enum ConfirmAction {
         step_id: String,
         question_key: UserQuestionKey,
     },
-    OverrideBlockingReview {
-        task_id: Uuid,
-        step_id: String,
-        question_key: UserQuestionKey,
-    },
     AddVisibleFeatureSuggestions {
         task_id: Uuid,
     },
@@ -313,7 +308,6 @@ impl ConfirmAction {
             | Self::QuitWithLiveTerminals
             | Self::AbortTask { .. }
             | Self::ViewImplementationDiffs { .. }
-            | Self::OverrideBlockingReview { .. }
             | Self::AddVisibleFeatureSuggestions { .. }
             | Self::BatchAuditFindings { .. }
             | Self::RunForEachBatch { .. }
@@ -342,7 +336,6 @@ impl ConfirmAction {
             | Self::QuitWithLiveInteractive
             | Self::QuitWithLiveTerminals
             | Self::ViewImplementationDiffs { .. }
-            | Self::OverrideBlockingReview { .. }
             | Self::AddVisibleFeatureSuggestions { .. }
             | Self::BatchAuditFindings { .. }
             | Self::RunForEachBatch { .. }
@@ -368,7 +361,6 @@ impl ConfirmAction {
             | Self::QuitWithLiveTerminals
             | Self::AbortTask { .. }
             | Self::ViewImplementationDiffs { .. }
-            | Self::OverrideBlockingReview { .. }
             | Self::AddVisibleFeatureSuggestions { .. }
             | Self::BatchAuditFindings { .. }
             | Self::RunForEachBatch { .. }
@@ -399,7 +391,6 @@ impl ConfirmAction {
             Self::AbortTask { .. } | Self::AbortAllTasks => Some("abort tasks"),
             Self::RunForEachBatch { .. } => Some("run /for-each batches"),
             Self::RunAuditCodebaseFanout { .. } => Some("run /audit-codebase fanout"),
-            Self::OverrideBlockingReview { .. } => Some("override blocking reviews"),
             Self::AddVisibleFeatureSuggestions { .. } => Some("add feature suggestions to backlog"),
             Self::BatchAuditFindings { action, .. } => Some(match action {
                 AuditFindingAction::Backlog => "add audit findings to backlog",
@@ -528,8 +519,6 @@ pub(super) struct UserQuestionDraftState {
     pub(super) editing_notes: bool,
     pub(super) notes: DialogTextEditState,
     pub(super) review_filter: ReviewFindingFilter,
-    pub(super) review_selected: usize,
-    pub(super) review_selected_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -556,8 +545,6 @@ impl UserQuestionDraftState {
             editing_notes: false,
             notes: DialogTextEditState::new(),
             review_filter: ReviewFindingFilter::All,
-            review_selected: 0,
-            review_selected_key: None,
         }
     }
 }

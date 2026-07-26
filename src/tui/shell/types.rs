@@ -545,7 +545,6 @@ pub(in crate::tui) struct ApprovalBodyHit {
     pub(in crate::tui) scroll: usize,
     pub(in crate::tui) wrapped_row_count: usize,
     pub(in crate::tui) max_scroll: usize,
-    pub(in crate::tui) review_card_ranges: Vec<(usize, usize, usize)>,
     pub(in crate::tui) review_filter_row: Option<usize>,
 }
 

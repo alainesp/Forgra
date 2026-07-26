@@ -10757,22 +10757,105 @@ fn blocking_review_approval_defaults_retry_and_enter_opens_feedback() {
 }
 
 #[test]
-fn blocking_review_override_requires_second_confirmation_and_persists_queue_warning() {
+fn blocking_review_continue_activations_persist_warning_without_confirmation() {
+    for activation in ["mouse", "enter", "c", "a"] {
+        let (_temp, root) = temp_root();
+        let run = seed_review_approval_run(
+            &root,
+            json!({
+                "verdict": "block",
+                "summary": "security regression",
+                "findings": [{
+                    "category": "security",
+                    "severity": "critical",
+                    "blocking": true,
+                    "location": null,
+                    "issue": "Authentication can be bypassed",
+                    "evidence": "The guard is skipped on the fallback path",
+                    "recommendation": "Restore the guard before delivery"
+                }]
+            }),
+        );
+        let store = ArtifactStore::find_from(&root, run.metadata.id).unwrap();
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+        app.max_active_tasks = 0;
+        app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+
+        let buffer = render_to_buffer(&mut app, 110, 34);
+        let text = buffer_to_text(&buffer);
+        assert!(text.contains("[ Continue ]"), "{activation}: {text}");
+        assert!(
+            !text.contains("Override & Continue"),
+            "{activation}: {text}"
+        );
+        match activation {
+            "mouse" => {
+                let hit = approval_button_hit(&app, ApprovalButton::Continue);
+                app.handle_mouse_event_with_channels(
+                    mouse(
+                        MouseEventKind::Down(MouseButton::Left),
+                        hit.area.x,
+                        hit.area.y,
+                    ),
+                    &app_tx,
+                    &log_tx,
+                )
+                .unwrap();
+            }
+            "enter" => {
+                app.handle_key(
+                    KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+                    &app_tx,
+                    &log_tx,
+                )
+                .unwrap();
+                app.handle_key(
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                    &app_tx,
+                    &log_tx,
+                )
+                .unwrap();
+            }
+            "c" | "a" => {
+                let shortcut = activation.chars().next().unwrap();
+                app.handle_key(
+                    KeyEvent::new(KeyCode::Char(shortcut), KeyModifiers::NONE),
+                    &app_tx,
+                    &log_tx,
+                )
+                .unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        assert!(app.confirmation.is_none(), "{activation}");
+        assert!(!store.question_path("review").exists(), "{activation}");
+        let metadata = store.read_metadata().unwrap();
+        assert_eq!(metadata.status, TaskStatus::Queued, "{activation}");
+        assert!(
+            metadata
+                .step("review")
+                .unwrap()
+                .warnings
+                .iter()
+                .any(|warning| {
+                    warning.contains("blocking review override accepted")
+                        && warning.contains("Authentication can be bypassed")
+                }),
+            "{activation}"
+        );
+    }
+}
+
+#[test]
+fn blocking_review_continue_fails_closed_when_no_blockers_validate() {
     let (_temp, root) = temp_root();
     let run = seed_review_approval_run(
         &root,
         json!({
             "verdict": "block",
-            "summary": "security regression",
-            "findings": [{
-                "category": "security",
-                "severity": "critical",
-                "blocking": true,
-                "location": null,
-                "issue": "Authentication can be bypassed",
-                "evidence": "The guard is skipped on the fallback path",
-                "recommendation": "Restore the guard before delivery"
-            }]
+            "summary": "invalid blocking review",
+            "findings": []
         }),
     );
     let store = ArtifactStore::find_from(&root, run.metadata.id).unwrap();
@@ -10780,38 +10863,24 @@ fn blocking_review_override_requires_second_confirmation_and_persists_queue_warn
     app.max_active_tasks = 0;
     app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
 
-    let buffer = render_to_buffer(&mut app, 110, 34);
-    let text = buffer_to_text(&buffer);
-    assert!(text.contains("Override & Continue"), "{text}");
+    render_to_buffer(&mut app, 100, 30);
     app.handle_key(
         KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
         &app_tx,
         &log_tx,
     )
     .unwrap();
-    let (message, _) = app.confirmation.as_ref().expect("override confirmation");
-    assert!(message.contains("Authentication can be bypassed"));
-    assert!(store.question_path("review").exists());
 
-    app.handle_key(
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    let metadata = store.read_metadata().unwrap();
-    assert!(!store.question_path("review").exists());
     assert!(
-        metadata
-            .step("review")
-            .unwrap()
-            .warnings
-            .iter()
-            .any(|warning| {
-                warning.contains("blocking review override accepted")
-                    && warning.contains("Authentication can be bypassed")
-            })
+        app.error_message
+            .as_deref()
+            .is_some_and(|error| error.contains("contains no validated blockers"))
     );
+    assert!(app.confirmation.is_none());
+    assert!(store.question_path("review").exists());
+    let metadata = store.read_metadata().unwrap();
+    assert_eq!(metadata.status, TaskStatus::WaitingForUser);
+    assert!(metadata.step("review").unwrap().warnings.is_empty());
 }
 
 #[test]
@@ -10847,10 +10916,11 @@ fn passing_review_approval_defaults_continue_and_enter_continues() {
     assert_eq!(metadata.status, TaskStatus::Queued);
     assert!(!store.question_path("review").exists());
     assert!(app.plan_approval_feedback.is_none());
+    assert!(metadata.step("review").unwrap().warnings.is_empty());
 }
 
 #[test]
-fn malformed_review_approval_defaults_retry_and_enter_opens_feedback() {
+fn malformed_review_approval_continue_fails_closed() {
     let (_temp, root) = temp_root();
     let run = seed_review_approval_run(
         &root,
@@ -10861,6 +10931,7 @@ fn malformed_review_approval_defaults_retry_and_enter_opens_feedback() {
         }),
     );
     fs::write(step_artifact_path(&run, "review"), "{ malformed review").unwrap();
+    let store = ArtifactStore::find_from(&root, run.metadata.id).unwrap();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
 
@@ -10873,12 +10944,22 @@ fn malformed_review_approval_defaults_retry_and_enter_opens_feedback() {
         approval_button_hit(&app, ApprovalButton::Retry).area,
     );
     app.handle_key(
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
         &app_tx,
         &log_tx,
     )
     .unwrap();
-    assert!(app.plan_approval_feedback.is_some());
+    let error = app
+        .error_message
+        .as_deref()
+        .expect("malformed review error");
+    assert!(!error.trim().is_empty(), "{error}");
+    assert!(store.question_path("review").exists());
+    assert_eq!(
+        store.read_metadata().unwrap().status,
+        TaskStatus::WaitingForUser
+    );
+    assert!(app.confirmation.is_none());
 }
 
 #[test]
@@ -12407,6 +12488,7 @@ fn review_checkpoint_dialog_renders_blocking_review_content() {
     assert_eq!(text.matches("Review found blocking issues").count(), 1);
     assert!(text.contains("Two review findings need attention."));
     assert!(text.contains("Filter: must-fix"));
+    assert!(text.contains("Up/Down scroll"));
     assert!(text.contains("[must-fix]"));
     assert!(text.contains("[correctness]"));
     assert!(text.contains("CRITICAL"));
@@ -12416,23 +12498,34 @@ fn review_checkpoint_dialog_renders_blocking_review_content() {
     assert!(!text.contains("\"verdict\""));
     assert!(!text.contains("\"findings\""));
     assert!(!text.contains("{"));
-    for selected_text in [
-        "[must-fix]",
-        "[CRITICAL]",
-        "[correctness]",
-        "This can panic on empty input.",
-        "Disposition:",
-        "Location:",
-        "src/lib.rs:42",
-        "Issue:",
-        "Evidence:",
-        "The empty branch indexes the first element.",
-        "Recommendation:",
-        "Handle empty input before indexing.",
+    for (finding_text, expected_color) in [
+        ("[must-fix]", app.palette.error),
+        ("[CRITICAL]", app.palette.error),
+        ("[correctness]", app.palette.muted),
+        ("This can panic on empty input.", app.palette.text),
+        ("Disposition:", app.palette.muted),
+        ("Location:", app.palette.muted),
+        ("src/lib.rs:42", app.palette.text),
+        ("Issue:", app.palette.muted),
+        ("Evidence:", app.palette.muted),
+        (
+            "The empty branch indexes the first element.",
+            app.palette.text,
+        ),
+        ("Recommendation:", app.palette.muted),
+        ("Handle empty input before indexing.", app.palette.text),
     ] {
-        let position = text_position(&buffer, selected_text).unwrap();
-        assert_eq!(buffer[position].fg, app.palette.selection_bg);
+        let position = text_position(&buffer, finding_text).unwrap();
+        assert_eq!(buffer[position].fg, expected_color, "{finding_text}");
+        assert_ne!(
+            buffer[position].fg, app.palette.selection_bg,
+            "{finding_text}"
+        );
         assert_eq!(buffer[position].bg, Color::Reset);
+        assert_ne!(
+            buffer[position].bg, app.palette.selection_bg,
+            "{finding_text}"
+        );
     }
 
     app.handle_key(
@@ -12441,65 +12534,99 @@ fn review_checkpoint_dialog_renders_blocking_review_content() {
         &log_tx,
     )
     .unwrap();
-    let text = render_to_text(&mut app, 100, 30);
+    let buffer = render_to_buffer(&mut app, 100, 30);
+    let text = buffer_to_text(&buffer);
     assert!(text.contains("Filter: all"));
     assert!(text.contains("MEDIUM"));
     assert!(text.contains("[advisory]"));
     assert!(text.contains("[maintainability]"));
-    assert!(!text.contains("src/main.rs:7"));
+    assert!(text.contains("src/main.rs:7"));
+    assert!(text.contains("The returned error omits operation context."));
+    assert!(text.contains("Add operation context to the error."));
+    for (finding_text, expected_color) in [
+        ("[advisory]", app.palette.warning),
+        ("[MEDIUM]", app.palette.warning),
+        ("[maintainability]", app.palette.muted),
+        ("This path is hard to diagnose.", app.palette.text),
+        ("src/main.rs:7", app.palette.text),
+        (
+            "The returned error omits operation context.",
+            app.palette.text,
+        ),
+        ("Add operation context to the error.", app.palette.text),
+    ] {
+        let position = text_position(&buffer, finding_text).unwrap();
+        assert_eq!(buffer[position].fg, expected_color, "{finding_text}");
+        assert_ne!(
+            buffer[position].fg, app.palette.selection_bg,
+            "{finding_text}"
+        );
+        assert_eq!(buffer[position].bg, Color::Reset);
+        assert_ne!(
+            buffer[position].bg, app.palette.selection_bg,
+            "{finding_text}"
+        );
+    }
 
+    let body = app.layout.approval_body_hit.as_ref().unwrap().clone();
+    let filter_row = body.review_filter_row.unwrap();
+    let filter_y = body
+        .text_area
+        .y
+        .saturating_add(filter_row.saturating_sub(body.scroll) as u16);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        body.text_area.x,
+        filter_y,
+    ));
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("Filter: must-fix"));
+    assert!(!text.contains("[advisory]"));
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let buffer = render_to_buffer(&mut app, 100, 18);
+    let issue = text_position(&buffer, "This can panic on empty input.").unwrap();
+    let state_before_click = app.user_question_state.clone().unwrap();
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        issue.0,
+        issue.1,
+    ));
+    assert_eq!(
+        app.user_question_state.as_ref().unwrap(),
+        &state_before_click
+    );
+
+    let body = app.layout.approval_body_hit.as_ref().unwrap().clone();
+    assert!(body.max_scroll > 0);
+    let scroll_before = body.scroll;
     app.handle_key(
         KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
         &app_tx,
         &log_tx,
     )
     .unwrap();
-    let buffer = render_to_buffer(&mut app, 100, 30);
-    let text = buffer_to_text(&buffer);
-    assert!(text.contains("src/main.rs:7"));
-    assert!(text.contains("The returned error omits operation context."));
-    assert!(text.contains("Add operation context to the error."));
-    for selected_text in [
-        "[advisory]",
-        "[MEDIUM]",
-        "[maintainability]",
-        "This path is hard to diagnose.",
-        "Disposition:",
-        "Location:",
-        "src/main.rs:7",
-        "Issue:",
-        "Evidence:",
-        "The returned error omits operation context.",
-        "Recommendation:",
-        "Add operation context to the error.",
-    ] {
-        let position = text_position(&buffer, selected_text).unwrap();
-        assert_eq!(buffer[position].fg, app.palette.selection_bg);
-        assert_eq!(buffer[position].bg, Color::Reset);
-    }
-    let previous_disposition = text_position(&buffer, "[must-fix]").unwrap();
-    assert_eq!(buffer[previous_disposition].fg, app.palette.error);
-    assert_eq!(buffer[previous_disposition].bg, Color::Reset);
-    let previous_category = text_position(&buffer, "[correctness]").unwrap();
-    assert_eq!(buffer[previous_category].fg, app.palette.muted);
-    assert_eq!(buffer[previous_category].bg, Color::Reset);
-    let previous_issue = text_position(&buffer, "This can panic on empty input.").unwrap();
-    assert_eq!(buffer[previous_issue].fg, app.palette.text);
-    assert_eq!(buffer[previous_issue].bg, Color::Reset);
-
-    let body = app.layout.approval_body_hit.as_ref().unwrap().clone();
-    let (_, first_start, _) = body.review_card_ranges[0];
-    let row = body
-        .text_area
-        .y
-        .saturating_add(first_start.saturating_sub(body.scroll) as u16);
-    app.handle_mouse_event(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        body.text_area.x,
-        row,
-    ));
-    render_to_buffer(&mut app, 100, 30);
-    assert_eq!(app.user_question_state.as_ref().unwrap().review_selected, 0);
+    render_to_buffer(&mut app, 100, 18);
+    assert_eq!(
+        app.layout.approval_body_hit.as_ref().unwrap().scroll,
+        scroll_before + 1
+    );
+    app.handle_key(
+        KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    render_to_buffer(&mut app, 100, 18);
+    assert_eq!(
+        app.layout.approval_body_hit.as_ref().unwrap().scroll,
+        scroll_before
+    );
 }
 
 #[test]

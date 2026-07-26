@@ -141,29 +141,6 @@ impl TuiApp {
                     self.error_message = Some(format!("{error:#}"));
                 }
             },
-            ConfirmAction::OverrideBlockingReview {
-                task_id,
-                step_id,
-                question_key,
-            } => match override_blocking_review_approval(&self.state_dir, task_id, &step_id) {
-                Ok(_) => {
-                    self.dismissed_user_questions.remove(&question_key);
-                    self.restored_blocked_questions.remove(&question_key);
-                    self.release_protected_user_question(&question_key);
-                    self.user_question_state = None;
-                    self.saved_user_question_drafts.remove(&question_key);
-                    self.refresh_tasks();
-                    self.launch_resume_task(task_id, app_tx)?;
-                    self.status_message = Some(
-                        "blocking review override persisted; workflow queued to continue"
-                            .to_owned(),
-                    );
-                }
-                Err(error) => {
-                    self.restore_dismissed_user_question(&question_key);
-                    self.error_message = Some(format!("{error:#}"));
-                }
-            },
             ConfirmAction::AddVisibleFeatureSuggestions { task_id } => {
                 if let Err(error) = self.add_all_visible_feature_suggestions(task_id, app_tx) {
                     self.error_message = Some(format!("{error:#}"));

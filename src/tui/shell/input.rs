@@ -789,7 +789,7 @@ impl TuiApp {
         match visible_modal_dialog {
             VisibleModalDialog::ProtectedUserQuestion | VisibleModalDialog::UserQuestion => {
                 self.clear_transient_overlays();
-                if self.handle_review_card_mouse_down(column, row) {
+                if self.handle_review_filter_mouse_down(column, row) {
                     self.sync_modal_dialog_reveal_override();
                     return Ok(Some(false));
                 }

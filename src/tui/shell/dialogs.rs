@@ -6,7 +6,7 @@ use crate::user_questions::{
     sanitized_user_question_option_label as sanitized_user_question_label,
     user_question_answer_payload, user_question_option_is_recommended,
 };
-use crate::workflows::types::{ImplementationFileLineStats, ReviewFinding};
+use crate::workflows::types::ImplementationFileLineStats;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const CONFIRM_LABEL: &str = "[ Confirm ]";
@@ -62,7 +62,6 @@ const COMPLETION_RESULT_BUTTONS: [CompletionResultDialogButton; 2] = [
 ];
 const APPROVAL_VIEW_DIFFS_THRESHOLD: usize = 5;
 const APPROVAL_CONTINUE_LABEL: &str = "[ Continue ]";
-const APPROVAL_OVERRIDE_CONTINUE_LABEL: &str = "[ Override & Continue ]";
 const APPROVAL_VIEW_DIFFS_LABEL: &str = "[ View Diffs ]";
 const APPROVAL_RETRY_LABEL: &str = "[ Retry ]";
 const APPROVAL_BLOCK_LABEL: &str = "[ Stop ]";
@@ -3710,8 +3709,7 @@ fn implementation_changed_files(result: &ImplementationResult) -> Vec<String> {
 fn blocking_review(question: &UserQuestionDialog) -> Option<&ReviewResult> {
     match (&question.presentation, question.checkpoint_body.as_ref()) {
         (UserQuestionPresentation::ReviewApproval { .. }, Some(CheckpointBody::Review(review)))
-            if review.verdict == ReviewVerdict::Block
-                && review.findings.iter().any(|finding| finding.blocking) =>
+            if review.verdict == ReviewVerdict::Block =>
         {
             Some(review)
         }
@@ -3719,40 +3717,8 @@ fn blocking_review(question: &UserQuestionDialog) -> Option<&ReviewResult> {
     }
 }
 
-fn blocking_review_override_confirmation(question: &UserQuestionDialog) -> Option<String> {
-    let review = blocking_review(question)?;
-    let blockers = review
-        .findings
-        .iter()
-        .filter(|finding| finding.blocking)
-        .enumerate()
-        .map(|(index, finding)| {
-            let location = finding
-                .location
-                .as_ref()
-                .map(|location| format!(" at {location}"))
-                .unwrap_or_default();
-            format!(
-                "{}. [{} / {}] {}{}",
-                index + 1,
-                finding.severity,
-                finding.category,
-                finding.issue.trim(),
-                location
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    Some(format!(
-        "Override every unresolved blocking review finding and continue? This warning will be persisted for queue delivery.\n\n{blockers}"
-    ))
-}
-
-fn approval_button_label(question: &UserQuestionDialog, button: ApprovalButton) -> &'static str {
+fn approval_button_label(_question: &UserQuestionDialog, button: ApprovalButton) -> &'static str {
     match button {
-        ApprovalButton::Continue if blocking_review(question).is_some() => {
-            APPROVAL_OVERRIDE_CONTINUE_LABEL
-        }
         ApprovalButton::Continue => APPROVAL_CONTINUE_LABEL,
         ApprovalButton::ViewDiffs => APPROVAL_VIEW_DIFFS_LABEL,
         ApprovalButton::Retry => APPROVAL_RETRY_LABEL,
@@ -3858,9 +3824,6 @@ pub(in crate::tui) fn render_approval_dialog(
     let content_width = inner_width
         .saturating_sub(APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN.saturating_mul(2))
         .max(1);
-    if let Some(state) = state.as_deref_mut() {
-        sync_review_card_state(question, state);
-    }
     let body = approval_dialog_body(
         question,
         content_width,
@@ -3895,23 +3858,8 @@ pub(in crate::tui) fn render_approval_dialog(
         .constraints([Constraint::Min(1), Constraint::Length(footer_height)])
         .split(content);
     let body_layout = approval_dialog_body_layout(chunks[0], wrapped_body_row_count);
-    let review_hit_model =
-        review_card_hit_model(question, state.as_deref(), &body, palette, icon_mode);
-    let scroll = if let Some(state) = state {
+    let scroll = if let Some(state) = state.as_deref_mut() {
         state.approval_body_scroll = state.approval_body_scroll.min(body_layout.max_scroll);
-        if let Some((_, selected_start, selected_end)) = review_hit_model
-            .card_ranges
-            .iter()
-            .find(|(index, _, _)| *index == state.review_selected)
-        {
-            state.approval_body_scroll = ExpandableCardController::<usize>::keep_range_visible(
-                state.approval_body_scroll,
-                body_layout.body_viewport_height as usize,
-                *selected_start,
-                *selected_end,
-            )
-            .min(body_layout.max_scroll);
-        }
         state.approval_body_scroll
     } else {
         0
@@ -3948,8 +3896,13 @@ pub(in crate::tui) fn render_approval_dialog(
         scroll,
         wrapped_row_count: body_layout.wrapped_body_row_count,
         max_scroll: body_layout.max_scroll,
-        review_card_ranges: review_hit_model.card_ranges,
-        review_filter_row: review_hit_model.filter_row,
+        review_filter_row: review_filter_hit_row(
+            question,
+            state.as_deref(),
+            &body,
+            palette,
+            icon_mode,
+        ),
     });
 
     if let Some(feedback) = feedback {
@@ -4415,14 +4368,7 @@ fn implementation_line_stat_badge(text: String, foreground: Color) -> Span<'stat
 
 struct ReviewCheckpointBodyText {
     text: Text<'static>,
-    card_source_lines: Vec<(usize, usize, usize)>,
     filter_source_line: usize,
-}
-
-#[derive(Default)]
-struct ReviewCardHitModel {
-    card_ranges: Vec<(usize, usize, usize)>,
-    filter_row: Option<usize>,
 }
 
 fn review_checkpoint_body_text(
@@ -4444,7 +4390,6 @@ fn review_checkpoint_body_text(
     let filter = state
         .map(|state| state.review_filter)
         .unwrap_or(ReviewFindingFilter::All);
-    let selected = state.map(|state| state.review_selected).unwrap_or(0);
     if !lines.is_empty() {
         lines.push(Line::from(""));
     }
@@ -4457,7 +4402,7 @@ fn review_checkpoint_body_text(
                 .fg(palette.accent)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  Up/Down select", palette.muted_style()),
+        Span::styled("  Up/Down scroll", palette.muted_style()),
     ]));
     lines.push(Line::from(""));
     if review.findings.is_empty() {
@@ -4469,85 +4414,58 @@ fn review_checkpoint_body_text(
         ]));
         return ReviewCheckpointBodyText {
             text: Text::from(lines),
-            card_source_lines: Vec::new(),
             filter_source_line,
         };
     }
 
     let visible = review_visible_finding_indices(review, filter);
-    let mut card_source_lines = Vec::new();
-    for (visible_index, index) in visible.into_iter().enumerate() {
+    for (visible_index, index) in visible.iter().copied().enumerate() {
         if visible_index > 0 {
             lines.push(Line::from(""));
         }
         let finding = &review.findings[index];
-        let card_start = lines.len();
         let severity_style = review_severity_style(finding.severity.as_str(), palette);
         let disposition = if finding.blocking {
             "must-fix"
         } else {
             "advisory"
         };
-        let selected_style = if index == selected {
-            Style::default().fg(palette.selection_bg)
-        } else {
-            Style::default()
-        };
         lines.push(Line::from(vec![
-            Span::styled(
-                review_finding_icon(icon_mode).to_owned(),
-                severity_style.patch(selected_style),
-            ),
+            Span::styled(review_finding_icon(icon_mode).to_owned(), severity_style),
             Span::raw(" "),
             Span::styled(
                 format!("[{disposition}]"),
-                severity_style
-                    .patch(selected_style)
-                    .add_modifier(Modifier::BOLD),
+                severity_style.add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
             Span::styled(
                 format!("[{}]", finding.severity.as_str().to_uppercase()),
-                severity_style
-                    .patch(selected_style)
-                    .add_modifier(Modifier::BOLD),
+                severity_style.add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
-            Span::styled(
-                format!("[{}]", finding.category),
-                palette.muted_style().patch(selected_style),
-            ),
+            Span::styled(format!("[{}]", finding.category), palette.muted_style()),
             Span::raw(" "),
-            Span::styled(
-                finding.issue.clone(),
-                palette.text_style().patch(selected_style),
-            ),
+            Span::styled(finding.issue.clone(), palette.text_style()),
         ]));
-        if index == selected {
-            let location = finding
-                .location
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "not provided".to_owned());
-            for (label, value) in [
-                ("Disposition", disposition.to_owned()),
-                ("Location", location),
-                ("Issue", finding.issue.clone()),
-                ("Evidence", finding.evidence.clone()),
-                ("Recommendation", finding.recommendation.clone()),
-            ] {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("  {label}: "),
-                        palette.muted_style().patch(selected_style),
-                    ),
-                    Span::styled(value, palette.text_style().patch(selected_style)),
-                ]));
-            }
+        let location = finding
+            .location
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "not provided".to_owned());
+        for (label, value) in [
+            ("Disposition", disposition.to_owned()),
+            ("Location", location),
+            ("Issue", finding.issue.clone()),
+            ("Evidence", finding.evidence.clone()),
+            ("Recommendation", finding.recommendation.clone()),
+        ] {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {label}: "), palette.muted_style()),
+                Span::styled(value, palette.text_style()),
+            ]));
         }
-        card_source_lines.push((index, card_start, lines.len()));
     }
-    if card_source_lines.is_empty() {
+    if visible.is_empty() {
         lines.push(Line::from(Span::styled(
             "No must-fix findings. Press f to show all findings.",
             palette.muted_style(),
@@ -4555,7 +4473,6 @@ fn review_checkpoint_body_text(
     }
     ReviewCheckpointBodyText {
         text: Text::from(lines),
-        card_source_lines,
         filter_source_line,
     }
 }
@@ -4575,91 +4492,23 @@ fn review_visible_finding_indices(
         .collect()
 }
 
-fn review_finding_stable_key(finding: &ReviewFinding) -> String {
-    format!(
-        "{}:{}:{}:{}",
-        finding.category,
-        finding.severity,
-        finding
-            .location
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default(),
-        finding.issue.trim().to_lowercase()
-    )
-}
-
-fn sync_review_card_state(question: &UserQuestionDialog, state: &mut UserQuestionUiState) {
-    let Some(CheckpointBody::Review(review)) = question.checkpoint_body.as_ref() else {
-        return;
-    };
-    if review.findings.is_empty() {
-        state.review_selected = 0;
-        state.review_selected_key = None;
-        return;
-    }
-    let mut controller = ExpandableCardController::default();
-    controller.update_visible(&review.findings, review_finding_stable_key, |_| true);
-    let preferred = state
-        .review_selected_key
-        .as_ref()
-        .and_then(|key| {
-            review
-                .findings
-                .iter()
-                .position(|finding| review_finding_stable_key(finding) == *key)
-        })
-        .unwrap_or(state.review_selected.min(review.findings.len() - 1));
-    controller.select_source_index(&review.findings, preferred, review_finding_stable_key);
-    controller.update_visible(&review.findings, review_finding_stable_key, |finding| {
-        state.review_filter == ReviewFindingFilter::All || finding.blocking
-    });
-    if let Some(selected) =
-        controller.move_selection(&review.findings, 0, review_finding_stable_key)
-    {
-        state.review_selected = selected;
-        state.review_selected_key = Some(review_finding_stable_key(&review.findings[selected]));
-    } else {
-        state.review_selected = 0;
-        state.review_selected_key = None;
-    }
-}
-
-fn review_card_hit_model(
+fn review_filter_hit_row(
     question: &UserQuestionDialog,
     state: Option<&UserQuestionUiState>,
     body: &SelectableDialogBody,
     palette: ThemePalette,
     icon_mode: IconMode,
-) -> ReviewCardHitModel {
+) -> Option<usize> {
     let Some(CheckpointBody::Review(review)) = question.checkpoint_body.as_ref() else {
-        return ReviewCardHitModel::default();
+        return None;
     };
     let source = review_checkpoint_body_text(review, state, palette, icon_mode);
-    let row_for_source_line = |line: usize| {
-        body.rows.iter().position(|row| {
-            matches!(row.source, SelectableTextRowSource::Exact { line: source_line, .. } if source_line == line)
-        })
-    };
-    let card_ranges = source
-        .card_source_lines
-        .into_iter()
-        .filter_map(|(index, source_start, source_end)| {
-            let start = row_for_source_line(source_start)?;
-            let end = body
-                .rows
-                .iter()
-                .rposition(|row| {
-                    matches!(row.source, SelectableTextRowSource::Exact { line, .. } if source_start <= line && line < source_end)
-                })?
-                .saturating_add(1);
-            Some((index, start, end))
-        })
-        .collect();
-    ReviewCardHitModel {
-        card_ranges,
-        filter_row: row_for_source_line(source.filter_source_line),
-    }
+    body.rows.iter().position(|row| {
+        matches!(
+            row.source,
+            SelectableTextRowSource::Exact { line, .. } if line == source.filter_source_line
+        )
+    })
 }
 
 fn review_checkpoint_verdict_parts(
@@ -7996,22 +7845,10 @@ impl TuiApp {
         if matches!(
             question.presentation,
             UserQuestionPresentation::ReviewApproval { .. }
-        ) {
-            match key.code {
-                KeyCode::Char('f' | 'F') => {
-                    self.toggle_review_finding_filter(&question);
-                    return Ok(());
-                }
-                KeyCode::Up => {
-                    self.move_review_finding_selection(&question, -1);
-                    return Ok(());
-                }
-                KeyCode::Down => {
-                    self.move_review_finding_selection(&question, 1);
-                    return Ok(());
-                }
-                _ => {}
-            }
+        ) && matches!(key.code, KeyCode::Char('f' | 'F'))
+        {
+            self.toggle_review_finding_filter(&question);
+            return Ok(());
         }
         if matches!(
             question.presentation,
@@ -8260,35 +8097,14 @@ impl TuiApp {
             ReviewFindingFilter::MustFix => ReviewFindingFilter::All,
             ReviewFindingFilter::All => ReviewFindingFilter::MustFix,
         };
-        sync_review_card_state(question, state);
         state.approval_body_scroll = 0;
     }
 
-    fn move_review_finding_selection(&mut self, question: &UserQuestionDialog, delta: isize) {
-        let Some(CheckpointBody::Review(review)) = question.checkpoint_body.as_ref() else {
-            return;
-        };
-        let state = self.ensure_user_question_state(question);
-        sync_review_card_state(question, state);
-        let mut controller = ExpandableCardController::default();
-        controller.update_visible(&review.findings, review_finding_stable_key, |_| true);
-        controller.select_source_index(
-            &review.findings,
-            state.review_selected,
-            review_finding_stable_key,
-        );
-        controller.update_visible(&review.findings, review_finding_stable_key, |finding| {
-            state.review_filter == ReviewFindingFilter::All || finding.blocking
-        });
-        if let Some(selected) =
-            controller.move_selection(&review.findings, delta, review_finding_stable_key)
-        {
-            state.review_selected = selected;
-            state.review_selected_key = Some(review_finding_stable_key(&review.findings[selected]));
-        }
-    }
-
-    pub(in crate::tui) fn handle_review_card_mouse_down(&mut self, column: u16, row: u16) -> bool {
+    pub(in crate::tui) fn handle_review_filter_mouse_down(
+        &mut self,
+        column: u16,
+        row: u16,
+    ) -> bool {
         let Some(hit) = self.approval_body_hit_at(column, row) else {
             return false;
         };
@@ -8309,22 +8125,7 @@ impl TuiApp {
             self.toggle_review_finding_filter(&question);
             return true;
         }
-        let Some(index) = ExpandableCardController::<usize>::source_index_at_row(
-            &hit.review_card_ranges,
-            rendered_row,
-        ) else {
-            return false;
-        };
-        let Some(CheckpointBody::Review(review)) = question.checkpoint_body.as_ref() else {
-            return false;
-        };
-        let Some(finding) = review.findings.get(index) else {
-            return false;
-        };
-        let state = self.ensure_user_question_state(&question);
-        state.review_selected = index;
-        state.review_selected_key = Some(review_finding_stable_key(finding));
-        true
+        false
     }
 
     fn handle_approval_scroll_key(
@@ -8538,21 +8339,22 @@ impl TuiApp {
         let key_id = user_question_key(question);
         match button {
             ApprovalButton::Continue => {
-                if let Some(message) = blocking_review_override_confirmation(question) {
-                    self.confirmation = Some((
-                        message,
-                        ConfirmAction::OverrideBlockingReview {
-                            task_id: question.task_id,
-                            step_id: question.step_id.clone(),
-                            question_key: key_id.clone(),
-                        },
-                    ));
-                    self.dismiss_user_question_dialog(question);
+                let blocking_override = blocking_review(question).is_some();
+                let result = if blocking_override {
+                    override_blocking_review_approval(
+                        &self.state_dir,
+                        question.task_id,
+                        &question.step_id,
+                    )
+                } else {
+                    accept_plan_approval(&self.state_dir, question.task_id, &question.step_id)
+                };
+                if let Err(error) = result {
+                    self.error_message = Some(format!("{error:#}"));
                     return Ok(());
                 }
                 let selection_target = approval_body_selection_target(question);
                 self.clear_dialog_body_selection_target(&selection_target);
-                accept_plan_approval(&self.state_dir, question.task_id, &question.step_id)?;
                 self.dismissed_user_questions.remove(&key_id);
                 self.restored_blocked_questions.remove(&key_id);
                 self.release_protected_user_question(&key_id);
@@ -8560,6 +8362,12 @@ impl TuiApp {
                 self.saved_user_question_drafts.remove(&key_id);
                 self.refresh_tasks();
                 self.launch_resume_task(question.task_id, app_tx)?;
+                if blocking_override {
+                    self.status_message = Some(
+                        "blocking review override persisted; workflow queued to continue"
+                            .to_owned(),
+                    );
+                }
             }
             ApprovalButton::ViewDiffs => {
                 if !approval_question_supports_view_diffs(question) {
@@ -8733,9 +8541,6 @@ impl TuiApp {
     fn cancel_confirmed_action(&mut self, action: ConfirmAction) {
         match action {
             ConfirmAction::ViewImplementationDiffs { question_key, .. } => {
-                self.restore_dismissed_user_question(&question_key);
-            }
-            ConfirmAction::OverrideBlockingReview { question_key, .. } => {
                 self.restore_dismissed_user_question(&question_key);
             }
             ConfirmAction::ContinueLimitRisk { task_key } => {

@@ -46642,25 +46642,16 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
             .windows(2)
             .any(|pair| pair[0] == "--permission-mode" && pair[1] == "plan")
     );
-    assert!(
-        claude_plan
-            .last()
-            .unwrap()
-            .starts_with("## Objective\nProduce an implementation plan")
-    );
-    assert!(claude_plan.last().unwrap().contains("inspect changes"));
+    assert_eq!(claude_plan.last().unwrap(), "inspect changes");
 
     let antigravity_plan = interactive_command_launch(InteractiveHarness::Antigravity, &plan);
     assert_eq!(
         antigravity_plan.args,
         ["--model", "model-a (high)", "--sandbox"]
     );
-    assert!(
-        antigravity_plan
-            .initial_input
-            .as_deref()
-            .unwrap()
-            .contains("## Objective\nProduce an implementation plan")
+    assert_eq!(
+        antigravity_plan.initial_input.as_deref(),
+        Some("\u{1b}[200~inspect changes\u{1b}[201~\r")
     );
 
     let (full_access_plan, _) = catalog_interactive_launch_options(
@@ -46732,15 +46723,10 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     )
     .unwrap();
     let opencode_idle_plan = interactive_command_launch(InteractiveHarness::OpenCode, &idle_plan);
+    assert!(idle_plan.prompt.is_empty());
     assert_eq!(
         opencode_idle_plan.args,
-        [
-            "run",
-            "--interactive",
-            "--agent",
-            "plan",
-            idle_plan.prompt.as_str()
-        ]
+        ["run", "--interactive", "--agent", "plan"]
     );
     assert_eq!(opencode_idle_plan.initial_input, None);
 

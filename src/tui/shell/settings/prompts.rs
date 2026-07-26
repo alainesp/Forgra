@@ -32,7 +32,7 @@ const WORKFLOW_PROMPT_ORDER: &[&str] = &[
 ];
 
 const SHARED_PROMPT_ORDER: &[&str] = &[
-    "shared.planning",
+    "shared.plan",
     "shared.validation_repair",
     "shared.conflict_resolution",
     "shared.commit_message",
@@ -2478,7 +2478,7 @@ mod tests {
             presentation_entry("transport.headless_json", "JSON", "Transport"),
             presentation_entry("custom.alpha", "Alpha", "alpha custom"),
             presentation_entry("workflow.ask.ask", "Ask", "Workflows"),
-            presentation_entry("shared.planning", "Planning", "Shared"),
+            presentation_entry("shared.plan", "Plan", "Shared"),
         ]);
 
         assert_eq!(
@@ -2571,7 +2571,7 @@ mod tests {
     fn prompt_presentation_maps_headers_and_prompt_rows_across_groups() {
         let presentation = PromptPresentation::new(vec![
             presentation_entry("workflow.ask.ask", "Ask", "Workflows"),
-            presentation_entry("shared.planning", "Planning", "Shared"),
+            presentation_entry("shared.plan", "Plan", "Shared"),
         ]);
 
         assert_eq!(presentation.visual_row_count(), 6);
@@ -2617,7 +2617,7 @@ mod tests {
         assert_eq!(presentation.groups[0].entries.len(), 1);
         assert_eq!(
             presentation.groups[0].entries[0].0.persisted_id(),
-            "shared.planning"
+            "shared.plan"
         );
         let text = render_prompt_settings_text(&mut app, 72, 18, 1, 1);
         assert!(text.contains("Shared (1)"));
@@ -2646,7 +2646,7 @@ mod tests {
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.open_prompt_settings();
         assert_eq!(app.filtered_prompt_entries().len(), 31);
-        app.settings.prompts.filter = "shared.planning".to_owned();
+        app.settings.prompts.filter = "shared.plan".to_owned();
         app.load_selected_prompt_draft(0).unwrap();
         assert!(app.settings.prompts.source_mixed);
         assert_eq!(app.settings.prompts.draft, "Workflow {{user_prompt}}");

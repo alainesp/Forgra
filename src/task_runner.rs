@@ -15718,13 +15718,9 @@ exit 1
         }
 
         let requests = fake.requests();
-        assert!(requests[0].prompt.starts_with("$source-skill ## Objective"));
-        assert!(requests[1].prompt.starts_with("## Objective"));
-        assert!(
-            requests[2]
-                .prompt
-                .starts_with("$override-skill ## Objective")
-        );
+        assert!(requests[0].prompt.starts_with("$source-skill test"));
+        assert!(requests[1].prompt.starts_with("test"));
+        assert!(requests[2].prompt.starts_with("$override-skill test"));
     }
 
     #[tokio::test]
@@ -15760,7 +15756,7 @@ exit 1
 
         let store = ArtifactStore::open(&target, completed.task_id).unwrap();
         let prompt = fs::read_to_string(store.prompt_path("plan")).unwrap();
-        assert!(prompt.starts_with("$source-skill ## Objective"));
+        assert!(prompt.starts_with("$source-skill test"));
         assert!(prompt.contains("matching this schema"));
         assert!(prompt.trim_end().ends_with("FORGRA_JSON_RESPONSE_BEGIN"));
     }
@@ -16053,7 +16049,7 @@ exit 1
         assert_eq!(audit[0].attempt, 1);
         assert_eq!(audit[1].invocation_index, 2);
         assert_eq!(audit[1].attempt, 2);
-        assert_archived_attempt_contains(&store, "plan", 1, "prompt.md", "plan");
+        assert_archived_attempt_contains(&store, "plan", 1, "prompt.md", "test");
         assert_archived_attempt_contains(&store, "plan", 1, "stdout.log", "not json");
         assert_archived_attempt_label(&store, "plan", 1, "prompt.md");
         assert!(store.failure_retries_for_step("plan").unwrap().is_empty());
@@ -16855,7 +16851,7 @@ exit 1
             "second result"
         );
         assert_archived_attempt_contains(&store, "plan", 1, "output.json", "first result");
-        assert_archived_attempt_contains(&store, "plan", 1, "prompt.md", "plan");
+        assert_archived_attempt_contains(&store, "plan", 1, "prompt.md", "test");
         assert_archived_attempt_label(&store, "plan", 1, "output.json");
     }
 
@@ -16891,7 +16887,7 @@ exit 1
         assert_eq!(completed.status, TaskStatus::Completed);
         assert_eq!(fake.calls(), ["plan", "plan"]);
         let store = ArtifactStore::open(&target, completed.task_id).unwrap();
-        assert_archived_attempt_contains(&store, "plan", 1, "prompt.md", "plan");
+        assert_archived_attempt_contains(&store, "plan", 1, "prompt.md", "test");
         assert_archived_attempt_label(&store, "plan", 1, "prompt.md");
         assert!(store.failure_retries_for_step("plan").unwrap().is_empty());
     }
@@ -18700,7 +18696,7 @@ exit 1
             transcript_contains_harness_answer_quote(&attempt_transcript, "> Delete/discard\n"),
             "{attempt_transcript}"
         );
-        assert_archived_attempt_contains(&store, "plan", 1, "prompt.md", "plan");
+        assert_archived_attempt_contains(&store, "plan", 1, "prompt.md", "test");
         assert_archived_attempt_contains(
             &store,
             "plan",

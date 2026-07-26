@@ -31,7 +31,10 @@ use forgra::workflows::types::{HarnessKind, StepArtifactFormat, StepMode, Workfl
 
 #[path = "tui_status_probe/fake_harness.rs"]
 mod fake_harness;
-use fake_harness::{FAKE_CODEX_FLOOD_LINES, FAKE_CODEX_FLOOD_PROMPT};
+use fake_harness::{
+    FAKE_CODEX_FLOOD_LINES, FAKE_CODEX_FLOOD_PROMPT, FAKE_CODEX_POWERSHELL_COMMAND,
+    FAKE_CODEX_POWERSHELL_PAYLOAD_MARKER, FAKE_CODEX_POWERSHELL_PROMPT,
+};
 #[cfg(test)]
 use fake_harness::{
     codex_app_turn_is_plan, fake_harness_output, is_fake_interactive_hold_command,
@@ -662,6 +665,8 @@ fn run_probe(args: ProbeArgs) -> Result<i32> {
     run_smoke_tui_scenario(&ctx, &mut report)?;
     reset_probe_tui_state(&ctx)?;
     run_bracketed_paste_tui_scenario(&ctx, &mut report)?;
+    reset_probe_tui_state(&ctx)?;
+    run_codex_powershell_command_scenario(&ctx, &mut report)?;
     if args.all {
         run_all_tui_scenarios(&ctx, &mut report)?;
     } else {
@@ -2397,6 +2402,79 @@ fn run_high_volume_output_scenario(ctx: &ProbeContext, state: &mut Report) -> Re
         false,
     );
 
+    state.scenarios.push(scenario.finish());
+    Ok(())
+}
+
+fn run_codex_powershell_command_scenario(ctx: &ProbeContext, state: &mut Report) -> Result<()> {
+    let mut scenario = ScenarioRun::new("Codex PowerShell command display", true);
+    let codex_logs_before = codex_session_log_files(ctx).unwrap_or_default();
+    let Some(mut session) = scenario.spawn_tui(
+        ctx,
+        TerminalSize {
+            cols: 160,
+            rows: 42,
+        },
+        "spawn Codex PowerShell TUI",
+    ) else {
+        state.scenarios.push(scenario.finish());
+        return Ok(());
+    };
+    capture_step(
+        ctx,
+        state,
+        &mut scenario,
+        &session,
+        "Codex PowerShell startup",
+        &["Dashboard"],
+        true,
+        Duration::from_millis(900),
+    )?;
+
+    focus_composer(&session)?;
+    let prompt = format!("/codex {FAKE_CODEX_POWERSHELL_PROMPT}\r");
+    session.send(prompt.as_bytes())?;
+    thread::sleep(Duration::from_millis(300));
+    session.send(b"\r")?;
+    wait_for_capture_step(
+        ctx,
+        state,
+        &mut scenario,
+        &session,
+        "PowerShell payload visible without launcher",
+        &[
+            "Codex",
+            "$ Write-Output",
+            FAKE_CODEX_POWERSHELL_PAYLOAD_MARKER,
+        ],
+        true,
+        ctx.timeout.min(Duration::from_secs(30)),
+    )?;
+    let screen = screen_text(&session);
+    scenario.push_result(
+        "PowerShell launcher omitted from TUI",
+        true,
+        if screen.contains("WindowsApps\\pwsh.exe") || screen.contains(" -Command ") {
+            Err(anyhow!(
+                "Codex command card still contained the PowerShell transport wrapper"
+            ))
+        } else {
+            Ok(())
+        },
+    );
+    scenario.push_result(
+        "raw Codex JSONL retains PowerShell launcher",
+        true,
+        assert_new_codex_raw_log_contains(ctx, &codex_logs_before, FAKE_CODEX_POWERSHELL_COMMAND),
+    );
+
+    let _ = send_escape_then_quit(&session);
+    wait_for_exit_step(
+        &mut session,
+        &mut scenario,
+        "quit Codex PowerShell session",
+        true,
+    );
     state.scenarios.push(scenario.finish());
     Ok(())
 }
@@ -4252,6 +4330,34 @@ fn assert_new_codex_flood_logs(
                 "new Codex session logs did not contain flood markers in Markdown and JSONL: {}",
                 needles.join(", ")
             );
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn assert_new_codex_raw_log_contains(
+    ctx: &ProbeContext,
+    before: &[PathBuf],
+    needle: &str,
+) -> Result<()> {
+    let before = before.iter().collect::<BTreeSet<_>>();
+    let encoded_needle = serde_json::to_string(needle)?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let found = codex_session_log_files(ctx)?
+            .into_iter()
+            .filter(|path| !before.contains(path))
+            .filter(|path| path.extension().and_then(OsStr::to_str) == Some("jsonl"))
+            .any(|path| {
+                fs::read_to_string(path)
+                    .map(|text| text.contains(&encoded_needle))
+                    .unwrap_or(false)
+            });
+        if found {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!("new raw Codex JSONL did not retain the PowerShell launcher");
         }
         thread::sleep(Duration::from_millis(100));
     }

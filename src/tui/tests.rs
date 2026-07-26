@@ -17617,6 +17617,35 @@ fn codex_session_raw_render_cache_invalidates_for_fallback_output() {
 }
 
 #[test]
+fn codex_session_raw_fallback_normalizes_complete_powershell_wrapper_lines() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    app.side_panel_visible = false;
+    let wrapper = r#""C:\Program Files\PowerShell\7\pwsh.exe" -Command "Get-ChildItem src""#;
+    let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(codex_session_stub(
+        "Codex session",
+    ))));
+
+    app.handle_codex_session_event(
+        tab_id,
+        CodexSessionEvent::Output {
+            chunk: format!("  $ {wrapper}  \nmentions {wrapper}"),
+        },
+    );
+    let text = render_to_text(&mut app, 140, 18);
+
+    assert!(text.contains("$ Get-ChildItem src"), "{text}");
+    assert!(text.contains(&format!("mentions {wrapper}")), "{text}");
+    assert!(
+        !text.contains("$ \"C:\\Program Files\\PowerShell"),
+        "{text}"
+    );
+    let raw = codex_session_tab_ref(&app, tab_id).transcript.join("\n");
+    assert!(raw.contains(wrapper), "{raw}");
+}
+
+#[test]
 fn codex_session_semantic_transcript_bounds_long_streams_with_marker() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);

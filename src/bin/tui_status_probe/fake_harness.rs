@@ -17,6 +17,10 @@ use super::{
 
 pub(super) const FAKE_CODEX_FLOOD_PROMPT: &str = "FORGRA_PROBE_CODEX_FLOOD";
 pub(super) const FAKE_CODEX_FLOOD_LINES: usize = 2_000;
+pub(super) const FAKE_CODEX_POWERSHELL_PROMPT: &str = "FORGRA_PROBE_CODEX_POWERSHELL";
+pub(super) const FAKE_CODEX_POWERSHELL_PAYLOAD_MARKER: &str = "FORGRA_POWERSHELL_DISPLAY_PAYLOAD";
+pub(super) const FAKE_CODEX_POWERSHELL_COMMAND: &str = r#""C:\Users\alainesp\AppData\Local\Microsoft\WindowsApps\pwsh.exe" -Command 'Write-Output FORGRA_POWERSHELL_DISPLAY_PAYLOAD; rg -n "''^'"\s*//|"'^'"\s*#\[test\] +\" src; "'$global:LASTEXITCODE=0'"#;
+
 pub(super) fn maybe_run() -> Result<bool> {
     let argv0 = env::args_os().next().unwrap_or_default();
     let stem = Path::new(&argv0)
@@ -306,7 +310,9 @@ fn write_fake_codex_turn(
         .get("outputSchema")
         .and_then(schema_title_from_value)
         .or_else(|| schema_title_from_embedded_prompt(&prompt));
-    let output = if has_output_schema || schema_title.is_some() {
+    let output = if prompt.contains(FAKE_CODEX_POWERSHELL_PROMPT) {
+        FakeHarnessOutput::text("PowerShell display probe complete")
+    } else if has_output_schema || schema_title.is_some() {
         fake_json_output_for_schema(schema_title.as_deref())?
     } else if prompt.contains("Plan revision request") {
         FakeHarnessOutput::text(REVISED_PLAN_MARKDOWN)
@@ -317,7 +323,22 @@ fn write_fake_codex_turn(
     };
     apply_fake_implementation_mutation(&output)?;
     let text = output.stdout;
-    if prompt.contains(FAKE_CODEX_FLOOD_PROMPT) {
+    if prompt.contains(FAKE_CODEX_POWERSHELL_PROMPT) {
+        write_fake_codex_powershell_command(stdout, turn_id)?;
+        write_codex_app_json_line(
+            stdout,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "item/agentMessage/delta",
+                "params": {
+                    "threadId": "probe-thread",
+                    "turnId": turn_id,
+                    "itemId": "probe-item",
+                    "delta": text
+                }
+            }),
+        )?;
+    } else if prompt.contains(FAKE_CODEX_FLOOD_PROMPT) {
         write_fake_codex_flood(stdout, turn_id)?;
     } else {
         write_codex_app_json_line(
@@ -359,6 +380,57 @@ fn write_fake_codex_turn(
         }),
     )?;
     Ok(())
+}
+
+fn write_fake_codex_powershell_command(stdout: &mut impl Write, turn_id: &str) -> Result<()> {
+    write_codex_app_json_line(
+        stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "item/started",
+            "params": {
+                "threadId": "probe-thread",
+                "turnId": turn_id,
+                "item": {
+                    "type": "commandExecution",
+                    "id": "probe-powershell-command",
+                    "command": FAKE_CODEX_POWERSHELL_COMMAND
+                }
+            }
+        }),
+    )?;
+    write_codex_app_json_line(
+        stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "item/commandExecution/outputDelta",
+            "params": {
+                "threadId": "probe-thread",
+                "turnId": turn_id,
+                "itemId": "probe-powershell-command",
+                "command": FAKE_CODEX_POWERSHELL_COMMAND,
+                "delta": "PowerShell probe output\n"
+            }
+        }),
+    )?;
+    write_codex_app_json_line(
+        stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "item/completed",
+            "params": {
+                "threadId": "probe-thread",
+                "turnId": turn_id,
+                "item": {
+                    "type": "commandExecution",
+                    "id": "probe-powershell-command",
+                    "command": FAKE_CODEX_POWERSHELL_COMMAND,
+                    "aggregated_output": "PowerShell probe output\n",
+                    "exit_code": 0
+                }
+            }
+        }),
+    )
 }
 
 fn write_fake_codex_flood(stdout: &mut impl Write, turn_id: &str) -> Result<()> {

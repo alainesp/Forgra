@@ -2474,7 +2474,7 @@ fn codex_session_transcript_text(
             text: Text::from(
                 tab.transcript
                     .iter()
-                    .map(|line| Line::raw(line.clone()))
+                    .map(|line| Line::raw(normalize_codex_powershell_wrapper_lines(line)))
                     .collect::<Vec<_>>(),
             ),
             header_lines: Vec::new(),

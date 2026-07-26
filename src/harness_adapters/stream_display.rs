@@ -1,6 +1,8 @@
 use serde_json::Value;
 
-use crate::command_display::{command_display_from_fields, json_value_display_text};
+use crate::command_display::{
+    command_display_from_fields, json_value_display_text, normalize_codex_powershell_wrapper_lines,
+};
 
 use super::deps::HarnessKind;
 
@@ -92,6 +94,7 @@ impl CodexJsonlDisplayFormatter {
         if !output.is_empty() {
             self.last_agent_message = None;
         }
+        let message = normalize_codex_powershell_wrapper_lines(&message);
         if suppress_if_adjacent_duplicate
             && self.last_agent_message.as_deref() == Some(message.as_str())
         {
@@ -112,7 +115,7 @@ impl CodexJsonlDisplayFormatter {
 
     fn render_raw(&mut self, raw: String) -> String {
         let mut output = self.flush_pending_command();
-        output.push_str(&raw);
+        output.push_str(&normalize_codex_powershell_wrapper_lines(&raw));
         if !output.is_empty() {
             self.last_agent_message = None;
         }
@@ -310,7 +313,7 @@ impl DisplayCommandBlock {
             output.push_str(&summary);
         }
         output.push('\n');
-        output.push_str(&self.output);
+        output.push_str(&normalize_codex_powershell_wrapper_lines(&self.output));
         if let Some(error) = self.error.as_deref() {
             output.push_str("Error: ");
             output.push_str(error.trim());
@@ -532,5 +535,43 @@ mod tests {
             "plain terminal text"
         );
         assert_eq!(normalize_codex_jsonl_display_text("{\"ok\":true}\n"), None);
+    }
+
+    #[test]
+    fn codex_formatter_normalizes_complete_powershell_wrapper_lines_only() {
+        let wrapper = r#""C:\Program Files\PowerShell\7\pwsh.exe" -Command "Get-ChildItem src""#;
+        let event = serde_json::to_string(&json!({
+            "type": "agent_message",
+            "text": format!("  {wrapper}  \nmentions {wrapper}\n")
+        }))
+        .unwrap();
+        let mut formatter = CodexJsonlDisplayFormatter::enabled();
+
+        let mut output = formatter.format_chunk(&format!("{event}\n"));
+        output.push_str(&formatter.finish());
+
+        assert_eq!(
+            output,
+            format!("  Get-ChildItem src  \nmentions {wrapper}\n")
+        );
+
+        let raw_json = format!(
+            "{{\"command\":{}}}\n",
+            serde_json::to_string(wrapper).unwrap()
+        );
+        assert_eq!(
+            normalize_codex_jsonl_display_text(&raw_json),
+            None,
+            "unknown raw JSONL remains evidence-faithful"
+        );
+    }
+
+    #[test]
+    fn non_codex_formatter_preserves_powershell_wrapper_lines() {
+        let wrapper = r#"pwsh.exe -Command "Get-ChildItem src""#;
+        let mut formatter = CodexJsonlDisplayFormatter::for_harness(HarnessKind::Claude);
+
+        assert_eq!(formatter.format_chunk(wrapper), wrapper);
+        assert_eq!(formatter.finish(), "");
     }
 }

@@ -545,6 +545,7 @@ fn logical_line_count(body: &str) -> usize {
 }
 
 fn push_indented_body_lines(lines: &mut Vec<Line<'static>>, body: &str, style: Style) {
+    let body = normalize_codex_powershell_wrapper_lines(body);
     for line in body.lines() {
         lines.push(Line::from(vec![
             Span::styled("   ", style),
@@ -563,19 +564,24 @@ fn stable_command_group_key(event: &TranscriptEvent) -> Option<String> {
 }
 
 fn contiguous_command_group_key(event: &TranscriptEvent) -> Option<String> {
-    event.command().map(|command| format!("cmd:{command}"))
+    command_text(event).map(|command| format!("cmd:{command}"))
 }
 
 fn command_text(event: &TranscriptEvent) -> Option<String> {
-    event.command().map(str::to_owned).or_else(|| match event {
-        TranscriptEvent::ToolOutput {
-            name: Some(name), ..
-        }
-        | TranscriptEvent::ToolCall {
-            name: Some(name), ..
-        } if name != "command" && name != "command_approval" => Some(name.clone()),
-        _ => None,
-    })
+    event
+        .command()
+        .map(normalize_shell_command_display)
+        .or_else(|| match event {
+            TranscriptEvent::ToolOutput {
+                name: Some(name), ..
+            }
+            | TranscriptEvent::ToolCall {
+                name: Some(name), ..
+            } if name != "command" && name != "command_approval" => {
+                Some(normalize_shell_command_display(name))
+            }
+            _ => None,
+        })
 }
 
 fn is_command_transcript_event(event: &TranscriptEvent) -> bool {
@@ -849,8 +855,9 @@ fn push_agent_body_lines_with_options(
     palette: ThemePalette,
     options: SemanticTranscriptRenderOptions,
 ) {
+    let body = normalize_codex_powershell_wrapper_lines(body);
     let Some(markdown_options) = options.agent_markdown else {
-        push_agent_body_lines(lines, body, style);
+        push_agent_body_lines(lines, &body, style);
         return;
     };
     let source = body.lines().map(str::to_owned).collect::<Vec<_>>();
@@ -930,11 +937,17 @@ fn normalized_agent_body_lines(body: &str) -> Vec<String> {
     let mut prose = Vec::new();
     let mut in_fence = false;
     for line in body.lines() {
+        let display_line = normalize_codex_powershell_wrapper_lines(line);
         if in_fence {
-            normalized.push(line.to_owned());
+            normalized.push(display_line);
             if is_fence_line(line) {
                 in_fence = false;
             }
+            continue;
+        }
+        if display_line != line {
+            flush_prose(&mut normalized, &mut prose);
+            normalized.push(display_line);
             continue;
         }
         if line.trim().is_empty() {
@@ -1093,6 +1106,20 @@ mod tests {
     }
 
     #[test]
+    fn codex_user_prompt_markers_preserve_powershell_wrapper_text() {
+        let wrapper = r#"pwsh.exe -Command "Get-ChildItem src""#;
+        let event = codex_session_prompt_marker_event(1, wrapper).unwrap();
+
+        let render = render_semantic_transcript(
+            &[event],
+            &TranscriptFoldState::default(),
+            ThemePalette::default(),
+        );
+
+        assert_eq!(line_strings(&render.text), vec![format!("> {wrapper}")]);
+    }
+
+    #[test]
     fn forgra_overflow_marker_renders_as_muted_system_text() {
         let palette = ThemePalette::default();
         let event = semantic_overflow_marker_event(
@@ -1233,6 +1260,50 @@ mod tests {
         assert!(expanded_lines.contains("└─ ▾ 1 output line\n   ok"));
         assert!(!expanded_lines.contains("details:"));
         assert!(!expanded_lines.contains("command_approval"));
+    }
+
+    #[test]
+    fn codex_command_and_body_lines_normalize_powershell_wrappers_at_render_time() {
+        let wrapper = r#""C:\Program Files\PowerShell\7\pwsh.exe" -Command "Get-ChildItem src""#;
+        let events = vec![
+            TranscriptEvent::tool_output(
+                Some("item/commandExecution/outputDelta".to_owned()),
+                Some("command".to_owned()),
+                format!("  $ {wrapper}  \r\nembedded {wrapper}\n"),
+            )
+            .with_item_id(Some("cmd-pwsh".to_owned()))
+            .with_command(Some(wrapper.to_owned())),
+            TranscriptEvent::tool_output(
+                Some("item/completed".to_owned()),
+                Some("command".to_owned()),
+                "",
+            )
+            .with_item_id(Some("cmd-pwsh".to_owned()))
+            .with_command(Some(wrapper.to_owned()))
+            .with_status(Some("exit 0".to_owned())),
+            TranscriptEvent::agent(format!("{wrapper}\nmentions {wrapper}\n")),
+        ];
+        let mut fold_state = TranscriptFoldState::default();
+        fold_state.toggle(0);
+
+        let render = render_semantic_transcript(&events, &fold_state, ThemePalette::default());
+        let text = line_strings(&render.text).join("\n");
+
+        assert!(text.contains("✓ $ Get-ChildItem src"), "{text}");
+        assert!(text.contains("     $ Get-ChildItem src  "), "{text}");
+        assert!(text.contains(&format!("   embedded {wrapper}")), "{text}");
+        assert!(text.contains("\nGet-ChildItem src\n"), "{text}");
+        assert!(text.contains(&format!("mentions {wrapper}")), "{text}");
+        assert!(
+            !text.contains("$ \"C:\\Program Files\\PowerShell"),
+            "{text}"
+        );
+        assert_eq!(
+            events[0].command(),
+            Some(wrapper),
+            "historical metadata remains unchanged"
+        );
+        assert!(events[0].body().contains(wrapper));
     }
 
     #[test]

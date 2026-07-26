@@ -18,33 +18,101 @@ struct Token {
     end: usize,
 }
 
-fn normalize_shell_command_display(command: &str) -> String {
+enum ShellCommandUnwrap {
+    Recurse(String),
+    Final(String),
+}
+
+pub(crate) fn normalize_shell_command_display(command: &str) -> String {
     normalize_shell_command_display_with_depth(command, MAX_UNWRAP_DEPTH)
+}
+
+pub(crate) fn normalize_codex_powershell_wrapper_lines(text: &str) -> String {
+    let mut normalized = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let (body, line_ending) = if let Some(body) = line.strip_suffix("\r\n") {
+            (body, "\r\n")
+        } else if let Some(body) = line.strip_suffix('\n') {
+            (body, "\n")
+        } else {
+            (line, "")
+        };
+        normalized.push_str(&normalize_codex_powershell_wrapper_line(body));
+        normalized.push_str(line_ending);
+    }
+    normalized
+}
+
+fn normalize_codex_powershell_wrapper_line(line: &str) -> String {
+    let leading_len = line.len() - line.trim_start_matches(char::is_whitespace).len();
+    let trailing_start = line.trim_end_matches(char::is_whitespace).len();
+    if leading_len >= trailing_start {
+        return line.to_owned();
+    }
+
+    let trimmed = &line[leading_len..trailing_start];
+    let (marker, command) = trimmed
+        .strip_prefix("$ ")
+        .map_or(("", trimmed), |command| ("$ ", command));
+    if !is_powershell_command(command) {
+        return line.to_owned();
+    }
+    let command = normalize_shell_command_display(command);
+    if command == trimmed.strip_prefix(marker).unwrap_or(trimmed) {
+        return line.to_owned();
+    }
+
+    format!(
+        "{}{marker}{command}{}",
+        &line[..leading_len],
+        &line[trailing_start..]
+    )
+}
+
+fn is_powershell_command(command: &str) -> bool {
+    lex_command_line_token(command, 0).is_some_and(|(executable, _)| {
+        known_shell_name(&executable.text) == Some(KnownShell::PowerShell)
+    })
 }
 
 fn normalize_shell_command_display_with_depth(command: &str, max_depth: usize) -> String {
     let mut current = command.to_owned();
     for _ in 0..max_depth {
-        let Some(next) = unwrap_shell_command_string(&current) else {
+        let Some(unwrap) = unwrap_shell_command_string(&current) else {
             break;
+        };
+        let (next, recurse) = match unwrap {
+            ShellCommandUnwrap::Recurse(next) => (next, true),
+            ShellCommandUnwrap::Final(next) => (next, false),
         };
         if next.trim().is_empty() || next == current {
             break;
         }
         current = next;
+        if !recurse {
+            break;
+        }
     }
     current
 }
 
 fn normalize_shell_command_display_words(words: &[String]) -> String {
     let display = shell_words::join(words.iter().map(String::as_str));
-    let Some(next) = unwrap_shell_command_words(words) else {
+    let Some(unwrap) = unwrap_shell_command_words(words) else {
         return display;
+    };
+    let (next, recurse) = match unwrap {
+        ShellCommandUnwrap::Recurse(next) => (next, true),
+        ShellCommandUnwrap::Final(next) => (next, false),
     };
     if next.trim().is_empty() || next == display {
         return display;
     }
-    normalize_shell_command_display_with_depth(&next, MAX_UNWRAP_DEPTH - 1)
+    if recurse {
+        normalize_shell_command_display_with_depth(&next, MAX_UNWRAP_DEPTH - 1)
+    } else {
+        next
+    }
 }
 
 fn command_display_from_value(value: &Value) -> Option<String> {
@@ -99,7 +167,7 @@ pub(crate) fn shell_name_for_display(command: &Path) -> String {
     }
 }
 
-fn unwrap_shell_command_string(command: &str) -> Option<String> {
+fn unwrap_shell_command_string(command: &str) -> Option<ShellCommandUnwrap> {
     if let Some(payload) = unwrap_powershell_command_string(command) {
         return Some(payload);
     }
@@ -113,40 +181,56 @@ fn unwrap_shell_command_string(command: &str) -> Option<String> {
     let payload_index = shell_payload_index(shell, &tokens)?;
     match shell {
         KnownShell::PowerShell => None,
-        KnownShell::Cmd => Some(payload_tail_text(command, &tokens, payload_index)),
-        KnownShell::Posix => tokens.get(payload_index).map(|token| token.text.clone()),
+        KnownShell::Cmd => Some(ShellCommandUnwrap::Recurse(payload_tail_text(
+            command,
+            &tokens,
+            payload_index,
+        ))),
+        KnownShell::Posix => tokens
+            .get(payload_index)
+            .map(|token| ShellCommandUnwrap::Recurse(token.text.clone())),
     }
 }
 
-fn unwrap_powershell_command_string(command: &str) -> Option<String> {
+fn unwrap_powershell_command_string(command: &str) -> Option<ShellCommandUnwrap> {
     let (executable, mut cursor) = lex_command_line_token(command, 0)?;
     if known_shell_name(&executable.text) != Some(KnownShell::PowerShell) {
         return None;
     }
+    let raw_tail = command.get(cursor..)?.trim();
+    if raw_tail.is_empty() {
+        return None;
+    }
 
     loop {
-        let (option, next_cursor) = lex_command_line_token(command, cursor)?;
+        let Some((option, next_cursor)) = lex_command_line_token(command, cursor) else {
+            return Some(ShellCommandUnwrap::Final(raw_tail.to_owned()));
+        };
         let option_name = option.text.to_ascii_lowercase();
         if matches!(
             option_name.as_str(),
             "-encodedcommand" | "-enc" | "-file" | "-f"
         ) {
-            return None;
+            return Some(ShellCommandUnwrap::Final(raw_tail.to_owned()));
         }
         if matches!(option_name.as_str(), "-command" | "-c") {
             let payload = command.get(next_cursor..)?.trim();
             if payload.is_empty() {
                 return None;
             }
-            return remove_outer_transport_quotes(payload);
+            return Some(ShellCommandUnwrap::Recurse(remove_outer_transport_quotes(
+                payload,
+            )));
         }
         if powershell_option_takes_value(&option_name) {
-            let (_, next_cursor) = lex_command_line_token(command, next_cursor)?;
+            let Some((_, next_cursor)) = lex_command_line_token(command, next_cursor) else {
+                return Some(ShellCommandUnwrap::Final(raw_tail.to_owned()));
+            };
             cursor = next_cursor;
             continue;
         }
         if !is_powershell_switch(&option_name) {
-            return None;
+            return Some(ShellCommandUnwrap::Final(raw_tail.to_owned()));
         }
         cursor = next_cursor;
     }
@@ -170,22 +254,35 @@ fn powershell_option_takes_value(option: &str) -> bool {
 fn is_powershell_switch(option: &str) -> bool {
     matches!(
         option,
-        "-login" | "-mta" | "-noexit" | "-nologo" | "-noninteractive" | "-noprofile" | "-sta"
+        "-interactive"
+            | "-login"
+            | "-mta"
+            | "-noexit"
+            | "-nologo"
+            | "-noninteractive"
+            | "-noprofile"
+            | "-noprofileloadtime"
+            | "-sta"
     )
 }
 
-fn remove_outer_transport_quotes(payload: &str) -> Option<String> {
-    let first = payload.chars().next()?;
+fn remove_outer_transport_quotes(payload: &str) -> String {
+    let Some(first) = payload.chars().next() else {
+        return String::new();
+    };
     if !matches!(first, '\'' | '"') {
-        return Some(payload.to_owned());
+        return payload.to_owned();
     }
-    let inner = payload
+    let Some(inner) = payload
         .strip_prefix(first)
-        .and_then(|inner| inner.strip_suffix(first))?;
+        .and_then(|inner| inner.strip_suffix(first))
+    else {
+        return payload.to_owned();
+    };
     if is_single_transport_quoted_payload(payload, first) {
-        Some(inner.to_owned())
+        inner.to_owned()
     } else {
-        Some(payload.to_owned())
+        payload.to_owned()
     }
 }
 
@@ -219,8 +316,11 @@ fn is_single_transport_quoted_payload(payload: &str, quote: char) -> bool {
     !inside_other_quote
 }
 
-fn unwrap_shell_command_words(words: &[String]) -> Option<String> {
+fn unwrap_shell_command_words(words: &[String]) -> Option<ShellCommandUnwrap> {
     let shell = words.first().and_then(|word| known_shell_name(word))?;
+    if shell == KnownShell::PowerShell && words.len() == 1 {
+        return None;
+    }
     let tokens = words
         .iter()
         .enumerate()
@@ -230,18 +330,52 @@ fn unwrap_shell_command_words(words: &[String]) -> Option<String> {
             end: index + 1,
         })
         .collect::<Vec<_>>();
-    let payload_index = shell_payload_index(shell, &tokens)?;
+    if shell == KnownShell::PowerShell && powershell_has_empty_command_mode(&tokens) {
+        return None;
+    }
+    let Some(payload_index) = shell_payload_index(shell, &tokens) else {
+        return (shell == KnownShell::PowerShell).then(|| {
+            ShellCommandUnwrap::Final(shell_words::join(words.iter().skip(1).map(String::as_str)))
+        });
+    };
     match shell {
         KnownShell::PowerShell | KnownShell::Cmd => {
             let payload = words.get(payload_index..)?;
             match payload {
                 [] => None,
-                [command] => Some(command.clone()),
-                _ => Some(shell_words::join(payload.iter().map(String::as_str))),
+                [command] => Some(ShellCommandUnwrap::Recurse(command.clone())),
+                _ => Some(ShellCommandUnwrap::Recurse(shell_words::join(
+                    payload.iter().map(String::as_str),
+                ))),
             }
         }
-        KnownShell::Posix => words.get(payload_index).cloned(),
+        KnownShell::Posix => words
+            .get(payload_index)
+            .cloned()
+            .map(ShellCommandUnwrap::Recurse),
     }
+}
+
+fn powershell_has_empty_command_mode(tokens: &[Token]) -> bool {
+    let mut index = 1;
+    while let Some(token) = tokens.get(index) {
+        let arg = token.text.to_ascii_lowercase();
+        if matches!(arg.as_str(), "-command" | "-c") {
+            return index + 1 == tokens.len();
+        }
+        if powershell_option_takes_value(&arg) {
+            if tokens.get(index + 1).is_none() {
+                return false;
+            }
+            index += 2;
+            continue;
+        }
+        if !is_powershell_switch(&arg) {
+            return false;
+        }
+        index += 1;
+    }
+    false
 }
 
 fn shell_payload_index(shell: KnownShell, tokens: &[Token]) -> Option<usize> {
@@ -432,14 +566,38 @@ mod tests {
             ),
             "cargo test"
         );
+        assert_eq!(
+            normalize_shell_command_display(
+                r#""C:\Windows\System32\WindowsPowerShell\v1.0\PowerShell.EXE" -C "Write-Output ok""#
+            ),
+            "Write-Output ok"
+        );
+        assert_eq!(
+            normalize_shell_command_display(
+                r#"pwsh -Interactive -Command "Get-ChildItem interactive""#
+            ),
+            "Get-ChildItem interactive"
+        );
+        assert_eq!(
+            normalize_shell_command_display(
+                r#"pwsh -NoProfileLoadTime -Command "Get-ChildItem profile""#
+            ),
+            "Get-ChildItem profile"
+        );
     }
 
     #[test]
     fn preserves_complex_powershell_payload_as_opaque_text() {
         let command = r#""C:\Users\alainesp\AppData\Local\Microsoft\WindowsApps\pwsh.exe" -Command 'rg -n "''^'"\s*//|"'^'"\s*#\[test\]|"'^'"\s*fn [a-zA-Z0-9_]+\" src/tui/shell/settings/prompts.rs; "'$global:LASTEXITCODE=0'"#;
         let payload = r#"rg -n "''^'"\s*//|"'^'"\s*#\[test\]|"'^'"\s*fn [a-zA-Z0-9_]+\" src/tui/shell/settings/prompts.rs; "'$global:LASTEXITCODE=0"#;
+        let inverse_command = r#""C:\Users\alainesp\AppData\Local\Microsoft\WindowsApps\pwsh.exe" -Command "rg -n '""^"'\s*//|'"^"'\s*#\[test\]|'"^"'\s*fn [a-zA-Z0-9_]+\' src/tui/shell/settings/prompts.rs; '"$global:LASTEXITCODE=0""#;
+        let inverse_payload = r#"rg -n '""^"'\s*//|'"^"'\s*#\[test\]|'"^"'\s*fn [a-zA-Z0-9_]+\' src/tui/shell/settings/prompts.rs; '"$global:LASTEXITCODE=0"#;
 
         assert_eq!(normalize_shell_command_display(command), payload);
+        assert_eq!(
+            normalize_shell_command_display(inverse_command),
+            inverse_payload
+        );
         assert_eq!(
             command_display_from_value(&json!([
                 r"C:\Users\alainesp\AppData\Local\Microsoft\WindowsApps\pwsh.exe",
@@ -469,6 +627,14 @@ mod tests {
         assert_eq!(
             normalize_shell_command_display(r#"pwsh -Command "left" + "right""#),
             r#""left" + "right""#
+        );
+        assert_eq!(
+            normalize_shell_command_display(r#"pwsh -Command 'left' + "right""#),
+            r#"'left' + "right""#
+        );
+        assert_eq!(
+            normalize_shell_command_display(r#"pwsh -Command "left" + 'right'"#),
+            r#""left" + 'right'"#
         );
     }
 
@@ -505,6 +671,24 @@ mod tests {
         assert_eq!(
             command_display_from_value(&json!(["pwsh", "-NoProfile", "-Command", "cargo test"])),
             Some("cargo test".to_owned())
+        );
+        assert_eq!(
+            command_display_from_value(&json!([
+                "pwsh",
+                "-Interactive",
+                "-Command",
+                "Get-ChildItem interactive"
+            ])),
+            Some("Get-ChildItem interactive".to_owned())
+        );
+        assert_eq!(
+            command_display_from_value(&json!([
+                "pwsh",
+                "-NoProfileLoadTime",
+                "-Command",
+                "Get-ChildItem profile"
+            ])),
+            Some("Get-ChildItem profile".to_owned())
         );
         assert_eq!(
             command_display_from_value(&json!(["bash", "-lc", "cargo test"])),
@@ -631,11 +815,11 @@ mod tests {
         assert_eq!(normalize_shell_command_display("bash -lc"), "bash -lc");
         assert_eq!(
             normalize_shell_command_display("powershell -EncodedCommand abc"),
-            "powershell -EncodedCommand abc"
+            "-EncodedCommand abc"
         );
         assert_eq!(
             normalize_shell_command_display("pwsh -File script.ps1"),
-            "pwsh -File script.ps1"
+            "-File script.ps1"
         );
         assert_eq!(
             normalize_shell_command_display("pwsh -Command"),
@@ -643,19 +827,23 @@ mod tests {
         );
         assert_eq!(
             normalize_shell_command_display("pwsh -Command 'unterminated"),
-            "pwsh -Command 'unterminated"
+            "'unterminated"
+        );
+        assert_eq!(
+            normalize_shell_command_display("pwsh -NoProfile -Command 'unterminated"),
+            "'unterminated"
         );
         assert_eq!(
             normalize_shell_command_display(r#"pwsh "-NoProfile -Command "cargo test""#),
-            r#"pwsh "-NoProfile -Command "cargo test""#
+            r#""-NoProfile -Command "cargo test""#
         );
         assert_eq!(
             normalize_shell_command_display("pwsh unexpected -Command cargo test"),
-            "pwsh unexpected -Command cargo test"
+            "unexpected -Command cargo test"
         );
         assert_eq!(
             command_display_from_value(&json!(["pwsh", "unexpected", "-Command", "cargo test"])),
-            Some("pwsh unexpected -Command 'cargo test'".to_owned())
+            Some("unexpected -Command 'cargo test'".to_owned())
         );
         assert_eq!(
             command_display_from_fields(
@@ -665,7 +853,50 @@ mod tests {
                 }),
                 &[]
             ),
-            Some("pwsh -File script.ps1".to_owned())
+            Some("-File script.ps1".to_owned())
+        );
+        assert_eq!(
+            command_display_from_value(&json!(["pwsh", "-Command"])),
+            Some("pwsh -Command".to_owned())
+        );
+        assert_eq!(
+            normalize_shell_command_display(r#""C:\Program Files\PowerShell\7\pwsh.exe""#),
+            r#""C:\Program Files\PowerShell\7\pwsh.exe""#
+        );
+        assert_eq!(
+            command_display_from_value(&json!([r"C:\Program Files\PowerShell\7\pwsh.exe"])),
+            Some(r#"'C:\Program Files\PowerShell\7\pwsh.exe'"#.to_owned())
+        );
+        assert_eq!(
+            normalize_shell_command_display("pwsh -NoProfile"),
+            "-NoProfile"
+        );
+        assert_eq!(
+            normalize_shell_command_display("PoWeRsHeLl.ExE mystery value"),
+            "mystery value"
+        );
+        assert_eq!(
+            normalize_shell_command_display(r#"pwsh bash -lc "cargo test""#),
+            r#"bash -lc "cargo test""#
+        );
+        assert_eq!(
+            command_display_from_value(&json!(["pwsh", "bash", "-lc", "cargo test"])),
+            Some("bash -lc 'cargo test'".to_owned())
+        );
+    }
+
+    #[test]
+    fn normalizes_only_complete_powershell_wrapper_lines() {
+        let wrapped = r#""C:\Program Files\PowerShell\7\pwsh.exe" -Command "Get-ChildItem src""#;
+        let interactive = r#"pwsh -Interactive -Command "Get-ChildItem interactive""#;
+        let profile = r#"pwsh -NoProfileLoadTime -Command "Get-ChildItem profile""#;
+        let text = format!(
+            "  {wrapped}  \r\n\t$ {wrapped}\n{interactive}\n$ {profile}\nembedded {wrapped}\n  pwsh.exe  \n"
+        );
+
+        assert_eq!(
+            normalize_codex_powershell_wrapper_lines(&text),
+            "  Get-ChildItem src  \r\n\t$ Get-ChildItem src\nGet-ChildItem interactive\n$ Get-ChildItem profile\nembedded \"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -Command \"Get-ChildItem src\"\n  pwsh.exe  \n"
         );
     }
 

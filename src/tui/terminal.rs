@@ -14,6 +14,8 @@ const SGR_MOUSE_REPORT_PREFIX: &[u8] = b"\x1b[<";
 const MAX_SGR_MOUSE_REPORT_LEN: usize = 64;
 const FOCUS_LOST_REPORT: &[u8] = b"\x1b[O";
 const FOCUS_GAINED_REPORT: &[u8] = b"\x1b[I";
+#[cfg(any(windows, test))]
+const KEYPAD_ENTER_PREFIX: &[u8] = b"\x1b[57414";
 const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
 const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
 
@@ -269,7 +271,7 @@ pub(in crate::tui) struct WindowsVtInputConverter {
     mouse: WindowsVtMouseState,
     pending_utf16_surrogate: Option<u16>,
     pending_sgr_mouse_report: Vec<u8>,
-    pending_focus_report: Vec<u8>,
+    pending_vt_report: Vec<u8>,
     bracketed_paste_active: bool,
     bracketed_paste_marker_match: usize,
 }
@@ -288,7 +290,7 @@ impl WindowsVtInputConverter {
             mouse: WindowsVtMouseState::default(),
             pending_utf16_surrogate: None,
             pending_sgr_mouse_report: Vec::new(),
-            pending_focus_report: Vec::new(),
+            pending_vt_report: Vec::new(),
             bracketed_paste_active: false,
             bracketed_paste_marker_match: 0,
         }
@@ -391,43 +393,39 @@ impl WindowsVtInputConverter {
                 continue;
             }
 
-            if self.pending_focus_report.is_empty() {
+            if self.pending_vt_report.is_empty() {
                 if byte == b'\x1b' {
-                    self.pending_focus_report.push(byte);
+                    self.pending_vt_report.push(byte);
                 } else {
                     termwiz_bytes.push(byte);
                 }
                 continue;
             }
 
-            self.pending_focus_report.push(byte);
-            if self.pending_focus_report == FOCUS_LOST_REPORT {
-                events.extend(self.parse_termwiz_bytes(&termwiz_bytes, false, modifiers));
-                self.reset_inactive_bracketed_paste_marker();
-                termwiz_bytes.clear();
-                self.pending_focus_report.clear();
-                events.push(Event::FocusLost);
-            } else if self.pending_focus_report == FOCUS_GAINED_REPORT {
-                events.extend(self.parse_termwiz_bytes(&termwiz_bytes, false, modifiers));
-                self.reset_inactive_bracketed_paste_marker();
-                termwiz_bytes.clear();
-                self.pending_focus_report.clear();
-                events.push(Event::FocusGained);
-            } else if focus_report_starts_with(&self.pending_focus_report) {
-                continue;
-            } else {
-                let report = std::mem::take(&mut self.pending_focus_report);
-                if byte == b'\x1b' {
-                    termwiz_bytes.extend_from_slice(&report[..report.len().saturating_sub(1)]);
-                    self.pending_focus_report.push(byte);
-                } else {
-                    termwiz_bytes.extend_from_slice(&report);
+            self.pending_vt_report.push(byte);
+            match decode_vt_report(&self.pending_vt_report, modifiers) {
+                VtReport::Complete(event) => {
+                    events.extend(self.parse_termwiz_bytes(&termwiz_bytes, false, modifiers));
+                    self.reset_inactive_bracketed_paste_marker();
+                    termwiz_bytes.clear();
+                    self.pending_vt_report.clear();
+                    events.push(event);
+                }
+                VtReport::Partial => continue,
+                VtReport::Unrecognized => {
+                    if let Some(preceding) = self.pending_vt_report.strip_suffix(b"\x1b") {
+                        termwiz_bytes.extend_from_slice(preceding);
+                        self.pending_vt_report.clear();
+                        self.pending_vt_report.push(byte);
+                    } else {
+                        termwiz_bytes.append(&mut self.pending_vt_report);
+                    }
                 }
             }
         }
 
-        if !self.pending_focus_report.is_empty() && !maybe_more {
-            termwiz_bytes.extend(std::mem::take(&mut self.pending_focus_report));
+        if !maybe_more {
+            termwiz_bytes.append(&mut self.pending_vt_report);
         }
 
         events.extend(self.parse_termwiz_bytes(&termwiz_bytes, maybe_more, modifiers));
@@ -569,8 +567,59 @@ impl WindowsVtInputConverter {
 }
 
 #[cfg(any(windows, test))]
-fn focus_report_starts_with(pending: &[u8]) -> bool {
-    FOCUS_LOST_REPORT.starts_with(pending) || FOCUS_GAINED_REPORT.starts_with(pending)
+enum VtReport {
+    Partial,
+    Complete(Event),
+    Unrecognized,
+}
+
+#[cfg(any(windows, test))]
+fn decode_vt_report(pending: &[u8], native_modifiers: KeyModifiers) -> VtReport {
+    match pending {
+        FOCUS_LOST_REPORT => return VtReport::Complete(Event::FocusLost),
+        FOCUS_GAINED_REPORT => return VtReport::Complete(Event::FocusGained),
+        _ => {}
+    }
+    if [FOCUS_LOST_REPORT, FOCUS_GAINED_REPORT, KEYPAD_ENTER_PREFIX]
+        .iter()
+        .any(|report| report.starts_with(pending))
+    {
+        return VtReport::Partial;
+    }
+
+    let Some(suffix) = pending.strip_prefix(KEYPAD_ENTER_PREFIX) else {
+        return VtReport::Unrecognized;
+    };
+    // Kitty CSI u encodes modifiers as a one-based bitmask, defaulting to 1.
+    let mask = match suffix {
+        b"u" => 0,
+        [b';', digits @ .., b'u'] => {
+            let Ok(value @ 1..=256) = std::str::from_utf8(digits).unwrap_or("").parse::<u16>()
+            else {
+                return VtReport::Unrecognized;
+            };
+            value - 1
+        }
+        [b';', digits @ ..] if digits.len() <= 3 && digits.iter().all(u8::is_ascii_digit) => {
+            return VtReport::Partial;
+        }
+        _ => return VtReport::Unrecognized,
+    };
+    // Caps Lock and Num Lock are state flags and do not modify Enter.
+    let mut modifiers = native_modifiers;
+    for (bit, modifier) in [
+        (1, KeyModifiers::SHIFT),
+        (2, KeyModifiers::ALT),
+        (4, KeyModifiers::CONTROL),
+        (8, KeyModifiers::SUPER),
+        (16, KeyModifiers::HYPER),
+        (32, KeyModifiers::META),
+    ] {
+        if mask & bit != 0 {
+            modifiers |= modifier;
+        }
+    }
+    VtReport::Complete(Event::Key(KeyEvent::new(KeyCode::Enter, modifiers)))
 }
 
 #[cfg(any(windows, test))]
@@ -744,6 +793,7 @@ impl TerminalEventReader {
     }
 
     fn poll(&mut self, timeout: Duration) -> Result<bool> {
+        windows_terminal_mode::repair_virtual_terminal_input()?;
         self.inner.poll(timeout)
     }
 
@@ -807,35 +857,54 @@ mod windows_terminal_events {
     use winapi::um::winnt::HANDLE;
     use winapi::um::winuser;
 
+    const VT_INPUT_GAP: Duration = Duration::from_millis(50);
+
     pub(super) struct WindowsTerminalEventReader {
         input: HANDLE,
         output: HANDLE,
         converter: WindowsVtInputConverter,
+        flush_deadline: Option<Instant>,
         native_mouse: NativeMouseButtons,
         pending: VecDeque<Event>,
     }
 
     impl WindowsTerminalEventReader {
         pub(super) fn new() -> Result<Self> {
-            Ok(Self {
-                input: console_handle(STD_INPUT_HANDLE).context("get console input handle")?,
-                output: console_handle(STD_OUTPUT_HANDLE).context("get console output handle")?,
+            Ok(Self::with_handles(
+                console_handle(STD_INPUT_HANDLE).context("get console input handle")?,
+                console_handle(STD_OUTPUT_HANDLE).context("get console output handle")?,
+            ))
+        }
+
+        fn with_handles(input: HANDLE, output: HANDLE) -> Self {
+            Self {
+                input,
+                output,
                 converter: WindowsVtInputConverter::new(),
+                flush_deadline: None,
                 native_mouse: NativeMouseButtons::default(),
                 pending: VecDeque::new(),
-            })
+            }
         }
 
         pub(super) fn poll(&mut self, timeout: Duration) -> Result<bool> {
-            windows_terminal_mode::repair_virtual_terminal_input()?;
             if !self.pending.is_empty() {
                 return Ok(true);
             }
 
+            let timeout = self.flush_deadline.map_or(timeout, |deadline| {
+                timeout.min(deadline.saturating_duration_since(Instant::now()))
+            });
             match unsafe { WaitForSingleObject(self.input, duration_to_wait_ms(timeout)) } {
                 WAIT_OBJECT_0 => Ok(true),
                 WAIT_TIMEOUT => {
-                    self.pending.extend(self.converter.flush());
+                    if self
+                        .flush_deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+                    {
+                        self.flush_deadline = None;
+                        self.pending.extend(self.converter.flush());
+                    }
                     Ok(!self.pending.is_empty())
                 }
                 WAIT_FAILED => Err(io::Error::last_os_error()).context("poll console input"),
@@ -926,6 +995,8 @@ mod windows_terminal_events {
                 for _ in 0..repeat_count {
                     events.extend(self.converter.parse_utf16_unit(unicode, modifiers, true));
                 }
+                // An empty nonblocking poll can fall between UTF-16 records of one VT report.
+                self.flush_deadline = Some(Instant::now() + VT_INPUT_GAP);
                 return;
             }
 
@@ -1043,7 +1114,10 @@ mod windows_terminal_events {
     }
 
     fn duration_to_wait_ms(timeout: Duration) -> DWORD {
-        timeout.as_millis().min(DWORD::MAX as u128) as DWORD
+        timeout
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(DWORD::MAX as u128) as DWORD
     }
 
     fn native_key_event(key: &KEY_EVENT_RECORD) -> Option<KeyEvent> {
@@ -1115,6 +1189,60 @@ mod windows_terminal_events {
     fn mouse_wheel_delta(button_state: DWORD) -> Option<i16> {
         let delta = ((button_state >> 16) & 0xffff) as u16 as i16;
         (delta != 0).then_some(delta)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn idle_reader() -> WindowsTerminalEventReader {
+            // The current process is a valid wait handle that stays unsignaled during the test.
+            let idle = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
+            WindowsTerminalEventReader::with_handles(idle.cast(), std::ptr::null_mut())
+        }
+
+        fn send_keys(reader: &mut WindowsTerminalEventReader, text: &str, events: &mut Vec<Event>) {
+            for unit in text.encode_utf16() {
+                let mut key: KEY_EVENT_RECORD = unsafe { std::mem::zeroed() };
+                key.bKeyDown = 1;
+                key.wRepeatCount = 1;
+                unsafe { *key.uChar.UnicodeChar_mut() = unit };
+                reader.convert_key_record(&key, events);
+            }
+        }
+
+        #[test]
+        fn keypad_enter_survives_empty_reader_poll_between_fragments() {
+            let mut reader = idle_reader();
+            let mut events = Vec::new();
+            send_keys(&mut reader, "\x1b[574", &mut events);
+            assert!(events.is_empty());
+            assert!(!reader.poll(Duration::ZERO).unwrap());
+            send_keys(&mut reader, "14u", &mut events);
+            assert!(!reader.poll(VT_INPUT_GAP).unwrap());
+            assert_eq!(
+                events,
+                [Event::Key(KeyEvent::new(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE
+                ))]
+            );
+        }
+
+        #[test]
+        fn standalone_escape_is_delivered_when_the_reader_deadline_expires() {
+            let mut reader = idle_reader();
+            let mut events = Vec::new();
+            send_keys(&mut reader, "\x1b", &mut events);
+            assert!(events.is_empty());
+            assert!(!reader.poll(Duration::ZERO).unwrap());
+            assert!(reader.poll(Duration::from_secs(1)).unwrap());
+            assert_eq!(
+                reader.pending.pop_front(),
+                Some(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+            );
+            assert!(!reader.poll(Duration::ZERO).unwrap());
+        }
     }
 }
 
@@ -1348,6 +1476,43 @@ mod terminal_mode_tests {
         events.extend(converter.flush());
 
         assert_eq!(events, vec![Event::FocusLost, Event::FocusGained]);
+    }
+
+    #[test]
+    fn windows_vt_keypad_enter_decodes_once_across_console_records() {
+        for (report, native, expected) in [
+            ("\x1b[57414u", KeyModifiers::NONE, KeyModifiers::NONE),
+            ("\x1b[57414;1u", KeyModifiers::SHIFT, KeyModifiers::SHIFT),
+            ("\x1b[57414;2u", KeyModifiers::NONE, KeyModifiers::SHIFT),
+            ("\x1b[57414;129u", KeyModifiers::NONE, KeyModifiers::NONE),
+            ("\x1b[57414;130u", KeyModifiers::NONE, KeyModifiers::SHIFT),
+        ] {
+            let mut converter = WindowsVtInputConverter::new();
+            let mut events = Vec::new();
+            for unit in report.encode_utf16() {
+                events.extend(converter.parse_utf16_unit(unit, native, true));
+            }
+            events.extend(converter.flush());
+            assert_eq!(
+                events,
+                [Event::Key(KeyEvent::new(KeyCode::Enter, expected))],
+                "{report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_vt_keypad_enter_inside_paste_stays_text() {
+        let mut converter = WindowsVtInputConverter::new();
+        let mut events = converter.parse_bytes(b"\x1b[200~\x1b[574", true);
+        events.extend(converter.parse_bytes(b"14u\x1b[201~\x1b[57414u", false));
+        assert_eq!(
+            events,
+            [
+                Event::Paste("\x1b[57414u".to_owned()),
+                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            ]
+        );
     }
 
     #[test]

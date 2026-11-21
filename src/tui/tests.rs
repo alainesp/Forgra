@@ -22722,6 +22722,73 @@ fn live_user_question_none_of_the_above_submits_without_notes() {
 }
 
 #[test]
+fn windows_vt_keypad_enter_accepts_the_highlighted_question_option() {
+    let labels = ["First", "Second", "Third", "None of the above"];
+    for (selection, accept, index) in [
+        ("", "\r", 0),
+        ("", "\x1b[57414u", 0),
+        ("\x1b[B", "\r", 1),
+        ("\x1b[B", "\x1b[57414;129u", 1),
+        ("\x1b[B\x1b[B\x1b[B", "\r", 3),
+        ("\x1b[B\x1b[B\x1b[B", "\x1b[57414u", 3),
+        ("", "4", 3),
+    ] {
+        let (_temp, root) = temp_root();
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+        let (task_key, _) = seed_active_task_tab(&mut app, "test");
+        let (answer_tx, mut answer_rx) = mpsc::unbounded_channel();
+        seed_live_user_question(
+            &mut app,
+            task_key,
+            uuid::Uuid::new_v4(),
+            answer_tx,
+            "Pick one.",
+            labels
+                .map(|label| UserQuestionOption {
+                    label: label.to_owned(),
+                    description: String::new(),
+                    recommended: label == "First",
+                })
+                .to_vec(),
+        );
+        let mut converter = WindowsVtInputConverter::new();
+        let mut replay = |app: &mut TuiApp, input: &str| {
+            for event in converter.parse_bytes(input.as_bytes(), false) {
+                handle_terminal_event(app, &app_tx, &log_tx, event).unwrap();
+            }
+        };
+        replay(&mut app, selection);
+        replay(&mut app, accept);
+        if index == 3 {
+            let state = app.user_question_state.as_ref().unwrap();
+            assert_eq!(state.selected_option, index);
+            assert!(state.editing_notes);
+            assert!(state.notes.text.is_empty());
+            assert!(answer_rx.try_recv().is_err());
+            replay(&mut app, "first\x1b[57414;130usecond");
+            assert_eq!(
+                app.user_question_state.as_ref().unwrap().notes.text,
+                "first\nsecond"
+            );
+            assert!(answer_rx.try_recv().is_err());
+            replay(&mut app, "\x1b[57414u");
+        }
+        if let Some(pending) = &app.pending_user_question_submission {
+            app.service_pending_user_question_submission(pending.deadline, &app_tx, &log_tx)
+                .unwrap();
+        }
+        let answer = answer_rx.try_recv().unwrap();
+        assert_eq!(answer.selected_index, index);
+        assert_eq!(answer.answer["answer"], labels[index]);
+        assert_eq!(
+            answer.notes.as_deref(),
+            (index == 3).then_some("first\nsecond")
+        );
+        assert!(answer_rx.try_recv().is_err());
+    }
+}
+
+#[test]
 fn live_user_question_arrows_leave_details_and_restore_number_shortcuts() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);

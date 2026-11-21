@@ -2,7 +2,7 @@ use anyhow::{Result, bail};
 use serde_json::Value;
 
 use super::HarnessUserQuestion;
-use crate::artifacts::{HarnessInvocationActual, StepUsageMetrics};
+use crate::artifacts::{HarnessInvocationActual, RequestUsageRecord, StepUsageMetrics};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HarnessOutput {
@@ -42,4 +42,5 @@ pub struct HarnessResponse {
     pub user_question: Option<HarnessUserQuestion>,
     pub actual_invocation: Option<HarnessInvocationActual>,
     pub usage: StepUsageMetrics,
+    pub request_usage: Vec<RequestUsageRecord>,
 }

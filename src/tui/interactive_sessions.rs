@@ -44,6 +44,8 @@ pub(super) struct InteractiveSessionTurnRecord {
     pub(super) completed_at: Option<OffsetDateTime>,
     #[serde(default, skip_serializing_if = "StepUsageMetrics::is_empty")]
     pub(super) usage: StepUsageMetrics,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) request_usage: Vec<RequestUsageRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +83,8 @@ pub(super) struct InteractiveSessionTerminalResult {
     pub(super) requested_model: Option<String>,
     pub(super) completed_at: OffsetDateTime,
     pub(super) usage: StepUsageMetrics,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) request_usage: Vec<RequestUsageRecord>,
 }
 
 struct InteractiveSessionUpdate<R> {
@@ -146,6 +150,7 @@ impl InteractiveSessionTurnRecord {
             started_at: None,
             completed_at: None,
             usage: StepUsageMetrics::default(),
+            request_usage: Vec::new(),
         }
     }
 
@@ -187,6 +192,7 @@ impl InteractiveSessionTerminalResult {
         requested_model: Option<String>,
         completed_at: OffsetDateTime,
         usage: StepUsageMetrics,
+        request_usage: Vec<RequestUsageRecord>,
     ) -> Self {
         Self {
             format_version: INTERACTIVE_SESSION_TERMINAL_RESULT_FORMAT_VERSION,
@@ -196,6 +202,7 @@ impl InteractiveSessionTerminalResult {
             requested_model: normalized_optional_value(requested_model.as_deref()),
             completed_at,
             usage,
+            request_usage,
         }
     }
 }
@@ -287,13 +294,18 @@ impl InteractiveSessionRecord {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn update_turn_usage(&mut self, turn_index: Option<u32>, usage: StepUsageMetrics) {
-        if usage.is_empty() {
+    pub(super) fn update_turn_usage(
+        &mut self,
+        turn_index: Option<u32>,
+        usage: StepUsageMetrics,
+        request_usage: Vec<RequestUsageRecord>,
+    ) {
+        if usage.is_empty() && request_usage.is_empty() {
             return;
         }
         if let Some(turn) = self.turn_for_update(turn_index) {
             turn.usage = usage;
+            turn.request_usage = request_usage;
             self.updated_at = OffsetDateTime::now_utc();
         }
     }
@@ -368,6 +380,7 @@ impl InteractiveSessionRecord {
             .clone()
             .or_else(|| turn.requested_model.clone());
         turn.usage = terminal_result.usage;
+        turn.request_usage = terminal_result.request_usage.clone();
         if turn.started_at.is_none() {
             turn.started_at = Some(terminal_result.completed_at);
         }
@@ -776,6 +789,18 @@ impl TuiApp {
         });
     }
 
+    pub(super) fn mark_interactive_session_turn_usage(
+        &mut self,
+        session_id: Uuid,
+        turn_index: Option<u32>,
+        usage: StepUsageMetrics,
+        request_usage: Vec<RequestUsageRecord>,
+    ) {
+        self.update_interactive_session(session_id, |record| {
+            record.update_turn_usage(turn_index, usage, request_usage);
+        });
+    }
+
     pub(super) fn detach_interactive_session_live_tab(&mut self, session_id: Uuid) {
         self.update_interactive_session(session_id, |record| {
             record.detach_live_tab();
@@ -1059,6 +1084,7 @@ mod tests {
                 None,
                 OffsetDateTime::now_utc(),
                 StepUsageMetrics::default(),
+                Vec::new(),
             ),
         )
         .unwrap();
@@ -1068,6 +1094,48 @@ mod tests {
         assert!(!attachment_path.exists());
         assert!(!terminal_result_path.exists());
         assert!(!interactive_session_metadata_path(&root, session_id).exists());
+    }
+
+    #[test]
+    fn session_turn_persists_zero_reset_watermark_before_terminal_completion() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut record = InteractiveSessionRecord::new(
+            InteractiveHarness::Codex,
+            "Reset-only follow-up".to_owned(),
+            root.clone(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            7,
+        );
+        let turn_index = record.push_pending_turn(Some("gpt-6-astra".to_owned()), None);
+        record.mark_turn_running(Some(turn_index), 42);
+        let reset = RequestUsageRecord {
+            thread_id: Some("thread-1".to_owned()),
+            turn_id: Some("turn-2".to_owned()),
+            cache_write_input_tokens: Some(0),
+            cumulative_watermark: Some(crate::artifacts::RequestUsageWatermark {
+                cache_write_input_tokens: Some(0),
+                ..crate::artifacts::RequestUsageWatermark::default()
+            }),
+            incomplete_reasons: vec!["cumulative_counter_reset".to_owned()],
+            ..RequestUsageRecord::default()
+        };
+        record.update_turn_usage(
+            Some(turn_index),
+            StepUsageMetrics::default(),
+            vec![reset.clone()],
+        );
+        save_interactive_session(&root, &record).unwrap();
+        let loaded: InteractiveSessionRecord =
+            read_json(interactive_session_metadata_path(&root, record.id)).unwrap();
+
+        assert_eq!(
+            loaded.turns[0].status,
+            InteractiveSessionTurnStatus::Running
+        );
+        assert!(loaded.turns[0].usage.is_empty());
+        assert_eq!(loaded.turns[0].request_usage, vec![reset]);
     }
 
     #[test]
@@ -1092,6 +1160,7 @@ mod tests {
                 tokens_written: 50,
                 ..StepUsageMetrics::default()
             },
+            Vec::new(),
         );
         record.mark_turn_terminal(Some(turn_index), InteractiveSessionTurnStatus::Completed);
         record.mark_terminal(InteractiveSessionStatus::Completed);
@@ -1112,6 +1181,67 @@ mod tests {
         assert_eq!(turn.usage.tokens_read, 1_000);
         assert_eq!(turn.usage.tokens_cached, 100);
         assert_eq!(turn.usage.tokens_written, 50);
+
+        let mut legacy_value = serde_json::to_value(&loaded).unwrap();
+        legacy_value["turns"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("request_usage");
+        let legacy: InteractiveSessionRecord = serde_json::from_value(legacy_value).unwrap();
+        assert!(legacy.turns[0].request_usage.is_empty());
+
+        let terminal = InteractiveSessionTerminalResult::successful(
+            session_id,
+            turn_index,
+            42,
+            Some("gpt-5.3-codex".to_owned()),
+            OffsetDateTime::now_utc(),
+            turn.usage,
+            Vec::new(),
+        );
+        let mut legacy_terminal_value = serde_json::to_value(&terminal).unwrap();
+        legacy_terminal_value
+            .as_object_mut()
+            .unwrap()
+            .remove("request_usage");
+        let legacy_terminal: InteractiveSessionTerminalResult =
+            serde_json::from_value(legacy_terminal_value).unwrap();
+        assert!(legacy_terminal.request_usage.is_empty());
+    }
+
+    #[test]
+    fn interrupted_turn_keeps_latest_request_snapshot_without_duplicates() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut record = InteractiveSessionRecord::new(
+            InteractiveHarness::Codex,
+            "Interrupted".to_owned(),
+            root,
+            None,
+            Vec::new(),
+            Vec::new(),
+            7,
+        );
+        let turn_index = record.push_pending_turn(Some("gpt-6-astra".to_owned()), None);
+        record.mark_turn_running(Some(turn_index), 1);
+        let request_usage = vec![RequestUsageRecord {
+            thread_id: Some("thread-1".to_owned()),
+            turn_id: Some("turn-1".to_owned()),
+            input_tokens: 1_000,
+            output_tokens: 100,
+            cached_input_tokens: 200,
+            cache_write_input_tokens: Some(0),
+            model: Some("gpt-6-astra".to_owned()),
+            service_tier: Some("standard".to_owned()),
+            ..RequestUsageRecord::default()
+        }];
+        let usage = request_usage[0].usage();
+
+        record.update_turn_usage(Some(turn_index), usage, request_usage.clone());
+        record.update_turn_usage(Some(turn_index), usage, request_usage.clone());
+        record.mark_terminal(InteractiveSessionStatus::Killed);
+
+        assert_eq!(record.turns[0].usage, usage);
+        assert_eq!(record.turns[0].request_usage, request_usage);
     }
 
     #[test]
@@ -1124,6 +1254,17 @@ mod tests {
             tokens_written: 250,
             ..StepUsageMetrics::default()
         };
+        let request_usage = vec![RequestUsageRecord {
+            thread_id: Some("thread-1".to_owned()),
+            turn_id: Some("turn-1".to_owned()),
+            input_tokens: 2_000,
+            output_tokens: 250,
+            cached_input_tokens: 400,
+            cache_write_input_tokens: Some(0),
+            model: Some("gpt-6-astra".to_owned()),
+            service_tier: Some("standard".to_owned()),
+            ..RequestUsageRecord::default()
+        }];
 
         let mut matching = InteractiveSessionRecord::new(
             InteractiveHarness::Codex,
@@ -1146,6 +1287,7 @@ mod tests {
                 Some("gpt-5.3-codex".to_owned()),
                 completed_at,
                 usage,
+                request_usage.clone(),
             ),
         )
         .unwrap();
@@ -1171,6 +1313,7 @@ mod tests {
                 Some("gpt-5.3-codex".to_owned()),
                 completed_at,
                 usage,
+                Vec::new(),
             ),
         )
         .unwrap();
@@ -1228,6 +1371,7 @@ mod tests {
             InteractiveSessionTurnStatus::Completed
         );
         assert_eq!(recovered_matching.turns[0].usage, usage);
+        assert_eq!(recovered_matching.turns[0].request_usage, request_usage);
 
         for session_id in [mismatched.id, legacy.id] {
             let recovered: InteractiveSessionRecord =
@@ -1307,6 +1451,7 @@ mod tests {
                     Some("gpt-5.3-codex".to_owned()),
                     OffsetDateTime::now_utc(),
                     usage,
+                    Vec::new(),
                 ),
                 None,
             )

@@ -148,6 +148,8 @@ pub struct StepUsageMetrics {
     pub tokens_written: u64,
     #[serde(default, skip_serializing_if = "is_default")]
     pub tokens_cached: u64,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub tokens_cache_written: u64,
 }
 
 impl StepUsageMetrics {
@@ -163,6 +165,61 @@ impl StepUsageMetrics {
         self.tokens_read = self.tokens_read.saturating_add(other.tokens_read);
         self.tokens_written = self.tokens_written.saturating_add(other.tokens_written);
         self.tokens_cached = self.tokens_cached.saturating_add(other.tokens_cached);
+        self.tokens_cache_written = self
+            .tokens_cache_written
+            .saturating_add(other.tokens_cache_written);
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestUsageWatermark {
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub input_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub cached_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_input_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestUsageRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub input_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub cached_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cumulative_watermark: Option<RequestUsageWatermark>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete_reasons: Vec<String>,
+}
+
+impl RequestUsageRecord {
+    pub fn usage(&self) -> StepUsageMetrics {
+        StepUsageMetrics {
+            tokens_read: self.input_tokens,
+            tokens_written: self.output_tokens,
+            tokens_cached: self.cached_input_tokens,
+            tokens_cache_written: self.cache_write_input_tokens.unwrap_or_default(),
+            ..StepUsageMetrics::default()
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.incomplete_reasons.is_empty()
     }
 }
 
@@ -222,6 +279,8 @@ pub struct HarnessInvocationAudit {
     pub actual: Option<HarnessInvocationActual>,
     #[serde(default, skip_serializing_if = "StepUsageMetrics::is_empty")]
     pub usage: StepUsageMetrics,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_usage: Vec<RequestUsageRecord>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub idle_recoveries: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -269,6 +328,8 @@ pub struct StepHarnessInvocationSummary {
     pub completed_at: Option<OffsetDateTime>,
     #[serde(default, skip_serializing_if = "StepUsageMetrics::is_empty")]
     pub usage: StepUsageMetrics,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_usage: Vec<RequestUsageRecord>,
 }
 
 impl From<&HarnessInvocationAudit> for StepHarnessInvocationSummary {
@@ -298,6 +359,7 @@ impl From<&HarnessInvocationAudit> for StepHarnessInvocationSummary {
             started_at: audit.started_at,
             completed_at: audit.completed_at,
             usage: audit.usage,
+            request_usage: audit.request_usage.clone(),
         }
     }
 }
@@ -326,6 +388,8 @@ pub struct StepTaskMetadata {
     pub latest_harness_invocation: Option<StepHarnessInvocationSummary>,
     #[serde(default, skip_serializing_if = "StepUsageMetrics::is_empty")]
     pub usage: StepUsageMetrics,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_usage: Vec<RequestUsageRecord>,
     #[serde(default)]
     pub retry_state: StepRetryState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -354,6 +418,7 @@ impl StepTaskMetadata {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: StepRetryState::default(),
             error: None,
             accumulated_elapsed_ms: 0,

@@ -1,4 +1,9 @@
-use crate::artifacts::{HarnessInvocationAudit, StepTaskMetadata, StepUsageMetrics};
+mod openai;
+pub(in crate::tui) use openai::PricingPeriod;
+
+use crate::artifacts::{
+    HarnessInvocationAudit, RequestUsageRecord, StepTaskMetadata, StepUsageMetrics,
+};
 use crate::workflows::types::HarnessKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,7 +17,9 @@ enum Provider {
 struct TokenRates {
     input_per_million: f64,
     cached_input_per_million: Option<f64>,
+    cache_write_input_per_million: Option<f64>,
     output_per_million: f64,
+    cache_write_12h_per_million: Option<f64>,
 }
 
 impl TokenRates {
@@ -24,6 +31,8 @@ impl TokenRates {
         Self {
             input_per_million,
             cached_input_per_million: Some(cached_input_per_million),
+            cache_write_input_per_million: None,
+            cache_write_12h_per_million: None,
             output_per_million,
         }
     }
@@ -32,7 +41,37 @@ impl TokenRates {
         Self {
             input_per_million,
             cached_input_per_million: None,
+            cache_write_input_per_million: None,
+            cache_write_12h_per_million: None,
             output_per_million,
+        }
+    }
+
+    const fn with_cache_writes(
+        input_per_million: f64,
+        cached_input_per_million: f64,
+        cache_write_input_per_million: f64,
+        cache_write_12h_per_million: f64,
+        output_per_million: f64,
+    ) -> Self {
+        Self {
+            input_per_million,
+            cached_input_per_million: Some(cached_input_per_million),
+            cache_write_input_per_million: Some(cache_write_input_per_million),
+            cache_write_12h_per_million: Some(cache_write_12h_per_million),
+            output_per_million,
+        }
+    }
+
+    fn scaled(self, scale: f64) -> Self {
+        Self {
+            input_per_million: self.input_per_million * scale,
+            cached_input_per_million: self.cached_input_per_million.map(|rate| rate * scale),
+            cache_write_input_per_million: self
+                .cache_write_input_per_million
+                .map(|rate| rate * scale),
+            output_per_million: self.output_per_million * scale,
+            cache_write_12h_per_million: self.cache_write_12h_per_million.map(|rate| rate * scale),
         }
     }
 }
@@ -66,19 +105,13 @@ impl ModelPrice {
     }
 }
 
-const OPENAI_PROVIDER: &[Provider] = &[Provider::OpenAi];
 const ANTHROPIC_PROVIDER: &[Provider] = &[Provider::Anthropic];
 const OPENCODE_PROVIDER: &[Provider] = &[Provider::OpenCodeZen];
-const OPENAI_OPENCODE_PROVIDERS: &[Provider] = &[Provider::OpenAi, Provider::OpenCodeZen];
 const ANTHROPIC_OPENCODE_PROVIDERS: &[Provider] = &[Provider::Anthropic, Provider::OpenCodeZen];
 
 const GPT_55_LONG_CONTEXT: &[PriceTier] = &[PriceTier {
     input_token_threshold: 272_000,
     rates: TokenRates::new(10.00, 1.00, 45.00),
-}];
-const OPENAI_GPT_PRO_LONG_CONTEXT: &[PriceTier] = &[PriceTier {
-    input_token_threshold: 272_000,
-    rates: TokenRates::without_cached_input(60.00, 270.00),
 }];
 const GPT_54_LONG_CONTEXT: &[PriceTier] = &[PriceTier {
     input_token_threshold: 272_000,
@@ -99,61 +132,49 @@ const GEMINI_3_PRO_LONG_CONTEXT: &[PriceTier] = &[PriceTier {
 
 const MODEL_PRICES: &[ModelPrice] = &[
     ModelPrice {
-        providers: OPENAI_OPENCODE_PROVIDERS,
+        providers: OPENCODE_PROVIDER,
         aliases: &["gpt-5.6-sol"],
         rates: TokenRates::new(5.00, 0.50, 30.00),
         tiers: &[],
     },
     ModelPrice {
-        providers: OPENAI_OPENCODE_PROVIDERS,
+        providers: OPENCODE_PROVIDER,
         aliases: &["gpt-5.6-terra"],
         rates: TokenRates::new(2.50, 0.25, 15.00),
         tiers: &[],
     },
     ModelPrice {
-        providers: OPENAI_OPENCODE_PROVIDERS,
+        providers: OPENCODE_PROVIDER,
         aliases: &["gpt-5.6-luna"],
         rates: TokenRates::new(1.00, 0.10, 6.00),
         tiers: &[],
     },
     ModelPrice {
-        providers: OPENAI_OPENCODE_PROVIDERS,
+        providers: OPENCODE_PROVIDER,
         aliases: &["gpt-5.5"],
         rates: TokenRates::new(5.00, 0.50, 30.00),
         tiers: GPT_55_LONG_CONTEXT,
     },
     ModelPrice {
-        providers: OPENAI_PROVIDER,
-        aliases: &["gpt-5.5-pro"],
-        rates: TokenRates::without_cached_input(30.00, 180.00),
-        tiers: OPENAI_GPT_PRO_LONG_CONTEXT,
-    },
-    ModelPrice {
-        providers: OPENAI_OPENCODE_PROVIDERS,
+        providers: OPENCODE_PROVIDER,
         aliases: &["gpt-5.4"],
         rates: TokenRates::new(2.50, 0.25, 15.00),
         tiers: GPT_54_LONG_CONTEXT,
     },
     ModelPrice {
-        providers: OPENAI_OPENCODE_PROVIDERS,
+        providers: OPENCODE_PROVIDER,
         aliases: &["gpt-5.4-mini"],
         rates: TokenRates::new(0.75, 0.075, 4.50),
         tiers: &[],
     },
     ModelPrice {
-        providers: OPENAI_OPENCODE_PROVIDERS,
+        providers: OPENCODE_PROVIDER,
         aliases: &["gpt-5.4-nano"],
         rates: TokenRates::new(0.20, 0.02, 1.25),
         tiers: &[],
     },
     ModelPrice {
-        providers: OPENAI_PROVIDER,
-        aliases: &["gpt-5.4-pro"],
-        rates: TokenRates::without_cached_input(30.00, 180.00),
-        tiers: OPENAI_GPT_PRO_LONG_CONTEXT,
-    },
-    ModelPrice {
-        providers: OPENAI_OPENCODE_PROVIDERS,
+        providers: OPENCODE_PROVIDER,
         aliases: &["gpt-5.3-codex"],
         rates: TokenRates::new(1.75, 0.175, 14.00),
         tiers: &[],
@@ -457,35 +478,145 @@ const MODEL_PRICES: &[ModelPrice] = &[
     },
 ];
 
-pub(in crate::tui) fn estimate_step_cost_text(step: &StepTaskMetadata) -> Option<String> {
-    estimate_step_cost_usd(step).map(format_usd_estimate)
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(in crate::tui) struct UsageCostResult {
+    pub(in crate::tui) amount_usd: f64,
+    pub(in crate::tui) incomplete_reasons: Vec<String>,
+    pub(in crate::tui) unpriced_usage: StepUsageMetrics,
+    priced_requests: usize,
 }
 
-pub(in crate::tui) fn estimate_step_cost_usd(step: &StepTaskMetadata) -> Option<f64> {
-    CostLookup::from_step(step)?.estimate_usd()
-}
-
-pub(in crate::tui) fn estimate_codex_requested_model_usage_cost_usd(
-    requested_model: Option<&str>,
-    usage: StepUsageMetrics,
-) -> Option<f64> {
-    if !token_usage_present(usage) {
-        return None;
+impl UsageCostResult {
+    fn add_incomplete_reason(&mut self, reason: impl Into<String>) {
+        let reason = reason.into();
+        if !self.incomplete_reasons.contains(&reason) {
+            self.incomplete_reasons.push(reason);
+            self.incomplete_reasons.sort();
+        }
     }
-    estimate_usage_cost_usd(usage, Provider::OpenAi, std::iter::once(requested_model?))
+
+    fn merge(&mut self, other: Self) {
+        self.amount_usd += other.amount_usd;
+        self.priced_requests = self.priced_requests.saturating_add(other.priced_requests);
+        self.unpriced_usage
+            .saturating_add_assign(other.unpriced_usage);
+        for reason in other.incomplete_reasons {
+            self.add_incomplete_reason(reason);
+        }
+    }
+
+    pub(in crate::tui) fn amount(&self) -> Option<f64> {
+        (self.priced_requests > 0).then_some(self.amount_usd)
+    }
+
+    pub(in crate::tui) fn is_incomplete(&self) -> bool {
+        !self.incomplete_reasons.is_empty()
+    }
+
+    pub(in crate::tui) fn is_partial(&self) -> bool {
+        !self.unpriced_usage.is_empty()
+    }
+
+    pub(in crate::tui) fn text(&self) -> Option<String> {
+        let mut text = format_usd_estimate(self.amount()?);
+        if self.is_incomplete() {
+            text.insert(0, '~');
+        }
+        if self.is_partial() {
+            text.push('+');
+        }
+        Some(text)
+    }
 }
 
-pub(in crate::tui) fn estimate_harness_invocations_cost_usd(
+pub(in crate::tui) fn estimate_step_cost_text(step: &StepTaskMetadata) -> Option<String> {
+    estimate_step_cost_result(step)?.text()
+}
+
+#[cfg(test)]
+fn estimate_step_cost_usd(step: &StepTaskMetadata) -> Option<f64> {
+    estimate_step_cost_result(step)?.amount()
+}
+
+pub(in crate::tui) fn estimate_step_cost_result(
+    step: &StepTaskMetadata,
+) -> Option<UsageCostResult> {
+    estimate_step_cost_result_at(step, PricingPeriod::current())
+}
+
+pub(in crate::tui) fn estimate_step_cost_result_at(
+    step: &StepTaskMetadata,
+    period: PricingPeriod,
+) -> Option<UsageCostResult> {
+    let usage = step_token_usage(step)?;
+    if let Some(lookup) = CostLookup::from_step(step) {
+        lookup.estimate(period)
+    } else {
+        Some(UsageCostResult {
+            unpriced_usage: usage,
+            ..UsageCostResult::default()
+        })
+    }
+}
+
+pub(in crate::tui) fn estimate_codex_interactive_cost_result(
+    requested_model: Option<&str>,
+    requested_service_tier: Option<&str>,
+    effective_service_tier: Option<&str>,
+    usage: StepUsageMetrics,
+    request_usage: &[RequestUsageRecord],
+) -> Option<UsageCostResult> {
+    estimate_codex_interactive_cost_at(
+        requested_model,
+        requested_service_tier,
+        effective_service_tier,
+        usage,
+        request_usage,
+        PricingPeriod::current(),
+    )
+}
+
+pub(in crate::tui) fn estimate_codex_interactive_cost_at(
+    requested_model: Option<&str>,
+    requested_service_tier: Option<&str>,
+    effective_service_tier: Option<&str>,
+    usage: StepUsageMetrics,
+    request_usage: &[RequestUsageRecord],
+    period: PricingPeriod,
+) -> Option<UsageCostResult> {
+    estimate_cost_result(
+        usage,
+        request_usage,
+        Provider::OpenAi,
+        requested_model,
+        effective_service_tier.or(requested_service_tier),
+        period,
+    )
+}
+
+pub(in crate::tui) fn estimate_harness_invocations_cost_result(
     invocations: &[HarnessInvocationAudit],
-) -> Option<f64> {
-    let mut total = 0.0;
+    period: PricingPeriod,
+) -> Option<UsageCostResult> {
+    let mut total = UsageCostResult::default();
     let mut has_token_usage = false;
     for invocation in invocations {
-        if !token_usage_present(invocation.usage) {
+        if !token_usage_present(invocation.usage) && invocation.request_usage.is_empty() {
             continue;
         }
         has_token_usage = true;
-        total += estimate_harness_invocation_cost_usd(invocation)?;
+        if let Some(result) = CostLookup::from_harness_invocation(invocation)
+            .and_then(|lookup| lookup.estimate(period))
+        {
+            total.merge(result);
+        } else {
+            let usage = if token_usage_present(invocation.usage) {
+                invocation.usage
+            } else {
+                aggregate_request_usage(&invocation.request_usage)
+            };
+            total.unpriced_usage.saturating_add_assign(usage);
+        }
     }
     has_token_usage.then_some(total)
 }
@@ -500,20 +631,44 @@ pub(in crate::tui) fn format_usd_estimate(usd: f64) -> String {
     format!("${usd:.2}")
 }
 
-pub(in crate::tui) fn step_token_usage(step: &StepTaskMetadata) -> Option<StepUsageMetrics> {
-    let usage = if token_usage_present(step.usage) {
-        step.usage
-    } else {
-        step.latest_harness_invocation
+fn step_request_usage(step: &StepTaskMetadata) -> &[RequestUsageRecord] {
+    if step.request_usage.is_empty() {
+        return step
+            .latest_harness_invocation
             .as_ref()
-            .map(|invocation| invocation.usage)
-            .filter(|usage| token_usage_present(*usage))?
-    };
-    Some(usage)
+            .map_or(&[], |invocation| invocation.request_usage.as_slice());
+    }
+    &step.request_usage
+}
+
+pub(in crate::tui) fn step_token_usage(step: &StepTaskMetadata) -> Option<StepUsageMetrics> {
+    if token_usage_present(step.usage) {
+        return Some(step.usage);
+    }
+    if !step.request_usage.is_empty() {
+        return Some(aggregate_request_usage(&step.request_usage));
+    }
+    let invocation = step.latest_harness_invocation.as_ref()?;
+    if token_usage_present(invocation.usage) {
+        return Some(invocation.usage);
+    }
+    (!invocation.request_usage.is_empty())
+        .then(|| aggregate_request_usage(&invocation.request_usage))
 }
 
 fn token_usage_present(usage: StepUsageMetrics) -> bool {
-    usage.tokens_read > 0 || usage.tokens_cached > 0 || usage.tokens_written > 0
+    usage.tokens_read > 0
+        || usage.tokens_cached > 0
+        || usage.tokens_cache_written > 0
+        || usage.tokens_written > 0
+}
+
+fn aggregate_request_usage(records: &[RequestUsageRecord]) -> StepUsageMetrics {
+    let mut usage = StepUsageMetrics::default();
+    for record in records {
+        usage.saturating_add_assign(record.usage());
+    }
+    usage
 }
 
 fn provider_from_harness(harness: HarnessKind) -> Option<Provider> {
@@ -538,15 +693,13 @@ fn provider_from_id(provider: &str) -> Option<Provider> {
     }
 }
 
-fn estimate_harness_invocation_cost_usd(invocation: &HarnessInvocationAudit) -> Option<f64> {
-    CostLookup::from_harness_invocation(invocation)?.estimate_usd()
-}
-
 #[derive(Debug, Clone, Copy)]
 struct CostLookup<'a> {
     usage: StepUsageMetrics,
     provider: Provider,
-    models: ModelCandidates<'a>,
+    model: Option<&'a str>,
+    service_tier: Option<&'a str>,
+    request_usage: &'a [RequestUsageRecord],
 }
 
 impl<'a> CostLookup<'a> {
@@ -559,57 +712,52 @@ impl<'a> CostLookup<'a> {
                 invocation.map(|invocation| invocation.harness),
                 step.harness,
             )?,
-            models: ModelCandidates::new(
-                invocation.and_then(|invocation| invocation.actual_model.as_deref()),
-                invocation.and_then(|invocation| invocation.requested_model.as_deref()),
-            ),
+            model: invocation
+                .and_then(|invocation| invocation.actual_model.as_deref())
+                .or_else(|| {
+                    invocation.and_then(|invocation| invocation.requested_model.as_deref())
+                }),
+            service_tier: invocation
+                .and_then(|invocation| invocation.actual_service_tier.as_deref())
+                .or_else(|| {
+                    invocation.and_then(|invocation| invocation.requested_service_tier.as_deref())
+                }),
+            request_usage: step_request_usage(step),
         })
     }
 
     fn from_harness_invocation(invocation: &'a HarnessInvocationAudit) -> Option<Self> {
         let actual = invocation.actual.as_ref();
         Some(Self {
-            usage: invocation.usage,
+            usage: if token_usage_present(invocation.usage) {
+                invocation.usage
+            } else {
+                aggregate_request_usage(&invocation.request_usage)
+            },
             provider: lookup_provider(
                 actual.and_then(|actual| actual.provider.as_deref()),
                 Some(invocation.harness),
                 None,
             )?,
-            models: ModelCandidates::new(
-                actual.and_then(|actual| actual.model.as_deref()),
-                invocation.requested_model.as_deref(),
-            ),
+            model: actual
+                .and_then(|actual| actual.model.as_deref())
+                .or(invocation.requested_model.as_deref()),
+            service_tier: actual
+                .and_then(|actual| actual.service_tier.as_deref())
+                .or(invocation.requested_service_tier.as_deref()),
+            request_usage: &invocation.request_usage,
         })
     }
 
-    fn estimate_usd(self) -> Option<f64> {
-        estimate_usage_cost_usd(self.usage, self.provider, self.models.iter())
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ModelCandidates<'a> {
-    values: [Option<&'a str>; 2],
-}
-
-impl<'a> ModelCandidates<'a> {
-    fn new(actual: Option<&'a str>, requested: Option<&'a str>) -> Self {
-        let mut values = [None, None];
-        let mut len = 0;
-        if let Some(model) = actual {
-            values[len] = Some(model);
-            len += 1;
-        }
-        if let Some(model) = requested
-            && !values[..len].contains(&Some(model))
-        {
-            values[len] = Some(model);
-        }
-        Self { values }
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &'a str> + '_ {
-        self.values.iter().copied().flatten()
+    fn estimate(self, period: PricingPeriod) -> Option<UsageCostResult> {
+        estimate_cost_result(
+            self.usage,
+            self.request_usage,
+            self.provider,
+            self.model,
+            self.service_tier,
+            period,
+        )
     }
 }
 
@@ -627,26 +775,206 @@ fn lookup_provider(
     step_harness.and_then(provider_from_harness)
 }
 
-fn estimate_usage_cost_usd<'a>(
+#[cfg(test)]
+fn estimate_usage_cost_usd(
     usage: StepUsageMetrics,
     provider: Provider,
-    models: impl IntoIterator<Item = &'a str>,
+    model: &str,
 ) -> Option<f64> {
-    let price = models
-        .into_iter()
-        .find_map(|model| price_for_model(provider, model))?;
-    let rates = price.rates_for_usage(usage);
-    let uncached_read = usage.tokens_read.saturating_sub(usage.tokens_cached);
-    let cached_read_cost = if usage.tokens_cached == 0 {
-        0.0
-    } else {
-        per_million_cost(usage.tokens_cached, rates.cached_input_per_million?)
+    let record = RequestUsageRecord {
+        input_tokens: usage.tokens_read,
+        output_tokens: usage.tokens_written,
+        cached_input_tokens: usage.tokens_cached,
+        cache_write_input_tokens: Some(usage.tokens_cache_written),
+        model: Some(model.to_owned()),
+        service_tier: Some("standard".to_owned()),
+        ..RequestUsageRecord::default()
     };
-    Some(
-        per_million_cost(uncached_read, rates.input_per_million)
-            + cached_read_cost
-            + per_million_cost(usage.tokens_written, rates.output_per_million),
+    estimate_request_cost(
+        &record,
+        provider,
+        Some(model),
+        None,
+        PricingPeriod::Verified,
     )
+    .amount()
+}
+
+fn estimate_cost_result(
+    usage: StepUsageMetrics,
+    request_usage: &[RequestUsageRecord],
+    provider: Provider,
+    model: Option<&str>,
+    service_tier: Option<&str>,
+    period: PricingPeriod,
+) -> Option<UsageCostResult> {
+    if !request_usage.is_empty() {
+        let mut total = UsageCostResult::default();
+        let mut represented_usage = StepUsageMetrics::default();
+        for request in request_usage {
+            represented_usage.saturating_add_assign(request.usage());
+            total.merge(estimate_request_cost(
+                request,
+                provider,
+                model,
+                service_tier,
+                period,
+            ));
+        }
+        if token_usage_present(usage) {
+            if token_usage_exceeds(represented_usage, usage) {
+                total.add_incomplete_reason("request_usage_exceeds_aggregate");
+            }
+            let residual = token_usage_residual(usage, represented_usage);
+            if token_usage_present(residual) {
+                total.merge(estimate_request_cost(
+                    &aggregate_fallback_record(residual),
+                    provider,
+                    model,
+                    service_tier,
+                    period,
+                ));
+            }
+        }
+        return Some(total);
+    }
+    if !token_usage_present(usage) {
+        return None;
+    }
+    Some(estimate_request_cost(
+        &aggregate_fallback_record(usage),
+        provider,
+        model,
+        service_tier,
+        period,
+    ))
+}
+
+fn aggregate_fallback_record(usage: StepUsageMetrics) -> RequestUsageRecord {
+    let cache_write_input_tokens =
+        (usage.tokens_cache_written > 0).then_some(usage.tokens_cache_written);
+    let mut incomplete_reasons = vec!["request_boundaries_unknown".to_owned()];
+    if cache_write_input_tokens.is_none() {
+        incomplete_reasons.push("cache_write_tokens_missing".to_owned());
+    }
+    RequestUsageRecord {
+        input_tokens: usage.tokens_read,
+        output_tokens: usage.tokens_written,
+        cached_input_tokens: usage.tokens_cached,
+        cache_write_input_tokens,
+        incomplete_reasons,
+        ..RequestUsageRecord::default()
+    }
+}
+
+fn token_usage_exceeds(left: StepUsageMetrics, right: StepUsageMetrics) -> bool {
+    left.tokens_read > right.tokens_read
+        || left.tokens_written > right.tokens_written
+        || left.tokens_cached > right.tokens_cached
+        || left.tokens_cache_written > right.tokens_cache_written
+}
+
+fn token_usage_residual(
+    total: StepUsageMetrics,
+    represented: StepUsageMetrics,
+) -> StepUsageMetrics {
+    StepUsageMetrics {
+        tokens_read: total.tokens_read.saturating_sub(represented.tokens_read),
+        tokens_written: total
+            .tokens_written
+            .saturating_sub(represented.tokens_written),
+        tokens_cached: total
+            .tokens_cached
+            .saturating_sub(represented.tokens_cached),
+        tokens_cache_written: total
+            .tokens_cache_written
+            .saturating_sub(represented.tokens_cache_written),
+        ..StepUsageMetrics::default()
+    }
+}
+
+fn estimate_request_cost(
+    request: &RequestUsageRecord,
+    provider: Provider,
+    fallback_model: Option<&str>,
+    fallback_service_tier: Option<&str>,
+    period: PricingPeriod,
+) -> UsageCostResult {
+    let mut result = UsageCostResult::default();
+    for reason in &request.incomplete_reasons {
+        result.add_incomplete_reason(reason.clone());
+    }
+    let usage = request.usage();
+    let request_input = (!request
+        .incomplete_reasons
+        .iter()
+        .any(|reason| reason == "request_boundaries_unknown"))
+    .then_some(request.input_tokens);
+    let rates = request
+        .model
+        .as_deref()
+        .or(fallback_model)
+        .and_then(|model| {
+            if provider == Provider::OpenAi {
+                openai::rates_for_request(
+                    model,
+                    request.service_tier.as_deref().or(fallback_service_tier),
+                    request_input,
+                    period,
+                    &mut result,
+                )
+            } else {
+                let price = price_for_model(provider, model)?;
+                Some(if request_input.is_some() {
+                    price.rates_for_usage(usage)
+                } else {
+                    price.rates
+                })
+            }
+        });
+    let Some(rates) = rates else {
+        result.unpriced_usage = usage;
+        return result;
+    };
+    let cache_writes = request.cache_write_input_tokens.unwrap_or_else(|| {
+        result.add_incomplete_reason("cache_write_tokens_missing");
+        0
+    });
+    if cache_writes > 0 && rates.cache_write_12h_per_million != rates.cache_write_input_per_million
+    {
+        result.add_incomplete_reason("cache_write_retention_assumed_30m");
+    }
+    if request.cached_input_tokens.saturating_add(cache_writes) > request.input_tokens {
+        result.add_incomplete_reason("input_token_categories_exceed_total");
+    }
+    let ordinary_input = request
+        .input_tokens
+        .saturating_sub(request.cached_input_tokens)
+        .saturating_sub(cache_writes);
+    let cached_cost = if request.cached_input_tokens == 0 {
+        Some(0.0)
+    } else {
+        rates
+            .cached_input_per_million
+            .map(|rate| per_million_cost(request.cached_input_tokens, rate))
+    };
+    let cache_write_cost = if cache_writes == 0 {
+        Some(0.0)
+    } else {
+        rates
+            .cache_write_input_per_million
+            .map(|rate| per_million_cost(cache_writes, rate))
+    };
+    let (Some(cached_cost), Some(cache_write_cost)) = (cached_cost, cache_write_cost) else {
+        result.unpriced_usage = usage;
+        return result;
+    };
+    result.amount_usd = per_million_cost(ordinary_input, rates.input_per_million)
+        + cached_cost
+        + cache_write_cost
+        + per_million_cost(request.output_tokens, rates.output_per_million);
+    result.priced_requests = 1;
+    result
 }
 
 fn price_for_model(provider: Provider, model: &str) -> Option<ModelPrice> {
@@ -753,6 +1081,7 @@ mod tests {
             started_at: OffsetDateTime::UNIX_EPOCH,
             completed_at: Some(OffsetDateTime::UNIX_EPOCH),
             usage,
+            request_usage: Vec::new(),
         });
         StepTaskMetadata {
             id: "plan".to_owned(),
@@ -768,6 +1097,7 @@ mod tests {
             warnings: Vec::new(),
             latest_harness_invocation: invocation,
             usage,
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -785,50 +1115,83 @@ mod tests {
     }
 
     #[test]
-    fn gpt_56_preview_models_use_flat_shared_provider_rates() {
-        const CASES: &[(&str, &str, TokenRates)] = &[
-            ("gpt-5.6-sol", "sol", TokenRates::new(5.00, 0.50, 30.00)),
-            ("gpt-5.6-terra", "terra", TokenRates::new(2.50, 0.25, 15.00)),
-            ("gpt-5.6-luna", "luna", TokenRates::new(1.00, 0.10, 6.00)),
+    fn current_openai_models_use_refreshed_rates_and_opencode_prices_stay_unchanged() {
+        const CASES: &[(&str, TokenRates)] = &[
+            (
+                "gpt-6-astra",
+                TokenRates::with_cache_writes(10.00, 1.00, 12.50, 25.00, 50.00),
+            ),
+            (
+                "gpt-5.6-sol",
+                TokenRates::with_cache_writes(4.00, 0.40, 5.00, 10.00, 20.00),
+            ),
+            (
+                "gpt-5.6-terra",
+                TokenRates::with_cache_writes(2.00, 0.20, 2.50, 5.00, 12.00),
+            ),
+            (
+                "gpt-5.6-luna",
+                TokenRates::with_cache_writes(0.20, 0.02, 0.25, 0.50, 1.20),
+            ),
         ];
         let uncached_input = StepUsageMetrics {
-            tokens_read: 1_000_000,
+            tokens_read: 100_000,
             ..StepUsageMetrics::default()
         };
         let cached_input = StepUsageMetrics {
-            tokens_read: 1_000_000,
-            tokens_cached: 1_000_000,
+            tokens_read: 100_000,
+            tokens_cached: 100_000,
             ..StepUsageMetrics::default()
         };
         let output = StepUsageMetrics {
-            tokens_written: 1_000_000,
+            tokens_written: 100_000,
             ..StepUsageMetrics::default()
         };
 
-        for &(model, bare_alias, rates) in CASES {
+        for &(model, rates) in CASES {
             let dated_model = format!("{model}-2026-07-10");
-            for provider in [Provider::OpenAi, Provider::OpenCodeZen] {
-                assert_cost(
-                    estimate_usage_cost_usd(uncached_input, provider, [model]),
-                    rates.input_per_million,
-                );
-                assert_cost(
-                    estimate_usage_cost_usd(cached_input, provider, [model]),
-                    rates.cached_input_per_million.expect("cached input rate"),
-                );
-                assert_cost(
-                    estimate_usage_cost_usd(output, provider, [model]),
-                    rates.output_per_million,
-                );
-                assert_cost(
-                    estimate_usage_cost_usd(uncached_input, provider, [dated_model.as_str()]),
-                    rates.input_per_million,
-                );
-                assert_eq!(
-                    estimate_usage_cost_usd(uncached_input, provider, [bare_alias]),
-                    None
-                );
-            }
+            assert_cost(
+                estimate_usage_cost_usd(uncached_input, Provider::OpenAi, model),
+                rates.input_per_million / 10.0,
+            );
+            assert_cost(
+                estimate_usage_cost_usd(cached_input, Provider::OpenAi, model),
+                rates.cached_input_per_million.expect("cached input rate") / 10.0,
+            );
+            assert_cost(
+                estimate_usage_cost_usd(output, Provider::OpenAi, model),
+                rates.output_per_million / 10.0,
+            );
+            let cache_write = StepUsageMetrics {
+                tokens_read: 100_000,
+                tokens_cache_written: 100_000,
+                ..StepUsageMetrics::default()
+            };
+            assert_cost(
+                estimate_usage_cost_usd(cache_write, Provider::OpenAi, model),
+                rates
+                    .cache_write_input_per_million
+                    .expect("cache-write rate")
+                    / 10.0,
+            );
+            assert_cost(
+                estimate_usage_cost_usd(uncached_input, Provider::OpenAi, dated_model.as_str()),
+                rates.input_per_million / 10.0,
+            );
+        }
+        assert_eq!(
+            estimate_usage_cost_usd(uncached_input, Provider::OpenCodeZen, "gpt-6-astra"),
+            None
+        );
+        for (model, expected) in [
+            ("gpt-5.6-sol", 0.50),
+            ("gpt-5.6-terra", 0.25),
+            ("gpt-5.6-luna", 0.10),
+        ] {
+            assert_cost(
+                estimate_usage_cost_usd(uncached_input, Provider::OpenCodeZen, model),
+                expected,
+            );
         }
     }
 
@@ -951,13 +1314,14 @@ mod tests {
             started_at: OffsetDateTime::UNIX_EPOCH,
             completed_at: Some(OffsetDateTime::UNIX_EPOCH),
             usage,
+            request_usage: Vec::new(),
         });
 
         assert_cost(estimate_step_cost_usd(&step), 1.75);
     }
 
     #[test]
-    fn tiered_pricing_uses_threshold_tier_when_configured() {
+    fn aggregate_fallback_uses_short_context_rates_when_request_boundaries_are_unknown() {
         let usage = StepUsageMetrics {
             tokens_read: 273_000,
             ..StepUsageMetrics::default()
@@ -970,7 +1334,7 @@ mod tests {
             usage,
         );
 
-        assert_cost(estimate_step_cost_usd(&step), 2.73);
+        assert_cost(estimate_step_cost_usd(&step), 1.365);
     }
 
     #[test]
@@ -987,7 +1351,7 @@ mod tests {
             usage,
         );
 
-        assert_cost(estimate_step_cost_usd(&step), 30.00);
+        assert_cost(estimate_step_cost_usd(&step), 15.00);
     }
 
     #[test]
@@ -1008,7 +1372,7 @@ mod tests {
     }
 
     #[test]
-    fn requested_model_is_used_when_actual_model_is_unknown() {
+    fn observed_unknown_model_is_not_replaced_by_requested_model() {
         let usage = StepUsageMetrics {
             tokens_read: 1_000_000,
             ..StepUsageMetrics::default()
@@ -1021,7 +1385,7 @@ mod tests {
             usage,
         );
 
-        assert_cost(estimate_step_cost_usd(&step), 0.20);
+        assert_eq!(estimate_step_cost_usd(&step), None);
     }
 
     #[test]
@@ -1050,18 +1414,18 @@ mod tests {
     }
 
     #[test]
-    fn merged_openai_opencode_model_row_prices_both_providers_identically() {
+    fn gpt_54_mini_has_the_same_standard_rate_at_both_providers() {
         let usage = StepUsageMetrics {
             tokens_read: 1_000_000,
             ..StepUsageMetrics::default()
         };
 
         assert_cost(
-            estimate_usage_cost_usd(usage, Provider::OpenAi, ["gpt-5.4-mini"]),
+            estimate_usage_cost_usd(usage, Provider::OpenAi, "gpt-5.4-mini"),
             0.75,
         );
         assert_cost(
-            estimate_usage_cost_usd(usage, Provider::OpenCodeZen, ["gpt-5.4-mini"]),
+            estimate_usage_cost_usd(usage, Provider::OpenCodeZen, "gpt-5.4-mini"),
             0.75,
         );
     }
@@ -1074,11 +1438,11 @@ mod tests {
         };
 
         assert_cost(
-            estimate_usage_cost_usd(usage, Provider::Anthropic, ["claude-sonnet-4.6"]),
+            estimate_usage_cost_usd(usage, Provider::Anthropic, "claude-sonnet-4.6"),
             3.00,
         );
         assert_cost(
-            estimate_usage_cost_usd(usage, Provider::OpenCodeZen, ["claude-sonnet-4.6"]),
+            estimate_usage_cost_usd(usage, Provider::OpenCodeZen, "claude-sonnet-4.6"),
             3.00,
         );
     }
@@ -1092,13 +1456,431 @@ mod tests {
         };
 
         assert_eq!(
-            estimate_usage_cost_usd(usage, Provider::OpenAi, ["gpt-5.5-pro"]),
+            estimate_usage_cost_usd(usage, Provider::OpenAi, "gpt-5.5-pro"),
             None
         );
         assert_cost(
-            estimate_usage_cost_usd(usage, Provider::OpenCodeZen, ["gpt-5.5-pro"]),
+            estimate_usage_cost_usd(usage, Provider::OpenCodeZen, "gpt-5.5-pro"),
             30.00,
         );
+    }
+
+    fn request_usage(
+        model: &str,
+        service_tier: &str,
+        input_tokens: u64,
+        cached_input_tokens: u64,
+        cache_write_input_tokens: Option<u64>,
+        output_tokens: u64,
+    ) -> RequestUsageRecord {
+        RequestUsageRecord {
+            thread_id: Some("thread-1".to_owned()),
+            turn_id: Some("turn-1".to_owned()),
+            input_tokens,
+            output_tokens,
+            cached_input_tokens,
+            cache_write_input_tokens,
+            model: Some(model.to_owned()),
+            service_tier: Some(service_tier.to_owned()),
+            ..RequestUsageRecord::default()
+        }
+    }
+
+    fn interactive_result(records: &[RequestUsageRecord]) -> UsageCostResult {
+        let mut usage = StepUsageMetrics::default();
+        for record in records {
+            usage.saturating_add_assign(record.usage());
+        }
+        estimate_codex_interactive_cost_result(None, None, None, usage, records)
+            .expect("cost result")
+    }
+
+    #[test]
+    fn astra_prices_ordinary_cached_cache_write_and_output_tokens_once() {
+        let result = interactive_result(&[request_usage(
+            "gpt-6-astra",
+            "standard",
+            200_000,
+            40_000,
+            Some(20_000),
+            10_000,
+        )]);
+
+        assert_cost(result.amount(), 2.19);
+        assert_eq!(
+            result.incomplete_reasons,
+            ["cache_write_retention_assumed_30m"]
+        );
+    }
+
+    #[test]
+    fn current_openai_long_context_threshold_is_strictly_greater_than_272k() {
+        let at_boundary = interactive_result(&[request_usage(
+            "openai/gpt-6-astra",
+            "default",
+            272_000,
+            0,
+            Some(0),
+            0,
+        )]);
+        let over_boundary = interactive_result(&[request_usage(
+            "gpt_6_astra-2026-09-01",
+            "standard",
+            272_001,
+            0,
+            Some(0),
+            0,
+        )]);
+
+        assert_cost(at_boundary.amount(), 2.72);
+        assert_cost(over_boundary.amount(), 5.440_02);
+    }
+
+    #[test]
+    fn fast_priority_and_flex_adjust_current_openai_request_rates() {
+        for (tier, expected) in [
+            ("fast", 2.0),
+            ("priority", 2.0),
+            ("flex", 0.5),
+            ("standard", 1.0),
+        ] {
+            let result =
+                interactive_result(&[request_usage("gpt-6-astra", tier, 100_000, 0, Some(0), 0)]);
+            assert_cost(result.amount(), expected);
+        }
+    }
+
+    #[test]
+    fn separate_short_requests_do_not_trigger_long_context_pricing_when_combined() {
+        let records = [
+            request_usage("gpt-6-astra", "standard", 150_000, 0, Some(0), 0),
+            RequestUsageRecord {
+                turn_id: Some("turn-2".to_owned()),
+                ..request_usage("gpt-6-astra", "standard", 150_000, 0, Some(0), 0)
+            },
+        ];
+
+        assert_cost(interactive_result(&records).amount(), 3.0);
+    }
+
+    #[test]
+    fn missing_request_boundaries_use_labeled_short_context_fallback() {
+        let usage = StepUsageMetrics {
+            tokens_read: 300_000,
+            ..StepUsageMetrics::default()
+        };
+        let result =
+            estimate_codex_interactive_cost_result(Some("gpt-6-astra"), None, None, usage, &[])
+                .expect("fallback result");
+
+        assert_cost(result.amount(), 3.0);
+        assert!(result.is_incomplete());
+        assert_eq!(result.text().as_deref(), Some("~$3.00"));
+        assert!(
+            result
+                .incomplete_reasons
+                .contains(&"request_boundaries_unknown".to_owned())
+        );
+    }
+
+    #[test]
+    fn aggregate_fallback_prices_observed_cache_write_tokens() {
+        let usage = StepUsageMetrics {
+            tokens_read: 100_000,
+            tokens_cache_written: 20_000,
+            ..StepUsageMetrics::default()
+        };
+        let result = estimate_codex_interactive_cost_result(
+            Some("gpt-6-astra"),
+            Some("standard"),
+            None,
+            usage,
+            &[],
+        )
+        .expect("fallback result");
+
+        assert_cost(result.amount(), 1.05);
+        assert!(result.is_incomplete());
+        assert!(
+            !result
+                .incomplete_reasons
+                .contains(&"cache_write_tokens_missing".to_owned())
+        );
+    }
+
+    #[test]
+    fn request_records_do_not_hide_unrecorded_aggregate_usage() {
+        let usage = StepUsageMetrics {
+            tokens_read: 200_000,
+            ..StepUsageMetrics::default()
+        };
+        let records = [request_usage(
+            "gpt-6-astra",
+            "standard",
+            100_000,
+            0,
+            Some(0),
+            0,
+        )];
+        let result = estimate_codex_interactive_cost_result(
+            Some("gpt-6-astra"),
+            Some("standard"),
+            None,
+            usage,
+            &records,
+        )
+        .expect("mixed-history result");
+
+        assert_cost(result.amount(), 2.0);
+        assert!(result.is_incomplete());
+        assert!(
+            result
+                .incomplete_reasons
+                .contains(&"request_boundaries_unknown".to_owned())
+        );
+    }
+
+    #[test]
+    fn request_records_are_priceable_when_aggregate_usage_is_missing() {
+        let records = [request_usage(
+            "gpt-6-astra",
+            "standard",
+            100_000,
+            0,
+            Some(0),
+            0,
+        )];
+        let result = estimate_codex_interactive_cost_result(
+            None,
+            None,
+            None,
+            StepUsageMetrics::default(),
+            &records,
+        )
+        .expect("request-only result");
+
+        assert_cost(result.amount(), 1.0);
+        assert!(!result.is_incomplete());
+    }
+
+    #[test]
+    fn mixed_known_and_unknown_models_return_a_partial_total() {
+        let records = [
+            request_usage("gpt-6-astra", "standard", 100_000, 0, Some(0), 0),
+            request_usage("future-model", "future-tier", 50_000, 0, Some(0), 0),
+        ];
+        let result = interactive_result(&records);
+
+        assert_cost(result.amount(), 1.0);
+        assert!(result.is_partial());
+        assert_eq!(result.unpriced_usage.tokens_read, 50_000);
+        assert_eq!(result.text().as_deref(), Some("$1.00+"));
+    }
+
+    #[test]
+    fn observed_unknown_model_does_not_use_requested_model_price() {
+        let usage = StepUsageMetrics {
+            tokens_read: 100_000,
+            ..StepUsageMetrics::default()
+        };
+        let records = [request_usage(
+            "future-model",
+            "standard",
+            100_000,
+            0,
+            Some(0),
+            0,
+        )];
+        let result = estimate_codex_interactive_cost_result(
+            Some("gpt-6-astra"),
+            None,
+            None,
+            usage,
+            &records,
+        )
+        .expect("cost result");
+
+        assert_eq!(result.amount(), None);
+        assert_eq!(result.unpriced_usage.tokens_read, 100_000);
+    }
+
+    #[test]
+    fn workflow_and_interactive_surfaces_agree_for_equivalent_requests() {
+        let records = vec![request_usage(
+            "gpt-6-astra",
+            "fast",
+            100_000,
+            20_000,
+            Some(10_000),
+            5_000,
+        )];
+        let usage = records[0].usage();
+        let mut workflow_step = step(
+            Some(HarnessKind::Codex),
+            Some("openai"),
+            Some("gpt-6-astra"),
+            Some("gpt-6-astra"),
+            usage,
+        );
+        workflow_step.request_usage = records.clone();
+        let interactive = estimate_codex_interactive_cost_result(
+            Some("gpt-6-astra"),
+            Some("fast"),
+            Some("fast"),
+            usage,
+            &records,
+        )
+        .expect("interactive cost");
+        let workflow = estimate_step_cost_result(&workflow_step).expect("workflow cost");
+
+        assert_eq!(workflow, interactive);
+    }
+
+    #[test]
+    fn prices_exact_ids_before_applying_a_dated_family_fallback() {
+        for (model, input_price, approximate) in [
+            ("openai/gpt-4o-2024-05-13", 5.0, false),
+            ("gpt-4o-2024-08-06", 2.5, false),
+            ("gpt-4o-2024-11-20", 2.5, false),
+            ("gpt-4o-2027-03-02", 2.5, true),
+            ("gpt-5.1-codex-max", 1.25, false),
+            ("text-davinci-003", 20.0, false),
+            ("gpt-3.5-turbo-0613", 1.5, false),
+            ("gpt-4-32k-0613", 60.0, false),
+            ("o4-mini-deep-research-2025-06-26", 2.0, false),
+            ("gpt-rosalind-discovery", 5.0, false),
+            ("ft:gpt-4o-2024-08-06:org:custom:id", 3.75, false),
+            ("ada:ft-example-2022-11-11", 1.6, false),
+            ("ft:babbage-002:org:custom:id", 1.6, false),
+            ("ft:davinci-002:org:custom:id", 12.0, false),
+        ] {
+            let result =
+                interactive_result(&[request_usage(model, "standard", 100_000, 0, Some(0), 0)]);
+            assert_cost(result.amount(), input_price / 10.0);
+            assert_eq!(result.is_incomplete(), approximate, "{model}");
+        }
+        for id in [
+            "gpt-4o-2027-x",
+            "gpt-4o-2027-02-30",
+            "gpt-4o-7-preview",
+            "gpt-4o-2024-05-13-2026-05-13",
+            "future-2027-01-01",
+        ] {
+            assert!(
+                interactive_result(&[request_usage(id, "standard", 10, 0, Some(0), 0)])
+                    .amount()
+                    .is_none(),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn saved_gpt_51_usage_is_priced_by_serving_provider() {
+        let usage = StepUsageMetrics {
+            tokens_read: 1_000_000,
+            ..Default::default()
+        };
+        for (harness, provider, price) in [
+            (HarnessKind::Codex, "openai", 1.25),
+            (HarnessKind::OpenCode, "opencode", 1.07),
+        ] {
+            let step = step(Some(harness), Some(provider), Some("gpt-5.1"), None, usage);
+            assert_cost(estimate_step_cost_usd(&step), price);
+        }
+    }
+
+    #[test]
+    fn model_and_context_select_published_tier_rates() {
+        for (model, tier, input, expected) in [
+            ("gpt-6.2-astra", "standard", 272_000, 2.176),
+            ("gpt-6.2-astra", "standard", 272_001, 4.352016),
+            ("gpt-6.2-sol", "fast", 272_001, 2.176008),
+            ("gpt-5.5", "standard", 100_000, 0.5),
+            ("gpt-4o-2024-05-13", "priority", 100_000, 0.875),
+            ("gpt-5.1-codex", "fast", 100_000, 0.25),
+            ("gpt-5.5", "priority", 272_000, 3.4),
+            ("gpt-5-mini", "fast", 100_000, 0.045),
+            ("gpt-5.4-nano", "batch", 100_000, 0.01),
+        ] {
+            let result = interactive_result(&[request_usage(model, tier, input, 0, Some(0), 0)]);
+            assert_cost(result.amount(), expected);
+            assert!(!result.is_incomplete());
+        }
+        for (model, tier, input) in [
+            ("gpt-6.2-astra", "flex", 100),
+            ("gpt-5.5", "fast", 272_001),
+            ("codex-mini-latest", "ultrafast", 100),
+            ("gpt-5.5", "scale", 100),
+        ] {
+            let result = interactive_result(&[request_usage(model, tier, input, 0, Some(0), 0)]);
+            assert_eq!(result.amount(), None);
+            assert_eq!(result.unpriced_usage.tokens_read, input);
+        }
+        for tier in ["", "unknown-tier"] {
+            let result =
+                interactive_result(&[request_usage("gpt-5.5", tier, 100_000, 0, Some(0), 0)]);
+            assert_eq!(result.text().as_deref(), Some("~$0.50"));
+        }
+    }
+
+    #[test]
+    fn promotions_use_the_estimate_clock_at_midnight_pacific() {
+        use time::macros::datetime;
+        let result_at = |model, tier, now| {
+            let request = request_usage(model, tier, 100_000, 0, Some(0), 0);
+            estimate_request_cost(
+                &request,
+                Provider::OpenAi,
+                None,
+                None,
+                PricingPeriod::at(now),
+            )
+        };
+        let march = datetime!(2027-03-01 08:00 UTC);
+        for (id, promo, list) in [("gpt-6.2-astra", 2.4, 4.8), ("gpt-6.2-sol", 0.6, 1.2)] {
+            assert_cost(
+                result_at(id, "ultrafast", march - time::Duration::NANOSECOND).amount(),
+                promo,
+            );
+            let after = result_at(id, "ultrafast", march);
+            assert_cost(after.amount(), list);
+            assert!(!after.is_incomplete());
+        }
+        for (id, boundary, cost) in [
+            ("gpt-5.6", datetime!(2026-12-01 08:00 UTC), 0.4),
+            ("gpt-6.2-astra-law", datetime!(2027-01-01 08:00 UTC), 0.8),
+        ] {
+            let before = result_at(id, "standard", boundary - time::Duration::NANOSECOND);
+            let after = result_at(id, "standard", boundary);
+            assert_cost(before.amount(), cost);
+            assert_cost(after.amount(), cost);
+            assert!(!before.is_incomplete());
+            assert_eq!(after.incomplete_reasons, ["promotion_rate_unconfirmed"]);
+        }
+    }
+
+    #[test]
+    fn request_only_invocation_summary_keeps_request_boundaries() {
+        let mut step = step(
+            Some(HarnessKind::Codex),
+            Some("openai"),
+            Some("gpt-6.2-sol"),
+            None,
+            StepUsageMetrics::default(),
+        );
+        step.latest_harness_invocation
+            .as_mut()
+            .unwrap()
+            .request_usage = vec![request_usage(
+            "gpt-6.2-sol",
+            "standard",
+            300_000,
+            0,
+            Some(0),
+            0,
+        )];
+        assert_eq!(estimate_step_cost_text(&step).as_deref(), Some("$1.20"));
     }
 
     #[test]

@@ -38,7 +38,7 @@ const MODEL_DEFAULT_EFFORT_KEYS: &[&str] = &[
 ];
 const OPEN_CODE_CATALOG_ARGS: &[&str] = &["models", "--verbose"];
 const ANTIGRAVITY_CATALOG_ARGS: &[&str] = &["models"];
-pub const CODEX_FALLBACK_MODEL: &str = "gpt-5.6-sol";
+pub const CODEX_FALLBACK_MODEL: &str = "gpt-6-astra";
 pub const DEFAULT_REASONING_EFFORT: &str = "medium";
 pub const GIT_CONFLICT_REASONING_EFFORT: &str = "xhigh";
 const CLAUDE_FALLBACK_MODELS: &[FallbackHarnessModelInfo] = &[
@@ -1553,6 +1553,76 @@ mod tests {
         assert_eq!(
             catalog.models[0].efforts,
             ["low", "medium", "high", "xhigh"]
+        );
+    }
+
+    #[test]
+    fn parses_codex_0153_astra_catalog_capabilities_and_prefers_astra_default() {
+        let entry = parse_codex_debug_models(
+            r#"{
+                "models": [
+                    {
+                        "id": "gpt-6-astra",
+                        "model": "gpt-6-astra",
+                        "displayName": "GPT-6 Astra",
+                        "hidden": false,
+                        "supportedReasoningEfforts": [
+                            {"reasoningEffort": "low", "description": "Low"},
+                            {"reasoningEffort": "medium", "description": "Medium"},
+                            {"reasoningEffort": "high", "description": "High"},
+                            {"reasoningEffort": "xhigh", "description": "Extra high"},
+                            {"reasoningEffort": "max", "description": "Maximum"},
+                            {"reasoningEffort": "ultra", "description": "Ultra"}
+                        ],
+                        "defaultReasoningEffort": "high",
+                        "isDefault": false,
+                        "inputModalities": ["text", "image"],
+                        "serviceTiers": [
+                            {"id": "fast", "name": "Fast", "description": "Priority processing"}
+                        ]
+                    },
+                    {
+                        "id": "gpt-5.6-sol",
+                        "model": "gpt-5.6-sol",
+                        "hidden": false,
+                        "supportedReasoningEfforts": [
+                            {"reasoningEffort": "medium", "description": "Medium"}
+                        ],
+                        "defaultReasoningEffort": "medium",
+                        "isDefault": true,
+                        "inputModalities": ["text"]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let astra = &entry.models[0];
+
+        assert_eq!(
+            astra.efforts,
+            ["low", "medium", "high", "xhigh", "max", "ultra"]
+        );
+        assert_eq!(astra.input_modalities, ["text", "image"]);
+        assert_eq!(astra.codex_fast, CodexFastCapability::Supported);
+        let catalog = HarnessCatalog {
+            harnesses: BTreeMap::from([(HarnessKind::Codex, entry)]),
+        };
+        assert_eq!(
+            catalog
+                .default_model_for_harness(HarnessKind::Codex)
+                .as_deref(),
+            Some("gpt-6-astra")
+        );
+        assert_eq!(
+            catalog.efforts_for_model(HarnessKind::Codex, "gpt-6-astra"),
+            Some(vec![
+                "low".to_owned(),
+                "medium".to_owned(),
+                "high".to_owned(),
+                "xhigh".to_owned(),
+                "max".to_owned(),
+                "ultra".to_owned(),
+            ])
         );
     }
 

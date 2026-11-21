@@ -501,7 +501,7 @@ fn dashboard_and_archived_subtask_group_cards_sum_child_costs() {
     assert_eq!(cards[0].selection, TaskCardSelection::Recent(parent_id));
     let text = render_to_text(&mut app, 160, 32);
     assert!(
-        text.contains(&format!("{}  0s  $5.25", short_task_id(second_id))),
+        text.contains(&format!("{}  0s  ~$5.25", short_task_id(second_id))),
         "{text}"
     );
     assert!(
@@ -521,7 +521,7 @@ fn dashboard_and_archived_subtask_group_cards_sum_child_costs() {
     app.open_core_tab(MainView::ArchivedTasks);
     let archived_text = render_to_text(&mut app, 160, 32);
     assert!(
-        archived_text.contains(&format!("{}  0s  $5.25", short_task_id(second_id))),
+        archived_text.contains(&format!("{}  0s  ~$5.25", short_task_id(second_id))),
         "{archived_text}"
     );
 }
@@ -562,6 +562,7 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
                 tokens_read: 1_000_000,
                 ..StepUsageMetrics::default()
             },
+            request_usage: Vec::new(),
         },
         InteractiveSessionTurnRecord {
             index: 2,
@@ -576,6 +577,7 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
                 tokens_read: 1_000_000,
                 ..StepUsageMetrics::default()
             },
+            request_usage: Vec::new(),
         },
         InteractiveSessionTurnRecord {
             index: 3,
@@ -587,6 +589,7 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
             started_at: None,
             completed_at: None,
             usage: StepUsageMetrics::default(),
+            request_usage: Vec::new(),
         },
     ];
     let session_id = record.id;
@@ -597,7 +600,7 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
     assert!(text.contains("Multi-turn session"), "{text}");
     assert!(text.contains("1m30s"), "{text}");
     assert!(text.contains("$3.50"), "{text}");
-    assert!(text.contains("Codex →"), "{text}");
+    assert!(text.contains("Codex  →"), "{text}");
     assert!(!text.contains("turn 1 →"), "{text}");
     assert!(text.contains("turn 2"), "{text}");
     assert!(text.contains("turn 3"), "{text}");
@@ -688,6 +691,7 @@ fn dashboard_interactive_turns_truncate_to_first_ellipsis_and_latest() {
             started_at: None,
             completed_at: None,
             usage: StepUsageMetrics::default(),
+            request_usage: Vec::new(),
         })
         .collect();
     app.interactive_sessions = vec![record];
@@ -2314,6 +2318,7 @@ fn task_display_name_prefers_commit_subject_from_artifacts() {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -2334,6 +2339,7 @@ fn task_display_name_prefers_commit_subject_from_artifacts() {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -2473,6 +2479,7 @@ fn task_display_name_truncates_long_prompt_plan_and_commit_titles() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -2525,6 +2532,7 @@ fn task_display_name_truncates_long_prompt_plan_and_commit_titles() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -2674,6 +2682,7 @@ fn dashboard_card_renders_name_actions_and_step_strip() {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -2694,6 +2703,7 @@ fn dashboard_card_renders_name_actions_and_step_strip() {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -2801,6 +2811,7 @@ fn dashboard_card_capitalizes_title_separator_and_timer_labels() {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -2821,6 +2832,7 @@ fn dashboard_card_capitalizes_title_separator_and_timer_labels() {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -2900,6 +2912,7 @@ fn dashboard_card_shows_accumulated_timer_for_pending_retry_step() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 125_000,
@@ -2974,9 +2987,9 @@ fn dashboard_card_shows_aligned_agentic_cost_cells() {
     let text = buffer_to_text(&buffer);
     let plan = text_position(&buffer, "plan").unwrap();
     let tool = text_position(&buffer, "tool").unwrap();
-    let cost = text_position_in_row(&buffer, "$1.75", plan.1 + 1).unwrap();
+    let cost = text_position_in_row(&buffer, "~$1.75", plan.1 + 1).unwrap();
 
-    assert!(text.contains("+ plan  -> + tool"));
+    assert!(text.contains("+ plan   -> + tool"), "{text}");
     assert_eq!(cost.0, plan.0);
     assert_eq!(cost.1, plan.1 + 1);
     assert_eq!(buffer_row_text(&buffer, cost.1, tool.0, 4), "    ");
@@ -3026,7 +3039,7 @@ fn dashboard_git_tool_step_uses_commit_message_audit_cost() {
 
     let buffer = render_to_buffer(&mut app, 120, 28);
     let git = text_position(&buffer, "+ git").unwrap();
-    let cost = text_position_in_row(&buffer, "$1.75", git.1 + 1).unwrap();
+    let cost = text_position_in_row(&buffer, "~$1.75", git.1 + 1).unwrap();
 
     assert_eq!(cost.0, git.0 + 2);
     assert_eq!(cost.1, git.1 + 1);
@@ -3097,7 +3110,7 @@ fn dashboard_git_tool_step_sums_mixed_invocation_audit_costs() {
 
     let buffer = render_to_buffer(&mut app, 120, 28);
     let git = text_position(&buffer, "+ git").unwrap();
-    let cost = text_position_in_row(&buffer, "$5.25", git.1 + 1).unwrap();
+    let cost = text_position_in_row(&buffer, "~$5.25", git.1 + 1).unwrap();
 
     assert_eq!(cost.0, git.0 + 2);
     assert_eq!(cost.1, git.1 + 1);
@@ -3163,7 +3176,7 @@ fn dashboard_card_grows_for_timer_and_cost_without_hitbox_regression() {
     });
     let label = text_position(&buffer, "implement").unwrap();
     let timer = text_position_in_row(&buffer, "1m04s", label.1 + 1).unwrap();
-    let cost = text_position_in_row(&buffer, "$1.75", label.1 + 2).unwrap();
+    let cost = text_position_in_row(&buffer, "~$1.75", label.1 + 2).unwrap();
     let right_padding_start = card.area.x + card.area.width - 3;
 
     assert_eq!(card.area.height, 9);
@@ -3231,7 +3244,7 @@ fn dashboard_card_status_metadata_shows_aggregate_instead_of_datetime() {
 
     let text = render_to_text(&mut app, 140, 28);
 
-    assert!(text.contains(&format!("{}  1m04s  $1.75", short_task_id(task_id))));
+    assert!(text.contains(&format!("{}  1m04s  ~$1.75", short_task_id(task_id))));
     assert!(!text.contains(&datetime));
     assert!(!text.contains("ctx "));
 }
@@ -3525,7 +3538,7 @@ fn dashboard_card_aggregate_cost_marks_partial_and_no_cost_cases() {
 
     let text = render_to_text(&mut app, 160, 32);
 
-    assert!(text.contains(&format!("{}  1m04s  $1.75+", short_task_id(partial_id))));
+    assert!(text.contains(&format!("{}  1m04s  ~$1.75+", short_task_id(partial_id))));
     assert!(text.contains(&format!("{}  0s  $--", short_task_id(no_cost_id))));
 }
 
@@ -3590,7 +3603,7 @@ fn dashboard_card_aggregate_cost_and_ctx_use_harness_audit_data() {
 
     let text = render_to_text(&mut app, 150, 28);
 
-    assert!(text.contains(&format!("{}  1m04s  $1.75  ctx 2", short_task_id(task_id))));
+    assert!(text.contains(&format!("{}  1m04s  ~$1.75  ctx 2", short_task_id(task_id))));
     assert!(!text.contains("ctx 99"));
 }
 
@@ -3622,6 +3635,7 @@ fn dashboard_stopped_run_with_stale_running_step_freezes_timer_and_can_resume() 
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -4552,6 +4566,7 @@ fn dashboard_card_width_grows_to_content_cap() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -4619,6 +4634,7 @@ fn dashboard_card_title_truncates_to_inner_width_with_ellipsis() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -4722,6 +4738,7 @@ fn dashboard_card_content_keeps_right_inner_padding_blank() {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -4827,6 +4844,7 @@ fn dashboard_step_output_hitboxes_stop_before_right_inner_padding() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -5691,6 +5709,7 @@ fn task_step_executor_label_uses_graph_step_kind_over_legacy_harness_metadata() 
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -5763,6 +5782,7 @@ fn dashboard_no_output_step_click_opens_default_task_output() {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -5783,6 +5803,7 @@ fn dashboard_no_output_step_click_opens_default_task_output() {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -5853,6 +5874,7 @@ fn dashboard_truncation_step_tokens_are_not_clickable() {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -6601,6 +6623,7 @@ fn step_started_event_refreshes_tasks_and_footer_without_log_text() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -6657,6 +6680,7 @@ fn usage_only_harness_event_resets_active_task_activity() {
             crate::harness_adapters::HarnessStreamEvent::Usage {
                 step_id: "plan".to_owned(),
                 usage: StepUsageMetrics::default(),
+                request_usage: Vec::new(),
             },
         ),
     }));
@@ -6931,6 +6955,7 @@ fn active_task_refresh_reloads_metadata_while_run_remains_active() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -8311,6 +8336,7 @@ fn startup_recovery_preserves_dirty_pooled_worktree_until_cleanup_releases_lease
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -8646,6 +8672,7 @@ fn waiting_user_question_renders_dialog() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -9601,6 +9628,7 @@ fn waiting_user_question_styles_unselected_option_parts_and_wrapped_description(
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -9693,6 +9721,7 @@ fn waiting_user_question_option_description_wraps_at_word_boundaries() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -9748,6 +9777,7 @@ fn waiting_user_question_uses_second_line_for_long_descriptions() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -9809,6 +9839,7 @@ fn waiting_user_question_aligns_descriptions_to_shared_column() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -9863,6 +9894,7 @@ fn waiting_user_question_caps_description_rows_at_three() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -9916,6 +9948,7 @@ fn waiting_user_question_uses_numbered_option_markers_in_every_icon_mode() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -10077,6 +10110,7 @@ fn plan_approval_dialog_renders_markdown_and_can_be_hidden_and_reopened() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -15125,6 +15159,7 @@ fn dashboard_resume_waiting_run_reopens_hidden_user_input_without_launching() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -15987,6 +16022,7 @@ fn task_transcript_saved_codex_jsonl_is_displayed_as_terminal_text() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -16047,6 +16083,7 @@ fn task_output_hides_raw_logs_and_fileless_executions() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -16086,6 +16123,7 @@ fn task_output_entries_are_empty_without_step_executions() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -16123,6 +16161,7 @@ fn task_tab_defaults_to_merged_transcript_output() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -16232,6 +16271,7 @@ fn dashboard_enter_opens_latest_execution_transcript_for_recent_task() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -16286,6 +16326,7 @@ fn dashboard_l_shortcut_does_not_open_label_editor_for_recent_task() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -16489,6 +16530,7 @@ fn task_output_browser_lists_prompt_transcript_and_artifacts() {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -16509,6 +16551,7 @@ fn task_output_browser_lists_prompt_transcript_and_artifacts() {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: Some("hidden failure".to_owned()),
             accumulated_elapsed_ms: 0,
@@ -16635,6 +16678,7 @@ fn task_output_browser_omits_uncontained_artifact_paths() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -16736,6 +16780,7 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -16756,6 +16801,7 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -16776,6 +16822,7 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -16963,6 +17010,7 @@ fn task_output_browser_renders_conflict_resolution_execution_artifacts_once() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -18299,6 +18347,7 @@ fn task_output_browser_shows_attempt_transcript_and_hides_raw_logs() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -18598,6 +18647,7 @@ fn task_output_actions_disable_folder_without_artifacts_even_with_worktree() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -18977,7 +19027,20 @@ fn task_detail_shows_latest_harness_invocation_summary_and_audit_artifact() {
             tokens_read: 100,
             tokens_written: 25,
             tokens_cached: 10,
+            tokens_cache_written: 5,
         },
+        request_usage: vec![crate::artifacts::RequestUsageRecord {
+            thread_id: Some("thread-1".to_owned()),
+            turn_id: Some("turn-1".to_owned()),
+            input_tokens: 100,
+            output_tokens: 25,
+            cached_input_tokens: 10,
+            cache_write_input_tokens: Some(5),
+            model: Some("gpt-6-astra".to_owned()),
+            service_tier: Some("fast".to_owned()),
+            incomplete_reasons: vec!["model_unobserved".to_owned()],
+            ..crate::artifacts::RequestUsageRecord::default()
+        }],
         idle_recoveries: 0,
         idle_recovery_notes: Vec::new(),
     };
@@ -19001,6 +19064,7 @@ fn task_detail_shows_latest_harness_invocation_summary_and_audit_artifact() {
         warnings: Vec::new(),
         latest_harness_invocation: Some(StepHarnessInvocationSummary::from(&audit)),
         usage: audit.usage,
+        request_usage: audit.request_usage.clone(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -19020,7 +19084,15 @@ fn task_detail_shows_latest_harness_invocation_summary_and_audit_artifact() {
     assert!(detail.contains("effort xhigh"));
     assert!(detail.contains("thread: thread-1"));
     assert!(detail.contains("turn: turn-1"));
-    assert!(detail.contains("usage: tools 3, compactions 1, tokens r/w/c 100/25/10"));
+    assert!(detail.contains(
+        "usage: tools 3, compactions 1, tokens read/written/cached/cache-write 100/25/10/5"
+    ));
+    assert!(detail.contains("cost: ~"));
+    assert!(
+        detail.contains(
+            "cost estimate incomplete: cache_write_retention_assumed_30m, model_unobserved"
+        )
+    );
 
     let task_id = run.metadata.id;
     let mut app = test_app(root);
@@ -19050,6 +19122,7 @@ fn task_output_browser_step_folder_markers_match_explorer_icon_modes() {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -19070,6 +19143,7 @@ fn task_output_browser_step_folder_markers_match_explorer_icon_modes() {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -19133,6 +19207,7 @@ fn task_output_browser_hides_steps_without_execution_evidence() {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -19153,6 +19228,7 @@ fn task_output_browser_hides_steps_without_execution_evidence() {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -19173,6 +19249,7 @@ fn task_output_browser_hides_steps_without_execution_evidence() {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -19193,6 +19270,7 @@ fn task_output_browser_hides_steps_without_execution_evidence() {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -19256,6 +19334,7 @@ fn task_output_browser_scrolls_pretty_json_artifact_rendering() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -19325,6 +19404,7 @@ fn task_output_browser_mouse_wheel_scrolls_selected_file_preview() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -19641,6 +19721,7 @@ fn task_output_row_cache_invalidates_when_prompt_or_transcript_changes() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -19733,6 +19814,7 @@ fn task_output_browser_compact_mode_switches_between_list_and_content() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -19915,6 +19997,7 @@ fn active_task_output_keeps_live_transcript_selected_when_prompt_exists() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -20132,6 +20215,7 @@ fn active_task_output_mouse_selection_uses_rendered_default_tree() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -22709,6 +22793,7 @@ fn saved_task_transcript_opens_the_execution_transcript_file() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -22755,6 +22840,7 @@ fn saved_task_transcript_replay_tails_oversized_transcript() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -24344,7 +24430,7 @@ fn rejected_codex_refresh_preserves_all_limit_consumers_and_cache() {
     );
     let old_cached_estimates = old_snapshot
         .as_ref()
-        .map(|snapshot| snapshot.valid_estimates(now))
+        .map(|snapshot| snapshot.valid_estimates(&app.recent_tasks, &app.interactive_sessions, now))
         .unwrap_or_default();
     let old_scheduler_input = merged_limit_dollar_estimates(
         &app.recent_tasks,
@@ -24366,7 +24452,7 @@ fn rejected_codex_refresh_preserves_all_limit_consumers_and_cache() {
     let cached_estimates = app
         .usage_limit_estimate_snapshot
         .as_ref()
-        .map(|snapshot| snapshot.valid_estimates(now))
+        .map(|snapshot| snapshot.valid_estimates(&app.recent_tasks, &app.interactive_sessions, now))
         .unwrap_or_default();
     let scheduler_input = merged_limit_dollar_estimates(
         &app.recent_tasks,
@@ -24461,7 +24547,11 @@ fn accepted_codex_refresh_reset_updates_all_limit_consumers_and_cache() {
         .usage_limit_estimate_snapshot
         .as_ref()
         .expect("accepted snapshot persisted")
-        .valid_estimates(OffsetDateTime::now_utc());
+        .valid_estimates(
+            &app.recent_tasks,
+            &app.interactive_sessions,
+            OffsetDateTime::now_utc(),
+        );
     let scheduler_input = merged_limit_dollar_estimates(
         &app.recent_tasks,
         &app.interactive_sessions,
@@ -34475,6 +34565,7 @@ fn command_palette_displays_truncated_task_titles_but_matches_full_titles() {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -42807,13 +42898,13 @@ fn workflow_composer_renders_mermaid_preview_with_compact_labels() {
     assert!(layout.layout.source.contains("flowchart LR"));
     assert!(layout.layout.source.contains("S0[\""));
     assert!(layout.layout.source.contains("PLAN"));
-    assert!(layout.layout.source.contains("Codex / gpt-5.6-sol / xhigh"));
+    assert!(layout.layout.source.contains("Codex / gpt-6-astra / xhigh"));
     assert!(layout.layout.source.contains("S2[\""));
     assert!(layout.layout.source.contains("CHECKS"));
     assert!(layout.layout.source.contains("run checks"));
     assert!(layout.layout.source.contains("S4[\""));
     assert!(layout.layout.source.contains("GIT"));
-    assert_eq!(git_node.detail, "Codex / gpt-5.6-sol / medium");
+    assert_eq!(git_node.detail, "Codex / gpt-6-astra / medium");
     assert_eq!(
         git_node
             .detail_segments
@@ -42899,8 +42990,8 @@ fn workflow_composer_preview_uses_tight_labels_when_full_does_not_fit() {
     assert_eq!(app.composer.workflow_preview_scroll_x, 0);
 
     let strip_text = composer_workflow_preview_strip_text(&app, &text);
-    assert!(strip_text.contains("Codex/gpt-5.6-sol/xhigh"));
-    assert!(!strip_text.contains("Codex / gpt-5.6-sol / xhigh"));
+    assert!(strip_text.contains("Codex/gpt-6-astra/xhigh"));
+    assert!(!strip_text.contains("Codex / gpt-6-astra / xhigh"));
     for step_title in ["PLAN", "IMPLEMENT", "CHECKS", "REVIEW", "GIT"] {
         assert!(strip_text.contains(step_title), "missing {step_title}");
     }
@@ -42920,7 +43011,7 @@ fn workflow_composer_preview_uses_tight_labels_when_full_does_not_fit() {
     ));
     let menu = render_to_text(&mut app, terminal_width, 30);
     assert!(!menu.contains("Harness: Codex"));
-    assert!(!menu.contains("Model: gpt-5.6-sol"));
+    assert!(!menu.contains("Model: gpt-6-astra"));
     assert!(!menu.contains("Effort: xhigh"));
     assert!(menu.contains("Skill:"));
 }
@@ -42955,9 +43046,9 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
     assert_eq!(app.composer.workflow_preview_scroll_x, 0);
 
     let strip_text = composer_workflow_preview_strip_text(&app, &text);
-    assert!(strip_text.contains("gpt-5.6-sol/xhigh"));
-    assert!(!strip_text.contains("Codex/gpt-5.6-sol/xhigh"));
-    assert!(!strip_text.contains("Codex / gpt-5.6-sol / xhigh"));
+    assert!(strip_text.contains("gpt-6-astra/xhigh"));
+    assert!(!strip_text.contains("Codex/gpt-6-astra/xhigh"));
+    assert!(!strip_text.contains("Codex / gpt-6-astra / xhigh"));
     assert!(
         !app.layout
             .composer_workflow_field_hits
@@ -42973,7 +43064,7 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
     ));
     let text = render_to_text(&mut app, terminal_width, 30);
     assert!(text.contains("Harness: Codex"));
-    assert!(!text.contains("Model: gpt-5.6-sol"));
+    assert!(!text.contains("Model: gpt-6-astra"));
     assert!(!text.contains("Effort: xhigh"));
     assert!(text.contains("Approval: Ask the User"));
     assert!(text.contains("Skill:"));
@@ -42984,7 +43075,7 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
     });
     let wide = render_to_text(&mut app, 260, 30);
     assert!(!wide.contains("Harness: Codex"));
-    assert!(!wide.contains("Model: gpt-5.6-sol"));
+    assert!(!wide.contains("Model: gpt-6-astra"));
     assert!(!wide.contains("Effort: xhigh"));
     assert!(wide.contains("Skill:"));
     assert!(matches!(
@@ -43000,7 +43091,7 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
 
     let narrow = render_to_text(&mut app, terminal_width, 30);
     assert!(narrow.contains("Harness: Codex"));
-    assert!(!narrow.contains("Model: gpt-5.6-sol"));
+    assert!(!narrow.contains("Model: gpt-6-astra"));
     assert!(!narrow.contains("Effort: xhigh"));
     popover_hit(&app, |kind| {
         matches!(kind, PopoverHitKind::ComposerWorkflowTitleMenuEntry(1))
@@ -43043,7 +43134,7 @@ fn workflow_composer_title_menu_treats_partial_field_hits_as_visible() {
         app.composer_workflow_title_menu_entries_for_step_id("plan")
     );
     assert!(entries.contains("Harness: Codex"), "{entries}");
-    assert!(!entries.contains("Model: gpt-5.6-sol"), "{entries}");
+    assert!(!entries.contains("Model: gpt-6-astra"), "{entries}");
     assert!(entries.contains("Effort: xhigh"), "{entries}");
     assert!(entries.contains("Skill:"), "{entries}");
 }
@@ -43533,7 +43624,7 @@ fn workflow_composer_checkbox_markers_follow_icon_mode_and_align_left() {
         );
         assert_eq!(
             buffer_row_text(&buffer, model.area.y, model.area.x, model.area.width),
-            "gpt-5.6-sol"
+            "gpt-6-astra"
         );
         assert_eq!(
             buffer_row_text(&buffer, effort.area.y, effort.area.x, effort.area.width),
@@ -43555,7 +43646,7 @@ fn workflow_composer_checkbox_markers_follow_icon_mode_and_align_left() {
                 git_model.area.x,
                 git_model.area.width
             ),
-            "gpt-5.6-sol"
+            "gpt-6-astra"
         );
         assert_eq!(
             buffer_row_text(
@@ -43895,10 +43986,10 @@ fn workflow_composer_step_fields_open_popovers_and_skip_persists() {
             ref step_id,
             ref value,
             selected_entry: Some(0),
-        }) if step_id == "plan" && value == "gpt-5.6-sol"
+        }) if step_id == "plan" && value == "gpt-6-astra"
     ));
     let picker = render_to_text(&mut app, 260, 24);
-    assert!(picker.contains("gpt-5.6-sol"));
+    assert!(picker.contains("gpt-6-astra"));
 
     render_to_text(&mut app, 260, 24);
     let effort = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Effort);
@@ -43945,7 +44036,7 @@ fn workflow_composer_step_fields_open_popovers_and_skip_persists() {
             ref step_id,
             ref value,
             selected_entry: Some(0),
-        }) if step_id == "git" && value == "gpt-5.6-sol"
+        }) if step_id == "git" && value == "gpt-6-astra"
     ));
 
     app.composer.popover = None;
@@ -44263,7 +44354,7 @@ fn workflow_composer_step_title_menu_hides_visible_profile_fields_and_keeps_othe
     assert!(!text.contains("Reset automation"));
     assert!(!text.contains("Strategy:"));
     assert!(!text.contains("Harness: Codex"));
-    assert!(!text.contains("Model: gpt-5.6-sol"));
+    assert!(!text.contains("Model: gpt-6-astra"));
     assert!(!text.contains("Effort: xhigh"));
     assert!(text.contains("Approval: Ask the User"));
     assert!(text.contains("Skill:"));
@@ -44693,7 +44784,7 @@ fn workflow_composer_git_title_menu_toggles_delivery_options() {
     let entries = app.composer_workflow_title_menu_entries_for_step_id("git");
     let entries = format!("{entries:?}");
     assert!(entries.contains("Harness: Codex"), "{entries}");
-    assert!(entries.contains("Model: gpt-5.6-sol"), "{entries}");
+    assert!(entries.contains("Model: gpt-6-astra"), "{entries}");
     assert!(entries.contains("Effort: medium"), "{entries}");
     assert!(entries.contains("Approval: Ask the User"), "{entries}");
     assert!(entries.contains("Commit to: current branch"), "{entries}");
@@ -45026,7 +45117,7 @@ fn interactive_composer_header_keeps_model_and_effort() {
     let lines = text.lines().collect::<Vec<_>>();
     let header_line = lines[composer.y as usize];
 
-    assert!(header_line.contains("Interactive: Codex / Default / gpt-5.6-sol / high"));
+    assert!(header_line.contains("Interactive: Codex / Default / gpt-6-astra / high"));
     assert!(!header_line.contains("[Interactive]"));
     assert!(!header_line.contains("Model:"));
     assert!(!header_line.contains("Effort:"));
@@ -45097,14 +45188,14 @@ fn interactive_composer_default_chips_fall_back_to_default_text() {
     let lines = text.lines().collect::<Vec<_>>();
     let header_line = lines[composer.y as usize];
 
-    assert!(header_line.contains("Interactive: Codex / Default / gpt-5.6-sol / high"));
+    assert!(header_line.contains("Interactive: Codex / Default / gpt-6-astra / high"));
     assert_eq!(
         app.composer.active_target_config().harness_options(),
         HarnessOptions::default()
     );
     let options =
         app.interactive_harness_options(InteractiveHarness::Codex, InteractivePreset::Default);
-    assert_eq!(options.model.as_deref(), Some("gpt-5.6-sol"));
+    assert_eq!(options.model.as_deref(), Some("gpt-6-astra"));
     assert_eq!(options.effort.as_deref(), Some("high"));
 }
 
@@ -45118,7 +45209,7 @@ fn interactive_composer_codex_presets_use_role_default_efforts() {
     let plan_text = render_to_text(&mut app, 120, 20);
     let composer = app.layout.composer.unwrap();
     let plan_header = plan_text.lines().nth(composer.y as usize).unwrap();
-    assert!(plan_header.contains("Interactive: Codex / Plan / gpt-5.6-sol / xhigh"));
+    assert!(plan_header.contains("Interactive: Codex / Plan / gpt-6-astra / xhigh"));
     let plan_options =
         app.interactive_harness_options(InteractiveHarness::Codex, InteractivePreset::Plan);
     assert_eq!(plan_options.effort.as_deref(), Some("xhigh"));
@@ -45127,7 +45218,7 @@ fn interactive_composer_codex_presets_use_role_default_efforts() {
     let review_text = render_to_text(&mut app, 120, 20);
     let composer = app.layout.composer.unwrap();
     let review_header = review_text.lines().nth(composer.y as usize).unwrap();
-    assert!(review_header.contains("Interactive: Codex / Review / gpt-5.6-sol / xhigh"));
+    assert!(review_header.contains("Interactive: Codex / Review / gpt-6-astra / xhigh"));
     let review_options =
         app.interactive_harness_options(InteractiveHarness::Codex, InteractivePreset::Review);
     assert_eq!(review_options.effort.as_deref(), Some("xhigh"));
@@ -45882,6 +45973,7 @@ fn seed_plan_approval_run(root: &Utf8Path, plan: &str) -> TaskMetadata {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -46114,7 +46206,7 @@ async fn generated_commit_prefill_uses_stage_all_for_unstaged_and_untracked_scop
     assert_eq!(args, vec!["commit", "--stage-all", "-m", "Update files"]);
     let request = fake.requests().pop().unwrap();
     assert!(request.timeout.is_zero());
-    assert_eq!(request.options.model.as_deref(), Some("gpt-5.6-sol"));
+    assert_eq!(request.options.model.as_deref(), Some("gpt-6-astra"));
     assert_eq!(request.options.effort.as_deref(), Some("medium"));
     assert!(
         request
@@ -51286,6 +51378,7 @@ fn stale_codex_turn_events_do_not_mutate_restarted_session() {
             turn_index: 1,
             requested_model: None,
             usage: StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             completed_at: OffsetDateTime::now_utc(),
         },
         None,
@@ -51447,6 +51540,7 @@ fn codex_session_terminal_event_atomically_updates_only_active_turn_record() {
                 tokens_read: 9_999,
                 ..StepUsageMetrics::default()
             },
+            request_usage: Vec::new(),
             completed_at: OffsetDateTime::now_utc(),
         },
         None,
@@ -51479,6 +51573,7 @@ fn codex_session_terminal_event_atomically_updates_only_active_turn_record() {
                 tokens_written: 200,
                 ..StepUsageMetrics::default()
             },
+            request_usage: Vec::new(),
             completed_at,
         },
         None,
@@ -51539,6 +51634,7 @@ fn codex_terminal_metadata_save_failure_blocks_queued_turn_and_preserves_recover
             Some("gpt-5.3-codex".to_owned()),
             completed_at,
             usage,
+            Vec::new(),
         ),
     )
     .unwrap();
@@ -51558,6 +51654,7 @@ fn codex_terminal_metadata_save_failure_blocks_queued_turn_and_preserves_recover
             turn_index,
             requested_model: Some("gpt-5.3-codex".to_owned()),
             usage,
+            request_usage: Vec::new(),
             completed_at,
         },
         Some(&app_tx),
@@ -55159,6 +55256,7 @@ fn workspace_restore_expanded_task_tab_with_large_transcript_keeps_input_respons
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -56600,6 +56698,7 @@ fn write_task(root: &Utf8Path, workflow_id: &str, updated_at: OffsetDateTime) {
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -56636,6 +56735,7 @@ fn write_task_with_status(
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -56692,6 +56792,7 @@ fn write_completed_markdown_result_task(
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -56739,6 +56840,7 @@ fn write_completed_feature_suggestions_task(
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -56811,6 +56913,7 @@ fn write_completed_audit_codebase_modules_task(
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -56868,6 +56971,7 @@ fn write_completed_audit_codebase_prompt_task(
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -56961,6 +57065,7 @@ fn write_completed_audit_codebase_summary_task_with_action_and_min_severity(
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -57062,6 +57167,7 @@ fn write_step_error_task(
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: error.map(str::to_owned),
             accumulated_elapsed_ms: 0,
@@ -57161,6 +57267,7 @@ fn single_artifact_recent_task(
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -57279,6 +57386,7 @@ fn single_step_transcript_recent_task(
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -57325,6 +57433,7 @@ fn active_transcript_recent_task(
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -57549,6 +57658,7 @@ fn waiting_question_task_with_id(
                 warnings: Vec::new(),
                 latest_harness_invocation: None,
                 usage: crate::artifacts::StepUsageMetrics::default(),
+                request_usage: Vec::new(),
                 retry_state: Default::default(),
                 error: None,
                 accumulated_elapsed_ms: 0,
@@ -57574,6 +57684,7 @@ fn waiting_question_task_with_id(
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -57790,6 +57901,7 @@ fn dashboard_recent_task(root: &Utf8Path, workflow_id: &str, status: TaskStatus)
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -57935,6 +58047,7 @@ fn dashboard_priced_step(
         started_at: OffsetDateTime::UNIX_EPOCH,
         completed_at: Some(OffsetDateTime::UNIX_EPOCH),
         usage,
+        request_usage: Vec::new(),
     });
     StepTaskMetadata {
         id: id.to_owned(),
@@ -57950,6 +58063,7 @@ fn dashboard_priced_step(
         warnings: Vec::new(),
         latest_harness_invocation: invocation,
         usage,
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -58057,6 +58171,7 @@ fn dashboard_harness_invocation_audit(
             ..HarnessInvocationActual::default()
         }),
         usage,
+        request_usage: Vec::new(),
         idle_recoveries: 0,
         idle_recovery_notes: Vec::new(),
     }
@@ -58363,6 +58478,7 @@ fn reworkable_checks_blocked_task(root: &Utf8Path) -> RecentTask {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -58383,6 +58499,7 @@ fn reworkable_checks_blocked_task(root: &Utf8Path) -> RecentTask {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: Some("workflow checks failed".to_owned()),
             accumulated_elapsed_ms: 0,
@@ -58494,6 +58611,7 @@ fn reworkable_review_blocked_task(root: &Utf8Path) -> RecentTask {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -58514,6 +58632,7 @@ fn reworkable_review_blocked_task(root: &Utf8Path) -> RecentTask {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: Some("review blocked the workflow".to_owned()),
             accumulated_elapsed_ms: 0,
@@ -58735,6 +58854,7 @@ fn reworkable_git_conflict_blocked_task(root: &Utf8Path) -> RecentTask {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -58755,6 +58875,7 @@ fn reworkable_git_conflict_blocked_task(root: &Utf8Path) -> RecentTask {
             warnings: Vec::new(),
             latest_harness_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: Some("conflict-resolution harness reported unresolved conflicts".to_owned()),
             accumulated_elapsed_ms: 0,
@@ -58869,6 +58990,7 @@ fn write_task_with_id(root: &Utf8Path, task_id: uuid::Uuid, workflow_id: &str, s
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,
@@ -58904,6 +59026,7 @@ fn write_running_step_task(root: &Utf8Path, task_id: uuid::Uuid, workflow_id: &s
         warnings: Vec::new(),
         latest_harness_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         retry_state: Default::default(),
         error: None,
         accumulated_elapsed_ms: 0,

@@ -122,6 +122,7 @@ fn run_fake_codex_app_server() -> Result<()> {
     let mut lines = stdin.lock().lines();
     let mut stdout = std::io::stdout();
     let mut turn_start_count = 0_u32;
+    let mut current_service_tier = "default".to_owned();
     while let Some(line) = lines.next() {
         let line = line.context("reading fake codex app-server stdin")?;
         let Ok(request) = serde_json::from_str::<Value>(&line) else {
@@ -189,15 +190,17 @@ fn run_fake_codex_app_server() -> Result<()> {
                     id,
                     json!({
                         "data": [{
-                            "id": "gpt-probe",
-                            "model": "gpt-probe",
-                            "displayName": "GPT Probe",
+                            "id": "gpt-6-astra",
+                            "model": "gpt-6-astra",
+                            "displayName": "GPT-6 Astra",
                             "hidden": false,
                             "supportedReasoningEfforts": [
                                 { "reasoningEffort": "low", "description": "low" },
                                 { "reasoningEffort": "medium", "description": "medium" },
                                 { "reasoningEffort": "high", "description": "high" },
-                                { "reasoningEffort": "xhigh", "description": "xhigh" }
+                                { "reasoningEffort": "xhigh", "description": "xhigh" },
+                                { "reasoningEffort": "max", "description": "max" },
+                                { "reasoningEffort": "ultra", "description": "ultra" }
                             ],
                             "defaultReasoningEffort": "medium",
                             "isDefault": true,
@@ -213,7 +216,7 @@ fn run_fake_codex_app_server() -> Result<()> {
                 )?;
             }
             "thread/start" | "thread/resume" => {
-                let service_tier = request
+                current_service_tier = request
                     .get("params")
                     .and_then(|params| params.get("serviceTier"))
                     .and_then(Value::as_str)
@@ -224,7 +227,8 @@ fn run_fake_codex_app_server() -> Result<()> {
                             tier
                         }
                     })
-                    .unwrap_or("default");
+                    .unwrap_or("default")
+                    .to_owned();
                 write_codex_app_response(
                     &mut stdout,
                     id,
@@ -237,7 +241,7 @@ fn run_fake_codex_app_server() -> Result<()> {
                             "status": { "type": "idle" },
                             "turns": []
                         },
-                        "serviceTier": service_tier
+                        "serviceTier": current_service_tier
                     }),
                 )?;
             }
@@ -260,7 +264,14 @@ fn run_fake_codex_app_server() -> Result<()> {
                         }
                     }),
                 )?;
-                write_fake_codex_turn(&mut stdout, &request, &mut lines, &turn_id)?;
+                write_fake_codex_turn(
+                    &mut stdout,
+                    &request,
+                    &mut lines,
+                    &turn_id,
+                    turn_start_count,
+                    &current_service_tier,
+                )?;
             }
             "initialized" => {}
             _ => {
@@ -327,6 +338,8 @@ fn write_fake_codex_turn(
     request: &Value,
     lines: &mut std::io::Lines<std::io::StdinLock<'_>>,
     turn_id: &str,
+    turn_start_count: u32,
+    service_tier: &str,
 ) -> Result<()> {
     let params = request.get("params").unwrap_or(&Value::Null);
     let prompt = codex_app_turn_prompt(params);
@@ -393,9 +406,18 @@ fn write_fake_codex_turn(
                 "turnId": turn_id,
                 "tokenUsage": {
                     "total": {
+                        "inputTokens": u64::from(turn_start_count) * 4_000,
+                        "cachedInputTokens": u64::from(turn_start_count) * 1_000,
+                        "cacheWriteInputTokens": 0,
+                        "outputTokens": u64::from(turn_start_count) * 500
+                    },
+                    "last": {
                         "inputTokens": 4_000,
                         "cachedInputTokens": 1_000,
-                        "outputTokens": 500
+                        "cacheWriteInputTokens": 0,
+                        "outputTokens": 500,
+                        "model": "gpt-6-astra",
+                        "serviceTier": service_tier
                     }
                 }
             }

@@ -799,7 +799,9 @@ impl TuiApp {
         let cached_estimates = self
             .usage_limit_estimate_snapshot
             .as_ref()
-            .map(|snapshot| snapshot.valid_estimates(now))
+            .map(|snapshot| {
+                snapshot.valid_estimates(&self.recent_tasks, &self.interactive_sessions, now)
+            })
             .unwrap_or_default();
         let limit_estimates = merged_limit_dollar_estimates(
             &self.recent_tasks,

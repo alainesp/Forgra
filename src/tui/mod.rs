@@ -40,8 +40,8 @@ mod deps {
     pub(super) use uuid::Uuid;
 
     pub(super) use crate::artifacts::{
-        ArtifactStore, StepUsageMetrics, TaskDeliveryBranchMode, TaskDeliveryOptions, TaskKind,
-        TaskMetadata, TaskStatus, current_utf8_dir, forgra_root,
+        ArtifactStore, RequestUsageRecord, StepUsageMetrics, TaskDeliveryBranchMode,
+        TaskDeliveryOptions, TaskKind, TaskMetadata, TaskStatus, current_utf8_dir, forgra_root,
         read_execution_task_metadata_or_quarantine, read_json, task_metadata_path, task_root,
         tasks_root, utf8_path_buf, write_json,
     };

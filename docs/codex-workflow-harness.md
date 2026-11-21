@@ -58,6 +58,7 @@ After observation, encode the smallest deterministic protocol fixture and focuse
 - Supported approvals include current command-execution, file-change, and permission requests. App-server launches request on-demand user-reviewed approvals; Forgra answers according to the resolved profile policy. Unsupported request methods receive the normal JSON-RPC unsupported-method response.
 - `ask_user` surfaces approval. `auto` approves direct read-only inspection, `cargo fmt --check`, and request-scoped writes that stay inside the workspace without sensitive paths or existing symlink ancestors. Build/test/package scripts, network, broad/session grants, full access, or ambiguous writes ask; escaping, dangerous, or sensitive requests are rejected. `full_access` approves supported requests.
 - Context compaction is counted only from exact completion signals: `thread/compacted`, completed `contextCompaction` items, and completed `context_compaction` raw response items. Deduplicate by thread plus turn and emit one semantic `Context compacted` notice.
+- Token usage is read from `thread/tokenUsage/updated`. Forgra records `tokenUsage.last` as one request, uses the thread cumulative total as a duplicate/gap/reset watermark, and keeps that watermark across interactive follow-ups and terminal recovery. Each record carries its thread, turn, token categories, observed model and service tier, cumulative watermark, and completeness reasons. Live snapshots are persisted before terminal success, so waiting, interruption, retry, and failure retain usage already received.
 - Project environment resolution happens before worker launch. Resolution failure warns and continues without injection. A resolved environment fingerprint is part of the pool key, so incompatible environments cannot share a worker.
 - Pooling is an implementation detail. Reuse must preserve request handling, approval decisions, semantic/raw transcripts, account/model/rate-limit operations, fatal-error eviction, and shutdown. Checkout access serializes use of one worker.
 - Every app-server is attached to the kill-on-close process-tree container at spawn. Explicit worker shutdown terminates the entire descendant tree, waits for process exit and stderr closure, and reports failure if app-server shutdown does not complete within five seconds. The worker wrapper allows five additional seconds only for the app-server shutdown result to reach the caller. Bounded command timeout and cancellation likewise wait for termination before a retry can begin, so validation descendants cannot retain executable or artifact locks.
@@ -73,9 +74,13 @@ Fresh Codex threads omit `serviceTier` for Codex default. Existing interactive t
 
 Model discovery treats modern `serviceTiers` and deprecated `additionalSpeedTiers` as capability evidence. Metadata containing Fast marks it supported; explicit tier metadata without Fast marks it unsupported; absent metadata remains unknown and launchable. The UI disables Fast only for known-unsupported models. A user-driven model or harness edit resets an incompatible Fast selection, while catalog refresh and launch never rewrite stale or hand-authored configuration.
 
+`gpt-6-astra` is the shared Codex fallback and the preferred default when it appears in a populated catalog. A populated catalog that excludes Astra keeps its advertised/default selection behavior, and explicit saved models are preserved. Role effort defaults remain `xhigh` for Ask, Plan, Review, and conflict resolution; `high` for Implement; and `medium` for Git. Reasoning, image, and Fast controls come from discovered capabilities, including Astra's advertised `max` and `ultra` efforts. Offline capabilities stay conservative.
+
 Profiles also select ask/auto/full-access approval behavior. Regardless of that selection, the app-server request uses `approvalPolicy: on-request` and `approvalsReviewer: user`; Forgra's approval module decides each server request.
 
 TUI and CLI resume/retry must restore step harness, model, effort, Codex service tier, Codex sandbox, automation, skill, check-command, bypass, role-profile, serial, dependency, label, and tracker-source options. The stored graph remains the source shape, so verify effective behavior from invocation and step metadata rather than expecting runtime overrides to rewrite the graph snapshot. Invocation audits and summaries store both the requested and app-server-effective service tier. Unrecognized reported strings are preserved; missing telemetry is shown as unknown and never changes an otherwise successful turn.
+
+Invocation audits, step summaries, interactive turns, and terminal recovery records store optional per-request usage alongside aggregate counters. These fields are additive and default when older JSON is loaded; historical files are neither rewritten nor reconstructed from logs.
 
 Answering a harness question persists the answer beside the owning execution and freezes that execution's prompt, logs, transcript, audit, question, and any partial output as prior evidence. The reset step continues in a later execution whose prompt includes a `User answers to harness questions` section.
 
@@ -88,6 +93,7 @@ The probe fake models the observed app-server boundary, including:
 - schema-matching JSON for structured steps and Markdown text completion;
 - implementation-only fixture mutation;
 - captured argv, thread/turn parameters, collaboration mode, sandbox, approval policy, model, effort, service tier, and prompt excerpts; and
+- cumulative and per-request token-usage notifications across multiple turns, including cache-write telemetry; and
 - response-shape validation for command, file-change, permission, and question answers.
 
 Run broad validation with:

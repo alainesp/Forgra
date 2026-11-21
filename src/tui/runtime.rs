@@ -1282,6 +1282,7 @@ mod redraw_scheduler_tests {
                 TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Usage {
                     step_id: "plan".to_owned(),
                     usage: StepUsageMetrics::default(),
+                    request_usage: Vec::new(),
                 }),
             ],
         });

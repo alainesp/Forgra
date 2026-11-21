@@ -683,6 +683,7 @@ pub(super) fn finish_headless_response(
             user_question: None,
             actual_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
         });
     }
     match request.output_format {
@@ -1586,6 +1587,7 @@ pub(super) async fn run_harness_command_with_builder(
                     user_question: None,
                     actual_invocation: None,
                     usage: crate::artifacts::StepUsageMetrics::default(),
+                    request_usage: Vec::new(),
                 });
             }
             ProcessAttemptOutcome::Idle {

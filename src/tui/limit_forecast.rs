@@ -155,6 +155,14 @@ impl LimitWindowKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct LimitWindowObservation {
+    pub(super) kind: LimitWindowKind,
+    pub(super) used_percent: f64,
+    pub(super) resets_at_epoch_secs: Option<i64>,
+    pub(super) observed_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct LimitWindowDollarEstimate {
     pub(super) kind: LimitWindowKind,
     pub(super) full_limit_usd: f64,
@@ -227,10 +235,13 @@ pub(super) fn estimate_limit_dollars(
                         tasks,
                         interactive_sessions,
                         harness,
-                        kind,
-                        window.used_percent,
-                        window.resets_at_epoch_secs,
-                        now,
+                        LimitWindowObservation {
+                            kind,
+                            used_percent: window.used_percent,
+                            resets_at_epoch_secs: window.resets_at_epoch_secs,
+                            observed_at: now,
+                        },
+                        PricingPeriod::at(now),
                     )
                 })
                 .collect::<Vec<_>>();
@@ -378,27 +389,32 @@ fn cached_usage_snapshot_provenance(estimated_at: OffsetDateTime) -> String {
     )
 }
 
-fn limit_window_dollar_estimate(
+pub(super) fn limit_window_dollar_estimate(
     tasks: &[RecentTask],
     interactive_sessions: &[InteractiveSessionRecord],
     harness: HarnessKind,
-    kind: LimitWindowKind,
-    used_percent: f64,
-    resets_at_epoch_secs: Option<i64>,
-    now: OffsetDateTime,
+    observation: LimitWindowObservation,
+    period: PricingPeriod,
 ) -> Option<LimitWindowDollarEstimate> {
+    let LimitWindowObservation {
+        kind,
+        used_percent,
+        resets_at_epoch_secs,
+        observed_at,
+    } = observation;
     if !used_percent.is_finite() || used_percent <= 0.0 {
         return None;
     }
     let used_fraction = used_percent / 100.0;
     let (window_start, window_end) =
-        limit_window_bounds(now, resets_at_epoch_secs, kind.duration());
+        limit_window_bounds(observed_at, resets_at_epoch_secs, kind.duration());
     let known_cost_usd = known_cost_in_limit_window(
         tasks,
         interactive_sessions,
         harness,
         window_start,
         window_end,
+        period,
     );
     if !known_cost_usd.is_finite() || known_cost_usd <= 0.0 {
         return None;
@@ -414,7 +430,7 @@ fn limit_window_dollar_estimate(
         remaining_usd,
         used_percent,
         resets_at_epoch_secs,
-        estimated_at: now,
+        estimated_at: observed_at,
         cached_estimated_at: None,
     })
 }
@@ -441,6 +457,7 @@ fn known_cost_in_limit_window(
     harness: HarnessKind,
     window_start: OffsetDateTime,
     window_end: OffsetDateTime,
+    period: PricingPeriod,
 ) -> f64 {
     let workflow_cost = tasks
         .iter()
@@ -448,7 +465,7 @@ fn known_cost_in_limit_window(
             run.metadata.steps.iter().filter_map(move |step| {
                 let timestamp = step_cost_timestamp(&run.metadata, step);
                 (timestamp >= window_start && timestamp <= window_end)
-                    .then(|| estimate_step_cost_usd_for_harness(step, harness))
+                    .then(|| estimate_step_cost_usd_for_harness(step, harness, period))
                     .flatten()
             })
         })
@@ -459,6 +476,7 @@ fn known_cost_in_limit_window(
             harness,
             window_start,
             window_end,
+            period,
         )
 }
 
@@ -467,6 +485,7 @@ fn known_interactive_cost_in_limit_window(
     harness: HarnessKind,
     window_start: OffsetDateTime,
     window_end: OffsetDateTime,
+    period: PricingPeriod,
 ) -> f64 {
     if harness.real_kind() != HarnessKind::Codex {
         return 0.0;
@@ -483,10 +502,15 @@ fn known_interactive_cost_in_limit_window(
                 if timestamp < window_start || timestamp > window_end {
                     return None;
                 }
-                estimate_codex_requested_model_usage_cost_usd(
+                estimate_codex_interactive_cost_at(
                     turn.requested_model.as_deref(),
+                    turn.requested_service_tier.as_deref(),
+                    turn.effective_service_tier.as_deref(),
                     turn.usage,
+                    &turn.request_usage,
+                    period,
                 )
+                .and_then(|result| result.amount())
             })
         })
         .sum()
@@ -553,7 +577,7 @@ fn estimate_remaining_task_cost_bands(
     if unfinished.is_empty() {
         return Vec::new();
     }
-    let current_spend = known_run_spend_by_harness(metadata);
+    let current_spend = known_run_spend_by_harness(metadata, PricingPeriod::at(now));
     run_harnesses(input, RunHarnessScope::UnfinishedSteps)
         .into_iter()
         .filter_map(|harness| {
@@ -712,7 +736,7 @@ fn history_samples(
         .iter()
         .filter(|run| run_is_successful_workflow_history(&run.metadata))
         .filter(|run| run_matches_history_window(&run.metadata, now, history_window))
-        .filter_map(|run| history_sample_from_run(run, harness, scope))
+        .filter_map(|run| history_sample_from_run(run, harness, scope, PricingPeriod::at(now)))
         .filter(|cost| *cost > 0.0)
         .collect()
 }
@@ -721,12 +745,13 @@ fn history_sample_from_run(
     run: &RecentTask,
     harness: HarnessKind,
     scope: CostSampleScope<'_>,
+    period: PricingPeriod,
 ) -> Option<f64> {
     match scope {
         CostSampleScope::FullRun { workflow_id } => workflow_id
             .is_none_or(|id| run.metadata.workflow_id == id)
             .then(|| {
-                known_run_spend_by_harness(&run.metadata)
+                known_run_spend_by_harness(&run.metadata, period)
                     .get(&harness)
                     .copied()
             })
@@ -740,7 +765,7 @@ fn history_sample_from_run(
                     .steps
                     .iter()
                     .find(|step| step.id == step_id)
-                    .and_then(|step| estimate_step_cost_usd_for_harness(step, harness))
+                    .and_then(|step| estimate_step_cost_usd_for_harness(step, harness, period))
             })
             .flatten(),
     }
@@ -759,13 +784,16 @@ fn run_matches_history_window(
     }
 }
 
-fn known_run_spend_by_harness(metadata: &TaskMetadata) -> BTreeMap<HarnessKind, f64> {
+fn known_run_spend_by_harness(
+    metadata: &TaskMetadata,
+    period: PricingPeriod,
+) -> BTreeMap<HarnessKind, f64> {
     let mut spend = BTreeMap::new();
     for step in &metadata.steps {
         let Some(harness) = step_harness_kind(step) else {
             continue;
         };
-        let Some(cost) = estimate_step_cost_usd_for_harness(step, harness) else {
+        let Some(cost) = estimate_step_cost_usd_for_harness(step, harness, period) else {
             continue;
         };
         *spend.entry(harness).or_insert(0.0) += cost;
@@ -776,9 +804,10 @@ fn known_run_spend_by_harness(metadata: &TaskMetadata) -> BTreeMap<HarnessKind, 
 fn estimate_step_cost_usd_for_harness(
     step: &crate::artifacts::StepTaskMetadata,
     harness: HarnessKind,
+    period: PricingPeriod,
 ) -> Option<f64> {
     (step_harness_kind(step)? == harness.real_kind())
-        .then(|| estimate_step_cost_usd(step))
+        .then(|| estimate_step_cost_result_at(step, period)?.amount())
         .flatten()
 }
 
@@ -943,8 +972,10 @@ mod tests {
                 started_at: OffsetDateTime::UNIX_EPOCH,
                 completed_at: Some(OffsetDateTime::UNIX_EPOCH),
                 usage,
+                request_usage: Vec::new(),
             }),
             usage,
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -1032,6 +1063,7 @@ mod tests {
                 tokens_read: cost_units * 1_000_000,
                 ..StepUsageMetrics::default()
             },
+            request_usage: Vec::new(),
         }
     }
 
@@ -1051,6 +1083,42 @@ mod tests {
         assert_close(band.lower_usd, 1.418_861_169_915_810_2);
         assert_close(band.upper_usd, 4.581_138_830_084_19);
         assert_eq!(band.samples, 5);
+    }
+
+    #[test]
+    fn cached_limit_reprices_the_original_usage_window_after_the_ultrafast_promotion() {
+        let boundary = time::macros::datetime!(2027-03-01 08:00 UTC);
+        let observed_at = boundary - time::Duration::SECOND;
+        let mut turn = interactive_turn(
+            0,
+            InteractiveSessionTurnStatus::Completed,
+            Some("gpt-6.2-sol"),
+            1,
+            observed_at,
+        );
+        turn.effective_service_tier = Some("ultrafast".into());
+        let mut later_turn = turn.clone();
+        later_turn.index = 1;
+        later_turn.completed_at = Some(boundary);
+        let sessions = [interactive_session(
+            InteractiveHarness::Codex,
+            boundary,
+            vec![turn, later_turn],
+        )];
+        let fresh = estimate_limit_dollars(
+            &[],
+            &sessions,
+            &[codex_limit(50.0, 0.0, None, None)],
+            observed_at,
+        );
+        let snapshot = UsageLimitEstimateSnapshot::from_estimates(observed_at, &fresh);
+        assert_close(fresh[0].windows[0].full_limit_usd, 12.0);
+
+        let repriced = snapshot.valid_estimates(&[], &sessions, boundary);
+        let window = repriced[0].windows[0];
+        assert_close(window.full_limit_usd, 24.0);
+        assert_close(window.remaining_usd, 12.0);
+        assert_eq!(window.cached_estimated_at, Some(observed_at));
     }
 
     #[test]

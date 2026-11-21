@@ -15,7 +15,7 @@ use super::params::prompt_for_codex_app_server_log;
 use super::requests::{CodexServerRequestOutcome, handle_codex_server_request};
 use super::usage::{CodexUsageTracker, emit_usage_snapshot};
 use super::{codex_thread_start_params, codex_turn_input, codex_turn_start_params};
-use crate::artifacts::{HarnessInvocationActual, StepUsageMetrics};
+use crate::artifacts::{HarnessInvocationActual, RequestUsageRecord, StepUsageMetrics};
 use crate::codex_app_server::{CodexAppServerInterleavedError, CodexAppServerMessage};
 use crate::codex_process_pool::{
     CodexPooledClient, CodexProcessInfo, CodexProcessPool, codex_process_log_line,
@@ -32,6 +32,7 @@ pub(super) struct CodexAppServerTurnResult {
     pub(super) final_message_text: Option<String>,
     pub(super) actual_invocation: Option<HarnessInvocationActual>,
     pub(super) usage: StepUsageMetrics,
+    pub(super) request_usage: Vec<RequestUsageRecord>,
 }
 
 pub(super) enum CodexTurnOutcome {
@@ -47,6 +48,7 @@ pub(super) async fn run_codex_app_server_turn(
     stderr: &mut BoundedTextTail,
     idle_recoveries: &mut u32,
     deadline: Option<tokio::time::Instant>,
+    retained_usage: (StepUsageMetrics, Vec<RequestUsageRecord>),
 ) -> Result<CodexAppServerTurnResult> {
     let CodexStartedTurn {
         mut client,
@@ -55,7 +57,16 @@ pub(super) async fn run_codex_app_server_turn(
         mut actual_invocation,
     } = start_codex_app_server_turn(request, stderr).await?;
     let mut final_message = CodexFinalMessageTracker::default();
-    let mut usage_tracker = CodexUsageTracker::default();
+    let mut usage_tracker = CodexUsageTracker::continuing(retained_usage.0, retained_usage.1);
+    usage_tracker.set_context(
+        actual_invocation.model.as_deref(),
+        actual_invocation.service_tier.as_deref(),
+        request.options.model.as_deref(),
+        request
+            .options
+            .codex_service_tier
+            .map(|tier| tier.requested_label()),
+    );
     let mut compaction_notice_tracker = CodexContextCompactionTracker::default();
     let wait_result = {
         let mut runtime = CodexTurnRuntime {
@@ -101,6 +112,7 @@ pub(super) async fn run_codex_app_server_turn(
     let actual_invocation = (!actual_invocation.is_empty()).then_some(actual_invocation);
     let final_message_text = final_message.text();
     let usage = usage_tracker.snapshot();
+    let request_usage = usage_tracker.request_usage();
     let outcome = wait_result?;
     if matches!(outcome, CodexTurnOutcome::RestartAppServer) {
         client.evict();
@@ -110,6 +122,7 @@ pub(super) async fn run_codex_app_server_turn(
         final_message_text,
         actual_invocation,
         usage,
+        request_usage,
     })
 }
 
@@ -384,7 +397,11 @@ async fn handle_codex_turn_message(
             }
             runtime.last_activity = received_at;
             if let Some(usage) = runtime.usage_tracker.observe_notification(&method, &params) {
-                emit_usage_snapshot(runtime.request, usage);
+                emit_usage_snapshot(
+                    runtime.request,
+                    usage,
+                    runtime.usage_tracker.request_usage(),
+                );
             }
             if let Some(key) = runtime
                 .compaction_notice_tracker
@@ -392,10 +409,25 @@ async fn handle_codex_turn_message(
             {
                 emit_semantic_transcript_event(runtime.request, key.into_transcript_notice());
             }
-            if method == "thread/settings/updated"
-                && let Some(service_tier) = effective_service_tier_from_settings(&params)
-            {
-                runtime.actual_invocation.service_tier = Some(service_tier);
+            if method == "thread/settings/updated" {
+                let model = effective_model_from_settings(&params);
+                if model.is_some() {
+                    runtime.actual_invocation.model = model.clone();
+                }
+                let service_tier = effective_service_tier_from_settings(&params);
+                if service_tier.is_some() {
+                    runtime.actual_invocation.service_tier = service_tier.clone();
+                }
+                runtime.usage_tracker.set_context(
+                    model.as_deref(),
+                    service_tier.as_deref(),
+                    runtime.request.options.model.as_deref(),
+                    runtime
+                        .request
+                        .options
+                        .codex_service_tier
+                        .map(|tier| tier.requested_label()),
+                );
             }
             handle_codex_notification(
                 runtime.request,
@@ -784,6 +816,13 @@ fn effective_service_tier_from_settings(params: &Value) -> Option<String> {
         .or_else(|| service_tier_field(params))
 }
 
+fn effective_model_from_settings(params: &Value) -> Option<String> {
+    let settings = params.get("threadSettings").unwrap_or(params);
+    nested_string_field(Some(settings), "model")
+        .or_else(|| nested_string_field(Some(settings), "modelId"))
+        .or_else(|| nested_string_field(Some(settings), "model_id"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -813,6 +852,13 @@ mod tests {
                 "threadSettings": {}
             })),
             None
+        );
+        assert_eq!(
+            effective_model_from_settings(&serde_json::json!({
+                "threadSettings": {"model": "gpt-6-astra"}
+            }))
+            .as_deref(),
+            Some("gpt-6-astra")
         );
     }
 }

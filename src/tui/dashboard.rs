@@ -3809,6 +3809,7 @@ struct DashboardCostSummary {
     total_usd: f64,
     priceable_count: usize,
     has_unpriceable_attempt: bool,
+    incomplete: bool,
 }
 
 impl DashboardCostSummary {
@@ -3817,12 +3818,21 @@ impl DashboardCostSummary {
             total_usd: projection.known_usd,
             priceable_count: projection.priceable_attempts,
             has_unpriceable_attempt: projection.unpriceable_attempts > 0,
+            incomplete: projection.incomplete,
         }
     }
 
     fn add_priceable(&mut self, usd: f64) {
         self.total_usd += usd;
         self.priceable_count = self.priceable_count.saturating_add(1);
+    }
+
+    fn add_cost_result(&mut self, result: UsageCostResult) {
+        if let Some(usd) = result.amount() {
+            self.add_priceable(usd);
+        }
+        self.has_unpriceable_attempt |= result.is_partial() || result.amount().is_none();
+        self.incomplete |= result.is_incomplete();
     }
 
     fn add_unpriceable_attempt(&mut self) {
@@ -3833,6 +3843,7 @@ impl DashboardCostSummary {
         self.total_usd += other.total_usd;
         self.priceable_count = self.priceable_count.saturating_add(other.priceable_count);
         self.has_unpriceable_attempt |= other.has_unpriceable_attempt;
+        self.incomplete |= other.incomplete;
     }
 
     fn text(self) -> String {
@@ -3840,6 +3851,9 @@ impl DashboardCostSummary {
             return "$--".to_owned();
         }
         let mut text = format_usd_estimate(self.total_usd);
+        if self.incomplete {
+            text.insert(0, '~');
+        }
         if self.has_unpriceable_attempt {
             text.push('+');
         }
@@ -3999,11 +4013,14 @@ fn interactive_session_cost_summary(record: &InteractiveSessionRecord) -> Dashbo
             summary.add_unpriceable_attempt();
             continue;
         }
-        match estimate_codex_requested_model_usage_cost_usd(
+        match estimate_codex_interactive_cost_result(
             turn.requested_model.as_deref(),
+            turn.requested_service_tier.as_deref(),
+            turn.effective_service_tier.as_deref(),
             turn.usage,
+            &turn.request_usage,
         ) {
-            Some(usd) => summary.add_priceable(usd),
+            Some(result) => summary.add_cost_result(result),
             None => summary.add_unpriceable_attempt(),
         }
     }
@@ -4069,9 +4086,15 @@ fn interactive_session_turn_cost_text(
     if record.harness != InteractiveHarness::Codex {
         return "$--".to_owned();
     }
-    estimate_codex_requested_model_usage_cost_usd(turn.requested_model.as_deref(), turn.usage)
-        .map(format_usd_estimate)
-        .unwrap_or_else(|| "$--".to_owned())
+    estimate_codex_interactive_cost_result(
+        turn.requested_model.as_deref(),
+        turn.requested_service_tier.as_deref(),
+        turn.effective_service_tier.as_deref(),
+        turn.usage,
+        &turn.request_usage,
+    )
+    .and_then(|result| result.text())
+    .unwrap_or_else(|| "$--".to_owned())
 }
 
 fn interactive_session_status_color(
@@ -4147,8 +4170,8 @@ fn dashboard_task_cost_summary(run: &RecentTask) -> DashboardCostSummary {
     let mut summary = DashboardCostSummary::default();
     for step in &run.metadata.steps {
         if dashboard_step_has_attempted_harness(step) {
-            match estimate_step_cost_usd(step) {
-                Some(usd) => summary.add_priceable(usd),
+            match estimate_step_cost_result(step) {
+                Some(result) => summary.add_cost_result(result),
                 None => summary.add_unpriceable_attempt(),
             }
         }
@@ -5398,6 +5421,7 @@ mod tests {
                 started_at: None,
                 completed_at: None,
                 usage: StepUsageMetrics::default(),
+                request_usage: Vec::new(),
             })
             .collect();
 
@@ -5641,6 +5665,7 @@ mod tests {
                 warnings: Vec::new(),
                 latest_harness_invocation: None,
                 usage: StepUsageMetrics::default(),
+                request_usage: Vec::new(),
                 retry_state: Default::default(),
                 error: None,
                 accumulated_elapsed_ms: 0,
@@ -5798,6 +5823,7 @@ mod tests {
                 warnings: Vec::new(),
                 latest_harness_invocation: None,
                 usage: StepUsageMetrics::default(),
+                request_usage: Vec::new(),
                 retry_state: Default::default(),
                 error: None,
                 accumulated_elapsed_ms: 0,

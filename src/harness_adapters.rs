@@ -282,7 +282,8 @@ fn write_success_codex_turn(stdout: &mut std::io::Stdout, mode: &str, turn_id: &
     let large_raw_stream = "codex-app-large-raw-stream";
     writeln!(
         stdout,
-        "{{\"method\":\"thread/tokenUsage/updated\",\"params\":{{\"threadId\":\"thread_fake\",\"tokenUsage\":{{\"total\":{{\"inputTokens\":12,\"outputTokens\":5,\"cachedInputTokens\":3}}}}}}}}"
+        "{{\"method\":\"thread/tokenUsage/updated\",\"params\":{{\"threadId\":\"thread_fake\",\"turnId\":{},\"tokenUsage\":{{\"total\":{{\"inputTokens\":12,\"outputTokens\":5,\"cachedInputTokens\":3,\"cacheWriteInputTokens\":0}},\"last\":{{\"inputTokens\":12,\"outputTokens\":5,\"cachedInputTokens\":3,\"cacheWriteInputTokens\":0,\"model\":\"shim-codex\",\"serviceTier\":\"default\"}}}}}}}}",
+        turn_id_json
     )
     .unwrap();
     writeln!(
@@ -540,7 +541,8 @@ fn run_fake_codex_app_server(mode: &str) {
             let output_json = json_string(&output);
             writeln!(
                 stdout,
-                "{{\"method\":\"thread/tokenUsage/updated\",\"params\":{{\"threadId\":\"thread_fake\",\"tokenUsage\":{{\"total\":{{\"inputTokens\":12,\"outputTokens\":5,\"cachedInputTokens\":3}}}}}}}}"
+                "{{\"method\":\"thread/tokenUsage/updated\",\"params\":{{\"threadId\":\"thread_fake\",\"turnId\":{},\"tokenUsage\":{{\"total\":{{\"inputTokens\":12,\"outputTokens\":5,\"cachedInputTokens\":3,\"cacheWriteInputTokens\":0}},\"last\":{{\"inputTokens\":12,\"outputTokens\":5,\"cachedInputTokens\":3,\"cacheWriteInputTokens\":0,\"model\":\"shim-codex\",\"serviceTier\":\"default\"}}}}}}}}",
+                turn_id_json
             )
             .unwrap();
             writeln!(

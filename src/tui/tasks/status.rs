@@ -340,6 +340,24 @@ fn step_harness_invocation_summary_text(step: &crate::artifacts::StepTaskMetadat
         ),
     ];
     lines.push(format!("usage: {}", usage_summary_label(summary.usage)));
+    if let Some(cost) = estimate_step_cost_result(step) {
+        lines.push(format!(
+            "cost: {}",
+            cost.text().unwrap_or_else(|| "$--".to_owned())
+        ));
+        if !cost.incomplete_reasons.is_empty() {
+            lines.push(format!(
+                "cost estimate incomplete: {}",
+                cost.incomplete_reasons.join(", ")
+            ));
+        }
+        if !cost.unpriced_usage.is_empty() {
+            lines.push(format!(
+                "unpriced usage: {}",
+                usage_summary_label(cost.unpriced_usage)
+            ));
+        }
+    }
     let mut requested = vec![format!("harness {}", summary.harness.harness_id())];
     if let Some(role) = summary.role {
         requested.push(format!("role {role:?}"));
@@ -402,10 +420,17 @@ fn usage_summary_label(usage: crate::artifacts::StepUsageMetrics) -> String {
     if usage.context_window_compactions > 0 {
         parts.push(format!("compactions {}", usage.context_window_compactions));
     }
-    if usage.tokens_read > 0 || usage.tokens_written > 0 || usage.tokens_cached > 0 {
+    if usage.tokens_read > 0
+        || usage.tokens_written > 0
+        || usage.tokens_cached > 0
+        || usage.tokens_cache_written > 0
+    {
         parts.push(format!(
-            "tokens r/w/c {}/{}/{}",
-            usage.tokens_read, usage.tokens_written, usage.tokens_cached
+            "tokens read/written/cached/cache-write {}/{}/{}/{}",
+            usage.tokens_read,
+            usage.tokens_written,
+            usage.tokens_cached,
+            usage.tokens_cache_written
         ));
     }
     parts.join(", ")

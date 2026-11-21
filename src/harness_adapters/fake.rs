@@ -341,6 +341,7 @@ fn build_fake_response(
         user_question,
         actual_invocation: None,
         usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
     }
 }
 

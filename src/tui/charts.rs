@@ -487,12 +487,19 @@ impl ChartsState {
     }
 
     fn refresh_aggregation(&mut self, chart_tasks: &[RecentTask], now: OffsetDateTime) {
-        if self.aggregate_cache_is_current() {
+        let pricing_period = PricingPeriod::at(now);
+        if self.aggregate_cache_is_current()
+            && self
+                .aggregate_cache
+                .as_ref()
+                .is_some_and(|cache| cache.pricing_period == pricing_period)
+        {
             return;
         }
         let loc_stats = self.cached_task_loc_stats();
         let aggregate = aggregate_charts(chart_tasks, &self.filters, &loc_stats, now);
         self.aggregate_cache = Some(ChartsAggregateCache {
+            pricing_period,
             filters: self.filters.clone(),
             task_revision: self.task_revision,
             aggregate,
@@ -521,6 +528,7 @@ struct ChartTaskLocCacheEntry {
 
 #[derive(Debug, Clone)]
 struct ChartsAggregateCache {
+    pricing_period: PricingPeriod,
     filters: ChartsFilterState,
     task_revision: u64,
     aggregate: ChartsAggregation,
@@ -585,6 +593,7 @@ impl ChartLocStats {
 #[derive(Debug, Clone, Default)]
 pub(super) struct ChartsTotals {
     pub(super) known_cost_usd: f64,
+    pub(super) cost_incomplete: bool,
     pub(super) unknown_price_usage: StepUsageMetrics,
     pub(super) elapsed_ms: u64,
     pub(super) usage: StepUsageMetrics,
@@ -634,6 +643,7 @@ pub(super) struct ChartsTaskRow {
     pub(super) status: TaskStatus,
     pub(super) created_at: OffsetDateTime,
     pub(super) known_cost_usd: f64,
+    pub(super) cost_incomplete: bool,
     pub(super) unknown_price_usage: StepUsageMetrics,
     pub(super) elapsed_ms: u64,
     pub(super) usage: StepUsageMetrics,
@@ -661,6 +671,7 @@ pub(super) struct ChartsAggregation {
 #[derive(Debug, Clone, Copy)]
 struct StepContribution {
     known_cost_usd: Option<f64>,
+    cost_incomplete: bool,
     unknown_price_usage: StepUsageMetrics,
     usage: StepUsageMetrics,
     elapsed_ms: u64,
@@ -709,6 +720,7 @@ pub(super) fn aggregate_charts(
 
         let loc = loc_stats.get(&chart_task.metadata.id).copied().flatten();
         let mut task_known_cost = 0.0;
+        let mut task_cost_incomplete = false;
         let mut task_unknown_usage = StepUsageMetrics::default();
         let mut task_usage = StepUsageMetrics::default();
         let mut task_elapsed_ms = 0u64;
@@ -723,6 +735,7 @@ pub(super) fn aggregate_charts(
             }
 
             task_known_cost += contribution.known_cost_usd.unwrap_or(0.0);
+            task_cost_incomplete |= contribution.cost_incomplete;
             task_unknown_usage.saturating_add_assign(contribution.unknown_price_usage);
             task_usage.saturating_add_assign(contribution.usage);
             task_elapsed_ms = task_elapsed_ms.saturating_add(contribution.elapsed_ms);
@@ -747,6 +760,7 @@ pub(super) fn aggregate_charts(
         }
 
         totals.known_cost_usd += task_known_cost;
+        totals.cost_incomplete |= task_cost_incomplete;
         totals
             .unknown_price_usage
             .saturating_add_assign(task_unknown_usage);
@@ -769,6 +783,7 @@ pub(super) fn aggregate_charts(
             status: chart_task.metadata.status,
             created_at: chart_task.metadata.created_at,
             known_cost_usd: task_known_cost,
+            cost_incomplete: task_cost_incomplete,
             unknown_price_usage: task_unknown_usage,
             elapsed_ms: task_elapsed_ms,
             usage: task_usage,
@@ -988,14 +1003,21 @@ fn step_contribution(
     now: OffsetDateTime,
 ) -> StepContribution {
     let usage = step_token_usage(step).unwrap_or_default();
-    let known_cost_usd = estimate_step_cost_usd(step);
-    let unknown_price_usage = if known_cost_usd.is_none() && !usage.is_empty() {
-        usage
-    } else {
-        StepUsageMetrics::default()
-    };
+    let result = estimate_step_cost_result_at(step, PricingPeriod::at(now));
+    let known_cost_usd = result.as_ref().and_then(UsageCostResult::amount);
+    let unknown_price_usage = result
+        .as_ref()
+        .map(|result| result.unpriced_usage)
+        .unwrap_or_else(|| {
+            if !usage.is_empty() {
+                usage
+            } else {
+                StepUsageMetrics::default()
+            }
+        });
     StepContribution {
         known_cost_usd,
+        cost_incomplete: result.as_ref().is_some_and(UsageCostResult::is_incomplete),
         unknown_price_usage,
         usage,
         elapsed_ms: step_elapsed_ms(step, now),
@@ -1429,7 +1451,14 @@ impl TuiApp {
         let mut lines = vec![
             kpi_row(
                 [
-                    ("Known cost", format_usd_estimate(totals.known_cost_usd)),
+                    (
+                        "Known cost",
+                        format_chart_cost(
+                            totals.known_cost_usd,
+                            totals.cost_incomplete,
+                            !totals.unknown_price_usage.is_empty(),
+                        ),
+                    ),
                     (
                         "Unknown price tokens",
                         format_tokens(display_token_total(totals.unknown_price_usage)),
@@ -1441,6 +1470,10 @@ impl TuiApp {
             kpi_row(
                 [
                     ("Cached", format_tokens(totals.usage.tokens_cached)),
+                    (
+                        "Cache writes",
+                        format_tokens(totals.usage.tokens_cache_written),
+                    ),
                     (
                         "Uncached Read",
                         format_tokens(uncached_read_tokens(totals.usage)),
@@ -1664,7 +1697,11 @@ impl TuiApp {
                     Cell::from(format_date(task.created_at)),
                     Cell::from(task.workflow_id.clone()),
                     Cell::from(task_status_id(task.status)),
-                    Cell::from(format_usd_estimate(task.known_cost_usd)),
+                    Cell::from(format_chart_cost(
+                        task.known_cost_usd,
+                        task.cost_incomplete,
+                        !task.unknown_price_usage.is_empty(),
+                    )),
                     Cell::from(format_duration_ms(task.elapsed_ms)),
                     Cell::from(format_tokens(display_token_total(task.usage))),
                     Cell::from(format_tokens(display_token_total(task.unknown_price_usage))),
@@ -1994,8 +2031,22 @@ fn format_tilde_usd(usd: f64) -> String {
     format!("~{}", format_usd_estimate(usd))
 }
 
+fn format_chart_cost(usd: f64, incomplete: bool, partial: bool) -> String {
+    let mut text = format_usd_estimate(usd);
+    if incomplete {
+        text.insert(0, '~');
+    }
+    if partial {
+        text.push('+');
+    }
+    text
+}
+
 fn uncached_read_tokens(usage: StepUsageMetrics) -> u64 {
-    usage.tokens_read.saturating_sub(usage.tokens_cached)
+    usage
+        .tokens_read
+        .saturating_sub(usage.tokens_cached)
+        .saturating_sub(usage.tokens_cache_written)
 }
 
 fn display_token_total(usage: StepUsageMetrics) -> u64 {
@@ -2243,8 +2294,10 @@ mod tests {
                 started_at: OffsetDateTime::UNIX_EPOCH,
                 completed_at: Some(OffsetDateTime::UNIX_EPOCH),
                 usage,
+                request_usage: Vec::new(),
             }),
             usage,
+            request_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: elapsed_ms,
@@ -2542,6 +2595,51 @@ mod tests {
             state.cached_source_loc(&root),
             SourceLocStatus::Available(1)
         );
+    }
+
+    #[test]
+    fn unchanged_task_is_repriced_at_the_ultrafast_boundary() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+        let boundary = time::macros::datetime!(2027-03-01 08:00 UTC);
+        let usage = StepUsageMetrics {
+            tokens_read: 100_000,
+            ..Default::default()
+        };
+        let mut step = step("plan", HarnessKind::Codex, "gpt-6.2-sol", usage, 0);
+        step.latest_harness_invocation
+            .as_mut()
+            .unwrap()
+            .actual_service_tier = Some("ultrafast".to_owned());
+        let tasks = [recent_task(
+            &root,
+            "wf",
+            TaskStatus::Completed,
+            boundary - time::Duration::DAY,
+            vec![step],
+        )];
+        write_json(task_metadata_path(&tasks[0].task_dir), &tasks[0].metadata).unwrap();
+        let mut snapshot = TaskDashboardSnapshot::default();
+        let mut charts = ChartsState::default();
+        for (time, expected) in [(boundary - time::Duration::SECOND, 0.6), (boundary, 1.2)] {
+            snapshot = load_task_dashboard_snapshot(
+                &root,
+                snapshot.recent_cache,
+                snapshot.audit_cache,
+                vec![],
+                PricingPeriod::at(time),
+            )
+            .unwrap();
+            assert_eq!(
+                snapshot.dashboard[&tasks[0].metadata.id].cost.known_usd,
+                expected
+            );
+            charts.refresh_task_data(&snapshot.tasks, time);
+            assert_eq!(
+                charts.cached_aggregation().unwrap().totals.known_cost_usd,
+                expected
+            );
+        }
     }
 
     #[test]
@@ -3272,6 +3370,7 @@ diff --git a/a.txt b/a.txt
             status: TaskStatus::Completed,
             created_at: OffsetDateTime::UNIX_EPOCH,
             known_cost_usd,
+            cost_incomplete: false,
             unknown_price_usage: StepUsageMetrics::default(),
             elapsed_ms: 0,
             usage: StepUsageMetrics::default(),

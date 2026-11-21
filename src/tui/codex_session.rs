@@ -158,6 +158,10 @@ pub(super) enum CodexSessionEvent {
     ServiceTierUpdated {
         effective_service_tier: String,
     },
+    UsageUpdated {
+        usage: StepUsageMetrics,
+        request_usage: Vec<RequestUsageRecord>,
+    },
     Output {
         chunk: String,
     },
@@ -175,6 +179,7 @@ pub(super) enum CodexSessionEvent {
         turn_index: u32,
         requested_model: Option<String>,
         usage: StepUsageMetrics,
+        request_usage: Vec<RequestUsageRecord>,
         completed_at: OffsetDateTime,
     },
     Stopped,
@@ -440,6 +445,19 @@ impl TuiApp {
                     Some(effective_service_tier),
                 );
             }
+            CodexSessionEvent::UsageUpdated {
+                usage,
+                request_usage,
+            } => {
+                let session_id = tab.session_id;
+                let turn_index = tab.active_turn_index;
+                self.mark_interactive_session_turn_usage(
+                    session_id,
+                    turn_index,
+                    usage,
+                    request_usage,
+                );
+            }
             CodexSessionEvent::Output { chunk } => {
                 let before = codex_session_retention_marker(tab);
                 append_codex_session_chunk(tab, &chunk);
@@ -471,6 +489,7 @@ impl TuiApp {
                 turn_index,
                 requested_model,
                 usage,
+                request_usage,
                 completed_at,
             } => {
                 let key = UserQuestionKey::codex_session(tab_id, turn_generation);
@@ -490,6 +509,7 @@ impl TuiApp {
                         requested_model,
                         completed_at,
                         usage,
+                        request_usage,
                     ),
                     continuation,
                 );
@@ -1544,6 +1564,18 @@ async fn run_codex_session_turn(
     client.initialize().await?;
     let process_info = client.process_info().await?;
     let mut log_writer = CodexSessionLogWriter::open(&log_paths)?;
+    let prior_request_usage = read_json::<InteractiveSessionRecord>(
+        interactive_session_metadata_path(&state_dir, identity.session_id),
+    )
+    .map(|record| {
+        record
+            .turns
+            .into_iter()
+            .flat_map(|turn| turn.request_usage)
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    let mut usage_tracker = CodexUsageTracker::seeded_from(&prior_request_usage);
     if let Some(event) =
         codex_session_prompt_marker_event(identity.turn_generation, &options.prompt)
     {
@@ -1559,7 +1591,7 @@ async fn run_codex_session_turn(
         return Ok(CodexSessionTurnOutcome::Stopped);
     }
     let requested_service_tier = codex_requested_service_tier_label(&options).to_owned();
-    let (thread_id, turn_service_tier, effective_service_tier) = match thread_id {
+    let (thread_id, turn_service_tier, thread_response) = match thread_id {
         Some(thread_id) => {
             let service_tier =
                 resolve_resumed_codex_session_service_tier(&mut client, &cwd, &options).await?;
@@ -1571,8 +1603,7 @@ async fn run_codex_session_turn(
             let resumed = client
                 .thread_resume(params, CODEX_SESSION_METHOD_TIMEOUT)
                 .await?;
-            let effective = effective_service_tier_from_value(&resumed);
-            (thread_id, Some(service_tier), effective)
+            (thread_id, Some(service_tier), resumed)
         }
         None => {
             let thread = client
@@ -1588,15 +1619,16 @@ async fn run_codex_session_turn(
                 .ok_or_else(|| anyhow!("Codex app-server thread/start response missing thread.id"))?
                 .to_owned();
             let service_tier = configured_codex_session_service_tier(&options);
-            let effective = effective_service_tier_from_value(&thread);
-            (thread_id, service_tier, effective)
+            (thread_id, service_tier, thread)
         }
     };
+    let effective_service_tier = effective_service_tier_from_value(&thread_response);
+    set_codex_session_usage_context(&mut usage_tracker, &thread_response, &options);
     let _ = app_tx.send(codex_session_event_message(
         identity,
         CodexSessionEvent::Started {
             thread_id: thread_id.clone(),
-            requested_service_tier,
+            requested_service_tier: requested_service_tier.clone(),
             effective_service_tier: effective_service_tier.clone(),
         },
     ));
@@ -1615,11 +1647,12 @@ async fn run_codex_session_turn(
             CODEX_SESSION_METHOD_TIMEOUT,
         )
         .await?;
-    if let Some(effective) = effective_service_tier_from_value(&turn) {
+    let turn_effective_service_tier = effective_service_tier_from_value(&turn);
+    if let Some(effective) = turn_effective_service_tier.as_ref() {
         let _ = app_tx.send(codex_session_event_message(
             identity,
             CodexSessionEvent::ServiceTierUpdated {
-                effective_service_tier: effective,
+                effective_service_tier: effective.clone(),
             },
         ));
     }
@@ -1629,6 +1662,7 @@ async fn run_codex_session_turn(
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("Codex app-server turn/start response missing turn.id"))?
         .to_owned();
+    set_codex_session_usage_context(&mut usage_tracker, &turn, &options);
     let result = wait_for_codex_session_turn(
         &mut client,
         CodexSessionTurnContext {
@@ -1643,6 +1677,7 @@ async fn run_codex_session_turn(
         &mut log_writer,
         &thread_id,
         &turn_id,
+        &mut usage_tracker,
     )
     .await;
     let _ = log_writer.flush();
@@ -1733,6 +1768,7 @@ fn persist_codex_session_terminal_success(
     context: &CodexSessionTurnContext<'_>,
     log_writer: &mut CodexSessionLogWriter,
     usage: StepUsageMetrics,
+    request_usage: Vec<RequestUsageRecord>,
 ) -> Result<CodexSessionEvent> {
     log_writer
         .flush()
@@ -1747,6 +1783,7 @@ fn persist_codex_session_terminal_success(
         requested_model.clone(),
         completed_at,
         usage,
+        request_usage.clone(),
     );
     save_interactive_session_terminal_result(context.state_dir, &terminal_result).with_context(
         || {
@@ -1762,6 +1799,7 @@ fn persist_codex_session_terminal_success(
         turn_index: context.identity.turn_index,
         requested_model,
         usage,
+        request_usage,
         completed_at,
     })
 }
@@ -1772,9 +1810,9 @@ async fn wait_for_codex_session_turn(
     log_writer: &mut CodexSessionLogWriter,
     thread_id: &str,
     turn_id: &str,
+    usage_tracker: &mut CodexUsageTracker,
 ) -> Result<CodexSessionTurnOutcome> {
     let mut compaction_notice_tracker = CodexContextCompactionTracker::default();
-    let mut usage_tracker = CodexUsageTracker::default();
     loop {
         let message = tokio::select! {
             _ = context.cancellation_token.cancelled() => {
@@ -1803,7 +1841,15 @@ async fn wait_for_codex_session_turn(
                         },
                     ));
                 }
-                usage_tracker.observe_notification(&method, &params);
+                if let Some(usage) = usage_tracker.observe_notification(&method, &params) {
+                    let _ = context.app_tx.send(codex_session_event_message(
+                        context.identity,
+                        CodexSessionEvent::UsageUpdated {
+                            usage,
+                            request_usage: usage_tracker.request_usage(),
+                        },
+                    ));
+                }
                 if let Some(key) =
                     compaction_notice_tracker.observe_notification(method.as_str(), &params)
                 {
@@ -1849,6 +1895,7 @@ async fn wait_for_codex_session_turn(
                             &context,
                             log_writer,
                             usage_tracker.snapshot(),
+                            usage_tracker.request_usage(),
                         )?;
                         let _ = context.app_tx.send(codex_session_event_message(
                             context.identity,
@@ -2199,6 +2246,24 @@ pub(super) fn runtime_effective_service_tier_from_config_read(response: &Value) 
         Some(Value::String(_)) | Some(Value::Null) | None => Value::Null,
         Some(_) => bail!("Codex app-server config/read returned malformed config.service_tier"),
     })
+}
+
+fn set_codex_session_usage_context(
+    usage_tracker: &mut CodexUsageTracker,
+    response: &Value,
+    options: &InteractiveLaunchOptions,
+) {
+    let model = response
+        .get("model")
+        .and_then(Value::as_str)
+        .or_else(|| response.get("thread")?.get("model")?.as_str())
+        .or_else(|| response.get("turn")?.get("model")?.as_str());
+    usage_tracker.set_context(
+        model,
+        effective_service_tier_from_value(response).as_deref(),
+        options.harness_options.model.as_deref(),
+        Some(codex_requested_service_tier_label(options)),
+    );
 }
 
 fn effective_service_tier_from_value(value: &Value) -> Option<String> {
@@ -2762,6 +2827,69 @@ mod tests {
     }
 
     #[test]
+    fn codex_session_usage_context_preserves_response_models_for_count_only_updates() {
+        let mut options = test_codex_launch_options("count usage");
+        options.harness_options.model = Some("requested-model".to_owned());
+        for (thread, turn, expected, observed) in [
+            (
+                json!({"model": "gpt-6-astra", "serviceTier": null}),
+                json!({"turn": {"id": "turn-1"}}),
+                "gpt-6-astra",
+                true,
+            ),
+            (
+                json!({"thread": {"id": "thread-1", "model": "resumed-model"}, "serviceTier": null}),
+                json!({"turn": {"id": "turn-1"}}),
+                "resumed-model",
+                true,
+            ),
+            (
+                json!({"model": "thread-model", "serviceTier": "fast"}),
+                json!({"model": "turn-model", "serviceTier": null}),
+                "turn-model",
+                true,
+            ),
+            (
+                json!({"model": "thread-model", "serviceTier": null}),
+                json!({"turn": {"model": "nested-turn-model"}}),
+                "nested-turn-model",
+                true,
+            ),
+            (
+                json!({"serviceTier": null}),
+                json!({"turn": {"id": "turn-1"}}),
+                "requested-model",
+                false,
+            ),
+        ] {
+            let mut tracker = CodexUsageTracker::default();
+            set_codex_session_usage_context(&mut tracker, &thread, &options);
+            set_codex_session_usage_context(&mut tracker, &turn, &options);
+            let counts = json!({"inputTokens": 100_000, "outputTokens": 0,
+                "cachedInputTokens": 0, "cacheWriteInputTokens": 0});
+            tracker.observe_notification(
+                "thread/tokenUsage/updated",
+                &json!({
+                    "threadId": "thread-1", "turnId": "turn-1",
+                    "tokenUsage": {"total": counts, "last": counts}
+                }),
+            );
+
+            let records = tracker.request_usage();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].model.as_deref(), Some(expected));
+            assert_eq!(records[0].service_tier.as_deref(), Some("standard"));
+            assert_eq!(records[0].incomplete_reasons.is_empty(), observed);
+            assert_eq!(
+                records[0]
+                    .incomplete_reasons
+                    .contains(&"model_unobserved".to_owned()),
+                !observed
+            );
+        }
+    }
+
+    #[test]
     fn codex_session_log_writer_preserves_full_markdown_and_jsonl() {
         let temp = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
@@ -2841,7 +2969,9 @@ mod tests {
             ..StepUsageMetrics::default()
         };
 
-        let event = persist_codex_session_terminal_success(&context, &mut writer, usage).unwrap();
+        let event =
+            persist_codex_session_terminal_success(&context, &mut writer, usage, Vec::new())
+                .unwrap();
 
         assert!(matches!(
             event,
@@ -2915,6 +3045,7 @@ mod tests {
             &context,
             &mut writer,
             StepUsageMetrics::default(),
+            Vec::new(),
         )
         .unwrap_err();
 

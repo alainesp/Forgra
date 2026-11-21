@@ -2495,6 +2495,7 @@ impl TuiApp {
             self.recent_task_cache.clone(),
             self.dashboard_audit_cache.clone(),
             self.task_output_projection_requests(),
+            PricingPeriod::current(),
         ) {
             Ok(snapshot) => {
                 self.recent_tasks = snapshot.tasks.clone();
@@ -3192,6 +3193,7 @@ fn task_event_batch_bytes(event: &TaskEvent) -> usize {
         TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Usage {
             step_id,
             usage: _,
+            ..
         }) => step_id
             .len()
             .saturating_add(std::mem::size_of::<StepUsageMetrics>()),

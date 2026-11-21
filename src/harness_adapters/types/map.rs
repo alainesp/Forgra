@@ -82,6 +82,7 @@ mod tests {
                 user_question: None,
                 actual_invocation: None,
                 usage: StepUsageMetrics::default(),
+                request_usage: Vec::new(),
             })
         }
     }

@@ -1,7 +1,7 @@
 use super::*;
 
 const USAGE_LIMIT_ESTIMATE_CACHE_FILE: &str = "usage-limit-estimates.json";
-const USAGE_LIMIT_ESTIMATE_CACHE_VERSION: u32 = 1;
+const USAGE_LIMIT_ESTIMATE_CACHE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct UsageLimitEstimateSnapshot {
@@ -59,32 +59,58 @@ impl UsageLimitEstimateSnapshot {
         }
     }
 
-    pub(super) fn valid_estimates(&self, now: OffsetDateTime) -> Vec<LimitDollarEstimate> {
-        if self.version != USAGE_LIMIT_ESTIMATE_CACHE_VERSION {
+    pub(super) fn valid_estimates(
+        &self,
+        tasks: &[RecentTask],
+        interactive_sessions: &[InteractiveSessionRecord],
+        now: OffsetDateTime,
+    ) -> Vec<LimitDollarEstimate> {
+        if !(1..=USAGE_LIMIT_ESTIMATE_CACHE_VERSION).contains(&self.version) {
             return Vec::new();
         }
+        let period = PricingPeriod::at(now);
         self.entries
             .iter()
             .filter_map(|entry| {
+                let harness = entry.harness.real_kind();
                 let windows = entry
                     .windows
                     .iter()
                     .copied()
                     .filter(|window| window.is_valid_at(now))
-                    .map(|window| LimitWindowDollarEstimate {
-                        kind: window.window,
-                        full_limit_usd: window.full_limit_usd,
-                        remaining_usd: window.remaining_usd,
-                        used_percent: window.used_percent,
-                        resets_at_epoch_secs: window.resets_at_epoch_secs,
-                        estimated_at: window.estimated_at,
-                        cached_estimated_at: Some(window.estimated_at),
+                    .filter_map(|window| {
+                        let reprice = harness == HarnessKind::Codex
+                            && (self.version < USAGE_LIMIT_ESTIMATE_CACHE_VERSION
+                                || PricingPeriod::at(window.estimated_at) != period);
+                        let (full_limit_usd, remaining_usd) = if reprice {
+                            let estimate = limit_window_dollar_estimate(
+                                tasks,
+                                interactive_sessions,
+                                harness,
+                                LimitWindowObservation {
+                                    kind: window.window,
+                                    used_percent: window.used_percent,
+                                    resets_at_epoch_secs: window.resets_at_epoch_secs,
+                                    observed_at: window.estimated_at,
+                                },
+                                period,
+                            )?;
+                            (estimate.full_limit_usd, estimate.remaining_usd)
+                        } else {
+                            (window.full_limit_usd, window.remaining_usd)
+                        };
+                        Some(LimitWindowDollarEstimate {
+                            kind: window.window,
+                            full_limit_usd,
+                            remaining_usd,
+                            used_percent: window.used_percent,
+                            resets_at_epoch_secs: window.resets_at_epoch_secs,
+                            estimated_at: window.estimated_at,
+                            cached_estimated_at: Some(window.estimated_at),
+                        })
                     })
                     .collect::<Vec<_>>();
-                (!windows.is_empty()).then_some(LimitDollarEstimate {
-                    harness: entry.harness.real_kind(),
-                    windows,
-                })
+                (!windows.is_empty()).then_some(LimitDollarEstimate { harness, windows })
             })
             .collect()
     }
@@ -120,7 +146,7 @@ pub(super) fn load_usage_limit_estimate_snapshot(
         return (None, None);
     }
     match read_json::<UsageLimitEstimateSnapshot>(&path) {
-        Ok(snapshot) if snapshot.version == USAGE_LIMIT_ESTIMATE_CACHE_VERSION => {
+        Ok(snapshot) if (1..=USAGE_LIMIT_ESTIMATE_CACHE_VERSION).contains(&snapshot.version) => {
             (Some(snapshot), None)
         }
         Ok(snapshot) => (
@@ -223,6 +249,18 @@ mod tests {
     }
 
     #[test]
+    fn cached_codex_dollars_expire_when_the_price_changes() {
+        let boundary = time::macros::datetime!(2027-03-01 08:00 UTC);
+        let before = boundary - time::Duration::SECOND;
+        let snapshot = snapshot_with_windows(
+            before,
+            vec![snapshot_window(LimitWindowKind::Weekly, before, None)],
+        );
+        assert_eq!(snapshot.valid_estimates(&[], &[], before).len(), 1);
+        assert!(snapshot.valid_estimates(&[], &[], boundary).is_empty());
+    }
+
+    #[test]
     fn usage_limit_estimate_cache_filters_expired_reset_windows() {
         let now = OffsetDateTime::UNIX_EPOCH + time::Duration::hours(10);
         let snapshot = snapshot_with_windows(
@@ -241,7 +279,7 @@ mod tests {
             ],
         );
 
-        let estimates = snapshot.valid_estimates(now);
+        let estimates = snapshot.valid_estimates(&[], &[], now);
 
         assert_eq!(estimates.len(), 1);
         assert_eq!(estimates[0].windows.len(), 1);
@@ -267,7 +305,7 @@ mod tests {
             ],
         );
 
-        let estimates = snapshot.valid_estimates(now);
+        let estimates = snapshot.valid_estimates(&[], &[], now);
 
         assert_eq!(estimates.len(), 1);
         assert_eq!(estimates[0].windows.len(), 1);

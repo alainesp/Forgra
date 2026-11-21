@@ -1329,6 +1329,7 @@ fn begin_harness_invocation_audit(
         error: None,
         actual: None,
         usage: StepUsageMetrics::default(),
+        request_usage: Vec::new(),
         idle_recoveries: 0,
         idle_recovery_notes: Vec::new(),
     };
@@ -1362,6 +1363,9 @@ fn finish_harness_invocation_audit(
         if let Some(usage) = finish.usage.filter(|usage| !usage.is_empty()) {
             invocation.usage = usage;
         }
+        if let Some(request_usage) = finish.request_usage.filter(|usage| !usage.is_empty()) {
+            invocation.request_usage = request_usage;
+        }
         invocation.idle_recoveries = finish.idle_recovery_notes.len() as u32;
         invocation.idle_recovery_notes = finish.idle_recovery_notes;
         invocation.clone()
@@ -1375,8 +1379,9 @@ fn update_harness_invocation_audit_usage(
     parent_step_id: &str,
     invocation_index: u32,
     usage: StepUsageMetrics,
+    request_usage: Vec<crate::artifacts::RequestUsageRecord>,
 ) -> Result<()> {
-    if usage.is_empty() {
+    if usage.is_empty() && request_usage.is_empty() {
         return Ok(());
     }
     let mut invocations = store.read_harness_invocations(parent_step_id)?;
@@ -1390,6 +1395,7 @@ fn update_harness_invocation_audit_usage(
                 )
             })?;
         invocation.usage = usage;
+        invocation.request_usage = request_usage;
         invocation.clone()
     };
     persist_harness_invocation_audit(store, metadata, parent_step_id, &invocations, &audit)
@@ -1403,7 +1409,12 @@ fn record_harness_usage_event_for_invocation(
     invocation_index: u32,
     event: &HarnessStreamEvent,
 ) -> Result<bool> {
-    let HarnessStreamEvent::Usage { step_id, usage } = event else {
+    let HarnessStreamEvent::Usage {
+        step_id,
+        usage,
+        request_usage,
+    } = event
+    else {
         return Ok(false);
     };
     if step_id == invocation_step_id {
@@ -1413,6 +1424,7 @@ fn record_harness_usage_event_for_invocation(
             parent_step_id,
             invocation_index,
             *usage,
+            request_usage.clone(),
         )?;
     }
     Ok(true)
@@ -1459,6 +1471,7 @@ struct HarnessInvocationAuditFinish {
     status: HarnessInvocationStatus,
     actual: Option<HarnessInvocationActual>,
     usage: Option<StepUsageMetrics>,
+    request_usage: Option<Vec<crate::artifacts::RequestUsageRecord>>,
     error: Option<String>,
     idle_recovery_notes: Vec<String>,
 }
@@ -1487,6 +1500,7 @@ fn finish_harness_invocation_audit_for_result(
                     status,
                     actual: response.actual_invocation.clone(),
                     usage: Some(response.usage),
+                    request_usage: Some(response.request_usage.clone()),
                     error: None,
                     idle_recovery_notes,
                 },
@@ -1501,6 +1515,7 @@ fn finish_harness_invocation_audit_for_result(
                 status: HarnessInvocationStatus::Failed,
                 actual: None,
                 usage: None,
+                request_usage: None,
                 error: Some(format!("{error:#}")),
                 idle_recovery_notes,
             },
@@ -1525,6 +1540,10 @@ fn persist_harness_invocation_audit(
     metadata.update_step(parent_step_id, |step| {
         step.latest_harness_invocation = Some(latest.into());
         step.usage = aggregate_step_usage(invocations);
+        step.request_usage = invocations
+            .iter()
+            .flat_map(|invocation| invocation.request_usage.iter().cloned())
+            .collect();
     })?;
     store.write_runtime_metadata_preserving_user_fields(metadata)
 }
@@ -10742,6 +10761,7 @@ mod tests {
             user_question: None,
             actual_invocation: None,
             usage: StepUsageMetrics::default(),
+            request_usage: Vec::new(),
         };
 
         store
@@ -10875,6 +10895,7 @@ mod tests {
             user_question: None,
             actual_invocation: None,
             usage: StepUsageMetrics::default(),
+            request_usage: Vec::new(),
         };
 
         let error = validate_response(&step, &response, &WorkflowOutputSemanticContext::empty())
@@ -14902,6 +14923,7 @@ mod tests {
                 .send(HarnessStreamEvent::Usage {
                     step_id: request.step_id.clone(),
                     usage,
+                    request_usage: Vec::new(),
                 })
                 .expect("usage receiver");
             Err(anyhow!(message))
@@ -14927,6 +14949,7 @@ mod tests {
             user_question: None,
             actual_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
         })
     }
 
@@ -14942,6 +14965,7 @@ mod tests {
             user_question: None,
             actual_invocation: None,
             usage,
+            request_usage: Vec::new(),
         })
     }
 
@@ -14957,6 +14981,7 @@ mod tests {
             user_question: None,
             actual_invocation: None,
             usage,
+            request_usage: Vec::new(),
         }
     }
 
@@ -14969,6 +14994,7 @@ mod tests {
             user_question: None,
             actual_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
         }
     }
 
@@ -14981,6 +15007,7 @@ mod tests {
             user_question: None,
             actual_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
         }
     }
 
@@ -15001,6 +15028,7 @@ mod tests {
             }),
             actual_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
+            request_usage: Vec::new(),
         }
     }
 
@@ -16710,6 +16738,7 @@ exit 1
             tokens_read: 10,
             tokens_written: 5,
             tokens_cached: 2,
+            tokens_cache_written: 0,
         };
         let retry_usage = StepUsageMetrics {
             tool_calls: 2,
@@ -16717,6 +16746,7 @@ exit 1
             tokens_read: 20,
             tokens_written: 8,
             tokens_cached: 4,
+            tokens_cache_written: 0,
         };
         let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([(
             "plan".into(),
@@ -16766,6 +16796,7 @@ exit 1
                 tokens_read: 30,
                 tokens_written: 13,
                 tokens_cached: 6,
+                tokens_cache_written: 0,
             }
         );
         assert_eq!(
@@ -16776,14 +16807,51 @@ exit 1
 
     #[tokio::test]
     async fn failed_harness_invocation_persists_queued_usage_snapshot() {
-        let (_temp, target) = temp_git_repo();
         let usage = StepUsageMetrics {
             tool_calls: 1,
             context_window_compactions: 1,
             tokens_read: 42,
             tokens_written: 7,
             tokens_cached: 11,
+            tokens_cache_written: 0,
         };
+        let request_usage = vec![crate::artifacts::RequestUsageRecord {
+            thread_id: Some("thread-1".to_owned()),
+            turn_id: Some("turn-1".to_owned()),
+            input_tokens: 42,
+            output_tokens: 7,
+            cached_input_tokens: 11,
+            cache_write_input_tokens: Some(0),
+            model: Some("gpt-6-astra".to_owned()),
+            service_tier: Some("standard".to_owned()),
+            ..crate::artifacts::RequestUsageRecord::default()
+        }];
+        assert_failed_harness_invocation_persists_usage(usage, request_usage).await;
+    }
+
+    #[tokio::test]
+    async fn failed_harness_invocation_persists_zero_reset_watermark() {
+        let reset = crate::artifacts::RequestUsageRecord {
+            thread_id: Some("thread-1".to_owned()),
+            turn_id: Some("turn-1".to_owned()),
+            cache_write_input_tokens: Some(0),
+            cumulative_watermark: Some(crate::artifacts::RequestUsageWatermark {
+                cache_write_input_tokens: Some(0),
+                ..crate::artifacts::RequestUsageWatermark::default()
+            }),
+            incomplete_reasons: vec!["cumulative_counter_reset".to_owned()],
+            ..crate::artifacts::RequestUsageRecord::default()
+        };
+        assert_failed_harness_invocation_persists_usage(StepUsageMetrics::default(), vec![reset])
+            .await;
+    }
+
+    async fn assert_failed_harness_invocation_persists_usage(
+        usage: StepUsageMetrics,
+        request_usage: Vec<crate::artifacts::RequestUsageRecord>,
+    ) {
+        let (_temp, target) = temp_git_repo();
+        let expected_request_usage = request_usage.clone();
         let mut step =
             read_only_step::<GateResult>("plan", HarnessKind::FakeCodex, Vec::new()).unwrap();
         step.retries.process_retries = 1;
@@ -16800,6 +16868,7 @@ exit 1
                         .send(HarnessStreamEvent::Usage {
                             step_id: request.step_id.clone(),
                             usage,
+                            request_usage: request_usage.clone(),
                         })
                         .expect("usage receiver");
                     bail!("codex failed after reporting usage")
@@ -16830,9 +16899,15 @@ exit 1
         assert_eq!(audit.len(), 2);
         assert_eq!(audit[0].status, HarnessInvocationStatus::Failed);
         assert_eq!(audit[0].usage, usage);
+        assert_eq!(audit[0].request_usage, expected_request_usage);
+        assert!(audit[1].request_usage.is_empty());
 
         let metadata = store.read_metadata().unwrap();
         assert_eq!(metadata.step("plan").unwrap().usage, usage);
+        assert_eq!(
+            metadata.step("plan").unwrap().request_usage,
+            expected_request_usage
+        );
     }
 
     #[tokio::test]
@@ -18377,6 +18452,7 @@ exit 1
                         user_question: None,
                         actual_invocation: None,
                         usage: crate::artifacts::StepUsageMetrics::default(),
+                        request_usage: Vec::new(),
                     })
                 })],
             )]));
@@ -21834,6 +21910,7 @@ exit 1
                             user_question: None,
                             actual_invocation: None,
                             usage: crate::artifacts::StepUsageMetrics::default(),
+                            request_usage: Vec::new(),
                         })
                     }
                 })],
@@ -24311,6 +24388,7 @@ exit 1
             tokens_read: 120,
             tokens_written: 33,
             tokens_cached: 44,
+            tokens_cache_written: 0,
         };
         let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([
             (
@@ -24422,6 +24500,7 @@ exit 1
             tokens_read: 80,
             tokens_written: 12,
             tokens_cached: 20,
+            tokens_cache_written: 0,
         };
         let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([
             (

@@ -172,14 +172,30 @@ pub(in crate::tui) struct DashboardCostProjection {
     pub(in crate::tui) known_usd: f64,
     pub(in crate::tui) priceable_attempts: usize,
     pub(in crate::tui) unpriceable_attempts: usize,
+    pub(in crate::tui) incomplete: bool,
+    pub(in crate::tui) unpriced_usage: StepUsageMetrics,
 }
 
 impl DashboardCostProjection {
-    fn add_invocation(&mut self, invocation: &crate::artifacts::HarnessInvocationAudit) {
-        match estimate_harness_invocations_cost_usd(std::slice::from_ref(invocation)) {
-            Some(cost) => {
-                self.known_usd += cost;
-                self.priceable_attempts = self.priceable_attempts.saturating_add(1);
+    fn add_invocation(
+        &mut self,
+        invocation: &crate::artifacts::HarnessInvocationAudit,
+        period: PricingPeriod,
+    ) {
+        match estimate_harness_invocations_cost_result(std::slice::from_ref(invocation), period) {
+            Some(result) => {
+                if let Some(cost) = result.amount() {
+                    self.known_usd += cost;
+                    self.priceable_attempts = self.priceable_attempts.saturating_add(1);
+                } else {
+                    self.unpriceable_attempts = self.unpriceable_attempts.saturating_add(1);
+                }
+                self.incomplete |= result.is_incomplete();
+                self.unpriced_usage
+                    .saturating_add_assign(result.unpriced_usage);
+                if result.is_partial() {
+                    self.unpriceable_attempts = self.unpriceable_attempts.saturating_add(1);
+                }
             }
             None => {
                 self.unpriceable_attempts = self.unpriceable_attempts.saturating_add(1);
@@ -195,6 +211,9 @@ impl DashboardCostProjection {
         self.unpriceable_attempts = self
             .unpriceable_attempts
             .saturating_add(other.unpriceable_attempts);
+        self.incomplete |= other.incomplete;
+        self.unpriced_usage
+            .saturating_add_assign(other.unpriced_usage);
     }
 }
 
@@ -228,6 +247,7 @@ struct DashboardAuditCacheEntry {
 
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct DashboardAuditCache {
+    pricing_period: PricingPeriod,
     entries: BTreeMap<Uuid, DashboardAuditCacheEntry>,
 }
 
@@ -253,7 +273,12 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
     mut recent_cache: RecentTaskCache,
     mut audit_cache: DashboardAuditCache,
     output_requests: Vec<TaskOutputProjectionRequest>,
+    period: PricingPeriod,
 ) -> Result<TaskDashboardSnapshot> {
+    if audit_cache.pricing_period != period {
+        audit_cache.entries.clear();
+        audit_cache.pricing_period = period;
+    }
     record_projection_load();
     let tasks = load_recent_tasks_cached(base, &mut recent_cache)?;
     let interactive_sessions = load_interactive_sessions(base)?;
@@ -265,7 +290,7 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
         let projection = match audit_cache.entries.get(&task.metadata.id) {
             Some(entry) if entry.signature == signature => entry.projection.clone(),
             _ => {
-                let projection = load_dashboard_task_projection(task, &signature);
+                let projection = load_dashboard_task_projection(task, &signature, period);
                 audit_cache.entries.insert(
                     task.metadata.id,
                     DashboardAuditCacheEntry {
@@ -336,6 +361,7 @@ fn dashboard_audit_signature(task: &RecentTask) -> Vec<AuditFileSignature> {
 fn load_dashboard_task_projection(
     task: &RecentTask,
     signature: &[AuditFileSignature],
+    period: PricingPeriod,
 ) -> DashboardTaskProjection {
     let mut projection = DashboardTaskProjection {
         final_patch_ready: final_patch_path_is_real(task.task_dir.join("final.patch")),
@@ -370,7 +396,7 @@ fn load_dashboard_task_projection(
             .entry(execution.step_id.clone())
             .or_default();
         for invocation in &invocations {
-            step.cost.add_invocation(invocation);
+            step.cost.add_invocation(invocation, period);
             step.context_window_compactions = step
                 .context_window_compactions
                 .saturating_add(invocation.usage.context_window_compactions);
@@ -386,10 +412,16 @@ fn load_dashboard_task_projection(
             if (step_metadata.attempts > 0 && step_metadata.harness.is_some())
                 || step_metadata.latest_harness_invocation.is_some()
             {
-                match estimate_step_cost_usd(step_metadata) {
-                    Some(cost) => {
-                        step.cost.known_usd += cost;
-                        step.cost.priceable_attempts = 1;
+                match estimate_step_cost_result_at(step_metadata, period) {
+                    Some(result) => {
+                        if let Some(cost) = result.amount() {
+                            step.cost.known_usd += cost;
+                            step.cost.priceable_attempts = 1;
+                        } else {
+                            step.cost.unpriceable_attempts = 1;
+                        }
+                        step.cost.incomplete = result.is_incomplete();
+                        step.cost.unpriced_usage = result.unpriced_usage;
                     }
                     None => step.cost.unpriceable_attempts = 1,
                 }
@@ -525,9 +557,15 @@ impl TuiApp {
         let tx = app_tx.clone();
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
-                load_task_dashboard_snapshot(&base, recent_cache, audit_cache, output_requests)
-                    .map(Box::new)
-                    .map_err(|error| format!("{error:#}"))
+                load_task_dashboard_snapshot(
+                    &base,
+                    recent_cache,
+                    audit_cache,
+                    output_requests,
+                    PricingPeriod::current(),
+                )
+                .map(Box::new)
+                .map_err(|error| format!("{error:#}"))
             })
             .await
             .map_err(|error| format!("{error:#}"))

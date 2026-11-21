@@ -183,6 +183,7 @@ fn step_task_metadata_timestamps_deserialize_legacy_runs() {
     assert!(parsed.warnings.is_empty());
     assert!(parsed.latest_harness_invocation.is_none());
     assert!(parsed.usage.is_empty());
+    assert!(parsed.request_usage.is_empty());
     assert_eq!(parsed.retry_state, StepRetryState::default());
 }
 
@@ -247,6 +248,7 @@ fn step_usage_metrics_serialize_sparsely() {
     .unwrap();
     assert_eq!(legacy_usage.context_window_compactions, 2);
     assert_eq!(legacy_usage.tokens_read, 100);
+    assert_eq!(legacy_usage.tokens_cache_written, 0);
 
     let step = Step::harness::<GateResult>(
         "plan",
@@ -270,6 +272,7 @@ fn step_usage_metrics_serialize_sparsely() {
         tokens_read: 100,
         tokens_written: 25,
         tokens_cached: 10,
+        tokens_cache_written: 0,
     };
     let value = serde_json::to_value(&populated).unwrap();
     assert_eq!(
@@ -298,6 +301,7 @@ fn harness_invocation_usage_deserializes_legacy_and_serializes_sparsely() {
     }))
     .unwrap();
     assert!(legacy.usage.is_empty());
+    assert!(legacy.request_usage.is_empty());
 
     let mut populated = legacy;
     populated.usage = StepUsageMetrics {
@@ -306,6 +310,7 @@ fn harness_invocation_usage_deserializes_legacy_and_serializes_sparsely() {
         tokens_read: 10,
         tokens_written: 5,
         tokens_cached: 0,
+        tokens_cache_written: 0,
     };
     let value = serde_json::to_value(&populated).unwrap();
     assert_eq!(
@@ -317,6 +322,28 @@ fn harness_invocation_usage_deserializes_legacy_and_serializes_sparsely() {
             "tokens_written": 5
         })
     );
+
+    populated.request_usage.push(RequestUsageRecord {
+        thread_id: Some("thread-1".to_owned()),
+        turn_id: Some("turn-1".to_owned()),
+        input_tokens: 10,
+        output_tokens: 5,
+        cached_input_tokens: 2,
+        cache_write_input_tokens: Some(1),
+        model: Some("gpt-6-astra".to_owned()),
+        service_tier: Some("priority".to_owned()),
+        cumulative_watermark: Some(RequestUsageWatermark {
+            input_tokens: 10,
+            output_tokens: 5,
+            cached_input_tokens: 2,
+            cache_write_input_tokens: Some(1),
+        }),
+        incomplete_reasons: Vec::new(),
+    });
+    let value = serde_json::to_value(&populated).unwrap();
+    assert_eq!(value["request_usage"][0]["model"], json!("gpt-6-astra"));
+    let round_trip: HarnessInvocationAudit = serde_json::from_value(value).unwrap();
+    assert_eq!(round_trip.request_usage, populated.request_usage);
 }
 
 #[test]

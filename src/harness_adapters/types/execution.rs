@@ -48,6 +48,7 @@ pub enum HarnessStreamEvent {
     Usage {
         step_id: String,
         usage: crate::artifacts::StepUsageMetrics,
+        request_usage: Vec<crate::artifacts::RequestUsageRecord>,
     },
 }
 

@@ -1,5 +1,6 @@
 use super::deps::*;
 use super::*;
+use crate::artifacts::StepUsageMetrics;
 use crate::harness_output::BoundedTextTail;
 
 mod messages;
@@ -41,6 +42,7 @@ pub(super) async fn run_codex_app_server(mut request: HarnessRequest) -> Result<
     let original_prompt = params::prompt_for_codex_app_server_log(&request)?;
     let deadline = codex_wall_deadline(request.timeout);
     let mut idle_recoveries = 0;
+    let mut retained_usage = (StepUsageMetrics::default(), Vec::new());
 
     loop {
         let CodexAppServerTurnResult {
@@ -48,6 +50,7 @@ pub(super) async fn run_codex_app_server(mut request: HarnessRequest) -> Result<
             final_message_text,
             actual_invocation,
             usage,
+            request_usage,
         } = turn::run_codex_app_server_turn(
             &mut request,
             &original_prompt,
@@ -55,6 +58,7 @@ pub(super) async fn run_codex_app_server(mut request: HarnessRequest) -> Result<
             &mut stderr,
             &mut idle_recoveries,
             deadline,
+            retained_usage,
         )
         .await?;
 
@@ -69,9 +73,13 @@ pub(super) async fn run_codex_app_server(mut request: HarnessRequest) -> Result<
                     user_question: Some(user_question),
                     actual_invocation,
                     usage,
+                    request_usage,
                 });
             }
-            CodexTurnOutcome::RestartAppServer => continue,
+            CodexTurnOutcome::RestartAppServer => {
+                retained_usage = (usage, request_usage);
+                continue;
+            }
         };
         let text = final_turn_text(&turn)
             .or(final_message_text)
@@ -97,6 +105,7 @@ pub(super) async fn run_codex_app_server(mut request: HarnessRequest) -> Result<
             user_question: None,
             actual_invocation,
             usage,
+            request_usage,
         });
     }
 }

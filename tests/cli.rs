@@ -734,6 +734,7 @@ fn queue_show_text_includes_recovery_lines_but_json_stays_persisted() {
         pooled_worktree_path: Some("pool/rehearsal".into()),
         rehearsed_patch_path: Some(".forgra/queue/rehearsed.patch".into()),
         failure_reason: Some("resolver failed".to_owned()),
+        target_head_ref: None,
         target_replay_started: false,
     });
     item.conflict_resolution = Some(QueueConflictResolutionMetadata {

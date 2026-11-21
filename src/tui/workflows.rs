@@ -352,19 +352,10 @@ impl TuiApp {
     }
 
     pub(super) fn effective_workflow_git_delivery(&self, workflow_id: &str) -> TaskDeliveryOptions {
-        self.workflow_git_delivery
-            .get(workflow_id)
-            .copied()
-            .unwrap_or_else(|| self.inherited_workflow_git_delivery())
-            .normalized()
-    }
-
-    fn inherited_workflow_git_delivery(&self) -> TaskDeliveryOptions {
-        if self.github_settings.pr_mode == GitHubPrMode::PullRequest {
-            TaskDeliveryOptions::pull_request()
-        } else {
-            TaskDeliveryOptions::current_branch(self.remote_push_after_task_delivery)
-        }
+        self.github_settings.pr_mode.workflow_delivery(
+            self.workflow_git_delivery.get(workflow_id).copied(),
+            self.remote_push_after_task_delivery,
+        )
     }
 
     pub(super) fn update_workflow_git_delivery(

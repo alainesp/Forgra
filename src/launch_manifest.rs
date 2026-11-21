@@ -6,8 +6,11 @@ use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::artifacts::{ArtifactStore, StepStatus, TaskStatus, write_json};
+use crate::artifacts::{ArtifactStore, StepStatus, TaskDeliveryOptions, TaskStatus, write_json};
+use crate::connectors::ConnectorConfig;
+use crate::github::GitHubPrMode;
 use crate::harness_adapters::HarnessAdapterMap;
+use crate::runtime_config::tui_document::{GitConfig, read_strict};
 use crate::task_options::TaskOptions;
 use crate::task_runner::{TaskControl, TaskOutcome, TaskRunner};
 use crate::workflows::built_in_registry;
@@ -112,6 +115,45 @@ impl TuiLaunchManifest {
             }
         }
     }
+}
+
+pub(crate) fn prepare_triggered_workflow_launch(
+    base: &Utf8Path,
+    workflow_id: &str,
+    input: WorkflowInput,
+    jobs: usize,
+    mut options: TaskOptions,
+) -> Result<(TaskOutcome, TuiLaunchManifest)> {
+    if options.git_delivery().is_none() {
+        let delivery = match read_strict(base) {
+            Ok(Some(document)) => {
+                let connectors = ConnectorConfig::from(document.connectors).normalized()?;
+                let mode = connectors
+                    .default_code_host_config()
+                    .map(|host| host.config.pr_mode)
+                    .unwrap_or_default();
+                mode.workflow_delivery(
+                    document.workflow_git_delivery.get(workflow_id).copied(),
+                    document.git.remote_push_after_task_delivery,
+                )
+            }
+            Ok(None) => GitHubPrMode::default()
+                .workflow_delivery(None, GitConfig::default().remote_push_after_task_delivery),
+            Err(_) => TaskDeliveryOptions::current_branch(false),
+        };
+        options = options.with_git_delivery(delivery);
+    }
+    let outcome = TaskRunner::new(built_in_registry()?, HarnessAdapterMap::real())
+        .prepare_start_with_storage_base(
+            workflow_id,
+            input.clone(),
+            jobs,
+            options.clone(),
+            Some(base),
+        )?;
+    let manifest = TuiLaunchManifest::start_workflow(workflow_id.to_owned(), input, jobs, options);
+    write_tui_launch_manifest(&outcome.task_dir, &manifest)?;
+    Ok((outcome, manifest))
 }
 
 pub async fn execute_tui_launch_manifest(

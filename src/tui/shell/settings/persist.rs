@@ -155,14 +155,12 @@ impl TuiApp {
         if !self.ensure_workspace_owner("update TUI settings") {
             return;
         }
-        self.remote_push_after_task_delivery = !self.remote_push_after_task_delivery;
-        match save_tui_git_config(
-            &self.state_dir,
-            GitConfig {
-                remote_push_after_task_delivery: self.remote_push_after_task_delivery,
-            },
-        ) {
+        let git = GitConfig {
+            remote_push_after_task_delivery: !self.remote_push_after_task_delivery,
+        };
+        match save_tui_git_config(&self.state_dir, git) {
             Ok(()) => {
+                self.remote_push_after_task_delivery = git.remote_push_after_task_delivery;
                 self.config_warning = None;
                 self.status_message = Some(format!(
                     "remote push after apply {}",
@@ -170,6 +168,7 @@ impl TuiApp {
                 ));
             }
             Err(error) => {
+                self.remote_push_after_task_delivery = false;
                 self.error_message = Some(format!("TUI config save failed: {error:#}"));
             }
         }

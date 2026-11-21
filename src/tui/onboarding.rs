@@ -145,7 +145,7 @@ impl OnboardingAutomationChoice {
     }
 
     fn remote_push_after_task_delivery(self) -> bool {
-        matches!(self, Self::Auto)
+        matches!(self, Self::SemiAuto | Self::Auto)
     }
 }
 

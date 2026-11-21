@@ -13,13 +13,11 @@ use super::types::{
     AutomationRuleConfig, AutomationRunReport, AutomationSkippedRule, AutomationState,
 };
 use crate::artifacts::TaskStatus;
-use crate::harness_adapters::HarnessAdapterMap;
 use crate::launch_manifest::{
-    TuiLaunchManifest, execute_tui_launch_manifest, read_tui_launch_manifest,
-    write_tui_launch_manifest,
+    TuiLaunchManifest, execute_tui_launch_manifest, prepare_triggered_workflow_launch,
+    read_tui_launch_manifest, write_tui_launch_manifest,
 };
-use crate::task_runner::{TaskControl, TaskOptions, TaskRunner};
-use crate::workflows::built_in_registry;
+use crate::task_runner::{TaskControl, TaskOptions};
 use crate::workflows::types::WorkflowInput;
 
 pub(super) struct AutomationLaunchRequest {
@@ -63,16 +61,8 @@ pub(super) fn prepare_automation_launch(
         fired_at,
         next_due,
     } = request;
-    let outcome = TaskRunner::new(built_in_registry()?, HarnessAdapterMap::real())
-        .prepare_start_with_storage_base(
-            &workflow_id,
-            input.clone(),
-            jobs,
-            options.clone(),
-            Some(base),
-        )?;
-    let manifest = TuiLaunchManifest::start_workflow(workflow_id, input, jobs, options);
-    write_tui_launch_manifest(&outcome.task_dir, &manifest)?;
+    let (outcome, manifest) =
+        prepare_triggered_workflow_launch(base, &workflow_id, input, jobs, options)?;
 
     let rule_state = state.rule_mut(&rule_id);
     rule_state.fired_keys.insert(fire_key.clone());
@@ -272,7 +262,8 @@ mod tests {
     };
     use crate::automation::types::{AutomationTriggerConfig, EverySchedule};
     use crate::harness_adapters::{
-        FakeAction, FakeEffect, FakeHarnessAdapter, HarnessQuestionKind, HarnessUserQuestion,
+        FakeAction, FakeEffect, FakeHarnessAdapter, HarnessAdapterMap, HarnessQuestionKind,
+        HarnessUserQuestion,
     };
     use crate::launch_manifest::{
         execute_tui_launch_manifest_with_test_adapters, tui_launch_manifest_path,
@@ -283,6 +274,7 @@ mod tests {
         reconcile_pending_task_deliveries,
     };
     use crate::task_runner::{answer_user_step, historical_auto_learn_test_graph};
+    use crate::workflows::built_in_registry;
     use crate::workflows::types::{HarnessKind, TaskAutomationMode, UserQuestionOption};
 
     fn launch_request(
@@ -320,6 +312,13 @@ mod tests {
     #[test]
     fn prepares_ordinary_launch_manifest_metadata_and_common_fire_state() {
         let (_temp, root) = crate::test_support::temp_git_repo();
+        crate::runtime_config::tui_document::update_workflow_git_delivery(
+            &root,
+            Some(json!({
+                "ask": { "branch_mode": "current_branch", "push": false, "pull_request": false }
+            })),
+        )
+        .unwrap();
         let next_due = OffsetDateTime::from_unix_timestamp(1_700_003_600).unwrap();
         let mut state = AutomationState::new();
 
@@ -338,6 +337,17 @@ mod tests {
         let tasks = load_task_metadata(&root).unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].metadata.id, launch.task_id);
+        let expected = Some(crate::artifacts::TaskDeliveryOptions::current_branch(false));
+        assert_eq!(tasks[0].metadata.git_delivery, expected);
+        assert_eq!(
+            read_tui_launch_manifest(&tasks[0].task_dir)
+                .unwrap()
+                .workflow_options()
+                .unwrap()
+                .git_delivery()
+                .copied(),
+            expected
+        );
         assert_eq!(
             tasks[0]
                 .metadata

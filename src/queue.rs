@@ -56,8 +56,7 @@ use crate::prompt_catalog::{PromptCatalog, PromptSnapshot, PromptValues};
 use crate::task_checks::prepare_queue_check_rework;
 use crate::task_delivery::{
     DeliveryChannel, TaskDeliveryState, classify_task_delivery_for_metadata,
-    delivery_queue_item_matches, delivery_queue_status_is_historical, final_patch_is_real,
-    task_delivery_status_ready,
+    delivery_queue_item_matches, final_patch_is_real, task_delivery_status_ready,
 };
 use crate::workflows::types::{
     CheckCommandResult, CommitMessage, ConflictBlockerKind, ConflictResolutionResult,
@@ -406,7 +405,183 @@ pub enum QueueItemKind {
         task_id: Uuid,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         apply_item_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<RemotePushTarget>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePushTarget {
+    commit: String,
+    #[serde(flatten)]
+    branch: PushBranch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum PushBranch {
+    Resolved(RemoteBranch),
+    FromDelivery { source_ref: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RemoteBranch {
+    remote: String,
+    branch_ref: String,
+}
+
+impl RemoteBranch {
+    fn for_delivery(repo: &GitRepo, source_ref: &str) -> Result<Self> {
+        if !source_ref.starts_with("refs/heads/") {
+            bail!("automatic push requires a delivery on a local branch");
+        }
+        run_git_checked_at(&repo.root, ["check-ref-format", source_ref])?;
+        let mapping = run_git_at(
+            &repo.root,
+            [
+                "for-each-ref",
+                "--format=%(refname)%09%(push:remotename)%09%(push:remoteref)%09%(upstream:remotename)%09%(upstream:remoteref)",
+                source_ref,
+            ],
+        )?;
+        let fields: Vec<_> = mapping
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .split('\t')
+            .collect();
+        let [local, remote, push_ref, upstream_remote, upstream_ref] = fields[..] else {
+            bail!("cannot determine push mapping for delivered branch {source_ref}");
+        };
+        if local != source_ref {
+            bail!("delivered branch {source_ref} no longer exists");
+        }
+        let remotes = run_git_at(&repo.root, ["remote"])?;
+        let names = remotes.lines().collect::<Vec<_>>();
+        let remote = match (remote, names.as_slice()) {
+            ("", [only_remote]) => only_remote,
+            ("", _) => "origin",
+            (configured, _) if names.contains(&configured) => configured,
+            (configured, _) => {
+                bail!("configured push remote '{configured}' does not exist for {source_ref}")
+            }
+        };
+        let branch_ref = if push_ref.is_empty() {
+            // Git exposes an explicit remote push refspec through push:remoteref.
+            // For push.default=upstream the remote branch comes from the upstream.
+            let refspec = run_git_at(
+                &repo.root,
+                [
+                    "config",
+                    "--default",
+                    "",
+                    "--get",
+                    &format!("remote.{remote}.push"),
+                ],
+            )?;
+            if !refspec.trim().is_empty() && refspec.trim() != ":" {
+                bail!("no remote branch mapping for {source_ref} in remote.{remote}.push");
+            }
+            let mode = run_git_at(
+                &repo.root,
+                ["config", "--default", "simple", "--get", "push.default"],
+            )?;
+            match mode.trim().to_ascii_lowercase().as_str() {
+                _ if refspec.trim() == ":" => source_ref,
+                "upstream" | "tracking"
+                    if remote == upstream_remote && !upstream_ref.is_empty() =>
+                {
+                    upstream_ref
+                }
+                "simple" if remote == upstream_remote && source_ref != upstream_ref => {
+                    bail!("push.default=simple requires a same-name upstream for {source_ref}")
+                }
+                "simple" | "current" | "matching" => source_ref,
+                mode => bail!("no push destination for {source_ref} with push.default={mode}"),
+            }
+        } else {
+            push_ref
+        };
+        if !branch_ref.starts_with("refs/heads/") {
+            bail!("push destination for {source_ref} must be a branch: {branch_ref}");
+        }
+        Ok(Self {
+            remote: remote.to_owned(),
+            branch_ref: branch_ref.to_owned(),
+        })
+    }
+}
+
+impl RemotePushTarget {
+    fn legacy(repo: &GitRepo, commit: &str) -> Result<Self> {
+        if !Self::valid_commit_id(commit) {
+            bail!("invalid delivered commit ID");
+        }
+        let refs = run_git_at(
+            &repo.root,
+            [
+                "for-each-ref",
+                "--points-at",
+                commit,
+                "--format=%(HEAD)%09%(refname)",
+                "refs/heads/",
+            ],
+        )?;
+        let mut refs = refs.lines();
+        let source_ref = refs
+            .next()
+            .and_then(|line| line.strip_prefix("*\t"))
+            .filter(|_| refs.next().is_none())
+            .with_context(|| {
+                format!("cannot determine the branch of this older delivery at {commit}")
+            })?;
+        Ok(Self::from_delivery(source_ref, commit))
+    }
+
+    fn from_delivery(source_ref: &str, commit: &str) -> Self {
+        Self {
+            branch: PushBranch::FromDelivery {
+                source_ref: source_ref.to_owned(),
+            },
+            commit: commit.to_owned(),
+        }
+    }
+
+    fn valid_commit_id(commit: &str) -> bool {
+        matches!(commit.len(), 40 | 64)
+            && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && commit.bytes().any(|byte| byte != b'0')
+    }
+
+    fn push(&self, repo: &GitRepo, delivered: &TaskGitCommit) -> Result<GitCommandOutput> {
+        let PushBranch::Resolved(branch) = &self.branch else {
+            bail!("missing resolved remote push destination");
+        };
+        if self.commit != delivered.sha
+            || !Self::valid_commit_id(&self.commit)
+            || !branch.branch_ref.starts_with("refs/heads/")
+        {
+            bail!("invalid remote push target for delivered commit");
+        }
+        run_git_checked_at(&repo.root, ["check-ref-format", &branch.branch_ref])?;
+        // A removed remote name must not be interpreted as a filesystem destination.
+        run_git_checked_at(
+            &repo.root,
+            ["remote", "get-url", "--push", "--", &branch.remote],
+        )?;
+        let refspec = format!("{}:{}", self.commit, branch.branch_ref);
+        run_git_raw_at(
+            &repo.root,
+            [
+                "push",
+                "--no-follow-tags",
+                "--recurse-submodules=check",
+                "--",
+                &branch.remote,
+                &refspec,
+            ],
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,6 +621,8 @@ pub struct QueueConflictResolutionMetadata {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueTaskDeliveryRehearsalMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_head_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_head: Option<String>,
     #[serde(default)]
@@ -1491,6 +1668,7 @@ fn order_queue_items(mut items: Vec<QueueItem>) -> Vec<QueueItem> {
             QueueItemKind::RemotePush {
                 task_id,
                 apply_item_id,
+                ..
             } => Some((*task_id, *apply_item_id)),
             _ => None,
         }) else {
@@ -1765,12 +1943,6 @@ fn reconcile_one_pending_delivery(
 #[cfg(test)]
 fn task_delivery_queue_item_matches(item: &QueueItem, task_id: Uuid) -> bool {
     delivery_queue_item_matches(item, task_id)
-}
-
-fn active_task_delivery_queue_item_matches(item: &QueueItem, task_id: Uuid) -> bool {
-    delivery_queue_item_matches(item, task_id)
-        && !delivery_queue_status_is_historical(item.status)
-        && item.status != QueueItemStatus::Succeeded
 }
 
 fn pending_task_delivery_queue_item_matches(item: &QueueItem, task_id: Uuid) -> bool {
@@ -2792,7 +2964,6 @@ impl QueueExecutor {
             self.store.recover_interrupted()?;
         }
         self.store.cleanup_completed_rehearsal_leases()?;
-        self.ensure_remote_push_items()?;
         let mut report = QueueDrainReport::default();
         loop {
             if self.store.read_state()?.paused {
@@ -2872,80 +3043,73 @@ impl QueueExecutor {
         }
     }
 
-    fn ensure_remote_push_items(&self) -> Result<()> {
+    fn record_delivery_push(&self, apply: &QueueItem, commit: &str) -> Result<()> {
+        let QueueItemKind::TaskDelivery {
+            task_id,
+            destination,
+            ..
+        } = &apply.kind
+        else {
+            bail!("expected a task delivery");
+        };
         let items = self.store.list_items_for_drain()?;
-        for (index, item) in items.iter().enumerate() {
-            let QueueItemKind::TaskDelivery {
-                task_id,
-                destination,
-                ..
-            } = &item.kind
-            else {
-                continue;
-            };
-            let task_id = *task_id;
-            if item.status != QueueItemStatus::Pending
-                || self.has_prior_active_task_delivery_item(&items, index, task_id)
-                || !destination.remote_push_after_current_branch_delivery(
-                    self.options.remote_push_after_task_delivery,
-                )
-                || self.has_relevant_remote_push_after_apply(&items, index, task_id, item.id)
-            {
-                continue;
-            }
-            let push = QueueItem::new(
+        // Queue ordering also associates older pushes that predate apply_item_id.
+        let existing = items
+            .into_iter()
+            .skip_while(|item| item.id != apply.id)
+            .skip(1)
+            .take_while(|item| matches!(item.kind, QueueItemKind::RemotePush { .. }))
+            .find(|item| match item.kind {
                 QueueItemKind::RemotePush {
-                    task_id,
-                    apply_item_id: Some(item.id),
-                },
+                    task_id: id,
+                    apply_item_id,
+                    ..
+                } => id == *task_id && apply_item_id.is_none_or(|id| id == apply.id),
+                _ => false,
+            });
+        let enabled = destination.remote_push_after_current_branch_delivery(
+            self.options.remote_push_after_task_delivery,
+        );
+        match &existing {
+            Some(item) if item.status != QueueItemStatus::Pending => return Ok(()),
+            Some(item)
+                if matches!(
+                    item.kind,
+                    QueueItemKind::RemotePush {
+                        target: Some(_),
+                        ..
+                    }
+                ) =>
+            {
+                return Ok(());
+            }
+            None if !enabled => return Ok(()),
+            _ => {}
+        }
+        let kind = QueueItemKind::RemotePush {
+            task_id: *task_id,
+            apply_item_id: Some(apply.id),
+            target: apply
+                .task_delivery_rehearsal
+                .as_ref()
+                .and_then(|replay| replay.target_head_ref.as_deref())
+                .map(|branch| RemotePushTarget::from_delivery(branch, commit)),
+        };
+        let push = match existing {
+            Some(mut item) => {
+                item.kind = kind;
+                item
+            }
+            None => QueueItem::new(
+                kind,
                 QueueItemSource::System {
                     reason: format!("after delivering task {task_id}"),
                 },
-            );
-            let id = push.id;
-            self.store.write_item(&push)?;
-            self.store
-                .append_log(id, "queued remote push after task apply")?;
-        }
-        Ok(())
-    }
-
-    fn has_prior_active_task_delivery_item(
-        &self,
-        items: &[QueueItem],
-        apply_index: usize,
-        task_id: Uuid,
-    ) -> bool {
-        items
-            .iter()
-            .take(apply_index)
-            .any(|item| active_task_delivery_queue_item_matches(item, task_id))
-    }
-
-    fn has_relevant_remote_push_after_apply(
-        &self,
-        items: &[QueueItem],
-        apply_index: usize,
-        task_id: Uuid,
-        apply_item_id: Uuid,
-    ) -> bool {
-        items
-            .iter()
-            .skip(apply_index + 1)
-            .take_while(|item| matches!(item.kind, QueueItemKind::RemotePush { .. }))
-            .any(|item| match &item.kind {
-                QueueItemKind::RemotePush {
-                    task_id: push_task_id,
-                    apply_item_id: push_apply_item_id,
-                } => {
-                    *push_task_id == task_id
-                        && push_apply_item_id
-                            .as_ref()
-                            .is_none_or(|id| *id == apply_item_id)
-                        && item.status.drain_state() != QueueDrainState::Completed
-                }
-                _ => false,
-            })
+            ),
+        };
+        self.store.write_item(&push)?;
+        self.store
+            .append_log(push.id, "queued remote push for delivered commit")
     }
 
     fn mark_running(&self, item: &mut QueueItem) -> Result<()> {
@@ -3096,19 +3260,43 @@ impl QueueExecutor {
         self.set_phase(item, QueuePhase::Pushing)?;
         let store = self.task_delivery_store_or_block(item, task_id)?;
         let metadata = store.read_metadata()?;
-        if metadata.status != TaskStatus::Completed || metadata.git_commit.is_none() {
+        let Some(commit) = metadata.git_commit.as_ref().filter(|commit| {
+            metadata.status == TaskStatus::Completed
+                && commit.branch.is_none()
+                && metadata.pull_request.is_none()
+        }) else {
             let warning = format!(
-                "remote push skipped because task {task_id} has not been delivered (status {:?})",
+                "remote push skipped because task {task_id} has no current-branch delivery (status {:?})",
                 metadata.status
             );
             item.warnings.push(warning.clone());
             self.store.append_log(item.id, warning)?;
             self.store.write_item(item)?;
             return Ok(());
-        }
+        };
 
         let repo = GitRepo::require(self.store.base())?;
-        let output = run_git_raw_at(&repo.root, ["push"])?;
+        let QueueItemKind::RemotePush { target, .. } = &mut item.kind else {
+            bail!("expected a remote push");
+        };
+        let target = match target {
+            Some(target) => target,
+            None => target.insert(
+                RemotePushTarget::legacy(&repo, &commit.sha)
+                    .inspect_err(|_| item.status = QueueItemStatus::Blocked)?,
+            ),
+        };
+        if let PushBranch::FromDelivery { source_ref } = &target.branch {
+            target.branch = PushBranch::Resolved(
+                RemoteBranch::for_delivery(&repo, source_ref)
+                    .inspect_err(|_| item.status = QueueItemStatus::Blocked)?,
+            );
+        }
+        let target = target.clone();
+        self.store.write_item(item)?;
+        let output = target
+            .push(&repo, commit)
+            .inspect_err(|_| item.status = QueueItemStatus::Blocked)?;
         self.log_git_output(item, &output)?;
         if !output.success {
             item.status = QueueItemStatus::Blocked;
@@ -4015,6 +4203,17 @@ impl QueueExecutor {
             return Ok(false);
         }
         let base_head = self.validate_started_replay_base_head(item)?;
+        if let Some(source_ref) = item
+            .task_delivery_rehearsal
+            .as_ref()
+            .and_then(|r| r.target_head_ref.as_deref())
+            && run_git_at(&repo.root, ["rev-parse", "--symbolic-full-name", "HEAD"])?.trim()
+                != source_ref
+        {
+            let reason = format!("restore the delivery checkout to {source_ref} before retrying");
+            self.block_started_task_delivery_recovery(item, &reason)?;
+            bail!("{reason}");
+        }
         let replay = self.validate_started_replay_patch(item)?;
         if repo.is_clean()? {
             let actual_head = repo.head_sha()?;
@@ -4225,7 +4424,9 @@ impl QueueExecutor {
         metadata: &mut TaskMetadata,
     ) -> Result<()> {
         metadata.set_status(TaskStatus::Completed);
-        metadata.git_commit = Some(task_delivery_head_commit(item, repo)?);
+        let commit = task_delivery_head_commit(item, repo)?;
+        self.record_delivery_push(item, &commit.sha)?;
+        metadata.git_commit = Some(commit);
         metadata.pull_request = None;
         metadata.touch();
         store.write_runtime_metadata_preserving_user_fields_and_sync_parent_subtask(metadata)?;
@@ -4542,6 +4743,7 @@ impl QueueExecutor {
             pooled_worktree_path: Some(rehearsal_worktree.clone()),
             rehearsed_patch_path: None,
             failure_reason: None,
+            target_head_ref: None,
             target_replay_started: false,
         });
         item.conflict_resolution = None;
@@ -4785,6 +4987,11 @@ impl QueueExecutor {
         }
         self.set_phase(item, QueuePhase::ApplyingPatch)?;
         if let Some(metadata) = item.task_delivery_rehearsal.as_mut() {
+            metadata.target_head_ref = Some(
+                run_git_at(&repo.root, ["rev-parse", "--symbolic-full-name", "HEAD"])?
+                    .trim()
+                    .to_owned(),
+            );
             metadata.target_replay_started = true;
         }
         self.store.write_item(item)?;
@@ -8346,6 +8553,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn issue_delivery_defaults_to_pushing_the_current_branch() {
+        use crate::runtime_config::tui_document::read_remote_push_after_task_delivery;
+
+        let (_temp, root) = temp_git_repo();
+        let remote = configure_local_origin(&root);
+        run_git_checked_at(&root, ["push", "-u", "origin", "HEAD"]).unwrap();
+        let branch = current_branch(&root);
+        let original = GitRepo::require(&root).unwrap().head_sha().unwrap();
+        run_git_checked_at(&root, ["checkout", "-b", "unrelated"]).unwrap();
+        run_git_checked_at(&root, ["push", "origin", "unrelated"]).unwrap();
+        commit_readme(
+            &root,
+            "private local change\n",
+            "Keep unrelated commit local",
+        );
+        run_git_checked_at(&root, ["checkout", &branch]).unwrap();
+        run_git_checked_at(&root, ["config", "push.default", "matching"]).unwrap();
+        fs::write(
+            forgra_root(&root).join("tui.json"),
+            r#"{"connectors":{"code_hosts":{"github":{"enabled":true,"provider":"github","repo":"owner/repo"}}}}"#,
+        )
+        .unwrap();
+        let (store, mut metadata) = completed_task_delivery_fixture(&root, "issue change\n");
+        metadata.tracker_source = Some(TrackerItemSource {
+            connector_id: Some("issues".to_owned()),
+            provider: TrackerProvider::GitHub,
+            remote_id: "1001".to_owned(),
+            remote_key: "42".to_owned(),
+            url: "https://github.com/owner/repo/issues/42".to_owned(),
+            original_labels: Vec::new(),
+            labels: Vec::new(),
+        });
+        store.replace_metadata(&metadata).unwrap();
+        let first_item = enqueue_git_command(&root, vec!["status".to_owned()], false).unwrap();
+        let enqueue_root = root.clone();
+        let api = Arc::new(CapturingGitHubApiForQueue::default());
+        let report =
+            QueueExecutor::new(root.clone(), commit_message_adapters("Deliver issue", None))
+                .with_before_execute_item(move |item| {
+                    if item.id == first_item {
+                        enqueue_task_delivery_from_metadata(
+                            &enqueue_root,
+                            &metadata,
+                            crate::artifacts::FINAL_PATCH_SELECTOR,
+                        )
+                        .unwrap();
+                    }
+                })
+                .with_github_api(api.clone())
+                .with_options(QueueExecutorOptions {
+                    remote_push_after_task_delivery: read_remote_push_after_task_delivery(&root),
+                    ..QueueExecutorOptions::default()
+                })
+                .drain()
+                .await
+                .unwrap();
+
+        assert!(report.blocked.is_none(), "{report:?}");
+        assert!(api.payloads().is_empty());
+        let delivered = store.read_metadata().unwrap();
+        assert!(delivered.pull_request.is_none());
+        assert_eq!(
+            run_git_at(&remote, ["rev-parse", "refs/heads/unrelated"])
+                .unwrap()
+                .trim(),
+            original
+        );
+        let sha = delivered.git_commit.unwrap().sha;
+        assert_eq!(current_branch(&root), branch);
+        assert_eq!(GitRepo::require(&root).unwrap().head_sha().unwrap(), sha);
+        assert_eq!(
+            fs::read_to_string(root.join("README.md")).unwrap(),
+            "issue change\n"
+        );
+        assert_eq!(
+            run_git_at(&remote, ["rev-parse", &format!("refs/heads/{branch}")])
+                .unwrap()
+                .trim(),
+            sha
+        );
+    }
+
+    #[tokio::test]
     async fn disabled_remote_push_option_creates_no_push_item() {
         let (_temp, root) = temp_git_repo();
         let (_store, metadata) = completed_task_delivery_fixture(&root, "no push\n");
@@ -8426,6 +8716,8 @@ mod tests {
         let (_temp, root) = temp_git_repo();
         let store = QueueStore::new(root.clone());
         let task_id = Uuid::new_v4();
+        let repo = GitRepo::require(&root).unwrap();
+        let commit = repo.head_sha().unwrap();
 
         let explicit_off = QueueItem::new(
             QueueItemKind::TaskDelivery {
@@ -8441,7 +8733,7 @@ mod tests {
                 remote_push_after_task_delivery: true,
                 ..QueueExecutorOptions::default()
             })
-            .ensure_remote_push_items()
+            .record_delivery_push(&explicit_off, &commit)
             .unwrap();
         assert!(
             store
@@ -8463,7 +8755,7 @@ mod tests {
         let explicit_on_id = explicit_on.id;
         store.write_item(&explicit_on).unwrap();
         QueueExecutor::new(root.clone(), HarnessAdapterMap::new())
-            .ensure_remote_push_items()
+            .record_delivery_push(&explicit_on, &commit)
             .unwrap();
         let items = store.list_items().unwrap();
         assert!(items.iter().any(|item| {
@@ -8471,7 +8763,7 @@ mod tests {
                 item.kind,
                 QueueItemKind::RemotePush {
                     task_id: item_task_id,
-                    apply_item_id: Some(apply_item_id)
+                    apply_item_id: Some(apply_item_id), ..
                 } if item_task_id == task_id && apply_item_id == explicit_on_id
             )
         }));
@@ -8481,7 +8773,8 @@ mod tests {
     async fn enabled_remote_push_option_inserts_push_after_task_delivery_before_later_work() {
         let (_temp, root) = temp_git_repo();
         let store = QueueStore::new(root.clone());
-        let task_id = Uuid::new_v4();
+        let (_, metadata) = completed_task_delivery_fixture(&root, "delivered change\n");
+        let task_id = metadata.id;
         let now = OffsetDateTime::now_utc();
         let mut apply = QueueItem::new(
             QueueItemKind::TaskDelivery {
@@ -8508,34 +8801,39 @@ mod tests {
         later.updated_at = later.created_at;
         store.write_item(&later).unwrap();
 
-        let report = QueueExecutor::new(root.clone(), HarnessAdapterMap::new())
-            .with_options(QueueExecutorOptions {
-                remote_push_after_task_delivery: true,
-                ..QueueExecutorOptions::default()
-            })
-            .drain()
-            .await
-            .unwrap();
+        let report =
+            QueueExecutor::new(root.clone(), commit_message_adapters("Deliver task", None))
+                .with_options(QueueExecutorOptions {
+                    remote_push_after_task_delivery: true,
+                    ..QueueExecutorOptions::default()
+                })
+                .drain()
+                .await
+                .unwrap();
 
-        assert_eq!(report.processed, 1);
+        assert_eq!(report.processed, 2);
+        assert_eq!(report.blocked.unwrap().phase, QueuePhase::Pushing);
         let items = QueueStore::new(root).list_items().unwrap();
         assert!(matches!(items[0].kind, QueueItemKind::TaskDelivery { .. }));
         assert!(matches!(
             items[1].kind,
             QueueItemKind::RemotePush {
                 task_id: item_task_id,
-                apply_item_id: Some(apply_item_id)
+                apply_item_id: Some(apply_item_id), ..
             } if item_task_id == task_id && apply_item_id == apply.id
         ));
         assert!(matches!(items[2].kind, QueueItemKind::GitCommand { .. }));
-        assert_eq!(items[1].status, QueueItemStatus::Pending);
+        assert_eq!(items[1].status, QueueItemStatus::Blocked);
+        assert_eq!(items[2].status, QueueItemStatus::Pending);
     }
 
-    #[test]
-    fn remote_push_after_apply_skips_duplicate_active_delivery_item() {
+    #[tokio::test]
+    async fn remote_push_after_apply_skips_duplicate_active_delivery_item() {
         let (_temp, root) = temp_git_repo();
         let store = QueueStore::new(root.clone());
-        let task_id = Uuid::new_v4();
+        let (_, metadata) = completed_task_delivery_fixture(&root, "deliver once\n");
+        configure_local_origin(&root);
+        let task_id = metadata.id;
         let now = OffsetDateTime::now_utc();
         let mut first = QueueItem::new(
             QueueItemKind::TaskDelivery {
@@ -8563,14 +8861,17 @@ mod tests {
         let duplicate_id = duplicate.id;
         store.write_item(&duplicate).unwrap();
 
-        QueueExecutor::new(root, HarnessAdapterMap::new())
+        let report = QueueExecutor::new(root, commit_message_adapters("Deliver task", None))
             .with_options(QueueExecutorOptions {
                 remote_push_after_task_delivery: true,
                 ..QueueExecutorOptions::default()
             })
-            .ensure_remote_push_items()
+            .drain()
+            .await
             .unwrap();
 
+        assert!(report.blocked.is_none(), "{report:?}");
+        assert_eq!(report.processed, 3);
         let pushes = store
             .list_items()
             .unwrap()
@@ -8608,6 +8909,7 @@ mod tests {
             QueueItemKind::RemotePush {
                 task_id,
                 apply_item_id: None,
+                target: None,
             },
             QueueItemSource::System {
                 reason: "after delivering task".to_owned(),
@@ -8652,8 +8954,10 @@ mod tests {
                 ..QueueExecutorOptions::default()
             },
         );
-        executor.ensure_remote_push_items().unwrap();
-        executor.ensure_remote_push_items().unwrap();
+        let repo = GitRepo::require(&root).unwrap();
+        let commit = repo.head_sha().unwrap();
+        executor.record_delivery_push(&fresh, &commit).unwrap();
+        executor.record_delivery_push(&fresh, &commit).unwrap();
 
         let items = store.list_items().unwrap();
         let fresh_index = items
@@ -8664,7 +8968,7 @@ mod tests {
             items[fresh_index + 1].kind,
             QueueItemKind::RemotePush {
                 task_id: item_task_id,
-                apply_item_id: Some(apply_item_id)
+                apply_item_id: Some(apply_item_id), ..
             } if item_task_id == task_id && apply_item_id == fresh_id
         ));
         assert_eq!(items[fresh_index + 1].status, QueueItemStatus::Pending);
@@ -8676,7 +8980,7 @@ mod tests {
                         item.kind,
                         QueueItemKind::RemotePush {
                             task_id: item_task_id,
-                            apply_item_id: Some(apply_item_id)
+                            apply_item_id: Some(apply_item_id), ..
                         } if item_task_id == task_id && apply_item_id == fresh_id
                     )
                 })
@@ -8691,7 +8995,12 @@ mod tests {
         let (_remote_temp, remote_root) = temp_utf8_dir();
         run_git_checked_at(&remote_root, ["init", "--bare"]).unwrap();
         run_git_checked_at(&root, ["remote", "add", "origin", remote_root.as_str()]).unwrap();
-        run_git_checked_at(&root, ["push", "-u", "origin", "HEAD"]).unwrap();
+        run_git_checked_at(
+            &root,
+            ["push", "-u", "origin", "HEAD:refs/heads/integration"],
+        )
+        .unwrap();
+        run_git_checked_at(&root, ["config", "push.default", "upstream"]).unwrap();
         fs::write(root.join("README.md"), "pushed change\n").unwrap();
         commit_all(&root, "Apply and push");
         let repo = GitRepo::require(&root).unwrap();
@@ -8709,6 +9018,7 @@ mod tests {
             QueueItemKind::RemotePush {
                 task_id: metadata.id,
                 apply_item_id: None,
+                target: None,
             },
             QueueItemSource::System {
                 reason: "test".to_owned(),
@@ -8729,8 +9039,128 @@ mod tests {
         let upstream = crate::git::run_git_at(&root, ["rev-parse", "@{upstream}"]).unwrap();
         assert_eq!(head.trim(), upstream.trim());
         let push = queue_store.read_item(push_id).unwrap();
+        let QueueItemKind::RemotePush {
+            target: Some(target),
+            ..
+        } = &push.kind
+        else {
+            panic!("expected a pinned push target");
+        };
+        assert_eq!(target.commit, head.trim());
+        assert_eq!(
+            target.branch,
+            PushBranch::Resolved(RemoteBranch {
+                remote: "origin".to_owned(),
+                branch_ref: "refs/heads/integration".to_owned(),
+            })
+        );
+        assert_eq!(
+            run_git_at(
+                &remote_root,
+                ["for-each-ref", "--format=%(refname)", "refs/heads/"]
+            )
+            .unwrap()
+            .trim(),
+            "refs/heads/integration"
+        );
         assert_eq!(push.status, QueueItemStatus::Succeeded);
         assert_eq!(push.phase, QueuePhase::Completed);
+    }
+
+    #[test]
+    fn remote_push_uses_the_delivery_branch_refspec() {
+        let (_temp, root) = temp_git_repo();
+        configure_local_origin(&root);
+        let branch = current_branch(&root);
+        run_git_checked_at(
+            &root,
+            [
+                "config",
+                "remote.origin.push",
+                "refs/heads/*:refs/heads/published/*",
+            ],
+        )
+        .unwrap();
+        run_git_checked_at(&root, ["checkout", "-b", "other"]).unwrap();
+        let resolved = RemoteBranch::for_delivery(
+            &GitRepo::require(&root).unwrap(),
+            &format!("refs/heads/{branch}"),
+        )
+        .unwrap();
+        assert_eq!(resolved.remote, "origin");
+        assert_eq!(
+            resolved.branch_ref,
+            format!("refs/heads/published/{branch}")
+        );
+    }
+
+    #[test]
+    fn remote_push_blocks_parent_with_unpublished_submodule_commit() {
+        let (_temp, root) = temp_git_repo();
+        let remote = configure_local_origin(&root);
+        let (_sub_temp, submodule_origin) = temp_git_repo();
+        run_git_checked_at(
+            &root,
+            [
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                submodule_origin.as_str(),
+                "dependency",
+            ],
+        )
+        .unwrap();
+        commit_all(&root, "Add dependency");
+        run_git_checked_at(&root, ["push", "-u", "origin", "HEAD"]).unwrap();
+        let branch = current_branch(&root);
+        let branch_ref = format!("refs/heads/{branch}");
+        let repo = GitRepo::require(&root).unwrap();
+        let original = repo.head_sha().unwrap();
+        let submodule = root.join("dependency");
+        run_git_checked_at(
+            &submodule,
+            [
+                "-c",
+                "user.name=Test User",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "Unpublished dependency",
+            ],
+        )
+        .unwrap();
+        commit_all(&root, "Update dependency");
+        run_git_checked_at(&root, ["config", "push.recurseSubmodules", "check"]).unwrap();
+        let commit = TaskGitCommit {
+            sha: repo.head_sha().unwrap(),
+            subject: None,
+            branch: None,
+            committed_at: OffsetDateTime::now_utc(),
+        };
+        let target = RemotePushTarget {
+            commit: commit.sha.clone(),
+            branch: PushBranch::Resolved(RemoteBranch::for_delivery(&repo, &branch_ref).unwrap()),
+        };
+        let output = target.push(&repo, &commit).unwrap();
+        assert!(!output.success, "{output:?}");
+        assert_eq!(
+            run_git_at(&remote, ["rev-parse", &branch_ref])
+                .unwrap()
+                .trim(),
+            original
+        );
+        run_git_checked_at(&submodule, ["push", "origin", "HEAD:refs/heads/published"]).unwrap();
+        let output = target.push(&repo, &commit).unwrap();
+        assert!(output.success, "{output:?}");
+        assert_eq!(
+            run_git_at(&remote, ["rev-parse", &branch_ref])
+                .unwrap()
+                .trim(),
+            commit.sha
+        );
     }
 
     #[test]
@@ -8801,37 +9231,88 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_push_failure_blocks_and_retry_reruns_only_push() {
+    async fn invalid_push_remote_can_be_repaired_after_delivery_on_another_checkout() {
         let (_temp, root) = temp_git_repo();
-        let mut metadata = TaskMetadata::new("workflow", root.clone(), None, TaskKind::Workflow, 1);
-        metadata.status = TaskStatus::Completed;
-        metadata.git_commit = Some(TaskGitCommit {
-            sha: "0000000000000000000000000000000000000000".to_owned(),
-            subject: Some("delivered task".to_owned()),
-            branch: None,
-            committed_at: OffsetDateTime::now_utc(),
-        });
-        ArtifactStore::create(&root, &metadata).unwrap();
-        let store = QueueStore::new(root.clone());
-        let push = QueueItem::new(
-            QueueItemKind::RemotePush {
-                task_id: metadata.id,
-                apply_item_id: None,
-            },
-            QueueItemSource::System {
-                reason: "test".to_owned(),
-            },
+        let remote = configure_local_origin(&root);
+        run_git_checked_at(
+            &root,
+            ["push", "-u", "origin", "HEAD:refs/heads/integration"],
+        )
+        .unwrap();
+        run_git_checked_at(&root, ["config", "push.default", "upstream"]).unwrap();
+        run_git_checked_at(&root, ["config", "remote.pushDefault", "missing"]).unwrap();
+        let (tasks, metadata) = completed_task_delivery_fixture(&root, "deliver locally\n");
+        let apply_id = enqueue_task_commit_with_delivery(
+            &root,
+            metadata.id,
+            crate::artifacts::FINAL_PATCH_SELECTOR,
+            Some(TaskDeliveryOptions::current_branch(true)),
+        )
+        .unwrap();
+        let queue = QueueStore::new(root.clone());
+        let report = QueueExecutor::new(
+            root.clone(),
+            commit_message_adapters("Deliver locally", None),
+        )
+        .drain()
+        .await
+        .unwrap();
+        let blocked = report.blocked.expect("publication must block");
+        assert_eq!(blocked.phase, QueuePhase::Pushing);
+        assert_eq!(blocked.status, QueueItemStatus::Blocked);
+        assert_eq!(
+            queue.read_item(apply_id).unwrap().status,
+            QueueItemStatus::Succeeded
         );
-        let push_id = push.id;
-        store.write_item(&push).unwrap();
+        let delivered = tasks.read_metadata().unwrap();
+        assert_eq!(delivered.status, TaskStatus::Completed);
+        let commit = delivered.git_commit.unwrap().sha;
 
-        let first_report = QueueExecutor::new(root.clone(), HarnessAdapterMap::new())
+        run_git_checked_at(&root, ["checkout", "-b", "other-branch"]).unwrap();
+        run_git_checked_at(&root, ["config", "--unset", "remote.pushDefault"]).unwrap();
+        queue.retry_item(blocked.id).unwrap();
+        let retry = QueueExecutor::new(root, HarnessAdapterMap::new())
             .drain()
             .await
             .unwrap();
+        assert!(retry.blocked.is_none(), "{retry:?}");
+        assert_eq!(retry.processed, 1);
+        assert_eq!(
+            run_git_at(
+                &remote,
+                [
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    "refs/heads/"
+                ]
+            )
+            .unwrap()
+            .trim(),
+            format!("refs/heads/integration {commit}")
+        );
+    }
 
+    #[tokio::test]
+    async fn remote_push_failure_blocks_and_retry_reruns_only_push() {
+        let (_temp, root) = temp_git_repo();
+        let branch = current_branch(&root);
+        let (task_store, metadata) = completed_task_delivery_fixture(&root, "delivered change\n");
+        enqueue_task_commit_with_delivery(
+            &root,
+            metadata.id,
+            crate::artifacts::FINAL_PATCH_SELECTOR,
+            Some(TaskDeliveryOptions::current_branch(true)),
+        )
+        .unwrap();
+        let store = QueueStore::new(root.clone());
+        let first_report =
+            QueueExecutor::new(root.clone(), commit_message_adapters("Deliver task", None))
+                .drain()
+                .await
+                .unwrap();
+        let delivered = task_store.read_metadata().unwrap().git_commit.unwrap().sha;
         let blocked = first_report.blocked.expect("blocked push");
-        assert_eq!(blocked.id, push_id);
+        let push_id = blocked.id;
         assert_eq!(blocked.status, QueueItemStatus::Blocked);
         assert_eq!(blocked.phase, QueuePhase::Pushing);
         let first_logs = store.read_logs(push_id).unwrap();
@@ -8841,7 +9322,9 @@ mod tests {
         let (_remote_temp, remote_root) = temp_utf8_dir();
         run_git_checked_at(&remote_root, ["init", "--bare"]).unwrap();
         run_git_checked_at(&root, ["remote", "add", "origin", remote_root.as_str()]).unwrap();
-        run_git_checked_at(&root, ["push", "-u", "origin", "HEAD"]).unwrap();
+        commit_readme(&root, "later local change\n", "Keep local");
+        run_git_checked_at(&root, ["checkout", "-b", "other-branch"]).unwrap();
+        run_git_checked_at(&root, ["config", "remote.pushDefault", "other-remote"]).unwrap();
         store.retry_item(push_id).unwrap();
 
         let retry_report = QueueExecutor::new(root.clone(), HarnessAdapterMap::new())
@@ -8851,6 +9334,21 @@ mod tests {
 
         assert_eq!(retry_report.processed, 1);
         assert!(retry_report.blocked.is_none());
+        assert_eq!(
+            run_git_at(&remote_root, ["rev-parse", &format!("refs/heads/{branch}")])
+                .unwrap()
+                .trim(),
+            delivered
+        );
+        assert_eq!(
+            run_git_at(
+                &remote_root,
+                ["for-each-ref", "--format=%(refname)", "refs/heads/"]
+            )
+            .unwrap()
+            .trim(),
+            format!("refs/heads/{branch}")
+        );
         let final_item = store.read_item(push_id).unwrap();
         assert_eq!(final_item.status, QueueItemStatus::Succeeded);
         assert_eq!(
@@ -8874,6 +9372,7 @@ mod tests {
             QueueItemKind::RemotePush {
                 task_id: metadata.id,
                 apply_item_id: None,
+                target: None,
             },
             QueueItemSource::System {
                 reason: "test".to_owned(),
@@ -9453,6 +9952,7 @@ mod tests {
             pooled_worktree_path: Some(reused_worktree.clone()),
             rehearsed_patch_path: None,
             failure_reason: None,
+            target_head_ref: None,
             target_replay_started: false,
         });
         item.mark_finished(QueueItemStatus::Succeeded);
@@ -9492,6 +9992,7 @@ mod tests {
             pooled_worktree_path: Some(root.join(".forgra/worktrees/pool/slot-1")),
             rehearsed_patch_path: None,
             failure_reason: None,
+            target_head_ref: None,
             target_replay_started: false,
         });
         executor.store.write_item(&item).unwrap();
@@ -10677,6 +11178,7 @@ mod tests {
             pooled_worktree_path: Some(root.join(".forgra/worktrees/pool/slot-1")),
             rehearsed_patch_path: None,
             failure_reason: None,
+            target_head_ref: None,
             target_replay_started: false,
         });
         executor.store.write_item(&item).unwrap();
@@ -10710,6 +11212,7 @@ mod tests {
             pooled_worktree_path: Some(root.join(".forgra/worktrees/pool/slot-1")),
             rehearsed_patch_path: None,
             failure_reason: None,
+            target_head_ref: None,
             target_replay_started: false,
         });
 
@@ -11913,6 +12416,7 @@ mod tests {
             pooled_worktree_path: Some(resolver_worktree.clone()),
             rehearsed_patch_path: None,
             failure_reason: Some("conflicts remain after AI resolution attempt".to_owned()),
+            target_head_ref: None,
             target_replay_started: false,
         });
         item.conflict_resolution = Some(QueueConflictResolutionMetadata {
@@ -12032,6 +12536,7 @@ mod tests {
             pooled_worktree_path: Some(stale_worktree.clone()),
             rehearsed_patch_path: None,
             failure_reason: Some("conflicts remain after AI resolution attempt".to_owned()),
+            target_head_ref: None,
             target_replay_started: false,
         });
         item.conflict_resolution = Some(QueueConflictResolutionMetadata {
@@ -12212,6 +12717,7 @@ mod tests {
             pooled_worktree_path: Some(root.join(".forgra").join("worktrees").join("pooled")),
             rehearsed_patch_path: Some(patch_path.clone()),
             failure_reason: Some("staging failed".to_owned()),
+            target_head_ref: None,
             target_replay_started: true,
         });
         queue_store.write_item(&item).unwrap();
@@ -12525,6 +13031,7 @@ mod tests {
             pooled_worktree_path: Some(rehearsal_worktree.clone()),
             rehearsed_patch_path: None,
             failure_reason: None,
+            target_head_ref: None,
             target_replay_started: false,
         });
         queue_store.write_item(&item).unwrap();
@@ -12878,6 +13385,7 @@ mod tests {
             pooled_worktree_path: None,
             rehearsed_patch_path: Some(rehearsed_patch_path.clone()),
             failure_reason: None,
+            target_head_ref: None,
             target_replay_started: true,
         });
         if running {

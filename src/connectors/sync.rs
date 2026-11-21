@@ -5,8 +5,7 @@ use camino::Utf8Path;
 use time::OffsetDateTime;
 
 use crate::runtime_config::effective_max_active_tasks;
-use crate::task_runner::{TaskOptions, TaskRunner};
-use crate::workflows::built_in_registry;
+use crate::task_runner::TaskOptions;
 use crate::workflows::types::WorkflowInput;
 
 use super::backlog::{BacklogReconcileStats, RemoteTrackerIssue, reconcile_tracker_backlog_items};
@@ -442,18 +441,14 @@ fn prepare_tracker_issue_run(
         image_attachments: Vec::new(),
     };
     let labels = source.labels.clone();
-    let outcome = TaskRunner::new(
-        built_in_registry()?,
-        crate::harness_adapters::HarnessAdapterMap::real(),
-    )
-    .prepare_start_with_storage_base(
+    let (outcome, _) = crate::launch_manifest::prepare_triggered_workflow_launch(
+        base,
         workflow_id,
         input,
         1,
         TaskOptions::default()
             .with_labels(labels)
             .with_tracker_source(source),
-        Some(base),
     )?;
     Ok(ConnectorAutoStartedTask {
         task_id: outcome.task_id,

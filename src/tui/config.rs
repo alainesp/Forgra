@@ -8,12 +8,12 @@ use crate::runtime_config::tui_document::{
 };
 
 pub(super) use crate::runtime_config::{default_max_active_tasks, effective_max_active_tasks};
+pub(super) use tui_document::GitConfig;
 
 pub(super) const DEFAULT_SIDE_PANEL_WIDTH: u16 = 32;
 pub(super) const MIN_SIDE_PANEL_WIDTH: u16 = 20;
 pub(super) const MAX_SIDE_PANEL_WIDTH: u16 = 56;
 pub(super) const DEFAULT_MAX_AUTO_OPEN_PANES: usize = 6;
-pub(super) const DEFAULT_REMOTE_PUSH_AFTER_TASK_APPLY: bool = false;
 pub(super) const MIN_MAX_ACTIVE_TASKS: usize = 1;
 pub(super) const DEFAULT_DASHBOARD_MAX_AGE_HOURS: usize = 1;
 pub(super) const MIN_DASHBOARD_MAX_AGE_HOURS: usize = 0;
@@ -238,6 +238,17 @@ impl Default for TuiConfig {
     }
 }
 
+impl TuiConfig {
+    pub(super) fn invalid_config_fallback() -> Self {
+        Self {
+            git: GitConfig {
+                remote_push_after_task_delivery: false,
+            },
+            ..Self::default()
+        }
+    }
+}
+
 pub(super) type WorkflowOverrides = BTreeMap<String, BTreeMap<String, WorkflowNodeOverride>>;
 pub(super) type WorkflowGitDelivery = BTreeMap<String, TaskDeliveryOptions>;
 
@@ -289,19 +300,6 @@ impl Default for PaneConfig {
 pub(super) struct TaskConfig {
     pub(super) max_active: Option<usize>,
     pub(super) dashboard_max_age_hours: Option<usize>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct GitConfig {
-    pub(super) remote_push_after_task_delivery: bool,
-}
-
-impl Default for GitConfig {
-    fn default() -> Self {
-        Self {
-            remote_push_after_task_delivery: DEFAULT_REMOTE_PUSH_AFTER_TASK_APPLY,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -755,7 +753,7 @@ pub(super) fn load_tui_config(base: &Utf8Path) -> (TuiConfig, Option<String>) {
         Ok(Some(document)) => (tui_config_from_document(document), None),
         Ok(None) => (TuiConfig::default(), None),
         Err(error) => (
-            TuiConfig::default(),
+            TuiConfig::invalid_config_fallback(),
             Some(format!("TUI config ignored at {path}: {error}")),
         ),
     }
@@ -885,9 +883,7 @@ fn tui_config_from_document(document: ValidatedTuiDocument) -> TuiConfig {
             max_active: document.max_active_tasks,
             dashboard_max_age_hours: document.dashboard_max_age_hours,
         },
-        git: GitConfig {
-            remote_push_after_task_delivery: document.remote_push_after_task_delivery,
-        },
+        git: document.git,
         labels,
         github,
         workflow_overrides,

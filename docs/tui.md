@@ -59,10 +59,12 @@ Contract-defining TUI defaults:
 | `tasks.max_active` | Omitted means available process parallelism (minimum fallback `1`); explicit values must be `1..=available_parallelism`. |
 | `tasks.dashboard_max_age_hours` | `1`; valid `0..=168`; `0` disables automatic archiving. |
 | `panes.max_auto_open` | `6`; valid `1..=12`. |
-| `git.remote_push_after_task_delivery` | `false`. |
+| `git.remote_push_after_task_delivery` | Omitted defaults to `true`. Set to `false` to keep current-branch deliveries local. An explicit `null` for this preference or the `git` section keeps push off. Malformed or unreadable Git settings also disable automatic push. |
 | `labels` | Built-ins `bug=red`, `feature=green`, `refactor=blue`, `docs=cyan`, `tests=yellow`, `chore=gray`, `research=magenta`, `review=light_yellow`; explicit `[]` clears definitions. |
 
 `.forgra/config.json` and `.forgra/tui.json` are recursively strict current-version schemas. Unknown top-level or nested fields produce ordinary parse errors. Loaders warn and use defaults; settings writes refuse to rewrite an invalid existing file.
+
+In a fresh workspace, the workflow Git menu shows `Commit to: current branch`, `Push: on`, and `PR: off`. The queue pushes after successful delivery. Saved workflow choices override workspace defaults, and each workflow launch records its choices in the task.
 
 General Settings exposes `git`, `git_conflict_resolution`, `ask`, `plan`, `implement`, and `review` role profiles with harness, model, effort, Speed, and supported approval pickers. Speed is shown only for Codex profiles and offers Inherit (Codex default), Standard, and Fast. Fast is disabled with a capability explanation for catalog-known unsupported models but remains selectable when capability is unknown. Editing Ask persists `roles.ask` and its profile through the same trust synchronization used by the other roles. An untrusted Codex Full Access selection is shown as ignored until explicitly reselected and trusted.
 
@@ -214,6 +216,6 @@ The task-cost histogram uses positive known-cost filtered tasks only, reports ex
 
 ## Onboarding and validation
 
-First-use onboarding detects harness availability and project check commands, maps manual/semi-auto/auto posture to approval and remote-push defaults, writes profiles for every configurable role including the dedicated Ask role, verifies checks before saving, and may use the configured Plan profile once to replace a failed detected check set. Visual Studio C++ detection precedes .NET and can save the Developer Shell recipe. Rerunning onboarding preserves unrelated overrides and removes a stale project-environment recipe when no environment is detected. Merely loading an existing repository configuration does not add `roles.ask`, rewrite the file, or migrate persisted legacy Ask graphs; new Ask launches use the standalone default until the role is configured.
+First-use onboarding detects harness availability and project check commands, sets the approval policy for the chosen preset, writes profiles for every configurable role including the dedicated Ask role, verifies checks before saving, and may use the configured Plan profile once to replace a failed detected check set. Semi-auto and Auto enable automatic push after delivery. Manual keeps current-branch commits local. Visual Studio C++ detection precedes .NET and can save the Developer Shell recipe. Rerunning onboarding preserves unrelated overrides and removes a stale project-environment recipe when no environment is detected. Merely loading an existing repository configuration does not add `roles.ask`, rewrite the file, or migrate persisted legacy Ask graphs; new Ask launches use the standalone default until the role is configured.
 
 For TUI behavior changes, add focused tests and run the risk-based probe from [AGENTS.md](../AGENTS.md). For latency investigations, begin with [Profiling](profiling.md). Render/input changes must keep action hitboxes limited to the visible glyph or text rather than trailing padding.

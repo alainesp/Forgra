@@ -37,7 +37,7 @@ pub(crate) struct ValidatedTuiDocument {
     pub(crate) max_auto_open_panes: usize,
     pub(crate) max_active_tasks: Option<usize>,
     pub(crate) dashboard_max_age_hours: Option<usize>,
-    pub(crate) remote_push_after_task_delivery: bool,
+    pub(crate) git: GitConfig,
     pub(crate) labels: Option<Vec<ValidatedLabelDefinition>>,
     pub(crate) connectors: ConnectorConfigWire,
     pub(crate) workflow_overrides: ValidatedWorkflowOverrides,
@@ -347,8 +347,8 @@ pub(crate) enum CodeHostProviderWire {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum GitHubPrModeWire {
-    DirectApply,
     #[default]
+    DirectApply,
     PullRequest,
 }
 
@@ -470,7 +470,8 @@ struct RawTuiConfig {
     composer: Option<RawComposerConfig>,
     panes: Option<RawPaneConfig>,
     tasks: Option<RawTaskConfig>,
-    git: Option<RawGitConfig>,
+    #[serde(default)]
+    git: GitConfig,
     labels: Option<Vec<RawLabelDefinition>>,
     connectors: Option<ConnectorConfigWire>,
     workflow_overrides: Option<BTreeMap<String, BTreeMap<String, RawWorkflowNodeOverride>>>,
@@ -542,10 +543,40 @@ struct RawTaskConfig {
     dashboard_max_age_hours: Option<usize>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(from = "Option<JsonObject<RawGitPreferences>>")]
+pub(crate) struct GitConfig {
+    pub(crate) remote_push_after_task_delivery: bool,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawGitConfig {
+struct RawGitPreferences {
+    #[serde(default = "default_push_preference")]
     remote_push_after_task_delivery: Option<bool>,
+}
+
+fn default_push_preference() -> Option<bool> {
+    Some(GitConfig::default().remote_push_after_task_delivery)
+}
+
+impl From<Option<JsonObject<RawGitPreferences>>> for GitConfig {
+    fn from(git: Option<JsonObject<RawGitPreferences>>) -> Self {
+        // Explicit nulls were accepted as push-off preferences in existing workspaces.
+        Self {
+            remote_push_after_task_delivery: git
+                .and_then(|git| git.0.remote_push_after_task_delivery)
+                .unwrap_or(false),
+        }
+    }
+}
+
+impl Default for GitConfig {
+    fn default() -> Self {
+        Self {
+            remote_push_after_task_delivery: true,
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -587,7 +618,35 @@ where
 }
 
 pub(crate) fn parse_and_validate_strict(text: &str) -> Result<ValidatedTuiDocument> {
-    validate_raw_document(serde_json::from_str(text)?)
+    validate_raw_document(serde_json::from_str::<JsonObject<_>>(text)?.0)
+}
+
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+struct JsonObject<T>(#[serde(deserialize_with = "deserialize_object")] T);
+
+// Serde structs also accept positional arrays. Only named settings in JSON objects
+// may enable automatic push, including by omitting the preference.
+fn deserialize_object<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    struct Object<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(Object(std::marker::PhantomData))
 }
 
 fn validate_raw_document(raw: RawTuiConfig) -> Result<ValidatedTuiDocument> {
@@ -651,10 +710,7 @@ fn validate_raw_document(raw: RawTuiConfig) -> Result<ValidatedTuiDocument> {
         max_auto_open_panes,
         max_active_tasks: tasks.max_active,
         dashboard_max_age_hours: tasks.dashboard_max_age_hours,
-        remote_push_after_task_delivery: raw
-            .git
-            .and_then(|git| git.remote_push_after_task_delivery)
-            .unwrap_or(false),
+        git: raw.git,
         labels,
         connectors,
         workflow_overrides,
@@ -1149,17 +1205,48 @@ pub(crate) fn read_tui_max_active_tasks(base: &Utf8Path) -> Result<Option<usize>
 }
 
 pub(crate) fn read_remote_push_after_task_delivery(base: &Utf8Path) -> bool {
-    let Ok(text) = fs::read_to_string(tui_config_path(base)) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else {
-        return false;
-    };
-    value
-        .get("git")
-        .and_then(|git| git.get("remote_push_after_task_delivery"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
+    #[derive(Deserialize)]
+    struct GitPreferences {
+        git: JsonObject<ExplicitPush>,
+        #[serde(flatten)]
+        other_sections: BTreeMap<String, Value>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ExplicitPush {
+        remote_push_after_task_delivery: bool,
+    }
+
+    fn misplaced_push(key: &str, value: &Value) -> bool {
+        key.split('.')
+            .any(|part| part == "remote_push_after_task_delivery")
+            || match value {
+                Value::Object(fields) => fields.iter().any(|(k, v)| misplaced_push(k, v)),
+                Value::Array(items) => items.iter().any(|v| misplaced_push("", v)),
+                _ => false,
+            }
+    }
+
+    match fs::read_to_string(tui_config_path(base)) {
+        Ok(text) => match parse_and_validate_strict(&text) {
+            Ok(document) => document.git.remote_push_after_task_delivery,
+            // Older workers accepted an explicit preference alongside unrelated settings.
+            Err(_) => serde_json::from_str::<JsonObject<GitPreferences>>(&text).is_ok_and(
+                |JsonObject(document)| {
+                    document.git.0.remote_push_after_task_delivery
+                        && !document
+                            .other_sections
+                            .iter()
+                            .any(|(k, v)| k.starts_with("git.") || misplaced_push(k, v))
+                },
+            ),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            GitConfig::default().remote_push_after_task_delivery
+        }
+        Err(_) => false,
+    }
 }
 
 #[cfg(test)]
@@ -1257,19 +1344,55 @@ mod tests {
     }
 
     #[test]
-    fn remote_push_projection_silently_defaults_for_bad_input() {
+    fn remote_push_defaults_on_only_for_absent_settings() {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let path = tui_config_path(&root);
-        assert!(!read_remote_push_after_task_delivery(&root));
+        assert!(read_remote_push_after_task_delivery(&root));
         fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for text in ["{}", r#"{"git":{}}"#] {
+            fs::write(&path, text).unwrap();
+            assert!(read_remote_push_after_task_delivery(&root), "{text}");
+            assert!(
+                read_strict(&root)
+                    .unwrap()
+                    .unwrap()
+                    .git
+                    .remote_push_after_task_delivery
+            );
+        }
+        for git in [
+            Value::Null,
+            json!({"remote_push_after_task_delivery": null}),
+            json!({"remote_push_after_task_delivery": false}),
+        ] {
+            let config = json!({"git": git, "connectors": {"code_hosts": {
+                "github": {"enabled": true, "provider": "github", "pr_mode": "pull_request"}
+            }}});
+            fs::write(&path, config.to_string()).unwrap();
+            assert!(!read_remote_push_after_task_delivery(&root));
+            let document = read_strict(&root).unwrap().unwrap();
+            assert!(!document.git.remote_push_after_task_delivery);
+            assert_eq!(
+                document.connectors.code_hosts["github"].pr_mode,
+                GitHubPrModeWire::PullRequest
+            );
+        }
         for text in [
             "not json",
+            "null",
+            "[]",
+            r#"{"git":[]}"#,
             r#"{"git":false}"#,
+            r#"{"remote_push_after_task_delivery":false}"#,
+            r#"{"git.remote_push_after_task_delivery":false}"#,
+            r#"{"git.remote_push_after_task_delivery":false,"git":{"remote_push_after_task_delivery":true}}"#,
+            r#"{"tasks":{"remote_push_after_task_delivery":false}}"#,
             r#"{"git":{"remote_push_after_task_delivery":"yes"}}"#,
-            r#"{"unknown":true}"#,
+            r#"{"git":{"unknown":true}}"#,
         ] {
             fs::write(&path, text).unwrap();
             assert!(!read_remote_push_after_task_delivery(&root), "{text}");
+            assert!(read_strict(&root).is_err(), "{text}");
         }
         fs::write(
             &path,
@@ -1277,5 +1400,9 @@ mod tests {
         )
         .unwrap();
         assert!(read_remote_push_after_task_delivery(&root));
+
+        fs::write(&path, [0xff]).unwrap();
+        assert!(!read_remote_push_after_task_delivery(&root));
+        assert!(read_strict(&root).is_err());
     }
 }

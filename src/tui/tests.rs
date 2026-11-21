@@ -26673,7 +26673,7 @@ fn removed_auto_open_output_config_loads_with_warning_and_defaults() {
 
     let (config, warning) = load_tui_config(&root);
 
-    assert_eq!(config, TuiConfig::default());
+    assert_eq!(config, TuiConfig::invalid_config_fallback());
     assert!(warning.is_some());
 }
 
@@ -29203,7 +29203,7 @@ async fn onboarding_ai_requests_use_configured_plan_profile_and_launch_directory
 async fn onboarding_derives_remote_push_without_triage_settings() {
     for (automation, expected) in [
         (OnboardingAutomationChoice::Manual, false),
-        (OnboardingAutomationChoice::SemiAuto, false),
+        (OnboardingAutomationChoice::SemiAuto, true),
         (OnboardingAutomationChoice::Auto, true),
     ] {
         let (_temp, root) = temp_root();
@@ -30172,7 +30172,7 @@ fn invalid_panes_config_falls_back_with_warning() {
 
     let (config, warning) = load_tui_config(&root);
 
-    assert_eq!(config, TuiConfig::default());
+    assert_eq!(config, TuiConfig::invalid_config_fallback());
     assert!(
         warning
             .unwrap()
@@ -30233,14 +30233,14 @@ fn settings_displays_effective_max_auto_open() {
     assert!(!text.contains("task output disabled"));
     assert!(!text.contains("auto-triage"));
     assert!(!text.contains("auto-learn"));
-    assert!(text.contains("Remote Push  disabled"));
+    assert!(text.contains("Remote Push  enabled"));
     assert!(text.contains("Sync  disabled"));
     assert!(text.contains("Manual  sync now"));
     assert!(text.contains("Repo  origin"));
     assert!(text.contains("Auto-start  off"));
     assert!(text.contains("Wf plan_implement_review"));
     assert!(text.contains("Labels none"));
-    assert!(text.contains("PR  PR branch"));
+    assert!(text.contains("PR  direct apply"));
     assert!(text.contains("Base  repo default"));
     assert!(!text.contains("GitHub repo"));
     assert!(!text.contains("GitHub default workflow"));
@@ -30678,6 +30678,45 @@ fn settings_render_has_no_task_output_auto_open_hit_target() {
 }
 
 #[test]
+fn null_git_preferences_preserve_saved_pull_request_delivery() {
+    for git in [
+        serde_json::Value::Null,
+        json!({"remote_push_after_task_delivery": null}),
+    ] {
+        let (_temp, root) = temp_root();
+        write_tui_config(
+            &root,
+            &json!({
+                "git": git,
+                "connectors": {"code_hosts": {"github": {
+                    "provider": "github", "enabled": true, "pr_mode": "pull_request"
+                }}}
+            })
+            .to_string(),
+        );
+        let app = test_app(root);
+        assert!(!app.remote_push_after_task_delivery);
+        assert_eq!(
+            app.effective_workflow_git_delivery("ask"),
+            TaskDeliveryOptions::pull_request()
+        );
+    }
+}
+
+#[test]
+fn malformed_git_settings_keep_remote_push_off() {
+    let (_temp, root) = temp_root();
+    let invalid = r#"{"git":{"remote_push_after_task_delivery":"yes"}}"#;
+    write_tui_config(&root, invalid);
+    let mut app = test_app(root.clone());
+    assert!(!app.remote_push_after_task_delivery);
+    app.toggle_remote_push_after_task_delivery();
+    assert!(app.error_message.is_some());
+    assert!(!app.remote_push_after_task_delivery);
+    assert_eq!(fs::read_to_string(tui_config_path(&root)).unwrap(), invalid);
+}
+
+#[test]
 fn settings_keyboard_toggles_remote_push_after_task_delivery() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
@@ -30695,10 +30734,10 @@ fn settings_keyboard_toggles_remote_push_after_task_delivery() {
     let value: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
 
-    assert!(app.remote_push_after_task_delivery);
-    assert_eq!(value["git"]["remote_push_after_task_delivery"], true);
+    assert!(!app.remote_push_after_task_delivery);
+    assert_eq!(value["git"]["remote_push_after_task_delivery"], false);
     assert!(text.contains("Git"));
-    assert!(text.contains("Remote Push  enabled"));
+    assert!(text.contains("Remote Push  disabled"));
 
     app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     assert_eq!(
@@ -30732,8 +30771,8 @@ fn settings_mouse_toggles_remote_push_after_task_delivery() {
         app.settings.selection,
         SettingsSelection::Action(SettingsAction::GitRemotePushAfterTaskDelivery)
     );
-    assert!(app.remote_push_after_task_delivery);
-    assert_eq!(value["git"]["remote_push_after_task_delivery"], true);
+    assert!(!app.remote_push_after_task_delivery);
+    assert_eq!(value["git"]["remote_push_after_task_delivery"], false);
 }
 
 #[test]
@@ -30890,12 +30929,13 @@ fn saving_run_config_preserves_existing_current_fields() {
 }
 
 #[test]
-fn git_config_defaults_disabled_parses_enabled_and_saves() {
+fn git_config_defaults_enabled_parses_disabled_and_saves() {
     let default_config = parse_tui_config("{}").unwrap();
-    assert!(!default_config.git.remote_push_after_task_delivery);
+    assert!(default_config.git.remote_push_after_task_delivery);
 
-    let explicit = parse_tui_config(r#"{"git":{"remote_push_after_task_delivery":true}}"#).unwrap();
-    assert!(explicit.git.remote_push_after_task_delivery);
+    let explicit =
+        parse_tui_config(r#"{"git":{"remote_push_after_task_delivery":false}}"#).unwrap();
+    assert!(!explicit.git.remote_push_after_task_delivery);
 
     let (_temp, root) = temp_root();
     write_tui_config(
@@ -31049,7 +31089,7 @@ fn invalid_footer_config_falls_back_with_warning() {
 
     let (config, warning) = load_tui_config(&root);
 
-    assert_eq!(config, TuiConfig::default());
+    assert_eq!(config, TuiConfig::invalid_config_fallback());
     assert!(warning.unwrap().contains("TUI config ignored"));
 }
 
@@ -31060,7 +31100,7 @@ fn unknown_footer_fields_fall_back_with_warning() {
 
     let (config, warning) = load_tui_config(&root);
 
-    assert_eq!(config, TuiConfig::default());
+    assert_eq!(config, TuiConfig::invalid_config_fallback());
     assert!(warning.unwrap().contains("unknown footer field"));
 }
 
@@ -31071,7 +31111,7 @@ fn invalid_theme_falls_back_with_warning() {
 
     let (config, warning) = load_tui_config(&root);
 
-    assert_eq!(config, TuiConfig::default());
+    assert_eq!(config, TuiConfig::invalid_config_fallback());
     assert!(warning.unwrap().contains("unknown theme"));
 }
 
@@ -31082,7 +31122,7 @@ fn invalid_color_token_falls_back_with_warning() {
 
     let (config, warning) = load_tui_config(&root);
 
-    assert_eq!(config, TuiConfig::default());
+    assert_eq!(config, TuiConfig::invalid_config_fallback());
     assert!(warning.unwrap().contains("unknown color token"));
 }
 
@@ -31093,7 +31133,7 @@ fn invalid_color_value_falls_back_with_warning() {
 
     let (config, warning) = load_tui_config(&root);
 
-    assert_eq!(config, TuiConfig::default());
+    assert_eq!(config, TuiConfig::invalid_config_fallback());
     assert!(warning.unwrap().contains("invalid color value"));
 }
 
@@ -31110,7 +31150,7 @@ fn multibyte_hex_color_value_is_rejected_without_panicking() {
     let (_temp, root) = temp_root();
     write_tui_config(&root, "{\"colors\":{\"accent\":\"#\u{20ac}\u{20ac}\"}}");
     let (config, warning) = load_tui_config(&root);
-    assert_eq!(config, TuiConfig::default());
+    assert_eq!(config, TuiConfig::invalid_config_fallback());
     assert!(warning.unwrap().contains("invalid color value"));
 }
 
@@ -45100,8 +45140,6 @@ fn workflow_composer_git_title_menu_toggles_delivery_options() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
     let workflow_id = app.composer.workflow_id.clone();
-    app.github_settings.pr_mode = GitHubPrMode::DirectApply;
-    app.remote_push_after_task_delivery = false;
     let entries = app.composer_workflow_title_menu_entries_for_step_id("git");
     let entries = format!("{entries:?}");
     assert!(entries.contains("Harness: Codex"), "{entries}");
@@ -45109,7 +45147,7 @@ fn workflow_composer_git_title_menu_toggles_delivery_options() {
     assert!(entries.contains("Effort: medium"), "{entries}");
     assert!(entries.contains("Approval: Ask the User"), "{entries}");
     assert!(entries.contains("Commit to: current branch"), "{entries}");
-    assert!(entries.contains("Push: off"), "{entries}");
+    assert!(entries.contains("Push: on"), "{entries}");
     assert!(entries.contains("PR: off"), "{entries}");
 
     render_to_text(&mut app, 220, 30);
@@ -45652,36 +45690,41 @@ fn workflow_composer_run_options_include_step_overrides_without_role_overrides()
 
 #[test]
 fn workflow_composer_launch_snapshots_git_delivery_in_metadata_and_manifest() {
-    let (_temp, root) = temp_git_root();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
-    app.max_active_tasks = 0;
-    let workflow_id = app.composer.workflow_id.clone();
-    app.update_workflow_git_delivery(&workflow_id, |delivery| {
-        *delivery = TaskDeliveryOptions::task_branch(true);
-    });
-    app.composer.prompt = "ship on task branch".to_owned();
+    for (saved, expected) in [
+        (None, TaskDeliveryOptions::current_branch(true)),
+        (
+            Some(TaskDeliveryOptions::task_branch(true)),
+            TaskDeliveryOptions::task_branch(true),
+        ),
+    ] {
+        let (_temp, root) = temp_git_root();
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+        app.max_active_tasks = 0;
+        let workflow_id = app.composer.workflow_id.clone();
+        if let Some(saved) = saved {
+            app.update_workflow_git_delivery(&workflow_id, |delivery| *delivery = saved);
+        }
+        app.composer.prompt = "deliver this change".to_owned();
 
-    app.handle_key(
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
 
-    let active = app.active_tasks.values().next().unwrap();
-    let metadata = read_active_task_metadata(active);
-    assert_eq!(
-        metadata.git_delivery,
-        Some(TaskDeliveryOptions::task_branch(true))
-    );
-    let manifest =
-        super::scheduler::read_tui_launch_manifest(active.task_dir.as_ref().unwrap()).unwrap();
-    assert_eq!(
-        manifest
-            .workflow_options()
-            .and_then(|options| options.git_delivery().copied()),
-        Some(TaskDeliveryOptions::task_branch(true))
-    );
+        let active = app.active_tasks.values().next().unwrap();
+        let metadata = read_active_task_metadata(active);
+        assert_eq!(metadata.git_delivery, Some(expected));
+        let manifest =
+            super::scheduler::read_tui_launch_manifest(active.task_dir.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            manifest
+                .workflow_options()
+                .and_then(|options| options.git_delivery().copied()),
+            Some(expected)
+        );
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -48863,6 +48906,7 @@ fn queue_tab_renders_recovery_lines_and_row_hitbox_height() {
         pooled_worktree_path: Some("pool/rehearsal".into()),
         rehearsed_patch_path: Some(".forgra/queue/rehearsed.patch".into()),
         failure_reason: Some("queue check failed".to_owned()),
+        target_head_ref: None,
         target_replay_started: false,
     });
     item.conflict_resolution = Some(QueueConflictResolutionMetadata {

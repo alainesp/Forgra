@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::artifacts::TaskDeliveryOptions;
 #[cfg(test)]
 use crate::artifacts::forgra_root;
 use crate::bounded_http::{self, HttpRetryPolicy};
@@ -29,8 +30,7 @@ use crate::connectors::{
 use crate::git::run_git_at;
 use crate::remote_tracker_prompt::{RemoteIssuePrompt, remote_issue_prompt};
 use crate::runtime_config::effective_max_active_tasks;
-use crate::task_runner::{TaskOptions, TaskRunner};
-use crate::workflows::built_in_registry;
+use crate::task_runner::TaskOptions;
 use crate::workflows::types::WorkflowInput;
 
 pub const GITHUB_API_VERSION: &str = "2026-03-10";
@@ -89,9 +89,23 @@ impl<'de> Deserialize<'de> for GitHubRepo {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GitHubPrMode {
-    DirectApply,
     #[default]
+    DirectApply,
     PullRequest,
+}
+
+impl GitHubPrMode {
+    pub(crate) fn workflow_delivery(
+        self,
+        saved: Option<TaskDeliveryOptions>,
+        push: bool,
+    ) -> TaskDeliveryOptions {
+        match (saved, self) {
+            (Some(delivery), _) => delivery.normalized(),
+            (None, Self::PullRequest) => TaskDeliveryOptions::pull_request(),
+            (None, Self::DirectApply) => TaskDeliveryOptions::current_branch(push),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,7 +137,7 @@ impl Default for GitHubSettings {
             auto_start_label: None,
             default_workflow_id: DEFAULT_WORKFLOW_ID.to_owned(),
             default_issue_create_labels: Vec::new(),
-            pr_mode: GitHubPrMode::PullRequest,
+            pr_mode: GitHubPrMode::default(),
             pr_base_branch: None,
         }
     }
@@ -664,7 +678,7 @@ fn github_settings_from_tracker(tracker: &TrackerConnectorConfig) -> GitHubSetti
         auto_start_label: tracker.auto_start_label.clone(),
         default_workflow_id: tracker.default_workflow_id.clone(),
         default_issue_create_labels: tracker.default_issue_create_labels.clone(),
-        pr_mode: GitHubPrMode::PullRequest,
+        pr_mode: GitHubPrMode::default(),
         pr_base_branch: None,
     }
 }
@@ -1202,11 +1216,8 @@ fn prepare_issue_run(
         image_attachments: Vec::new(),
     };
     let labels = source.labels.clone();
-    let outcome = TaskRunner::new(
-        built_in_registry()?,
-        crate::harness_adapters::HarnessAdapterMap::real(),
-    )
-    .prepare_start_with_storage_base(
+    let (outcome, _) = crate::launch_manifest::prepare_triggered_workflow_launch(
+        base,
         &workflow_id,
         input,
         1,
@@ -1214,7 +1225,6 @@ fn prepare_issue_run(
             .with_labels(labels)
             .with_tracker_source(tracker_source)
             .with_github_source(source),
-        Some(base),
     )?;
     Ok(ConnectorAutoStartedTask {
         task_id: outcome.task_id,
@@ -1765,6 +1775,22 @@ mod tests {
     }
 
     #[test]
+    fn tracker_only_settings_inherit_direct_apply() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = crate::runtime_config::tui_document::tui_config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            path,
+            r#"{"connectors":{"trackers":{"issues":{"enabled":true,"provider":"github","repo":"owner/issues"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_github_settings(&root).unwrap().pr_mode,
+            GitHubPrMode::DirectApply
+        );
+    }
+
+    #[test]
     fn save_github_settings_preserves_existing_connector_config() {
         let (_temp, root) = temp_utf8_dir();
         fs::create_dir_all(forgra_root(&root)).unwrap();
@@ -2014,6 +2040,54 @@ mod tests {
     }
 
     #[test]
+    fn issue_launch_inherits_only_the_selected_code_host() {
+        let tracker = github_tracker_config("owner/repo", Some("forgra"));
+        let mut issue: GitHubIssue = serde_json::from_value(github_issue_value(42)).unwrap();
+        issue.labels.push(GitHubLabel {
+            name: "forgra".to_owned(),
+        });
+        let api = FakeGitHubApi {
+            issues: vec![issue],
+            ..FakeGitHubApi::default()
+        };
+        for (enabled, saved, expected) in [
+            (false, None, TaskDeliveryOptions::current_branch(true)),
+            (true, None, TaskDeliveryOptions::pull_request()),
+            (
+                false,
+                Some(TaskDeliveryOptions::pull_request()),
+                TaskDeliveryOptions::pull_request(),
+            ),
+        ] {
+            let (_temp, root) = temp_git_repo();
+            let mut config = json!({"connectors":{
+                "trackers":{"issues":tracker},
+                "code_hosts":{"github":{"enabled":enabled,"provider":"github","pr_mode":"pull_request"}}
+            }});
+            if let Some(saved) = saved {
+                config["workflow_git_delivery"] = json!({"ask":saved});
+            }
+            fs::create_dir_all(forgra_root(&root)).unwrap();
+            fs::write(forgra_root(&root).join(TUI_CONFIG_FILE), config.to_string()).unwrap();
+            let report = sync_github_tracker(&root, "issues", &tracker, &api).unwrap();
+            let [task] = report.auto_started_tasks.as_slice() else {
+                panic!("expected an issue launch: {report:?}")
+            };
+            let metadata = crate::artifacts::ArtifactStore::find_from(&root, task.task_id)
+                .unwrap()
+                .read_metadata()
+                .unwrap();
+            let manifest =
+                crate::launch_manifest::read_tui_launch_manifest(&task.task_dir).unwrap();
+            assert_eq!(metadata.git_delivery, Some(expected));
+            assert_eq!(
+                manifest.workflow_options().unwrap().git_delivery(),
+                Some(&expected)
+            );
+        }
+    }
+
+    #[test]
     fn sync_imports_open_non_pr_issues_and_suppresses_auto_start_retries() {
         let (_temp, root) = temp_git_repo();
         fs::create_dir_all(forgra_root(&root)).unwrap();
@@ -2021,6 +2095,9 @@ mod tests {
             forgra_root(&root).join(TUI_CONFIG_FILE),
             serde_json::to_string_pretty(&json!({
                 "tasks": { "max_active": 1 },
+                "workflow_git_delivery": {
+                    "ask": { "branch_mode": "current_branch", "push": false, "pull_request": false }
+                },
                 "connectors": {
                     "default_tracker": "github",
                     "trackers": {
@@ -2076,6 +2153,25 @@ mod tests {
         assert_eq!(first.auto_started_tasks.len(), 1);
         assert_eq!(first.auto_started_tasks[0].workflow_id, "ask");
         assert!(first.auto_started_tasks[0].task_dir.exists());
+        let task = &first.auto_started_tasks[0];
+        let expected = Some(TaskDeliveryOptions::current_branch(false));
+        assert_eq!(
+            crate::artifacts::ArtifactStore::find_from(&root, task.task_id)
+                .unwrap()
+                .read_metadata()
+                .unwrap()
+                .git_delivery,
+            expected
+        );
+        assert_eq!(
+            crate::launch_manifest::read_tui_launch_manifest(&task.task_dir)
+                .unwrap()
+                .workflow_options()
+                .unwrap()
+                .git_delivery()
+                .copied(),
+            expected
+        );
         let backlog = load_backlog_for_sync(&root).unwrap();
         assert_eq!(backlog.len(), 1);
         assert_eq!(

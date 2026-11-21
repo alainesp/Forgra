@@ -536,6 +536,7 @@ fn write_fake_codex_user_input_request(
                     "id": "staged_action",
                     "header": "Question 1/1",
                     "question": "For staged rows in the Git pane, what should the new second action do?",
+                    "isOther": true,
                     "options": [
                         {
                             "label": "Remove duplicate",

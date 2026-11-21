@@ -22465,7 +22465,61 @@ fn live_user_question_none_of_the_above_submits_without_notes() {
 }
 
 #[test]
-fn live_user_question_escape_hides_and_resume_restores_draft_details() {
+fn live_user_question_arrows_leave_details_and_restore_number_shortcuts() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let (task_key, _) = seed_active_task_tab(&mut app, "test");
+    let (answer_tx, mut answer_rx) = mpsc::unbounded_channel();
+    seed_live_user_question(
+        &mut app,
+        task_key,
+        uuid::Uuid::new_v4(),
+        answer_tx,
+        "Pick one.",
+        ["First", "Second", "None of the above"]
+            .map(|label| UserQuestionOption {
+                label: label.to_owned(),
+                description: String::new(),
+                recommended: false,
+            })
+            .to_vec(),
+    );
+    let press = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+    };
+
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Down);
+    let state = app.user_question_state.as_ref().unwrap();
+    assert!(!state.editing_notes);
+    assert_eq!(state.selected_option, 2);
+    assert!(answer_rx.try_recv().is_err());
+
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('2'));
+    let state = app.user_question_state.as_ref().unwrap();
+    assert_eq!(state.notes.text, "21");
+    assert_eq!(state.notes.cursor, 1);
+    press(&mut app, KeyCode::Up);
+    let state = app.user_question_state.as_ref().unwrap();
+    assert!(!state.editing_notes);
+    assert_eq!(state.selected_option, 1);
+    assert!(answer_rx.try_recv().is_err());
+
+    press(&mut app, KeyCode::Char('1'));
+    let answer = answer_rx.try_recv().unwrap();
+    assert_eq!(answer.selected_index, 0);
+    assert_eq!(answer.answer["answer"], "First");
+    assert!(answer.answer.get("notes").is_none());
+    assert_eq!(answer.notes, None);
+    assert!(answer_rx.try_recv().is_err());
+}
+
+#[test]
+fn live_user_question_escape_leaves_details_then_dismisses_and_preserves_draft() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     let (task_key, _) = seed_active_task_tab(&mut app, "test");
@@ -22527,6 +22581,16 @@ fn live_user_question_escape_hides_and_resume_restores_draft_details() {
     .unwrap();
 
     assert!(answer_rx.try_recv().is_err());
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("> 2."));
+    assert!(!text.contains("Details (optional)"));
+    assert!(!app.user_question_state.as_ref().unwrap().editing_notes);
+    app.handle_user_question_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
     assert!(app.pending_user_question_dialog().is_none());
     assert!(
         app.dismissed_user_questions
@@ -22539,7 +22603,16 @@ fn live_user_question_escape_hides_and_resume_restores_draft_details() {
 
     assert!(app.confirmation.is_none());
     assert!(text.contains("Question"));
+    assert!(!text.contains("Details (optional)"));
+    app.handle_user_question_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let text = render_to_text(&mut app, 100, 30);
     assert!(text.contains("Details (optional)"));
+    assert!(text.contains("Esc back  Up/Down select"));
     assert!(text.contains("draft detail"));
     assert!(app.user_question_state.as_ref().is_some_and(|state| {
         state.selected_option == 1

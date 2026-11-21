@@ -1623,7 +1623,7 @@ fn run_codex_plan_question_workflow_scenario(ctx: &ProbeContext, state: &mut Rep
         return Ok(());
     };
 
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
@@ -1631,7 +1631,7 @@ fn run_codex_plan_question_workflow_scenario(ctx: &ProbeContext, state: &mut Rep
         "question workflow startup",
         &["Dashboard"],
         true,
-        Duration::from_millis(900),
+        ctx.timeout.min(Duration::from_secs(20)),
     )?;
     let keys = format!("{prompt}\r");
     send_slow_and_capture(
@@ -1657,30 +1657,46 @@ fn run_codex_plan_question_workflow_scenario(ctx: &ProbeContext, state: &mut Rep
         },
     );
     scenario.push_result("metadata reached harness question", true, question_wait);
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
         &session,
         "Codex question visible",
-        &["Question 1/1", "For staged rows", "Discard changes"],
+        &[
+            "Question 1/1",
+            "> 1. Remove duplicate",
+            "2. Discard changes",
+            "3. None of the above",
+        ],
         true,
         ctx.timeout.min(Duration::from_secs(20)),
     )?;
 
-    session.send(b"2")?;
+    session.send(b"\x1b[B")?;
+    wait_for_capture_step(
+        ctx,
+        state,
+        &mut scenario,
+        &session,
+        "Down highlights the second answer",
+        &["> 2. Discard changes"],
+        true,
+        ctx.timeout.min(Duration::from_secs(20)),
+    )?;
+    session.send(b"\r")?;
     let plan_wait = wait_for_prompt_run(ctx, &prompt, |metadata| {
         metadata.status == TaskStatus::WaitingForUser
-            && metadata
-                .step("plan")
-                .is_some_and(|step| step.status == StepStatus::WaitingForUser)
+            && metadata.step("plan").is_some_and(|step| {
+                step.status == StepStatus::WaitingForUser && step.artifact.is_some()
+            })
     });
     scenario.push_result(
         "metadata reached plan checkpoint after answer",
         true,
         plan_wait,
     );
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
@@ -4049,9 +4065,9 @@ fn assert_plan_question_answer_recorded(metadata: &TaskMetadata) -> Result<()> {
     if answers.len() != 1 {
         bail!("expected one recorded plan answer, got {}", answers.len());
     }
-    let answer_text = serde_json::to_string(&answers[0].answer)?;
-    if !answer_text.contains("Discard changes") {
-        bail!("recorded answer did not include selected discard option: {answer_text}");
+    let answer = &answers[0].answer;
+    if answer["index"] != 2 || answer["answer"] != "Discard changes" {
+        bail!("expected option 2 (Discard changes), got {answer}");
     }
     Ok(())
 }

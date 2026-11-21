@@ -2954,12 +2954,15 @@ pub(in crate::tui) fn render_user_question_dialog(
         {
             y = y.saturating_add(1);
             frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    "Details (optional)",
-                    Style::default()
-                        .fg(palette.accent)
-                        .add_modifier(Modifier::BOLD),
-                ))),
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        "Details (optional)",
+                        Style::default()
+                            .fg(palette.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("  Esc back  Up/Down select", palette.muted_style()),
+                ])),
                 Rect {
                     x: inner.x,
                     y,
@@ -8024,31 +8027,27 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<()> {
-        let editing_notes = self.ensure_user_question_state(question).editing_notes;
-        if key.code == KeyCode::Esc {
-            self.dismiss_user_question_dialog(question);
-            return Ok(());
-        }
-        if editing_notes {
-            let action = {
-                let state = self.ensure_user_question_state(question);
-                handle_dialog_text_edit_key(&mut state.notes, key)
-            };
-            if action == DialogTextEditKeyAction::Submit {
-                let (index, notes) = {
-                    let state = self.ensure_user_question_state(question);
-                    (state.selected_option, state.notes.text.clone())
-                };
-                self.answer_user_question_option(question, index, Some(notes), app_tx, log_tx)?;
-            }
-            return Ok(());
-        }
-
+        let state = self.ensure_user_question_state(question);
         match key.code {
-            KeyCode::Up => self.move_user_question_selection(question, -1),
-            KeyCode::Down => self.move_user_question_selection(question, 1),
+            KeyCode::Esc if state.editing_notes => state.editing_notes = false,
+            KeyCode::Esc => self.dismiss_user_question_dialog(question),
+            KeyCode::Up | KeyCode::Down => {
+                state.editing_notes = false;
+                let delta = if key.code == KeyCode::Up { -1 } else { 1 };
+                state.selected_option =
+                    move_index(state.selected_option, question.options.len(), delta);
+            }
+            _ if state.editing_notes => {
+                if handle_dialog_text_edit_key(&mut state.notes, key)
+                    == DialogTextEditKeyAction::Submit
+                {
+                    let index = state.selected_option;
+                    let notes = state.notes.text.clone();
+                    self.answer_user_question_option(question, index, Some(notes), app_tx, log_tx)?;
+                }
+            }
             KeyCode::Enter => {
-                let index = self.ensure_user_question_state(question).selected_option;
+                let index = state.selected_option;
                 self.activate_user_question_option(question, index, app_tx, log_tx)?;
             }
             KeyCode::Char(ch) if ch.is_ascii_digit() => {
@@ -8063,15 +8062,6 @@ impl TuiApp {
             _ => {}
         }
         Ok(())
-    }
-
-    fn move_user_question_selection(&mut self, question: &UserQuestionDialog, delta: isize) {
-        if question.options.is_empty() {
-            return;
-        }
-        let len = question.options.len();
-        let state = self.ensure_user_question_state(question);
-        state.selected_option = move_index(state.selected_option, len, delta);
     }
 
     pub(in crate::tui) fn scroll_approval_body_by_mouse(&mut self, delta: isize) {

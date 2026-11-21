@@ -3772,23 +3772,18 @@ impl TuiApp {
     ) {
         match hit_kind {
             PopoverHitKind::ComposerWorkflowHarnessEntry(index) => {
-                let previous = self.composer.popover.clone();
-                let Some(ComposerPopover::WorkflowHarness { step_id, .. }) = previous.clone()
+                let Some(ComposerPopover::WorkflowHarness { step_id, .. }) =
+                    self.composer.popover.clone()
                 else {
                     return;
                 };
                 if self.commit_composer_workflow_harness_selection(&step_id, index) {
-                    self.composer.popover = Some(ComposerPopover::WorkflowHarness {
-                        step_id,
-                        selected: index,
-                    });
-                } else {
-                    self.composer.popover = previous;
+                    self.composer.popover = None;
                 }
             }
             PopoverHitKind::ComposerWorkflowModelEntry(index) => {
-                let previous = self.composer.popover.clone();
-                let Some(ComposerPopover::WorkflowModel { step_id, value, .. }) = previous.clone()
+                let Some(ComposerPopover::WorkflowModel { step_id, value, .. }) =
+                    self.composer.popover.clone()
                 else {
                     return;
                 };
@@ -3801,18 +3796,12 @@ impl TuiApp {
                     return;
                 };
                 if self.commit_composer_workflow_model_value(&step_id, &model) {
-                    self.composer.popover = Some(ComposerPopover::WorkflowModel {
-                        step_id,
-                        value: model,
-                        selected_entry: Some(index),
-                    });
-                } else {
-                    self.composer.popover = previous;
+                    self.composer.popover = None;
                 }
             }
             PopoverHitKind::ComposerWorkflowEffortEntry(index) => {
-                let previous = self.composer.popover.clone();
-                let Some(ComposerPopover::WorkflowEffort { step_id, value, .. }) = previous.clone()
+                let Some(ComposerPopover::WorkflowEffort { step_id, value, .. }) =
+                    self.composer.popover.clone()
                 else {
                     return;
                 };
@@ -3826,13 +3815,7 @@ impl TuiApp {
                     return;
                 };
                 if self.commit_composer_workflow_effort_value(&step_id, &effort) {
-                    self.composer.popover = Some(ComposerPopover::WorkflowEffort {
-                        step_id,
-                        value: effort,
-                        selected_entry: Some(index),
-                    });
-                } else {
-                    self.composer.popover = previous;
+                    self.composer.popover = None;
                 }
             }
             PopoverHitKind::ComposerWorkflowSpeedEntry(index) => {

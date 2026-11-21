@@ -43114,6 +43114,29 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
         app.composer.popover,
         Some(ComposerPopover::WorkflowHarness { ref step_id, .. }) if step_id == "plan"
     ));
+
+    render_to_text(&mut app, terminal_width, 30);
+    let codex = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::ComposerWorkflowHarnessEntry(0))
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        codex.area.x,
+        codex.area.y,
+    ));
+    assert!(app.composer.popover.is_none());
+    assert_eq!(
+        app.workflow_node_override(&workflow_id, "plan")
+            .unwrap()
+            .harness,
+        Some(HarnessKind::Codex)
+    );
+    let buffer = render_to_buffer(&mut app, 260, 30);
+    let harness = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Harness);
+    assert_eq!(
+        buffer_row_text(&buffer, harness.area.y, harness.area.x, harness.area.width),
+        "Codex"
+    );
 }
 
 #[test]
@@ -44112,7 +44135,7 @@ fn workflow_composer_diagram_harness_selection_persists_antigravity_defaults() {
 }
 
 #[test]
-fn workflow_composer_diagram_picker_mouse_clicks_commit_and_stay_open() {
+fn workflow_composer_diagram_picker_mouse_clicks_commit_and_close() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     let workflow_id = app.composer.workflow_id.clone();
@@ -44133,13 +44156,7 @@ fn workflow_composer_diagram_picker_mouse_clicks_commit_and_stay_open() {
         antigravity.area.x,
         antigravity.area.y,
     ));
-    assert!(matches!(
-        app.composer.popover,
-        Some(ComposerPopover::WorkflowHarness {
-            ref step_id,
-            selected: 2,
-        }) if step_id == "plan"
-    ));
+    assert!(app.composer.popover.is_none());
     let override_config = app
         .workflow_overrides
         .get(&workflow_id)
@@ -44175,9 +44192,6 @@ fn workflow_composer_diagram_picker_mouse_clicks_commit_and_stay_open() {
         .unwrap();
     let model_value = model_entries[model_index].value.clone();
 
-    app.composer.popover = None;
-    render_to_text(&mut app, 260, 30);
-    let model = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Model);
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
         model.area.x,
@@ -44195,14 +44209,7 @@ fn workflow_composer_diagram_picker_mouse_clicks_commit_and_stay_open() {
         model_entry.area.x,
         model_entry.area.y,
     ));
-    assert!(matches!(
-        app.composer.popover,
-        Some(ComposerPopover::WorkflowModel {
-            ref step_id,
-            ref value,
-            selected_entry: Some(index),
-        }) if step_id == "plan" && value == &model_value && index == model_index
-    ));
+    assert!(app.composer.popover.is_none());
     assert_eq!(
         app.workflow_overrides
             .get(&workflow_id)
@@ -44224,8 +44231,6 @@ fn workflow_composer_diagram_picker_mouse_clicks_commit_and_stay_open() {
         .unwrap();
     let effort_value = effort_entries[effort_index].value.clone();
 
-    app.composer.popover = None;
-    render_to_text(&mut app, 260, 30);
     let effort = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Effort);
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
@@ -44244,14 +44249,7 @@ fn workflow_composer_diagram_picker_mouse_clicks_commit_and_stay_open() {
         effort_entry.area.x,
         effort_entry.area.y,
     ));
-    assert!(matches!(
-        app.composer.popover,
-        Some(ComposerPopover::WorkflowEffort {
-            ref step_id,
-            ref value,
-            selected_entry: Some(index),
-        }) if step_id == "plan" && value == &effort_value && index == effort_index
-    ));
+    assert!(app.composer.popover.is_none());
     assert_eq!(
         app.workflow_overrides
             .get(&workflow_id)

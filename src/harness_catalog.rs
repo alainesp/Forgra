@@ -38,7 +38,7 @@ const MODEL_DEFAULT_EFFORT_KEYS: &[&str] = &[
 ];
 const OPEN_CODE_CATALOG_ARGS: &[&str] = &["models", "--verbose"];
 const ANTIGRAVITY_CATALOG_ARGS: &[&str] = &["models"];
-pub const CODEX_FALLBACK_MODEL: &str = "gpt-6-astra";
+pub const CODEX_FALLBACK_MODEL: &str = "gpt-6.2-astra";
 pub const DEFAULT_REASONING_EFFORT: &str = "medium";
 pub const GIT_CONFLICT_REASONING_EFFORT: &str = "xhigh";
 const CLAUDE_FALLBACK_MODELS: &[FallbackHarnessModelInfo] = &[
@@ -1379,17 +1379,14 @@ mod tests {
     }
 
     #[test]
-    fn codex_default_model_prefers_shared_fallback_when_discovered() {
-        let mut advertised_default = HarnessModel::plain("gpt-5.5");
+    fn codex_default_model_prefers_6_2_astra_over_advertised_6_astra() {
+        let mut advertised_default = HarnessModel::plain("gpt-6-astra");
         advertised_default.is_default = true;
         let catalog = HarnessCatalog {
             harnesses: BTreeMap::from([(
                 HarnessKind::Codex,
                 HarnessCatalogEntry {
-                    models: vec![
-                        advertised_default,
-                        HarnessModel::plain(CODEX_FALLBACK_MODEL),
-                    ],
+                    models: vec![advertised_default, HarnessModel::plain("gpt-6.2-astra")],
                     fallback_efforts: Vec::new(),
                 },
             )]),
@@ -1397,14 +1394,14 @@ mod tests {
 
         assert_eq!(
             catalog.default_model_for_harness(HarnessKind::Codex),
-            Some(CODEX_FALLBACK_MODEL.to_owned())
+            Some("gpt-6.2-astra".to_owned())
         );
     }
 
     #[test]
     fn codex_default_model_uses_catalog_default_then_first_when_preferred_is_absent() {
         let first = HarnessModel::plain("gpt-first");
-        let mut advertised_default = HarnessModel::plain("gpt-5.5");
+        let mut advertised_default = HarnessModel::plain("gpt-6-astra");
         advertised_default.is_default = true;
         let mut catalog = HarnessCatalog {
             harnesses: BTreeMap::from([(
@@ -1418,7 +1415,7 @@ mod tests {
 
         assert_eq!(
             catalog.default_model_for_harness(HarnessKind::Codex),
-            Some("gpt-5.5".to_owned())
+            Some("gpt-6-astra".to_owned())
         );
 
         catalog
@@ -1557,7 +1554,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_codex_0153_astra_catalog_capabilities_and_prefers_astra_default() {
+    fn parses_codex_0153_astra_capabilities_and_honors_advertised_default() {
         let entry = parse_codex_debug_models(
             r#"{
                 "models": [
@@ -1611,7 +1608,7 @@ mod tests {
             catalog
                 .default_model_for_harness(HarnessKind::Codex)
                 .as_deref(),
-            Some("gpt-6-astra")
+            Some("gpt-5.6-sol")
         );
         assert_eq!(
             catalog.efforts_for_model(HarnessKind::Codex, "gpt-6-astra"),

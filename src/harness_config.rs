@@ -1716,49 +1716,49 @@ mod tests {
             &config,
             &catalog,
             HarnessRole::Git,
-            Some("gpt-6-astra"),
+            Some("gpt-6.2-astra"),
             Some("medium"),
         );
         assert_effective_role(
             &config,
             &catalog,
             HarnessRole::ConflictResolution,
-            Some("gpt-6-astra"),
+            Some("gpt-6.2-astra"),
             Some("xhigh"),
         );
         assert_effective_role(
             &config,
             &catalog,
             HarnessRole::LegacyTriage,
-            Some("gpt-6-astra"),
+            Some("gpt-6.2-astra"),
             Some("medium"),
         );
         assert_effective_role(
             &config,
             &catalog,
             HarnessRole::WorkflowAsk,
-            Some("gpt-6-astra"),
+            Some("gpt-6.2-astra"),
             Some("xhigh"),
         );
         assert_effective_role(
             &config,
             &catalog,
             HarnessRole::WorkflowPlan,
-            Some("gpt-6-astra"),
+            Some("gpt-6.2-astra"),
             Some("xhigh"),
         );
         assert_effective_role(
             &config,
             &catalog,
             HarnessRole::WorkflowImplement,
-            Some("gpt-6-astra"),
+            Some("gpt-6.2-astra"),
             Some("high"),
         );
         assert_effective_role(
             &config,
             &catalog,
             HarnessRole::WorkflowReview,
-            Some("gpt-6-astra"),
+            Some("gpt-6.2-astra"),
             Some("xhigh"),
         );
     }
@@ -1831,7 +1831,7 @@ mod tests {
                 "harness_profiles": {
                     "reviewer": {
                         "harness": "codex",
-                        "model": "configured-model",
+                        "model": "gpt-6-astra",
                         "effort": "max"
                     }
                 },
@@ -1843,7 +1843,7 @@ mod tests {
 
         let profile = effective_profile_for_role(&config, &catalog, HarnessRole::WorkflowReview);
 
-        assert_eq!(profile.model.as_deref(), Some("configured-model"));
+        assert_eq!(profile.model.as_deref(), Some("gpt-6-astra"));
         assert_eq!(profile.effort.as_deref(), Some("max"));
     }
 

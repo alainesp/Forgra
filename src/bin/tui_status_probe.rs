@@ -2487,7 +2487,7 @@ fn run_codex_powershell_command_scenario(ctx: &ProbeContext, state: &mut Report)
         &mut scenario,
         &session,
         "completed Codex dashboard card retains usage and cost",
-        &[FAKE_CODEX_POWERSHELL_PROMPT, "COMPLETED", "$0.06"],
+        &[FAKE_CODEX_POWERSHELL_PROMPT, "COMPLETED", "$0.04"],
         true,
         ctx.timeout.min(Duration::from_secs(20)),
     )?;

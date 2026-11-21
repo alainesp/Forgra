@@ -190,9 +190,9 @@ fn run_fake_codex_app_server() -> Result<()> {
                     id,
                     json!({
                         "data": [{
-                            "id": "gpt-6-astra",
-                            "model": "gpt-6-astra",
-                            "displayName": "GPT-6 Astra",
+                            "id": "gpt-6.2-astra",
+                            "model": "gpt-6.2-astra",
+                            "displayName": "GPT-6.2 Astra",
                             "hidden": false,
                             "supportedReasoningEfforts": [
                                 { "reasoningEffort": "low", "description": "low" },
@@ -416,7 +416,7 @@ fn write_fake_codex_turn(
                         "cachedInputTokens": 1_000,
                         "cacheWriteInputTokens": 0,
                         "outputTokens": 500,
-                        "model": "gpt-6-astra",
+                        "model": "gpt-6.2-astra",
                         "serviceTier": service_tier
                     }
                 }

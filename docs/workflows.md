@@ -2,7 +2,7 @@
 
 Forgra workflows are compiled Rust implementations registered in the built-in registry. Configuration selects harness and runtime policy; it does not define the workflow graph. `src/workflows/types.rs` is the public type facade, with focused definitions under `src/workflows/types/`.
 
-Built-in steps, prompt snapshots, structured artifacts, and persisted prompt state use Prompt Contract V2. Each step has a stable catalog prompt, an explicit version-2 output contract, and either schema-backed JSON or non-empty Markdown output.
+Each built-in step has a stable catalog prompt and a v2 output contract for schema-backed JSON or non-empty Markdown. Task preparation freezes the effective prompt templates in a v2 snapshot that resume and retry reuse. The editable project prompt overrides in `.forgra/prompts.json` use the v3 file format.
 
 ## Graph contract
 

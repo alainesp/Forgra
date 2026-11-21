@@ -30,41 +30,48 @@ Use the canonical guide for detail:
 
 ## Ownership map
 
-Start at these subsystem entrypoints, then follow the linked topic guide for deeper boundaries.
+Use these entrypoints to find the owner of a change. The dependency rules for runtime configuration, git isolation, automation, and rework are recorded in [ADR 0001](docs/adr/0001-strengthen-subsystem-boundaries.md#dependency-rules).
 
 | Subsystem | Source entrypoints |
 | --- | --- |
 | Binary and command surface | `src/main.rs`, `src/cli.rs`, `src/commands.rs` |
 | Harness and runtime configuration | `src/harness_config.rs`, `src/harness_catalog.rs`, `src/runtime_config.rs`, `src/project_environment.rs` |
+| Runtime configuration for the shared `.forgra/tui.json` document | `src/runtime_config/tui_document.rs` owns its schema, validation, and persistence. |
 | Workflow types and built-ins | `src/workflows/types.rs`, `src/workflows/types/`, `src/workflows/` |
 | Prompt catalog and structured output | `src/prompt_catalog.rs`, `src/structured_output.rs` |
 | Registry and skills | `src/registry.rs`, `src/skills.rs` |
 | Task execution and durable options | `src/task_runner.rs`, `src/task_runner/types.rs`, `src/task_options.rs`, `src/task_dependencies.rs` |
-| User questions, task checks, and launch manifests | `src/user_questions.rs`, `src/task_checks.rs`, `src/launch_manifest.rs` |
+| User questions and launch manifests | `src/user_questions.rs`, `src/launch_manifest.rs` |
+| Check and review rework | `src/task_checks.rs` owns check-failure recovery and the queue calls it directly. `src/task_runner.rs` owns review rework. Both use `src/artifacts/rework.rs` through the artifacts facade to reset the implementation step and its descendants. |
 | Artifacts and delivery state | `src/artifacts.rs`, `src/artifacts/`, `src/task_delivery.rs` |
-| Git isolation and queue delivery | `src/git.rs`, `src/git/`, `src/queue.rs` |
+| Git isolation and queue delivery | `src/git.rs` exposes the working-directory mapping in `src/git/task_cwd.rs` for both task execution and queue rehearsals. `src/queue.rs` owns delivery. |
 | Trackers and GitHub code hosting | `src/connectors.rs`, `src/connectors/`, `src/github.rs` |
-| Automation operator | `src/automation.rs`, `src/automation/` |
+| Automation operator and trigger placeholders | `src/automation.rs` is the operator entrypoint. `src/automation/types.rs` defines the trigger placeholders used by the prompt catalog. |
 | Harness adapter facade | `src/harness_adapters.rs`, `src/harness_adapters/types/` |
 | Codex app-server path | `src/harness_adapters/codex_app.rs`, `src/codex_app_server.rs`, `src/codex_process_pool.rs`, `src/codex_semantic.rs` |
+| Interactive Codex sessions | `src/tui/codex_session.rs` runs turns. `src/tui/interactive_sessions.rs` persists session and turn records and restores them on startup. |
+| Per-request Codex usage | `src/harness_adapters/codex_app/usage.rs` captures usage. `src/artifacts/metadata.rs` defines the durable request record. |
 | Non-Codex process paths | `src/harness_adapters/headless.rs`, `src/harness_adapters/pty.rs`, `src/harness_adapters/routing.rs` |
 | TUI application and scheduler | `src/tui/app.rs`, `src/tui/mod.rs`, `src/tui/owner.rs`, `src/tui/scheduler.rs`, `src/tui/active_task.rs` |
 | TUI state and surfaces | `src/tui/config.rs`, `src/tui/state.rs`, `src/tui/workspace_state.rs`, `src/tui/composer.rs`, `src/tui/panes.rs`, `src/tui/tabs.rs` |
+| TUI cost estimates | `src/tui/task_cost.rs` estimates costs from recorded usage. See the [TUI pricing guide](docs/tui.md#api-equivalent-cost-estimates). |
 | Crash reporting and diagnostics | `src/crash.rs`, `src/crash/`, `src/doctor.rs`, `src/codex_trust.rs`, `src/command_display.rs`, `src/labels.rs` |
 | Process, HTTP, redaction, and path safety | `src/bounded_process.rs`, `src/bounded_http.rs`, `src/log_redaction.rs`, `src/path_containment.rs` |
 
 ## Repository-wide rules
 
 - Preserve resumability. Failed, stopped, blocked, waiting, and interrupted work keeps its metadata, logs, artifacts, histories, and retained worktree references.
-- Preserve `TaskOptions` across resume, retry, checkpoints, harness questions, dependencies, labels, tracker source, serial/subtask state, and TUI overrides.
+- Resume and retry use the task's stored graph, frozen prompt snapshot, and saved `TaskOptions`, including Codex service-tier overrides. New Ask graphs use the dedicated `ask` role. Older Ask graphs keep using their saved Plan selector for profile lookup only.
+- Preserve `TaskOptions` when handling checkpoints and harness questions, including dependencies, labels, tracker source, serial/subtask state, and TUI overrides.
 - Keep durable JSON, patch, and state writes atomic, flushed, and failure-reporting. Numbered histories are append-only.
 - Do not add dangerous harness permission bypasses by default. Repository-local trust gates remain explicit.
 - Do not require live harness or service credentials in automated tests. Use deterministic fake adapters and APIs. For a Codex-only regression, confirm real credentialed behavior first, then encode it in fakes.
 - Keep workflow execution git-targeted and isolated. Read-only steps may inspect task worktree state but must not change git-visible files unless the workflow source explicitly sets `allow_read_only_mutations = true`, which changes the violation to a delivery-visible warning.
-- Keep `worktrees.reuse` as the only worktree-pool setting. Idle pooled slots are removed only by the explicit prune path.
+- Keep `worktrees.reuse` as the only worktree-pool setting. Forced cleanup of a running task or one with an active execution owner removes the task record and preserves its pooled worktree lease. Idle pooled slots are removed only by the explicit prune path.
 - Keep queue delivery conservative: clean target, remote synchronization, isolated rehearsal, conflict handling, configured checks, path-scope validation, then destination-specific commit or publication.
 - Keep default `--jobs` at `1`; parallel execution is opt-in.
 - Keep the TUI scheduler bounded and serial semantics exclusive. Closing an active-task tab detaches the view; interrupting live sessions or killing processes requires confirmation.
+- Start a queued interactive Codex follow-up only after the preceding turn's completion is durably recorded.
 - Process keyboard actions only for key-press events. File and diff tabs remain read-only.
 - Do not edit tracked ignore files for `.forgra/`, revert unrelated worktree changes, or weaken secret redaction in retained output.
 

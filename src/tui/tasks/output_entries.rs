@@ -24,6 +24,7 @@ pub(in crate::tui) enum TaskOutputEntry {
     },
     LiveTranscript {
         step_id: String,
+        path: Option<String>,
     },
 }
 
@@ -57,7 +58,7 @@ impl TaskOutputEntry {
         match self {
             Self::Folder { key, .. } => TaskOutputSelectionKey::Folder { key: key.clone() },
             Self::File { path, .. } => TaskOutputSelectionKey::File { path: path.clone() },
-            Self::LiveTranscript { step_id } => TaskOutputSelectionKey::LiveTranscript {
+            Self::LiveTranscript { step_id, .. } => TaskOutputSelectionKey::LiveTranscript {
                 step_id: step_id.clone(),
             },
         }
@@ -65,6 +66,20 @@ impl TaskOutputEntry {
 
     pub(in crate::tui::tasks) fn is_folder(&self) -> bool {
         matches!(self, Self::Folder { .. })
+    }
+
+    pub(in crate::tui::tasks) fn preview_path(
+        &self,
+        run: &RecentTask,
+        active_task_key: Option<TaskKey>,
+    ) -> Option<Utf8PathBuf> {
+        match self {
+            Self::File { path, .. } => Some(run.task_dir.join(path)),
+            Self::LiveTranscript {
+                path: Some(path), ..
+            } if active_task_key.is_none() => Some(run.task_dir.join(path)),
+            _ => None,
+        }
     }
 
     pub(in crate::tui::tasks) fn folder_key(&self) -> Option<&str> {
@@ -117,6 +132,7 @@ pub(in crate::tui::tasks) fn live_task_output_entries() -> Vec<TaskOutputEntry> 
         },
         TaskOutputEntry::LiveTranscript {
             step_id: "task".to_owned(),
+            path: None,
         },
     ]
 }
@@ -192,13 +208,15 @@ pub(in crate::tui) fn task_output_entries(
         if !expanded {
             continue;
         }
+        let live_transcript = || TaskOutputEntry::LiveTranscript {
+            step_id: execution.step_id.clone(),
+            path: Some(format!("{}/transcript.md", execution.execution_dir)),
+        };
         let mut live_transcript_added = false;
         for (label, path) in files {
             if live && label == "transcript.md" {
                 if !live_transcript_added {
-                    entries.push(TaskOutputEntry::LiveTranscript {
-                        step_id: execution.step_id.clone(),
-                    });
+                    entries.push(live_transcript());
                     live_transcript_added = true;
                 }
                 continue;
@@ -210,16 +228,12 @@ pub(in crate::tui) fn task_output_entries(
                 path,
             });
             if insert_live_after_prompt {
-                entries.push(TaskOutputEntry::LiveTranscript {
-                    step_id: execution.step_id.clone(),
-                });
+                entries.push(live_transcript());
                 live_transcript_added = true;
             }
         }
         if live && !live_transcript_added {
-            entries.push(TaskOutputEntry::LiveTranscript {
-                step_id: execution.step_id.clone(),
-            });
+            entries.push(live_transcript());
         }
     }
     entries
@@ -359,7 +373,7 @@ pub(in crate::tui::tasks) fn default_task_output_selection_from_entries(
         .position(|entry| {
             matches!(
                 entry,
-                TaskOutputEntry::LiveTranscript { step_id }
+                TaskOutputEntry::LiveTranscript { step_id, .. }
                     if step_id_is_running_or_waiting(run, step_id)
             ) || matches!(
                 entry,

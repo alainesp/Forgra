@@ -17772,6 +17772,260 @@ fn artifacts_live_and_completed_codex_transcripts_share_semantic_styles() {
     assert_eq!(completed_styles, live_styles);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn dashboard_running_step_transcript_keeps_artifact_styles_and_scroll() {
+    let (_temp, root) = temp_git_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.side_panel_visible = false;
+    app.icon_mode = IconMode::Ascii;
+    app.composer.prompt = "inspect transcript styling".to_owned();
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let (&task_key, active) = app
+        .active_tasks
+        .iter()
+        .next()
+        .expect("composer launched task");
+    assert_eq!(active.phase, super::scheduler::ActiveTaskPhase::Running);
+    // Drive the launched task's artifact writes synchronously, before yielding to the worker.
+    let mut metadata = read_active_task_metadata(active);
+    let store = ArtifactStore::open(&root, metadata.id).unwrap();
+    let steps = metadata.graph.as_ref().unwrap().topological_order();
+    let step_id = &steps[0];
+    metadata.status = TaskStatus::Running;
+    for id in &steps[..2] {
+        let step = metadata.step_mut(id).unwrap();
+        step.status = StepStatus::Running;
+        step.attempts = 1;
+        metadata.record_step_execution_start(id, 1, OffsetDateTime::now_utc());
+    }
+    write_json(store.metadata_path(), &metadata).unwrap();
+    store.write_prompt(step_id, "step prompt").unwrap();
+    write_test_execution_transcript(&store, &steps[1], "other execution transcript");
+    let append = |event| {
+        store
+            .append_attempt_transcript_event(step_id, 1, &event)
+            .unwrap()
+    };
+    append(TranscriptEvent::agent(
+        "# Semantic heading\n\nRendered **bold text** with `inline code`.\n\n```rust\nfn semantic_probe() -> bool { true }\n```",
+    ));
+    append(
+        TranscriptEvent::tool_output(
+            Some("item/completed".to_owned()),
+            Some("command".to_owned()),
+            "folded command output",
+        )
+        .with_command(Some("styleprobe --check".to_owned()))
+        .with_status(Some("exit 0".to_owned())),
+    );
+    app.handle_task_event(
+        task_key,
+        TaskEvent::StepStarted {
+            task_id: metadata.id,
+            step_id: step_id.clone(),
+            worktree: None,
+            transcript_events: Vec::new(),
+            transcript_had_omissions: false,
+        },
+    );
+    render_to_buffer(&mut app, 160, 36);
+    let hit = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::DashboardStepOutput {
+        selection: TaskCardSelection::Active(key), step_index: 0,
+    } if *key == task_key)
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    let tab_id = app.active_pane_tab_id().unwrap();
+    assert!(
+        matches!(active_tab_kind(&app), Some(MainTabKind::Task(tab)) if tab.task_id == metadata.id)
+    );
+
+    let styles = |buffer: &Buffer| {
+        let mut styles = semantic_markdown_fixture_styles(buffer);
+        styles.push(buffer_fragment_style(
+            buffer,
+            "$ styleprobe --check",
+            "styleprobe",
+        ));
+        let (x, y) = buffer_fragment_position(buffer, "$ styleprobe --check", "$");
+        let marker = &buffer[(x - 2, y)];
+        styles.push((marker.fg, marker.modifier));
+        styles
+    };
+    let live = render_to_buffer(&mut app, 160, 36);
+    let live_styles = styles(&live);
+    assert_eq!(live_styles[0].0, app.palette.accent);
+    assert!(live_styles[0].1.contains(Modifier::BOLD));
+    assert!(live_styles[1].1.contains(Modifier::BOLD));
+    assert_ne!(live_styles[2].0, app.palette.text);
+    assert_eq!(live_styles[3].0, app.palette.accent);
+    assert!(live_styles[3].1.contains(Modifier::BOLD));
+    assert_eq!(live_styles[4].0, app.palette.success);
+    assert!(!buffer_to_text(&live).contains("folded command output"));
+
+    // One long source line spans several viewports.
+    append(TranscriptEvent::agent(format!(
+        "{}first tail",
+        "wrapped text ".repeat(400)
+    )));
+    assert!(render_to_text(&mut app, 160, 36).contains("first tail"));
+    let prompt_index = app
+        .task_output_state_for_tab(tab_id)
+        .unwrap()
+        .entries
+        .iter()
+        .position(
+            |entry| matches!(entry, TaskOutputEntry::File { label, .. } if label == "prompt.md"),
+        )
+        .unwrap();
+    app.activate_task_output_index(tab_id, prompt_index);
+    assert!(render_to_text(&mut app, 160, 36).contains("step prompt"));
+    append(TranscriptEvent::agent("\n\nnew tail while viewing prompt"));
+    app.open_dashboard_task_step_output_tab(metadata.id, step_id);
+    assert!(render_to_text(&mut app, 160, 36).contains("new tail while viewing prompt"));
+    app.handle_task_output_key(tab_id, KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    let scrolled = render_to_buffer(&mut app, 160, 36);
+    assert_eq!(styles(&scrolled), live_styles);
+    let (x, y) = buffer_fragment_position(&scrolled, "$ styleprobe --check", "styleprobe");
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    append(TranscriptEvent::agent("\n\nsecond tail"));
+    app.activate_task_output_index(tab_id, prompt_index);
+    assert!(render_to_text(&mut app, 160, 36).contains("step prompt"));
+    app.open_dashboard_task_step_output_tab(metadata.id, step_id);
+    let expanded = render_to_text(&mut app, 160, 36);
+    assert!(expanded.contains("folded command output"), "{expanded}");
+    assert!(expanded.contains("Semantic heading"));
+    assert!(!expanded.contains("second tail"));
+    app.handle_task_output_key(tab_id, KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    assert!(render_to_text(&mut app, 160, 36).contains("second tail"));
+    app.handle_task_output_key(tab_id, KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+
+    metadata.step_mut(step_id).unwrap().status = StepStatus::Completed;
+    metadata.complete_step_execution(1, OffsetDateTime::now_utc());
+    write_json(store.metadata_path(), &metadata).unwrap();
+    app.refresh_tasks();
+    let completed = render_to_buffer(&mut app, 160, 36);
+    assert_eq!(styles(&completed), live_styles);
+    assert!(buffer_to_text(&completed).contains("folded command output"));
+}
+
+#[test]
+fn dashboard_running_transcript_replays_raw_terminal_controls() {
+    let (_temp, root) = temp_root();
+    let (run, store) = active_transcript_recent_task(&root, &[("plan", StepStatus::Running)]);
+    let task_id = run.metadata.id;
+    write_test_execution_transcript(&store, "plan", "# Progress\r\n\r\nChecking files\r\n");
+    let mut app = test_app(root);
+    app.recent_tasks = vec![run];
+    app.open_dashboard_task_step_output_tab(task_id, "plan");
+    let markdown = render_to_buffer(&mut app, 140, 30);
+    let (color, modifier) = buffer_fragment_style(&markdown, "# Progress", "#");
+    assert_eq!(color, app.palette.accent);
+    assert!(modifier.contains(Modifier::BOLD));
+
+    write_test_execution_transcript(
+        &store,
+        "plan",
+        "Checking files\r\x1b[2K\x1b[38;2;42;180;91mReady\x1b[0m\r\n",
+    );
+    let raw = render_to_buffer(&mut app, 140, 30);
+    assert!(!buffer_to_text(&raw).contains("Checking files"));
+    assert_eq!(
+        buffer_fragment_style(&raw, "Ready", "Ready").0,
+        Color::Rgb(42, 180, 91)
+    );
+
+    use crate::artifacts::TranscriptStreamKind::{Stderr, Stdout};
+    write_test_execution_transcript(&store, "plan", "");
+    store
+        .append_attempt_transcript_segment("plan", 1, Stdout, "Checking files")
+        .unwrap();
+    assert!(render_to_text(&mut app, 140, 30).contains("Checking files"));
+    store
+        .append_attempt_transcript_segment("plan", 1, Stderr, "\r\x1b[2K\x1b[38;2;42;")
+        .unwrap();
+    store
+        .append_attempt_transcript_segment("plan", 1, Stdout, "180;91mReady\x1b[0m\r\n")
+        .unwrap();
+    let marked = render_to_buffer(&mut app, 140, 30);
+    let text = buffer_to_text(&marked);
+    assert!(
+        !text.contains("Checking files") && !text.contains("forgra:transcript"),
+        "{text}"
+    );
+    assert_eq!(
+        buffer_fragment_style(&marked, "Ready", "Ready").0,
+        Color::Rgb(42, 180, 91)
+    );
+}
+
+#[test]
+fn dashboard_expanded_command_survives_transcript_preview_limit() {
+    let (_temp, root) = temp_root();
+    let (run, store) = active_transcript_recent_task(&root, &[("plan", StepStatus::Running)]);
+    let task_id = run.metadata.id;
+    let command = |name: &str, body: String| {
+        TranscriptEvent::tool_output(Some("item/completed".into()), Some("command".into()), body)
+            .with_command(Some(name.into()))
+            .with_status(Some("exit 0".into()))
+    };
+    let append = |event| {
+        store
+            .append_attempt_transcript_event("plan", 1, &event)
+            .unwrap()
+    };
+    append(command("repeat", "earlier output".into()));
+    append(command("padding", "x".repeat(60 * 1024)));
+    append(command("repeat", "keep this command expanded".into()));
+    let mut app = test_app(root);
+    app.recent_tasks = vec![run];
+    app.open_dashboard_task_step_output_tab(task_id, "plan");
+    let buffer = render_to_buffer(&mut app, 140, 30);
+    let (x, _) = buffer_fragment_position(&buffer, "$ repeat", "repeat");
+    let y = (0..buffer.area.height)
+        .rev()
+        .find(|&y| buffer_row_text(&buffer, y, 0, buffer.area.width).contains("$ repeat"))
+        .unwrap();
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    let expanded = render_to_text(&mut app, 140, 30);
+    assert!(
+        expanded.contains("keep this command expanded") && !expanded.contains("earlier output"),
+        "{expanded}"
+    );
+
+    append(command("more-output", "y".repeat(230 * 1024)));
+    let text = render_to_text(&mut app, 140, 30);
+    assert!(
+        text.contains("Showing last") && text.contains("$ repeat"),
+        "{text}"
+    );
+    assert!(text.contains("keep this command expanded"), "{text}");
+    let record = encode_transcript_event(&TranscriptEvent::agent("final update")).unwrap();
+    let (partial, rest) = record.split_at(record.find("final update").unwrap() + 5);
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(store.transcript_artifact_path("plan"))
+        .unwrap();
+    file.write_all(partial.as_bytes()).unwrap();
+    let pending = render_to_text(&mut app, 140, 30);
+    assert!(pending.contains("keep this command expanded"), "{pending}");
+    file.write_all(rest.as_bytes()).unwrap();
+    let complete = render_to_text(&mut app, 140, 30);
+    assert!(
+        complete.contains("keep this command expanded") && complete.contains("final update"),
+        "{complete}"
+    );
+}
+
 #[test]
 fn running_command_cache_tracks_frames_and_stabilizes_when_terminal() {
     let (_temp, root) = temp_root();
@@ -19483,7 +19737,8 @@ fn artifact_preview_window_limits_large_multiline_rendering_to_visible_rows() {
             .collect::<Vec<_>>(),
     );
 
-    let window = artifact_preview_viewport_text(&text, 50, 5, 80);
+    let (wrapped, _) = wrap_artifact_preview(&text, &[], 80);
+    let window = artifact_preview_viewport_text(&wrapped, 50, 5);
     let lines = text_line_strings(&window);
 
     assert_eq!(lines.len(), 7);
@@ -19537,7 +19792,8 @@ fn artifact_preview_window_wraps_long_single_lines() {
     let long_line = format!("{}TAIL", "x".repeat(100));
     let text = ratatui::text::Text::from(long_line);
 
-    let window = artifact_preview_viewport_text(&text, 0, 4, 20);
+    let (wrapped, _) = wrap_artifact_preview(&text, &[], 20);
+    let window = artifact_preview_viewport_text(&wrapped, 0, 4);
     let lines = text_line_strings(&window);
 
     assert_eq!(lines.len(), 6);
@@ -19557,7 +19813,8 @@ fn artifact_preview_window_scrolls_by_wrapped_visual_rows() {
         ratatui::text::Line::from("second line"),
     ]);
 
-    let window = artifact_preview_viewport_text(&text, 1, 2, 12);
+    let (wrapped, _) = wrap_artifact_preview(&text, &[], 12);
+    let window = artifact_preview_viewport_text(&wrapped, 1, 2);
     let lines = text_line_strings(&window);
 
     assert_eq!(lines.first().map(String::as_str), Some("gamma delta"));
@@ -20073,7 +20330,7 @@ fn active_task_output_running_transcript_file_selects_live_stream() {
     assert!(!text.contains("unrelated live terminal"), "{text}");
     assert!(matches!(
         state.entries.get(state.selected_output),
-        Some(TaskOutputEntry::LiveTranscript { step_id }) if step_id == "plan"
+        Some(TaskOutputEntry::LiveTranscript { step_id, .. }) if step_id == "plan"
     ));
 }
 
@@ -20140,7 +20397,7 @@ fn active_task_output_untouched_tab_follows_next_running_step() {
         .unwrap();
     assert!(matches!(
         state.entries.get(state.selected_output),
-        Some(TaskOutputEntry::LiveTranscript { step_id }) if step_id == "plan"
+        Some(TaskOutputEntry::LiveTranscript { step_id, .. }) if step_id == "plan"
     ));
 
     if let Some(run) = app.recent_tasks.first_mut() {
@@ -20153,7 +20410,7 @@ fn active_task_output_untouched_tab_follows_next_running_step() {
         .unwrap();
     assert!(matches!(
         state.entries.get(state.selected_output),
-        Some(TaskOutputEntry::LiveTranscript { step_id }) if step_id == "implement"
+        Some(TaskOutputEntry::LiveTranscript { step_id, .. }) if step_id == "implement"
     ));
     assert!(matches!(
         active_tab_kind(&app),
@@ -20191,7 +20448,7 @@ fn active_task_output_pinned_transcript_survives_row_insert_before_it() {
     );
     assert!(matches!(
         state.entries.get(state.selected_output),
-        Some(TaskOutputEntry::LiveTranscript { step_id }) if step_id == "plan"
+        Some(TaskOutputEntry::LiveTranscript { step_id, .. }) if step_id == "plan"
     ));
     assert!(state.selected_output > 1);
 }

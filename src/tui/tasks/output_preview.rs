@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Debug, Default)]
+pub(in crate::tui) struct TaskArtifactView {
+    // None follows the tail. A paused view remembers its top wrapped row.
+    pub(in crate::tui::tasks) scroll: Option<usize>,
+    pub(in crate::tui::tasks) folds: TranscriptFoldState,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct TaskArtifactPreviewCacheKey {
     pub(in crate::tui) path: Utf8PathBuf,
@@ -19,12 +26,14 @@ pub(in crate::tui) struct TaskArtifactPreviewCache {
     pub(in crate::tui) line_count: usize,
     pub(in crate::tui) semantic_header_lines: Vec<(usize, usize)>,
     pub(in crate::tui) has_running_commands: bool,
+    pub(in crate::tui::tasks) terminal_stream: bool,
 }
 
 pub(in crate::tui::tasks) struct ArtifactPreviewRender {
     pub(in crate::tui::tasks) text: Text<'static>,
     pub(in crate::tui::tasks) semantic_header_lines: Vec<(usize, usize)>,
     pub(in crate::tui::tasks) has_running_commands: bool,
+    pub(in crate::tui::tasks) terminal_stream: bool,
 }
 
 pub(in crate::tui::tasks) struct ArtifactPreviewSource {
@@ -79,6 +88,7 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
             text,
             semantic_header_lines: Vec::new(),
             has_running_commands: false,
+            terminal_stream: false,
         }
     }
     let source = match read_artifact_preview_source(path, FILE_SIZE_LIMIT) {
@@ -90,9 +100,15 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
     let mut render = match source.content {
         TranscriptAwareContent::Semantic(semantic) => {
             warning = semantic.warning;
+            let mut visible_folds = TranscriptFoldState::default();
+            for (index, &offset) in semantic.event_offsets.iter().enumerate() {
+                if fold_state.is_expanded(offset) {
+                    visible_folds.toggle(index);
+                }
+            }
             let rendered = render_semantic_transcript_preview(
                 &semantic.events,
-                fold_state,
+                &visible_folds,
                 palette,
                 markdown_options,
                 icon_mode,
@@ -100,32 +116,45 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
             );
             ArtifactPreviewRender {
                 text: rendered.text,
-                semantic_header_lines: rendered.header_lines,
+                semantic_header_lines: rendered
+                    .header_lines
+                    .into_iter()
+                    .map(|(row, index)| (row, semantic.event_offsets[index]))
+                    .collect(),
                 has_running_commands: rendered.has_running_commands,
+                terminal_stream: false,
             }
         }
         TranscriptAwareContent::Plain(bytes) => {
-            let source_text = sanitize_plain_text(&String::from_utf8_lossy(&bytes));
-            if transcript_source_has_markers(&source_text) {
-                plain(transcript_artifact_preview_text(&source_text, palette))
+            let source = String::from_utf8_lossy(&bytes);
+            let marked = transcript_source_has_markers(&source);
+            let mut preview = if marked {
+                plain(transcript_artifact_preview_text(&source, palette))
             } else {
-                plain(
-                    if path.extension() == Some("md") || path.extension() == Some("markdown") {
-                        let lines = source_text.lines().map(str::to_owned).collect::<Vec<_>>();
-                        markdown_preview_text(&lines, palette, markdown_options)
+                let source_text = sanitize_plain_text(&source);
+                let text = if path.extension() == Some("md") || path.extension() == Some("markdown")
+                {
+                    let lines = source_text.lines().map(str::to_owned).collect::<Vec<_>>();
+                    markdown_preview_text(&lines, palette, markdown_options)
+                } else {
+                    let rendered = if path.extension() == Some("json") {
+                        serde_json::from_str::<serde_json::Value>(&source_text)
+                            .and_then(|value| serde_json::to_string_pretty(&value))
+                            .unwrap_or(source_text)
                     } else {
-                        let rendered = if path.extension() == Some("json") {
-                            serde_json::from_str::<serde_json::Value>(&source_text)
-                                .and_then(|value| serde_json::to_string_pretty(&value))
-                                .unwrap_or(source_text)
-                        } else {
-                            source_text
-                        };
-                        let lines = rendered.lines().map(str::to_owned).collect::<Vec<_>>();
-                        highlighted_file_text_without_line_numbers(path, &lines, palette)
-                    },
-                )
-            }
+                        source_text
+                    };
+                    let lines = rendered.lines().map(str::to_owned).collect::<Vec<_>>();
+                    highlighted_file_text_without_line_numbers(path, &lines, palette)
+                };
+                plain(text)
+            };
+            preview.terminal_stream = artifact_name_is_transcript(path.as_str())
+                && ((!marked
+                    && source.contains("\"type\"")
+                    && normalize_codex_jsonl_display_text(&source).is_some())
+                    || contains_terminal_controls(&visible_transcript_bytes(bytes)));
+            preview
         }
     };
     if let Some(warning) = warning {
@@ -166,76 +195,16 @@ fn prepend_artifact_preview_banner(
         .collect();
 }
 
-pub(in crate::tui) fn artifact_preview_viewport_text(
+pub(in crate::tui) fn wrap_artifact_preview(
     text: &Text<'static>,
-    scroll: usize,
-    viewport_height: u16,
-    viewport_width: u16,
-) -> Text<'static> {
-    if viewport_height == 0 || viewport_width == 0 {
-        return Text::from("");
-    }
-    let line_count = text.lines.len();
-    if line_count == 0 {
-        return Text::from("");
-    }
-    let wrapped = soft_wrap_text(text, viewport_width);
-    let line_count = wrapped.lines.len();
-    if line_count == 0 {
-        return Text::from("");
-    }
-    let start = scroll.min(line_count.saturating_sub(1));
-    let visible_rows =
-        usize::from(viewport_height).saturating_add(TASK_ARTIFACT_PREVIEW_OVERSCAN_ROWS);
-    let end = start.saturating_add(visible_rows).min(line_count);
-    Text::from(wrapped.lines[start..end].to_vec())
-}
-
-pub(in crate::tui::tasks) fn wrapped_artifact_preview_line_count(
-    text: &Text<'static>,
-    width: u16,
-) -> usize {
-    text.lines
-        .iter()
-        .map(|line| soft_wrap_line(line, width).len())
-        .sum::<usize>()
-        .max(1)
-}
-
-pub(in crate::tui::tasks) fn wrapped_semantic_header_lines(
-    text: &Text<'static>,
-    header_lines: &[(usize, usize)],
-    width: u16,
-) -> Vec<(usize, usize)> {
-    let mut original_to_visual = Vec::with_capacity(text.lines.len());
-    let mut visual_line = 0_usize;
-    for line in &text.lines {
-        let wrapped_rows = soft_wrap_line(line, width).len();
-        original_to_visual.push((visual_line, wrapped_rows));
-        visual_line = visual_line.saturating_add(wrapped_rows);
-    }
-    header_lines
-        .iter()
-        .flat_map(|(line, event)| {
-            original_to_visual
-                .get(*line)
-                .into_iter()
-                .flat_map(move |(visual, rows)| {
-                    (0..*rows).map(move |offset| (visual.saturating_add(offset), *event))
-                })
-        })
-        .collect()
-}
-
-pub(in crate::tui::tasks) fn wrapped_semantic_transcript_render(
-    render: &SemanticTranscriptRender,
+    headers: &[(usize, usize)],
     width: u16,
 ) -> (Text<'static>, Vec<(usize, usize)>) {
     let mut lines = Vec::new();
     let mut header_lines = Vec::new();
-    let mut headers = render.header_lines.iter().peekable();
+    let mut headers = headers.iter().peekable();
     let mut visual_line = 0_usize;
-    for (source_line, line) in render.text.lines.iter().enumerate() {
+    for (source_line, line) in text.lines.iter().enumerate() {
         let wrapped = soft_wrap_line(line, width);
         while headers
             .peek()
@@ -258,21 +227,19 @@ pub(in crate::tui::tasks) fn wrapped_semantic_transcript_render(
     }
 }
 
-pub(in crate::tui::tasks) fn live_semantic_transcript_viewport_text(
-    cache: &LiveSemanticTranscriptRenderCache,
+pub(in crate::tui) fn artifact_preview_viewport_text(
+    wrapped: &Text<'static>,
     scroll: usize,
     viewport_height: u16,
 ) -> Text<'static> {
-    if viewport_height == 0 || cache.text.lines.is_empty() {
+    if viewport_height == 0 || wrapped.lines.is_empty() {
         return Text::from("");
     }
-    let start = scroll.min(cache.text.lines.len().saturating_sub(1));
+    let start = scroll.min(wrapped.lines.len().saturating_sub(1));
     let visible_rows =
         usize::from(viewport_height).saturating_add(TASK_ARTIFACT_PREVIEW_OVERSCAN_ROWS);
-    let end = start
-        .saturating_add(visible_rows)
-        .min(cache.text.lines.len());
-    Text::from(cache.text.lines[start..end].to_vec())
+    let end = start.saturating_add(visible_rows).min(wrapped.lines.len());
+    Text::from(wrapped.lines[start..end].to_vec())
 }
 
 fn transcript_source_has_markers(source: &str) -> bool {
@@ -286,7 +253,7 @@ fn transcript_artifact_preview_text(source: &str, palette: ThemePalette) -> Text
             || Style::default().fg(palette.text),
             |kind| transcript_stream_preview_style(kind, palette),
         );
-        push_transcript_preview_text(&mut lines, text, style);
+        push_transcript_preview_text(&mut lines, &sanitize_plain_text(text), style);
     });
     if lines.is_empty() {
         Text::from("")

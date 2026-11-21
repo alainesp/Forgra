@@ -268,7 +268,7 @@ fn workspace_task_output_selection_key(entry: &TaskOutputEntry) -> WorkspaceTask
         TaskOutputEntry::File { path, .. } => {
             WorkspaceTaskOutputSelectionKey::File { path: path.clone() }
         }
-        TaskOutputEntry::LiveTranscript { step_id } => {
+        TaskOutputEntry::LiveTranscript { step_id, .. } => {
             WorkspaceTaskOutputSelectionKey::LiveTranscript {
                 step_id: step_id.clone(),
             }
@@ -317,7 +317,7 @@ fn workspace_task_output_selection_key_matches(
             WorkspaceTaskOutputSelectionKey::File { path: key },
         ) => path == key,
         (
-            TaskOutputEntry::LiveTranscript { step_id },
+            TaskOutputEntry::LiveTranscript { step_id, .. },
             WorkspaceTaskOutputSelectionKey::LiveTranscript { step_id: key },
         ) => step_id == key,
         _ => false,

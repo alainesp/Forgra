@@ -6,6 +6,7 @@ pub(in crate::tui) const TRANSCRIPT_RECORD_OMISSION_WARNING: &str =
 pub(in crate::tui) struct SemanticTranscriptSource {
     pub(in crate::tui) events: Vec<crate::artifacts::TranscriptEvent>,
     pub(in crate::tui) warning: Option<String>,
+    pub(in crate::tui::tasks) event_offsets: Vec<usize>,
 }
 
 pub(in crate::tui) enum TranscriptAwareContent {
@@ -26,9 +27,11 @@ pub(in crate::tui) fn read_transcript_aware_tail(
     size_limit: u64,
     header_probe_limit: u64,
 ) -> Result<TranscriptAwareRead, String> {
-    let metadata = fs::metadata(path).map_err(|error| format!("Could not read file: {error}"))?;
-    let total_size = metadata.len();
     let mut file = fs::File::open(path).map_err(|error| format!("Could not read file: {error}"))?;
+    let total_size = file
+        .metadata()
+        .map_err(|error| format!("Could not read file: {error}"))?
+        .len();
     if total_size <= size_limit {
         let mut bytes = Vec::with_capacity(total_size as usize);
         let mut limited = std::io::Read::take(file, total_size);
@@ -114,11 +117,22 @@ fn transcript_aware_read(
     truncated: bool,
     partial_v2_tail: bool,
 ) -> TranscriptAwareRead {
-    let content = semantic_transcript_content(&bytes, &header_probe, truncated, partial_v2_tail)
-        .map_or_else(
-            || TranscriptAwareContent::Plain(bytes),
-            TranscriptAwareContent::Semantic,
-        );
+    let source_offset = if truncated {
+        total_size.saturating_sub(bytes.len() as u64)
+    } else {
+        0
+    };
+    let content = semantic_transcript_content(
+        &bytes,
+        &header_probe,
+        truncated,
+        partial_v2_tail,
+        source_offset as usize,
+    )
+    .map_or_else(
+        || TranscriptAwareContent::Plain(bytes),
+        TranscriptAwareContent::Semantic,
+    );
     TranscriptAwareRead {
         content,
         total_size,
@@ -133,6 +147,7 @@ fn semantic_transcript_content(
     header_probe: &[u8],
     truncated: bool,
     partial_v2_tail_hint: bool,
+    source_offset: usize,
 ) -> Option<SemanticTranscriptSource> {
     let source = std::str::from_utf8(bytes).ok()?;
     let header = std::str::from_utf8(header_probe).unwrap_or_default();
@@ -143,18 +158,14 @@ fn semantic_transcript_content(
         return None;
     }
 
-    let mut decoded = crate::artifacts::decode_transcript_events_lossy(source).unwrap_or(
-        crate::artifacts::LossyDecodedTranscript {
-            events: Vec::new(),
-            had_omissions: false,
-        },
-    );
+    let (mut decoded, mut event_offsets) = decode_positioned_transcript(source, source_offset);
     let header_has_v3 = header.contains(crate::artifacts::TRANSCRIPT_V3_MARKER_PREFIX);
     if truncated && header_has_v3 {
         let prefix_end = first_semantic_marker(source).unwrap_or(source.len());
         if let Some(prefix) = source.get(..prefix_end)
             && !prefix.trim().is_empty()
         {
+            event_offsets.insert(0, source_offset);
             decoded.events.insert(
                 0,
                 crate::artifacts::TranscriptEvent::agent(prefix.to_owned()),
@@ -170,9 +181,120 @@ fn semantic_transcript_content(
     }
     Some(SemanticTranscriptSource {
         events: decoded.events,
+        event_offsets,
         warning: (decoded.had_omissions || missing_partial_legacy_record)
             .then(|| TRANSCRIPT_RECORD_OMISSION_WARNING.to_owned()),
     })
+}
+
+// Keep the first source offset when the renderer coalesces adjacent event fragments.
+fn decode_positioned_transcript(
+    source: &str,
+    source_offset: usize,
+) -> (crate::artifacts::LossyDecodedTranscript, Vec<usize>) {
+    use crate::artifacts::{LossyDecodedTranscript, TranscriptEvent};
+    let mut events = Vec::<TranscriptEvent>::new();
+    let mut offsets = Vec::new();
+    let mut append = |event: TranscriptEvent, start: usize, coalesce: bool| {
+        if coalesce
+            && let Some(previous) = events.last_mut()
+            && previous.coalesces_with(&event)
+        {
+            previous.push_body(event.body());
+        } else {
+            events.push(event);
+            offsets.push(source_offset.wrapping_add(start));
+        }
+    };
+    let mut had_omissions = false;
+    let mut coalesce = true;
+    let mut markers = Vec::new();
+    for prefix in [
+        crate::artifacts::TRANSCRIPT_V2_MARKER_PREFIX,
+        crate::artifacts::TRANSCRIPT_V3_MARKER_PREFIX,
+    ] {
+        markers.extend(
+            source
+                .match_indices(prefix)
+                .map(|(start, _)| (start, prefix.len())),
+        );
+    }
+    markers.sort_unstable();
+    let mut markers = markers.into_iter().peekable();
+    let mut record_end = 0;
+    while let Some((start, _)) = markers.next() {
+        if start < record_end {
+            continue;
+        }
+        let next = markers.peek().map_or(source.len(), |(start, _)| *start);
+        if let Some(block) = first_transcript_block(&source[start..], next - start) {
+            record_end = start + block.range.end;
+            append(block.event, start, coalesce);
+            coalesce = true;
+        } else {
+            had_omissions = true;
+            // Include the next marker prefix so recovery sees the same boundary as a full read.
+            let recovery_end = markers
+                .peek()
+                .map_or(next, |(_, prefix_len)| next + prefix_len);
+            let recovered =
+                crate::artifacts::decode_transcript_events_lossy(&source[start..recovery_end])
+                    .and_then(|decoded| decoded.events.into_iter().next());
+            if let Some(event) = recovered {
+                append(event, start, coalesce);
+                coalesce = true;
+            } else {
+                coalesce = false;
+            }
+        }
+    }
+    (
+        LossyDecodedTranscript {
+            events,
+            had_omissions,
+        },
+        offsets,
+    )
+}
+
+fn first_transcript_block(
+    source: &str,
+    next_marker: usize,
+) -> Option<crate::artifacts::DecodedTranscriptEventBlock> {
+    use crate::artifacts::{
+        TRANSCRIPT_END_MARKER, TRANSCRIPT_V2_MARKER_PREFIX, TRANSCRIPT_V3_MARKER_PREFIX,
+        TranscriptEventMetadata, decode_transcript_event_blocks,
+    };
+
+    let decode = |record: &str| {
+        decode_transcript_event_blocks(record)
+            .ok()??
+            .into_iter()
+            .next()
+    };
+    let first = decode(&source[..next_marker]);
+    if first.is_some() || next_marker == source.len() {
+        return first;
+    }
+
+    // A valid record can include literal marker text. Include the full body before
+    // asking the artifact decoder to distinguish it from a malformed record.
+    let end = if source.starts_with(TRANSCRIPT_V2_MARKER_PREFIX) {
+        source.find(TRANSCRIPT_END_MARKER)? + TRANSCRIPT_END_MARKER.len()
+    } else {
+        let (header, body) = source
+            .strip_prefix(TRANSCRIPT_V3_MARKER_PREFIX)?
+            .split_once(" -->\n")?;
+        let bytes = serde_json::from_str::<TranscriptEventMetadata>(header)
+            .ok()?
+            .body_bytes?;
+        let (payload, rest) = body.split_at_checked(bytes)?;
+        source.len() - rest.len()
+            + usize::from(!payload.is_empty() && !payload.ends_with('\n') && rest.starts_with('\n'))
+    };
+    (end > next_marker)
+        .then(|| decode(&source[..end]))
+        .flatten()
 }
 
 fn looks_like_partial_v2_tail(source: &str) -> bool {

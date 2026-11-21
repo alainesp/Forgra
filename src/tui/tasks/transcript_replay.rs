@@ -34,7 +34,7 @@ pub(in crate::tui) fn task_transcript_replay_bytes(
     transcript_path: &Utf8Path,
     _file_len: u64,
 ) -> Vec<u8> {
-    task_transcript_replay_render(_run, transcript_path, _file_len, IconMode::default(), 0).bytes
+    task_transcript_replay_render(transcript_path, IconMode::default(), 0).bytes
 }
 
 pub(in crate::tui::tasks) struct TaskTranscriptReplayRender {
@@ -43,9 +43,7 @@ pub(in crate::tui::tasks) struct TaskTranscriptReplayRender {
 }
 
 pub(in crate::tui::tasks) fn task_transcript_replay_render(
-    _run: &RecentTask,
     transcript_path: &Utf8Path,
-    _file_len: u64,
     icon_mode: IconMode,
     animation_frame: usize,
 ) -> TaskTranscriptReplayRender {
@@ -154,7 +152,29 @@ fn semantic_transcript_replay_text(
     (parts.join("\n\n"), rendered.has_running_commands)
 }
 
+pub(in crate::tui::tasks) fn contains_terminal_controls(bytes: &[u8]) -> bool {
+    bytes.iter().enumerate().any(|(i, &byte)| {
+        matches!(byte, 0x08 | 0x1b) || (byte == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
+    })
+}
+
+pub(in crate::tui::tasks) fn visible_transcript_bytes(bytes: Vec<u8>) -> Vec<u8> {
+    let source = String::from_utf8_lossy(&bytes);
+    if !crate::artifacts::transcript_source_has_markers(&source) {
+        return bytes;
+    }
+    let mut payload = Vec::with_capacity(bytes.len());
+    crate::artifacts::for_each_visible_transcript_segment(&source, |_, segment| {
+        payload.extend_from_slice(segment.as_bytes());
+    });
+    payload
+}
+
 fn full_task_transcript_replay_bytes(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    let bytes = visible_transcript_bytes(bytes);
+    if contains_terminal_controls(&bytes) {
+        return Some(bytes);
+    }
     if is_legacy_harness_transcript_bytes(&bytes) {
         return Some(
             std::str::from_utf8(&bytes)
@@ -180,7 +200,9 @@ fn tail_task_transcript_replay_bytes(bytes: Vec<u8>, total_len: u64, tail_len: u
         format_byte_size(total_len)
     );
     let mut replay = plain_text_terminal_bytes(&marker);
-    if bytes.is_empty() {
+    let bytes = visible_transcript_bytes(bytes);
+    if contains_terminal_controls(&bytes) {
+        replay.extend(bytes);
         return replay;
     }
     if let Ok(text) = std::str::from_utf8(&bytes)

@@ -280,7 +280,7 @@ impl TuiApp {
                 let selected_output = selected_output.min(entries.len().saturating_sub(1));
                 Some(TaskOutputTabState {
                     task_id,
-                    active_task_key: task_key,
+                    active_task_key: task_key.filter(|key| self.active_tasks.contains_key(key)),
                     entries,
                     selected_output,
                     expanded_steps,
@@ -319,11 +319,12 @@ impl TuiApp {
         area: Rect,
     ) -> &TaskArtifactPreviewCache {
         let markdown_options = TuiApp::markdown_preview_options_for_area(area, self.icon_mode);
+        let default_folds = TranscriptFoldState::default();
         let fold_state = self
-            .transcript_fold_states
+            .task_artifact_views
             .get(&tab_id)
-            .cloned()
-            .unwrap_or_default();
+            .and_then(|views| views.get(path))
+            .map_or(&default_folds, |view| &view.folds);
         let animation_frame = tui_running_status_frame();
         let cached_has_running_commands = self
             .task_artifact_preview_cache
@@ -348,7 +349,7 @@ impl TuiApp {
                 path,
                 self.palette,
                 markdown_options,
-                &fold_state,
+                fold_state,
                 self.icon_mode,
                 animation_frame,
             );
@@ -356,10 +357,9 @@ impl TuiApp {
                 animation_frame: render.has_running_commands.then_some(animation_frame),
                 ..key
             };
-            let text = render.text;
-            let line_count = wrapped_artifact_preview_line_count(&text, area.width);
-            let semantic_header_lines =
-                wrapped_semantic_header_lines(&text, &render.semantic_header_lines, area.width);
+            let (text, semantic_header_lines) =
+                wrap_artifact_preview(&render.text, &render.semantic_header_lines, area.width);
+            let line_count = text.lines.len();
             self.task_artifact_preview_cache.insert(
                 tab_id,
                 TaskArtifactPreviewCache {
@@ -368,6 +368,7 @@ impl TuiApp {
                     line_count,
                     semantic_header_lines,
                     has_running_commands: render.has_running_commands,
+                    terminal_stream: render.terminal_stream,
                 },
             );
         }
@@ -422,7 +423,7 @@ impl TuiApp {
                 ..key
             };
             let (text, header_lines) =
-                wrapped_semantic_transcript_render(&rendered, viewport_width);
+                wrap_artifact_preview(&rendered.text, &rendered.header_lines, viewport_width);
             let rebuild_count = active.semantic_transcript.next_render_cache_rebuild_count();
             active
                 .semantic_transcript
@@ -469,7 +470,7 @@ impl TuiApp {
             .line_count
             .saturating_sub(usize::from(viewport_height).max(1));
         let scroll = live_tail_relative_scroll_to_top(transcript_scroll, follow_tail, max_scroll);
-        let text = live_semantic_transcript_viewport_text(cache, scroll, viewport_height);
+        let text = artifact_preview_viewport_text(&cache.text, scroll, viewport_height);
         let header_lines = cache.header_lines.clone();
         Some(ActiveSemanticTranscriptViewport {
             text,
@@ -498,8 +499,7 @@ impl TuiApp {
     pub(in crate::tui) fn clear_task_output_caches_for_tab(&mut self, tab_id: u64) {
         self.task_output_entries_cache.remove(&tab_id);
         self.task_artifact_preview_cache.remove(&tab_id);
-        self.task_transcript_artifact_tail_initialized
-            .remove(&tab_id);
+        self.task_artifact_views.remove(&tab_id);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -656,53 +656,66 @@ impl TuiApp {
             frame.render_widget(Paragraph::new("Task metadata is not available yet."), inner);
             return;
         };
-        match entry {
-            TaskOutputEntry::Folder { label, .. } => {
+        match (entry, active_task_key) {
+            (TaskOutputEntry::Folder { label, .. }, _) => {
                 let text = format!("Select a file under {}.", sanitize_plain_text(label));
                 frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
             }
-            TaskOutputEntry::LiveTranscript { .. } => {
-                self.render_task_output_transcript(
+            (TaskOutputEntry::LiveTranscript { .. }, Some(task_key)) => {
+                self.render_active_task_transcript(
                     frame,
                     inner,
                     tab_id,
-                    run,
-                    active_task_key,
+                    task_key,
                     transcript_scroll,
                     follow_tail,
                 );
             }
-            TaskOutputEntry::File { path, .. } => {
-                let (text, content_scroll, semantic_header_lines) = run
-                    .map(|run| {
-                        let artifact_path = run.task_dir.join(path);
-                        let (line_count, semantic_header_lines) = {
-                            let preview = self.task_artifact_preview(tab_id, &artifact_path, inner);
-                            (preview.line_count, preview.semantic_header_lines.clone())
-                        };
-                        let content_scroll = self.initialize_transcript_artifact_tail_scroll(
-                            tab_id,
-                            entry,
-                            content_scroll,
-                            line_count,
-                            inner.height,
-                        );
-                        let preview = self.task_artifact_preview(tab_id, &artifact_path, inner);
-                        let text = artifact_preview_viewport_text(
-                            &preview.text,
-                            content_scroll,
-                            inner.height,
-                            inner.width,
-                        );
-                        (text, content_scroll, semantic_header_lines)
-                    })
-                    .unwrap_or_else(|| {
-                        (
-                            Text::from("Task metadata is not available yet."),
-                            content_scroll,
-                            Vec::new(),
-                        )
-                    });
+            (TaskOutputEntry::File { .. } | TaskOutputEntry::LiveTranscript { .. }, _) => {
+                let Some(path) = run.and_then(|run| entry.preview_path(run, active_task_key))
+                else {
+                    frame.render_widget(
+                        Paragraph::new("Task metadata is not available yet."),
+                        inner,
+                    );
+                    return;
+                };
+                let live = matches!(entry, TaskOutputEntry::LiveTranscript { .. });
+                if live && !path.is_file() {
+                    frame.render_widget(Paragraph::new(ACTIVE_TASK_STARTING_PLACEHOLDER), inner);
+                    return;
+                }
+                let preview = self.task_artifact_preview(tab_id, &path, inner);
+                if live && preview.terminal_stream {
+                    let scrollback = if follow_tail { 0 } else { transcript_scroll };
+                    self.render_task_transcript_replay(frame, inner, tab_id, &path, scrollback);
+                    return;
+                }
+                let max_scroll = preview.line_count.saturating_sub(usize::from(inner.height));
+                let content_scroll = if artifact_name_is_transcript(path.as_str()) {
+                    let scroll = self
+                        .task_artifact_views
+                        .get(&tab_id)
+                        .and_then(|views| views.get(&path))
+                        .and_then(|view| view.scroll)
+                        .unwrap_or(max_scroll)
+                        .min(max_scroll);
+                    if scroll != content_scroll {
+                        self.set_task_output_content_scroll_for_tab(tab_id, scroll);
+                    }
+                    scroll
+                } else {
+                    content_scroll.min(max_scroll)
+                };
+                let preview = self.task_artifact_preview_cache.get(&tab_id).unwrap();
+                let text =
+                    artifact_preview_viewport_text(&preview.text, content_scroll, inner.height);
+                let headers = &preview.semantic_header_lines;
+                let start = headers.partition_point(|(row, _)| *row < content_scroll);
+                let end = headers.partition_point(|(row, _)| {
+                    *row < content_scroll.saturating_add(usize::from(inner.height))
+                });
+                let semantic_header_lines = headers[start..end].to_vec();
                 frame.render_widget(Paragraph::new(text), inner);
                 self.push_transcript_fold_hits(
                     inner,
@@ -714,86 +727,54 @@ impl TuiApp {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_task_output_transcript(
+    fn render_active_task_transcript(
         &mut self,
         frame: &mut Frame<'_>,
         area: Rect,
         tab_id: u64,
-        run: Option<&RecentTask>,
-        active_task_key: Option<TaskKey>,
+        task_key: TaskKey,
         transcript_scroll: usize,
         follow_tail: bool,
     ) {
-        if let Some(task_key) = active_task_key {
-            if let Some(active) = self.active_tasks.get(&task_key) {
-                match active.phase {
-                    ActiveTaskPhase::Queued => {
-                        let message = if active.pending_limit_risk_confirmation.is_some() {
-                            "Task is waiting for limit confirmation."
-                        } else {
-                            "Task is queued and will start when a slot is available."
-                        };
-                        frame.render_widget(
-                            Paragraph::new(message).wrap(Wrap { trim: false }),
-                            area,
-                        );
-                        return;
-                    }
-                    ActiveTaskPhase::Running => {}
-                }
-            }
-            if self
-                .active_tasks
-                .get(&task_key)
-                .is_some_and(|active| !active.semantic_transcript.is_empty())
-            {
-                let Some(viewport) = self.active_semantic_transcript_viewport(
-                    task_key,
-                    tab_id,
-                    transcript_scroll,
-                    follow_tail,
-                    area.height,
-                    area.width,
-                ) else {
-                    return;
-                };
-                frame.render_widget(Paragraph::new(viewport.text), area);
-                self.push_transcript_fold_hits(
-                    area,
-                    tab_id,
-                    viewport.scroll,
-                    &viewport.header_lines,
-                );
-                return;
-            }
-            if let Some(active) = self.active_tasks.get_mut(&task_key) {
-                let terminal_size = task_terminal_size_for_content_area(area);
-                active.terminal.resize(terminal_size);
-                active.terminal.mark_dirty_if_parser_size_mismatch();
-                sync_active_task_terminal_parser(active);
-                let scrollback = if follow_tail { 0 } else { transcript_scroll };
-                active.terminal.set_scrollback(scrollback);
-                if terminal_screen_has_visible_content(active.terminal.screen()) {
-                    frame.render_widget(PseudoTerminal::new(active.terminal.screen()), area);
-                } else {
-                    frame.render_widget(
-                        Paragraph::new(ACTIVE_TASK_STARTING_PLACEHOLDER).wrap(Wrap { trim: false }),
-                        area,
-                    );
-                }
-                return;
-            }
+        let Some(active) = self.active_tasks.get(&task_key) else {
+            return;
+        };
+        if active.phase == ActiveTaskPhase::Queued {
+            let message = if active.pending_limit_risk_confirmation.is_some() {
+                "Task is waiting for limit confirmation."
+            } else {
+                "Task is queued and will start when a slot is available."
+            };
+            frame.render_widget(Paragraph::new(message).wrap(Wrap { trim: false }), area);
+            return;
         }
-
-        if let Some(run) = run {
+        if let Some(viewport) = self.active_semantic_transcript_viewport(
+            task_key,
+            tab_id,
+            transcript_scroll,
+            follow_tail,
+            area.height,
+            area.width,
+        ) {
+            frame.render_widget(Paragraph::new(viewport.text), area);
+            self.push_transcript_fold_hits(area, tab_id, viewport.scroll, &viewport.header_lines);
+            return;
+        }
+        if let Some(active) = self.active_tasks.get_mut(&task_key) {
+            let terminal_size = task_terminal_size_for_content_area(area);
+            active.terminal.resize(terminal_size);
+            active.terminal.mark_dirty_if_parser_size_mismatch();
+            sync_active_task_terminal_parser(active);
             let scrollback = if follow_tail { 0 } else { transcript_scroll };
-            self.render_task_transcript_replay(frame, area, tab_id, run, scrollback);
-        } else {
-            frame.render_widget(
-                Paragraph::new("Task metadata is not available yet.").wrap(Wrap { trim: false }),
-                area,
-            );
+            active.terminal.set_scrollback(scrollback);
+            if terminal_screen_has_visible_content(active.terminal.screen()) {
+                frame.render_widget(PseudoTerminal::new(active.terminal.screen()), area);
+            } else {
+                frame.render_widget(
+                    Paragraph::new(ACTIVE_TASK_STARTING_PLACEHOLDER).wrap(Wrap { trim: false }),
+                    area,
+                );
+            }
         }
     }
 
@@ -802,7 +783,7 @@ impl TuiApp {
         frame: &mut Frame<'_>,
         area: Rect,
         tab_id: u64,
-        run: &RecentTask,
+        path: &Utf8Path,
         scrollback: usize,
     ) {
         if area.width == 0 || area.height == 0 {
@@ -810,7 +791,7 @@ impl TuiApp {
         }
         let terminal_size = task_terminal_size_for_content_area(area);
         if let Some(screen) =
-            self.task_transcript_replay_screen(tab_id, run, terminal_size, scrollback)
+            self.task_transcript_replay_screen(tab_id, path, terminal_size, scrollback)
         {
             frame.render_widget(PseudoTerminal::new(screen), area);
         }
@@ -819,13 +800,11 @@ impl TuiApp {
     fn task_transcript_replay_screen(
         &mut self,
         tab_id: u64,
-        run: &RecentTask,
+        path: &Utf8Path,
         terminal_size: HarnessTerminalSize,
         scrollback: usize,
     ) -> Option<&vt100::Screen> {
-        let path = latest_execution_transcript_path(run)
-            .unwrap_or_else(|| run.task_dir.join("transcript-missing.md"));
-        let file_metadata = fs::metadata(&path).ok();
+        let file_metadata = fs::metadata(path).ok();
         let file_len = file_metadata.as_ref().map_or(0, |metadata| metadata.len());
         let modified = file_metadata
             .as_ref()
@@ -844,19 +823,13 @@ impl TuiApp {
                         || cache.animation_frame == Some(animation_frame))
             });
         if !cache_valid {
-            let replay = task_transcript_replay_render(
-                run,
-                &path,
-                file_len,
-                self.icon_mode,
-                animation_frame,
-            );
+            let replay = task_transcript_replay_render(path, self.icon_mode, animation_frame);
             let mut parser = saved_task_parser(terminal_size);
             parser.process(&replay.bytes);
             self.task_transcript_replay_cache.insert(
                 tab_id,
                 TaskTranscriptReplayCache {
-                    path,
+                    path: path.to_owned(),
                     file_len,
                     modified,
                     terminal_size,
@@ -1542,43 +1515,34 @@ impl TuiApp {
     ) {
         self.pin_active_task_output_selection(tab_id);
         let max_scroll = self.task_output_content_max_scroll_by_id(tab_id);
-        let Some(tab) = self.tab_mut_by_id(tab_id) else {
-            return;
+        let current = self.task_output_content_scroll_for_tab(tab_id);
+        let scroll = if delta > 0 {
+            current.saturating_add(amount)
+        } else {
+            current.saturating_sub(amount)
         };
-        match &mut tab.kind {
-            MainTabKind::Task(run) => {
-                if delta > 0 {
-                    run.output.content_scroll = run
-                        .output
-                        .content_scroll
-                        .saturating_add(amount)
-                        .min(max_scroll);
-                } else {
-                    run.output.content_scroll = run.output.content_scroll.saturating_sub(amount);
-                }
-            }
-            MainTabKind::ActiveTask(run) => {
-                if delta > 0 {
-                    run.output.content_scroll = run
-                        .output
-                        .content_scroll
-                        .saturating_add(amount)
-                        .min(max_scroll);
-                } else {
-                    run.output.content_scroll = run.output.content_scroll.saturating_sub(amount);
-                }
-            }
-            _ => {}
-        }
+        self.update_task_output_scroll(tab_id, scroll, max_scroll);
     }
 
     fn set_task_output_content_scroll_by_id(&mut self, tab_id: u64, scroll: usize) {
         self.pin_active_task_output_selection(tab_id);
         let max_scroll = self.task_output_content_max_scroll_by_id(tab_id);
-        let Some(tab) = self.tab_mut_by_id(tab_id) else {
-            return;
-        };
-        set_task_output_content_scroll_for_kind(&mut tab.kind, scroll.min(max_scroll));
+        self.update_task_output_scroll(tab_id, scroll, max_scroll);
+    }
+
+    fn update_task_output_scroll(&mut self, tab_id: u64, scroll: usize, max_scroll: usize) {
+        let scroll = scroll.min(max_scroll);
+        if let Some(path) = self.selected_artifact_preview_path(tab_id)
+            && artifact_name_is_transcript(path.as_str())
+        {
+            self.task_artifact_views
+                .entry(tab_id)
+                .or_default()
+                .entry(path)
+                .or_default()
+                .scroll = (scroll < max_scroll).then_some(scroll);
+        }
+        self.set_task_output_content_scroll_for_tab(tab_id, scroll);
     }
 
     fn set_task_output_content_scroll_for_tab(&mut self, tab_id: u64, scroll: usize) {
@@ -1847,15 +1811,8 @@ impl TuiApp {
                     .clone();
                 task_dir.join(execution_dir)
             }
-            TaskOutputEntry::LiveTranscript { step_id } => {
-                let task_id = state.task_id?;
-                let execution_dir = self
-                    .recent_task(task_id)?
-                    .metadata
-                    .latest_step_execution(&step_id)?
-                    .execution_dir
-                    .clone();
-                task_dir.join(execution_dir)
+            TaskOutputEntry::LiveTranscript { path, .. } => {
+                task_dir.join(path?).parent()?.to_owned()
             }
         };
         target.is_dir().then_some(target)
@@ -1902,31 +1859,6 @@ impl TuiApp {
         self.task_output_content_area_for_tab(tab_id)
     }
 
-    fn initialize_transcript_artifact_tail_scroll(
-        &mut self,
-        tab_id: u64,
-        entry: &TaskOutputEntry,
-        current_scroll: usize,
-        line_count: usize,
-        viewport_height: u16,
-    ) -> usize {
-        let max_scroll = line_count.saturating_sub(viewport_height as usize);
-        let Some(key) = transcript_artifact_tail_key(entry) else {
-            return current_scroll.min(max_scroll);
-        };
-        if self
-            .task_transcript_artifact_tail_initialized
-            .entry(tab_id)
-            .or_default()
-            .insert(key)
-        {
-            self.set_task_output_content_scroll_for_tab(tab_id, max_scroll);
-            max_scroll
-        } else {
-            current_scroll.min(max_scroll)
-        }
-    }
-
     pub(in crate::tui) fn task_output_content_viewport_height(&self, tab_id: u64) -> usize {
         self.task_output_content_area_for_tab(tab_id)
             .map(|area| area.height as usize)
@@ -1942,14 +1874,21 @@ impl TuiApp {
 
     fn task_output_content_line_count_for_tab(&mut self, tab_id: u64) -> Option<usize> {
         let state = self.task_output_state_for_tab(tab_id)?;
-        let run = state
-            .task_id
-            .and_then(|task_id| self.recent_task(task_id).cloned());
         let entry = state.entries.get(
             state
                 .selected_output
                 .min(state.entries.len().saturating_sub(1)),
         )?;
+        if let Some(path) = state
+            .task_id
+            .and_then(|id| self.recent_task(id))
+            .and_then(|run| entry.preview_path(run, state.active_task_key))
+        {
+            let area = self
+                .task_output_content_area_for_tab(tab_id)
+                .unwrap_or_default();
+            return Some(self.task_artifact_preview(tab_id, &path, area).line_count);
+        }
         match entry {
             TaskOutputEntry::Folder { .. } => Some(1),
             TaskOutputEntry::LiveTranscript { .. } => {
@@ -1967,13 +1906,7 @@ impl TuiApp {
                 self.task_transcript_text_for_tab_id(tab_id)
                     .map(|text| text.lines().count().max(1))
             }
-            TaskOutputEntry::File { path, .. } => run.map(|run| {
-                let area = self
-                    .task_output_content_area_for_tab(tab_id)
-                    .unwrap_or_default();
-                self.task_artifact_preview(tab_id, &run.task_dir.join(path), area)
-                    .line_count
-            }),
+            TaskOutputEntry::File { .. } => None,
         }
     }
 
@@ -2089,28 +2022,48 @@ impl TuiApp {
         let Some(state) = self.task_output_state_for_tab(tab_id) else {
             return false;
         };
-        let Some(entry) = state
-            .entries
-            .get(
-                state
-                    .selected_output
-                    .min(state.entries.len().saturating_sub(1)),
-            )
-            .cloned()
+        let Some(entry @ TaskOutputEntry::LiveTranscript { .. }) =
+            state.entries.get(state.selected_output)
         else {
             return false;
         };
-        matches!(entry, TaskOutputEntry::LiveTranscript { .. })
+        let Some(path) = state
+            .task_id
+            .and_then(|id| self.recent_task(id))
+            .and_then(|run| entry.preview_path(run, state.active_task_key))
+        else {
+            return true;
+        };
+        let area = self
+            .task_output_content_area_for_tab(tab_id)
+            .unwrap_or_default();
+        self.task_artifact_preview(tab_id, &path, area)
+            .terminal_stream
+    }
+
+    fn selected_artifact_preview_path(&mut self, tab_id: u64) -> Option<Utf8PathBuf> {
+        let state = self.task_output_state_for_tab(tab_id)?;
+        let entry = state.entries.get(state.selected_output)?;
+        entry.preview_path(self.recent_task(state.task_id?)?, state.active_task_key)
     }
 
     pub(in crate::tui) fn toggle_transcript_fold(&mut self, tab_id: u64, event_index: usize) {
         self.pin_active_task_output_selection(tab_id);
         self.clear_codex_session_transcript_selection_for_tab(tab_id);
-        self.transcript_fold_states
-            .entry(tab_id)
-            .or_default()
-            .toggle(event_index);
-        self.task_artifact_preview_cache.remove(&tab_id);
+        if let Some(path) = self.selected_artifact_preview_path(tab_id) {
+            self.task_artifact_views
+                .entry(tab_id)
+                .or_default()
+                .entry(path)
+                .or_default()
+                .folds
+                .toggle(event_index);
+        } else {
+            self.transcript_fold_states
+                .entry(tab_id)
+                .or_default()
+                .toggle(event_index);
+        }
     }
 
     pub(in crate::tui) fn toggle_first_visible_transcript_fold(&mut self, tab_id: u64) -> bool {
@@ -2137,16 +2090,9 @@ impl TuiApp {
         &mut self,
         tab_id: u64,
     ) -> Option<(usize, Vec<(usize, usize)>)> {
-        let fold_state = self
-            .transcript_fold_states
-            .get(&tab_id)
-            .cloned()
-            .unwrap_or_default();
-        let selected_is_live_transcript = matches!(
-            self.selected_task_output_entry(tab_id),
-            Some(TaskOutputEntry::LiveTranscript { .. })
-        );
-        if selected_is_live_transcript
+        let state = self.task_output_state_for_tab(tab_id)?;
+        let entry = state.entries.get(state.selected_output)?;
+        if matches!(entry, TaskOutputEntry::LiveTranscript { .. })
             && let Some((task_key, _, _)) = self.active_semantic_transcript_context_for_tab(tab_id)
         {
             let width = self
@@ -2162,29 +2108,14 @@ impl TuiApp {
                 .unwrap_or_default();
             return Some((scroll, header_lines));
         }
-        let path = self.selected_task_artifact_file_path(tab_id)?;
-        let source = read_transcript_aware_tail(
-            &path,
-            FILE_SIZE_LIMIT,
-            SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT,
-        )
-        .ok()?;
-        let TranscriptAwareContent::Semantic(semantic) = source.content else {
-            return None;
-        };
+        let path = entry.preview_path(self.recent_task(state.task_id?)?, state.active_task_key)?;
         let area = self
             .task_output_content_area_for_tab(tab_id)
             .unwrap_or_default();
-        let render = render_semantic_transcript_preview(
-            &semantic.events,
-            &fold_state,
-            self.palette,
-            TuiApp::markdown_preview_options_for_area(area, self.icon_mode),
-            self.icon_mode,
-            tui_running_status_frame(),
-        );
-        let width = area.width.max(1);
-        let header_lines = wrapped_semantic_header_lines(&render.text, &render.header_lines, width);
+        let header_lines = self
+            .task_artifact_preview(tab_id, &path, area)
+            .semantic_header_lines
+            .clone();
         Some((
             self.task_output_content_scroll_for_tab(tab_id),
             header_lines,
@@ -2381,6 +2312,7 @@ impl TuiApp {
                 let semantic_source = (!transcript_events.is_empty() || transcript_had_omissions)
                     .then(|| SemanticTranscriptSource {
                         events: transcript_events,
+                        event_offsets: Vec::new(),
                         warning: transcript_had_omissions
                             .then(|| TRANSCRIPT_RECORD_OMISSION_WARNING.to_owned()),
                     });
@@ -2983,39 +2915,17 @@ impl TuiApp {
         let Some(folder_key) = task_output_folder_key_for_step(recent, step_id) else {
             return;
         };
-        let mut expanded = BTreeSet::new();
-        expanded.insert(folder_key);
-        let index = self
-            .recent_task(task_id)
-            .map(|run| {
-                let entries = task_output_entries(run, &expanded);
-                entries
-                    .iter()
-                    .position(|entry| {
-                        matches!(
-                            entry,
-                            TaskOutputEntry::File {
-                                step_id: id,
-                                label,
-                                ..
-                            } if id == step_id && is_primary_output_label(label)
-                        )
-                    })
-                    .or_else(|| {
-                        entries.iter().position(|entry| {
-                            matches!(entry, TaskOutputEntry::File { step_id: id, .. } if id == step_id)
-                        })
-                    })
-                    .or_else(|| {
-                        entries.iter().position(|entry| {
-                            matches!(
-                                entry,
-                                TaskOutputEntry::LiveTranscript { step_id: id } if id == step_id
-                            )
-                        })
-                    })
-                    .unwrap_or(0)
+        let expanded = BTreeSet::from([folder_key]);
+        let entries = task_output_entries(recent, &expanded);
+        let index = entries
+            .iter()
+            .position(|entry| matches!(entry, TaskOutputEntry::LiveTranscript { .. }))
+            .or_else(|| {
+                entries.iter().position(|entry| {
+                    matches!(entry, TaskOutputEntry::File { label, .. } if is_primary_output_label(label))
+                })
             })
+            .or_else(|| entries.iter().position(|entry| !entry.is_folder()))
             .unwrap_or(0);
         if let Some(tab) = self.tab_mut_by_id(tab_id)
             && let MainTabKind::Task(run) = &mut tab.kind
@@ -3041,7 +2951,7 @@ impl TuiApp {
             matches!(
                 entry,
                 TaskOutputEntry::File { step_id: id, .. }
-                    | TaskOutputEntry::LiveTranscript { step_id: id } if id == step_id
+                    | TaskOutputEntry::LiveTranscript { step_id: id, .. } if id == step_id
             )
         })
     }
@@ -3230,13 +3140,6 @@ fn set_task_output_content_scroll_for_kind(kind: &mut MainTabKind, scroll: usize
         MainTabKind::ActiveTask(run) => run.output.content_scroll = scroll,
         _ => {}
     }
-}
-
-fn transcript_artifact_tail_key(entry: &TaskOutputEntry) -> Option<String> {
-    let TaskOutputEntry::File { label, path, .. } = entry else {
-        return None;
-    };
-    (artifact_name_is_transcript(label) || artifact_name_is_transcript(path)).then(|| path.clone())
 }
 
 fn artifact_name_is_transcript(value: &str) -> bool {

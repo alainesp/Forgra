@@ -1026,6 +1026,7 @@ impl TuiApp {
 
     pub(super) fn clear_composer_layout_hits(&mut self) {
         self.layout.composer = None;
+        self.layout.composer_prompt = None;
         self.layout.composer_control_hits.clear();
         self.layout.codex_composer_control_hits.clear();
         self.layout.composer_dialog_notice_hit = None;
@@ -1043,88 +1044,60 @@ impl TuiApp {
         frame: &mut Frame<'_>,
         area: Rect,
         prompt_right_gutter: u16,
-    ) {
+    ) -> Rect {
+        self.clear_composer_layout_hits();
         self.layout.composer = Some(area);
-        self.layout.composer_control_hits.clear();
-        self.layout.codex_composer_control_hits.clear();
-        self.layout.composer_dialog_notice_hit = None;
-        self.layout.composer_workflow_field_hits.clear();
-        self.layout.composer_workflow_title_hits.clear();
-        self.layout.composer_workflow_preview_area = None;
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-
-        let header_area = Rect {
-            x: area.x,
-            y: area.y,
-            width: area.width,
-            height: COMPOSER_HEADER_ROWS.min(area.height),
+        let attachment_rows = u16::from(!self.composer.image_attachments.is_empty());
+        let preview_rows = if self.composer.mode == ComposerMode::Workflow {
+            // In short panes, make room for the attachment row and an editable line.
+            COMPOSER_WORKFLOW_PREVIEW_ROWS.min(
+                area.height
+                    .saturating_sub(COMPOSER_HEADER_ROWS + 2 * attachment_rows),
+            )
+        } else {
+            0
         };
-        if header_area.height > 0 {
-            let header_line = self.composer_header_line(header_area, header_area.y);
-            frame.render_widget(Paragraph::new(header_line), header_area);
+        let [header, preview, images, prompt] = Layout::vertical([
+            Constraint::Length(COMPOSER_HEADER_ROWS),
+            Constraint::Length(preview_rows),
+            Constraint::Length(attachment_rows),
+            Constraint::Min(0),
+        ])
+        .areas(area);
+        if !header.is_empty() {
+            let line = self.composer_header_line(header, header.y);
+            frame.render_widget(Paragraph::new(line), header);
+        }
+        if !preview.is_empty() {
+            self.render_composer_workflow_preview(frame, preview);
+        }
+        if attachment_rows > 0 && !images.is_empty() {
+            let chips = self.composer_image_chips(images.width);
+            frame.render_widget(
+                Paragraph::new(chips).style(self.palette.composer_accent_style()),
+                images,
+            );
         }
 
-        if self.composer.mode == ComposerMode::Workflow
-            && let Some(preview_area) = self.composer_workflow_preview_area(area)
-        {
-            self.render_composer_workflow_preview(frame, preview_area);
-        }
-
-        let prompt_area = self.composer_prompt_area(area);
-        self.render_composer_prompt(frame, prompt_area, prompt_right_gutter);
-    }
-
-    pub(super) fn composer_prompt_area(&self, area: Rect) -> Rect {
-        let offset = match self.composer.mode {
-            ComposerMode::Workflow => COMPOSER_HEADER_ROWS + COMPOSER_WORKFLOW_PREVIEW_ROWS,
-            ComposerMode::Interactive => COMPOSER_HEADER_ROWS,
+        frame.render_widget(
+            Paragraph::new("").style(Style::default().bg(self.palette.composer_bg)),
+            prompt,
+        );
+        let editable = Rect {
+            width: prompt.width.saturating_sub(prompt_right_gutter),
+            ..prompt
         };
-        if area.height <= offset {
-            return Rect {
-                x: area.x,
-                y: area.y.saturating_add(area.height),
-                width: area.width,
-                height: 0,
-            };
-        }
-        Rect {
-            x: area.x,
-            y: area.y.saturating_add(offset),
-            width: area.width,
-            height: area.height.saturating_sub(offset),
-        }
+        self.layout.composer_prompt = Some(editable);
+        self.render_composer_prompt(frame, editable);
+        prompt
     }
 
-    fn composer_workflow_preview_area(&self, area: Rect) -> Option<Rect> {
-        if self.composer.mode != ComposerMode::Workflow || area.height <= COMPOSER_HEADER_ROWS {
-            return None;
-        }
-        Some(Rect {
-            x: area.x,
-            y: area.y.saturating_add(COMPOSER_HEADER_ROWS),
-            width: area.width,
-            height: COMPOSER_WORKFLOW_PREVIEW_ROWS
-                .min(area.height.saturating_sub(COMPOSER_HEADER_ROWS)),
-        })
-    }
-
-    fn render_composer_prompt(
-        &mut self,
-        frame: &mut Frame<'_>,
-        prompt_area: Rect,
-        prompt_right_gutter: u16,
-    ) {
+    fn render_composer_prompt(&mut self, frame: &mut Frame<'_>, prompt_area: Rect) {
         if prompt_area.width == 0 || prompt_area.height == 0 {
             return;
         }
         let prompt_height = prompt_area.height;
         let prompt_row_count = usize::from(prompt_height);
-        frame.render_widget(
-            Paragraph::new("").style(Style::default().bg(self.palette.composer_bg)),
-            prompt_area,
-        );
 
         let prompt_style = if self.composer.prompt.is_empty() {
             self.palette.composer_hint_style()
@@ -1137,9 +1110,7 @@ impl TuiApp {
                 .fg(self.palette.muted)
                 .bg(self.palette.composer_bg)
         };
-        let prompt_text_width = prompt_area
-            .width
-            .saturating_sub(prompt_right_gutter.min(prompt_area.width));
+        let prompt_text_width = prompt_area.width;
         let prompt_width =
             usize::from(prompt_text_width).saturating_sub(COMPOSER_PROMPT_PREFIX_WIDTH);
         let raw_cursor = self.composer_render_cursor();
@@ -1366,7 +1337,6 @@ impl TuiApp {
                 }
             }
         }
-        self.push_composer_image_chips(&mut spans, &mut x);
 
         let notice_spans = self.composer_dialog_notice_spans();
         let mut notice_spans = notice_spans
@@ -1437,29 +1407,30 @@ impl TuiApp {
         push_styled(spans, x, " / ", self.palette.muted_style());
     }
 
-    fn push_composer_image_chips(&self, spans: &mut Vec<Span<'static>>, x: &mut u16) {
-        let count = self.composer.image_attachments.len();
-        if count == 0 {
-            return;
+    fn composer_image_chips(&self, width: u16) -> String {
+        let images = &self.composer.image_attachments;
+        let chips = images
+            .iter()
+            .enumerate()
+            .map(|(index, image)| {
+                format!(
+                    " [{} {}/{} {} {}x{} {}]",
+                    image_icon(self.icon_mode),
+                    index + 1,
+                    images.len(),
+                    image.name,
+                    image.width,
+                    image.height,
+                    format_attachment_bytes(image.size_bytes),
+                )
+            })
+            .collect::<String>();
+        if display_width(&chips) <= usize::from(width) {
+            return chips;
         }
-        for (index, attachment) in self.composer.image_attachments.iter().enumerate() {
-            let label = format!(
-                " [{} {}/{} {} {} {}]",
-                image_icon(self.icon_mode),
-                index + 1,
-                count,
-                attachment.name,
-                image_dimensions_label(attachment),
-                format_attachment_bytes(attachment.size_bytes)
-            );
-            let width = display_width(&label).min(usize::from(u16::MAX)) as u16;
-            spans.push(Span::styled(
-                label,
-                Style::default()
-                    .fg(self.palette.accent)
-                    .bg(self.palette.composer_bg),
-            ));
-            *x = x.saturating_add(width);
+        match images.last() {
+            Some(newest) => format!("{} {}", images.len(), newest.name),
+            None => String::new(),
         }
     }
 
@@ -4828,9 +4799,8 @@ impl TuiApp {
         column: u16,
         row: u16,
     ) -> Option<ComposerPromptMousePosition> {
-        let composer_area = self.layout.composer?;
-        let prompt_area = self.composer_prompt_area(composer_area);
-        if row < prompt_area.y || row >= prompt_area.y.saturating_add(prompt_area.height) {
+        let prompt_area = self.layout.composer_prompt?;
+        if !point_in_rect(column, row, prompt_area) {
             return None;
         }
         let prompt_width =
@@ -4880,8 +4850,7 @@ impl TuiApp {
     }
 
     fn composer_prompt_drag_raw_cursor(&mut self, column: u16, row: u16) -> Option<usize> {
-        let composer_area = self.layout.composer?;
-        let prompt_area = self.composer_prompt_area(composer_area);
+        let prompt_area = self.layout.composer_prompt?;
         let prompt_width =
             usize::from(prompt_area.width).saturating_sub(COMPOSER_PROMPT_PREFIX_WIDTH);
         let raw_focus = self
@@ -5198,7 +5167,7 @@ impl TuiApp {
         };
         let registry = built_in_registry()?;
         let graph = registry.require(&workflow_id)?.graph(&input)?;
-        if !self.validate_workflow_image_capability_preflight(&input.target, &graph, &options)? {
+        if !self.validate_workflow_image_capability_preflight(&input.target, &graph, &options) {
             return Ok(());
         }
         input.image_attachments = self.persist_composer_images_for_workflow_submission()?;
@@ -5230,7 +5199,7 @@ impl TuiApp {
         };
         let registry = built_in_registry()?;
         let graph = registry.require(&workflow_id)?.graph(&input)?;
-        if !self.validate_workflow_image_capability_preflight(&input.target, &graph, &options)? {
+        if !self.validate_workflow_image_capability_preflight(&input.target, &graph, &options) {
             return Ok(());
         }
         input.image_attachments = self.persist_composer_images_for_workflow_submission()?;
@@ -6264,10 +6233,9 @@ impl TuiApp {
             .composer_submission_prompt(&self.composer.prompt)?
             .unwrap_or_default();
         let harness_options = self.interactive_harness_options(selected_harness, preset);
-        if !self.validate_interactive_image_capability(
-            selected_harness,
+        if !self.validate_composer_image_input(
+            selected_harness.harness_kind(),
             harness_options.model.as_deref(),
-            !self.composer.image_attachments.is_empty(),
         ) {
             return Ok(());
         }
@@ -6333,10 +6301,9 @@ impl TuiApp {
         let preset = self.composer.interactive_preset;
         let prompt = self.composer_submission_prompt(prompt)?.unwrap_or_default();
         let harness_options = self.interactive_harness_options(selected_harness, preset);
-        if !self.validate_interactive_image_capability(
-            selected_harness,
+        if !self.validate_composer_image_input(
+            selected_harness.harness_kind(),
             harness_options.model.as_deref(),
-            !self.composer.image_attachments.is_empty(),
         ) {
             return Ok(());
         }
@@ -6454,23 +6421,11 @@ impl TuiApp {
             .collect()
     }
 
-    fn validate_interactive_image_capability(
-        &mut self,
-        harness: InteractiveHarness,
-        model: Option<&str>,
-        has_image_attachments: bool,
-    ) -> bool {
-        if !has_image_attachments || harness != InteractiveHarness::Codex {
-            return true;
-        }
-        if self
-            .model_catalog
-            .model_is_text_only(HarnessKind::Codex, model)
+    fn validate_composer_image_input(&mut self, harness: HarnessKind, model: Option<&str>) -> bool {
+        if !self.composer.image_attachments.is_empty()
+            && let Err(error) = self.model_catalog.validate_image_input(harness, model)
         {
-            let model = model.unwrap_or("the resolved Codex model");
-            self.error_message = Some(format!(
-                "Codex model '{model}' is advertised as text-only and cannot receive image attachments"
-            ));
+            self.error_message = Some(error.to_string());
             return false;
         }
         true
@@ -6481,43 +6436,15 @@ impl TuiApp {
         target: &Utf8Path,
         graph: &WorkflowGraph,
         options: &TaskOptions,
-    ) -> Result<bool> {
-        if self.composer.image_attachments.is_empty() {
-            return Ok(true);
-        }
-        let repo = GitRepo::discover(target)?
-            .ok_or_else(|| anyhow!("workflow tasks require a git target: {target}"))?;
-        let config = load_validated_forgra_config(&repo.root)
-            .with_context(|| format!("loading Forgra config from git root '{}'", repo.root))?;
-        let (config, _trust) = gate_repo_codex_config(&repo.root, config)?;
-        for step in graph
-            .steps()
-            .iter()
-            .filter(|step| matches!(&step.kind, StepKind::Harness))
-            .filter(|step| !options.bypass_steps().contains(&step.id))
+    ) -> bool {
+        if !self.composer.image_attachments.is_empty()
+            && let Err(error) =
+                crate::task_runner::validate_workflow_image_input(target, graph, options)
         {
-            let (harness, harness_options) = crate::task_runner::resolved_step_harness_options(
-                step,
-                options,
-                &config,
-                &self.model_catalog,
-            );
-            if harness.real_kind() == HarnessKind::Codex
-                && self
-                    .model_catalog
-                    .model_is_text_only(HarnessKind::Codex, harness_options.model.as_deref())
-            {
-                let model = harness_options
-                    .model
-                    .as_deref()
-                    .unwrap_or("the resolved Codex model");
-                self.error_message = Some(format!(
-                    "Codex model '{model}' is advertised as text-only and cannot receive image attachments"
-                ));
-                return Ok(false);
-            }
+            self.error_message = Some(format!("{error:#}"));
+            return false;
         }
-        Ok(true)
+        true
     }
 
     fn workflow_composer_run_options(&self) -> TaskOptions {
@@ -6768,10 +6695,6 @@ fn image_icon(mode: IconMode) -> &'static str {
     }
 }
 
-fn image_dimensions_label(attachment: &ComposerImageAttachment) -> String {
-    format!("{}x{}", attachment.width, attachment.height)
-}
-
 fn format_attachment_bytes(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = 1024 * KB;
@@ -6846,8 +6769,10 @@ pub(super) fn dynamic_composer_height_for_area(
     if area_height == 0 {
         return 0;
     }
-    let minimum_height = composer_height_for_mode(mode);
+    let attachment_rows = u16::from(!composer.image_attachments.is_empty());
+    let minimum_height = composer_height_for_mode(mode) + attachment_rows;
     let desired_height = composer_fixed_rows_for_mode(mode)
+        .saturating_add(attachment_rows)
         .saturating_add(desired_composer_prompt_rows(composer, area_width));
     if area_height >= minimum_height.saturating_add(content_reserve_rows) {
         return desired_height

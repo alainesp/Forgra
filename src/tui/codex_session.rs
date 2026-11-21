@@ -726,9 +726,8 @@ impl TuiApp {
         } else {
             0
         };
-        let prompt_area = self.composer_prompt_area(area);
-        let stop_width = stop_width.min(prompt_area.width);
-        self.render_composer_with_prompt_right_gutter(frame, area, stop_width);
+        let stop_width = stop_width.min(area.width);
+        let prompt_area = self.render_composer_with_prompt_right_gutter(frame, area, stop_width);
         if !show_stop || stop_width == 0 || prompt_area.width == 0 || prompt_area.height == 0 {
             return;
         }

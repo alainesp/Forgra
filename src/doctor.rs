@@ -647,23 +647,35 @@ mod tests {
     #[test]
     fn command_version_timeout_returns_promptly() {
         let temp = tempdir().unwrap();
-        let hanging = write_hanging_version_script(temp.path(), "hanging-version");
-        let marker = temp.path().join("hanging-version-descendant-alive.txt");
-        let ready = temp.path().join("hanging-version-descendant-ready.txt");
+        let hanging = write_version_script(temp.path(), "hanging-version", ScriptMode::Hanging);
+        let test_binary = std::env::current_exe().unwrap();
         let started = Instant::now();
 
-        assert!(
-            command_version_with_timeout(&hanging, &["--version"], Duration::from_millis(100))
-                .is_none()
-        );
+        assert!(command_version(&hanging, &[test_binary.to_str().unwrap()]).is_none());
         let elapsed = started.elapsed();
-        assert!(elapsed < Duration::from_secs(2), "probe took {elapsed:?}");
-        assert!(ready.exists(), "version-probe descendant did not start");
-        std::thread::sleep(Duration::from_secs(2));
         assert!(
-            !marker.exists(),
-            "version-probe descendant survived the timeout"
+            elapsed < DOCTOR_PROBE_TIMEOUT + Duration::from_secs(2),
+            "probe took {elapsed:?}"
         );
+        let lock = fs::File::open(temp.path().join("descendant.lock"))
+            .expect("version-probe descendant did not start");
+        lock.try_lock()
+            .expect("version-probe descendant survived the timeout");
+        assert_eq!(std::io::read_to_string(lock).unwrap(), "ready");
+    }
+
+    #[test]
+    #[ignore = "spawned by the hanging version probe"]
+    fn version_probe_descendant() {
+        use std::io::Write;
+
+        let Some(path) = std::env::var_os("FORGRA_TEST_VERSION_PROBE_LOCK") else {
+            return;
+        };
+        let mut lock = fs::File::create_new(path).unwrap();
+        lock.lock().unwrap();
+        lock.write_all(b"ready").unwrap();
+        std::thread::sleep(Duration::from_secs(30));
     }
 
     enum ScriptMode {
@@ -671,6 +683,7 @@ mod tests {
         Stderr,
         Empty,
         Failure,
+        Hanging,
     }
 
     struct CurrentDirGuard {
@@ -692,57 +705,6 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn write_hanging_version_script(dir: &Path, name: &str) -> PathBuf {
-        let path = dir.join(format!("{name}.cmd"));
-        let descendant = dir.join(format!("{name}-descendant.cmd"));
-        fs::write(
-            &descendant,
-            format!(
-                "@echo off\r\necho ready>\"%~dp0{name}-descendant-ready.txt\"\r\nping -n 2 127.0.0.1 >nul\r\necho alive>\"%~dp0{name}-descendant-alive.txt\"\r\nping -n 30 127.0.0.1 >nul\r\n"
-            ),
-        )
-        .unwrap();
-        fs::write(
-            &path,
-            format!(
-                "@echo off\r\nstart \"\" /b \"%ComSpec%\" /d /c call \"{}\"\r\nping -n 6 127.0.0.1 >nul\r\n",
-                descendant.display()
-            ),
-        )
-        .unwrap();
-        path
-    }
-
-    #[cfg(unix)]
-    fn write_hanging_version_script(dir: &Path, name: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
-        let path = dir.join(name);
-        let descendant = dir.join(format!("{name}-descendant"));
-        fs::write(
-            &descendant,
-            format!(
-                "#!/bin/sh\nprintf ready > \"$(dirname \"$0\")/{name}-descendant-ready.txt\"\nsleep 1\nprintf alive > \"$(dirname \"$0\")/{name}-descendant-alive.txt\"\nsleep 30\n"
-            ),
-        )
-        .unwrap();
-        fs::write(
-            &path,
-            format!(
-                "#!/bin/sh\n\"$(dirname \"$0\")/{}\" &\nsleep 5\n",
-                descendant.file_name().unwrap().to_string_lossy()
-            ),
-        )
-        .unwrap();
-        for executable in [&path, &descendant] {
-            let mut permissions = fs::metadata(executable).unwrap().permissions();
-            permissions.set_mode(0o755);
-            fs::set_permissions(executable, permissions).unwrap();
-        }
-        path
-    }
-
-    #[cfg(windows)]
     fn write_version_script(dir: &Path, name: &str, mode: ScriptMode) -> PathBuf {
         let path = dir.join(format!("{name}.cmd"));
         let body = match mode {
@@ -750,6 +712,11 @@ mod tests {
             ScriptMode::Stderr => format!("@echo off\r\necho {name} 1.0 1>&2\r\n"),
             ScriptMode::Empty => "@echo off\r\nexit /b 0\r\n".to_owned(),
             ScriptMode::Failure => "@echo off\r\necho failed 1>&2\r\nexit /b 7\r\n".to_owned(),
+            ScriptMode::Hanging => concat!(
+                "@echo off\r\nset \"FORGRA_TEST_VERSION_PROBE_LOCK=%~dp0descendant.lock\"\r\n",
+                "\"%~1\" --ignored --exact doctor::tests::version_probe_descendant\r\n",
+            )
+            .to_owned(),
         };
         fs::write(&path, body).unwrap();
         path
@@ -765,6 +732,11 @@ mod tests {
             ScriptMode::Stderr => format!("#!/bin/sh\nprintf '%s\\n' '{name} 1.0' >&2\n"),
             ScriptMode::Empty => "#!/bin/sh\nexit 0\n".to_owned(),
             ScriptMode::Failure => "#!/bin/sh\necho failed >&2\nexit 7\n".to_owned(),
+            ScriptMode::Hanging => concat!(
+                "#!/bin/sh\nexport FORGRA_TEST_VERSION_PROBE_LOCK=\"$(dirname \"$0\")/descendant.lock\"\n",
+                "\"$1\" --ignored --exact doctor::tests::version_probe_descendant\nexit $?\n",
+            )
+            .to_owned(),
         };
         fs::write(&path, body).unwrap();
         let mut permissions = fs::metadata(&path).unwrap().permissions();

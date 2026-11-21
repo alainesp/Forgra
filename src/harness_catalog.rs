@@ -282,19 +282,38 @@ impl HarnessCatalog {
     }
 
     pub fn model_is_text_only(&self, harness: HarnessKind, model: Option<&str>) -> bool {
-        let Some(model) = model else {
-            return false;
-        };
-        let Some(model) = self.model_for_harness(harness, model) else {
-            return false;
-        };
-        if model.input_modalities.is_empty() {
-            return false;
-        }
         model
-            .input_modalities
-            .iter()
-            .all(|modality| modality.eq_ignore_ascii_case("text"))
+            .and_then(|id| self.model_for_harness(harness, id))
+            .is_some_and(|model| model.is_text_only())
+    }
+
+    pub(crate) fn validate_image_input(
+        &self,
+        harness: HarnessKind,
+        model: Option<&str>,
+    ) -> Result<()> {
+        let Some(model) = model.and_then(|id| self.model_for_harness(harness, id)) else {
+            return Ok(());
+        };
+        if let Some(inputs) = &model.input_modalities
+            // Older caches could store the keys of a modalities object instead of its inputs.
+            && !inputs.iter().any(|input| matches!(input.as_str(), "input" | "output"))
+            && !inputs
+                .iter()
+                .any(|input| input.eq_ignore_ascii_case("image"))
+        {
+            let capabilities = if model.is_text_only() {
+                "is advertised as text-only"
+            } else {
+                "does not advertise image input"
+            };
+            bail!(
+                "{} model '{}' {capabilities} and cannot receive image attachments",
+                harness.real_kind().display_name(),
+                model.value
+            );
+        }
+        Ok(())
     }
 
     pub fn codex_fast_capability(&self, model: Option<&str>) -> CodexFastCapability {
@@ -341,8 +360,8 @@ pub struct HarnessModel {
     pub is_default: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub input_modalities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_modalities: Option<Vec<String>>,
     #[serde(default)]
     pub efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -367,13 +386,22 @@ impl CodexFastCapability {
 }
 
 impl HarnessModel {
+    fn is_text_only(&self) -> bool {
+        self.input_modalities.as_ref().is_some_and(|inputs| {
+            !inputs.is_empty()
+                && inputs
+                    .iter()
+                    .all(|input| input.eq_ignore_ascii_case("text"))
+        })
+    }
+
     fn plain(value: impl Into<String>) -> Self {
         Self {
             value: value.into(),
             display: None,
             is_default: false,
             context_window_tokens: None,
-            input_modalities: Vec::new(),
+            input_modalities: None,
             efforts: Vec::new(),
             default_effort: None,
             codex_fast: CodexFastCapability::Unknown,
@@ -898,37 +926,47 @@ fn value_mentions_fast_tier(value: &Value) -> bool {
     }
 }
 
-fn input_modalities_from_object(object: &Map<String, Value>) -> Vec<String> {
-    first_value(
-        object,
-        &[
-            "inputModalities",
-            "input_modalities",
-            "input_modalities_supported",
-            "supportedInputModalities",
-            "supported_input_modalities",
-            "modalities",
-        ],
-    )
-    .or_else(|| {
-        ["model", "metadata", "capabilities"]
-            .iter()
-            .filter_map(|key| object.get(*key).and_then(Value::as_object))
-            .find_map(|object| {
-                first_value(
-                    object,
-                    &[
-                        "inputModalities",
-                        "input_modalities",
-                        "supportedInputModalities",
-                        "supported_input_modalities",
-                        "modalities",
-                    ],
-                )
-            })
-    })
-    .map(efforts_from_value)
-    .unwrap_or_default()
+fn input_modalities_from_object(object: &Map<String, Value>) -> Option<Vec<String>> {
+    let keys = [
+        "inputModalities",
+        "input_modalities",
+        "input_modalities_supported",
+        "supportedInputModalities",
+        "supported_input_modalities",
+    ];
+    std::iter::once(object)
+        .chain(
+            ["model", "metadata", "capabilities"]
+                .iter()
+                .filter_map(|key| object.get(*key)?.as_object()),
+        )
+        .find_map(|object| {
+            let value = first_value(object, &keys).or_else(|| object.get("modalities"))?;
+            parse_input_modalities(value.get("input").unwrap_or(value))
+        })
+        .or_else(|| parse_input_modalities(object.get("capabilities")?.get("input")?))
+}
+
+fn parse_input_modalities(value: &Value) -> Option<Vec<String>> {
+    match value {
+        Value::String(name) => Some(vec![normalized_string(name)?]),
+        Value::Array(values) => values.iter().map(string_from_value).collect(),
+        Value::Object(object) => {
+            if let Some(list) = first_value(object, &["values", "variants"]) {
+                return parse_input_modalities(list);
+            }
+            // opencode reports a separate boolean per input format.
+            object.get("image")?.as_bool()?;
+            Some(
+                object
+                    .iter()
+                    .filter(|(_, enabled)| enabled.as_bool() == Some(true))
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
 }
 
 fn context_window_tokens_from_object(object: &Map<String, Value>) -> Option<u64> {
@@ -1327,7 +1365,7 @@ mod tests {
         );
         assert!(model.display.is_none());
         assert!(model.context_window_tokens.is_none());
-        assert!(model.input_modalities.is_empty());
+        assert!(model.input_modalities.is_none());
         assert_eq!(model.codex_fast, CodexFastCapability::Unknown);
     }
 
@@ -1450,7 +1488,7 @@ mod tests {
                             display: None,
                             is_default: false,
                             context_window_tokens: None,
-                            input_modalities: Vec::new(),
+                            input_modalities: None,
                             efforts: vec!["low".to_owned(), "medium".to_owned()],
                             default_effort: Some("low".to_owned()),
                             codex_fast: CodexFastCapability::Unknown,
@@ -1460,7 +1498,7 @@ mod tests {
                             display: None,
                             is_default: false,
                             context_window_tokens: None,
-                            input_modalities: Vec::new(),
+                            input_modalities: None,
                             efforts: vec!["low".to_owned(), "medium".to_owned()],
                             default_effort: None,
                             codex_fast: CodexFastCapability::Unknown,
@@ -1599,7 +1637,10 @@ mod tests {
             astra.efforts,
             ["low", "medium", "high", "xhigh", "max", "ultra"]
         );
-        assert_eq!(astra.input_modalities, ["text", "image"]);
+        assert_eq!(
+            astra.input_modalities.as_ref().unwrap().as_slice(),
+            ["text", "image"]
+        );
         assert_eq!(astra.codex_fast, CodexFastCapability::Supported);
         let catalog = HarnessCatalog {
             harnesses: BTreeMap::from([(HarnessKind::Codex, entry)]),
@@ -1667,9 +1708,23 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(entry.models[0].input_modalities, ["text"]);
-        assert_eq!(entry.models[1].input_modalities, ["text", "image"]);
-        assert!(entry.models[2].input_modalities.is_empty());
+        assert_eq!(
+            entry.models[0]
+                .input_modalities
+                .as_ref()
+                .unwrap()
+                .as_slice(),
+            ["text"]
+        );
+        assert_eq!(
+            entry.models[1]
+                .input_modalities
+                .as_ref()
+                .unwrap()
+                .as_slice(),
+            ["text", "image"]
+        );
+        assert!(entry.models[2].input_modalities.is_none());
 
         let catalog = HarnessCatalog {
             harnesses: BTreeMap::from([(HarnessKind::Codex, entry)]),
@@ -1679,6 +1734,45 @@ mod tests {
         assert!(!catalog.model_is_text_only(HarnessKind::Codex, Some("unknown")));
         assert!(!catalog.model_is_text_only(HarnessKind::Codex, Some("missing")));
         assert!(!catalog.model_is_text_only(HarnessKind::Codex, None));
+    }
+
+    #[test]
+    fn image_input_validation_uses_the_resolved_harness_and_only_advertised_inputs() {
+        let models = parse_open_code_verbose_models(r#"
+            {"id":"p/audio","capabilities":{"input":{"image":false,"audio":true},"output":{"image":true}}}
+            {"id":"p/vision","capabilities":{"input":{"text":true,"image":true}}}
+            {"id":"p/unknown","capabilities":{"output":{"image":false}}}
+            {"id":"p/off","capabilities":{"input":{"image":false}}}
+            {"id":"p/text","modalities":{"input":["text"],"output":["image"]}}
+            {"id":"p/malformed","inputModalities":[null]}
+        "#).unwrap();
+        let catalog = HarnessCatalog {
+            harnesses: BTreeMap::from([(HarnessKind::OpenCode, models)]),
+        };
+        for id in ["p/audio", "p/off", "p/text"] {
+            let message = catalog
+                .validate_image_input(HarnessKind::FakeOpenCode, Some(id))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                message.contains(id) && message.contains("OpenCode"),
+                "{message}"
+            );
+        }
+        for model in [
+            Some("p/vision"),
+            Some("p/unknown"),
+            Some("p/malformed"),
+            Some("p/missing"),
+            None,
+        ] {
+            catalog
+                .validate_image_input(HarnessKind::OpenCode, model)
+                .unwrap();
+        }
+        catalog
+            .validate_image_input(HarnessKind::Codex, Some("p/text"))
+            .unwrap();
     }
 
     #[test]
@@ -1791,7 +1885,7 @@ mod tests {
                         display: None,
                         is_default: false,
                         context_window_tokens: None,
-                        input_modalities: Vec::new(),
+                        input_modalities: None,
                         efforts: vec!["high".to_owned()],
                         default_effort: None,
                         codex_fast: CodexFastCapability::Unknown,
@@ -1871,7 +1965,7 @@ mod tests {
                             display: Some("GPT Probe".to_owned()),
                             is_default: true,
                             context_window_tokens: None,
-                            input_modalities: Vec::new(),
+                            input_modalities: None,
                             efforts: Vec::new(),
                             default_effort: None,
                             codex_fast: CodexFastCapability::Unknown,
@@ -1887,7 +1981,7 @@ mod tests {
                             display: None,
                             is_default: true,
                             context_window_tokens: None,
-                            input_modalities: Vec::new(),
+                            input_modalities: None,
                             efforts: vec!["High".to_owned()],
                             default_effort: None,
                             codex_fast: CodexFastCapability::Unknown,
@@ -1903,7 +1997,7 @@ mod tests {
                             display: None,
                             is_default: true,
                             context_window_tokens: None,
-                            input_modalities: Vec::new(),
+                            input_modalities: None,
                             efforts: Vec::new(),
                             default_effort: None,
                             codex_fast: CodexFastCapability::Unknown,
@@ -1943,7 +2037,7 @@ mod tests {
                         display: Some("GPT Probe".to_owned()),
                         is_default: true,
                         context_window_tokens: None,
-                        input_modalities: Vec::new(),
+                        input_modalities: None,
                         efforts: Vec::new(),
                         default_effort: None,
                         codex_fast: CodexFastCapability::Unknown,
@@ -2018,7 +2112,7 @@ mod tests {
                         display: None,
                         is_default: false,
                         context_window_tokens: None,
-                        input_modalities: Vec::new(),
+                        input_modalities: None,
                         efforts: vec!["low".to_owned()],
                         default_effort: None,
                         codex_fast: CodexFastCapability::Unknown,
@@ -2054,7 +2148,7 @@ mod tests {
                         display: None,
                         is_default: true,
                         context_window_tokens: None,
-                        input_modalities: Vec::new(),
+                        input_modalities: None,
                         efforts: vec!["medium".to_owned()],
                         default_effort: Some("medium".to_owned()),
                         codex_fast: CodexFastCapability::Unknown,

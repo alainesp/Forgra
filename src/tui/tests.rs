@@ -6385,7 +6385,7 @@ fn settings_speed_picker_gates_fast_persists_standard_and_clears_for_non_codex()
                     display: None,
                     is_default: true,
                     context_window_tokens: None,
-                    input_modalities: Vec::new(),
+                    input_modalities: None,
                     efforts: Vec::new(),
                     default_effort: None,
                     codex_fast: CodexFastCapability::Unsupported,
@@ -29116,7 +29116,7 @@ async fn onboarding_ai_requests_use_configured_plan_profile_and_launch_directory
                         display: None,
                         is_default: true,
                         context_window_tokens: None,
-                        input_modalities: Vec::new(),
+                        input_modalities: None,
                         efforts: Vec::new(),
                         default_effort: None,
                         codex_fast: CodexFastCapability::Unknown,
@@ -29132,7 +29132,7 @@ async fn onboarding_ai_requests_use_configured_plan_profile_and_launch_directory
                         display: None,
                         is_default: true,
                         context_window_tokens: None,
-                        input_modalities: Vec::new(),
+                        input_modalities: None,
                         efforts: Vec::new(),
                         default_effort: None,
                         codex_fast: CodexFastCapability::Unknown,
@@ -34727,7 +34727,7 @@ fn model_picker_entry_uses_model_value_as_label() {
         display: Some("GPT 5.5".to_owned()),
         is_default: false,
         context_window_tokens: None,
-        input_modalities: Vec::new(),
+        input_modalities: None,
         efforts: vec![],
         default_effort: None,
         codex_fast: CodexFastCapability::Unknown,
@@ -36119,6 +36119,16 @@ fn composer_image_paste_adds_chips_enforces_cap_and_backspace_removes() {
     assert!(text.contains("image-2.png"));
     assert!(text.contains("2x1"));
 
+    let narrow = render_to_text(&mut app, 38, 24);
+    let prompt = app.layout.composer_prompt.unwrap();
+    assert!(
+        narrow
+            .lines()
+            .nth(usize::from(prompt.y - 1))
+            .unwrap()
+            .contains("2 image-2.png")
+    );
+
     app.handle_key(
         KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
         &app_tx,
@@ -36127,7 +36137,19 @@ fn composer_image_paste_adds_chips_enforces_cap_and_backspace_removes() {
     .unwrap();
     assert_eq!(app.composer.image_attachments.len(), 1);
 
-    for _ in 0..4 {
+    let screen = render_to_text(&mut app, 100, 24);
+    assert!(screen.contains("image-1.png") && !screen.contains("image-2.png"));
+    app.handle_key(
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let before = app.layout.composer.unwrap();
+    assert!(!render_to_text(&mut app, 100, 24).contains("image-1.png"));
+    assert_eq!(app.layout.composer.unwrap().height + 1, before.height);
+
+    for _ in 0..5 {
         app.handle_key(ctrl_key('v'), &app_tx, &log_tx).unwrap();
     }
     assert_eq!(app.composer.image_attachments.len(), 5);
@@ -36201,7 +36223,7 @@ fn composer_paste_shortcut_inserts_text_when_clipboard_has_no_image() {
 }
 
 #[test]
-fn composer_paste_shortcut_prefers_image_when_clipboard_also_has_text() {
+fn windows_vt_ctrl_v_pastes_one_visible_image_then_clipboard_text() {
     set_test_clipboard_image(None);
     take_test_clipboard_text();
     let (_temp, root) = temp_root();
@@ -36209,13 +36231,33 @@ fn composer_paste_shortcut_prefers_image_when_clipboard_also_has_text() {
     set_clipboard_text("fallback text").unwrap();
     set_test_clipboard_image(Some(tiny_clipboard_image()));
 
-    app.handle_key(ctrl_key('v'), &app_tx, &log_tx).unwrap();
+    let mut decoder = WindowsVtInputConverter::new();
+    let mut paste = |app: &mut TuiApp| {
+        let mut events = decoder.parse_utf16_unit(0x16, KeyModifiers::CONTROL, true);
+        events.extend(decoder.flush());
+        assert_eq!(events.len(), 1);
+        handle_terminal_event(app, &app_tx, &log_tx, events.pop().unwrap()).unwrap();
+    };
+    paste(&mut app);
 
     assert!(app.composer.prompt.is_empty());
     assert_eq!(app.composer.image_attachments.len(), 1);
-    assert_eq!(app.composer.image_attachments[0].name, "image-1.png");
-    take_test_clipboard_text();
+    let screen = render_to_text(&mut app, 80, 24);
+    assert_eq!(screen.matches("image-1.png").count(), 1, "{screen}");
+    let prompt = app.layout.composer_prompt.unwrap();
+    assert!(
+        screen
+            .lines()
+            .nth(usize::from(prompt.y - 1))
+            .unwrap()
+            .contains("image-1.png")
+    );
+
     set_test_clipboard_image(None);
+    paste(&mut app);
+    assert_eq!(app.composer.prompt, "fallback text");
+    assert_eq!(app.composer.image_attachments.len(), 1);
+    take_test_clipboard_text();
 }
 
 #[test]
@@ -36297,29 +36339,113 @@ fn composer_image_only_workflow_submit_retains_attachment_in_task_metadata() {
 }
 
 #[test]
-fn composer_workflow_image_submit_blocks_known_text_only_codex_model_before_persist() {
+fn composer_workflow_image_submit_with_saved_stale_bypass_keeps_draft_open() {
+    let (_temp, root) = temp_git_root();
+    write_tui_config(
+        &root,
+        r#"{"workflow_overrides":{"ask":{"removed_step":{"bypass":true}}}}"#,
+    );
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.max_active_tasks = 0;
+    app.composer.workflow_id = "ask".to_owned();
+    app.composer
+        .set_prompt("Inspect this screenshot".to_owned());
+    set_test_clipboard_image(Some(tiny_clipboard_image()));
+    app.handle_key(ctrl_key('v'), &app_tx, &log_tx).unwrap();
+    set_test_clipboard_image(None);
+
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(!app.handle_key(enter, &app_tx, &log_tx).unwrap());
+    assert_eq!(
+        app.error_message.as_deref(),
+        Some("bypass step 'removed_step' does not exist in workflow graph")
+    );
+    assert_eq!(app.composer.prompt, "Inspect this screenshot");
+    assert_eq!(app.composer.image_attachments.len(), 1);
+    assert!(render_to_text(&mut app, 80, 24).contains("image-1.png"));
+    assert!(app.active_tasks.is_empty());
+    assert_eq!(task_metadata_count(&root), 0);
+    assert!(!forgra_root(&root).join("tmp/composer-attachments").exists());
+}
+
+#[test]
+fn composer_workflow_image_submit_checks_nested_target_default_before_queueing() {
+    let (_temp, root) = temp_git_root();
+    let repo = root.join("nested");
+    let target = repo.join("src");
+    fs::create_dir_all(&target).unwrap();
+    init_git_repo(&repo);
+    fs::write(target.join("tracked.txt"), "nested").unwrap();
+    commit_all(&repo, "initial");
+    write_forgra_config(
+        &repo,
+        r#"{"harness_profiles":{"review":{"harness":"opencode"}},"roles":{"review":"review"}}"#,
+    );
+    let models = crate::harness_catalog::parse_open_code_verbose_models(
+        r#"{"id":"provider/text","capabilities":{"input":{"text":true,"image":false}}}
+           {"id":"provider/vision","capabilities":{"input":{"text":true,"image":true}}}"#,
+    )
+    .unwrap();
+    let catalog = HarnessCatalog {
+        harnesses: BTreeMap::from([(HarnessKind::OpenCode, models)]),
+    };
+    crate::harness_catalog::save_tui_model_catalog(&repo, &catalog).unwrap();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.max_active_tasks = 0;
+    app.target_input = target.to_string();
+    app.composer.workflow_id = "plan_implement_review".to_owned();
+    app.composer.set_prompt("Inspect this".to_owned());
+    app.add_composer_png_attachment(composer_png_attachment("image.png", 2, 1, 8))
+        .unwrap();
+
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(!app.handle_key(enter, &app_tx, &log_tx).unwrap());
+    assert_eq!(
+        app.error_message.as_deref(),
+        Some(
+            "OpenCode model 'provider/text' is advertised as text-only and cannot receive image attachments"
+        )
+    );
+    assert_eq!(app.composer.prompt, "Inspect this");
+    assert_eq!(app.composer.image_attachments.len(), 1);
+    assert!(app.active_tasks.is_empty());
+    assert_eq!(task_metadata_count(&root), 0);
+    assert!(!forgra_root(&root).join("tmp/composer-attachments").exists());
+
+    app.update_workflow_node_override("plan_implement_review", "review", |node| {
+        node.model = Some("provider/vision".to_owned());
+    });
+    assert!(!app.handle_key(enter, &app_tx, &log_tx).unwrap());
+    let metadata = read_active_task_metadata(app.active_tasks.values().next().unwrap());
+    let input = metadata.input.unwrap();
+    assert_same_path(&input.target, &target);
+    assert_eq!(input.user_prompt, "Inspect this");
+    assert_eq!(input.image_attachments.len(), 1);
+    assert!(app.composer.prompt.is_empty() && app.composer.image_attachments.is_empty());
+}
+
+#[test]
+fn composer_workflow_image_submit_blocks_known_text_only_claude_model_before_persist() {
     let (_temp, root) = temp_git_root();
     write_forgra_config(
         &root,
         r#"{
             "harness_profiles": {
-                "plan": { "harness": "codex", "model": "text-only" }
+                "review": { "harness": "claude", "model": "text-only" }
             },
-            "roles": { "plan": "plan" }
+            "roles": { "review": "review" }
         }"#,
     );
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
-    app.composer.workflow_id = "ask".to_owned();
-    app.model_catalog = HarnessCatalog {
+    let catalog = HarnessCatalog {
         harnesses: BTreeMap::from([(
-            HarnessKind::Codex,
+            HarnessKind::Claude,
             HarnessCatalogEntry {
                 models: vec![HarnessModel {
                     value: "text-only".to_owned(),
                     display: None,
                     is_default: false,
                     context_window_tokens: None,
-                    input_modalities: vec!["text".to_owned()],
+                    input_modalities: Some(vec!["text".to_owned()]),
                     efforts: Vec::new(),
                     default_effort: None,
                     codex_fast: CodexFastCapability::Unknown,
@@ -36328,6 +36454,10 @@ fn composer_workflow_image_submit_blocks_known_text_only_codex_model_before_pers
             },
         )]),
     };
+    crate::harness_catalog::save_tui_model_catalog(&root, &catalog).unwrap();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.composer.workflow_id = "plan_implement_review".to_owned();
+    app.max_active_tasks = 0;
     app.add_composer_png_attachment(composer_png_attachment("image.png", 2, 1, 8))
         .unwrap();
 
@@ -36341,7 +36471,7 @@ fn composer_workflow_image_submit_blocks_known_text_only_codex_model_before_pers
     assert_eq!(
         app.error_message.as_deref(),
         Some(
-            "Codex model 'text-only' is advertised as text-only and cannot receive image attachments"
+            "Claude model 'text-only' is advertised as text-only and cannot receive image attachments"
         )
     );
     assert_eq!(app.composer.image_attachments.len(), 1);
@@ -36361,13 +36491,31 @@ fn composer_workflow_image_submit_blocks_known_text_only_codex_model_before_pers
     assert_eq!(
         app.error_message.as_deref(),
         Some(
-            "Codex model 'text-only' is advertised as text-only and cannot receive image attachments"
+            "Claude model 'text-only' is advertised as text-only and cannot receive image attachments"
         )
     );
     assert_eq!(app.composer.image_attachments.len(), 1);
     assert!(app.active_tasks.is_empty());
     assert_eq!(task_metadata_count(&root), 0);
     assert!(!forgra_root(&root).join("tmp/composer-attachments").exists());
+
+    assert_eq!(app.composer.prompt, "/serial inspect this");
+    app.update_workflow_node_override("plan_implement_review", "checks", |node| node.bypass = true);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let active = app
+        .active_tasks
+        .values()
+        .next()
+        .expect("bypassing checks also skips its review descendant");
+    let metadata = read_active_task_metadata(active);
+    assert_eq!(metadata.step("review").unwrap().status, StepStatus::Skipped);
+    assert_eq!(metadata.input.unwrap().image_attachments.len(), 1);
+    assert!(app.composer.image_attachments.is_empty());
 }
 
 #[test]
@@ -45491,7 +45639,7 @@ fn interactive_composer_model_chip_uses_discovered_default_without_args() {
                         display: None,
                         is_default: false,
                         context_window_tokens: None,
-                        input_modalities: Vec::new(),
+                        input_modalities: None,
                         efforts: vec![],
                         default_effort: None,
                         codex_fast: CodexFastCapability::Unknown,
@@ -45501,7 +45649,7 @@ fn interactive_composer_model_chip_uses_discovered_default_without_args() {
                         display: Some("Default model".to_owned()),
                         is_default: true,
                         context_window_tokens: None,
-                        input_modalities: Vec::new(),
+                        input_modalities: None,
                         efforts: vec![],
                         default_effort: None,
                         codex_fast: CodexFastCapability::Unknown,
@@ -46803,7 +46951,7 @@ fn interactive_composer_speed_chip_gates_and_resets_fast_on_user_edits() {
                     display: None,
                     is_default: true,
                     context_window_tokens: None,
-                    input_modalities: Vec::new(),
+                    input_modalities: None,
                     efforts: Vec::new(),
                     default_effort: None,
                     codex_fast: CodexFastCapability::Unsupported,
@@ -47259,9 +47407,57 @@ fn codex_session_turn_input_includes_local_images_after_text() {
 }
 
 #[test]
-fn interactive_codex_image_submit_blocks_known_text_only_model() {
+fn interactive_image_submit_checks_opencode_default_after_paste() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.composer.mode = ComposerMode::Interactive;
+    app.composer.interactive_harness = InteractiveHarness::OpenCode;
+    app.composer.targets.remove(&InteractiveHarness::OpenCode);
+    app.model_catalog.harnesses.insert(
+        HarnessKind::OpenCode,
+        crate::harness_catalog::parse_open_code_verbose_models(
+            r#"{"id":"provider/text","capabilities":{"input":{"text":true,"image":false}}}"#,
+        )
+        .unwrap(),
+    );
+    set_test_clipboard_image(Some(tiny_clipboard_image()));
+    app.handle_key(ctrl_key('v'), &app_tx, &log_tx).unwrap();
+    set_test_clipboard_image(None);
+    let screen = render_to_text(&mut app, 80, 24);
+    let prompt = rendered_composer_prompt_area(&app);
+    assert!(
+        screen
+            .lines()
+            .nth(usize::from(prompt.y - 1))
+            .unwrap()
+            .contains("image-1.png")
+    );
+    assert!(app.error_message.is_none());
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(
+        app.error_message
+            .as_deref()
+            .unwrap()
+            .contains("OpenCode model 'provider/text'")
+    );
+    assert_eq!(app.composer.image_attachments.len(), 1);
+}
+
+#[test]
+fn interactive_codex_image_submit_retains_draft_until_model_switch() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    clear_startup_tab(&mut app);
+    let mut session = codex_session_stub("Codex");
+    session.cwd = app.base_dir.clone();
+    app.push_tab(MainTabKind::CodexSession(Box::new(session)));
+    app.focus_pane = FocusPane::Composer;
+    app.composer.set_prompt("Look here".to_owned());
     app.composer.mode = ComposerMode::Interactive;
     app.composer.interactive_harness = InteractiveHarness::Codex;
     app.composer.targets.insert(
@@ -47276,19 +47472,9 @@ fn interactive_codex_image_submit_blocks_known_text_only_model() {
     app.model_catalog = HarnessCatalog {
         harnesses: BTreeMap::from([(
             HarnessKind::Codex,
-            HarnessCatalogEntry {
-                models: vec![HarnessModel {
-                    value: "text-only".to_owned(),
-                    display: None,
-                    is_default: false,
-                    context_window_tokens: None,
-                    input_modalities: vec!["text".to_owned()],
-                    efforts: Vec::new(),
-                    default_effort: None,
-                    codex_fast: CodexFastCapability::Unknown,
-                }],
-                fallback_efforts: Vec::new(),
-            },
+            crate::harness_catalog::parse_codex_debug_models(
+                r#"[{"id":"text-only","inputModalities":["text"]},{"id":"vision","inputModalities":["image","text"]}]"#
+            ).unwrap(),
         )]),
     };
     app.add_composer_png_attachment(composer_png_attachment("image.png", 2, 1, 8))
@@ -47308,6 +47494,30 @@ fn interactive_codex_image_submit_blocks_known_text_only_model() {
         )
     );
     assert_eq!(app.composer.image_attachments.len(), 1);
+    assert_eq!(app.composer.prompt, "Look here");
+    assert!(
+        !interactive_transcript_dir(&app.base_dir)
+            .join("attachments")
+            .exists()
+    );
+
+    app.composer.popover = Some(ComposerPopover::Model {
+        value: "vision".to_owned(),
+        selected_preset: None,
+    });
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.handle_key(enter, &app_tx, &log_tx).unwrap();
+    app.handle_key(enter, &app_tx, &log_tx).unwrap();
+    assert!(app.composer.prompt.is_empty() && app.composer.image_attachments.is_empty());
+    let Some(MainTabKind::CodexSession(tab)) = active_tab_kind_mut(&mut app) else {
+        panic!("expected Codex session");
+    };
+    assert_eq!(tab.queued_turns.len(), 1);
+    let options = tab.queued_turns.pop_front().unwrap().options;
+    assert_eq!(options.harness_options.model.as_deref(), Some("vision"));
+    assert_eq!(options.prompt, "Look here");
+    assert_eq!(options.image_attachments.len(), 1);
+    assert!(options.image_attachments[0].path.is_file());
 }
 
 #[test]
@@ -51540,6 +51750,9 @@ fn focused_codex_session_composer_renders_stop_button_in_prompt_gutter() {
     app.composer
         .set_prompt("typed text that should stay clear of the stop button".to_owned());
 
+    app.add_composer_png_attachment(composer_png_attachment("image.png", 2, 1, 8))
+        .unwrap();
+
     let (buffer, cursor_visible, cursor_position) = render_to_backend_state(&mut app, 100, 24);
     let hit = app
         .layout
@@ -51553,14 +51766,21 @@ fn focused_codex_session_composer_renders_stop_button_in_prompt_gutter() {
     let button = buffer_row_text(&buffer, label_y, hit.area.x, hit.area.width);
     let stop_text = " ■ Stop ";
 
+    assert!(
+        buffer_row_text(&buffer, prompt_area.y - 1, prompt_area.x, prompt_area.width)
+            .contains("image-1.png")
+    );
+    let (text_x, text_y) = composer_prompt_text_position(&buffer, &app, "typed");
+    app.handle_composer_mouse_down(text_x + 1, text_y);
+    assert_eq!(app.composer.cursor, 1);
+    assert!(app.handle_composer_mouse_drag(text_x + 5, text_y));
+    assert_eq!(composer_selection_bounds(&app), Some((1, 5)));
+
     assert!(hit.enabled);
     assert_eq!(hit.area.height, 3);
     assert_eq!(hit.area.y, prompt_area.y);
     assert_eq!(label_y, prompt_area.y.saturating_add(1));
-    assert_eq!(
-        hit.area.x + hit.area.width,
-        prompt_area.x + prompt_area.width
-    );
+    assert_eq!(hit.area.x, prompt_area.right());
     assert_eq!(hit.area.width, UnicodeWidthStr::width(stop_text) as u16);
     assert_eq!(button, stop_text);
     assert!(
@@ -51635,10 +51855,7 @@ fn focused_codex_session_stop_button_centers_in_expanded_prompt() {
     assert_eq!(hit.area.height, 3);
     assert_eq!(hit.area.y, prompt_area.y.saturating_add(1));
     assert_eq!(label_y, prompt_area.y.saturating_add(2));
-    assert_eq!(
-        hit.area.x + hit.area.width,
-        prompt_area.x + prompt_area.width
-    );
+    assert_eq!(hit.area.x, prompt_area.right());
     assert_eq!(
         buffer_row_text(&buffer, label_y, hit.area.x, hit.area.width),
         stop_text
@@ -60447,17 +60664,7 @@ fn composer_workflow_title_hit(app: &TuiApp, step_id: &str) -> ComposerWorkflowT
 }
 
 fn rendered_composer_prompt_area(app: &TuiApp) -> Rect {
-    let composer = app.layout.composer.expect("composer layout");
-    let offset = match app.composer.mode {
-        ComposerMode::Workflow => COMPOSER_HEADER_ROWS + COMPOSER_WORKFLOW_PREVIEW_ROWS,
-        ComposerMode::Interactive => COMPOSER_HEADER_ROWS,
-    };
-    Rect {
-        x: composer.x,
-        y: composer.y.saturating_add(offset.min(composer.height)),
-        width: composer.width,
-        height: composer.height.saturating_sub(offset),
-    }
+    app.layout.composer_prompt.expect("composer prompt layout")
 }
 
 fn composer_prompt_text_position(buffer: &Buffer, app: &TuiApp, needle: &str) -> (u16, u16) {

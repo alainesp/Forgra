@@ -113,12 +113,15 @@ Dashboard automatic archiving uses `TaskMetadata.updated_at`. Only completed, de
 - Closing a live Codex session requires interruption confirmation. Closing an interactive PTY or local process requires kill confirmation. Shell focus/navigation shortcuts remain TUI-owned while ordinary main-focus keys go to the PTY.
 - `/git` creates queue work; `/terminal` creates a user-controlled local process rooted at the current target and can mutate it directly. They do not share lifecycle or mutation semantics.
 - Multi-line paste never submits automatically. Three or more physical lines render as one transient marker while preserving full prompt text; prompt history stores the expanded text.
-- Clipboard image paste is preferred over text when image data exists, encodes PNG attachments, and enforces at most five images and 20 MiB per encoded image.
 - Visible live buffers are bounded while exact PTY/process bytes and Codex raw/semantic logs remain durable under `.forgra/interactive/`, `.forgra/terminal/`, and `.forgra/codex-sessions/`.
 
 ## Composer workflows
 
 Workflow mode launches registered workflow graphs; interactive mode opens Codex app-server or supported harness PTY sessions. Workflow selectors and skill commands are generated from the registry and discovered skill roots.
+
+Press `Ctrl+V` in the prompt to attach an image from the clipboard or paste text when the clipboard has no image. Attached PNGs appear directly above the prompt. A draft can hold up to five images of up to 20 MiB each. With an empty prompt, press `Backspace` to remove the newest image or `Enter` to submit the images alone. If a selected model advertises inputs that exclude images, Forgra identifies it and keeps the draft so you can switch models and submit again. Models with unknown capabilities can receive the submission.
+
+If Windows Terminal handles `Ctrl+V` itself, open its Settings, choose **Open JSON file**, and replace the existing `ctrl+v` entry in `keybindings` with `{ "keys": "ctrl+v", "id": null }`. Save the file. This terminal-wide user setting forwards the keystroke to the application in every Windows Terminal profile. To check it, copy a screenshot and press `Ctrl+V` in the Forgra prompt. The attachment row should show `image-1.png` for the first image. [Microsoft’s guide to unbinding keys](https://learn.microsoft.com/en-us/windows/terminal/customize-settings/actions#unbind-keys-disable-keybindings)
 
 Codex workflow steps and interactive composer targets expose a Speed chip with Profile default, Codex default, Standard, and Fast. Non-Codex targets omit it. User-driven harness or model changes clear a Codex-only value or reset known-unsupported Fast to the appropriate default; loading a catalog does not rewrite persisted choices. Chips continue to show configured values, while task and interactive-session details separately show requested and app-server-effective tiers, using unknown when telemetry is absent.
 

@@ -661,6 +661,32 @@ fn load_graph_execution_settings(repo: &GitRepo) -> Result<GraphExecutionSetting
     })
 }
 
+pub(crate) fn validate_workflow_image_input(
+    target: &Utf8Path,
+    graph: &WorkflowGraph,
+    options: &TaskOptions,
+) -> Result<()> {
+    let bypassed = graph_bypass_steps(graph, options.bypass_steps())?;
+    let repo = GitRepo::require(target)?;
+    let settings = load_graph_execution_settings(&repo)?;
+    for step in graph
+        .steps()
+        .iter()
+        .filter(|step| matches!(step.kind, StepKind::Harness) && !bypassed.contains(&step.id))
+    {
+        let (harness, harness_options) = resolved_step_harness_options(
+            step,
+            options,
+            &settings.harness_config,
+            &settings.model_catalog,
+        );
+        settings
+            .model_catalog
+            .validate_image_input(harness, harness_options.model.as_deref())?;
+    }
+    Ok(())
+}
+
 pub(crate) fn retain_workflow_input_image_attachments(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
@@ -772,24 +798,6 @@ fn workflow_image_attachment_task_path(
     let attachment_path =
         attachment_roots.resolve_existing_file(store.root(), path, "workflow image attachment")?;
     task_roots.resolve_existing_file(store.root(), &attachment_path, "workflow image attachment")
-}
-
-fn validate_codex_image_capability(
-    harness: HarnessKind,
-    model: Option<&str>,
-    image_attachments: &[HarnessImageAttachment],
-    catalog: &HarnessCatalog,
-) -> Result<()> {
-    if image_attachments.is_empty() || harness.real_kind() != HarnessKind::Codex {
-        return Ok(());
-    }
-    if catalog.model_is_text_only(HarnessKind::Codex, model) {
-        let model = model.unwrap_or("the resolved Codex model");
-        bail!(
-            "Codex model '{model}' is advertised as text-only and cannot receive image attachments"
-        );
-    }
-    Ok(())
 }
 
 #[derive(Debug)]
@@ -2706,12 +2714,11 @@ impl TaskRunner {
         );
         let skill = resolved_step_skill(step, &options.run_options);
         let image_attachments = workflow_image_attachments_for_request(store, metadata)?;
-        validate_codex_image_capability(
-            harness,
-            harness_options.model.as_deref(),
-            &image_attachments,
-            &options.model_catalog,
-        )?;
+        if !image_attachments.is_empty() {
+            options
+                .model_catalog
+                .validate_image_input(harness, harness_options.model.as_deref())?;
+        }
 
         let plan_preflight_runs = workflow_plan_preflight_applies(step);
         let implement_preflight_runs = workflow_implement_preflight_applies(step);
@@ -10530,7 +10537,6 @@ mod tests {
         ApprovalPolicy, CodexSandboxMode, FakeAction, FakeEffect, FakeHarnessAdapter,
         HarnessAdapter,
     };
-    use crate::harness_catalog::{HarnessCatalogEntry, HarnessModel};
     use crate::harness_config::config_path;
     use crate::harness_output::HARNESS_OUTPUT_TAIL_CAP;
     use crate::queue::{QueueExecutor, QueueItemKind, QueueStore};
@@ -11099,74 +11105,6 @@ mod tests {
         let invocations = store.read_harness_invocations("implement").unwrap();
         assert_eq!(invocations.len(), 1);
         assert_eq!(invocations[0].image_attachments, vec![attachment]);
-    }
-
-    #[test]
-    fn codex_image_capability_validation_blocks_known_text_only_models() {
-        let catalog = HarnessCatalog {
-            harnesses: BTreeMap::from([(
-                HarnessKind::Codex,
-                HarnessCatalogEntry {
-                    models: vec![
-                        HarnessModel {
-                            value: "text-only".to_owned(),
-                            display: None,
-                            is_default: false,
-                            context_window_tokens: None,
-                            input_modalities: vec!["text".to_owned()],
-                            efforts: Vec::new(),
-                            default_effort: None,
-                            codex_fast: crate::harness_catalog::CodexFastCapability::Unknown,
-                        },
-                        HarnessModel {
-                            value: "vision".to_owned(),
-                            display: None,
-                            is_default: false,
-                            context_window_tokens: None,
-                            input_modalities: vec!["text".to_owned(), "image".to_owned()],
-                            efforts: Vec::new(),
-                            default_effort: None,
-                            codex_fast: crate::harness_catalog::CodexFastCapability::Unknown,
-                        },
-                    ],
-                    fallback_efforts: Vec::new(),
-                },
-            )]),
-        };
-        let attachments = vec![HarnessImageAttachment {
-            name: "image-1.png".to_owned(),
-            path: Utf8PathBuf::from("attachments/image-01.png"),
-            mime_type: "image/png".to_owned(),
-            width: 2,
-            height: 1,
-            size_bytes: 75,
-        }];
-
-        let error = validate_codex_image_capability(
-            HarnessKind::Codex,
-            Some("text-only"),
-            &attachments,
-            &catalog,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("text-only"));
-        validate_codex_image_capability(HarnessKind::Codex, Some("vision"), &attachments, &catalog)
-            .unwrap();
-        validate_codex_image_capability(
-            HarnessKind::Codex,
-            Some("unknown"),
-            &attachments,
-            &catalog,
-        )
-        .unwrap();
-        validate_codex_image_capability(
-            HarnessKind::Claude,
-            Some("text-only"),
-            &attachments,
-            &catalog,
-        )
-        .unwrap();
     }
 
     #[test]

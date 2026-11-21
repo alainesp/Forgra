@@ -772,6 +772,7 @@ pub(in crate::tui) struct OnboardingBodyHit {
 pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) main_content: Option<Rect>,
     pub(in crate::tui) composer: Option<Rect>,
+    pub(in crate::tui) composer_prompt: Option<Rect>,
     pub(in crate::tui) activity_rail: Option<Rect>,
     pub(in crate::tui) side_panel: Option<Rect>,
     pub(in crate::tui) side_splitter_x: Option<u16>,

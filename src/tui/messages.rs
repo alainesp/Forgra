@@ -97,7 +97,8 @@ pub(super) enum TuiSessionOutputTarget {
 
 pub(super) enum TuiRefreshMessage {
     ModelCatalog(CatalogRefresh),
-    HarnessLimits(HarnessLimitsRefresh),
+    HarnessLimits(u64, HarnessLimitsRefresh),
+    BankedResetOutcome(String),
     Project {
         request_id: u64,
         result: Box<ProjectRefreshResult>,
@@ -850,7 +851,13 @@ impl TuiApp {
                     self.status_message = Some("model catalog refreshed".to_owned());
                 }
             }
-            TuiRefreshMessage::HarnessLimits(refresh) => {
+            TuiRefreshMessage::BankedResetOutcome(message) => {
+                self.banked_reset_message = Some(message)
+            }
+            TuiRefreshMessage::HarnessLimits(generation, refresh) => {
+                if generation != self.harness_limits_generation {
+                    return;
+                }
                 self.harness_limits_pending = false;
                 let Some(entries) = refresh.entries else {
                     return;

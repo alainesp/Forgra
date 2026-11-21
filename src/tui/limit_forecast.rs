@@ -995,8 +995,7 @@ mod tests {
             status: HarnessLimitStatus::CodexUsage(crate::rate_limits::ProviderRateLimitDetails {
                 provider: HarnessKind::Codex,
                 explicit_reached: false,
-                reset_credits_available: None,
-                reset_credit_expiries_at_epoch_secs: Vec::new(),
+                reset_credits: Default::default(),
                 windows: vec![
                     crate::rate_limits::ProviderRateLimitWindow {
                         duration_mins: crate::rate_limits::CODEX_FIVE_HOUR_WINDOW_MINS,

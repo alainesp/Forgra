@@ -89,7 +89,7 @@ impl TuiApp {
             self.handle_branch_picker_key(key, app_tx);
             return Ok(false);
         }
-        if self.handle_harness_limits_overlay_key(key) {
+        if self.handle_harness_limits_overlay_key(key, app_tx) {
             return Ok(false);
         }
         let shortcut_context = if self.active_terminal_tab_is_running() {
@@ -176,7 +176,7 @@ impl TuiApp {
             self.handle_command_palette_paste(text);
             return Ok(());
         }
-        if self.interactive_picker.is_some() {
+        if self.interactive_picker.is_some() || self.confirming_banked_reset() {
             return Ok(());
         }
         self.handle_focused_surface_paste(text);
@@ -689,7 +689,7 @@ impl TuiApp {
             return Ok(false);
         }
 
-        if self.handle_footer_field_mouse_down(column, row) {
+        if self.handle_footer_field_mouse_down(column, row, app_tx) {
             return Ok(false);
         }
 
@@ -847,20 +847,42 @@ impl TuiApp {
         }
     }
 
-    fn handle_footer_field_mouse_down(&mut self, column: u16, row: u16) -> bool {
+    fn handle_footer_field_mouse_down(
+        &mut self,
+        column: u16,
+        row: u16,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> bool {
+        if let Some(confirmation) = self
+            .harness_limits_overlay
+            .as_ref()
+            .and_then(|overlay| overlay.confirmation.as_ref())
+        {
+            if let Some(hit) = confirmation
+                .hits
+                .iter()
+                .find(|hit| point_in_rect(column, row, hit.area))
+            {
+                self.finish_banked_reset_confirmation(hit.button, app_tx);
+            }
+            return true;
+        }
+        if self.harness_limits_overlay.is_some()
+            && self
+                .layout
+                .banked_reset_hits
+                .iter()
+                .any(|area| point_in_rect(column, row, *area))
+        {
+            self.confirm_banked_reset();
+            return true;
+        }
         if self.active_codex_session_has_pending_request() {
             self.harness_limits_overlay = None;
         } else if let Some(hit) = self.footer_field_hit_at(column, row)
             && hit.field == FooterField::HarnessLimits
         {
-            self.clear_transient_overlays();
-            self.harness_limits_overlay = Some(HarnessLimitsOverlay {
-                anchor: hit.area,
-                area: None,
-                scroll: 0,
-                viewport_rows: 0,
-                max_scroll: 0,
-            });
+            self.open_harness_limits(hit.area);
             return true;
         } else if let Some(hit) = self.footer_field_hit_at(column, row)
             && hit.field == FooterField::GitBranch
@@ -874,7 +896,7 @@ impl TuiApp {
             self.confirm_prune_idle_worktrees();
             return true;
         }
-        if let Some(overlay) = self.harness_limits_overlay {
+        if let Some(overlay) = &self.harness_limits_overlay {
             if overlay
                 .area
                 .is_some_and(|area| point_in_rect(column, row, area))
@@ -887,11 +909,51 @@ impl TuiApp {
         false
     }
 
-    fn handle_harness_limits_overlay_key(&mut self, key: KeyEvent) -> bool {
+    pub(in crate::tui) fn open_harness_limits(&mut self, anchor: Rect) {
+        self.clear_transient_overlays();
+        self.harness_limits_overlay = Some(HarnessLimitsOverlay {
+            anchor,
+            ..Default::default()
+        });
+    }
+
+    fn handle_harness_limits_overlay_key(
+        &mut self,
+        key: KeyEvent,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> bool {
         let Some(overlay) = self.harness_limits_overlay.as_mut() else {
             return false;
         };
+        if let Some(confirmation) = &mut overlay.confirmation {
+            match key.code {
+                KeyCode::Esc => overlay.confirmation = None,
+                KeyCode::Up => {
+                    confirmation.message_scroll = confirmation.message_scroll.saturating_sub(1)
+                }
+                KeyCode::Down => {
+                    confirmation.message_scroll = confirmation.message_scroll.saturating_add(1)
+                }
+                KeyCode::Home => confirmation.message_scroll = 0,
+                KeyCode::End => confirmation.message_scroll = usize::MAX,
+                // Buffered input must not select or activate a button before its first paint.
+                _ if confirmation.hits.is_empty() => {}
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                    confirmation.focus = match confirmation.focus {
+                        ConfirmationButton::Confirm => ConfirmationButton::Cancel,
+                        ConfirmationButton::Cancel => ConfirmationButton::Confirm,
+                    };
+                }
+                KeyCode::Enter => {
+                    let button = confirmation.focus;
+                    self.finish_banked_reset_confirmation(button, app_tx);
+                }
+                _ => {}
+            }
+            return true;
+        }
         match key.code {
+            KeyCode::Enter => self.confirm_banked_reset(),
             KeyCode::Esc => self.harness_limits_overlay = None,
             KeyCode::Up => overlay.scroll = overlay.scroll.saturating_sub(1),
             KeyCode::Down => {
@@ -1215,7 +1277,17 @@ impl TuiApp {
                 VisibleModalDialog::Confirmation => {}
             }
         }
-        if self.harness_limits_overlay.is_some_and(|overlay| {
+        if let Some(confirmation) = self
+            .harness_limits_overlay
+            .as_mut()
+            .and_then(|overlay| overlay.confirmation.as_mut())
+        {
+            confirmation.message_scroll = confirmation
+                .message_scroll
+                .saturating_add_signed(delta.saturating_mul(3));
+            return;
+        }
+        if self.harness_limits_overlay.as_ref().is_some_and(|overlay| {
             overlay
                 .area
                 .is_some_and(|area| point_in_rect(column, row, area))

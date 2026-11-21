@@ -426,6 +426,13 @@ impl std::fmt::Display for CodexAppServerMethodTimeout {
 
 impl std::error::Error for CodexAppServerMethodTimeout {}
 
+#[derive(Debug, thiserror::Error)]
+#[error("Codex app-server method {method} failed: {message}")]
+pub(crate) struct CodexAppServerMethodRejected {
+    method: String,
+    message: String,
+}
+
 #[derive(Debug)]
 pub struct CodexAppServerInterleavedError {
     method: String,
@@ -677,6 +684,20 @@ impl CodexAppServerClient {
         self.request("account/rateLimits/read", None, timeout).await
     }
 
+    pub(crate) async fn consume_reset_credit(
+        &mut self,
+        credit_id: &str,
+        idempotency_key: uuid::Uuid,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.request(
+            "account/rateLimitResetCredit/consume",
+            Some(json!({"creditId": credit_id, "idempotencyKey": idempotency_key})),
+            timeout,
+        )
+        .await
+    }
+
     pub(crate) async fn read_config(&mut self, cwd: &Utf8Path, timeout: Duration) -> Result<Value> {
         self.request(
             "config/read",
@@ -836,13 +857,14 @@ impl CodexAppServerClient {
                         if let Some(error) = error {
                             return match mode {
                                 CodexAppServerRequestWaitMode::Plain => {
-                                    bail!(
-                                        "Codex app-server method {method} failed: {}",
-                                        codex_app_server_bounded_fatal_text(
+                                    Err(CodexAppServerMethodRejected {
+                                        method: method.to_owned(),
+                                        message: codex_app_server_bounded_fatal_text(
                                             "Codex app-server JSON-RPC error",
-                                            &error.to_string()
-                                        )
-                                    )
+                                            &error.to_string(),
+                                        ),
+                                    }
+                                    .into())
                                 }
                                 CodexAppServerRequestWaitMode::Interleaved => {
                                     Err(CodexAppServerInterleavedError::failed(

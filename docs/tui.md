@@ -115,6 +115,8 @@ Dashboard automatic archiving uses `TaskMetadata.updated_at`. Only completed, de
 - Multi-line paste never submits automatically. Three or more physical lines render as one transient marker while preserving full prompt text; prompt history stores the expanded text.
 - Visible live buffers are bounded while exact PTY/process bytes and Codex raw/semantic logs remain durable under `.forgra/interactive/`, `.forgra/terminal/`, and `.forgra/codex-sessions/`.
 
+Open **Harness Limits** from the footer or command palette. When the OpenAI weekly allowance has 5% or less remaining, **Use banked reset** becomes available if Forgra can identify the first eligible credit to expire. A credit without an expiry comes last. Click the button or press Enter to review the weekly allowance and expiry. Click **Confirm**, or press Tab from **Cancel** and then Enter, to spend one credit. Esc cancels. Forgra rechecks the selection before spending and shows the provider’s outcome while refreshing the balance.
+
 ## Composer workflows
 
 Workflow mode launches registered workflow graphs; interactive mode opens Codex app-server or supported harness PTY sessions. Workflow selectors and skill commands are generated from the registry and discovered skill roots.

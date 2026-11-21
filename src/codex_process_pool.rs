@@ -161,6 +161,12 @@ enum CodexWorkerCommand {
         timeout: Duration,
         reply: CodexWorkerReply<Value>,
     },
+    ConsumeResetCredit {
+        credit_id: String,
+        idempotency_key: Uuid,
+        timeout: Duration,
+        reply: CodexWorkerReply<Value>,
+    },
     ReadConfig {
         cwd: Utf8PathBuf,
         timeout: Duration,
@@ -508,6 +514,21 @@ impl CodexPooledClient {
             .await
     }
 
+    pub(crate) async fn consume_reset_credit(
+        &mut self,
+        credit_id: String,
+        idempotency_key: Uuid,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.call(|reply| CodexWorkerCommand::ConsumeResetCredit {
+            credit_id,
+            idempotency_key,
+            timeout,
+            reply,
+        })
+        .await
+    }
+
     pub(crate) async fn read_config(&mut self, cwd: &Utf8Path, timeout: Duration) -> Result<Value> {
         self.call(|reply| CodexWorkerCommand::ReadConfig {
             cwd: cwd.to_owned(),
@@ -829,6 +850,21 @@ impl CodexWorker {
                     async { self.client_mut().await?.read_rate_limits(timeout).await }.await;
                 send_worker_reply(reply, result);
             }
+            CodexWorkerCommand::ConsumeResetCredit {
+                credit_id,
+                idempotency_key,
+                timeout,
+                reply,
+            } => {
+                let result = async {
+                    self.client_mut()
+                        .await?
+                        .consume_reset_credit(&credit_id, idempotency_key, timeout)
+                        .await
+                }
+                .await;
+                send_worker_reply(reply, result);
+            }
             CodexWorkerCommand::ReadConfig {
                 cwd,
                 timeout,
@@ -1106,6 +1142,9 @@ fn codex_thread_read_error_is_fatal(error: &anyhow::Error) -> bool {
     codex_process_error_is_fatal(error)
 }
 
+#[cfg(all(test, feature = "tui-harness-tests"))]
+pub(crate) use tests::CodexAppServerShim;
+
 #[cfg(test)]
 mod tests {
     use std::env;
@@ -1228,6 +1267,27 @@ fn main() {
                     &id,
                     "{\"userAgent\":\"forgra-test\",\"codexHome\":null,\"platformFamily\":\"test\",\"platformOs\":\"test\"}",
                 );
+            }
+            "account/rateLimits/read" | "account/rateLimitResetCredit/consume" if mode == "banked-reset" => {
+                let mut log = OpenOptions::new().append(true).create(true).open("requests.jsonl").unwrap();
+                writeln!(log, "{line}").unwrap();
+                let path = if method == "account/rateLimits/read" { "limits.json" } else { "outcome.json" };
+                let response = std::fs::read_to_string(path).unwrap();
+                if method == "account/rateLimitResetCredit/consume" {
+                    if response == "rejected" {
+                        writeln!(stdout, "{{\"id\":{id},\"error\":{{\"code\":-1,\"message\":\"credit refused\"}}}}").unwrap();
+                        stdout.flush().unwrap();
+                        continue;
+                    }
+                    std::fs::copy("updated.json", "limits.json").unwrap();
+                    if response == "disconnect" {
+                        return;
+                    }
+                    if response == "timeout" {
+                        continue;
+                    }
+                }
+                write_response(&mut stdout, &id, &response);
             }
             "account/rateLimits/read" => {
                 write_response(&mut stdout, &id, "{\"rateLimitsByLimitId\":{}}");
@@ -1366,7 +1426,7 @@ fn json_id(line: &str) -> Option<String> {
         assert!(!error.to_string().contains("timed out waiting on channel"));
     }
 
-    struct CodexAppServerShim {
+    pub(crate) struct CodexAppServerShim {
         _env_guard: PathEnvGuard,
         _temp: TempDir,
         record_path: PathBuf,
@@ -1377,7 +1437,7 @@ fn json_id(line: &str) -> Option<String> {
             Self::new_with_mode("default")
         }
 
-        fn new_with_mode(mode: &'static str) -> Self {
+        pub(crate) fn new_with_mode(mode: &'static str) -> Self {
             let temp = tempdir().unwrap();
             let executable = build_delayed_codex_executable(temp.path());
             expose_fake_codex(temp.path(), &executable);

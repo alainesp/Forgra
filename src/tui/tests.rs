@@ -1,3 +1,5 @@
+mod banked_reset;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fs;
@@ -23757,8 +23759,10 @@ fn codex_usage_status_with_windows_reset_credits_and_expiry(
     HarnessLimitStatus::CodexUsage(ProviderRateLimitDetails {
         provider: HarnessKind::Codex,
         explicit_reached: rate_limit_reached,
-        reset_credits_available,
-        reset_credit_expiries_at_epoch_secs,
+        reset_credits: crate::rate_limits::CodexResetCredits::from_payload(&json!({
+            "availableCount": reset_credits_available,
+            "credits": (!reset_credit_expiries_at_epoch_secs.is_empty()).then(|| reset_credit_expiries_at_epoch_secs.iter().map(|at| json!({"expiresAt": at})).collect::<Vec<_>>())
+        })),
         windows,
     })
 }
@@ -24041,8 +24045,8 @@ fn harness_limits_detail_lines_keep_reset_credit_count_only_without_expiry() {
     let lines = harness_limits_detail_lines_at(&entries, false, None, None, now);
 
     assert_eq!(
-        &lines[lines.len() - 2..],
-        ["Reset Credits".to_owned(), "  2 available".to_owned()]
+        &lines[lines.len() - 3..],
+        ["Reset Credits", "  2 available", BANKED_RESET_BUTTON]
     );
     assert!(
         !lines
@@ -24151,6 +24155,7 @@ fn harness_limits_overlay_renders_above_footer_and_clamps_horizontally() {
     let buffer = render_to_buffer(&mut app, 44, 16);
     let overlay = app
         .harness_limits_overlay
+        .as_ref()
         .expect("harness limits overlay")
         .area
         .expect("overlay area");
@@ -24201,7 +24206,10 @@ fn harness_limits_overlay_scrolls_by_visual_rows_with_keyboard_and_mouse() {
     .len();
     open_harness_limits_overlay_for_test(&mut app, 52, 10);
 
-    let overlay = app.harness_limits_overlay.expect("harness limits overlay");
+    let overlay = app
+        .harness_limits_overlay
+        .clone()
+        .expect("harness limits overlay");
     assert!(overlay.max_scroll > overlay.viewport_rows);
     let visual_row_count = overlay.max_scroll + overlay.viewport_rows;
     assert!(visual_row_count > logical_row_count);
@@ -24217,7 +24225,7 @@ fn harness_limits_overlay_scrolls_by_visual_rows_with_keyboard_and_mouse() {
         &log_tx,
     )
     .unwrap();
-    assert_eq!(app.harness_limits_overlay.unwrap().scroll, 1);
+    assert_eq!(app.harness_limits_overlay.as_ref().unwrap().scroll, 1);
     let text = render_to_text(&mut app, 52, 10);
     assert!(text.contains(&format!(
         "Harness Limits 2-{}/{visual_row_count}",
@@ -24231,7 +24239,7 @@ fn harness_limits_overlay_scrolls_by_visual_rows_with_keyboard_and_mouse() {
     )
     .unwrap();
     assert_eq!(
-        app.harness_limits_overlay.unwrap().scroll,
+        app.harness_limits_overlay.as_ref().unwrap().scroll,
         (overlay.viewport_rows + 1).min(overlay.max_scroll)
     );
     app.handle_key(
@@ -24240,7 +24248,7 @@ fn harness_limits_overlay_scrolls_by_visual_rows_with_keyboard_and_mouse() {
         &log_tx,
     )
     .unwrap();
-    assert_eq!(app.harness_limits_overlay.unwrap().scroll, 1);
+    assert_eq!(app.harness_limits_overlay.as_ref().unwrap().scroll, 1);
 
     app.handle_key(
         KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
@@ -24255,7 +24263,7 @@ fn harness_limits_overlay_scrolls_by_visual_rows_with_keyboard_and_mouse() {
     )
     .unwrap();
     assert_eq!(
-        app.harness_limits_overlay.unwrap().scroll,
+        app.harness_limits_overlay.as_ref().unwrap().scroll,
         overlay.max_scroll
     );
     app.handle_key(
@@ -24270,17 +24278,18 @@ fn harness_limits_overlay_scrolls_by_visual_rows_with_keyboard_and_mouse() {
         &log_tx,
     )
     .unwrap();
-    assert_eq!(app.harness_limits_overlay.unwrap().scroll, 0);
+    assert_eq!(app.harness_limits_overlay.as_ref().unwrap().scroll, 0);
 
     let area = app
         .harness_limits_overlay
+        .as_ref()
         .unwrap()
         .area
         .expect("overlay area");
     app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, area.x, area.y));
-    assert_eq!(app.harness_limits_overlay.unwrap().scroll, 3);
+    assert_eq!(app.harness_limits_overlay.as_ref().unwrap().scroll, 3);
     app.handle_mouse_event(mouse(MouseEventKind::ScrollUp, area.x, area.y));
-    assert_eq!(app.harness_limits_overlay.unwrap().scroll, 0);
+    assert_eq!(app.harness_limits_overlay.as_ref().unwrap().scroll, 0);
 }
 
 #[test]
@@ -24297,15 +24306,18 @@ fn harness_limits_overlay_preserves_and_clamps_scroll_and_reopens_at_top() {
         &log_tx,
     )
     .unwrap();
-    let prior_scroll = app.harness_limits_overlay.unwrap().scroll;
+    let prior_scroll = app.harness_limits_overlay.as_ref().unwrap().scroll;
     assert!(prior_scroll > 0);
 
     app.harness_limits = vec![harness_limit_entry_with_reset_credit_expiries(30)];
     render_to_text(&mut app, 52, 10);
-    assert_eq!(app.harness_limits_overlay.unwrap().scroll, prior_scroll);
+    assert_eq!(
+        app.harness_limits_overlay.as_ref().unwrap().scroll,
+        prior_scroll
+    );
 
     render_to_text(&mut app, 52, 40);
-    let resized_overlay = app.harness_limits_overlay.unwrap();
+    let resized_overlay = app.harness_limits_overlay.as_ref().unwrap();
     assert_eq!(resized_overlay.scroll, resized_overlay.max_scroll);
     assert!(resized_overlay.scroll < prior_scroll);
 
@@ -24318,19 +24330,19 @@ fn harness_limits_overlay_preserves_and_clamps_scroll_and_reopens_at_top() {
     .unwrap();
     app.harness_limits = vec![harness_limit_entry_with_reset_credit_expiries(1)];
     render_to_text(&mut app, 52, 10);
-    let refreshed_overlay = app.harness_limits_overlay.unwrap();
+    let refreshed_overlay = app.harness_limits_overlay.as_ref().unwrap();
     assert_eq!(refreshed_overlay.max_scroll, 0);
     assert_eq!(refreshed_overlay.scroll, 0);
 
     app.harness_limits = vec![harness_limit_entry_with_reset_credit_expiries(24)];
-    render_to_text(&mut app, 52, 10);
+    render_to_text(&mut app, 80, 10);
     app.handle_key(
         KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
         &app_tx,
         &log_tx,
     )
     .unwrap();
-    assert!(app.harness_limits_overlay.unwrap().scroll > 0);
+    assert!(app.harness_limits_overlay.as_ref().unwrap().scroll > 0);
     app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 0, 0));
     assert!(app.harness_limits_overlay.is_none());
 
@@ -24346,9 +24358,9 @@ fn harness_limits_overlay_preserves_and_clamps_scroll_and_reopens_at_top() {
         hit.area.x,
         hit.area.y,
     ));
-    assert_eq!(app.harness_limits_overlay.unwrap().scroll, 0);
+    assert_eq!(app.harness_limits_overlay.as_ref().unwrap().scroll, 0);
     render_to_text(&mut app, 52, 10);
-    assert_eq!(app.harness_limits_overlay.unwrap().scroll, 0);
+    assert_eq!(app.harness_limits_overlay.as_ref().unwrap().scroll, 0);
 }
 
 #[test]
@@ -24408,7 +24420,9 @@ fn harness_limits_footer_click_opens_overlay_from_whole_field() {
     ));
 
     assert_eq!(
-        app.harness_limits_overlay.map(|overlay| overlay.anchor),
+        app.harness_limits_overlay
+            .as_ref()
+            .map(|overlay| overlay.anchor),
         Some(hit.area)
     );
 }
@@ -24437,7 +24451,9 @@ fn duplicate_harness_limits_footer_fields_open_from_left_and_right_zones() {
             hit.area.y,
         ));
         assert_eq!(
-            app.harness_limits_overlay.map(|overlay| overlay.anchor),
+            app.harness_limits_overlay
+                .as_ref()
+                .map(|overlay| overlay.anchor),
             Some(hit.area)
         );
     }
@@ -24469,6 +24485,7 @@ fn harness_limits_overlay_dismisses_on_outside_click_and_esc() {
     render_to_text(&mut app, 120, 28);
     let overlay_area = app
         .harness_limits_overlay
+        .as_ref()
         .expect("harness limits overlay")
         .area
         .expect("overlay area");
@@ -24522,6 +24539,7 @@ fn modal_dialogs_suppress_harness_limits_overlay() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.harness_limits_overlay = Some(HarnessLimitsOverlay {
+        confirmation: None,
         anchor: Rect::new(10, 10, 12, 1),
         area: Some(Rect::new(10, 4, 32, 8)),
         scroll: 0,
@@ -24593,6 +24611,7 @@ fn codex_pending_request_suppresses_harness_limits_overlay() {
     assert!(app.harness_limits_overlay.is_none());
 
     app.harness_limits_overlay = Some(HarnessLimitsOverlay {
+        confirmation: None,
         anchor: hit.area,
         area: Some(Rect::new(40, 18, 32, 8)),
         scroll: 0,
@@ -24603,6 +24622,7 @@ fn codex_pending_request_suppresses_harness_limits_overlay() {
     assert!(app.harness_limits_overlay.is_none());
 
     app.harness_limits_overlay = Some(HarnessLimitsOverlay {
+        confirmation: None,
         anchor: hit.area,
         area: Some(Rect::new(40, 18, 32, 8)),
         scroll: 0,
@@ -24740,7 +24760,7 @@ fn codex_rate_limit_parser_uses_current_fields_for_display_and_forecast() {
     assert_eq!(limits.codex_five_hour_window().unwrap().used_percent, 12.0);
     assert_eq!(limits.codex_weekly_window().unwrap().used_percent, 44.0);
     assert!(limits.explicit_reached);
-    assert_eq!(limits.reset_credits_available, Some(2));
+    assert_eq!(limits.reset_credits.available_count(), Some(2));
 
     let entry = HarnessLimitEntry {
         harness: HarnessKind::Codex,
@@ -24784,7 +24804,10 @@ fn harness_limits_detail_lines_show_marker_only_rate_limit() {
 
     let text = harness_limits_detail_lines_at(&entries, false, None, None, 0).join("\n");
 
-    assert_eq!(text, "Codex Usage\n  Rate Limit Reached");
+    assert_eq!(
+        text,
+        format!("Codex Usage\n  Rate Limit Reached\nReset Credits\n{BANKED_RESET_BUTTON}")
+    );
     assert_eq!(
         harness_limits_footer(&entries, false).unwrap(),
         ("Codex Rate Limit Reached".to_owned(), FooterTone::Error)
@@ -24840,6 +24863,7 @@ fn rejected_codex_refresh_preserves_all_limit_consumers_and_cache() {
     let old_cache = fs::read(&cache_path).unwrap();
 
     app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::HarnessLimits(
+        app.harness_limits_generation,
         HarnessLimitsRefresh {
             entries: None,
             warning: None,
@@ -24926,6 +24950,7 @@ fn accepted_codex_refresh_reset_updates_all_limit_consumers_and_cache() {
     )];
 
     app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::HarnessLimits(
+        app.harness_limits_generation,
         HarnessLimitsRefresh {
             entries: Some(accepted.clone()),
             warning: None,
@@ -34950,6 +34975,7 @@ fn command_palette_defaults_include_core_and_pane_commands() {
             "Doctor",
             "Interactive",
             "Settings",
+            "Harness Limits",
             "Split pane right",
             "Split pane down",
             "Focus pane left",

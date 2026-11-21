@@ -536,78 +536,74 @@ pub(in crate::tui) fn render_confirmation(
     frame: &mut Frame<'_>,
     area: Rect,
     message: &str,
-    options: ConfirmationRenderOptions,
+    options: ConfirmationRenderOptions<'_>,
 ) -> Vec<ConfirmationButtonHit> {
     let ConfirmationRenderOptions {
         focused_button,
         palette,
         icon_mode,
         anchor,
+        message_scroll,
     } = options;
     let centered_popup = confirmation_popup_rect(area, message);
     let popup = anchored_or_centered_popup_rect(area, centered_popup, anchor.as_ref());
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
     frame.render_widget(Clear, popup);
     let inner = inner_panel_rect(popup);
-    let button_width = confirmation_button_row_width();
-    let button_x = centered_paragraph_x(inner.x, inner.width, button_width);
-    let wrapped_message_lines = message_lines(message, inner.width as usize);
-    let message_line_count = wrapped_message_lines.len();
-    let button_y = inner
-        .y
-        .saturating_add(message_line_count as u16)
-        .saturating_add(1)
-        .min(popup.y.saturating_add(popup.height).saturating_sub(2));
-    let mut lines = wrapped_message_lines;
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::styled(
-            CONFIRM_LABEL,
-            dialog_button_style(
-                focused_button == ConfirmationButton::Confirm,
-                primary_dialog_button_style(palette),
-                palette,
-            ),
+    let (confirm, gap, cancel) = if inner.width >= confirmation_button_row_width() {
+        (CONFIRM_LABEL, CONFIRM_BUTTON_GAP, CANCEL_LABEL)
+    } else {
+        ("Confirm", " ", "Cancel")
+    };
+    let button_width = (confirm.len() + gap.len() + cancel.len()) as u16;
+    let show_buttons = inner.height >= 2 && inner.width >= button_width;
+    let body = Rect {
+        height: inner.height - u16::from(show_buttons),
+        ..inner
+    };
+    let lines = message_lines(message, body.width as usize);
+    let max_scroll = lines.len().saturating_sub(usize::from(body.height));
+    let mut block = panel_block("Confirm", palette);
+    let scroll = if let Some(scroll) = message_scroll {
+        *scroll = (*scroll).min(max_scroll);
+        if max_scroll > 0 {
+            block = block.title_bottom(" ↑↓ scroll ");
+        }
+        *scroll
+    } else {
+        0
+    };
+    frame.render_widget(block, popup);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .alignment(Alignment::Center)
+            .scroll((scroll as u16, 0)),
+        body,
+    );
+    if !show_buttons {
+        return Vec::new();
+    }
+    let mut x = centered_paragraph_x(inner.x, inner.width, button_width);
+    let mut hits = Vec::new();
+    for (button, label, style) in [
+        (
+            ConfirmationButton::Confirm,
+            confirm,
+            primary_dialog_button_style(palette),
         ),
-        Span::raw(CONFIRM_BUTTON_GAP),
-        Span::styled(
-            CANCEL_LABEL,
-            dialog_button_style(
-                focused_button == ConfirmationButton::Cancel,
-                palette.muted_style(),
-                palette,
-            ),
-        ),
-    ]));
-    let paragraph = Paragraph::new(lines)
-        .alignment(Alignment::Center)
-        .block(panel_block("Confirm", palette));
-    frame.render_widget(paragraph, popup);
-    vec![
-        ConfirmationButtonHit {
-            button: ConfirmationButton::Confirm,
-            area: Rect {
-                x: button_x,
-                y: button_y,
-                width: CONFIRM_LABEL.len() as u16,
-                height: 1,
-            },
-        },
-        ConfirmationButtonHit {
-            button: ConfirmationButton::Cancel,
-            area: Rect {
-                x: button_x
-                    .saturating_add(CONFIRM_LABEL.len() as u16)
-                    .saturating_add(CONFIRM_BUTTON_GAP.len() as u16),
-                y: button_y,
-                width: CANCEL_LABEL.len() as u16,
-                height: 1,
-            },
-        },
-    ]
+        (ConfirmationButton::Cancel, cancel, palette.muted_style()),
+    ] {
+        let area = Rect::new(x, body.bottom(), label.len() as u16, 1);
+        let style = dialog_button_style(focused_button == button, style, palette);
+        frame.render_widget(Span::styled(label, style), area);
+        hits.push(ConfirmationButtonHit { button, area });
+        x = area.right().saturating_add(gap.len() as u16);
+    }
+    hits
 }
 
-pub(in crate::tui) struct ConfirmationRenderOptions {
+pub(in crate::tui) struct ConfirmationRenderOptions<'a> {
+    pub(in crate::tui) message_scroll: Option<&'a mut usize>,
     pub(in crate::tui) focused_button: ConfirmationButton,
     pub(in crate::tui) palette: ThemePalette,
     pub(in crate::tui) icon_mode: IconMode,

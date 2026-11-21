@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,8 +41,7 @@ impl ProviderRateLimitCheck {
 pub(crate) struct ProviderRateLimitDetails {
     pub(crate) provider: HarnessKind,
     pub(crate) explicit_reached: bool,
-    pub(crate) reset_credits_available: Option<u64>,
-    pub(crate) reset_credit_expiries_at_epoch_secs: Vec<i64>,
+    pub(crate) reset_credits: CodexResetCredits,
     pub(crate) windows: Vec<ProviderRateLimitWindow>,
 }
 
@@ -225,8 +225,7 @@ pub(crate) fn provider_rate_limit_error_details(
             return Some(ProviderRateLimitDetails {
                 provider,
                 explicit_reached: true,
-                reset_credits_available: None,
-                reset_credit_expiries_at_epoch_secs: Vec::new(),
+                reset_credits: Default::default(),
                 windows: Vec::new(),
             });
         }
@@ -241,8 +240,7 @@ pub(crate) fn provider_rate_limit_error_details(
         return Some(ProviderRateLimitDetails {
             provider,
             explicit_reached: true,
-            reset_credits_available: None,
-            reset_credit_expiries_at_epoch_secs: Vec::new(),
+            reset_credits: Default::default(),
             windows: Vec::new(),
         });
     }
@@ -285,8 +283,11 @@ pub(crate) fn parse_codex_rate_limit_payload(value: &Value) -> Result<ProviderRa
     let explicit_reached = source
         .get("rateLimitReachedType")
         .is_some_and(is_non_empty_json_value);
-    let (reset_credits_available, reset_credit_expiries_at_epoch_secs) =
-        codex_reset_credit_details(root, source);
+    let reset_credits = root
+        .get("rateLimitResetCredits")
+        .or_else(|| source.get("rateLimitResetCredits"))
+        .map(CodexResetCredits::from_payload)
+        .unwrap_or_default();
     let windows = parse_codex_limit_windows(source);
 
     if windows.is_empty() && !explicit_reached {
@@ -296,8 +297,7 @@ pub(crate) fn parse_codex_rate_limit_payload(value: &Value) -> Result<ProviderRa
     Ok(ProviderRateLimitDetails {
         provider: HarnessKind::Codex,
         explicit_reached,
-        reset_credits_available,
-        reset_credit_expiries_at_epoch_secs,
+        reset_credits,
         windows,
     })
 }
@@ -351,61 +351,185 @@ fn value_as_i64(value: &Value) -> Option<i64> {
         .or_else(|| value.as_u64().and_then(|value| i64::try_from(value).ok()))
 }
 
-fn codex_reset_credit_details(
-    root: &Value,
-    source: &Map<String, Value>,
-) -> (Option<u64>, Vec<i64>) {
-    let Some(payload) = codex_reset_credit_payload(root, source) else {
-        return (None, Vec::new());
-    };
-    let credits = payload.get("credits").and_then(Value::as_array);
-    let mut expiries = credits
-        .into_iter()
-        .flatten()
-        .filter(|credit| codex_reset_credit_is_available(credit))
-        .filter_map(codex_reset_credit_expires_at_epoch_secs)
-        .collect::<Vec<_>>();
-    expiries.sort_unstable();
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CodexResetCredits {
+    reported_available: Option<u64>,
+    credits: Option<Vec<CodexResetCredit>>,
+}
 
-    let available_count = payload.get("availableCount").and_then(Value::as_u64);
-    if let Some(available_count) = available_count {
-        expiries.truncate(usize::try_from(available_count).unwrap_or(usize::MAX));
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CodexResetCredit {
+    id: Option<String>,
+    status: Option<String>,
+    reset_type: Option<String>,
+    expiry: Option<CreditExpiry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CreditExpiry {
+    At(OffsetDateTime),
+    Never,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SelectedResetCredit {
+    pub(crate) id: String,
+    pub(crate) expiry: CreditExpiry,
+}
+
+impl CodexResetCredits {
+    pub(crate) fn from_payload(payload: &Value) -> Self {
+        let credits = payload
+            .get("credits")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| {
+                        let field = |key| row.get(key).and_then(Value::as_str).map(str::to_owned);
+                        let expiry = match row.get("expiresAt") {
+                            Some(Value::Null) => Some(CreditExpiry::Never),
+                            Some(value) => value_as_i64(value)
+                                .and_then(|ts| OffsetDateTime::from_unix_timestamp(ts).ok())
+                                .or_else(|| OffsetDateTime::parse(value.as_str()?, &Rfc3339).ok())
+                                .map(CreditExpiry::At),
+                            None => None,
+                        };
+                        CodexResetCredit {
+                            id: field("id"),
+                            status: field("status"),
+                            reset_type: field("resetType"),
+                            expiry,
+                        }
+                    })
+                    .collect()
+            });
+        Self {
+            reported_available: payload.get("availableCount").and_then(Value::as_u64),
+            credits,
+        }
     }
-    let available_count = available_count
-        .or_else(|| credits.map(|_| u64::try_from(expiries.len()).unwrap_or(u64::MAX)));
 
-    (available_count, expiries)
-}
+    fn displayable_credits(&self) -> impl Iterator<Item = &CodexResetCredit> {
+        self.credits.iter().flatten().filter(|row| {
+            row.status
+                .as_ref()
+                .is_none_or(|s| s.eq_ignore_ascii_case("available"))
+                && row.expiry.is_some()
+        })
+    }
 
-fn codex_reset_credit_payload<'a>(
-    root: &'a Value,
-    source: &'a Map<String, Value>,
-) -> Option<&'a Value> {
-    root.get("rateLimitResetCredits")
-        .or_else(|| source.get("rateLimitResetCredits"))
-}
+    pub(crate) fn available_count(&self) -> Option<u64> {
+        self.reported_available.or_else(|| {
+            self.credits
+                .as_ref()
+                .map(|_| self.displayable_credits().count() as u64)
+        })
+    }
 
-fn codex_reset_credit_is_available(credit: &Value) -> bool {
-    let Some(object) = credit.as_object() else {
-        return false;
-    };
-    match object.get("status") {
-        None => true,
-        Some(Value::String(status)) => status.eq_ignore_ascii_case("available"),
-        Some(_) => false,
+    pub(crate) fn expiries_at_epoch_secs(&self) -> Vec<i64> {
+        let mut expiries: Vec<_> = self
+            .displayable_credits()
+            .filter_map(|row| match row.expiry {
+                Some(CreditExpiry::At(at)) => Some(at.unix_timestamp()),
+                _ => None,
+            })
+            .collect();
+        expiries.sort_unstable();
+        if let Some(count) = self.reported_available {
+            expiries.truncate(usize::try_from(count).unwrap_or(usize::MAX));
+        }
+        expiries
+    }
+
+    fn earliest(&self, now: OffsetDateTime) -> Result<SelectedResetCredit, &'static str> {
+        const INCOMPLETE: &str = "Credit details are incomplete.";
+        const EMPTY: &str = "No reset credit available.";
+        let count = self.reported_available.ok_or(INCOMPLETE)?;
+        if count == 0 {
+            return Err(EMPTY);
+        }
+        // Check identity before excluding expired, unavailable, or other-product rows.
+        let mut by_id = BTreeMap::new();
+        for row in self.credits.as_ref().ok_or(INCOMPLETE)? {
+            let Some(id) = row.id.as_deref().filter(|id| !id.trim().is_empty()) else {
+                if row.is_unavailable() {
+                    continue;
+                }
+                return Err(INCOMPLETE);
+            };
+            if let Some(previous) = by_id.insert(id, row)
+                && previous != row
+            {
+                return Err(INCOMPLETE);
+            }
+        }
+        if by_id.values().filter(|row| row.is_available()).count() as u64 != count {
+            return Err(INCOMPLETE);
+        }
+
+        let mut candidates = Vec::new();
+        let mut unresolved = Vec::new();
+        for (id, row) in by_id {
+            if row.is_unavailable() || matches!(row.expiry, Some(CreditExpiry::At(at)) if at <= now)
+            {
+                continue;
+            }
+            match (row.reset_type.as_deref(), row.expiry) {
+                (Some("codexRateLimits"), Some(expiry)) if row.is_available() => {
+                    candidates.push((expiry, id));
+                }
+                (None | Some("" | "unknown" | "codexRateLimits"), expiry) => {
+                    unresolved.push((expiry, id));
+                }
+                _ => {}
+            }
+        }
+        let first = candidates.into_iter().min();
+        // A missing expiry could be earlier than any dated credit.
+        if let Some(uncertain) = unresolved.into_iter().min()
+            && first.is_none_or(|(expiry, id)| uncertain < (Some(expiry), id))
+        {
+            return Err(INCOMPLETE);
+        }
+        let (expiry, id) = first.ok_or(EMPTY)?;
+        Ok(SelectedResetCredit {
+            id: id.to_owned(),
+            expiry,
+        })
     }
 }
 
-fn codex_reset_credit_expires_at_epoch_secs(credit: &Value) -> Option<i64> {
-    let expires_at = credit.get("expiresAt")?;
-    value_as_i64(expires_at)
-        .or_else(|| expires_at.as_str().and_then(parse_codex_rfc3339_epoch_secs))
+impl CodexResetCredit {
+    fn is_available(&self) -> bool {
+        self.status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("available"))
+    }
+
+    fn is_unavailable(&self) -> bool {
+        matches!(
+            self.status.as_deref(),
+            Some("redeemed" | "redeeming" | "expired" | "unavailable")
+        )
+    }
 }
 
-fn parse_codex_rfc3339_epoch_secs(text: &str) -> Option<i64> {
-    OffsetDateTime::parse(text, &Rfc3339)
-        .ok()
-        .map(|time| time.unix_timestamp())
+impl ProviderRateLimitDetails {
+    pub(crate) fn banked_reset(
+        &self,
+        now: OffsetDateTime,
+    ) -> Result<(f64, SelectedResetCredit), &'static str> {
+        let weekly = self
+            .codex_weekly_window()
+            .ok_or("Weekly allowance is unknown.")?;
+        if weekly.used_percent < 95.0 {
+            return Err("Weekly allowance is above 5%.");
+        }
+        Ok((
+            (100.0 - weekly.used_percent).max(0.0),
+            self.reset_credits.earliest(now)?,
+        ))
+    }
 }
 
 fn is_non_empty_json_value(value: &Value) -> bool {
@@ -508,8 +632,8 @@ mod tests {
 
         assert_eq!(parsed.provider, HarnessKind::Codex);
         assert!(!parsed.explicit_reached);
-        assert_eq!(parsed.reset_credits_available, None);
-        assert!(parsed.reset_credit_expiries_at_epoch_secs.is_empty());
+        assert_eq!(parsed.reset_credits.available_count(), None);
+        assert!(parsed.reset_credits.expiries_at_epoch_secs().is_empty());
         assert_eq!(parsed.windows.len(), 2);
         assert_eq!(
             window(&parsed, CODEX_FIVE_HOUR_WINDOW_MINS).used_percent,
@@ -612,6 +736,125 @@ mod tests {
         ));
     }
 
+    fn available_credit(id: &str, expiry: Value) -> Value {
+        json!({"id": id, "status": "available", "resetType": "codexRateLimits", "expiresAt": expiry})
+    }
+
+    fn banked_reset_choice(
+        weekly: Option<f64>,
+        summary: Value,
+    ) -> Result<(f64, SelectedResetCredit), &'static str> {
+        let mut payload = codex_payload(100.0, weekly.unwrap_or_default());
+        if weekly.is_none() {
+            payload["result"]["rateLimitsByLimitId"]["codex"]["secondary"] = Value::Null;
+        }
+        payload["result"]["rateLimitResetCredits"] = summary;
+        parse_codex_rate_limit_payload(&payload)
+            .unwrap()
+            .banked_reset(OffsetDateTime::UNIX_EPOCH)
+    }
+
+    #[test]
+    fn banked_reset_requires_unrounded_weekly_eligibility() {
+        let summary = json!({"availableCount": 1, "credits": [available_credit("a", Value::Null)]});
+        assert_eq!(
+            banked_reset_choice(Some(95.0), summary.clone()).unwrap().0,
+            5.0
+        );
+        assert!(banked_reset_choice(Some(94.999), summary.clone()).is_err());
+        assert!(banked_reset_choice(Some(12.0), summary.clone()).is_err());
+        assert!(banked_reset_choice(None, summary).is_err());
+    }
+
+    #[test]
+    fn banked_reset_orders_only_available_unexpired_codex_credits() {
+        let mut redeemed = available_credit("redeemed", json!(1));
+        redeemed["status"] = json!("redeemed");
+        let mut other = available_credit("other", json!(1));
+        other["resetType"] = json!("anotherProduct");
+        let summary = json!({"availableCount": 7, "credits": [
+            available_credit("never", Value::Null), available_credit("expired", json!(0)),
+            available_credit("b",json!(2)), redeemed, available_credit("later",json!(9)),
+            available_credit("a",json!(2)), available_credit("last", Value::Null), other
+        ]});
+        assert_eq!(banked_reset_choice(Some(100.0), summary).unwrap().1.id, "a");
+        let summary = json!({"availableCount": 2, "credits": [
+            available_credit("b",Value::Null), available_credit("a",Value::Null)
+        ]});
+        let selected = banked_reset_choice(Some(100.0), summary).unwrap().1;
+        assert_eq!(
+            (selected.id.as_str(), selected.expiry),
+            ("a", CreditExpiry::Never)
+        );
+    }
+
+    #[test]
+    fn banked_reset_reconciles_distinct_ids_before_filtering() {
+        let full = available_credit("a", json!(10));
+        let choose = |count, other: Value| {
+            banked_reset_choice(
+                Some(95.0),
+                json!({"availableCount": count, "credits": [full, other]}),
+            )
+        };
+        assert!(choose(1, full.clone()).is_ok());
+        assert!(choose(2, full.clone()).is_err());
+        assert!(choose(2, available_credit("a", json!(0))).is_err());
+        for (key, value) in [("status", "redeemed"), ("resetType", "anotherProduct")] {
+            let mut conflicting = full.clone();
+            conflicting[key] = json!(value);
+            assert!(choose(1, conflicting).is_err());
+        }
+    }
+
+    #[test]
+    fn banked_reset_allows_unresolved_type_only_if_it_cannot_change_first_credit() {
+        let known = available_credit("b", json!(10));
+        for (id, expiry, eligible) in [
+            ("a", json!(0), true),
+            ("a", json!(9), false),
+            ("a", json!(10), false),
+            ("c", json!(10), true),
+            ("a", json!(11), true),
+            ("a", Value::Null, true),
+            ("a", json!("invalid"), false),
+        ] {
+            let mut other = available_credit(id, expiry);
+            other["resetType"] = json!("unknown");
+            let summary = json!({"availableCount": 2, "credits": [other, known]});
+            assert_eq!(
+                banked_reset_choice(Some(95.0), summary)
+                    .map(|(_, credit)| credit.id)
+                    .ok()
+                    .as_deref(),
+                eligible.then_some("b")
+            );
+        }
+    }
+
+    #[test]
+    fn banked_reset_fails_closed_for_partial_credit_details() {
+        let full = available_credit("a", Value::Null);
+        let mut partial = vec![
+            json!({"availableCount": 1}),
+            json!({"availableCount": 0, "credits": []}),
+            json!({"availableCount": 2, "credits": [full]}),
+            json!({"availableCount": 2, "credits": [full, full]}),
+            json!({"availableCount": 1, "credits": [available_credit("a", json!("bad date"))]}),
+        ];
+        for key in ["id", "status", "resetType", "expiresAt"] {
+            let mut missing = full.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            partial.push(json!({"availableCount": 2, "credits": [full, missing]}));
+        }
+        for summary in partial {
+            assert!(
+                banked_reset_choice(Some(95.0), summary.clone()).is_err(),
+                "{summary}"
+            );
+        }
+    }
+
     #[test]
     fn codex_parser_captures_reset_credits_available_count() {
         let mut payload = codex_payload(12.0, 34.0);
@@ -621,12 +864,12 @@ mod tests {
 
         let parsed = parse_codex_rate_limit_payload(&payload).unwrap();
 
-        assert_eq!(parsed.reset_credits_available, Some(2));
-        assert!(parsed.reset_credit_expiries_at_epoch_secs.is_empty());
+        assert_eq!(parsed.reset_credits.available_count(), Some(2));
+        assert!(parsed.reset_credits.expiries_at_epoch_secs().is_empty());
         assert!(matches!(
             codex_rate_limit_check_from_payload(&payload),
             ProviderRateLimitCheck::Available(details)
-                if details.reset_credits_available == Some(2)
+                if details.reset_credits.available_count() == Some(2)
         ));
     }
 
@@ -643,9 +886,9 @@ mod tests {
 
         let parsed = parse_codex_rate_limit_payload(&payload).unwrap();
 
-        assert_eq!(parsed.reset_credits_available, Some(2));
+        assert_eq!(parsed.reset_credits.available_count(), Some(2));
         assert_eq!(
-            parsed.reset_credit_expiries_at_epoch_secs,
+            parsed.reset_credits.expiries_at_epoch_secs(),
             [1_784_294_400, 1_784_380_800]
         );
     }
@@ -662,9 +905,9 @@ mod tests {
 
         let parsed = parse_codex_rate_limit_payload(&payload).unwrap();
 
-        assert_eq!(parsed.reset_credits_available, Some(2));
+        assert_eq!(parsed.reset_credits.available_count(), Some(2));
         assert_eq!(
-            parsed.reset_credit_expiries_at_epoch_secs,
+            parsed.reset_credits.expiries_at_epoch_secs(),
             [rfc3339_epoch("2026-07-17T12:00:00Z")]
         );
     }
@@ -695,7 +938,7 @@ mod tests {
         let parsed = parse_codex_rate_limit_payload(&payload).unwrap();
 
         assert_eq!(
-            parsed.reset_credit_expiries_at_epoch_secs,
+            parsed.reset_credits.expiries_at_epoch_secs(),
             [
                 rfc3339_epoch("2026-07-17T12:00:00Z"),
                 rfc3339_epoch("2026-07-17T12:00:00Z"),
@@ -729,7 +972,7 @@ mod tests {
         let parsed = parse_codex_rate_limit_payload(&payload).unwrap();
 
         assert_eq!(
-            parsed.reset_credit_expiries_at_epoch_secs,
+            parsed.reset_credits.expiries_at_epoch_secs(),
             [rfc3339_epoch("2026-07-20T12:00:00Z")]
         );
     }
@@ -756,8 +999,8 @@ mod tests {
 
         let parsed = parse_codex_rate_limit_payload(&payload).unwrap();
 
-        assert_eq!(parsed.reset_credits_available, Some(2));
-        assert!(parsed.reset_credit_expiries_at_epoch_secs.is_empty());
+        assert_eq!(parsed.reset_credits.available_count(), Some(2));
+        assert!(parsed.reset_credits.expiries_at_epoch_secs().is_empty());
     }
 
     #[test]
@@ -774,9 +1017,9 @@ mod tests {
 
         let parsed = parse_codex_rate_limit_payload(&payload).unwrap();
 
-        assert_eq!(parsed.reset_credits_available, Some(2));
+        assert_eq!(parsed.reset_credits.available_count(), Some(2));
         assert_eq!(
-            parsed.reset_credit_expiries_at_epoch_secs,
+            parsed.reset_credits.expiries_at_epoch_secs(),
             [
                 rfc3339_epoch("2026-07-17T12:00:00Z"),
                 rfc3339_epoch("2026-07-18T12:00:00Z"),
@@ -798,9 +1041,9 @@ mod tests {
 
         let parsed = parse_codex_rate_limit_payload(&payload).unwrap();
 
-        assert_eq!(parsed.reset_credits_available, Some(2));
+        assert_eq!(parsed.reset_credits.available_count(), Some(2));
         assert_eq!(
-            parsed.reset_credit_expiries_at_epoch_secs,
+            parsed.reset_credits.expiries_at_epoch_secs(),
             [
                 rfc3339_epoch("2026-07-17T12:00:00Z"),
                 rfc3339_epoch("2026-07-18T12:00:00Z"),
@@ -825,9 +1068,9 @@ mod tests {
 
         let parsed = parse_codex_rate_limit_payload(&payload).unwrap();
 
-        assert_eq!(parsed.reset_credits_available, Some(2));
+        assert_eq!(parsed.reset_credits.available_count(), Some(2));
         assert_eq!(
-            parsed.reset_credit_expiries_at_epoch_secs,
+            parsed.reset_credits.expiries_at_epoch_secs(),
             [
                 rfc3339_epoch("2026-07-17T12:00:00Z"),
                 rfc3339_epoch("2026-07-18T12:00:00Z")
@@ -845,8 +1088,11 @@ mod tests {
 
         let parsed = parse_codex_rate_limit_payload(&payload).unwrap();
 
-        assert_eq!(parsed.reset_credits_available, Some(1));
-        assert_eq!(parsed.reset_credit_expiries_at_epoch_secs, [1_784_294_400]);
+        assert_eq!(parsed.reset_credits.available_count(), Some(1));
+        assert_eq!(
+            parsed.reset_credits.expiries_at_epoch_secs(),
+            [1_784_294_400]
+        );
     }
 
     #[test]
@@ -873,8 +1119,8 @@ mod tests {
 
         assert!(details.explicit_reached);
         assert!(details.windows.is_empty());
-        assert_eq!(details.reset_credits_available, None);
-        assert!(details.reset_credit_expiries_at_epoch_secs.is_empty());
+        assert_eq!(details.reset_credits.available_count(), None);
+        assert!(details.reset_credits.expiries_at_epoch_secs().is_empty());
     }
 
     #[test]

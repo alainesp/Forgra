@@ -674,8 +674,9 @@ pub(in crate::tui) struct FooterFieldHit {
     pub(in crate::tui) area: Rect,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::tui) struct HarnessLimitsOverlay {
+    pub(in crate::tui) confirmation: Option<BankedResetConfirmation>,
     pub(in crate::tui) anchor: Rect,
     pub(in crate::tui) area: Option<Rect>,
     pub(in crate::tui) scroll: usize,
@@ -796,6 +797,7 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) prompt_hits: Vec<PromptHit>,
     pub(in crate::tui) dashboard_card_text_body_hits: Vec<DashboardCardTextBodyHit>,
     pub(in crate::tui) popover_hits: Vec<PopoverHit>,
+    pub(in crate::tui) banked_reset_hits: Vec<Rect>,
     pub(in crate::tui) footer_field_hits: Vec<FooterFieldHit>,
     pub(in crate::tui) branch_picker_area: Option<Rect>,
     pub(in crate::tui) branch_picker_row_hits: Vec<BranchPickerRowHit>,

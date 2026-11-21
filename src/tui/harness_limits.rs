@@ -1,8 +1,11 @@
 use super::*;
+use crate::codex_app_server::{CodexAppServerMethodRejected, CodexAppServerMethodTimeout};
+use crate::codex_process_pool::CodexProcessPool;
 use crate::project_environment::ProjectCommandEnvironment;
 use crate::rate_limits::{
-    CODEX_FIVE_HOUR_WINDOW_MINS, CODEX_WEEKLY_WINDOW_MINS, ProviderRateLimitDetails,
-    parse_codex_rate_limit_payload, read_codex_rate_limits,
+    CODEX_FIVE_HOUR_WINDOW_MINS, CODEX_LIMITS_TIMEOUT, CODEX_WEEKLY_WINDOW_MINS, CreditExpiry,
+    ProviderRateLimitDetails, SelectedResetCredit, parse_codex_rate_limit_payload,
+    read_codex_rate_limits,
 };
 
 pub(super) const HARNESS_LIMITS_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
@@ -74,11 +77,21 @@ fn codex_usage_windows(limits: &ProviderRateLimitDetails) -> Vec<CodexUsageWindo
 }
 
 pub(super) async fn refresh_harness_limits(base: Utf8PathBuf) -> HarnessLimitsRefresh {
+    refresh_harness_limits_with_snapshot(base, None).await
+}
+
+async fn refresh_harness_limits_with_snapshot(
+    base: Utf8PathBuf,
+    mut snapshot: Option<ProviderRateLimitDetails>,
+) -> HarnessLimitsRefresh {
     let (harnesses, mut warning) = configured_role_harnesses(&base);
     let mut entries = Vec::new();
     for harness in harnesses {
         let status = match harness.real_kind() {
-            HarnessKind::Codex => read_codex_limit_status(|| collect_codex_limits(&base)).await,
+            HarnessKind::Codex => match snapshot.take() {
+                Some(limits) => HarnessLimitStatus::CodexUsage(limits),
+                None => read_codex_limit_status(|| collect_codex_limits(&base)).await,
+            },
             HarnessKind::Claude | HarnessKind::Antigravity | HarnessKind::OpenCode => {
                 HarnessLimitStatus::Unavailable {
                     reason: "no rolling percentage API".to_owned(),
@@ -196,11 +209,8 @@ pub(super) fn harness_limits_detail_lines_at(
     if let Some(warning) = warning.filter(|warning| !warning.trim().is_empty()) {
         lines.push(format!("warning: {warning}"));
     }
-    if entries.is_empty() {
-        if pending {
-            lines.push("loading harness limits".to_owned());
-        }
-        return lines;
+    if entries.is_empty() && pending {
+        lines.push("loading harness limits".to_owned());
     }
     if !lines.is_empty() {
         lines.push(String::new());
@@ -210,6 +220,12 @@ pub(super) fn harness_limits_detail_lines_at(
             lines.push(String::new());
         }
         lines.extend(harness_limit_detail_lines_for_entry(entry, now_epoch_secs));
+    }
+    if !entries
+        .iter()
+        .any(|entry| entry.harness == HarnessKind::Codex)
+    {
+        lines.extend(["Reset Credits".to_owned(), BANKED_RESET_BUTTON.to_owned()]);
     }
     lines
 }
@@ -232,13 +248,6 @@ fn harness_limit_detail_lines_for_entry(
             if limits.is_reached() {
                 lines.push("  Rate Limit Reached".to_owned());
             }
-            if let Some(reset_credits_available) = limits.reset_credits_available {
-                lines.extend(reset_credit_detail_lines(
-                    reset_credits_available,
-                    &limits.reset_credit_expiries_at_epoch_secs,
-                    now_epoch_secs,
-                ));
-            }
         }
         HarnessLimitStatus::Unavailable { reason } => {
             lines.push(format!("  unavailable: {reason}"));
@@ -247,7 +256,165 @@ fn harness_limit_detail_lines_for_entry(
             lines.push(format!("  error: {message}"));
         }
     }
+    if entry.harness == HarnessKind::Codex {
+        lines.push("Reset Credits".to_owned());
+        if let HarnessLimitStatus::CodexUsage(limits) = &entry.status
+            && let Some(count) = limits.reset_credits.available_count()
+        {
+            lines.extend(reset_credit_detail_lines(
+                count,
+                &limits.reset_credits.expiries_at_epoch_secs(),
+                now_epoch_secs,
+            ));
+        }
+        lines.push(BANKED_RESET_BUTTON.to_owned());
+    }
     lines
+}
+
+pub(super) const BANKED_RESET_BUTTON: &str = "[ Use banked reset ]";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BankedResetConfirmation {
+    pub(super) credit: SelectedResetCredit,
+    pub(super) message: String,
+    pub(super) focus: ConfirmationButton,
+    pub(super) message_scroll: usize,
+    pub(super) hits: Vec<ConfirmationButtonHit>,
+}
+
+impl TuiApp {
+    pub(super) fn banked_reset_choice(&self) -> Result<(f64, SelectedResetCredit), &'static str> {
+        if self.harness_limits_pending {
+            return Err("Refreshing limits…");
+        }
+        if !self.owns_workspace() {
+            return Err("Another TUI owns this workspace.");
+        }
+        self.harness_limits
+            .iter()
+            .find_map(|entry| match &entry.status {
+                HarnessLimitStatus::CodexUsage(limits) => Some(limits),
+                _ => None,
+            })
+            .ok_or("Weekly allowance is unknown.")?
+            .banked_reset(OffsetDateTime::now_utc())
+    }
+
+    pub(super) fn confirm_banked_reset(&mut self) {
+        let Ok((remaining, credit)) = self.banked_reset_choice() else {
+            return;
+        };
+        let Some(overlay) = &mut self.harness_limits_overlay else {
+            return;
+        };
+        let expiry = match credit.expiry {
+            CreditExpiry::At(at) => format!(
+                "Expires {}",
+                at.format(&time::format_description::well_known::Rfc3339)
+                    .unwrap_or_else(|_| at.to_string())
+            ),
+            CreditExpiry::Never => "Credit does not expire".to_owned(),
+        };
+        overlay.confirmation = Some(BankedResetConfirmation {
+            credit,
+            message: format!("Use one banked reset?\nWeekly remaining: {remaining:.2}%\n{expiry}"),
+            focus: ConfirmationButton::Cancel,
+            message_scroll: 0,
+            hits: Vec::new(),
+        });
+    }
+
+    pub(super) fn confirming_banked_reset(&self) -> bool {
+        self.harness_limits_overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.confirmation.is_some())
+    }
+
+    pub(super) fn finish_banked_reset_confirmation(
+        &mut self,
+        button: ConfirmationButton,
+        tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        let Some(confirmation) = self
+            .harness_limits_overlay
+            .as_mut()
+            .and_then(|overlay| overlay.confirmation.take())
+        else {
+            return;
+        };
+        if button == ConfirmationButton::Cancel
+            || !self.ensure_workspace_owner("use a banked reset")
+        {
+            return;
+        }
+        let generation = self.begin_harness_limits_refresh();
+        self.banked_reset_message = Some("Checking the selected reset credit…".to_owned());
+        let base = self.state_dir.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let (message, snapshot) = match recheck_and_consume(
+                &base,
+                &confirmation.credit,
+                CODEX_LIMITS_TIMEOUT,
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => (
+                    format!("Could not verify the reset credit: {error:#}"),
+                    None,
+                ),
+            };
+            let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::BankedResetOutcome(
+                message,
+            )));
+            let refresh = refresh_harness_limits_with_snapshot(base, snapshot).await;
+            let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::HarnessLimits(
+                generation, refresh,
+            )));
+        });
+    }
+}
+
+async fn recheck_and_consume(
+    base: &Utf8Path,
+    confirmed: &SelectedResetCredit,
+    timeout: Duration,
+) -> Result<(String, Option<ProviderRateLimitDetails>)> {
+    let mut client = CodexProcessPool::global().borrow(base).await?;
+    client.initialize().await?;
+    let snapshot = parse_codex_rate_limit_payload(&client.read_rate_limits(timeout).await?)?;
+    if !snapshot
+        .banked_reset(OffsetDateTime::now_utc())
+        .is_ok_and(|(_, credit)| credit == *confirmed)
+    {
+        return Ok((
+            "Limits or credit selection changed. Review the updated balance.".to_owned(),
+            Some(snapshot),
+        ));
+    }
+    let response = client
+        .consume_reset_credit(confirmed.id.clone(), Uuid::new_v4(), timeout)
+        .await;
+    let message = match response {
+        Ok(value) => match value.get("outcome").and_then(serde_json::Value::as_str) {
+            Some("reset") => "Reset applied.".to_owned(),
+            Some("nothingToReset") => "No rate-limit window was eligible for a reset.".to_owned(),
+            Some("noCredit") => "The provider reported no available reset credit.".to_owned(),
+            Some("alreadyRedeemed") => "This reset was already redeemed.".to_owned(),
+            Some(other) => format!("Provider returned an unknown reset outcome: {other}"),
+            None => "Reset outcome unknown: the provider response omitted the outcome.".to_owned(),
+        },
+        Err(error) if error.is::<CodexAppServerMethodTimeout>() => {
+            "Reset request timed out. The outcome is unknown.".to_owned()
+        }
+        Err(error) if error.is::<CodexAppServerMethodRejected>() => {
+            format!("Reset request rejected: {error:#}")
+        }
+        Err(error) => format!("Reset outcome is unknown: {error:#}"),
+    };
+    Ok((message, None))
 }
 
 fn push_codex_footer_segments(
@@ -314,10 +481,7 @@ fn reset_credit_detail_lines(
     expiries_at_epoch_secs: &[i64],
     now_epoch_secs: i64,
 ) -> Vec<String> {
-    let mut lines = vec![
-        "Reset Credits".to_owned(),
-        format!("  {reset_credits_available} available"),
-    ];
+    let mut lines = vec![format!("  {reset_credits_available} available")];
     lines.extend(expiries_at_epoch_secs.iter().map(|&expires_at_epoch_secs| {
         format!(
             "  expires {} ({})",
@@ -595,8 +759,7 @@ mod refresh_tests {
         ProviderRateLimitDetails {
             provider: HarnessKind::Codex,
             explicit_reached: false,
-            reset_credits_available: None,
-            reset_credit_expiries_at_epoch_secs: Vec::new(),
+            reset_credits: Default::default(),
             windows: vec![ProviderRateLimitWindow {
                 duration_mins: CODEX_FIVE_HOUR_WINDOW_MINS,
                 used_percent: 6.0,
@@ -657,8 +820,7 @@ mod refresh_tests {
             status: HarnessLimitStatus::CodexUsage(ProviderRateLimitDetails {
                 provider: HarnessKind::Codex,
                 explicit_reached: false,
-                reset_credits_available: None,
-                reset_credit_expiries_at_epoch_secs: Vec::new(),
+                reset_credits: Default::default(),
                 windows: vec![
                     ProviderRateLimitWindow {
                         duration_mins: CODEX_FIVE_HOUR_WINDOW_MINS,

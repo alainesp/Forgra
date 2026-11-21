@@ -24,7 +24,7 @@ pub(in crate::tui) fn section_header(text: &'static str) -> Line<'static> {
     ))
 }
 
-fn harness_limits_overlay_width(lines: &[String], terminal_width: u16) -> u16 {
+fn harness_limits_overlay_width(lines: &[Line<'_>], terminal_width: u16) -> u16 {
     if terminal_width == 0 {
         return 0;
     }
@@ -32,7 +32,7 @@ fn harness_limits_overlay_width(lines: &[String], terminal_width: u16) -> u16 {
     let min_width = 32.min(max_width);
     let content_width = lines
         .iter()
-        .map(|line| display_width(line))
+        .map(Line::width)
         .max()
         .unwrap_or(20)
         .min(usize::from(u16::MAX)) as u16;
@@ -202,6 +202,7 @@ impl TuiApp {
                     palette: self.palette,
                     icon_mode: self.icon_mode,
                     anchor: confirmation_anchor,
+                    message_scroll: None,
                 },
             );
             return;
@@ -1523,28 +1524,80 @@ impl TuiApp {
         if area.width == 0 || area.height == 0 {
             if let Some(overlay) = self.harness_limits_overlay.as_mut() {
                 overlay.area = None;
+                if let Some(confirmation) = &mut overlay.confirmation {
+                    confirmation.hits.clear();
+                }
             }
             return;
         }
-        let Some(mut overlay) = self.harness_limits_overlay else {
+        let Some(mut overlay) = self.harness_limits_overlay.take() else {
             return;
         };
-        let lines = harness_limits_detail_lines(
+        if let Some(confirmation) = &mut overlay.confirmation {
+            confirmation.hits = render_confirmation(
+                frame,
+                area,
+                &confirmation.message,
+                ConfirmationRenderOptions {
+                    focused_button: confirmation.focus,
+                    message_scroll: Some(&mut confirmation.message_scroll),
+                    palette: self.palette,
+                    icon_mode: self.icon_mode,
+                    anchor: None,
+                },
+            );
+            self.harness_limits_overlay = Some(overlay);
+            return;
+        }
+        let detail = harness_limits_detail_lines(
             &self.harness_limits,
             self.harness_limits_pending,
             self.harness_limits_last_refresh
                 .map(|last_refresh| last_refresh.elapsed()),
             self.harness_limits_warning.as_deref(),
         );
-        let width = harness_limits_overlay_width(&lines, area.width);
-        let content_width = width.saturating_sub(2).max(1);
-        let rendered_lines = lines
+        let button_index = detail.iter().position(|line| line == BANKED_RESET_BUTTON);
+        let mut lines: Vec<_> = detail
             .iter()
             .map(|line| self.harness_limits_overlay_line(line))
-            .collect::<Vec<_>>();
-        let wrapped_text =
-            crate::tui::shared::soft_wrap_text(&Text::from(rendered_lines), content_width);
-        let visual_row_count = wrapped_text.lines.len().max(1);
+            .collect();
+        let choice = self.banked_reset_choice();
+        let button_style = if choice.is_ok() {
+            self.palette.selection_style()
+        } else {
+            self.palette.muted_style()
+        };
+        if let Some(index) = button_index {
+            let hint = choice.as_ref().err().copied().unwrap_or("Enter");
+            lines[index] = Line::from(vec![
+                Span::raw("  "),
+                Span::styled(BANKED_RESET_BUTTON, button_style),
+                Span::raw(format!("  {hint}")),
+            ]);
+            if let Some(message) = &self.banked_reset_message {
+                lines.insert(index + 1, Line::from(format!("  {message}")));
+            }
+        }
+        let width = harness_limits_overlay_width(&lines, area.width);
+        let content_width = width.saturating_sub(2).max(1);
+        let mut wrapped_lines = Vec::new();
+        let mut button_cells = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            for row in soft_wrap_line(line, content_width) {
+                if Some(index) == button_index && choice.is_ok() {
+                    let mut x = 0;
+                    for span in &row.spans {
+                        let width = span.width() as u16;
+                        if span.style == button_style {
+                            button_cells.push((wrapped_lines.len(), x, width));
+                        }
+                        x += width;
+                    }
+                }
+                wrapped_lines.push(row);
+            }
+        }
+        let visual_row_count = wrapped_lines.len().max(1);
         let height = harness_limits_overlay_height(visual_row_count, area.height);
         let popup = anchored_rect(overlay.anchor, width, height, area);
         overlay.area = Some(popup);
@@ -1563,8 +1616,19 @@ impl TuiApp {
                 self.palette.muted_style(),
             ));
         }
-        let visible_lines = wrapped_text
-            .lines
+        for (row, x, width) in button_cells {
+            if (overlay.scroll..overlay.scroll + usize::from(popup.height.saturating_sub(2)))
+                .contains(&row)
+            {
+                self.layout.banked_reset_hits.push(Rect::new(
+                    popup.x + 1 + x,
+                    popup.y + 1 + (row - overlay.scroll) as u16,
+                    width,
+                    1,
+                ));
+            }
+        }
+        let visible_lines = wrapped_lines
             .iter()
             .skip(overlay.scroll)
             .take(overlay.viewport_rows)

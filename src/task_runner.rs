@@ -13368,8 +13368,7 @@ mod tests {
         ProviderRateLimitCheck::Reached(ProviderRateLimitDetails {
             provider,
             explicit_reached: true,
-            reset_credits_available: None,
-            reset_credit_expiries_at_epoch_secs: Vec::new(),
+            reset_credits: Default::default(),
             windows: vec![ProviderRateLimitWindow {
                 duration_mins: CODEX_FIVE_HOUR_WINDOW_MINS,
                 used_percent: 100.0,

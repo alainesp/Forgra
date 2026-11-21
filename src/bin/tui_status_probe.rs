@@ -1137,7 +1137,7 @@ fn run_bracketed_paste_tui_scenario(ctx: &ProbeContext, state: &mut Report) -> R
     let line_two = format!("second pasted line {}", Uuid::new_v4());
     let paste = format!("\x1b[200~{line_one}\n{line_two}\x1b[201~");
 
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
@@ -1145,7 +1145,7 @@ fn run_bracketed_paste_tui_scenario(ctx: &ProbeContext, state: &mut Report) -> R
         "startup dashboard",
         &["Dashboard", "Ask Forgra"],
         true,
-        Duration::from_millis(1200),
+        ctx.timeout.min(Duration::from_secs(20)),
     )?;
     send_and_capture(
         ctx,
@@ -1241,7 +1241,7 @@ fn run_automatic_workflow_scenario(ctx: &ProbeContext, state: &mut Report) -> Re
         return Ok(());
     };
 
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
@@ -1249,7 +1249,7 @@ fn run_automatic_workflow_scenario(ctx: &ProbeContext, state: &mut Report) -> Re
         "workflow startup",
         &["Dashboard"],
         true,
-        Duration::from_millis(900),
+        ctx.timeout.min(Duration::from_secs(20)),
     )?;
     let keys = format!("{prompt}\r");
     send_slow_and_capture(
@@ -2436,7 +2436,7 @@ fn run_codex_powershell_command_scenario(ctx: &ProbeContext, state: &mut Report)
         state.scenarios.push(scenario.finish());
         return Ok(());
     };
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
@@ -2444,7 +2444,7 @@ fn run_codex_powershell_command_scenario(ctx: &ProbeContext, state: &mut Report)
         "Codex PowerShell startup",
         &["Dashboard"],
         true,
-        Duration::from_millis(900),
+        ctx.timeout.min(Duration::from_secs(20)),
     )?;
 
     focus_composer(&session)?;

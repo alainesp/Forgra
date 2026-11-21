@@ -653,8 +653,9 @@ mod tests {
 
         assert!(command_version(&hanging, &[test_binary.to_str().unwrap()]).is_none());
         let elapsed = started.elapsed();
+        let timeout = DOCTOR_PROBE_TIMEOUT;
         assert!(
-            elapsed < DOCTOR_PROBE_TIMEOUT + Duration::from_secs(2),
+            (timeout..timeout + Duration::from_secs(2)).contains(&elapsed),
             "probe took {elapsed:?}"
         );
         let lock = fs::File::open(temp.path().join("descendant.lock"))

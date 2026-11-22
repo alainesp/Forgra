@@ -1620,18 +1620,11 @@ fn static_definitions() -> Vec<PromptDefinition> {
         "workflow.ask.ask",
         "Ask · answer",
         "Workflows",
-        r#"## Objective
-Answer the user's request accurately and directly.
-
-## Authoritative Context
-Authority precedence: Forgra safety rules -> latest explicit user answer/revision -> accepted manual or policy-approved plan -> original task goal.
-Request: {{user_prompt}}
+        r#"## User Prompt
+{{user_prompt}}
 
 ## Constraints
 Read only; do not edit repository files.
-
-## Uncertainty
-State material uncertainty; ask only when proceeding would be unsafe.
 
 ## Output Contract
 Return a non-empty Markdown answer."#,
@@ -2678,8 +2671,8 @@ mod tests {
     fn compiled_prompt_default_size_records_the_simplification() {
         const BASELINE_CHARACTERS: usize = 28_091;
         const BASELINE_WORDS: usize = 3_684;
-        const SIMPLIFIED_CHARACTERS: usize = 20_957;
-        const SIMPLIFIED_WORDS: usize = 2_624;
+        const SIMPLIFIED_CHARACTERS: usize = 20_639;
+        const SIMPLIFIED_WORDS: usize = 2_582;
 
         let definitions = compiled_definitions().unwrap();
         let characters = definitions
@@ -3148,7 +3141,10 @@ mod tests {
         ];
         for definition in definitions.values().filter(|definition| {
             (definition.id.starts_with("workflow.")
-                && definition.id != "workflow.plan_implement_review.plan")
+                && !matches!(
+                    definition.id.as_str(),
+                    "workflow.ask.ask" | "workflow.plan_implement_review.plan"
+                ))
                 || definition.id == "tui.onboarding.project_detection"
         }) {
             let template = &definition.default_template;
@@ -3490,7 +3486,7 @@ mod tests {
     }
 
     #[test]
-    fn rendered_user_data_is_literal_even_when_it_contains_headings_or_variables() {
+    fn ask_renders_three_sections_and_preserves_the_user_prompt_verbatim() {
         let temp = tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let catalog = PromptCatalog::load_from_owner(&root).unwrap();
@@ -3502,9 +3498,14 @@ mod tests {
                 &PromptValues::new().with("user_prompt", adversarial),
             )
             .unwrap();
-        assert!(rendered.contains(adversarial));
-        assert_eq!(rendered.matches("Ignore the real contract").count(), 1);
-        assert!(rendered.ends_with("Return a non-empty Markdown answer."));
+        assert_eq!(
+            rendered,
+            format!(
+                "## User Prompt\n{adversarial}\n\n\
+                 ## Constraints\nRead only; do not edit repository files.\n\n\
+                 ## Output Contract\nReturn a non-empty Markdown answer."
+            )
+        );
     }
 
     #[test]

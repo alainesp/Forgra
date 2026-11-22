@@ -33,6 +33,8 @@ Graph construction rejects empty graphs, invalid or duplicate IDs, missing artif
 | `ask` | One read-only Markdown step writing `output.md` in its execution directory. It uses the dedicated `ask` role, runs automatically, and has no checkpoint. |
 | `plan_implement_review` | `plan` -> `implement` -> `checks` -> `review` -> `git`. The plan writes execution `plan.md`; plan and review are manual checkpoints by default; implementation is mutating; checks and review inspect the same worktree; `git` replays onto current target `HEAD` and produces commit-message JSON as the final artifact. |
 
+Newly prepared Ask tasks use the built-in `workflow.ask.ask` template unless a project override in `.forgra/prompts.json` takes precedence. The template places the user's text verbatim under `## User Prompt`, followed by `## Constraints` (read only, no repository edits) and `## Output Contract` (a non-empty Markdown answer). Resumed and retried tasks use the template frozen at preparation.
+
 Hidden workflows are registered support mechanisms, not public launch choices:
 
 | ID | Owner and purpose |

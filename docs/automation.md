@@ -100,6 +100,8 @@ Queue draining uses the same clean checks, rehearsal, conflict, scope, and publi
 
 Preparation is durable before execution: the operator creates a queued task, writes `.forgra/tasks/<task-id>/tui-launch.json`, attaches automation source metadata, then records the fire key and schedule advancement. If the process exits after task preparation, the next cycle scans automation-owned tasks for recoverable manifests in creation order.
 
+A workflow task with durable status `Blocked` waits for explicit recovery and releases its execution slot. Its rule still has unfinished work.
+
 Recovery:
 
 - deduplicates repeated `(rule_id, fire_key)` manifests;

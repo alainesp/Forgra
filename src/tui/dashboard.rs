@@ -1605,15 +1605,15 @@ impl TuiApp {
             .iter()
             .filter_map(|(task_key, active)| {
                 let recent = active.task_id.and_then(|task_id| indexes.recent(task_id));
-                if recent
-                    .and_then(|run| subtask_parent_task(run, indexes))
-                    .is_some()
-                {
+                if recent.is_some_and(|run| {
+                    subtask_parent_task(run, indexes).is_some()
+                        && !separate_blocked_subtask_card(run, indexes)
+                }) {
                     return None;
                 }
                 let queued_active_fallback =
                     active.phase == ActiveTaskPhase::Queued && recent.is_none();
-                let section = dashboard_active_card_section(active.phase);
+                let section = dashboard_active_card_section(active.phase, recent);
                 Some((
                     dashboard_active_task_sort_key(*task_key, recent),
                     DashboardCard {
@@ -1670,7 +1670,9 @@ impl TuiApp {
             .recent_tasks
             .iter()
             .filter(|run| !indexes.active_task_ids.contains(&run.metadata.id))
-            .filter(|run| run.metadata.parent_subtask.is_none())
+            .filter(|run| {
+                run.metadata.parent_subtask.is_none() || separate_blocked_subtask_card(run, indexes)
+            })
             .map(|run| DashboardRecentCardSnapshot::new(run, indexes))
             .filter(|snapshot| feed.visible(self, snapshot.basis, now))
             .collect::<Vec<_>>();
@@ -1772,7 +1774,31 @@ impl TuiApp {
     }
 
     fn dashboard_status_text_for_task(&self, run: &RecentTask) -> String {
-        let status = self.task_status_label_for_task(run).to_uppercase();
+        let mut status = self.task_status_label_for_task(run).to_uppercase();
+        if run.metadata.status == TaskStatus::Blocked
+            && let Some(reason) = run
+                .metadata
+                .worktree_recovery_error
+                .as_deref()
+                .or_else(|| {
+                    run.metadata
+                        .steps
+                        .iter()
+                        .filter(|s| {
+                            matches!(
+                                s.status,
+                                crate::artifacts::StepStatus::Blocked
+                                    | crate::artifacts::StepStatus::Failed
+                            )
+                        })
+                        .find_map(|s| s.error.as_deref())
+                })
+                .or(run.metadata.dependency_blocker.as_deref())
+                .and_then(|reason| reason.lines().next())
+        {
+            status.push_str("  ");
+            status.push_str(reason);
+        }
         if run.metadata.serial && !matches!(run.metadata.status, TaskStatus::Completed) {
             format!("SERIAL {status}")
         } else {
@@ -3327,13 +3353,26 @@ fn subtask_parent_task<'a>(
     indexes.recent(parent.parent_task_id)
 }
 
+// The group card presents one child. Concurrently blocked siblings still need
+// their own visible recovery actions.
+fn separate_blocked_subtask_card(run: &RecentTask, indexes: &DashboardTaskIndexes<'_>) -> bool {
+    run.metadata.status == TaskStatus::Blocked
+        && subtask_parent_task(run, indexes).is_none_or(|parent| {
+            DashboardRecentCardSnapshot::new(parent, indexes)
+                .display
+                .metadata
+                .id
+                != run.metadata.id
+        })
+}
+
 fn dashboard_card_section_for_basis(
     basis_run: &RecentTask,
     done: bool,
     indexes: &DashboardTaskIndexes<'_>,
 ) -> DashboardCardSection {
     if let Some((_, active)) = indexes.active_for_run(basis_run.metadata.id) {
-        return dashboard_active_card_section(active.phase);
+        return dashboard_active_card_section(active.phase, Some(basis_run));
     }
     dashboard_card_section(done, Some(basis_run.metadata.status), false)
 }
@@ -3757,7 +3796,13 @@ fn dashboard_card_section(
     }
 }
 
-fn dashboard_active_card_section(phase: ActiveTaskPhase) -> DashboardCardSection {
+fn dashboard_active_card_section(
+    phase: ActiveTaskPhase,
+    run: Option<&RecentTask>,
+) -> DashboardCardSection {
+    if run.is_some_and(|r| r.metadata.status == TaskStatus::Blocked) {
+        return DashboardCardSection::Queued;
+    }
     match phase {
         ActiveTaskPhase::Queued => DashboardCardSection::Queued,
         ActiveTaskPhase::Running => DashboardCardSection::Active,
@@ -3767,7 +3812,7 @@ fn dashboard_active_card_section(phase: ActiveTaskPhase) -> DashboardCardSection
 fn dashboard_task_queued(status: TaskStatus) -> bool {
     matches!(
         status,
-        TaskStatus::Queued | TaskStatus::WaitingForDependencies
+        TaskStatus::Queued | TaskStatus::WaitingForDependencies | TaskStatus::Blocked
     )
 }
 

@@ -44,9 +44,13 @@ Pooling is enabled by default:
 
 Pooled slots live under `.forgra/worktrees/pool/`. Slot metadata and a lease identify the owning task and step. Acquisition prefers the most recently released idle slot for cache locality, resets it to target `HEAD`, and cleans non-ignored untracked files. Ignored caches may survive reuse. Release clears ownership and the lease, marks the slot idle, and leaves it available; normal acquisition, release, task cleanup, and queue rehearsal never prune by count.
 
-Completed work releases a pooled slot after patch capture and clears task references to that reusable path. Failed, stopped, waiting, blocked, or interrupted work retains its lease for inspection and retry.
+Completed work releases a pooled slot after patch capture and clears task references to that reusable path. Failed, stopped, waiting, or interrupted work retains its lease for inspection and retry. A blocked workflow saves the captured HEAD, Git index (including conflict stages), and working files under its task directory. After the save, Forgra returns a pooled slot to idle or removes a dedicated worktree. A capture failure preserves the original checkout and records the error in task metadata.
 
-With reuse disabled, tasks use `.forgra/worktrees/<task_id>/run`. Per-task paths remain attached to task metadata and never participate in pooled-slot pruning.
+The recovery snapshot pins its detached HEAD in the repository and packs staged objects missing from that tree. The editable folder preserves working files and empty uninitialized submodule directories. If capture fails, repair the retained checkout and choose a recovery action. At a reopened checkpoint, choosing **Stop** again retries the save. Ordinary dashboard refreshes leave a recorded failure available for inspection.
+
+An interrupted restore keeps the snapshot. On discovery, the workspace checks the task and step that own the partial checkout before releasing it. If a pooled checkout fails its reset, it stays out of the idle inventory until a reset succeeds. If a cache obstructs a saved path or becomes visible under the restored ignore rules, Forgra retries in a fresh slot.
+
+With reuse disabled, tasks use `.forgra/worktrees/<task_id>/run`. If interrupted removal leaves a directory without its Git registration file, Forgra leaves those files in place and restores into a new `run-<uuid>` checkout under the same task ID. Task metadata records the current path.
 
 ## Explicit idle pruning
 
@@ -58,7 +62,7 @@ Only idle, unleased pooled slots are candidates. The prune operation rechecks ow
 
 Patches are always captured from the task worktree. Before diffing, Forgra lists non-ignored untracked paths and measures their aggregate UTF-8 size, including one separator byte per path. A fixed, non-configurable 24 KiB limit bounds that path set before Forgra marks it with intent-to-add so new files appear in the binary diff. Tracked changes are not subject to this guard. Empty diffs create neither file.
 
-An oversized set is rejected before any index mutation. The typed diagnostic reports the path count, measured bytes, 24 KiB limit, and first ten sorted repository-relative paths. The running step becomes technically blocked immediately without consuming an automatic retry; Forgra neither resets nor deletes the files and retains the task worktree and lease. After manually removing or ignoring generated files in that retained worktree, resume the task to retry capture. Strict read-only recovery normally removes partial read-only output through durable-patch restoration before capture; edits allowed by `allow_read_only_mutations = true` remain live and can therefore hit the same limit.
+An oversized set is rejected before any index mutation. The typed diagnostic reports the path count, measured bytes, 24 KiB limit, and first ten sorted repository-relative paths. The running step becomes technically blocked immediately without consuming an automatic retry; the diagnostic points to the editable recovery folder. Remove or ignore generated files there and resume the task to retry capture. Strict read-only recovery normally removes partial read-only output through durable-patch restoration before capture; edits allowed by `allow_read_only_mutations = true` remain live and can therefore hit the same limit.
 
 Each mutating execution stores its cumulative snapshot as `<sequence>-<label>/patch.patch`. The same paired write updates the stable root `.forgra/tasks/<task_id>/final.patch` selector used by delivery. Parent directories are created only by the first non-empty write; later mutating progress replaces root `final.patch` while preserving historical execution snapshots.
 
@@ -104,8 +108,9 @@ When TUI setting `git.remote_push_after_task_delivery` is enabled, the TUI worke
 | Outcome or action | Worktree and record behavior |
 | --- | --- |
 | Completed pooled task | Capture patches, release slot to idle, clear reusable path references. |
-| Failed, stopped, blocked, waiting, interrupted | Retain task record and leased worktree. |
+| Failed, stopped, waiting, interrupted | Retain task record and leased worktree. |
 | Successful/ordinary failed rehearsal | Release resolver when recovery evidence is no longer needed. |
+| Blocked workflow | Keep editable files at the path in `forgra task show <task_id>` under `worktree_recovery.folder`. On explicit recovery, restore the saved state when execution needs a checkout and apply the usual target refresh. |
 | Blocked or conflicted rehearsal | Retain resolver metadata and lease for retry/cancel cleanup. |
 | Normal task cleanup | Refuse running tasks and tasks with an active execution owner; remove only `.forgra/tasks/<task_id>/`; release safe pooled ownership but keep all worktree directories. |
 | Forced task cleanup | Remove the task record even when it has an active execution owner, but preserve its pooled owner and lease so a surviving worker cannot race with reuse. |

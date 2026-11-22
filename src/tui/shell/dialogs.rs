@@ -3549,7 +3549,7 @@ fn blocked_checkpoint_question(
         .step(step_id)
         .and_then(|step| step.error.as_deref())
         .unwrap_or("This task is blocked.");
-    match presentation {
+    let mut question = match presentation {
         UserQuestionPresentation::PlanApproval { .. } => {
             "Plan approval was stopped. Continue to accept the plan, retry it, or keep the task blocked."
                 .to_owned()
@@ -3570,7 +3570,11 @@ fn blocked_checkpoint_question(
                 .to_owned()
         }
         UserQuestionPresentation::Question => "This task is blocked.".to_owned(),
+    };
+    if let Some(error) = &run.metadata.worktree_recovery_error {
+        question.push_str(&format!("\nWorktree recovery failed: {error}"));
     }
+    question
 }
 
 fn checkpoint_artifact_path(run: &RecentTask, step_id: &str) -> Utf8PathBuf {
@@ -8435,7 +8439,14 @@ impl TuiApp {
             ApprovalButton::Block => {
                 let selection_target = approval_body_selection_target(question);
                 self.clear_dialog_body_selection_target(&selection_target);
-                dismiss_plan_approval(&self.state_dir, question.task_id, &question.step_id)?;
+                dismiss_checkpoint_for_dashboard(
+                    &self.state_dir,
+                    question.task_id,
+                    &question.step_id,
+                )?;
+                if let Some(key) = self.active_task_key_for_task_id(question.task_id) {
+                    self.detach_blocked_task(key, question.task_id);
+                }
                 self.dismissed_user_questions.remove(&key_id);
                 self.restored_blocked_questions.remove(&key_id);
                 self.release_protected_user_question(&key_id);
@@ -8443,7 +8454,8 @@ impl TuiApp {
                 self.user_question_state = None;
                 self.saved_user_question_drafts.remove(&key_id);
                 self.refresh_tasks();
-                self.status_message = Some(format!("task {} stopped", question.task_id));
+                self.try_start_queued_tasks(app_tx);
+                self.status_message = Some(format!("task {} blocked", question.task_id));
             }
         }
         Ok(())

@@ -34,7 +34,7 @@ Commands discover the nearest git or Forgra state root from the current director
 | `forgra task run <workflow_id>` | Prepares and immediately runs a task. **Run**, then possibly **Enqueue**. | Mutating completion captures root `final.patch` and enters delivery; the runner does not apply it to the target. |
 | `forgra task start <task_id>` | Starts an already prepared task. **Run.** | Restores the durable `TaskOptions` snapshot. |
 | `forgra task status <task_id>` | Shows compact task status. **Inspect.** | JSON returns task metadata. |
-| `forgra task show <task_id>` | Shows full task metadata. **Inspect.** | Output is JSON with or without the accepted `--json` flag. |
+| `forgra task show <task_id>` | Shows full task metadata. **Inspect.** | Output is JSON with or without the accepted `--json` flag. For a saved blocked worktree, `worktree_recovery.folder` points to the editable files. |
 | `forgra task resume <task_id>` | Resumes incomplete, waiting, stopped, or actionable blocked work. **Run.** | Restores runtime options. A still-waiting resume does not refresh the retained worktree until executable work is reachable. |
 | `forgra task answer <task_id> <step_id>` | Answers ask-user input or resolves a checkpoint/failure/conflict decision. **Local**, often followed by **Run**. | Accept resumes; reject/rework records feedback and resets the owning range; dismiss leaves the task blocked. Answers may be inline JSON, files, or the command-specific approval forms shown by help. |
 | `forgra task retry-step <task_id> <step_id>` | Resets a step and the dependent incomplete range, then resumes. **Run.** | Freezes the earlier execution directory, records a later execution, and restores persisted runtime overrides. |

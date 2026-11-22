@@ -179,16 +179,24 @@ async fn execute_tui_launch_manifest_with_adapters(
     control: TaskControl,
     adapters: HarnessAdapterMap,
 ) -> Result<TaskOutcome> {
+    let store = ArtifactStore::find_from(&base, task_id)?;
+    let lock = store.acquire_execution_lock()?;
+    let metadata = store.read_metadata()?;
+    if metadata.status == TaskStatus::Blocked {
+        return Ok(TaskOutcome::from_store(&store, &metadata));
+    }
+    let options = crate::task_options::restore_task_options(&metadata);
+    let runner = TaskRunner::new(built_in_registry()?, adapters);
     let result = match &manifest.operation {
         TuiLaunchOperation::Start { .. } => {
-            let registry = built_in_registry()?;
-            let runner = TaskRunner::new(registry, adapters.clone());
-            runner.start_prepared(&base, task_id, control).await
+            runner
+                .start_prepared_with_options_locked(&base, task_id, control, options, &lock)
+                .await
         }
         TuiLaunchOperation::Resume { .. } => {
-            let registry = built_in_registry()?;
-            let runner = TaskRunner::new(registry, adapters);
-            runner.resume_controlled(&base, task_id, control).await
+            runner
+                .resume_controlled_with_options_locked(&base, task_id, control, options, &lock)
+                .await
         }
     };
 

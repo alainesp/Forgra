@@ -892,24 +892,31 @@ mod windows_terminal_events {
                 return Ok(true);
             }
 
+            let start = Instant::now();
             let timeout = self.flush_deadline.map_or(timeout, |deadline| {
-                timeout.min(deadline.saturating_duration_since(Instant::now()))
+                timeout.min(deadline.saturating_duration_since(start))
             });
-            match unsafe { WaitForSingleObject(self.input, duration_to_wait_ms(timeout)) } {
-                WAIT_OBJECT_0 => Ok(true),
-                WAIT_TIMEOUT => {
-                    if self
-                        .flush_deadline
-                        .is_some_and(|deadline| Instant::now() >= deadline)
-                    {
-                        self.flush_deadline = None;
-                        self.pending.extend(self.converter.flush());
+            loop {
+                let remaining = timeout.saturating_sub(start.elapsed());
+                match unsafe { WaitForSingleObject(self.input, duration_to_wait_ms(remaining)) } {
+                    WAIT_OBJECT_0 => return Ok(true),
+                    // Windows can report a timeout before the monotonic deadline.
+                    WAIT_TIMEOUT if start.elapsed() < timeout => continue,
+                    WAIT_TIMEOUT => break,
+                    WAIT_FAILED => {
+                        return Err(io::Error::last_os_error()).context("poll console input");
                     }
-                    Ok(!self.pending.is_empty())
+                    other => bail!("unexpected console input wait status {other}"),
                 }
-                WAIT_FAILED => Err(io::Error::last_os_error()).context("poll console input"),
-                other => bail!("unexpected console input wait status {other}"),
             }
+            if self
+                .flush_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                self.flush_deadline = None;
+                self.pending.extend(self.converter.flush());
+            }
+            Ok(!self.pending.is_empty())
         }
 
         pub(super) fn read_available(&mut self) -> Result<Vec<Event>> {

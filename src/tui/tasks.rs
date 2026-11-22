@@ -522,6 +522,10 @@ impl TuiApp {
         if area.width == 0 || area.height == 0 {
             return;
         }
+        let (area, notice) = task_recovery_notice(area, run);
+        if let Some((text, notice_area)) = notice {
+            frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), notice_area);
+        }
         let selected = selected_output.min(entries.len().saturating_sub(1));
         let compact = task_output_split_layout(area).is_none();
         let show_list = !compact || output_focus == TaskOutputFocus::List;
@@ -2149,6 +2153,8 @@ impl TuiApp {
         if !self.ensure_workspace_owner("resume tasks") {
             bail!("passive TUI cannot resume tasks");
         }
+        let store = ArtifactStore::find_from(&self.state_dir, task_id)?;
+        let lock = store.acquire_execution_lock()?;
         let existing_active = self
             .active_tasks
             .iter()
@@ -2177,7 +2183,6 @@ impl TuiApp {
                 .as_ref()
                 .map(|input| input.user_prompt.clone())
         });
-        let store = ArtifactStore::find_from(&self.state_dir, task_id)?;
         let mut metadata = store.read_metadata()?;
         if recoverable_graphless_workflow_task(&metadata) {
             let workflow_id = metadata.workflow_id.clone();
@@ -2223,12 +2228,10 @@ impl TuiApp {
                 !should_open_output,
                 &manifest,
             )?;
+            drop(lock);
             self.try_start_queued_tasks(app_tx);
             self.status_message = Some(format!("queued resume {task_id}"));
             return Ok(());
-        }
-        if let Some(graph) = metadata.graph.clone() {
-            prepare_blocked_resume_rework(&store, &mut metadata, &graph)?;
         }
         let options = self.workflow_options_for_metadata(&metadata);
         let next_status = if metadata.depends_on.is_empty() {
@@ -2236,6 +2239,8 @@ impl TuiApp {
         } else {
             let evaluation = evaluate_task_dependencies(&self.state_dir, &metadata);
             if let Some(problem) = evaluation.problem_message() {
+                metadata.dependency_blocker = Some(problem.clone());
+                metadata.worktree_recovery_error = None;
                 store.set_task_status(&mut metadata, TaskStatus::Blocked)?;
                 self.status_message = Some(format!("task {task_id} blocked: {problem}"));
                 return Ok(());
@@ -2246,6 +2251,9 @@ impl TuiApp {
                 TaskStatus::WaitingForDependencies
             }
         };
+        if let Some(graph) = metadata.graph.clone() {
+            prepare_blocked_resume_rework(&store, &mut metadata, &graph)?;
+        }
         store.set_task_status(&mut metadata, next_status)?;
         let outcome = TaskOutcome::from_store(&store, &metadata);
         let manifest = if tui_launch_manifest_path(store.root()).exists() {
@@ -2267,6 +2275,7 @@ impl TuiApp {
             !should_open_output,
             &manifest,
         )?;
+        drop(lock);
         self.try_start_queued_tasks(app_tx);
         self.status_message = Some(format!("queued resume {task_id}"));
         Ok(())
@@ -2581,6 +2590,9 @@ impl TuiApp {
     }
 
     pub(super) fn task_status_label_for_task(&self, run: &RecentTask) -> &'static str {
+        if run.metadata.status == TaskStatus::Blocked {
+            return "blocked";
+        }
         if let Some(label) = task_delivery_delivered_status_label(run) {
             return label;
         }
@@ -2867,6 +2879,12 @@ impl TuiApp {
         let focus = self
             .task_output_focus_for_tab(tab_id)
             .unwrap_or(TaskOutputFocus::Content);
+        let id = match &tab.kind {
+            MainTabKind::Task(tab) => Some(tab.task_id),
+            MainTabKind::ActiveTask(tab) => tab.task_id,
+            _ => None,
+        };
+        let (content, _) = task_recovery_notice(content, id.and_then(|id| self.recent_task(id)));
         let area = match task_output_split_layout(content) {
             Some((_, content)) => content,
             None if focus == TaskOutputFocus::Content => content,
@@ -3265,6 +3283,30 @@ fn detail_tab_state(kind: &MainTabKind) -> Option<(Option<Uuid>, usize, DetailFo
         MainTabKind::ActiveTask(run) => Some((run.task_id, run.selected_step, run.detail_focus)),
         _ => None,
     }
+}
+
+fn task_recovery_notice(area: Rect, task: Option<&RecentTask>) -> (Rect, Option<(String, Rect)>) {
+    let Some(task) = task else {
+        return (area, None);
+    };
+    let mut lines = Vec::new();
+    if let Some(saved) = &task.metadata.worktree_recovery {
+        lines.push(format!("Recovery folder: {}", saved.folder));
+    }
+    if let Some(error) = &task.metadata.worktree_recovery_error {
+        lines.push(format!("Worktree recovery: {}", sanitize_plain_text(error)));
+    }
+    if lines.is_empty() {
+        return (area, None);
+    }
+    let height = lines
+        .iter()
+        .map(|line| display_width(line).div_ceil(usize::from(area.width.max(1))) + 1)
+        .sum::<usize>();
+    let height = height.min(usize::from(area.height.saturating_sub(3))) as u16;
+    let [notice, content] =
+        Layout::vertical([Constraint::Length(height), Constraint::Min(0)]).areas(area);
+    (content, Some((lines.join("\n"), notice)))
 }
 
 fn task_output_split_layout(area: Rect) -> Option<(Rect, Rect)> {

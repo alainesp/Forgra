@@ -96,6 +96,8 @@ Shared-family edits are stored under each production prompt ID, and stable IDs a
 
 Composer, resume, Backlog, `/for-each`, audit, tracker auto-start, and restored launches prepare durable task records before execution. The task directory receives `tui-launch.json`; queued work can survive TUI restart.
 
+Workflow tasks with durable status `Blocked` appear in **Queued**. The worker releases its scheduler slot on exit. Clearing a failed dependency or restarting the workspace leaves the task blocked until you choose Resume, Retry, or a checkpoint action. Task details show the editable recovery folder for a saved worktree.
+
 `tasks.max_active` caps concurrently running workflow launches and the default in-memory launch window. Extra prepared tasks remain durable `Queued` records and hydrate in creation-time FIFO order as window space opens. `WaitingForDependencies` and other ineligible work do not bypass an older eligible launch.
 
 Serial tasks are exclusive: a serial task starts only when no other task is active, and later tasks wait while it runs. `/for-each` items are non-serial by default; `--serial` makes the batch ordered/exclusive.

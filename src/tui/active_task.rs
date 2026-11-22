@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) struct ActiveTask {
     pub(super) phase: ActiveTaskPhase,
+    pub(super) worker_exited: bool,
     pub(super) cancellation_token: CancellationToken,
     pub(super) tab_id: Option<u64>,
     pub(super) task_id: Option<Uuid>,
@@ -310,6 +311,7 @@ impl ActiveTask {
     ) -> Self {
         Self {
             phase: ActiveTaskPhase::Queued,
+            worker_exited: false,
             cancellation_token: CancellationToken::new(),
             tab_id,
             task_id: Some(task_id),

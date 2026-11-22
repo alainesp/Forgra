@@ -264,6 +264,12 @@ pub(in crate::tui) fn selected_step_artifact_text_for(
         return "No step selected".to_owned();
     };
     let mut sections = Vec::new();
+    if let Some(recovery) = &run.metadata.worktree_recovery {
+        sections.push(format!("Recovery folder: {}", recovery.folder));
+    }
+    if let Some(error) = &run.metadata.worktree_recovery_error {
+        sections.push(format!("Worktree recovery: {error}"));
+    }
     sections.push(step_harness_invocation_summary_text(step));
     if let Some(worktree) = step_worktree_diagnostic_text_for(run, step) {
         sections.push(worktree);

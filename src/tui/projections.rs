@@ -280,7 +280,28 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
         audit_cache.pricing_period = period;
     }
     record_projection_load();
-    let tasks = load_recent_tasks_cached(base, &mut recent_cache)?;
+    let mut tasks = load_recent_tasks_cached(base, &mut recent_cache)?;
+    // Older dependency blocks did not persist a reason. Calculate it on the
+    // projection worker so drawing the card never needs to inspect a dependency.
+    for task in &mut tasks {
+        let metadata = &mut task.metadata;
+        if metadata.dependency_blocker.is_none()
+            && metadata.worktree_recovery_error.is_none()
+            && crate::task_runner::dependency_blocked_without_step_blockers(metadata)
+        {
+            let dependencies = evaluate_task_dependencies(base, metadata);
+            metadata.dependency_blocker =
+                Some(dependencies.problem_message().unwrap_or_else(|| {
+                    let ids = metadata
+                        .depends_on
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("Dependencies {ids}. Resume explicitly to continue.")
+                }));
+        }
+    }
     let interactive_sessions = load_interactive_sessions(base)?;
     let mut dashboard = BTreeMap::new();
     let mut seen = BTreeSet::new();
@@ -551,14 +572,16 @@ impl TuiApp {
             return false;
         };
         let base = self.state_dir.clone();
+        let owns_workspace = self.owns_workspace();
         let recent_cache = self.recent_task_cache.clone();
         let audit_cache = self.dashboard_audit_cache.clone();
         let output_requests = self.task_output_projection_requests();
         let tx = app_tx.clone();
         tokio::spawn(async move {
+            let snapshot_base = base.clone();
             let result = tokio::task::spawn_blocking(move || {
                 load_task_dashboard_snapshot(
-                    &base,
+                    &snapshot_base,
                     recent_cache,
                     audit_cache,
                     output_requests,
@@ -570,9 +593,33 @@ impl TuiApp {
             .await
             .map_err(|error| format!("{error:#}"))
             .and_then(|result| result);
+            let blocked = result
+                .iter()
+                .flat_map(|snapshot| &snapshot.tasks)
+                .filter(|task| {
+                    owns_workspace
+                        && crate::task_runner::blocked_worktree::needs_reconciliation(
+                            &task.metadata,
+                        )
+                })
+                .map(|task| task.metadata.id)
+                .collect::<Vec<_>>();
             let _ = tx.send(TuiMessage::Projection(
                 TuiProjectionMessage::TaskDashboard { generation, result },
             ));
+            if !blocked.is_empty() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    for id in blocked {
+                        let result = ArtifactStore::find_from(&base, id).and_then(|store| {
+                            crate::task_runner::blocked_worktree::reconcile(&store)
+                        });
+                        if let Err(error) = result {
+                            tracing::warn!("reconciling task {id} blocked worktree: {error:#}");
+                        }
+                    }
+                })
+                .await;
+            }
         });
         true
     }

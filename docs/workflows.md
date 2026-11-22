@@ -78,7 +78,7 @@ Structured schemas are normalized once when a structured step or direct contract
 6. Mutating steps are patch-captured. Read-only steps are compared before and after; a git-visible mutation is a policy failure unless the source step sets `allow_read_only_mutations = true`, which keeps the edits and records a delivery-visible warning. Disallowed changes are reverted to the pre-step baseline before the task stops.
 7. Completion writes final metadata. A non-empty mutating result writes a cumulative `patch.patch` in that execution and root `final.patch`, then produces a delivery queue item. The runner never applies that patch to the target checkout.
 
-Failures, stops, dependency waits, questions, and blocked conflict/checkpoint states retain the task record and leased worktree for inspection and recovery. Successful completed pooled worktrees are released only after artifacts and patches are durable.
+Failures, stops, and pending questions retain any leased worktree. A task blocked before execution acquires no worktree. A mid-run block saves an editable working copy under the task directory and releases the checkout. Resume, Retry, or a checkpoint decision can continue the workflow. Successful completed pooled worktrees are released only after artifacts and patches are durable.
 
 ## Dependencies and grouped work
 

@@ -33,7 +33,7 @@ impl fmt::Display for UntrackedPathCaptureBudgetExceeded {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "patch capture rejected {} non-ignored untracked paths totaling {} UTF-8 bytes; the limit is {} bytes; first {} sorted paths: {}. Remove or ignore generated files in the retained worktree, then resume the task",
+            "patch capture rejected {} non-ignored untracked paths totaling {} UTF-8 bytes; the limit is {} bytes; first {} sorted paths: {}",
             self.path_count,
             self.measured_bytes,
             self.limit_bytes,
@@ -266,7 +266,7 @@ fn mark_untracked_intent_to_add_with_index(
     checked_git_output_with_index(worktree, &args, index_path).map(|_| ())
 }
 
-fn git_index_path_at(worktree: &Utf8Path) -> Result<Utf8PathBuf> {
+pub(super) fn git_index_path_at(worktree: &Utf8Path) -> Result<Utf8PathBuf> {
     let path =
         Utf8PathBuf::from(run_git_at(worktree, ["rev-parse", "--git-path", "index"])?.trim());
     Ok(if path.is_absolute() {

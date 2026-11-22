@@ -60,7 +60,7 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 
 ## Repository-wide rules
 
-- Preserve resumability. Failed, stopped, blocked, waiting, and interrupted work keeps its metadata, logs, artifacts, histories, and retained worktree references.
+- Preserve resumability. Keep task metadata, logs, artifacts, and histories. Failed, stopped, waiting, and interrupted runs retain their worktrees. A blocked workflow saves its editable recovery files under the task directory before releasing its worktree.
 - Resume and retry use the task's stored graph, frozen prompt snapshot, and saved `TaskOptions`, including Codex service-tier overrides. New Ask graphs use the dedicated `ask` role. Older Ask graphs keep using their saved Plan selector for profile lookup only.
 - Preserve `TaskOptions` when handling checkpoints and harness questions, including dependencies, labels, tracker source, serial/subtask state, and TUI overrides.
 - Keep durable JSON, patch, and state writes atomic, flushed, and failure-reporting. Numbered histories are append-only.

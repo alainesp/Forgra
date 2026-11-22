@@ -72,6 +72,21 @@ impl TuiApp {
         if !self.ensure_workspace_owner("start queued tasks") {
             return;
         }
+        let blocked = self
+            .active_tasks
+            .iter()
+            .filter_map(|(&key, active)| {
+                let id = active.task_id?;
+                ((active.worker_exited || active.phase == ActiveTaskPhase::Queued)
+                    && self
+                        .recent_task(id)
+                        .is_some_and(|task| task.metadata.status == TaskStatus::Blocked))
+                .then_some((key, id))
+            })
+            .collect::<Vec<_>>();
+        for (key, id) in blocked {
+            self.detach_blocked_task(key, id);
+        }
         if let Err(error) = self.refresh_dependency_waiting_tasks() {
             self.error_message = Some(format!("{error:#}"));
             return;
@@ -322,7 +337,7 @@ impl TuiApp {
         }
     }
 
-    fn active_task_key_for_task_id(&self, task_id: Uuid) -> Option<TaskKey> {
+    pub(super) fn active_task_key_for_task_id(&self, task_id: Uuid) -> Option<TaskKey> {
         self.active_tasks
             .iter()
             .find_map(|(task_key, active)| (active.task_id == Some(task_id)).then_some(*task_key))
@@ -387,22 +402,19 @@ impl TuiApp {
                 continue;
             };
             let store = ArtifactStore::open(&run.base, run.task_id)?;
-            let mut metadata = run.metadata;
+            let Some(_lock) = store.try_acquire_execution_lock()? else {
+                continue;
+            };
+            let mut metadata = store.read_metadata()?;
             if metadata.status != TaskStatus::WaitingForDependencies {
                 changed |= metadata.status == TaskStatus::Queued;
                 continue;
             }
             let evaluation = evaluate_task_dependencies(&run.base, &metadata);
             if let Some(problem) = evaluation.problem_message() {
-                store
-                    .set_task_status(&mut metadata, TaskStatus::Blocked)
-                    .with_context(|| format!("blocking task {}: {problem}", metadata.id))?;
-                self.replace_active_task_tab(task_key, task_id);
-                if self.selected_task_card == Some(TaskCardSelection::Active(task_key)) {
-                    self.selected_task_card = Some(TaskCardSelection::Recent(task_id));
-                }
-                self.active_tasks.remove(&task_key);
-                self.clear_pending_launch_requests(task_id);
+                metadata.dependency_blocker = Some(problem);
+                store.set_task_status(&mut metadata, TaskStatus::Blocked)?;
+                self.detach_blocked_task(task_key, task_id);
                 self.refresh_tasks();
                 return Ok(true);
             }
@@ -875,6 +887,15 @@ impl TuiApp {
         self.refresh_tasks();
     }
 
+    pub(super) fn detach_blocked_task(&mut self, task_key: TaskKey, task_id: Uuid) {
+        self.replace_active_task_tab(task_key, task_id);
+        if self.selected_task_card == Some(TaskCardSelection::Active(task_key)) {
+            self.selected_task_card = Some(TaskCardSelection::Recent(task_id));
+        }
+        self.active_tasks.remove(&task_key);
+        self.clear_pending_launch_requests(task_id);
+    }
+
     fn refresh_dependency_waiting_tasks(&mut self) -> Result<()> {
         let mut runs = Vec::new();
         let mut seen_task_ids = Vec::new();
@@ -894,7 +915,7 @@ impl TuiApp {
                 continue;
             }
             seen_task_ids.push(run.task_id);
-            runs.push((Some(task_key), run.task_id, run.base, run.metadata));
+            runs.push((Some(task_key), run.task_id, run.base));
         }
         for task in &self.recent_tasks {
             if task.metadata.status != TaskStatus::WaitingForDependencies
@@ -904,19 +925,23 @@ impl TuiApp {
                 continue;
             }
             let base = task_base_from_task_dir(&task.task_dir, task.metadata.id)?;
-            runs.push((None, task.metadata.id, base, task.metadata.clone()));
+            runs.push((None, task.metadata.id, base));
         }
-        for (task_key, task_id, base, mut metadata) in runs {
+        for (task_key, task_id, base) in runs {
             let store = ArtifactStore::open(&base, task_id)?;
+            let Some(_lock) = store.try_acquire_execution_lock()? else {
+                continue;
+            };
+            let mut metadata = store.read_metadata()?;
+            if metadata.status != TaskStatus::WaitingForDependencies {
+                continue;
+            }
             let evaluation = evaluate_task_dependencies(&base, &metadata);
             if let Some(problem) = evaluation.problem_message() {
-                store
-                    .set_task_status(&mut metadata, TaskStatus::Blocked)
-                    .with_context(|| format!("blocking task {}: {problem}", metadata.id))?;
+                metadata.dependency_blocker = Some(problem);
+                store.set_task_status(&mut metadata, TaskStatus::Blocked)?;
                 if let Some(task_key) = task_key {
-                    self.replace_active_task_tab(task_key, task_id);
-                    self.active_tasks.remove(&task_key);
-                    self.clear_pending_launch_requests(task_id);
+                    self.detach_blocked_task(task_key, task_id);
                 }
                 changed = true;
             } else if evaluation.is_satisfied() {

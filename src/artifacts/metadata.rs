@@ -747,6 +747,20 @@ impl TaskDeliveryOptions {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockedWorktreeRecovery {
+    pub folder: Utf8PathBuf,
+    pub steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_release: Option<Utf8PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_step: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restore_in_progress: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskMetadata {
     pub title: String,
     pub prompt: String,
@@ -761,6 +775,15 @@ pub struct TaskMetadata {
     pub input: Option<WorkflowInput>,
     pub kind: TaskKind,
     pub status: TaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_recovery: Option<BlockedWorktreeRecovery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_recovery_error: Option<String>,
+    /// A legacy blocked step with no recorded path has already been checked for an orphan lease.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocked_worktree_checked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency_blocker: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -828,6 +851,10 @@ impl TaskMetadata {
             input,
             kind,
             status: TaskStatus::Backlog,
+            worktree_recovery: None,
+            worktree_recovery_error: None,
+            blocked_worktree_checked: false,
+            dependency_blocker: None,
             depends_on: Vec::new(),
             labels: Vec::new(),
             favorite: false,
@@ -867,6 +894,10 @@ impl TaskMetadata {
 
     pub fn set_status(&mut self, status: TaskStatus) {
         self.status = status;
+        if status != TaskStatus::Blocked {
+            self.blocked_worktree_checked = false;
+            self.dependency_blocker = None;
+        }
         self.touch();
     }
 

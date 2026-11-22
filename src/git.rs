@@ -1,5 +1,6 @@
 mod commands;
 mod patch;
+pub(crate) mod recovery;
 mod repo;
 mod status;
 mod task_cwd;

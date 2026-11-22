@@ -230,6 +230,7 @@ Read-only. Never ask follow-up questions. Separate facts from assumptions. Never
 ## Output Contract
 Return TriageClassificationResult V2."#;
 
+pub(crate) mod blocked_worktree;
 mod types;
 pub(crate) use self::types::SubtaskGroupExecutionMode;
 pub use self::types::{PreparedSubtaskGroup, SubtaskSpec, TaskControl, TaskEvent, TaskOutcome};
@@ -2061,30 +2062,36 @@ impl TaskRunner {
     ) -> Result<TaskOutcome> {
         let store = ArtifactStore::find_from(base, task_id)?;
         let execution_lock = store.acquire_execution_lock()?;
-        self.start_prepared_with_options_locked(base, task_id, control, run_options, execution_lock)
-            .await
+        self.start_prepared_with_options_locked(
+            base,
+            task_id,
+            control,
+            run_options,
+            &execution_lock,
+        )
+        .await
     }
 
-    async fn start_prepared_with_options_locked(
+    pub(crate) async fn start_prepared_with_options_locked(
         &self,
         base: &Utf8Path,
         task_id: Uuid,
         control: TaskControl,
         run_options: TaskOptions,
-        _execution_lock: TaskExecutionLock,
+        _execution_lock: &TaskExecutionLock,
     ) -> Result<TaskOutcome> {
         let (store, mut metadata, graph, repo) =
             self.load_existing_workflow(base, task_id, &control)?;
         persist_runtime_options_snapshot(&store, &mut metadata, &run_options)?;
+        if metadata.status == TaskStatus::Blocked {
+            return run_outcome_from_base(base, &metadata);
+        }
         if !matches!(
             metadata.status,
-            TaskStatus::Backlog
-                | TaskStatus::Queued
-                | TaskStatus::WaitingForDependencies
-                | TaskStatus::Blocked
+            TaskStatus::Backlog | TaskStatus::Queued | TaskStatus::WaitingForDependencies
         ) {
             bail!(
-                "task '{task_id}' is not backlog, queued, waiting for dependencies, or blocked by dependencies; current status is {:?}",
+                "task '{task_id}' is not backlog, queued, or waiting for dependencies; current status is {:?}",
                 metadata.status
             );
         }
@@ -2143,8 +2150,14 @@ impl TaskRunner {
         let execution_lock = store.acquire_execution_lock()?;
         let metadata = store.read_metadata()?;
         let run_options = restore_task_options(&metadata);
-        self.start_prepared_with_options_locked(base, task_id, control, run_options, execution_lock)
-            .await
+        self.start_prepared_with_options_locked(
+            base,
+            task_id,
+            control,
+            run_options,
+            &execution_lock,
+        )
+        .await
     }
 
     pub async fn resume(&self, base: &Utf8Path, task_id: Uuid) -> Result<TaskOutcome> {
@@ -2167,7 +2180,7 @@ impl TaskRunner {
             task_id,
             control,
             run_options,
-            execution_lock,
+            &execution_lock,
         )
         .await
     }
@@ -2186,29 +2199,32 @@ impl TaskRunner {
             task_id,
             control,
             run_options,
-            execution_lock,
+            &execution_lock,
         )
         .await
     }
 
-    async fn resume_controlled_with_options_locked(
+    pub(crate) async fn resume_controlled_with_options_locked(
         &self,
         base: &Utf8Path,
         task_id: Uuid,
         control: TaskControl,
         run_options: TaskOptions,
-        _execution_lock: TaskExecutionLock,
+        _execution_lock: &TaskExecutionLock,
     ) -> Result<TaskOutcome> {
         let (store, mut metadata, graph, repo) =
             self.load_existing_workflow(base, task_id, &control)?;
         persist_runtime_options_snapshot(&store, &mut metadata, &run_options)?;
         let settings = load_graph_execution_settings(&repo)?;
-        prepare_blocked_resume_rework(&store, &mut metadata, &graph)?;
         metadata =
             wait_for_run_dependencies(base, &store, metadata, TaskStatus::Queued, &control).await?;
-        if dependency_wait_returned_terminal(&metadata) {
+        if dependency_wait_returned_terminal(&metadata)
+            || (!metadata.depends_on.is_empty()
+                && !evaluate_task_dependencies(base, &metadata).is_satisfied())
+        {
             return run_outcome_from_base(base, &metadata);
         }
+        prepare_blocked_resume_rework(&store, &mut metadata, &graph)?;
         let recover_original_patch_step = git_conflict_recovery_step(&store, &metadata, &graph);
         if recover_original_patch_step.is_none() && blocked_step_without_user_action(&metadata) {
             if metadata.status == TaskStatus::Queued {
@@ -2276,6 +2292,14 @@ impl TaskRunner {
         let settings = load_graph_execution_settings(&repo)?;
         let run_options = restore_task_options(&metadata);
         persist_runtime_options_snapshot(&store, &mut metadata, &run_options)?;
+        if !metadata.depends_on.is_empty() {
+            metadata =
+                wait_for_run_dependencies(base, &store, metadata, TaskStatus::Queued, &control)
+                    .await?;
+            if !evaluate_task_dependencies(base, &metadata).is_satisfied() {
+                return run_outcome_from_base(base, &metadata);
+            }
+        }
         let recover_original_patch_step =
             explicit_git_retry_original_patch_step(&store, &metadata, &graph, step_id);
         let effective_retry_step = match prepare_task_check_rework(
@@ -2372,8 +2396,51 @@ impl TaskRunner {
     ) -> Pin<Box<dyn Future<Output = Result<TaskMetadata>> + Send + '_>> {
         Box::pin(async move {
             let order = graph.topological_order();
+            if metadata.worktree_recovery.is_some() || metadata.worktree_recovery_error.is_some() {
+                let next = order
+                    .iter()
+                    .find(|id| should_run_step(&metadata, id, options.retry_step.as_deref()));
+                if next.is_none() && metadata.parent_subtask.is_none() {
+                    if let Err(error) = blocked_worktree::finish_without_execution(
+                        &store,
+                        &mut metadata,
+                        &repo,
+                        &graph,
+                    ) {
+                        metadata = store.read_metadata()?;
+                        metadata.worktree_recovery_error = Some(format!("{error:#}"));
+                        store.set_task_status(&mut metadata, TaskStatus::Blocked)?;
+                    }
+                    return Ok(metadata);
+                }
+                if next
+                    .and_then(|id| metadata.step(id))
+                    .is_some_and(|step| step.status == StepStatus::WaitingForUser)
+                {
+                    store.set_task_status(&mut metadata, TaskStatus::WaitingForUser)?;
+                    return Ok(metadata);
+                }
+            }
+            let run_worktree =
+                match blocked_worktree::acquire(&store, &mut metadata, &repo, &options.worktrees) {
+                    Ok(path) => path,
+                    Err(error)
+                        if metadata.worktree_recovery.is_some()
+                            || metadata.worktree_recovery_error.is_some() =>
+                    {
+                        metadata.worktree_recovery_error = Some(format!("{error:#}"));
+                        store.set_task_status(&mut metadata, TaskStatus::Blocked)?;
+                        return Ok(metadata);
+                    }
+                    Err(error) => return Err(error),
+                };
+            if let Some(id) = order
+                .iter()
+                .find(|id| should_run_step(&metadata, id, options.retry_step.as_deref()))
+            {
+                metadata.step_mut(id)?.worktree = Some(run_worktree.clone());
+            }
             store.set_task_status(&mut metadata, TaskStatus::Running)?;
-            let run_worktree = run_worktree(&metadata, &repo, &options.worktrees)?;
             let process_cwd =
                 mirrored_task_process_cwd(&repo.root, &run_worktree, &metadata.target)?;
             let project_environment = resolve_project_environment(
@@ -2432,7 +2499,11 @@ impl TaskRunner {
                         }
                         step_meta.mark_blocked(message.clone());
                     })?;
-                    store.set_task_status(&mut metadata, TaskStatus::Blocked)?;
+                    blocked_worktree::block(
+                        &store,
+                        &mut metadata,
+                        options.codex_process_owner.as_deref(),
+                    )?;
                     return Ok(metadata);
                 }
 
@@ -2525,18 +2596,17 @@ impl TaskRunner {
                             .position(|step_id| step_id == &restart_step)
                             .ok_or_else(|| anyhow!("missing restart step '{restart_step}'"))?;
                     }
-                    StepDisposition::Blocked(message) => {
+                    StepDisposition::Blocked(message)
+                    | StepDisposition::BlockedImmediate(message) => {
                         metadata.update_step(&step.id, |step_meta| {
+                            step_meta.worktree = Some(run_worktree.clone());
                             step_meta.mark_blocked(message);
                         })?;
-                        store.set_task_status(&mut metadata, TaskStatus::Blocked)?;
-                        return Ok(metadata);
-                    }
-                    StepDisposition::BlockedImmediate(message) => {
-                        metadata.update_step(&step.id, |step_meta| {
-                            step_meta.mark_blocked(message);
-                        })?;
-                        store.set_task_status(&mut metadata, TaskStatus::Blocked)?;
+                        blocked_worktree::block(
+                            &store,
+                            &mut metadata,
+                            options.codex_process_owner.as_deref(),
+                        )?;
                         return Ok(metadata);
                     }
                     StepDisposition::Stopped => {
@@ -2545,7 +2615,6 @@ impl TaskRunner {
                 }
             }
 
-            drop(options.codex_process_owner.take());
             if let Err(error) = persist_subtask_cumulative_patch(&store, &metadata, &run_worktree) {
                 if !is_patch_capture_budget_error(&error) {
                     return Err(error);
@@ -2565,9 +2634,14 @@ impl TaskRunner {
                     }
                     step_meta.mark_blocked(message.clone());
                 })?;
-                store.set_task_status(&mut metadata, TaskStatus::Blocked)?;
+                blocked_worktree::block(
+                    &store,
+                    &mut metadata,
+                    options.codex_process_owner.as_deref(),
+                )?;
                 return Ok(metadata);
             }
+            drop(options.codex_process_owner.take());
             release_completed_run_worktree(&store, &mut metadata, &repo, &run_worktree)?;
             let completion_status = graph_completion_status(&graph, &store, &metadata);
             store.set_task_status(&mut metadata, completion_status)?;
@@ -6298,9 +6372,8 @@ fn set_initial_dependency_status(
     }
     let evaluation = evaluate_task_dependencies(base, metadata);
     if let Some(problem) = evaluation.problem_message() {
-        store
-            .set_task_status(metadata, TaskStatus::Blocked)
-            .with_context(|| format!("blocking task {}: {problem}", metadata.id))?;
+        metadata.dependency_blocker = Some(problem);
+        blocked_worktree::block(store, metadata, None)?;
     } else if !evaluation.is_satisfied() {
         store.set_task_status(metadata, TaskStatus::WaitingForDependencies)?;
     }
@@ -6321,9 +6394,8 @@ async fn wait_for_run_dependencies(
     loop {
         let evaluation = evaluate_task_dependencies(base, &metadata);
         if let Some(problem) = evaluation.problem_message() {
-            store
-                .set_task_status(&mut metadata, TaskStatus::Blocked)
-                .with_context(|| format!("blocking task {}: {problem}", metadata.id))?;
+            metadata.dependency_blocker = Some(problem);
+            blocked_worktree::block(store, &mut metadata, None)?;
             return Ok(metadata);
         }
         if evaluation.is_satisfied() {
@@ -6355,7 +6427,7 @@ async fn wait_for_run_dependencies(
     }
 }
 
-fn dependency_blocked_without_step_blockers(metadata: &TaskMetadata) -> bool {
+pub(crate) fn dependency_blocked_without_step_blockers(metadata: &TaskMetadata) -> bool {
     metadata.status == TaskStatus::Blocked
         && !metadata.depends_on.is_empty()
         && !metadata
@@ -6545,6 +6617,12 @@ pub(crate) fn actionable_blocked_task_recovery(
     }
     git_conflict_recovery_step(store, metadata, graph)
         .map(|step_id| ActionableBlockedTaskRecovery::GitConflictRecovery { step_id })
+        .or_else(|| {
+            metadata
+                .worktree_recovery_error
+                .as_ref()
+                .map(|_| ActionableBlockedTaskRecovery::PreExecution)
+        })
 }
 
 fn dependency_wait_returned_terminal(metadata: &TaskMetadata) -> bool {
@@ -8257,6 +8335,7 @@ fn queued_harness_answer_context(
 }
 
 pub fn accept_plan_approval(base: &Utf8Path, task_id: Uuid, step_id: &str) -> Result<TaskOutcome> {
+    let _lock = ArtifactStore::find_from(base, task_id)?.acquire_execution_lock()?;
     let (store, mut metadata, _graph, approval, _state) =
         load_waiting_approval_step(base, task_id, step_id)?;
     match approval {
@@ -8293,6 +8372,7 @@ pub fn override_blocking_review_approval(
     task_id: Uuid,
     step_id: &str,
 ) -> Result<TaskOutcome> {
+    let _lock = ArtifactStore::find_from(base, task_id)?.acquire_execution_lock()?;
     let (store, mut metadata, _graph, approval, _state) =
         load_waiting_approval_step(base, task_id, step_id)?;
     let WaitingCheckpointStep::Review { step, .. } = approval else {
@@ -8333,6 +8413,7 @@ pub fn reject_plan_approval(
 ) -> Result<TaskOutcome> {
     let feedback = feedback.trim();
 
+    let _lock = ArtifactStore::find_from(base, task_id)?.acquire_execution_lock()?;
     let (store, mut metadata, graph, approval, _state) =
         load_waiting_approval_step(base, task_id, step_id)?;
     match approval {
@@ -8403,12 +8484,34 @@ pub fn reject_plan_approval(
 }
 
 pub fn dismiss_plan_approval(base: &Utf8Path, task_id: Uuid, step_id: &str) -> Result<TaskOutcome> {
+    let _lock = ArtifactStore::find_from(base, task_id)?.acquire_execution_lock()?;
+    let (store, mut metadata) = mark_checkpoint_dismissed(base, task_id, step_id)?;
+    blocked_worktree::block(&store, &mut metadata, None)?;
+    Ok(TaskOutcome::from_store(&store, &metadata))
+}
+
+pub(crate) fn dismiss_checkpoint_for_dashboard(
+    base: &Utf8Path,
+    task_id: Uuid,
+    step_id: &str,
+) -> Result<()> {
+    let _lock = ArtifactStore::find_from(base, task_id)?.acquire_execution_lock()?;
+    let (store, mut metadata) = mark_checkpoint_dismissed(base, task_id, step_id)?;
+    // The dashboard reconciliation worker performs the potentially long capture.
+    metadata.worktree_recovery_error = None;
+    store.set_task_status(&mut metadata, TaskStatus::Blocked)
+}
+
+fn mark_checkpoint_dismissed(
+    base: &Utf8Path,
+    task_id: Uuid,
+    step_id: &str,
+) -> Result<(ArtifactStore, TaskMetadata)> {
     let (store, mut metadata, _graph, approval, state) =
         load_waiting_approval_step(base, task_id, step_id)?;
     if state == ApprovalStepState::Blocked {
         store.remove_question(step_id)?;
-        store.set_task_status(&mut metadata, TaskStatus::Blocked)?;
-        return Ok(TaskOutcome::from_store(&store, &metadata));
+        return Ok((store, metadata));
     }
     match approval {
         WaitingCheckpointStep::Plan { step } => {
@@ -8455,8 +8558,7 @@ pub fn dismiss_plan_approval(base: &Utf8Path, task_id: Uuid, step_id: &str) -> R
             store.remove_question(&step.id)?;
         }
     }
-    store.set_task_status(&mut metadata, TaskStatus::Blocked)?;
-    Ok(TaskOutcome::from_store(&store, &metadata))
+    Ok((store, metadata))
 }
 
 enum WaitingCheckpointStep {
@@ -8859,6 +8961,8 @@ fn cleanup_task_inner(base: &Utf8Path, task_id: Uuid, mode: CleanupTaskMode) -> 
         && let Ok(repo) = GitRepo::require(&metadata.target)
     {
         repo.release_pooled_worktrees_for_run(task_id)?;
+        // Also handles an exit after publishing restored metadata but before ref cleanup.
+        crate::git::recovery::release_head(&repo.root, task_id)?;
     }
     std::fs::remove_dir_all(store.root())?;
     Ok(true)
@@ -9061,14 +9165,43 @@ fn run_worktree(
     worktrees: &WorktreeConfig,
 ) -> Result<Utf8PathBuf> {
     if let Some(worktree) = single_retained_worktree(metadata) {
+        retained_worktree_owner(metadata, repo, &worktree)?;
         return Ok(worktree);
     }
 
+    if let Some(existing) = repo.restoring_worktree(metadata.id, TASK_WORKTREE_STEP_ID)? {
+        return Ok(existing);
+    }
     if worktrees.reuse {
         repo.acquire_pooled_worktree(metadata.id, TASK_WORKTREE_STEP_ID)
     } else {
         repo.create_worktree(metadata.id, TASK_WORKTREE_STEP_ID)
     }
+}
+
+fn retained_worktree_owner(
+    metadata: &TaskMetadata,
+    repo: &GitRepo,
+    path: &Utf8Path,
+) -> Result<String> {
+    let recovery_step = path.file_name().filter(|name| {
+        name.strip_prefix("run-")
+            .is_some_and(|id| Uuid::parse_str(id).is_ok())
+            && path == crate::artifacts::worktree_root(&repo.root, metadata.id, name)
+    });
+    let steps = metadata
+        .steps
+        .iter()
+        .filter(|step| step.worktree.as_deref() == Some(path));
+    for step in std::iter::once(TASK_WORKTREE_STEP_ID)
+        .chain(recovery_step)
+        .chain(steps.map(|s| s.id.as_str()))
+    {
+        if repo.owns_task_worktree(path, metadata.id, step)? {
+            return Ok(step.to_owned());
+        }
+    }
+    bail!("cannot verify ownership of retained worktree {path}")
 }
 
 fn single_retained_worktree(metadata: &TaskMetadata) -> Option<Utf8PathBuf> {
@@ -12220,6 +12353,463 @@ mod tests {
         store
     }
 
+    #[test]
+    fn blocked_worktree_reconciliation_and_restore_are_restartable() {
+        use crate::git::{run_git_at, run_git_status_at};
+        for reuse in [false, true] {
+            let (_temp, target) = temp_git_repo();
+            let repo = GitRepo::require(&target).unwrap();
+            fs::write(
+                target.join(".gitignore"),
+                "cache/\nproduct.bin\nstaged-delete\n",
+            )
+            .unwrap();
+            run_git_status_at(&target, ["add", ".gitignore"]).unwrap();
+            let submodule_head = GitRepo::head_sha_at(&target).unwrap();
+            for path in ["vendor", "removed-vendor"] {
+                run_git_status_at(
+                    &target,
+                    [
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        &format!("160000,{submodule_head},{path}"),
+                    ],
+                )
+                .unwrap();
+            }
+            run_git_status_at(
+                &target,
+                ["commit", "-m", "add gitlinks and ignore pooled cache"],
+            )
+            .unwrap();
+            let store = create_blocked_plan_checkpoint(&target);
+            let mut task = store.read_metadata().unwrap();
+            let config = WorktreeConfig { reuse };
+            let source = run_worktree(&task, &repo, &config).unwrap();
+            task.steps[0].worktree = Some(source.clone());
+            store
+                .write_runtime_metadata_preserving_user_fields(&mut task)
+                .unwrap();
+            fs::write(source.join("committed"), "remove me").unwrap();
+            run_git_status_at(&source, ["add", "committed"]).unwrap();
+            fs::write(
+                source.join("staged-delete"),
+                "tracked only on detached HEAD",
+            )
+            .unwrap();
+            run_git_status_at(&source, ["add", "-f", "staged-delete"]).unwrap();
+            run_git_status_at(&source, ["commit", "-m", "detached progress"]).unwrap();
+            let head = GitRepo::head_sha_at(&source).unwrap();
+            fs::remove_file(source.join("committed")).unwrap();
+            run_git_status_at(&source, ["rm", "staged-delete"]).unwrap();
+            fs::write(source.join("binary"), [0, 255, 12]).unwrap();
+            run_git_status_at(&source, ["add", "binary"]).unwrap();
+            fs::write(source.join("product.bin"), [99, 0, 1]).unwrap();
+            run_git_status_at(&source, ["add", "-f", "product.bin"]).unwrap();
+            fs::remove_file(source.join("product.bin")).unwrap();
+            assert!(source.join("vendor").is_dir());
+            fs::remove_dir(source.join("removed-vendor")).unwrap();
+            let stages = run_git_at(&source, ["ls-files", "--stage"]).unwrap();
+            fs::write(source.join("binary"), [0, 127, 13]).unwrap();
+            fs::write(source.join("untracked"), "recover").unwrap();
+
+            let running = store.acquire_execution_lock().unwrap();
+            blocked_worktree::reconcile(&store).unwrap();
+            assert!(store.read_metadata().unwrap().worktree_recovery.is_none());
+            drop(running);
+            blocked_worktree::reconcile(&store).unwrap();
+            task = store.read_metadata().unwrap();
+            assert_eq!(task.status, TaskStatus::Blocked);
+            assert!(
+                task.steps[0].worktree.is_none(),
+                "{:?}",
+                task.worktree_recovery_error
+            );
+            assert!(!store.final_patch_path().exists());
+            let pack = task
+                .worktree_recovery
+                .as_ref()
+                .unwrap()
+                .folder
+                .with_file_name("objects.pack");
+            assert_eq!(
+                u32::from_be_bytes(fs::read(pack).unwrap()[8..12].try_into().unwrap()),
+                2
+            );
+            assert_eq!(source.exists(), reuse);
+            assert_eq!(
+                run_git_at(
+                    &target,
+                    ["rev-parse", &format!("refs/forgra/recovery/{}", task.id)]
+                )
+                .unwrap()
+                .trim(),
+                head
+            );
+            if reuse {
+                let other = Uuid::new_v4();
+                let reused = repo.acquire_pooled_worktree(other, "run").unwrap();
+                assert_eq!(source, reused);
+                repo.release_pooled_worktree(&reused, other, "run").unwrap();
+                let new_owner = repo
+                    .acquire_resolver_worktree(
+                        task.id,
+                        "queue_resolver",
+                        &GitRepo::head_sha_at(&target).unwrap(),
+                    )
+                    .unwrap();
+                assert_eq!(source, new_owner);
+                fs::write(source.join("other-task"), "in progress").unwrap();
+                // Simulate interruption after the lease was released but before clearing the path.
+                task.steps[0].worktree = Some(source.clone());
+                task.worktree_recovery.as_mut().unwrap().pending_release = Some(source.clone());
+                store
+                    .write_runtime_metadata_preserving_user_fields(&mut task)
+                    .unwrap();
+                blocked_worktree::reconcile(&store).unwrap();
+                task = store.read_metadata().unwrap();
+                assert!(
+                    repo.owns_task_worktree(&source, task.id, "queue_resolver")
+                        .unwrap()
+                );
+            }
+            let folder = task.worktree_recovery.as_ref().unwrap().folder.clone();
+            fs::write(folder.join("untracked"), "repaired").unwrap();
+            // A prior restore acquired its destination, then exited during copying.
+            let partial = run_worktree(&task, &repo, &config).unwrap();
+            fs::write(partial.join("partial"), "incomplete").unwrap();
+            task.worktree_recovery.as_mut().unwrap().restore_in_progress = true;
+            store
+                .write_runtime_metadata_preserving_user_fields(&mut task)
+                .unwrap();
+            blocked_worktree::reconcile(&store).unwrap();
+            task = store.read_metadata().unwrap();
+            assert_eq!(task.status, TaskStatus::Blocked);
+            assert!(
+                task.worktree_recovery_error
+                    .as_deref()
+                    .is_some_and(|text| text.contains("interrupted"))
+            );
+            assert!(
+                !repo
+                    .owns_task_worktree(&partial, task.id, TASK_WORKTREE_STEP_ID)
+                    .unwrap()
+            );
+            assert!(folder.exists());
+            let partial = run_worktree(&task, &repo, &config).unwrap();
+            fs::create_dir_all(partial.join("cache")).unwrap();
+            fs::write(partial.join("cache/pooled"), "keep").unwrap();
+            fs::write(partial.join("product.bin"), "stale ignored file").unwrap();
+            fs::write(partial.join("staged-delete"), "unrelated slot bytes").unwrap();
+            fs::create_dir_all(partial.join("removed-vendor")).unwrap();
+            let restored = blocked_worktree::acquire(&store, &mut task, &repo, &config).unwrap();
+            assert_eq!(restored, partial);
+            assert_eq!(head, GitRepo::head_sha_at(&restored).unwrap());
+            assert_eq!(
+                stages,
+                run_git_at(&restored, ["ls-files", "--stage"]).unwrap()
+            );
+            assert_eq!(fs::read(restored.join("binary")).unwrap(), [0, 127, 13]);
+            assert_eq!(
+                fs::read_to_string(restored.join("untracked")).unwrap(),
+                "repaired"
+            );
+            assert!(!restored.join("committed").exists());
+            assert!(!restored.join("product.bin").exists());
+            assert!(!restored.join("staged-delete").exists());
+            assert!(restored.join("vendor").is_dir());
+            assert!(!restored.join("removed-vendor").exists());
+            assert_eq!(
+                run_git_at(
+                    &restored,
+                    [
+                        "status",
+                        "--porcelain",
+                        "--",
+                        "vendor",
+                        "removed-vendor",
+                        "product.bin"
+                    ]
+                )
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+                ["AD product.bin", " D removed-vendor"]
+            );
+            assert_eq!(
+                fs::read_to_string(restored.join("cache/pooled")).unwrap(),
+                "keep"
+            );
+            assert!(!restored.join("partial").exists());
+            assert!(!folder.exists());
+            if reuse {
+                assert_eq!(
+                    fs::read_to_string(source.join("other-task")).unwrap(),
+                    "in progress"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn blocked_worktree_restore_preserves_other_tasks_cache_and_uses_a_clean_slot() {
+        for replace_directory in [false, true] {
+            let (_temp, target) = temp_git_repo();
+            let repo = GitRepo::require(&target).unwrap();
+            advance_target(&target, ".gitignore", "cache/\n", "ignore cache").unwrap();
+            let store = create_blocked_plan_checkpoint(&target);
+            let mut task = store.read_metadata().unwrap();
+            let source = repo.acquire_pooled_worktree(task.id, "plan").unwrap();
+            task.steps[0].worktree = Some(source.clone());
+            let config = WorktreeConfig { reuse: true };
+            assert_eq!(run_worktree(&task, &repo, &config).unwrap(), source);
+            if replace_directory {
+                fs::write(source.join("cache"), "saved file").unwrap();
+            } else {
+                fs::remove_file(source.join(".gitignore")).unwrap();
+            }
+            blocked_worktree::block(&store, &mut task, None).unwrap();
+            assert!(task.worktree_recovery_error.is_none());
+            let other = Uuid::new_v4();
+            assert_eq!(repo.acquire_pooled_worktree(other, "run").unwrap(), source);
+            fs::create_dir(source.join("cache")).unwrap();
+            fs::write(source.join("cache/other-task"), "cache data").unwrap();
+            repo.release_pooled_worktree(&source, other, "run").unwrap();
+            let bad_lease = source.with_file_name("unrelated.lease");
+            fs::write(&bad_lease, "{").unwrap();
+
+            let restored = blocked_worktree::acquire(&store, &mut task, &repo, &config).unwrap();
+            assert_ne!(restored, source);
+            assert_eq!(fs::read_to_string(&bad_lease).unwrap(), "{");
+            assert_eq!(
+                fs::read_to_string(source.join("cache/other-task")).unwrap(),
+                "cache data"
+            );
+            assert!(!restored.join("cache/other-task").exists());
+            if replace_directory {
+                assert_eq!(
+                    fs::read_to_string(restored.join("cache")).unwrap(),
+                    "saved file"
+                );
+            } else {
+                assert!(!restored.join(".gitignore").exists());
+                assert!(
+                    crate::git::run_git_at(
+                        &restored,
+                        ["ls-files", "--others", "--exclude-standard"]
+                    )
+                    .unwrap()
+                    .is_empty()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_worktree_first_step_preparation_failure_releases_even_without_legacy_path() {
+        for reuse in [false, true] {
+            let (_temp, target) = temp_git_repo();
+            let repo = GitRepo::require(&target).unwrap();
+            fs::create_dir_all(config_path(&target).parent().unwrap()).unwrap();
+            crate::artifacts::write_json(
+                config_path(&target),
+                &json!({"worktrees": {"reuse": reuse}}),
+            )
+            .unwrap();
+            let runner = fake_builtin_runner(Arc::new(FakeHarnessAdapter::new()));
+            let prepared = runner
+                .prepare_start_with_options(
+                    "ask",
+                    workflow_input(&target, "ask"),
+                    1,
+                    TaskOptions::default(),
+                )
+                .unwrap();
+            let store = ArtifactStore::open(&target, prepared.task_id).unwrap();
+            let mut task = store.read_metadata().unwrap();
+            task.input
+                .as_mut()
+                .unwrap()
+                .image_attachments
+                .push(HarnessImageAttachment {
+                    name: "missing.png".into(),
+                    path: "attachments/missing.png".into(),
+                    mime_type: "image/png".into(),
+                    width: 1,
+                    height: 1,
+                    size_bytes: 1,
+                });
+            store
+                .write_runtime_metadata_preserving_user_fields(&mut task)
+                .unwrap();
+            assert_eq!(
+                runner.resume(&target, task.id).await.unwrap().status,
+                TaskStatus::WaitingForUser
+            );
+            task = store.read_metadata().unwrap();
+            let source = task.steps[0].worktree.take().unwrap();
+            assert!(repo.owns_task_worktree(&source, task.id, "run").unwrap());
+            fs::write(source.join("progress"), "first step").unwrap();
+            // Reproduce a legacy first-step record that omitted the checkout.
+            store
+                .write_runtime_metadata_preserving_user_fields(&mut task)
+                .unwrap();
+            dismiss_plan_approval(&target, task.id, "ask").unwrap();
+            task = store.read_metadata().unwrap();
+            assert_eq!(task.status, TaskStatus::Blocked);
+            assert!(!repo.owns_task_worktree(&source, task.id, "run").unwrap());
+            assert_eq!(
+                fs::read_to_string(task.worktree_recovery.unwrap().folder.join("progress"))
+                    .unwrap(),
+                "first step"
+            );
+        }
+    }
+
+    #[test]
+    fn blocked_worktree_partial_dedicated_removal_uses_a_new_registration() {
+        let (_temp, target) = temp_git_repo();
+        let repo = GitRepo::require(&target).unwrap();
+        let store = create_blocked_plan_checkpoint(&target);
+        let mut task = store.read_metadata().unwrap();
+        let config = WorktreeConfig { reuse: false };
+        let source = run_worktree(&task, &repo, &config).unwrap();
+        fs::write(source.join("saved"), "recover me").unwrap();
+        task.steps[0].worktree = Some(source.clone());
+        crate::git::run_git_status_at(&target, ["worktree", "lock", source.as_str()]).unwrap();
+        blocked_worktree::block(&store, &mut task, None).unwrap();
+        assert!(
+            task.worktree_recovery
+                .as_ref()
+                .unwrap()
+                .pending_release
+                .is_some()
+        );
+        crate::git::run_git_status_at(&target, ["worktree", "unlock", source.as_str()]).unwrap();
+        fs::remove_file(source.join(".git")).unwrap();
+        fs::write(source.join("saved"), "ambiguous remnant").unwrap();
+        let restored = blocked_worktree::acquire(&store, &mut task, &repo, &config).unwrap();
+        assert_ne!(restored, source);
+        assert_eq!(
+            fs::read_to_string(source.join("saved")).unwrap(),
+            "ambiguous remnant"
+        );
+        assert_eq!(
+            fs::read_to_string(restored.join("saved")).unwrap(),
+            "recover me"
+        );
+        assert_eq!(run_worktree(&task, &repo, &config).unwrap(), restored);
+        blocked_worktree::block(&store, &mut task, None).unwrap();
+        assert!(!restored.exists());
+        assert!(source.exists());
+    }
+
+    #[tokio::test]
+    async fn blocked_worktree_failed_final_release_preserves_checkpoint_decision() {
+        let (_temp, target) = temp_git_repo();
+        let repo = GitRepo::require(&target).unwrap();
+        let store = create_blocked_plan_checkpoint(&target);
+        let mut task = store.read_metadata().unwrap();
+        capture_prompt_snapshot(&mut task).unwrap();
+        let source = repo.create_worktree(task.id, "run").unwrap();
+        task.steps[0].worktree = Some(source.clone());
+        crate::git::run_git_status_at(&target, ["worktree", "lock", source.as_str()]).unwrap();
+        blocked_worktree::block(&store, &mut task, None).unwrap();
+        accept_plan_approval(&target, task.id, "plan").unwrap();
+        let runner = fake_builtin_runner(Arc::new(FakeHarnessAdapter::new()));
+        assert_eq!(
+            runner.resume(&target, task.id).await.unwrap().status,
+            TaskStatus::Blocked
+        );
+        task = store.read_metadata().unwrap();
+        assert!(
+            task.worktree_recovery_error
+                .as_deref()
+                .unwrap()
+                .contains("locked")
+        );
+        assert!(task.worktree_recovery.as_ref().unwrap().folder.is_dir());
+        assert_eq!(task.steps[0].status, StepStatus::Completed);
+        crate::git::run_git_status_at(&target, ["worktree", "unlock", source.as_str()]).unwrap();
+        assert_eq!(
+            runner.resume(&target, task.id).await.unwrap().status,
+            TaskStatus::Completed
+        );
+        assert!(!source.exists());
+        assert!(store.read_metadata().unwrap().worktree_recovery.is_none());
+    }
+
+    #[test]
+    fn blocked_worktree_failed_restore_retains_snapshot_and_skips_broken_slot() {
+        let (_temp, target) = temp_git_repo();
+        let repo = GitRepo::require(&target).unwrap();
+        let store = create_blocked_plan_checkpoint(&target);
+        let mut task = store.read_metadata().unwrap();
+        let config = WorktreeConfig { reuse: true };
+        let path = run_worktree(&task, &repo, &config).unwrap();
+        task.steps[0].worktree = Some(path.clone());
+        blocked_worktree::block(&store, &mut task, None).unwrap();
+        let folder = task.worktree_recovery.as_ref().unwrap().folder.clone();
+        let partial = run_worktree(&task, &repo, &config).unwrap();
+        assert_eq!(partial, path);
+        let index_lock =
+            crate::git::run_git_at(&path, ["rev-parse", "--git-path", "index.lock"]).unwrap();
+        fs::write(path.join(index_lock.trim()), "held").unwrap();
+        let error = blocked_worktree::acquire(&store, &mut task, &repo, &config).unwrap_err();
+        assert!(format!("{error:#}").contains("index.lock"));
+        assert!(folder.is_dir());
+        let inventory = repo.worktree_inventory(false).unwrap();
+        let slot = inventory
+            .pooled_slots
+            .iter()
+            .find(|s| s.path == path)
+            .unwrap();
+        assert_eq!(slot.status, crate::git::WorktreeSlotStatus::Retained);
+        assert!(!slot.has_lease);
+        let other = repo.acquire_pooled_worktree(Uuid::new_v4(), "run").unwrap();
+        assert_ne!(other, path);
+        let restored = blocked_worktree::acquire(&store, &mut task, &repo, &config).unwrap();
+        assert_ne!(restored, path);
+        assert_ne!(restored, other);
+    }
+
+    #[test]
+    fn blocked_worktree_capture_failure_retains_lease_and_reports_error() {
+        let (_temp, target) = temp_git_repo();
+        let repo = GitRepo::require(&target).unwrap();
+        let store = create_blocked_plan_checkpoint(&target);
+        let mut task = store.read_metadata().unwrap();
+        let source = repo
+            .acquire_pooled_worktree(task.id, TASK_WORKTREE_STEP_ID)
+            .unwrap();
+        task.steps[0].worktree = Some(source.clone());
+        // An embedded repository needs its own recovery; preserve it intact.
+        fs::create_dir(source.join("nested")).unwrap();
+        crate::test_support::init_git_repo(&source.join("nested"));
+        crate::git::run_git_status_at(
+            &source.join("nested"),
+            ["commit", "--allow-empty", "-m", "nested"],
+        )
+        .unwrap();
+        blocked_worktree::block(&store, &mut task, None).unwrap();
+        assert!(task.worktree_recovery.is_none());
+        assert!(task.worktree_recovery_error.is_some());
+        assert_eq!(task.steps[0].worktree.as_ref(), Some(&source));
+        assert!(
+            repo.owns_task_worktree(&source, task.id, TASK_WORKTREE_STEP_ID)
+                .unwrap()
+        );
+        assert!(source.join("nested/.git").exists());
+        assert!(!blocked_worktree::needs_reconciliation(&task));
+        fs::rename(source.join("nested"), target.join("repaired-nested")).unwrap();
+        blocked_worktree::reconcile(&store).unwrap();
+        assert!(store.read_metadata().unwrap().worktree_recovery.is_none());
+        // An explicit checkpoint action after repair retries capture.
+        dismiss_plan_approval(&target, task.id, "plan").unwrap();
+        assert!(store.read_metadata().unwrap().worktree_recovery.is_some());
+    }
+
     fn create_blocked_review_checkpoint(target: &Utf8Path) -> ArtifactStore {
         let implement =
             mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, Vec::new())
@@ -12962,6 +13552,35 @@ mod tests {
         assert_eq!(outcome.status, TaskStatus::Blocked);
         assert_eq!(metadata.step("review").unwrap().status, StepStatus::Blocked);
         assert_eq!(metadata.step("review").unwrap().error, before);
+    }
+
+    #[test]
+    fn blocked_checkpoint_with_pending_release_keeps_its_decision() {
+        let (_temp, target) = temp_git_repo();
+        let store = create_blocked_plan_checkpoint(&target);
+        let repo = GitRepo::require(&target).unwrap();
+        let mut task = store.read_metadata().unwrap();
+        let config = WorktreeConfig { reuse: true };
+        let source = run_worktree(&task, &repo, &config).unwrap();
+        task.steps[0].worktree = Some(source.clone());
+        blocked_worktree::block(&store, &mut task, None).unwrap();
+        assert_eq!(run_worktree(&task, &repo, &config).unwrap(), source);
+        task.steps[0].worktree = Some(source.clone());
+        task.worktree_recovery.as_mut().unwrap().pending_release = Some(source);
+        task.worktree_recovery_error = Some("release interrupted".into());
+        store
+            .write_runtime_metadata_preserving_user_fields(&mut task)
+            .unwrap();
+        assert!(matches!(
+            actionable_blocked_task_recovery(&store, &task),
+            Some(ActionableBlockedTaskRecovery::Checkpoint { .. })
+        ));
+        accept_plan_approval(&target, task.id, "plan").unwrap();
+        task = store.read_metadata().unwrap();
+        let graph = task.graph.clone().unwrap();
+        blocked_worktree::finish_without_execution(&store, &mut task, &repo, &graph).unwrap();
+        assert!(task.worktree_recovery.is_none());
+        assert_eq!(repo.worktree_inventory(false).unwrap().counts.idle, 1);
     }
 
     #[test]
@@ -13873,7 +14492,11 @@ mod tests {
             .unwrap();
         let store = ArtifactStore::open(&target, prepared.task_id).unwrap();
         let mut metadata = store.read_metadata().unwrap();
-        mark_step_running(&store, &mut metadata, &step, &target, None).unwrap();
+        let worktree = GitRepo::require(&target)
+            .unwrap()
+            .create_worktree(metadata.id, TASK_WORKTREE_STEP_ID)
+            .unwrap();
+        mark_step_running(&store, &mut metadata, &step, &worktree, None).unwrap();
         metadata.set_status(TaskStatus::Stopped);
         store.replace_metadata(&metadata).unwrap();
 
@@ -19768,9 +20391,13 @@ exit 1
                 .as_deref()
                 .is_some_and(|error| error.contains("conflicts remain"))
         );
-        let worktree = review.worktree.as_ref().expect("retained worktree");
+        assert!(review.worktree.is_none());
+        let saved = metadata.worktree_recovery.as_ref().unwrap();
+        let repo = GitRepo::require(&target).unwrap();
+        let restored = repo.create_worktree(Uuid::new_v4(), "verify").unwrap();
+        crate::git::recovery::restore(&restored, saved.folder.parent().unwrap()).unwrap();
         assert_eq!(
-            GitRepo::conflicted_paths_at(worktree).unwrap(),
+            GitRepo::conflicted_paths_at(&restored).unwrap(),
             vec!["README.md".to_owned()]
         );
     }
@@ -26164,8 +26791,9 @@ exit 1
                 .unwrap()
                 .is_empty()
         );
-        let worktree = step.worktree.as_ref().expect("retained worktree");
-        assert!(worktree.exists());
+        assert!(step.worktree.is_none());
+        let worktree = &metadata.worktree_recovery.as_ref().unwrap().folder;
+        assert!(error.contains(worktree.as_str()));
         assert!(matches!(
             actionable_blocked_task_recovery(&store, &metadata),
             Some(ActionableBlockedTaskRecovery::PatchCaptureCleanup { step_id })
@@ -27079,7 +27707,7 @@ exit 1
     }
 
     #[tokio::test]
-    async fn blocking_review_retains_implementation_worktree() {
+    async fn blocking_review_saves_and_releases_implementation_worktree() {
         let (_temp, target) = temp_git_repo();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
@@ -27135,11 +27763,9 @@ exit 1
             .unwrap()
             .read_metadata()
             .unwrap();
-        let worktree = metadata
-            .step("implement")
-            .and_then(|step| step.worktree.as_ref())
-            .expect("blocked run retained worktree");
-        assert!(worktree.exists());
+        assert!(metadata.step("implement").unwrap().worktree.is_none());
+        let folder = metadata.worktree_recovery.unwrap().folder;
+        assert!(folder.join("README.md").is_file());
     }
 
     #[tokio::test]
@@ -28259,6 +28885,23 @@ exit 1
             .unwrap();
         assert_eq!(metadata.status, TaskStatus::Blocked);
         assert_eq!(metadata.depends_on, vec![dependency_id]);
+        assert!(
+            metadata
+                .dependency_blocker
+                .unwrap()
+                .contains(&dependency_id.to_string())
+        );
+        assert!(metadata.worktree_recovery.is_none());
+        assert!(!target.join(".forgra/worktrees").exists());
+        assert_eq!(
+            runner
+                .resume(&target, outcome.task_id)
+                .await
+                .unwrap()
+                .status,
+            TaskStatus::Blocked
+        );
+        assert!(!target.join(".forgra/worktrees").exists());
     }
 
     #[tokio::test]

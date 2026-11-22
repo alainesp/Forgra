@@ -10497,7 +10497,7 @@ fn conflict_resolution_dialog_continue_resumes_and_block_blocks() {
     assert!(!block_store.question_path("git").exists());
     assert_eq!(
         app.status_message.as_deref(),
-        Some(format!("task {} stopped", block_run.metadata.id).as_str())
+        Some(format!("task {} blocked", block_run.metadata.id).as_str())
     );
 }
 
@@ -10627,7 +10627,7 @@ fn failure_checkpoint_dialog_continue_retry_with_feedback_and_block_dispatch() {
     );
     assert_eq!(
         app.status_message.as_deref(),
-        Some(format!("task {} stopped", block_run.metadata.id).as_str())
+        Some(format!("task {} blocked", block_run.metadata.id).as_str())
     );
 }
 
@@ -10755,7 +10755,7 @@ fn approval_dialog_stop_shortcut_is_immediate_and_uses_s_only() {
         assert!(store.question_path("plan").exists(), "key {key}");
         assert_ne!(
             app.status_message.as_deref(),
-            Some(format!("task {} stopped", metadata.id).as_str()),
+            Some(format!("task {} blocked", metadata.id).as_str()),
             "key {key}"
         );
     }
@@ -10784,7 +10784,7 @@ fn approval_dialog_stop_shortcut_is_immediate_and_uses_s_only() {
         assert!(!store.question_path("plan").exists(), "key {key}");
         assert_eq!(
             app.status_message.as_deref(),
-            Some(format!("task {} stopped", metadata.id).as_str()),
+            Some(format!("task {} blocked", metadata.id).as_str()),
             "key {key}"
         );
     }
@@ -14185,10 +14185,9 @@ fn step_failure_dialog_only_comes_from_current_session_failed_finish() {
 
 #[test]
 fn non_failed_run_finish_with_stale_step_error_does_not_show_step_failure_dialog() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
-
     for status in [TaskStatus::Blocked, TaskStatus::Stopped] {
+        let (_temp, root) = temp_root();
+        let mut app = test_app(root.clone());
         let (task_id, task_dir) = write_step_error_task(
             &root,
             "stale step error",
@@ -14203,7 +14202,11 @@ fn non_failed_run_finish_with_stale_step_error_does_not_show_step_failure_dialog
 
         assert!(app.pending_step_failure_dialog().is_none());
         assert!(!text.contains("Step failed"), "{text}");
-        assert!(!text.contains("stale review failure"), "{text}");
+        assert_eq!(
+            text.contains("stale review failure"),
+            status == TaskStatus::Blocked,
+            "{text}"
+        );
     }
 }
 
@@ -25194,6 +25197,156 @@ fn scheduler_dependency_waiting_tasks_do_not_consume_slots_or_block_later_tasks(
     assert_eq!(
         app.active_tasks[&waiting_key].phase,
         super::scheduler::ActiveTaskPhase::Queued
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn scheduler_blocked_task_releases_single_slot_and_requires_explicit_recovery() {
+    use super::scheduler::ActiveTaskPhase;
+    for before_execution in [true, false] {
+        let (_temp, root) = temp_root();
+        let (mut app, tx, _) = test_app_with_channels(root.clone());
+        app.max_active_tasks = 1;
+        let now = OffsetDateTime::now_utc();
+        let mut prerequisite = queued_recent_task(&root, "prerequisite", now);
+        prerequisite.metadata.status = TaskStatus::Failed;
+        write_json(
+            task_metadata_path(&prerequisite.task_dir),
+            &prerequisite.metadata,
+        )
+        .unwrap();
+        let mut blocked = queued_recent_task(&root, "blocked workflow", now);
+        let phase = if before_execution {
+            blocked.metadata.depends_on.push(prerequisite.metadata.id);
+            blocked.metadata.status = TaskStatus::WaitingForDependencies;
+            ActiveTaskPhase::Queued
+        } else {
+            blocked.metadata.status = TaskStatus::Running;
+            ActiveTaskPhase::Running
+        };
+        write_json(task_metadata_path(&blocked.task_dir), &blocked.metadata).unwrap();
+        write_resume_manifest(&blocked);
+        let next = queued_recent_task(&root, "eligible", now + time::Duration::seconds(1));
+        write_resume_manifest(&next);
+        app.refresh_tasks();
+        let key = insert_scheduler_task(&mut app, &blocked, phase);
+        let tab_id = app.attach_active_task_tab(key, None, "blocked workflow".into());
+        app.active_tasks.get_mut(&key).unwrap().tab_id = Some(tab_id);
+        app.selected_task_card = Some(TaskCardSelection::Active(key));
+
+        let id = blocked.metadata.id;
+        let store = ArtifactStore::open(&root, id).unwrap();
+        if !before_execution {
+            store
+                .set_task_status(&mut blocked.metadata, TaskStatus::Blocked)
+                .unwrap();
+            app.handle_tui_message_with_sender(
+                TuiMessage::Task(TuiTaskMessage::Finished {
+                    task_key: key,
+                    result: Ok(crate::task_runner::TaskOutcome::from_store(
+                        &store,
+                        &blocked.metadata,
+                    )),
+                }),
+                &tx,
+            );
+        }
+        app.try_start_queued_tasks(&tx);
+        assert_eq!(store.read_metadata().unwrap().status, TaskStatus::Blocked);
+        assert!(app.active_task_key_for_task_id(id).is_none());
+        assert_eq!(app.selected_task_card, Some(TaskCardSelection::Recent(id)));
+        assert!(
+            matches!(&app.tab_by_id(tab_id).unwrap().kind, MainTabKind::Task(tab) if tab.task_id == id)
+        );
+        let next_key = app.active_task_key_for_task_id(next.metadata.id).unwrap();
+        assert_eq!(app.active_tasks[&next_key].phase, ActiveTaskPhase::Running);
+
+        if before_execution {
+            // Older tasks stored only the dependency ID and Blocked status.
+            let mut legacy = store.read_metadata().unwrap();
+            legacy.dependency_blocker = None;
+            store
+                .write_runtime_metadata_preserving_user_fields(&mut legacy)
+                .unwrap();
+            app.refresh_tasks();
+            let reason = app
+                .recent_task(id)
+                .unwrap()
+                .metadata
+                .dependency_blocker
+                .as_deref()
+                .unwrap();
+            assert!(reason.contains("failed"));
+            assert!(reason.contains(&prerequisite.metadata.id.to_string()));
+        }
+        prerequisite.metadata.status = TaskStatus::Completed;
+        write_json(
+            task_metadata_path(&prerequisite.task_dir),
+            &prerequisite.metadata,
+        )
+        .unwrap();
+        drop(app);
+        let (mut restarted, tx, _) = test_app_with_channels(root);
+        restarted.refresh_tasks();
+        if before_execution {
+            let reason = restarted
+                .recent_task(id)
+                .unwrap()
+                .metadata
+                .dependency_blocker
+                .as_deref()
+                .unwrap();
+            assert!(reason.contains("Resume explicitly"));
+            assert!(reason.contains(&prerequisite.metadata.id.to_string()));
+        }
+        restarted.restore_queued_tasks(&tx);
+        assert!(restarted.active_task_key_for_task_id(id).is_none());
+        assert_eq!(store.read_metadata().unwrap().status, TaskStatus::Blocked);
+        restarted.open_core_tab(MainView::Dashboard);
+        let buffer = render_to_buffer(&mut restarted, 180, 42);
+        let heading = text_position(&buffer, "Queued").unwrap();
+        let card = main_hit_with_scope(&restarted, TaskDetailHitScope::Dashboard, |kind| {
+            matches!(kind,
+            MainContentHitKind::DashboardCard(TaskCardSelection::Recent(task)) if *task == id)
+        });
+        assert!(heading.1 < card.area.y);
+        if let Some(active) = text_position(&buffer, "Active") {
+            assert!(card.area.y < active.1);
+        }
+    }
+}
+
+#[test]
+fn queued_blocked_card_shows_failed_step_and_recovery_errors() {
+    let (_temp, root) = temp_root();
+    let now = OffsetDateTime::now_utc();
+    let dependency = completed_readonly_recent_task(&root, "dependency", now);
+    let id = write_task_with_status(
+        &root,
+        "workflow",
+        TaskStatus::Blocked,
+        StepStatus::Failed,
+        now,
+    );
+    let store = ArtifactStore::open(&root, id).unwrap();
+    let mut task = store.read_metadata().unwrap();
+    task.depends_on.push(dependency.metadata.id);
+    task.steps[0].error = Some("Failed step reason".into());
+    store.replace_metadata(&task).unwrap();
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Dashboard);
+    app.refresh_tasks();
+    assert!(text_position(&render_to_buffer(&mut app, 180, 42), "Failed step reason").is_some());
+    task.steps[0].status = StepStatus::Completed;
+    task.worktree_recovery_error = Some("Saved checkout is locked".into());
+    store.replace_metadata(&task).unwrap();
+    app.refresh_tasks();
+    assert!(
+        text_position(
+            &render_to_buffer(&mut app, 180, 42),
+            "Saved checkout is locked"
+        )
+        .is_some()
     );
 }
 

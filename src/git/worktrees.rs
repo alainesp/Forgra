@@ -33,6 +33,8 @@ struct WorktreeLeaseOwner {
 struct WorktreeSlotMetadata {
     id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    reset_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     owner: Option<WorktreeLeaseOwner>,
     created_at: OffsetDateTime,
     updated_at: OffsetDateTime,
@@ -137,6 +139,7 @@ pub struct WorktreePruneFailure {
 #[derive(Debug, Default)]
 struct PooledWorktreeSlotState {
     has_dir: bool,
+    needs_reset: bool,
     has_metadata: bool,
     metadata_readable: bool,
     metadata_owner: Option<WorktreeLeaseOwner>,
@@ -146,6 +149,8 @@ struct PooledWorktreeSlotState {
 
 #[derive(Debug, Deserialize)]
 struct PooledWorktreeMetadataSummary {
+    #[serde(default)]
+    reset_error: Option<String>,
     #[serde(default)]
     owner: Option<WorktreeLeaseOwner>,
 }
@@ -180,6 +185,7 @@ impl WorktreeSlotMetadata {
         let now = OffsetDateTime::now_utc();
         Self {
             id,
+            reset_error: None,
             owner: Some(owner),
             created_at: now,
             updated_at: now,
@@ -188,6 +194,7 @@ impl WorktreeSlotMetadata {
     }
 
     fn mark_leased(&mut self, owner: WorktreeLeaseOwner) {
+        self.reset_error = None;
         self.owner = Some(owner);
         self.updated_at = OffsetDateTime::now_utc();
     }
@@ -269,6 +276,7 @@ fn pooled_worktree_slot_inventory(
                     slot.has_metadata = true;
                     if let Ok(metadata) = read_json::<PooledWorktreeMetadataSummary>(&path) {
                         slot.metadata_readable = true;
+                        slot.needs_reset = metadata.reset_error.is_some();
                         slot.metadata_owner = metadata.owner;
                     }
                 }
@@ -331,6 +339,7 @@ fn pooled_slot_status(base: &Utf8Path, slot: &PooledWorktreeSlotState) -> Worktr
     } else if owner_tasks.is_empty()
         && slot.has_metadata
         && slot.metadata_readable
+        && !slot.needs_reset
         && !slot.has_lease
     {
         WorktreeSlotStatus::Idle
@@ -449,6 +458,23 @@ impl GitRepo {
     }
 
     pub fn acquire_pooled_worktree(&self, task_id: Uuid, step_id: &str) -> Result<Utf8PathBuf> {
+        self.acquire_pool_slot(task_id, step_id, false)
+    }
+
+    pub(crate) fn acquire_recovery_slot(
+        &self,
+        task_id: Uuid,
+        step_id: &str,
+    ) -> Result<Utf8PathBuf> {
+        self.acquire_pool_slot(task_id, step_id, true)
+    }
+
+    fn acquire_pool_slot(
+        &self,
+        task_id: Uuid,
+        step_id: &str,
+        recovering: bool,
+    ) -> Result<Utf8PathBuf> {
         validate_step_id(step_id)?;
         self.ensure_forgra_excluded()?;
         fs::create_dir_all(self.pool_root())?;
@@ -457,10 +483,17 @@ impl GitRepo {
             step_id: step_id.to_owned(),
         };
 
-        let mut idle_slots = self.idle_pool_slots()?;
-        idle_slots.sort_by_key(|slot| std::cmp::Reverse(slot_idle_order_key(slot)));
+        let mut idle_slots = self.unleased_pool_slots(recovering)?;
+        // Try previously unusable slots only after healthy ones. A successful reset
+        // repairs the slot, while a persistent error must not prevent a new checkout.
+        idle_slots.sort_by_key(|slot| {
+            (
+                slot.reset_error.is_some(),
+                std::cmp::Reverse(slot_idle_order_key(slot)),
+            )
+        });
 
-        for slot in idle_slots {
+        for mut slot in idle_slots {
             if !self.try_write_lease(&slot.id, &owner)? {
                 continue;
             }
@@ -471,8 +504,10 @@ impl GitRepo {
             }
             let reset = self.reset_pooled_worktree(&path);
             if let Err(error) = reset {
-                let _ = remove_file_if_exists(self.pool_slot_lease_path(&slot.id));
-                return Err(error).with_context(|| format!("resetting pooled worktree {path}"));
+                slot.reset_error = Some(format!("{error:#}"));
+                self.write_slot_metadata(&slot)?;
+                remove_file_if_exists(self.pool_slot_lease_path(&slot.id))?;
+                continue;
             }
             let mut metadata = slot;
             metadata.mark_leased(owner);
@@ -480,6 +515,24 @@ impl GitRepo {
             return Ok(path);
         }
 
+        self.create_pool_slot(owner)
+    }
+
+    pub(crate) fn create_fresh_recovery_slot(
+        &self,
+        task_id: Uuid,
+        step_id: &str,
+    ) -> Result<Utf8PathBuf> {
+        validate_step_id(step_id)?;
+        self.ensure_forgra_excluded()?;
+        fs::create_dir_all(self.pool_root())?;
+        self.create_pool_slot(WorktreeLeaseOwner {
+            task_id,
+            step_id: step_id.to_owned(),
+        })
+    }
+
+    fn create_pool_slot(&self, owner: WorktreeLeaseOwner) -> Result<Utf8PathBuf> {
         let slot_id = Uuid::new_v4().to_string();
         if !self.try_write_lease(&slot_id, &owner)? {
             bail!("pooled worktree slot id collision: {slot_id}");
@@ -500,6 +553,178 @@ impl GitRepo {
             return Err(error);
         }
         Ok(path)
+    }
+
+    /// Verify both on-disk ownership records while the caller holds the task execution lock.
+    pub(crate) fn owns_task_worktree(
+        &self,
+        path: &Utf8Path,
+        task: Uuid,
+        step: &str,
+    ) -> Result<bool> {
+        if let Some(slot) = self.pool_slot_id_for_path(path) {
+            let Some(metadata) = self.read_slot_metadata_if_exists(&slot)? else {
+                return Ok(false);
+            };
+            let lease = self.pool_slot_lease_path(&slot);
+            if !lease.try_exists()? {
+                return Ok(false);
+            }
+            let owner: WorktreeLeaseOwner = read_json(lease)?;
+            if owner.task_id != task
+                || owner.step_id != step
+                || metadata.owner.as_ref() != Some(&owner)
+            {
+                return Ok(false);
+            }
+        } else if path != worktree_root(&self.root, task, step) {
+            return Ok(false);
+        }
+        if !path.join(".git").try_exists()? {
+            return Ok(false);
+        }
+        // Do not accept a substituted directory, symlink, or a checkout of another repository.
+        let canonical = path.canonicalize_utf8()?;
+        if canonical
+            != self
+                .root
+                .canonicalize_utf8()?
+                .join(path.strip_prefix(&self.root)?)
+        {
+            return Ok(false);
+        }
+        let admin = super::commands::run_git_at(path, ["rev-parse", "--absolute-git-dir"])?;
+        let admin = Utf8Path::new(admin.trim()).canonicalize_utf8()?;
+        let common =
+            self.git_stdout(["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        let registrations = Utf8Path::new(common.trim())
+            .canonicalize_utf8()?
+            .join("worktrees");
+        if admin.parent() != Some(registrations.as_path()) {
+            return Ok(false);
+        }
+        let backlink = fs::read_to_string(admin.join("gitdir"))?;
+        Ok(admin.join(backlink.trim_end()).canonicalize_utf8()? == canonical.join(".git"))
+    }
+
+    pub(crate) fn release_saved_worktree(
+        &self,
+        path: &Utf8Path,
+        task: Uuid,
+        step: &str,
+    ) -> Result<()> {
+        validate_step_id(step)?;
+        if let Some(slot) = self.pool_slot_id_for_path(path) {
+            let lease_path = self.pool_slot_lease_path(&slot);
+            if !lease_path.try_exists()? {
+                return Ok(());
+            }
+            let lease: WorktreeLeaseOwner = read_json(&lease_path)?;
+            if lease.task_id != task || lease.step_id != step {
+                return Ok(());
+            }
+            let mut metadata = self.read_slot_metadata(&slot)?;
+            if let Some(owner) = &metadata.owner {
+                anyhow::ensure!(owner == &lease, "inconsistent ownership of slot {path}");
+                metadata.mark_idle();
+                self.write_slot_metadata(&metadata)?;
+            }
+            // Also completes a release interrupted after metadata was marked idle.
+            remove_file_if_exists(lease_path)?;
+        } else if path != worktree_root(&self.root, task, step) {
+            bail!("unowned worktree {path}");
+        } else if path.try_exists()? {
+            // Git can remove the gitfile and then fail on a locked working file.
+            // The published snapshot is authoritative. Leave ambiguous remnants
+            // alone and use a new dedicated registration for the next restore.
+            if !path.join(".git").try_exists()? {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                self.owns_task_worktree(path, task, step)?,
+                "unowned worktree {path}"
+            );
+            self.git_status(["worktree", "remove", "--force", path.as_str()])?;
+        } else if path == worktree_root(&self.root, task, step) {
+            let entries = self.git_stdout(["worktree", "list", "--porcelain", "-z"])?;
+            if entries
+                .split('\0')
+                .filter_map(|entry| entry.strip_prefix("worktree "))
+                .any(|name| Utf8Path::new(name) == path)
+            {
+                self.git_status(["worktree", "remove", "--force", path.as_str()])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn discard_restore_destination(
+        &self,
+        path: &Utf8Path,
+        task: Uuid,
+        step: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.owns_task_worktree(path, task, step)?,
+            "unowned restore destination {path}"
+        );
+        if let Some(slot) = self.pool_slot_id_for_path(path)
+            && let Err(error) = self.reset_pooled_worktree(path)
+        {
+            let mut metadata = self.read_slot_metadata(&slot)?;
+            metadata.reset_error = Some(format!("{error:#}"));
+            self.write_slot_metadata(&metadata)?;
+        }
+        self.release_saved_worktree(path, task, step)
+    }
+
+    pub(crate) fn restoring_worktree(&self, task: Uuid, step: &str) -> Result<Option<Utf8PathBuf>> {
+        validate_step_id(step)?;
+        let dedicated = worktree_root(&self.root, task, step);
+        if self.owns_task_worktree(&dedicated, task, step)? {
+            return Ok(Some(dedicated));
+        }
+        for slot in self.pool_lease_slot_ids()? {
+            let lease_path = self.pool_slot_lease_path(&slot);
+            let lease: WorktreeLeaseOwner = match read_json(&lease_path) {
+                Ok(lease) => lease,
+                Err(error) if is_not_found_error(&error) => continue,
+                Err(error) => {
+                    // An unreadable lease can only concern this recovery if
+                    // the slot's other ownership record identifies this task.
+                    if self
+                        .read_slot_metadata_if_exists(&slot)?
+                        .and_then(|m| m.owner)
+                        .is_some_and(|owner| owner.task_id == task && owner.step_id == step)
+                    {
+                        return Err(error);
+                    }
+                    continue;
+                }
+            };
+            if lease.task_id != task || lease.step_id != step {
+                continue;
+            }
+            let path = self.pool_slot_path(&slot);
+            let metadata = self.read_slot_metadata_if_exists(&slot)?;
+            match metadata.and_then(|m| m.owner) {
+                Some(owner) if owner != lease => {
+                    bail!("inconsistent ownership of recovery slot {path}")
+                }
+                Some(_) if path.try_exists()? => {
+                    anyhow::ensure!(
+                        self.owns_task_worktree(&path, task, step)?,
+                        "unregistered recovery slot {path}"
+                    );
+                    return Ok(Some(path));
+                }
+                // A new slot was reserved but its checkout was never created.
+                Some(_) => self.remove_pool_slot_files(&slot)?,
+                // A claim interrupted before publishing the slot owner.
+                None => remove_file_if_exists(&lease_path)?,
+            }
+        }
+        Ok(None)
     }
 
     pub fn release_pooled_worktree(
@@ -669,6 +894,7 @@ impl GitRepo {
             return Ok(false);
         };
         if metadata.owner.is_some()
+            || metadata.reset_error.is_some()
             || self.recover_slot_lease(slot_id).blocks_claim()
             || !self.pool_slot_path(slot_id).exists()
         {
@@ -690,7 +916,10 @@ impl GitRepo {
                 return Err(error);
             }
         };
-        if metadata.owner.is_some() || !self.pool_slot_path(slot_id).exists() {
+        if metadata.owner.is_some()
+            || metadata.reset_error.is_some()
+            || !self.pool_slot_path(slot_id).exists()
+        {
             self.remove_prune_lease_if_owned(slot_id)?;
             return Ok(false);
         }
@@ -752,13 +981,16 @@ impl GitRepo {
         Ok(())
     }
 
-    fn idle_pool_slots(&self) -> Result<Vec<WorktreeSlotMetadata>> {
+    fn unleased_pool_slots(&self, recovering: bool) -> Result<Vec<WorktreeSlotMetadata>> {
         let mut slots = Vec::new();
         for slot in self.pool_slots()? {
             if slot.owner.is_some() || !self.pool_slot_path(&slot.id).exists() {
                 continue;
             }
-            if self.recover_slot_lease(&slot.id).blocks_claim() {
+            if recovering && self.pool_slot_lease_path(&slot.id).try_exists()? {
+                continue;
+            }
+            if !recovering && self.recover_slot_lease(&slot.id).blocks_claim() {
                 continue;
             }
             slots.push(slot);

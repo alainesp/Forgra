@@ -399,6 +399,7 @@ impl TuiApp {
             } => {
                 if outcome.status == TaskStatus::WaitingForUser {
                     if let Some(active) = self.active_tasks.get_mut(&task_key) {
+                        active.worker_exited = true;
                         active.task_id = Some(outcome.task_id);
                         active.task_dir = Some(outcome.task_dir.clone());
                         active.last_activity_at = Some(OffsetDateTime::now_utc());
@@ -480,7 +481,11 @@ impl TuiApp {
                 {
                     self.error_message = Some(format!("{error:#}"));
                 }
-                self.selected_task_card = Some(TaskCardSelection::Recent(outcome.task_id));
+                if outcome.status != TaskStatus::Blocked
+                    || self.selected_task_card == Some(TaskCardSelection::Active(task_key))
+                {
+                    self.selected_task_card = Some(TaskCardSelection::Recent(outcome.task_id));
+                }
             }
             TuiTaskMessage::Finished {
                 task_key,

@@ -109,9 +109,9 @@ mod deps {
     pub(super) use crate::task_runner::{
         ActionableBlockedTaskRecovery, StepHarnessOverride, StepSkillOverride, TaskControl,
         TaskEvent, TaskOptions, TaskOutcome, TaskRunner, accept_plan_approval,
-        actionable_blocked_task_recovery, answer_user_step, cleanup_task, dismiss_plan_approval,
-        override_blocking_review_approval, recoverable_graphless_workflow_task,
-        reject_plan_approval,
+        actionable_blocked_task_recovery, answer_user_step, cleanup_task,
+        dismiss_checkpoint_for_dashboard, override_blocking_review_approval,
+        recoverable_graphless_workflow_task, reject_plan_approval,
     };
     pub(super) use crate::workflows::types::feature_suggestion_title_key;
     pub(super) use crate::workflows::types::{

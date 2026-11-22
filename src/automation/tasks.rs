@@ -18,6 +18,7 @@ pub(super) struct TaskMetadataEntry {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum AutomationTaskDisposition {
     Inactive,
+    AwaitingRecovery,
     OccupiesSlot,
     Recoverable,
 }
@@ -25,10 +26,7 @@ pub(super) enum AutomationTaskDisposition {
 impl AutomationTaskDisposition {
     fn classify(status: TaskStatus, launch_manifest_exists: bool) -> Self {
         match status {
-            TaskStatus::Queued
-            | TaskStatus::Running
-            | TaskStatus::WaitingForDependencies
-            | TaskStatus::Blocked => {
+            TaskStatus::Queued | TaskStatus::Running | TaskStatus::WaitingForDependencies => {
                 if launch_manifest_exists {
                     Self::Recoverable
                 } else {
@@ -45,6 +43,7 @@ impl AutomationTaskDisposition {
             TaskStatus::Backlog
             | TaskStatus::WaitingForUser
             | TaskStatus::CompletedPendingDelivery => Self::OccupiesSlot,
+            TaskStatus::Blocked => Self::AwaitingRecovery,
             TaskStatus::Failed | TaskStatus::Completed => Self::Inactive,
         }
     }
@@ -68,6 +67,7 @@ pub(super) fn summarize_automation_tasks(tasks: &[TaskMetadataEntry]) -> Automat
     {
         match automation_task_disposition(entry) {
             AutomationTaskDisposition::Inactive => continue,
+            AutomationTaskDisposition::AwaitingRecovery => {}
             AutomationTaskDisposition::OccupiesSlot => {
                 summary.occupied_count += 1;
                 summary.unrecoverable_occupied_count += 1;
@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn classifies_every_task_status_with_and_without_launch_manifest() {
-        use AutomationTaskDisposition::{Inactive, OccupiesSlot, Recoverable};
+        use AutomationTaskDisposition::{AwaitingRecovery, Inactive, OccupiesSlot, Recoverable};
 
         let cases = [
             (TaskStatus::Backlog, OccupiesSlot, OccupiesSlot),
@@ -231,7 +231,7 @@ mod tests {
                 Recoverable,
             ),
             (TaskStatus::WaitingForUser, OccupiesSlot, OccupiesSlot),
-            (TaskStatus::Blocked, OccupiesSlot, Recoverable),
+            (TaskStatus::Blocked, AwaitingRecovery, AwaitingRecovery),
             (TaskStatus::Stopped, Inactive, Recoverable),
             (TaskStatus::Failed, Inactive, Inactive),
             (

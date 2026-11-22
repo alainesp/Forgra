@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::harness_config::ForgraConfig;
 use crate::task_runner::{WorkflowCheckCommandProgress, run_workflow_check_commands_with_progress};
 use crate::workflows::types::CheckCommandResult;
 use time::format_description::well_known::Rfc3339;
@@ -1305,8 +1306,10 @@ impl TuiApp {
             onboarding.detection_result.environment_setup.as_ref(),
         )
         .map_err(|error| format!("Forgra config save failed: {error:#}"))?;
+        let config = load_validated_forgra_config(&self.state_dir)
+            .map_err(|error| format!("Forgra config reload failed: {error:#}"))?;
         if primary_harness == HarnessKind::Codex && approval_policy == ApprovalPolicy::FullAccess {
-            trust_onboarding_codex_profiles(&self.state_dir)
+            trust_onboarding_codex_profiles(&self.state_dir, &config)
                 .map_err(|error| format!("Codex trust update failed: {error:#}"))?;
         }
 
@@ -1334,6 +1337,8 @@ impl TuiApp {
         save_tui_onboarding_apply_config(&self.state_dir, marker, &overrides, git)
             .map_err(|error| format!("TUI config save failed: {error:#}"))?;
 
+        self.codex_trust_evaluation = evaluate_codex_trust(&self.state_dir, &config).ok();
+        self.forgra_config = config;
         self.workflow_overrides = overrides;
         self.remote_push_after_task_delivery = git.remote_push_after_task_delivery;
         self.config_warning = None;
@@ -3165,17 +3170,13 @@ fn onboarding_plan_skill_override(skill_registry: &SkillRegistry) -> StepSkillOv
     }
 }
 
-fn trust_onboarding_codex_profiles(base: &Utf8Path) -> Result<()> {
-    let (config, warning) = load_forgra_config(base);
-    if let Some(warning) = warning {
-        bail!("{warning}");
-    }
+fn trust_onboarding_codex_profiles(base: &Utf8Path, config: &ForgraConfig) -> Result<()> {
     let mut profile_names = BTreeSet::new();
     for info in HARNESS_ROLE_INFOS {
-        profile_names.insert(profile_name_for_role_or_default(&config, info.role));
+        profile_names.insert(profile_name_for_role_or_default(config, info.role));
     }
     for profile_name in profile_names {
-        let _ = trust_codex_profile(base, &config, &profile_name)?;
+        let _ = trust_codex_profile(base, config, &profile_name)?;
     }
     Ok(())
 }

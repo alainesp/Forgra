@@ -28983,7 +28983,7 @@ async fn onboarding_apply_persists_grill_me_plan_skill_when_discovered() {
 }
 
 #[tokio::test]
-async fn onboarding_auto_codex_apply_creates_trust_for_written_profiles() {
+async fn onboarding_auto_codex_apply_trusts_profiles_and_refreshes_settings_approval() {
     let (_temp, root) = temp_root();
     init_git_repo(&root);
     let mut app = TuiApp::new(root.clone()).unwrap();
@@ -29010,19 +29010,69 @@ async fn onboarding_auto_codex_apply_creates_trust_for_written_profiles() {
     let trust_path = crate::codex_trust::trust_path_for_repo(&root).unwrap();
     let trust: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(trust_path).unwrap()).unwrap();
-    for profile_name in [
-        "git",
-        "git_conflict_resolution",
-        "ask",
-        "plan",
-        "implement",
-        "review",
-    ] {
+
+    app.open_core_tab(MainView::Settings);
+    let text = render_to_text(&mut app, 120, 44);
+    let full_access_rows = text
+        .lines()
+        .filter(|line| line.contains("Codex") && line.contains("Full Access"))
+        .count();
+    assert_eq!(full_access_rows, settings_roles().len(), "{text}");
+    assert!(!text.contains("(ignored)"), "{text}");
+
+    app.settings.selected_column = SettingsColumn::Approval;
+    for (row, info) in settings_roles().iter().enumerate() {
         assert!(
-            trust["profiles"][profile_name].is_string(),
-            "missing profile trust for {profile_name}: {trust}"
+            trust["profiles"][info.id].is_string(),
+            "missing profile trust for {}: {trust}",
+            info.id
+        );
+        app.settings.selection = SettingsSelection::Role(row);
+        app.open_settings_popover_for_column();
+        let Some(SettingsPopover::Approval { selected }) = app.settings.popover else {
+            panic!("missing Approval picker for {}", info.id);
+        };
+        assert_eq!(
+            settings_approval_entries()[selected],
+            ApprovalPolicy::FullAccess,
+            "{}",
+            info.id
         );
     }
+}
+
+#[tokio::test]
+async fn onboarding_auto_codex_rerun_clears_ignored_approval_in_settings() {
+    let (_temp, root) = temp_root();
+    init_git_repo(&root);
+    write_forgra_config(
+        &root,
+        r#"{
+            "harness_profiles": { "custom": { "harness": "codex", "approval_policy": "full_access" } },
+            "roles": { "ask": "custom" }
+        }"#,
+    );
+    let mut app = test_app(root);
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::Codex,
+        true,
+    )));
+    app.open_core_tab(MainView::Settings);
+    let text = render_to_text(&mut app, 120, 44);
+    assert!(text.contains("Full Access (ignored)"), "{text}");
+
+    app.start_onboarding_from_settings();
+    let onboarding = app.onboarding.as_mut().unwrap();
+    onboarding.automation = OnboardingAutomationChoice::Auto;
+    onboarding.check_commands.clear();
+    app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
+    receive_and_handle_onboarding_verification_finished(&mut app, &mut app_rx).await;
+
+    assert!(app.onboarding.is_none());
+    let text = render_to_text(&mut app, 120, 44);
+    assert!(!text.contains("(ignored)"), "{text}");
+    assert!(text.contains("Full Access"), "{text}");
 }
 
 #[tokio::test]

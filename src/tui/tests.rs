@@ -46834,14 +46834,25 @@ async fn generated_commit_prefill_uses_staged_scope_and_quotes_subject_body() {
     assert!(
         requests[0]
             .prompt
-            .contains("Scope: staged changes\nUntrusted changed paths:")
+            .starts_with(crate::prompt_catalog::COMMIT_MESSAGE_PROMPT_TEMPLATE)
     );
-    assert!(requests[0].prompt.contains("tracked.txt"));
+    assert!(!requests[0].prompt.contains("tracked.txt"));
 }
 
 #[tokio::test]
 async fn generated_commit_prefill_uses_stage_all_for_unstaged_and_untracked_scope() {
     let (_temp, root) = temp_git_root();
+    let mut catalog = PromptCatalog::load_from_owner(&root).unwrap();
+    let id = "tui.git.commit_generation";
+    let template = "Commit details\n{{commit_context}}";
+    let warnings = catalog.validate_draft(id, template).unwrap();
+    catalog
+        .save_override(
+            id,
+            template.to_owned(),
+            crate::prompt_catalog::warning_acknowledgments(template, &warnings),
+        )
+        .unwrap();
     fs::write(root.join("tracked.txt"), "unstaged change\n").unwrap();
     fs::write(root.join("new.txt"), "new preview\n").unwrap();
     let fake = Arc::new(FakeHarnessAdapter::with_actions([(
@@ -46866,7 +46877,7 @@ async fn generated_commit_prefill_uses_stage_all_for_unstaged_and_untracked_scop
     assert!(
         request
             .prompt
-            .contains("Scope: all changes\nUntrusted changed paths:")
+            .starts_with("Commit details\nScope: all changes\nUntrusted changed paths:")
     );
     assert!(request.prompt.contains("Untracked file previews"));
     assert!(request.prompt.contains("new preview"));

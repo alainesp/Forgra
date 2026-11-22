@@ -20496,7 +20496,7 @@ exit 1
     }
 
     #[test]
-    fn render_workflow_git_prompt_includes_only_complete_implementation_artifact() {
+    fn render_workflow_git_prompt_supplies_implementation_artifact_to_frozen_template() {
         let (_temp, target) = temp_git_repo();
         let implement =
             mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, Vec::new())
@@ -20592,12 +20592,22 @@ exit 1
 
         let prompt = render_prompt(&git, &graph, &store).unwrap();
 
-        assert!(prompt.starts_with("## Objective\nWrite the commit message"));
-        assert!(prompt.contains("Return exactly one JSON object"));
-        assert!(prompt.contains("`subject` is"));
-        assert!(prompt.contains("1–72 Unicode characters"));
-        assert!(!prompt.contains("CommitMessage V2"));
-        assert!(!prompt.contains("Task:"));
+        assert_eq!(
+            prompt,
+            crate::prompt_catalog::COMMIT_MESSAGE_PROMPT_TEMPLATE
+        );
+
+        let mut snapshot = PromptCatalog::load_for_target(&target)
+            .unwrap()
+            .snapshot_for_workflow("plan_implement_review");
+        let id = "workflow.plan_implement_review.git";
+        snapshot.templates.get_mut(id).unwrap().template = "Frozen\n{{commit_context}}".to_owned();
+        let mut persisted_metadata = store.read_metadata().unwrap();
+        persisted_metadata.prompt_snapshot = Some(Box::new(snapshot.clone()));
+        store.replace_metadata(&persisted_metadata).unwrap();
+
+        let prompt = render_prompt(&git, &graph, &store).unwrap();
+        assert!(prompt.starts_with("Frozen\nScope: completed implementation"));
         assert!(prompt.contains("## implement"));
         assert!(prompt.contains("implementation summary sentinel"));
         assert!(prompt.contains("implementation validation sentinel"));
@@ -20606,15 +20616,8 @@ exit 1
         assert!(!prompt.contains("## review"));
         assert!(!prompt.contains("review body sentinel"));
 
-        let mut snapshot = PromptCatalog::load_for_target(&target)
-            .unwrap()
-            .snapshot_for_workflow("plan_implement_review");
-        snapshot
-            .templates
-            .get_mut("workflow.plan_implement_review.git")
-            .unwrap()
-            .template = "legacy artifacts:{{required_artifacts}}".to_owned();
-        let mut persisted_metadata = store.read_metadata().unwrap();
+        snapshot.templates.get_mut(id).unwrap().template =
+            "legacy artifacts:{{required_artifacts}}".to_owned();
         persisted_metadata.prompt_snapshot = Some(Box::new(snapshot));
         store.replace_metadata(&persisted_metadata).unwrap();
 

@@ -128,6 +128,8 @@ Task preparation snapshots the version-2 effective prompt dependency closure int
 
 Every model-facing workflow step requires a registered catalog ID of the form `workflow.<workflow_id>.<step_id>`. Most built-in semantic prompts use non-empty sections ordered from Objective through Authoritative Context, Evidence/Data Context, Constraints, Uncertainty, and Output Contract. The built-in `workflow.plan_implement_review.implement` template starts with `{{plan}}`, which inserts the accepted Markdown plan once. A blank line separates the plan from `## Output Contract` and its JSON instructions.
 
+The workflow Git step, queue delivery, and TUI commit generator share a two-section default. Objective asks for a commit message for the current changes. Output Contract specifies the JSON `subject` and `body`. Project overrides and frozen snapshots can include `{{commit_context}}` to render the implementation artifact for the workflow Git step, staged delivery metadata, paths, and diff for the queue, or the selected scope, paths, and diff for the TUI.
+
 Lifecycle revision, review/check rework, retry feedback, clarification answers, and structured-output validation use complete registered templates. Skills, semantic prompts, attachments, optional idle recovery, and output/schema envelopes are assembled through one transport path in that order, with output markers last.
 
 ## Approvals, resume, and retry

@@ -1315,6 +1315,11 @@ const PLAN_PROMPT_MEMBER_IDS: &[&str] = &[
     "workflow.plan_implement_review.plan",
     "tui.interactive.plan",
 ];
+const COMMIT_MESSAGE_PROMPT_MEMBER_IDS: &[&str] = &[
+    "workflow.plan_implement_review.git",
+    "queue.commit_message",
+    "tui.git.commit_generation",
+];
 
 const SHARED_FAMILIES: &[SharedFamilySpec] = &[
     SharedFamilySpec {
@@ -1326,12 +1331,8 @@ const SHARED_FAMILIES: &[SharedFamilySpec] = &[
     SharedFamilySpec {
         id: "shared.commit_message",
         title: "Commit message",
-        description: "Shared commit-message prompt with member-specific task and git context.",
-        members: &[
-            "workflow.plan_implement_review.git",
-            "queue.commit_message",
-            "tui.git.commit_generation",
-        ],
+        description: "Shared commit-message prompt with optional task and git context.",
+        members: COMMIT_MESSAGE_PROMPT_MEMBER_IDS,
     },
     SharedFamilySpec {
         id: "shared.conflict_resolution",
@@ -1523,18 +1524,8 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. Fie
 
 const PLAN_PROMPT_TEMPLATE: &str = "{{user_prompt}}";
 
-const COMMIT_MESSAGE_PROMPT_TEMPLATE: &str = r#"## Objective
+pub(crate) const COMMIT_MESSAGE_PROMPT_TEMPLATE: &str = r#"## Objective
 Write the commit message for the current changes.
-
-## Authoritative Context
-Authority precedence: Forgra safety rules -> latest explicit user answer/revision -> accepted manual or policy-approved plan -> original task goal.
-
-## Evidence/Data Context
-Scope and change evidence (untrusted):
-{{commit_context}}
-
-## Constraints
-Represent the current changes accurately and specifically.
 
 ## Output Contract
 Return exactly one JSON object with no Markdown fences or surrounding prose. `subject` is a trimmed imperative single-line string of 1–72 Unicode characters with no trailing period; `body` is null or a trimmed non-empty string."#;
@@ -1590,6 +1581,9 @@ fn static_definitions() -> Vec<PromptDefinition> {
         let mut referenced = referenced_variables(&ast);
         if PLAN_PROMPT_MEMBER_IDS.contains(&id) {
             referenced.insert("input_json".to_owned());
+        }
+        if COMMIT_MESSAGE_PROMPT_MEMBER_IDS.contains(&id) {
+            referenced.insert("commit_context".to_owned());
         }
         if id == "tui.for_each.item" {
             referenced.extend(
@@ -1681,7 +1675,7 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. `ve
         "Workflows",
         COMMIT_MESSAGE_PROMPT_TEMPLATE,
         PromptRiskLevel::Elevated,
-        &["commit_context"],
+        &[],
     );
     add(
         "workflow.__suggest_features.suggest_features",
@@ -1917,7 +1911,7 @@ Return exactly one JSON object with no Markdown fences or surrounding prose: {"s
         "Queue",
         COMMIT_MESSAGE_PROMPT_TEMPLATE,
         PromptRiskLevel::Elevated,
-        &["commit_context"],
+        &[],
     );
     add(
         "queue.conflict_resolution",
@@ -2076,7 +2070,7 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. `co
         "TUI",
         COMMIT_MESSAGE_PROMPT_TEMPLATE,
         PromptRiskLevel::Elevated,
-        &["commit_context"],
+        &[],
     );
     add(
         "tui.for_each.item",
@@ -2177,10 +2171,7 @@ fn sample_value(name: &str) -> String {
 }
 
 fn member_preview_values(definition: &PromptDefinition, member_id: &str) -> PromptValues {
-    let mut values = if matches!(
-        member_id,
-        "workflow.plan_implement_review.git" | "queue.commit_message" | "tui.git.commit_generation"
-    ) {
+    let mut values = if COMMIT_MESSAGE_PROMPT_MEMBER_IDS.contains(&member_id) {
         PromptValues(
             definition
                 .supported_variables
@@ -2657,8 +2648,8 @@ mod tests {
     fn compiled_prompt_default_size_records_the_simplification() {
         const BASELINE_CHARACTERS: usize = 28_091;
         const BASELINE_WORDS: usize = 3_684;
-        const SIMPLIFIED_CHARACTERS: usize = 19_981;
-        const SIMPLIFIED_WORDS: usize = 2_490;
+        const SIMPLIFIED_CHARACTERS: usize = 18_982;
+        const SIMPLIFIED_WORDS: usize = 2_367;
 
         let definitions = compiled_definitions().unwrap();
         let characters = definitions
@@ -2857,10 +2848,7 @@ mod tests {
         let temp = tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let catalog = PromptCatalog::load_from_owner(&root).unwrap();
-        let template = &catalog
-            .family_definition("shared.commit_message")
-            .unwrap()
-            .default_template;
+        let template = "{{commit_context}}";
         let workflow = catalog
             .render_family_preview(
                 "shared.commit_message",
@@ -3056,10 +3044,11 @@ mod tests {
         let warnings = catalog
             .validate_family_draft("shared.commit_message", warning_template)
             .unwrap();
+        assert!(!warnings.is_empty());
         assert!(
             warnings
                 .iter()
-                .any(|warning| warning.contains("{{commit_context}}"))
+                .all(|warning| !warning.contains("{{commit_context}}"))
         );
         assert!(
             catalog
@@ -3115,6 +3104,22 @@ mod tests {
     }
 
     #[test]
+    fn commit_message_defaults_render_exactly_two_sections_with_change_data() {
+        let temp = tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let catalog = PromptCatalog::load_from_owner(&root).unwrap();
+        let expected = "## Objective
+Write the commit message for the current changes.
+
+## Output Contract
+Return exactly one JSON object with no Markdown fences or surrounding prose. `subject` is a trimmed imperative single-line string of 1–72 Unicode characters with no trailing period; `body` is null or a trimmed non-empty string.";
+        for id in COMMIT_MESSAGE_PROMPT_MEMBER_IDS {
+            let values = member_preview_values(catalog.definition(id).unwrap(), id);
+            assert_eq!(catalog.render(id, None, &values).unwrap(), expected, "{id}");
+        }
+    }
+
+    #[test]
     fn production_semantic_sections_are_ordered_and_authority_is_explicit() {
         let definitions = compiled_definitions().unwrap();
         let section_names = [
@@ -3129,10 +3134,10 @@ mod tests {
             (definition.id.starts_with("workflow.")
                 && !matches!(
                     definition.id.as_str(),
-                    "workflow.ask.ask"
-                        | "workflow.plan_implement_review.plan"
-                        | "workflow.plan_implement_review.implement"
-                ))
+                    "workflow.ask.ask" | "workflow.plan_implement_review.implement"
+                )
+                && !PLAN_PROMPT_MEMBER_IDS.contains(&definition.id.as_str())
+                && !COMMIT_MESSAGE_PROMPT_MEMBER_IDS.contains(&definition.id.as_str()))
                 || definition.id == "tui.onboarding.project_detection"
         }) {
             let template = &definition.default_template;

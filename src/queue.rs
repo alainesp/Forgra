@@ -9858,6 +9858,12 @@ mod tests {
         let requests = fake.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].step_id, "queue_commit_message");
+        assert!(
+            requests[0]
+                .prompt
+                .starts_with(crate::prompt_catalog::COMMIT_MESSAGE_PROMPT_TEMPLATE)
+        );
+        assert!(!requests[0].prompt.contains("README.md"));
         assert_eq!(&requests[0].cwd, rehearsal_worktree);
     }
 

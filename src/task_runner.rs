@@ -17053,7 +17053,7 @@ exit 1
             "implement",
             1,
             "prompt.md",
-            "## Objective\nImplement",
+            "## Output Contract\nReturn exactly one JSON object",
         );
         assert_archived_attempt_label(&store, "implement", 1, "prompt.md");
     }
@@ -17747,7 +17747,7 @@ exit 1
         assert!(!prompt.contains("without producing any worktree changes"));
         assert!(!prompt.contains("returned valid JSON"));
         assert!(!prompt.contains("Apply real edits in the current worktree"));
-        assert!(prompt.contains("git status --short"));
+        assert!(prompt.contains("## Output Contract\nReturn exactly one JSON object"));
         assert!(!prompt.contains("not valid for the required JSON schema"));
     }
 
@@ -20219,7 +20219,7 @@ exit 1
 
     #[test]
     fn render_workflow_implement_prompt_renders_only_the_accepted_plan_context() {
-        const ACCEPTED_PLAN_SENTINEL: &str = "ACCEPTED_PLAN_SENTINEL";
+        const ACCEPTED_PLAN: &str = "# Approved Plan\n- Keep {{plan}} literal.";
         const ORIGINAL_GOAL_SENTINEL: &str = "ORIGINAL_GOAL_SENTINEL";
         const AGGREGATE_ARTIFACT_SENTINEL: &str = "AGGREGATE_ARTIFACT_SENTINEL";
 
@@ -20256,10 +20256,7 @@ exit 1
         metadata.graph = Some(graph.clone());
         let store = ArtifactStore::create(&target, &metadata).unwrap();
         store
-            .write_markdown_artifact(
-                "plan",
-                &format!("# Approved Plan\n- {ACCEPTED_PLAN_SENTINEL}"),
-            )
+            .write_markdown_artifact("plan", ACCEPTED_PLAN)
             .unwrap();
         store
             .write_artifact(
@@ -20268,6 +20265,15 @@ exit 1
                 &context.output_schema,
             )
             .unwrap();
+
+        let base_prompt = render_prompt(&implement, &graph, &store).unwrap();
+        let catalog = PromptCatalog::load_for_target(&target).unwrap();
+        let template = &catalog
+            .definition(&implement.prompt_catalog_id)
+            .unwrap()
+            .default_template;
+        assert_eq!(base_prompt, template.replace("{{plan}}", ACCEPTED_PLAN));
+
         store
             .append_step_user_answer(
                 "implement",
@@ -20278,18 +20284,13 @@ exit 1
 
         let prompt = render_prompt(&implement, &graph, &store).unwrap();
 
-        assert!(prompt.starts_with("## Objective\nImplement the accepted plan"));
-        assert!(prompt.contains("Binding accepted plan: # Approved Plan"));
-        assert_eq!(prompt.matches(ACCEPTED_PLAN_SENTINEL).count(), 1);
+        let clarification = prompt.strip_prefix(&base_prompt).unwrap();
+        assert!(clarification.contains("User answers to harness questions"));
+        assert!(clarification.contains("Which detail?"));
+        assert!(clarification.contains("Use the narrow path"));
+        assert_eq!(prompt.matches(ACCEPTED_PLAN).count(), 1);
         assert!(!prompt.contains(ORIGINAL_GOAL_SENTINEL));
         assert!(!prompt.contains(AGGREGATE_ARTIFACT_SENTINEL));
-        assert!(prompt.contains("Return exactly one JSON object"));
-        assert!(prompt.contains("`summary` and `validation_summary` are non-empty"));
-        assert!(prompt.contains("`file_line_stats` and `patch_artifact` stay null"));
-        assert!(!prompt.contains("ImplementationResult V2"));
-        assert!(prompt.contains("User answers to harness questions"));
-        assert!(prompt.contains("Use the narrow path"));
-        assert!(!prompt.contains("Required artifacts"));
     }
 
     #[test]
@@ -28829,7 +28830,7 @@ exit 1
     #[tokio::test]
     async fn run_checks_cancellation_stops_run_and_drops_command() {
         let (_temp, target) = temp_git_repo();
-        let marker = target.join("cancel-marker.txt");
+        let marker = target.join("cancel marker.txt");
         let runner = TaskRunner::new(
             WorkflowRegistry::new(vec![Box::new(CheckWorkflow) as Box<dyn Workflow>]).unwrap(),
             HarnessAdapterMap::new(),
@@ -28839,7 +28840,32 @@ exit 1
             cancellation_token: cancellation_token.clone(),
             ..TaskControl::default()
         };
-        let command = delayed_marker_check_command(&target, "cancel-check", &marker, 5);
+        let (script, body, interpreter) = if cfg!(windows) {
+            (
+                target.join("cancel check.ps1"),
+                "param($Marker)\n\
+                 Set-Content -LiteralPath $Marker -Value started\n\
+                 Start-Sleep -Seconds 30\n\
+                 Set-Content -LiteralPath $Marker -Value finished\n",
+                vec![
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ],
+            )
+        } else {
+            (
+                target.join("cancel check.sh"),
+                "echo started > \"$1\"\nsleep 30\necho finished > \"$1\"\n",
+                vec!["sh"],
+            )
+        };
+        fs::write(&script, body).unwrap();
+        let mut command: Vec<String> = interpreter.into_iter().map(str::to_owned).collect();
+        command.push(script.to_string());
+        command.push(marker.to_string());
         let run = runner.start_controlled_with_options(
             "check_workflow",
             WorkflowInput {
@@ -28853,27 +28879,25 @@ exit 1
             TaskOptions::with_run_check_commands([("run_checks".to_owned(), vec![command])]),
         );
         tokio::pin!(run);
-        let cancel_at = tokio::time::sleep(Duration::from_millis(200));
-        tokio::pin!(cancel_at);
-        let mut cancelled = false;
-
-        let outcome = tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                tokio::select! {
-                    result = &mut run => break result,
-                    _ = &mut cancel_at, if !cancelled => {
-                        cancellation_token.cancel();
-                        cancelled = true;
-                    }
-                }
+        let wait_for_command = async {
+            while !fs::read_to_string(&marker).is_ok_and(|state| state.trim() == "started") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        })
-        .await
-        .expect("runner returned after cancellation")
-        .unwrap();
+        };
+        tokio::select! {
+            result = &mut run => panic!("workflow returned before cancellation: {result:?}"),
+            ready = tokio::time::timeout(Duration::from_secs(30), wait_for_command) => {
+                ready.expect("check command started");
+            }
+        }
+        cancellation_token.cancel();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("runner returned after cancellation")
+            .unwrap();
 
         assert_eq!(outcome.status, TaskStatus::Stopped);
-        assert!(!marker.exists());
+        assert_eq!(fs::read_to_string(marker).unwrap().trim(), "started");
         let metadata = ArtifactStore::open(&target, outcome.task_id)
             .unwrap()
             .read_metadata()

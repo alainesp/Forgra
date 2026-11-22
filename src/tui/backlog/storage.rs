@@ -138,7 +138,7 @@ fn write_backlog_task(base: &Utf8Path, item: &BacklogItem) -> Result<()> {
     };
     metadata.title = item.title.clone();
     metadata.prompt = item.prompt.clone();
-    metadata.workflow_id = item.workflow_id.clone();
+    metadata.set_backlog_workflow(&item.workflow_id);
     metadata.input = Some(input);
     metadata.status = TaskStatus::Backlog;
     metadata.depends_on = item.depends_on.clone();

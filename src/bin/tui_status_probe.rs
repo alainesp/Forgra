@@ -5541,11 +5541,11 @@ mod tests {
             "--output-format",
             "json",
             "--json-schema",
-            &schema("ReviewResult"),
+            &schema("ReviewResultV2"),
         ]);
         let claude = fake_harness_output("claude", &claude_args, "").unwrap();
         assert!(!claude.mutate);
-        assert_eq!(claude.value().unwrap()["verdict"], "pass");
+        assert_eq!(claude.value().unwrap(), serde_json::json!({"blockers": []}));
     }
 
     #[test]
@@ -5579,7 +5579,7 @@ mod tests {
             assert!(!output.mutate, "keyword-only prompt requested mutation");
             assert_eq!(value["summary"], "fake probe response");
             assert!(value.get("changed_files").is_none());
-            assert!(value.get("verdict").is_none());
+            assert!(value.get("blockers").is_none());
         }
     }
 
@@ -5608,8 +5608,8 @@ mod tests {
     #[test]
     fn fake_harness_headless_json_keeps_valid_final_json_after_noise() {
         let prompt = format!(
-            "ReviewResult requested by headless PTY prompt\n{}",
-            schema("ReviewResult")
+            "ReviewResultV2 requested by headless PTY prompt\n{}",
+            schema("ReviewResultV2")
         );
         let output = fake_harness_output("claude", &strings([&prompt]), "").unwrap();
 
@@ -5617,20 +5617,20 @@ mod tests {
         assert_eq!(lines.next(), Some("fake harness noise before final JSON"));
         let final_line = output.stdout.lines().last().unwrap();
         let value: Value = serde_json::from_str(final_line).unwrap();
-        assert_eq!(value["verdict"], "pass");
+        assert_eq!(value, serde_json::json!({"blockers": []}));
     }
 
     #[test]
     fn fake_harness_classifies_schema_from_explicit_stdin_prompt() {
         let stdin = format!(
             "Review the implementation result\n\nRespond with JSON matching this schema:\n{}",
-            schema("ReviewResult")
+            schema("ReviewResultV2")
         );
         let args = strings(["run", "--format", "json", "--dir", ".", "-"]);
         let output = fake_harness_output("opencode", &args, &stdin).unwrap();
 
         assert!(!output.mutate);
-        assert_eq!(output.value().unwrap()["verdict"], "pass");
+        assert_eq!(output.value().unwrap(), serde_json::json!({"blockers": []}));
     }
 
     #[test]
@@ -5813,10 +5813,10 @@ mod tests {
             Some("ImplementationResult")
         );
         assert_eq!(
-            schema_title_from_args(&strings(["--json-schema", &schema("ReviewResult")]), None)
+            schema_title_from_args(&strings(["--json-schema", &schema("ReviewResultV2")]), None)
                 .unwrap()
                 .as_deref(),
-            Some("ReviewResult")
+            Some("ReviewResultV2")
         );
         let prompt = format!("prompt\n{}", schema("CommitMessage"));
         assert_eq!(

@@ -136,12 +136,50 @@ pub enum ReviewVerdict {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct ReviewResult {
+#[schemars(rename = "ReviewResult")]
+pub struct LegacyReviewResult {
     pub verdict: ReviewVerdict,
     #[schemars(length(max = 20))]
     pub findings: Vec<ReviewFinding>,
     #[schemars(length(min = 1))]
     pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "ReviewResultV2")]
+pub struct ReviewResult {
+    #[schemars(length(max = 20))]
+    pub blockers: Vec<String>,
+}
+
+/// Checkpoint readers can encounter artifacts produced by either stored graph.
+#[derive(Debug, Clone)]
+pub(crate) enum ReviewArtifact {
+    Current(ReviewResult),
+    Legacy(LegacyReviewResult),
+}
+
+impl ReviewArtifact {
+    pub(crate) fn is_blocking(&self) -> bool {
+        match self {
+            Self::Current(review) => !review.blockers.is_empty(),
+            Self::Legacy(review) => review.verdict == ReviewVerdict::Block,
+        }
+    }
+
+    pub(crate) fn blocker_texts(&self) -> Vec<&str> {
+        match self {
+            Self::Current(review) => review.blockers.iter().map(String::as_str).collect(),
+            Self::Legacy(review) => review
+                .findings
+                .iter()
+                .filter(|finding| finding.blocking)
+                .map(|finding| finding.issue.trim())
+                .filter(|issue| !issue.is_empty())
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -472,7 +510,8 @@ mod tests {
                 "ImplementationResult",
                 output_schema::<ImplementationResult>(),
             ),
-            ("ReviewResult", output_schema::<ReviewResult>()),
+            ("ReviewResult", output_schema::<LegacyReviewResult>()),
+            ("ReviewResultV2", output_schema::<ReviewResult>()),
             ("RunChecksResult", output_schema::<RunChecksResult>()),
             (
                 "GitConflictResolutionCheckpoint",

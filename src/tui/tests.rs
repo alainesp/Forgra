@@ -10319,7 +10319,7 @@ fn checkpoint_approval_dialogs_hide_footer_prompts() {
             },
             "! Review found blocking issues",
             "checkpoint artifact",
-            "Summary: checkpoint artifact",
+            "- checkpoint artifact",
             "Review blocked the workflow. Continue, retry/rework, or stop the task.",
         ),
         (
@@ -10858,13 +10858,11 @@ fn blocking_review_approval_defaults_retry_and_enter_opens_feedback() {
     let (_temp, root) = temp_root();
     let run = seed_review_approval_run(
         &root,
-        json!({
-            "verdict": "block",
-            "summary": "blocked",
-            "findings": []
-        }),
+        json!({"blockers": ["README.md:1 describes the blocked behavior"]}),
     );
+    let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.max_active_tasks = 0;
     app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
 
     let buffer = render_to_buffer(&mut app, 100, 30);
@@ -10881,14 +10879,23 @@ fn blocking_review_approval_defaults_retry_and_enter_opens_feedback() {
     .unwrap();
     assert!(app.plan_approval_feedback.is_some());
 
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let rework = store.latest_review_rework("implement").unwrap().unwrap();
+    assert_eq!(
+        rework.feedback,
+        "README.md:1 describes the blocked behavior"
+    );
+    assert!(!rework.automatic);
+
     let (_nav_temp, nav_root) = temp_root();
     let nav_run = seed_review_approval_run(
         &nav_root,
-        json!({
-            "verdict": "block",
-            "summary": "blocked",
-            "findings": []
-        }),
+        json!({"blockers": ["README.md:1 describes the wrong behavior"]}),
     );
     let (mut app, app_tx, log_tx) = test_app_with_channels(nav_root);
     app.selected_task_card = Some(TaskCardSelection::Recent(nav_run.metadata.id));
@@ -10936,19 +10943,7 @@ fn blocking_review_continue_activations_persist_warning_without_confirmation() {
         let (_temp, root) = temp_root();
         let run = seed_review_approval_run(
             &root,
-            json!({
-                "verdict": "block",
-                "summary": "security regression",
-                "findings": [{
-                    "category": "security",
-                    "severity": "critical",
-                    "blocking": true,
-                    "location": null,
-                    "issue": "Authentication can be bypassed",
-                    "evidence": "The guard is skipped on the fallback path",
-                    "recommendation": "Restore the guard before delivery"
-                }]
-            }),
+            json!({"blockers": ["Authentication can be bypassed", "An expired session stays active"]}),
         );
         let store = ArtifactStore::find_from(&root, run.metadata.id).unwrap();
         let (mut app, app_tx, log_tx) = test_app_with_channels(root);
@@ -10958,6 +10953,13 @@ fn blocking_review_continue_activations_persist_warning_without_confirmation() {
         let buffer = render_to_buffer(&mut app, 110, 34);
         let text = buffer_to_text(&buffer);
         assert!(text.contains("[ Continue ]"), "{activation}: {text}");
+        for blocker in [
+            "Authentication can be bypassed",
+            "An expired session stays active",
+        ] {
+            assert_eq!(text.matches(blocker).count(), 1, "{text}");
+        }
+        assert!(!text.contains("Filter:"), "{text}");
         assert!(
             !text.contains("Override & Continue"),
             "{activation}: {text}"
@@ -11022,22 +11024,16 @@ fn blocking_review_continue_activations_persist_warning_without_confirmation() {
 }
 
 #[test]
-fn blocking_review_continue_fails_closed_when_no_blockers_validate() {
+fn blocking_review_continue_fails_closed_when_blocker_is_blank() {
     let (_temp, root) = temp_root();
-    let run = seed_review_approval_run(
-        &root,
-        json!({
-            "verdict": "block",
-            "summary": "invalid blocking review",
-            "findings": []
-        }),
-    );
+    let run = seed_review_approval_run(&root, json!({"blockers": ["  "]}));
     let store = ArtifactStore::find_from(&root, run.metadata.id).unwrap();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     app.max_active_tasks = 0;
     app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
 
-    render_to_buffer(&mut app, 100, 30);
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("Review artifact could not be parsed."));
     app.handle_key(
         KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
         &app_tx,
@@ -11048,7 +11044,7 @@ fn blocking_review_continue_fails_closed_when_no_blockers_validate() {
     assert!(
         app.error_message
             .as_deref()
-            .is_some_and(|error| error.contains("contains no validated blockers"))
+            .is_some_and(|error| error.contains("review blocker must be non-empty"))
     );
     assert!(app.confirmation.is_none());
     assert!(store.question_path("review").exists());
@@ -11060,14 +11056,7 @@ fn blocking_review_continue_fails_closed_when_no_blockers_validate() {
 #[test]
 fn passing_review_approval_defaults_continue_and_enter_continues() {
     let (_temp, root) = temp_root();
-    let run = seed_review_approval_run(
-        &root,
-        json!({
-            "verdict": "pass",
-            "summary": "looks good",
-            "findings": []
-        }),
-    );
+    let run = seed_review_approval_run(&root, json!({"blockers": []}));
     let store = ArtifactStore::find_from(&root, run.metadata.id).unwrap();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     app.max_active_tasks = 0;
@@ -11098,11 +11087,7 @@ fn malformed_review_approval_continue_fails_closed() {
     let (_temp, root) = temp_root();
     let run = seed_review_approval_run(
         &root,
-        json!({
-            "verdict": "block",
-            "summary": "blocked",
-            "findings": []
-        }),
+        json!({"blockers": ["README.md:1 describes the wrong behavior"]}),
     );
     fs::write(step_artifact_path(&run, "review"), "{ malformed review").unwrap();
     let store = ArtifactStore::find_from(&root, run.metadata.id).unwrap();
@@ -12152,7 +12137,7 @@ fn completion_result_dialog_ctrl_a_copies_source_markdown() {
 }
 
 #[test]
-fn structured_review_dialog_copy_uses_rendered_summary_not_raw_json() {
+fn structured_review_dialog_copies_displayed_blockers() {
     let (_temp, root) = temp_root();
     let run = waiting_question_task_with_id(
         &root,
@@ -12173,9 +12158,7 @@ fn structured_review_dialog_copy_uses_rendered_summary_not_raw_json() {
     app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
     app.handle_key(ctrl_key('c'), &app_tx, &log_tx).unwrap();
     let copied = take_test_clipboard_text().expect("copied dialog text");
-    assert!(copied.contains("Summary: checkpoint artifact"), "{copied}");
-    assert!(!copied.contains("\"summary\""), "{copied}");
-    assert!(!copied.contains("\"verdict\""), "{copied}");
+    assert_eq!(copied, "- checkpoint artifact");
 }
 
 #[test]
@@ -12611,21 +12594,31 @@ fn implementation_checkpoint_view_diffs_focus_and_large_confirmation() {
 }
 
 #[test]
-fn review_checkpoint_dialog_renders_blocking_review_content() {
+fn review_checkpoint_rejects_legacy_verdict_in_v2_artifact() {
     let (_temp, root) = temp_root();
-    let run = waiting_question_task_with_id(
+    let run = seed_review_approval_run(
         &root,
-        None,
-        "review",
-        "approval",
-        "Review blocked the workflow. Continue, retry/rework, or stop the task.",
-        UserQuestionPresentation::ReviewApproval {
-            review_step: "review".to_owned(),
-        },
-        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+        json!({
+            "blockers": ["README.md:1 gives the wrong command"],
+            "verdict": "pass",
+            "summary": "Passed",
+            "findings": []
+        }),
     );
-    write_review_artifact(
-        &run,
+    let mut app = test_app(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("Review artifact could not be parsed."));
+    assert!(!text.contains("Review passed"));
+    assert!(!text.contains("No blocking findings."));
+}
+
+#[test]
+fn legacy_review_checkpoint_preserves_advisory_finding_details() {
+    let (_temp, root) = temp_root();
+    let run = seed_legacy_review_approval_run(
+        &root,
         serde_json::json!({
             "verdict": "block",
             "summary": "Two review findings need attention.",
@@ -12640,7 +12633,7 @@ fn review_checkpoint_dialog_renders_blocking_review_content() {
                     "recommendation": "Handle empty input before indexing."
                 },
                 {
-                    "category": "maintainability",
+                    "category": "optional_improvement",
                     "severity": "medium",
                     "blocking": false,
                     "location": {"path": "src/main.rs", "line_start": 7, "line_end": 7},
@@ -12713,14 +12706,14 @@ fn review_checkpoint_dialog_renders_blocking_review_content() {
     assert!(text.contains("Filter: all"));
     assert!(text.contains("MEDIUM"));
     assert!(text.contains("[advisory]"));
-    assert!(text.contains("[maintainability]"));
+    assert!(text.contains("[optional_improvement]"));
     assert!(text.contains("src/main.rs:7"));
     assert!(text.contains("The returned error omits operation context."));
     assert!(text.contains("Add operation context to the error."));
     for (finding_text, expected_color) in [
         ("[advisory]", app.palette.warning),
         ("[MEDIUM]", app.palette.warning),
-        ("[maintainability]", app.palette.muted),
+        ("[optional_improvement]", app.palette.muted),
         ("This path is hard to diagnose.", app.palette.text),
         ("src/main.rs:7", app.palette.text),
         (
@@ -12806,19 +12799,8 @@ fn review_checkpoint_dialog_renders_blocking_review_content() {
 #[test]
 fn review_checkpoint_dialog_renders_pass_and_ascii_icons() {
     let (_temp, root) = temp_root();
-    let run = waiting_question_task_with_id(
+    let run = seed_legacy_review_approval_run(
         &root,
-        None,
-        "review",
-        "approval",
-        "Review blocked the workflow. Continue, retry/rework, or stop the task.",
-        UserQuestionPresentation::ReviewApproval {
-            review_step: "review".to_owned(),
-        },
-        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
-    );
-    write_review_artifact(
-        &run,
         serde_json::json!({
             "verdict": "pass",
             "summary": "Review found no blocking issues.",
@@ -20709,14 +20691,7 @@ fn continuing_active_review_checkpoint_replaces_waiting_active_task() {
         OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
     );
     run.metadata.graph = Some(workflow_render_test_graph());
-    write_review_artifact(
-        &run,
-        serde_json::json!({
-            "verdict": "pass",
-            "summary": "review passed",
-            "findings": []
-        }),
-    );
+    write_review_artifact(&run, serde_json::json!({"blockers": []}));
     write_json(task_metadata_path(&run.task_dir), &run.metadata).unwrap();
     app.refresh_tasks();
 
@@ -37412,6 +37387,54 @@ fn backlog_enter_queues_with_current_target_options_and_removes_item() {
 }
 
 #[test]
+fn backlog_queue_preserves_prepared_legacy_review_graph_and_prompt() {
+    let (_temp, root) = temp_git_root();
+    write_test_skill(&root, "grill-me");
+    let runner = TaskRunner::new(
+        crate::workflows::built_in_registry().unwrap(),
+        HarnessAdapterMap::new(),
+    );
+    let prepared = runner
+        .create_pending_with_options(
+            "plan_implement_review",
+            WorkflowInput {
+                user_prompt: "Implement the approved plan".to_owned(),
+                target: root.clone(),
+                input: None,
+                image_attachments: Vec::new(),
+            },
+            1,
+            TaskOptions::default(),
+        )
+        .unwrap();
+    let store = ArtifactStore::open(&root, prepared.task_id).unwrap();
+    let mut saved = store.read_metadata().unwrap();
+    set_legacy_review_graph(&mut saved);
+    let templates = &mut saved.prompt_snapshot.as_mut().unwrap().templates;
+    let mut entry = templates
+        .remove("workflow.plan_implement_review.review_v2")
+        .unwrap();
+    entry.template = "Frozen legacy review of {{plan}}".to_owned();
+    templates.insert("workflow.plan_implement_review.review".to_owned(), entry);
+    store.replace_metadata(&saved).unwrap();
+
+    let (mut app, app_tx, _) = test_app_with_channels(root);
+    app.max_active_tasks = 0;
+    app.queue_selected_backlog_item(&app_tx);
+
+    let queued = store.read_metadata().unwrap();
+    assert_eq!(queued.status, TaskStatus::Queued, "{:?}", app.error_message);
+    let review = queued.graph.as_ref().unwrap().step("review").unwrap();
+    assert_eq!(
+        review.prompt_catalog_id,
+        "workflow.plan_implement_review.review"
+    );
+    assert_eq!(review.output_type_title(), Some("ReviewResult"));
+    assert_eq!(queued.graph, saved.graph);
+    assert_eq!(queued.prompt_snapshot, saved.prompt_snapshot);
+}
+
+#[test]
 fn backlog_launch_reloads_persisted_item_before_confirmation_and_queueing() {
     let (_temp, root) = temp_git_root();
     let (dependency, _) = write_completed_ask_task(&root, "ask", "Dependency", "# Answer");
@@ -46653,21 +46676,41 @@ fn seed_plan_approval_run(root: &Utf8Path, plan: &str) -> TaskMetadata {
 }
 
 fn seed_review_approval_run(root: &Utf8Path, review_artifact: serde_json::Value) -> RecentTask {
-    let mut run = waiting_question_task_with_id(
-        root,
-        None,
-        "review",
-        "review",
-        "Review blocked the workflow. Continue, retry/rework, or stop the task.",
-        UserQuestionPresentation::ReviewApproval {
-            review_step: "review".to_owned(),
-        },
-        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
-    );
-    run.metadata.graph = Some(workflow_render_test_graph());
+    let mut run = reworkable_review_blocked_task(root);
+    run.metadata.set_status(TaskStatus::WaitingForUser);
+    run.metadata
+        .step_mut("review")
+        .unwrap()
+        .mark_waiting_for_user();
     let store = ArtifactStore::find_from(root, run.metadata.id).unwrap();
     store.replace_metadata(&run.metadata).unwrap();
     write_review_artifact(&run, review_artifact);
+    run
+}
+
+fn set_legacy_review_graph(metadata: &mut TaskMetadata) {
+    let graph = metadata.graph.as_ref().unwrap();
+    let mut steps = graph.steps().to_vec();
+    let review = steps.iter_mut().find(|step| step.id == "review").unwrap();
+    review.prompt_catalog_id = "workflow.plan_implement_review.review".to_owned();
+    review.output_schema = crate::structured_output::normalize_schema(json!(
+        schemars::schema_for!(crate::workflows::types::LegacyReviewResult)
+    ))
+    .unwrap();
+    let mut builder = WorkflowGraph::builder().steps(steps);
+    if let Some(id) = graph.final_step_id() {
+        builder = builder.final_step(id);
+    }
+    metadata.graph = Some(builder.build().unwrap());
+}
+
+fn seed_legacy_review_approval_run(root: &Utf8Path, artifact: serde_json::Value) -> RecentTask {
+    let mut run = seed_review_approval_run(root, artifact);
+    set_legacy_review_graph(&mut run.metadata);
+    ArtifactStore::open(root, run.metadata.id)
+        .unwrap()
+        .replace_metadata(&run.metadata)
+        .unwrap();
     run
 }
 
@@ -58359,6 +58402,12 @@ fn waiting_question_task_with_id(
     metadata.status = TaskStatus::WaitingForUser;
     metadata.created_at = created_at;
     metadata.updated_at = created_at;
+    if matches!(
+        presentation,
+        UserQuestionPresentation::ReviewApproval { .. }
+    ) {
+        metadata.graph = Some(workflow_render_test_graph());
+    }
     if is_git_conflict_resolution {
         let checks_step = crate::workflows::types::Step::tool::<RunChecksResult>(
             "checks",
@@ -58519,11 +58568,7 @@ fn waiting_question_task_with_id(
             store
                 .write_artifact(
                     review_step,
-                    &serde_json::json!({
-                        "verdict": "block",
-                        "summary": "checkpoint artifact",
-                        "findings": []
-                    }),
+                    &serde_json::json!({"blockers": ["checkpoint artifact"]}),
                     &serde_json::json!({"type": "object"}),
                 )
                 .unwrap();
@@ -59455,19 +59500,7 @@ fn reworkable_review_blocked_task(root: &Utf8Path) -> RecentTask {
     store
         .write_artifact(
             "review",
-            &serde_json::json!({
-                "verdict": "block",
-                "findings": [{
-                    "category": "correctness",
-                    "severity": "high",
-                    "blocking": true,
-                    "location": {"path": "README.md", "line_start": 1, "line_end": 1},
-                    "issue": "blocked",
-                    "evidence": "the behavior is incorrect",
-                    "recommendation": "correct the behavior"
-                }],
-                "summary": "blocked"
-            }),
+            &serde_json::json!({"blockers": ["README.md:1 describes the blocked behavior"]}),
             &serde_json::json!({"type": "object"}),
         )
         .unwrap();

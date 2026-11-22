@@ -183,7 +183,7 @@ fn write_connector_backlog_task(base: &Utf8Path, item: &ConnectorBacklogItem) ->
     };
     metadata.title = item.title.clone();
     metadata.prompt = item.prompt.clone();
-    metadata.workflow_id = item.workflow_id.clone();
+    metadata.set_backlog_workflow(&item.workflow_id);
     metadata.target = base.to_path_buf();
     metadata.input = Some(input);
     metadata.kind = TaskKind::Workflow;
@@ -350,6 +350,11 @@ mod tests {
         let store = ArtifactStore::find_from(&root, id).unwrap();
         let mut metadata = store.read_metadata().unwrap();
         metadata.favorite = true;
+        let registry = crate::workflows::built_in_registry().unwrap();
+        let workflow = registry.require(&metadata.workflow_id).unwrap();
+        metadata.graph = Some(workflow.graph(metadata.input.as_ref().unwrap()).unwrap());
+        let catalog = crate::prompt_catalog::PromptCatalog::load_for_target(&root).unwrap();
+        metadata.prompt_snapshot = Some(Box::new(catalog.snapshot_for_workflow(workflow.id())));
         store.replace_metadata(&metadata).unwrap();
 
         item.title = "Updated title".to_owned();
@@ -361,6 +366,8 @@ mod tests {
 
         let metadata = store.read_metadata().unwrap();
         assert!(metadata.favorite);
+        assert!(metadata.graph.is_none());
+        assert!(metadata.prompt_snapshot.is_none());
         assert_eq!(metadata.created_at, created_at);
         assert_eq!(metadata.status, TaskStatus::Backlog);
         assert_eq!(

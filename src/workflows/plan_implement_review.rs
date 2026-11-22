@@ -91,7 +91,7 @@ fn review_step() -> Step {
     static_step(Step::harness::<ReviewResult>(
         REVIEW_STEP,
         HarnessKind::Codex,
-        "workflow.plan_implement_review.review",
+        "workflow.plan_implement_review.review_v2",
         deps(&[PLAN_STEP, IMPLEMENT_STEP, CHECKS_STEP]),
         StepMode::ReadOnly,
         HARNESS_STEP_TIMEOUT,
@@ -253,10 +253,10 @@ mod tests {
         assert!(step.timeout().is_zero());
         assert_eq!(step.permission, PermissionPosture::ReadOnly);
         assert_eq!(step.automation, StepAutomationMode::Manual);
-        assert_eq!(step.output_type_title(), Some("ReviewResult"));
+        assert_eq!(step.output_type_title(), Some("ReviewResultV2"));
         assert_eq!(
             step.prompt_catalog_id,
-            "workflow.plan_implement_review.review"
+            "workflow.plan_implement_review.review_v2"
         );
     }
 

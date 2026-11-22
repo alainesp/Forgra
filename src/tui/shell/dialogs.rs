@@ -1,4 +1,5 @@
 use super::*;
+use crate::task_runner::parse_review_artifact;
 use crate::tui::expandable_cards::ExpandableCardController;
 use crate::user_questions::{
     is_none_of_the_above_option as is_none_of_the_above,
@@ -3705,10 +3706,10 @@ fn implementation_changed_files(result: &ImplementationResult) -> Vec<String> {
     paths
 }
 
-fn blocking_review(question: &UserQuestionDialog) -> Option<&ReviewResult> {
+fn blocking_review(question: &UserQuestionDialog) -> Option<&ReviewArtifact> {
     match (&question.presentation, question.checkpoint_body.as_ref()) {
         (UserQuestionPresentation::ReviewApproval { .. }, Some(CheckpointBody::Review(review)))
-            if review.verdict == ReviewVerdict::Block =>
+            if review.is_blocking() =>
         {
             Some(review)
         }
@@ -4086,7 +4087,16 @@ fn approval_dialog_body(
                 body_width as usize,
             )
         }
-        Some(CheckpointBody::Review(review)) => {
+        Some(CheckpointBody::Review(ReviewArtifact::Current(review))) => {
+            let text = review
+                .blockers
+                .iter()
+                .map(|blocker| format!("- {blocker}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            SelectableDialogBody::from_exact_text(Text::from(text), body_width as usize)
+        }
+        Some(CheckpointBody::Review(ReviewArtifact::Legacy(review))) => {
             let model = review_checkpoint_body_text(review, state, palette, icon_mode);
             SelectableDialogBody::from_exact_text(model.text, body_width as usize)
         }
@@ -4371,7 +4381,7 @@ struct ReviewCheckpointBodyText {
 }
 
 fn review_checkpoint_body_text(
-    review: &ReviewResult,
+    review: &LegacyReviewResult,
     state: Option<&UserQuestionUiState>,
     palette: ThemePalette,
     icon_mode: IconMode,
@@ -4477,7 +4487,7 @@ fn review_checkpoint_body_text(
 }
 
 fn review_visible_finding_indices(
-    review: &ReviewResult,
+    review: &LegacyReviewResult,
     filter: ReviewFindingFilter,
 ) -> Vec<usize> {
     review
@@ -4498,7 +4508,9 @@ fn review_filter_hit_row(
     palette: ThemePalette,
     icon_mode: IconMode,
 ) -> Option<usize> {
-    let Some(CheckpointBody::Review(review)) = question.checkpoint_body.as_ref() else {
+    let Some(CheckpointBody::Review(ReviewArtifact::Legacy(review))) =
+        question.checkpoint_body.as_ref()
+    else {
         return None;
     };
     let source = review_checkpoint_body_text(review, state, palette, icon_mode);
@@ -4511,25 +4523,26 @@ fn review_filter_hit_row(
 }
 
 fn review_checkpoint_verdict_parts(
-    review: &ReviewResult,
+    review: &ReviewArtifact,
     palette: ThemePalette,
     icon_mode: IconMode,
 ) -> (&'static str, &'static str, Style) {
-    match review.verdict {
-        ReviewVerdict::Pass => (
-            "Review passed",
-            review_pass_icon(icon_mode),
-            Style::default()
-                .fg(palette.success)
-                .add_modifier(Modifier::BOLD),
-        ),
-        ReviewVerdict::Block => (
+    if review.is_blocking() {
+        (
             "Review found blocking issues",
             review_block_icon(icon_mode),
             Style::default()
                 .fg(palette.error)
                 .add_modifier(Modifier::BOLD),
-        ),
+        )
+    } else {
+        (
+            "Review passed",
+            review_pass_icon(icon_mode),
+            Style::default()
+                .fg(palette.success)
+                .add_modifier(Modifier::BOLD),
+        )
     }
 }
 
@@ -4748,7 +4761,7 @@ fn approval_dialog_default_button(question: &UserQuestionDialog) -> ApprovalButt
         UserQuestionPresentation::ReviewApproval { .. }
     ) {
         return match question.checkpoint_body.as_ref() {
-            Some(CheckpointBody::Review(review)) if review.verdict == ReviewVerdict::Pass => {
+            Some(CheckpointBody::Review(review)) if !review.is_blocking() => {
                 ApprovalButton::Continue
             }
             _ => ApprovalButton::Retry,
@@ -7544,9 +7557,18 @@ impl TuiApp {
             }
             UserQuestionPresentation::ReviewApproval { review_step } => {
                 let artifact_path = checkpoint_artifact_path(run, review_step);
-                match read_json::<ReviewResult>(artifact_path) {
-                    Ok(review) => Some(CheckpointBody::Review(review)),
-                    Err(_) => Some(CheckpointBody::Text(
+                let step = run
+                    .metadata
+                    .graph
+                    .as_ref()
+                    .and_then(|graph| graph.step(review_step));
+                match step.and_then(|step| {
+                    read_json(artifact_path)
+                        .and_then(|value| parse_review_artifact(step, value))
+                        .ok()
+                }) {
+                    Some(review) => Some(CheckpointBody::Review(review)),
+                    None => Some(CheckpointBody::Text(
                         "Review artifact could not be parsed.".to_owned(),
                     )),
                 }
@@ -7842,8 +7864,8 @@ impl TuiApp {
             return Ok(());
         }
         if matches!(
-            question.presentation,
-            UserQuestionPresentation::ReviewApproval { .. }
+            question.checkpoint_body,
+            Some(CheckpointBody::Review(ReviewArtifact::Legacy(_)))
         ) && matches!(key.code, KeyCode::Char('f' | 'F'))
         {
             self.toggle_review_finding_filter(&question);

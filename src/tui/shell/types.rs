@@ -658,7 +658,7 @@ pub(in crate::tui) struct UserQuestionDialog {
 pub(in crate::tui) enum CheckpointBody {
     Text(String),
     Implementation(ImplementationResult),
-    Review(ReviewResult),
+    Review(ReviewArtifact),
     GitConflictResolution(GitConflictResolutionCheckpoint),
 }
 

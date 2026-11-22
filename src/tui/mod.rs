@@ -118,7 +118,7 @@ mod deps {
         AuditCodebaseFinding, AuditCodebaseGap, AuditCodebaseModule, AuditCodebaseModulesResult,
         AuditCodebaseSummaryResult, FeatureSuggestion, FeatureSuggestionsResult,
         ForEachItemsResult, GitConflictResolutionCheckpoint, HarnessImageAttachment, HarnessKind,
-        HarnessRole, ImplementationResult, PermissionPosture, ReviewResult, ReviewVerdict,
+        HarnessRole, ImplementationResult, LegacyReviewResult, PermissionPosture, ReviewArtifact,
         RunChecksResult, Step, StepArtifactFormat, StepAutomationMode, StepCheckpointKind,
         StepKind, StepMode, ToolSpec, UserQuestionOption, UserQuestionPresentation, WorkflowGraph,
         WorkflowInput,

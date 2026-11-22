@@ -860,6 +860,7 @@ fn fake_json_value_for_schema(schema_title: Option<&str>) -> Value {
             "file_line_stats": null,
             "patch_artifact": null
         }),
+        Some("ReviewResultV2") => json!({"blockers": []}),
         Some("ReviewResult") => json!({
             "verdict": "pass",
             "findings": [],

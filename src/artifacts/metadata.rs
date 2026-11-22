@@ -870,6 +870,14 @@ impl TaskMetadata {
         self.touch();
     }
 
+    pub(crate) fn set_backlog_workflow(&mut self, workflow_id: &str) {
+        if self.workflow_id != workflow_id {
+            self.workflow_id = workflow_id.to_owned();
+            self.graph = None;
+            self.prompt_snapshot = None;
+        }
+    }
+
     pub fn step_mut(&mut self, id: &str) -> Result<&mut StepTaskMetadata> {
         self.steps
             .iter_mut()

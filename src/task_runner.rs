@@ -89,11 +89,11 @@ use crate::workflows::types::{
     AuditConfidence, CheckCommandResult, CollectPatchResult, CommitMessage, ConflictBlockerKind,
     ConflictResolutionResult, FeatureSuggestionsResult, FinalWorkflowResult, ForEachItemsResult,
     GateResult, GitConflictResolutionCheckpoint, HarnessImageAttachment, HarnessKind, HarnessRole,
-    ImplementationFileLineStats, PermissionPosture, ResearchEvidenceKind, ResearchStatus,
-    ReviewResult, ReviewVerdict, RunChecksResult, Step, StepArtifactFormat, StepAutomationMode,
-    StepCheckpointKind, StepKind, StepMode, ToolSpec, UserQuestion, UserQuestionOption,
-    UserQuestionPresentation, WorkflowGraph, WorkflowInput, feature_suggestion_title_key,
-    validate_conflict_resolution_contract,
+    ImplementationFileLineStats, LegacyReviewResult, PermissionPosture, ResearchEvidenceKind,
+    ResearchStatus, ReviewArtifact, ReviewResult, ReviewVerdict, RunChecksResult, Step,
+    StepArtifactFormat, StepAutomationMode, StepCheckpointKind, StepKind, StepMode, ToolSpec,
+    UserQuestion, UserQuestionOption, UserQuestionPresentation, WorkflowGraph, WorkflowInput,
+    feature_suggestion_title_key, validate_conflict_resolution_contract,
 };
 
 const USER_ABORT_ERROR: &str = "aborted by user";
@@ -174,7 +174,7 @@ pub(crate) fn historical_auto_learn_test_graph() -> WorkflowGraph {
     .expect("historical auto-learn checks step is valid")
     .with_description("Validate the docs patch has no whitespace errors")
     .with_timeout(Duration::from_secs(30 * 60));
-    let review = Step::harness::<ReviewResult>(
+    let review = Step::harness::<LegacyReviewResult>(
         "review",
         HarnessKind::Codex,
         "workflow.__auto_learn.review",
@@ -1998,8 +1998,6 @@ impl TaskRunner {
         options: TaskOptions,
     ) -> Result<TaskOutcome> {
         let workflow = self.registry.require(workflow_id)?;
-        let graph = workflow.graph(&input)?;
-        let graph = effective_prepared_graph(workflow_id, graph, &options)?;
         let target = normalize_existing_dir(&input.target, "target")?;
         let repo = prepare_target(&target)?;
         let settings = load_graph_execution_settings(&repo)?;
@@ -2008,9 +2006,13 @@ impl TaskRunner {
         let mut metadata = store.read_metadata()?;
         ensure_existing_workflow_task_can_be_prepared(&metadata)?;
         let options = options_with_existing_workflow_metadata(options, &metadata);
+        metadata.set_backlog_workflow(workflow_id);
+        let graph = match metadata.graph.take() {
+            Some(graph) => graph,
+            None => effective_prepared_graph(workflow_id, workflow.graph(&input)?, &options)?,
+        };
         let bypassed_steps = graph_bypass_steps(&graph, options.bypass_steps())?;
 
-        metadata.workflow_id = workflow_id.to_owned();
         metadata.target = target;
         metadata.input = Some(input);
         metadata.kind = TaskKind::Workflow;
@@ -3853,7 +3855,7 @@ impl TaskRunner {
                 }
                 ToolSpec::Gate { artifact } => {
                     let gated = store.read_artifact(artifact)?;
-                    let passed = gate_artifact_passed(&gated);
+                    let passed = gate_artifact_passed(graph.step(artifact), gated)?;
                     let summary = if passed {
                         format!("artifact '{artifact}' passed gate")
                     } else {
@@ -5083,9 +5085,8 @@ fn handle_completed_step(
     }
     let automation = run_options.resolved_step_automation(step);
     if let Some(StepCheckpointKind::ReviewResult) = step.checkpoint_kind() {
-        let review: ReviewResult = serde_json::from_value(output.as_json()?.clone())
-            .with_context(|| format!("reading review artifact '{}'", step.id))?;
-        if review.verdict == ReviewVerdict::Block {
+        let review = parse_review_artifact(step, output.as_json()?.clone())?;
+        if review.is_blocking() {
             return match automation {
                 StepAutomationMode::Automatic => {
                     let implement_step = review_rework_implement_step(graph, step)?;
@@ -5670,7 +5671,21 @@ fn answer_kind_for_harness_question(kind: HarnessQuestionKind) -> StepUserAnswer
     }
 }
 
-fn review_rework_feedback(review: &ReviewResult) -> String {
+pub(crate) fn parse_review_artifact(step: &Step, value: Value) -> Result<ReviewArtifact> {
+    match step.output_type_title() {
+        Some("ReviewResultV2") => parse_review_blockers(value).map(ReviewArtifact::Current),
+        Some("ReviewResult") => serde_json::from_value(value)
+            .map(ReviewArtifact::Legacy)
+            .with_context(|| format!("reading legacy review artifact '{}'", step.id)),
+        _ => bail!("step '{}' has no saved review schema", step.id),
+    }
+}
+
+fn review_rework_feedback(review: &ReviewArtifact) -> String {
+    let review = match review {
+        ReviewArtifact::Current(review) => return review.blockers.join("\n"),
+        ReviewArtifact::Legacy(review) => review,
+    };
     let mut parts = vec![review.summary.trim().to_owned()];
     for finding in &review.findings {
         let location = finding
@@ -8076,22 +8091,25 @@ async fn run_static_check_command(
     }
 }
 
-fn gate_artifact_passed(value: &Value) -> bool {
+fn gate_artifact_passed(source: Option<&Step>, value: Value) -> Result<bool> {
+    if source.and_then(Step::output_type_title) == Some("ReviewResultV2") {
+        return Ok(parse_review_blockers(value)?.blockers.is_empty());
+    }
     if value
         .get("verdict")
         .and_then(Value::as_str)
         .is_some_and(|verdict| verdict == "block")
     {
-        return false;
+        return Ok(false);
     }
     if value
         .get("passed")
         .and_then(Value::as_bool)
         .is_some_and(|passed| !passed)
     {
-        return false;
+        return Ok(false);
     }
-    true
+    Ok(true)
 }
 
 fn finalize_result_artifact(
@@ -8248,9 +8266,8 @@ pub fn accept_plan_approval(base: &Utf8Path, task_id: Uuid, step_id: &str) -> Re
             complete_existing_step_artifact(&store, &mut metadata, &step)?;
         }
         WaitingCheckpointStep::Review { step, .. } => {
-            let review: ReviewResult = serde_json::from_value(store.read_artifact(&step.id)?)
-                .with_context(|| format!("reading review artifact '{}'", step.id))?;
-            if review.verdict == ReviewVerdict::Block {
+            let review = parse_review_artifact(&step, store.read_artifact(&step.id)?)?;
+            if review.is_blocking() {
                 bail!(
                     "blocking review '{}' requires an explicit override confirmation",
                     step.id
@@ -8281,18 +8298,11 @@ pub fn override_blocking_review_approval(
     let WaitingCheckpointStep::Review { step, .. } = approval else {
         bail!("step '{step_id}' is not a review approval checkpoint");
     };
-    let review: ReviewResult = serde_json::from_value(store.read_artifact(&step.id)?)
-        .with_context(|| format!("reading review artifact '{}'", step.id))?;
-    if review.verdict != ReviewVerdict::Block {
+    let review = parse_review_artifact(&step, store.read_artifact(&step.id)?)?;
+    if !review.is_blocking() {
         bail!("review '{}' is not blocking", step.id);
     }
-    let blockers = review
-        .findings
-        .iter()
-        .filter(|finding| finding.blocking)
-        .map(|finding| finding.issue.trim())
-        .filter(|issue| !issue.is_empty())
-        .collect::<Vec<_>>();
+    let blockers = review.blocker_texts();
     if blockers.is_empty() {
         bail!(
             "blocking review '{}' contains no validated blockers",
@@ -8340,9 +8350,7 @@ pub fn reject_plan_approval(
             implement_step,
         } => {
             let feedback = if feedback.is_empty() {
-                let review: ReviewResult =
-                    serde_json::from_value(store.read_artifact(&step.id)?)
-                        .with_context(|| format!("reading review artifact '{}'", step.id))?;
+                let review = parse_review_artifact(&step, store.read_artifact(&step.id)?)?;
                 review_rework_feedback(&review)
             } else {
                 feedback.to_owned()
@@ -8560,9 +8568,8 @@ fn load_waiting_approval_step(
             state,
         )),
         Some(StepCheckpointKind::ReviewResult) => {
-            let review: ReviewResult = serde_json::from_value(store.read_artifact(&step.id)?)
-                .with_context(|| format!("reading review artifact '{}'", step.id))?;
-            if review.verdict != ReviewVerdict::Block {
+            let review = parse_review_artifact(&step, store.read_artifact(&step.id)?)?;
+            if !review.is_blocking() {
                 return Ok((
                     store,
                     metadata,
@@ -8669,10 +8676,10 @@ fn blocked_checkpoint_step(
             let Ok(review_value) = store.read_artifact(&step.id) else {
                 return Ok(None);
             };
-            let Ok(review) = serde_json::from_value::<ReviewResult>(review_value) else {
+            let Ok(review) = parse_review_artifact(step, review_value) else {
                 return Ok(None);
             };
-            if review.verdict != ReviewVerdict::Block {
+            if !review.is_blocking() {
                 return Ok(None);
             }
             let Ok(implement_step) = review_rework_implement_step(graph, step) else {
@@ -9647,7 +9654,8 @@ fn validate_workflow_output_semantics(
     match step.output_type_title() {
         Some("ImplementationResult") => validate_implementation_result_semantics(value),
         Some("AutoLearnResult") => validate_auto_learn_semantics(value, false),
-        Some("ReviewResult") => validate_review_semantics(value),
+        Some("ReviewResultV2") => parse_review_blockers(value.clone()).map(|_| ()),
+        Some("ReviewResult") => validate_legacy_review_semantics(value),
         Some("FeatureSuggestionsResult") => validate_feature_suggestions_semantics(value),
         Some("ForEachItemsResult") => validate_for_each_items_semantics(value, context),
         Some("AuditCodebaseModulesResult") => {
@@ -9744,8 +9752,23 @@ fn validate_auto_learn_semantics(value: &Value, runtime_fields_ready: bool) -> R
     )
 }
 
-fn validate_review_semantics(value: &Value) -> Result<()> {
-    let output: ReviewResult = serde_json::from_value(value.clone())
+fn parse_review_blockers(value: Value) -> Result<ReviewResult> {
+    let output: ReviewResult = serde_json::from_value(value).context("reading review blockers")?;
+    if output.blockers.len() > 20 {
+        bail!("review may contain at most 20 blockers");
+    }
+    let mut seen = BTreeSet::new();
+    for blocker in &output.blockers {
+        require_non_blank("review blocker", blocker)?;
+        if !seen.insert(normalized_key(blocker)) {
+            bail!("review contains duplicate blockers");
+        }
+    }
+    Ok(output)
+}
+
+fn validate_legacy_review_semantics(value: &Value) -> Result<()> {
+    let output: LegacyReviewResult = serde_json::from_value(value.clone())
         .with_context(|| "parsing ReviewResult after schema validation")?;
     require_non_blank("ReviewResult.summary", &output.summary)?;
     let mut seen = BTreeSet::new();
@@ -12082,7 +12105,7 @@ mod tests {
         match id {
             "plan" => "workflow.plan_implement_review.plan",
             "implement" => "workflow.plan_implement_review.implement",
-            "review" => "workflow.plan_implement_review.review",
+            "review" => "workflow.plan_implement_review.review_v2",
             "git" => "workflow.plan_implement_review.git",
             "auto_learn" => "workflow.__auto_learn.auto_learn",
             "suggest_features" => "workflow.__suggest_features.suggest_features",
@@ -12246,19 +12269,7 @@ mod tests {
         store
             .write_artifact(
                 "review",
-                &json!({
-                    "verdict": "block",
-                    "findings": [{
-                        "category": "correctness",
-                        "severity": "high",
-                        "blocking": true,
-                        "location": null,
-                        "issue": "blocked fixture issue",
-                        "evidence": "fixture evidence",
-                        "recommendation": "fix the fixture issue"
-                    }],
-                    "summary": "blocked"
-                }),
+                &json!({"blockers": ["blocked fixture issue"]}),
                 &json!({"type": "object"}),
             )
             .unwrap();
@@ -12516,7 +12527,7 @@ mod tests {
         store
             .write_artifact(
                 "review",
-                &json!({"verdict": "pass", "findings": [], "summary": "ok"}),
+                &json!({"blockers": []}),
                 &json!({"type": "object"}),
             )
             .unwrap();
@@ -13018,11 +13029,7 @@ mod tests {
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
             (
                 "git_conflict_resolution".into(),
@@ -14182,16 +14189,8 @@ mod tests {
             (
                 "review".into(),
                 vec![
-                    FakeAction::json(json!({
-                        "verdict": "pass",
-                        "findings": [],
-                        "summary": "ok"
-                    })),
-                    FakeAction::json(json!({
-                        "verdict": "pass",
-                        "findings": [],
-                        "summary": "ok"
-                    })),
+                    FakeAction::json(json!({"blockers": []})),
+                    FakeAction::json(json!({"blockers": []})),
                 ],
             ),
         ]));
@@ -14322,11 +14321,7 @@ mod tests {
                             fs::read_to_string(request.cwd.join("README.md"))?,
                             "first\n"
                         );
-                        scripted_json_response(json!({
-                            "verdict": "pass",
-                            "findings": [],
-                            "summary": "ok"
-                        }))
+                        scripted_json_response(json!({"blockers": []}))
                     }),
                     scripted_action(|request| {
                         assert_eq!(
@@ -14337,11 +14332,7 @@ mod tests {
                             fs::read_to_string(request.cwd.join("README.md"))?,
                             "first\nsecond\n"
                         );
-                        scripted_json_response(json!({
-                            "verdict": "pass",
-                            "findings": [],
-                            "summary": "ok"
-                        }))
+                        scripted_json_response(json!({"blockers": []}))
                     }),
                 ],
             ),
@@ -14467,16 +14458,8 @@ mod tests {
             (
                 "review".into(),
                 vec![
-                    FakeAction::json(json!({
-                        "verdict": "pass",
-                        "findings": [],
-                        "summary": "ok"
-                    })),
-                    FakeAction::json(json!({
-                        "verdict": "pass",
-                        "findings": [],
-                        "summary": "ok"
-                    })),
+                    FakeAction::json(json!({"blockers": []})),
+                    FakeAction::json(json!({"blockers": []})),
                 ],
             ),
         ]));
@@ -15843,11 +15826,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
         ]));
         let runner = fake_runner(Box::new(SkillShadowWorkflow), fake.clone());
@@ -15931,11 +15910,7 @@ exit 1
         write_test_skill(&target, "source-skill");
         let fake = Arc::new(FakeHarnessAdapter::with_actions([(
             "review".into(),
-            vec![FakeAction::json(json!({
-                "verdict": "pass",
-                "findings": [],
-                "summary": "ok"
-            }))],
+            vec![FakeAction::json(json!({"blockers": []}))],
         )]));
         let runner = fake_runner(Box::new(SkillShadowWorkflow), fake.clone());
         let prepared = runner
@@ -18108,11 +18083,7 @@ exit 1
             (
                 "review".into(),
                 vec![scripted_action(|_| {
-                    scripted_json_response(json!({
-                        "verdict": "pass",
-                        "findings": [],
-                        "summary": "ok"
-                    }))
+                    scripted_json_response(json!({"blockers": []}))
                 })],
             ),
             (
@@ -19477,11 +19448,7 @@ exit 1
                         fs::read_to_string(request.cwd.join("README.md"))?,
                         "implementation\n"
                     );
-                    scripted_json_response(json!({
-                        "verdict": "pass",
-                        "findings": [],
-                        "summary": "ok"
-                    }))
+                    scripted_json_response(json!({"blockers": []}))
                 })],
             ),
         ]));
@@ -19572,11 +19539,7 @@ exit 1
                         fs::read_to_string(request.cwd.join("README.md"))?,
                         "resolved lifecycle\n"
                     );
-                    scripted_json_response(json!({
-                        "verdict": "pass",
-                        "findings": [],
-                        "summary": "ok"
-                    }))
+                    scripted_json_response(json!({"blockers": []}))
                 })],
             ),
         ]));
@@ -19666,11 +19629,7 @@ exit 1
                             "advanced before ask\n",
                             "advance before ask",
                         )?;
-                        scripted_json_response(json!({
-                            "verdict": "pass",
-                            "findings": [],
-                            "summary": "ok"
-                        }))
+                        scripted_json_response(json!({"blockers": []}))
                     }
                 })],
             ),
@@ -19969,11 +19928,7 @@ exit 1
                         fs::read_to_string(request.cwd.join("README.md"))?,
                         "resolved second\n"
                     );
-                    scripted_json_response(json!({
-                        "verdict": "pass",
-                        "findings": [],
-                        "summary": "ok"
-                    }))
+                    scripted_json_response(json!({"blockers": []}))
                 })],
             ),
         ]));
@@ -20395,14 +20350,13 @@ exit 1
             StepMode::ReadOnly,
         )
         .unwrap();
-        let mut review = read_only_step::<ReviewResult>(
+        let review = read_only_step::<ReviewResult>(
             "review",
             HarnessKind::FakeCodex,
             vec!["plan".into(), "implement".into(), "checks".into()],
         )
         .unwrap()
         .with_harness_role(HarnessRole::WorkflowReview);
-        review.prompt_catalog_id = "workflow.plan_implement_review.review".to_owned();
         let graph = WorkflowGraph::new(vec![
             plan.clone(),
             implement.clone(),
@@ -20430,6 +20384,12 @@ exit 1
         ];
         metadata.graph = Some(graph.clone());
         let store = ArtifactStore::create(&target, &metadata).unwrap();
+        store
+            .write_markdown_artifact("plan", "Rejected plan draft")
+            .unwrap();
+        store
+            .append_plan_revision("plan", "plan", "Revise the implementation scope")
+            .unwrap();
         store
             .write_markdown_artifact(
                 "plan",
@@ -20473,25 +20433,32 @@ exit 1
             )
             .unwrap();
 
+        store
+            .write_artifact("review", &json!({"blockers": []}), &review.output_schema)
+            .unwrap();
+        store
+            .append_step_retry_feedback("review", "Check the revised scope again")
+            .unwrap();
         let prompt = render_prompt(&review, &graph, &store).unwrap();
 
         assert_eq!(
             review.required_artifacts,
             ["plan", "implement", "checks"].map(str::to_owned)
         );
-        assert!(prompt.starts_with("## Objective\nReview the implementation"));
-        assert!(prompt.contains("Binding accepted plan:"));
+        assert!(prompt.starts_with(
+            "## Objective\nInspect the isolated worktree and git diff against the approved plan."
+        ));
+        assert!(prompt.contains("## Original Plan\n# Approved Plan"));
         assert_eq!(prompt.matches(ACCEPTED_PLAN_SENTINEL).count(), 1);
         assert!(!prompt.contains(ORIGINAL_GOAL_SENTINEL));
         assert!(!prompt.contains(IMPLEMENTATION_RESULT_SENTINEL));
         assert!(!prompt.contains(CHECKS_RESULT_SENTINEL));
         assert!(!prompt.contains(PATCH_SENTINEL));
-        assert!(prompt.contains("Inspect the isolated worktree and git diff directly"));
         assert!(prompt.contains("User answers to harness questions"));
         assert!(prompt.contains("Use the accepted plan"));
-        assert!(prompt.contains("`verdict` is `pass` or `block`"));
-        assert!(prompt.contains("`line_start`"));
-        assert!(prompt.contains("A `block` verdict requires at least one blocking finding"));
+        assert!(prompt.contains("Check the revised scope again"));
+        assert!(!prompt.contains("Rejected plan draft"));
+        assert!(prompt.contains("Return exactly one JSON object with a `blockers` array."));
         assert!(!prompt.contains("ReviewResult V2"));
     }
 
@@ -20581,11 +20548,7 @@ exit 1
         store
             .write_artifact(
                 "review",
-                &json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "review body sentinel"
-                }),
+                &json!({"blockers": ["review body sentinel"]}),
                 &review.output_schema,
             )
             .unwrap();
@@ -20642,7 +20605,7 @@ exit 1
             StepMode::ReadOnly,
         )
         .unwrap();
-        let review = read_only_step::<ReviewResult>(
+        let review = read_only_step::<LegacyReviewResult>(
             "review",
             HarnessKind::FakeCodex,
             vec!["auto_learn".into(), "checks".into()],
@@ -21449,6 +21412,75 @@ exit 1
     }
 
     #[tokio::test]
+    async fn saved_legacy_review_resumes_with_original_prompt_schema_and_advisory() {
+        let (_temp, target) = temp_git_repo();
+        let old_id = "workflow.plan_implement_review.review";
+        let mut step =
+            read_only_step::<LegacyReviewResult>("review", HarnessKind::FakeCodex, Vec::new())
+                .unwrap()
+                .with_automation(StepAutomationMode::Manual);
+        step.prompt_catalog_id = old_id.to_owned();
+        let artifact = json!({
+            "verdict": "pass",
+            "summary": "The approved plan is implemented.",
+            "findings": [{
+                "category": "optional_improvement",
+                "severity": "low",
+                "blocking": false,
+                "location": null,
+                "issue": "An example would help",
+                "evidence": "The guide describes the command in prose",
+                "recommendation": "Add a usage example"
+            }]
+        });
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "review".into(),
+            vec![FakeAction::json(artifact.clone())],
+        )]));
+        let runner = fake_runner(Box::new(SingleStepWorkflow { step }), fake.clone());
+        let prepared = runner
+            .prepare_start_with_options(
+                "single",
+                workflow_input(&target, "historical review"),
+                1,
+                TaskOptions::default(),
+            )
+            .unwrap();
+        let store = ArtifactStore::open(&target, prepared.task_id).unwrap();
+        let mut metadata = store.read_metadata().unwrap();
+        metadata
+            .prompt_snapshot
+            .as_deref_mut()
+            .unwrap()
+            .templates
+            .insert(
+                old_id.to_owned(),
+                crate::prompt_catalog::PromptSnapshotEntry {
+                    template: "Historical review override".to_owned(),
+                    default_hash: "legacy".to_owned(),
+                },
+            );
+        store.replace_metadata(&metadata).unwrap();
+
+        let waiting = runner.resume(&target, prepared.task_id).await.unwrap();
+        assert_eq!(waiting.status, TaskStatus::WaitingForUser);
+        let requests = fake.requests();
+        assert_eq!(
+            requests[0].prompt.lines().next(),
+            Some("Historical review override")
+        );
+        let question = read_queued_user_question(&store, "review").unwrap();
+        assert_eq!(question.output_schema["title"], "ReviewResult");
+        let reopened = runner.resume(&target, prepared.task_id).await.unwrap();
+        assert_eq!(reopened.status, TaskStatus::WaitingForUser);
+        accept_plan_approval(&target, prepared.task_id, "review").unwrap();
+        let completed = runner.resume(&target, prepared.task_id).await.unwrap();
+        assert_eq!(completed.status, TaskStatus::Completed);
+        assert_eq!(store.read_artifact("review").unwrap(), artifact);
+        assert_eq!(fake.calls(), ["review"]);
+    }
+
+    #[tokio::test]
     async fn review_manual_block_waits_and_dismiss_blocks_run() {
         let (_temp, target) = temp_git_repo();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
@@ -21472,19 +21504,9 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "block",
-                    "findings": [{
-                        "category": "correctness",
-                        "severity": "high",
-                        "blocking": true,
-                        "location": {"path": "README.md", "line_start": 1, "line_end": 1},
-                        "issue": "blocked",
-                        "evidence": "README.md demonstrates the issue",
-                        "recommendation": "Resolve the issue"
-                    }],
-                    "summary": "blocked"
-                }))],
+                vec![FakeAction::json(
+                    json!({"blockers": ["README.md:1 still describes the blocked behavior."]}),
+                )],
             ),
         ]));
         let runner = fake_runner(
@@ -21562,24 +21584,10 @@ exit 1
             (
                 "review".into(),
                 vec![
-                    FakeAction::json(json!({
-                        "verdict": "block",
-                        "findings": [{
-                            "category": "correctness",
-                            "severity": "high",
-                            "blocking": true,
-                            "location": {"path": "README.md", "line_start": 1, "line_end": 1},
-                            "issue": "blocked",
-                            "evidence": "README.md demonstrates the issue",
-                            "recommendation": "Resolve the issue"
-                        }],
-                        "summary": "blocked"
-                    })),
-                    FakeAction::json(json!({
-                        "verdict": "pass",
-                        "findings": [],
-                        "summary": "ok"
-                    })),
+                    FakeAction::json(
+                        json!({"blockers": ["README.md:1 still describes the blocked behavior."]}),
+                    ),
+                    FakeAction::json(json!({"blockers": []})),
                 ],
             ),
             (
@@ -21617,6 +21625,10 @@ exit 1
         let review_reworks = store.review_reworks_for_step("implement").unwrap();
         assert_eq!(review_reworks.len(), 1);
         assert!(review_reworks[0].automatic);
+        assert_eq!(
+            review_reworks[0].feedback,
+            "README.md:1 still describes the blocked behavior."
+        );
         let prompt = fs::read_to_string(store.prompt_path("implement")).unwrap();
         assert!(prompt.contains("Review rework request"));
         assert!(prompt.contains("blocked"));
@@ -21672,19 +21684,7 @@ exit 1
             store
                 .write_artifact(
                     review_step,
-                    &json!({
-                        "verdict": "block",
-                        "findings": [{
-                            "category": "correctness",
-                            "severity": "high",
-                            "blocking": true,
-                            "location": null,
-                            "issue": format!("{review_step} found a blocker"),
-                            "evidence": "The implementation evidence is incomplete",
-                            "recommendation": "Address the blocker"
-                        }],
-                        "summary": format!("{review_step} blocked"),
-                    }),
+                    &json!({"blockers": [format!("{review_step} found a blocker")]}),
                     &json!({"type": "object"}),
                 )
                 .unwrap();
@@ -21735,11 +21735,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
             (
                 "git".into(),
@@ -21812,11 +21808,7 @@ exit 1
             (
                 "review".into(),
                 vec![scripted_action(|_| {
-                    scripted_json_response(json!({
-                        "verdict": "pass",
-                        "findings": [],
-                        "summary": "ok"
-                    }))
+                    scripted_json_response(json!({"blockers": []}))
                 })],
             ),
             (
@@ -21915,11 +21907,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
             (
                 "git".into(),
@@ -22071,32 +22059,12 @@ exit 1
             (
                 "review".into(),
                 vec![
-                    FakeAction::json(json!({
-                        "verdict": "block",
-                        "findings": [{
-                            "category": "correctness",
-                            "severity": "high",
-                            "blocking": true,
-                            "location": null,
-                            "issue": "The implementation is still incomplete",
-                            "evidence": "The requested behavior remains absent",
-                            "recommendation": "Complete the implementation"
-                        }],
-                        "summary": "blocked once"
-                    })),
-                    FakeAction::json(json!({
-                        "verdict": "block",
-                        "findings": [{
-                            "category": "correctness",
-                            "severity": "high",
-                            "blocking": true,
-                            "location": null,
-                            "issue": "The implementation remains incomplete",
-                            "evidence": "The second review still finds the gap",
-                            "recommendation": "Finish the implementation"
-                        }],
-                        "summary": "blocked twice"
-                    })),
+                    FakeAction::json(
+                        json!({"blockers": ["The implementation is still incomplete"]}),
+                    ),
+                    FakeAction::json(
+                        json!({"blockers": ["The implementation remains incomplete"]}),
+                    ),
                 ],
             ),
         ]));
@@ -22176,11 +22144,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
             (
                 "git".into(),
@@ -22470,11 +22434,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
             (
                 "git".into(),
@@ -22580,11 +22540,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
             (
                 "git".into(),
@@ -23383,11 +23339,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
             (
                 "git".into(),
@@ -23465,11 +23417,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
             (
                 "git".into(),
@@ -23556,11 +23504,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
             (
                 "git_conflict_resolution".into(),
@@ -23851,11 +23795,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
             (
                 "git_conflict_resolution".into(),
@@ -23969,11 +23909,7 @@ exit 1
                         "target advanced\n",
                         "advance readme",
                     )?;
-                    scripted_json_response(json!({
-                        "verdict": "pass",
-                        "findings": [],
-                        "summary": "ok"
-                    }))
+                    scripted_json_response(json!({"blockers": []}))
                 })],
             ),
             (
@@ -24063,11 +23999,7 @@ exit 1
             (
                 "review".into(),
                 vec![scripted_action(|_| {
-                    scripted_json_response(json!({
-                        "verdict": "pass",
-                        "findings": [],
-                        "summary": "ok"
-                    }))
+                    scripted_json_response(json!({"blockers": []}))
                 })],
             ),
             (
@@ -24352,11 +24284,7 @@ exit 1
             (
                 "review".into(),
                 vec![scripted_action(|_| {
-                    scripted_json_response(json!({
-                        "verdict": "pass",
-                        "findings": [],
-                        "summary": "ok"
-                    }))
+                    scripted_json_response(json!({"blockers": []}))
                 })],
             ),
             (
@@ -24464,11 +24392,7 @@ exit 1
             (
                 "review".into(),
                 vec![scripted_action(|_| {
-                    scripted_json_response(json!({
-                        "verdict": "pass",
-                        "findings": [],
-                        "summary": "ok"
-                    }))
+                    scripted_json_response(json!({"blockers": []}))
                 })],
             ),
             (
@@ -24559,11 +24483,7 @@ exit 1
             (
                 "review".into(),
                 vec![scripted_action(|_| {
-                    scripted_json_response(json!({
-                        "verdict": "pass",
-                        "findings": [],
-                        "summary": "ok"
-                    }))
+                    scripted_json_response(json!({"blockers": []}))
                 })],
             ),
             (
@@ -24680,11 +24600,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
             (
                 "git_conflict_resolution".into(),
@@ -24786,11 +24702,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
             (
                 "git_conflict_resolution".into(),
@@ -24924,11 +24836,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
             (
                 "git_conflict_resolution".into(),
@@ -25052,11 +24960,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
             (
                 "git_conflict_resolution".into(),
@@ -25188,11 +25092,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
             (
                 "git_conflict_resolution".into(),
@@ -25358,19 +25258,9 @@ exit 1
                             "target advanced\n",
                             "advance readme",
                         )?;
-                        scripted_json_response(json!({
-                            "verdict": "pass",
-                            "findings": [],
-                            "summary": "ok"
-                        }))
+                        scripted_json_response(json!({"blockers": []}))
                     }),
-                    scripted_action(|_| {
-                        scripted_json_response(json!({
-                            "verdict": "pass",
-                            "findings": [],
-                            "summary": "ok"
-                        }))
-                    }),
+                    scripted_action(|_| scripted_json_response(json!({"blockers": []}))),
                 ],
             ),
             (
@@ -25492,11 +25382,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
             (
                 "git".into(),
@@ -25592,24 +25478,10 @@ exit 1
             (
                 "review".into(),
                 vec![
-                    FakeAction::json(json!({
-                        "verdict": "block",
-                        "findings": [{
-                            "category": "correctness",
-                            "severity": "high",
-                            "blocking": true,
-                            "location": {"path": "README.md", "line_start": 1, "line_end": 1},
-                            "issue": "blocked",
-                            "evidence": "README.md demonstrates the issue",
-                            "recommendation": "Resolve the issue"
-                        }],
-                        "summary": "blocked"
-                    })),
-                    FakeAction::json(json!({
-                        "verdict": "pass",
-                        "findings": [],
-                        "summary": "ok"
-                    })),
+                    FakeAction::json(
+                        json!({"blockers": ["README.md:1 still describes the blocked behavior."]}),
+                    ),
+                    FakeAction::json(json!({"blockers": []})),
                 ],
             ),
         ]));
@@ -25668,19 +25540,7 @@ exit 1
         store
             .write_artifact(
                 "review",
-                &json!({
-                    "verdict": "block",
-                    "findings": [{
-                        "category": "correctness",
-                        "severity": "high",
-                        "blocking": true,
-                        "location": {"path": "README.md", "line_start": 1, "line_end": 1},
-                        "issue": "older full review JSON should stay out",
-                        "evidence": "README.md demonstrates the issue",
-                        "recommendation": "Resolve the issue"
-                    }],
-                    "summary": "first blocked summary"
-                }),
+                &json!({"blockers": ["older full review JSON should stay out"]}),
                 &json!({"type": "object"}),
             )
             .unwrap();
@@ -25690,19 +25550,7 @@ exit 1
         store
             .write_artifact(
                 "review",
-                &json!({
-                    "verdict": "block",
-                    "findings": [{
-                        "category": "correctness",
-                        "severity": "high",
-                        "blocking": true,
-                        "location": {"path": "README.md", "line_start": 1, "line_end": 1},
-                        "issue": "latest full review JSON should appear",
-                        "evidence": "README.md demonstrates the issue",
-                        "recommendation": "Resolve the issue"
-                    }],
-                    "summary": "second blocked summary"
-                }),
+                &json!({"blockers": ["latest full review JSON should appear"]}),
                 &json!({"type": "object"}),
             )
             .unwrap();
@@ -25746,11 +25594,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
         ]));
         let runner = fake_runner(Box::new(TestWorkflow { mutating: true }), fake);
@@ -25826,11 +25670,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
         ]));
         let runner = fake_runner(Box::new(TestWorkflow { mutating: true }), fake);
@@ -25892,11 +25732,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
         ]));
         let runner = fake_runner(Box::new(TestWorkflow { mutating: true }), fake.clone());
@@ -25960,11 +25796,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
         ]));
         let runner = fake_runner(Box::new(TestWorkflow { mutating: true }), fake);
@@ -26011,11 +25843,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
         ]));
         let runner = fake_runner(Box::new(TestWorkflow { mutating: true }), fake);
@@ -26102,11 +25930,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
             (
                 "git".into(),
@@ -26248,11 +26072,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
         ]));
         let runner = fake_runner(Box::new(TestWorkflow { mutating: true }), fake);
@@ -26438,11 +26258,7 @@ exit 1
                 "review".into(),
                 vec![scripted_action(|request| {
                     fs::write(request.cwd.join("review-mutated.txt"), "changed\n")?;
-                    scripted_json_response(json!({
-                        "verdict": "pass",
-                        "findings": [],
-                        "summary": "ok"
-                    }))
+                    scripted_json_response(json!({"blockers": []}))
                 })],
             ),
             (
@@ -26527,11 +26343,7 @@ exit 1
                         fs::read_to_string(request.cwd.join("README.md"))?,
                         "durable implementation\n"
                     );
-                    scripted_json_response(json!({
-                        "verdict": "pass",
-                        "findings": [],
-                        "summary": "clean review"
-                    }))
+                    scripted_json_response(json!({"blockers": []}))
                 })],
             ),
             (
@@ -26620,11 +26432,7 @@ exit 1
                 "review".into(),
                 vec![scripted_action(|request| {
                     fs::write(request.cwd.join("review-mutated.txt"), "changed\n")?;
-                    scripted_json_response(json!({
-                        "verdict": "pass",
-                        "findings": [],
-                        "summary": "ok"
-                    }))
+                    scripted_json_response(json!({"blockers": []}))
                 })],
             ),
             (
@@ -26732,11 +26540,7 @@ exit 1
             (
                 "review".into(),
                 vec![scripted_action(|_| {
-                    scripted_json_response(json!({
-                        "verdict": "pass",
-                        "findings": [],
-                        "summary": "ok"
-                    }))
+                    scripted_json_response(json!({"blockers": []}))
                 })],
             ),
             (
@@ -27240,11 +27044,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
         ]));
         let runner = fake_runner(Box::new(TestWorkflow { mutating: true }), fake);
@@ -27302,19 +27102,9 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "block",
-                    "findings": [{
-                        "category": "correctness",
-                        "severity": "high",
-                        "blocking": true,
-                        "location": {"path": "README.md", "line_start": 1, "line_end": 1},
-                        "issue": "blocked",
-                        "evidence": "README.md demonstrates the issue",
-                        "recommendation": "Resolve the issue"
-                    }],
-                    "summary": "blocked"
-                }))],
+                vec![FakeAction::json(
+                    json!({"blockers": ["README.md:1 still describes the blocked behavior."]}),
+                )],
             ),
         ]));
         let runner = fake_runner(
@@ -27379,11 +27169,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
         ]));
         let runner = fake_runner(Box::new(TestWorkflow { mutating: true }), fake);
@@ -27442,11 +27228,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
         ]));
         let runner = fake_runner(Box::new(TestWorkflow { mutating: true }), fake);
@@ -28116,11 +27898,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
         ]));
         let mut adapters = HarnessAdapterMap::new();
@@ -28317,11 +28095,7 @@ exit 1
             ),
             (
                 "review".into(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "ok"
-                }))],
+                vec![FakeAction::json(json!({"blockers": []}))],
             ),
         ]));
         let runner = fake_runner(Box::new(TestWorkflow { mutating: true }), fake);
@@ -29130,6 +28904,49 @@ exit 1
     }
 
     #[test]
+    fn gate_uses_blockers_for_current_reviews() {
+        let step =
+            read_only_step::<ReviewResult>("review", HarnessKind::FakeCodex, Vec::new()).unwrap();
+        assert!(gate_artifact_passed(Some(&step), json!({"blockers": []})).unwrap());
+        assert!(
+            !gate_artifact_passed(Some(&step), json!({"blockers": ["Unhandled empty input"]}))
+                .unwrap()
+        );
+        assert!(gate_artifact_passed(Some(&step), json!({"verdict": "pass"})).is_err());
+    }
+
+    #[test]
+    fn review_contract_accepts_only_distinct_nonblank_blockers_within_limit() {
+        let step =
+            read_only_step::<ReviewResult>("review", HarnessKind::FakeCodex, Vec::new()).unwrap();
+        let validate = |value: Value| {
+            validate_json(&value, &step.output_schema)?;
+            parse_review_artifact(&step, value)
+        };
+        let blocker = "src/lib.rs:14 indexes an empty list and panics";
+        assert!(!validate(json!({"blockers": []})).unwrap().is_blocking());
+        assert!(
+            validate(json!({"blockers": [blocker]}))
+                .unwrap()
+                .is_blocking()
+        );
+        let mut limit: Vec<_> = (1..=20).map(|i| format!("Issue {i}")).collect();
+        validate(json!({"blockers": limit})).unwrap();
+        limit.push("Issue 21".into());
+        for invalid in [
+            json!({}),
+            json!({"blockers": [], "summary": "ok"}),
+            json!({"verdict": "pass", "summary": "ok", "findings": []}),
+            json!({"blockers": "wrong type"}),
+            json!({"blockers": [1]}),
+            json!({"blockers": ["  \t"]}),
+            json!({"blockers": ["Fix the input", " fix  THE\tinput "]}),
+            json!({"blockers": limit}),
+        ] {
+            assert!(validate(invalid.clone()).is_err(), "{invalid}");
+        }
+    }
+    #[test]
     fn review_semantics_allow_medium_substantive_blocker() {
         let review = json!({
             "verdict": "block",
@@ -29145,7 +28962,7 @@ exit 1
             "summary": "One substantive blocker"
         });
 
-        validate_review_semantics(&review).unwrap();
+        validate_legacy_review_semantics(&review).unwrap();
     }
 
     #[test]
@@ -29165,7 +28982,7 @@ exit 1
                 "summary": "Blocked"
             });
 
-            assert!(validate_review_semantics(&review).is_err());
+            assert!(validate_legacy_review_semantics(&review).is_err());
         }
     }
 
@@ -29190,7 +29007,7 @@ exit 1
             "summary": "Inconsistent block"
         });
 
-        assert!(validate_review_semantics(&pass_with_blocker).is_err());
-        assert!(validate_review_semantics(&block_without_blocker).is_err());
+        assert!(validate_legacy_review_semantics(&pass_with_blocker).is_err());
+        assert!(validate_legacy_review_semantics(&block_without_blocker).is_err());
     }
 }

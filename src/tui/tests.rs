@@ -23977,7 +23977,9 @@ fn harness_limits_detail_lines_cover_statuses_and_relative_times() {
     assert!(text.contains("Refreshed: 2m ago"));
     assert!(text.contains("Codex Usage\n  5h      58% left  resets in 1h 35m"));
     assert!(text.contains("  weekly  27% left  reset unavailable"));
-    assert!(text.contains("  Rate Limit Reached\nReset Credits\n  2 available"));
+    assert!(
+        text.contains("  Rate Limit Reached\nReset Credits  2 available  [ Use banked reset ]")
+    );
     assert!(!text.contains("rate limit reached: yes"));
     assert!(!text.contains("rate limit reached: no"));
     assert!(text.contains("Claude\n  unavailable: no rolling percentage API for this harness"));
@@ -24007,13 +24009,12 @@ fn harness_limits_detail_lines_show_reset_credit_expiry() {
     let lines = harness_limits_detail_lines_at(&entries, false, None, None, now);
     let reset_credit_row = lines
         .iter()
-        .position(|line| line == "Reset Credits")
-        .expect("reset-credit heading");
+        .position(|line| line.starts_with("Reset Credits"))
+        .expect("reset-credit row");
     assert_eq!(
-        &lines[reset_credit_row..reset_credit_row + 5],
+        &lines[reset_credit_row..],
         [
-            "Reset Credits".to_owned(),
-            "  3 available".to_owned(),
+            "Reset Credits  3 available  [ Use banked reset ]".to_owned(),
             format!(
                 "  expires {} (1d ago)",
                 expected_reset_credit_expiry_date_text(past_expiry)
@@ -24035,25 +24036,26 @@ fn harness_limits_detail_lines_show_reset_credit_expiry() {
 }
 
 #[test]
-fn harness_limits_detail_lines_keep_reset_credit_count_only_without_expiry() {
+fn harness_limits_detail_lines_show_known_and_unknown_balances_without_expiry() {
     let now = time::macros::datetime!(2026-07-08 12:00 UTC).unix_timestamp();
-    let entries = vec![HarnessLimitEntry {
-        harness: HarnessKind::Codex,
-        status: codex_usage_status_with_reset_credits(12.0, 34.0, None, None, false, Some(2)),
-    }];
-
-    let lines = harness_limits_detail_lines_at(&entries, false, None, None, now);
-
-    assert_eq!(
-        &lines[lines.len() - 3..],
-        ["Reset Credits", "  2 available", BANKED_RESET_BUTTON]
-    );
-    assert!(
-        !lines
-            .iter()
-            .any(|line| line.trim_start().starts_with("expires"))
-    );
-    assert!(!lines.iter().any(|line| line.contains("unknown expiry")));
+    for (count, expected) in [
+        (Some(2), "Reset Credits  2 available  [ Use banked reset ]"),
+        (Some(0), "Reset Credits  0 available  [ Use banked reset ]"),
+        (None, "Reset Credits  [ Use banked reset ]"),
+    ] {
+        let entries = [HarnessLimitEntry {
+            harness: HarnessKind::Codex,
+            status: codex_usage_status_with_reset_credits(12.0, 34.0, None, None, false, count),
+        }];
+        let lines = harness_limits_detail_lines_at(&entries, false, None, None, now);
+        assert_eq!(lines.last().unwrap(), expected);
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.trim_start().starts_with("expires"))
+        );
+        assert!(!lines.iter().any(|line| line.contains("unknown expiry")));
+    }
 }
 
 fn expected_reset_credit_expiry_date_text(expires_at_epoch_secs: i64) -> String {
@@ -24184,6 +24186,10 @@ fn harness_limits_overlay_styles_reset_credits_as_a_peer_heading() {
     assert_eq!(codex_style, reset_credits_style);
     assert_eq!(reset_credits_style.0, app.palette.accent);
     assert!(reset_credits_style.1.contains(Modifier::BOLD));
+    assert_eq!(
+        buffer_fragment_style(&buffer, "Reset Credits  2 available", "2 available"),
+        (app.palette.text, Modifier::empty())
+    );
 }
 
 #[test]
@@ -24196,7 +24202,7 @@ fn harness_limits_overlay_scrolls_by_visual_rows_with_keyboard_and_mouse() {
     app.harness_limits_warning = Some(
         "provider warning with enough detail to wrap across more than one visual row".repeat(2),
     );
-    let logical_row_count = harness_limits_detail_lines(
+    let logical_row_count = harness_limits_detail_rows(
         &app.harness_limits,
         app.harness_limits_pending,
         app.harness_limits_last_refresh
@@ -24771,7 +24777,7 @@ fn codex_rate_limit_parser_uses_current_fields_for_display_and_forecast() {
             .join("\n");
     assert!(detail_text.contains("  5h      88% left"));
     assert!(detail_text.contains("  weekly  56% left"));
-    assert!(detail_text.contains("Reset Credits\n  2 available"));
+    assert!(detail_text.contains("Reset Credits  2 available  [ Use banked reset ]"));
     assert_eq!(
         harness_limits_footer(&[entry], false).unwrap(),
         ("Codex 5h 88% wk 56%".to_owned(), FooterTone::Error)
@@ -24806,7 +24812,7 @@ fn harness_limits_detail_lines_show_marker_only_rate_limit() {
 
     assert_eq!(
         text,
-        format!("Codex Usage\n  Rate Limit Reached\nReset Credits\n{BANKED_RESET_BUTTON}")
+        format!("Codex Usage\n  Rate Limit Reached\nReset Credits  {BANKED_RESET_BUTTON}")
     );
     assert_eq!(
         harness_limits_footer(&entries, false).unwrap(),

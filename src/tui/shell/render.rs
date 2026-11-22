@@ -1549,34 +1549,30 @@ impl TuiApp {
             self.harness_limits_overlay = Some(overlay);
             return;
         }
-        let detail = harness_limits_detail_lines(
+        let detail = harness_limits_detail_rows(
             &self.harness_limits,
             self.harness_limits_pending,
             self.harness_limits_last_refresh
                 .map(|last_refresh| last_refresh.elapsed()),
             self.harness_limits_warning.as_deref(),
         );
-        let button_index = detail.iter().position(|line| line == BANKED_RESET_BUTTON);
-        let mut lines: Vec<_> = detail
+        let button_index = detail
             .iter()
-            .map(|line| self.harness_limits_overlay_line(line))
-            .collect();
-        let choice = self.banked_reset_choice();
-        let button_style = if choice.is_ok() {
+            .position(|line| matches!(line, HarnessLimitsDetailRow::ResetCredits(_)));
+        let enabled = self.banked_reset_choice().is_ok();
+        let button_style = if enabled {
             self.palette.selection_style()
         } else {
             self.palette.muted_style()
         };
-        if let Some(index) = button_index {
-            let hint = choice.as_ref().err().copied().unwrap_or("Enter");
-            lines[index] = Line::from(vec![
-                Span::raw("  "),
-                Span::styled(BANKED_RESET_BUTTON, button_style),
-                Span::raw(format!("  {hint}")),
-            ]);
-            if let Some(message) = &self.banked_reset_message {
-                lines.insert(index + 1, Line::from(format!("  {message}")));
-            }
+        let mut lines: Vec<_> = detail
+            .into_iter()
+            .map(|line| line.into_line(self.palette, button_style))
+            .collect();
+        if let Some(index) = button_index
+            && let Some(message) = &self.banked_reset_message
+        {
+            lines.insert(index + 1, Line::from(format!("  {message}")));
         }
         let width = harness_limits_overlay_width(&lines, area.width);
         let content_width = width.saturating_sub(2).max(1);
@@ -1584,7 +1580,7 @@ impl TuiApp {
         let mut button_cells = Vec::new();
         for (index, line) in lines.iter().enumerate() {
             for row in soft_wrap_line(line, content_width) {
-                if Some(index) == button_index && choice.is_ok() {
+                if Some(index) == button_index && enabled {
                     let mut x = 0;
                     for span in &row.spans {
                         let width = span.width() as u16;
@@ -1646,25 +1642,6 @@ impl TuiApp {
             ),
             popup,
         );
-    }
-
-    fn harness_limits_overlay_line(&self, line: &str) -> Line<'static> {
-        let style = if line.is_empty() {
-            Style::default()
-        } else if line == "refreshing" || line.starts_with("warning:") {
-            self.palette.footer_style(FooterTone::Warning)
-        } else if line.trim_start().starts_with("error:")
-            || line.trim_start() == "Rate Limit Reached"
-        {
-            self.palette.footer_style(FooterTone::Error)
-        } else if !line.starts_with(' ') && !line.contains(':') {
-            Style::default()
-                .fg(self.palette.accent)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(self.palette.text)
-        };
-        Line::from(Span::styled(line.to_owned(), style))
     }
 
     fn footer_field_spans(&self, field: FooterField) -> Option<Vec<Span<'static>>> {

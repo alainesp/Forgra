@@ -175,13 +175,56 @@ pub(super) fn harness_limits_footer_spans_at(
     })
 }
 
-pub(super) fn harness_limits_detail_lines(
+pub(super) enum HarnessLimitsDetailRow {
+    Text(String),
+    ResetCredits(Option<u64>),
+}
+
+impl HarnessLimitsDetailRow {
+    pub(super) fn into_line(self, palette: ThemePalette, button_style: Style) -> Line<'static> {
+        let heading = Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD);
+        match self {
+            Self::ResetCredits(count) => {
+                let mut spans = vec![Span::styled("Reset Credits", heading)];
+                if let Some(count) = count {
+                    spans.push(Span::styled(
+                        format!("  {count} available"),
+                        palette.text_style(),
+                    ));
+                }
+                spans.push(Span::raw("  "));
+                spans.push(Span::styled(BANKED_RESET_BUTTON, button_style));
+                Line::from(spans)
+            }
+            Self::Text(text) => {
+                let style = if text.is_empty() {
+                    Style::default()
+                } else if text == "refreshing" || text.starts_with("warning:") {
+                    palette.footer_style(FooterTone::Warning)
+                } else if text.trim_start().starts_with("error:")
+                    || text.trim_start() == "Rate Limit Reached"
+                {
+                    palette.footer_style(FooterTone::Error)
+                } else if !text.starts_with(' ') && !text.contains(':') {
+                    heading
+                } else {
+                    palette.text_style()
+                };
+                Line::from(Span::styled(text, style))
+            }
+        }
+    }
+}
+
+pub(super) fn harness_limits_detail_rows(
     entries: &[HarnessLimitEntry],
     pending: bool,
     last_refresh_elapsed: Option<Duration>,
     warning: Option<&str>,
-) -> Vec<String> {
-    harness_limits_detail_lines_at(
+) -> Vec<HarnessLimitsDetailRow> {
+    harness_limits_detail_rows_at(
         entries,
         pending,
         last_refresh_elapsed,
@@ -190,84 +233,92 @@ pub(super) fn harness_limits_detail_lines(
     )
 }
 
-pub(super) fn harness_limits_detail_lines_at(
+fn harness_limits_detail_rows_at(
     entries: &[HarnessLimitEntry],
     pending: bool,
     last_refresh_elapsed: Option<Duration>,
     warning: Option<&str>,
     now_epoch_secs: i64,
-) -> Vec<String> {
+) -> Vec<HarnessLimitsDetailRow> {
+    use HarnessLimitsDetailRow::Text;
+
     let mut lines = Vec::new();
     if pending {
-        lines.push("refreshing".to_owned());
+        lines.push(Text("refreshing".to_owned()));
     } else if entries.is_empty() {
-        lines.push("not refreshed".to_owned());
+        lines.push(Text("not refreshed".to_owned()));
     }
     if let Some(elapsed) = last_refresh_elapsed {
-        lines.push(format!("Refreshed: {}", relative_elapsed_text(elapsed)));
+        lines.push(Text(format!(
+            "Refreshed: {}",
+            relative_elapsed_text(elapsed)
+        )));
     }
     if let Some(warning) = warning.filter(|warning| !warning.trim().is_empty()) {
-        lines.push(format!("warning: {warning}"));
+        lines.push(Text(format!("warning: {warning}")));
     }
     if entries.is_empty() && pending {
-        lines.push("loading harness limits".to_owned());
+        lines.push(Text("loading harness limits".to_owned()));
     }
     if !lines.is_empty() {
-        lines.push(String::new());
+        lines.push(Text(String::new()));
     }
     for (index, entry) in entries.iter().enumerate() {
         if index > 0 {
-            lines.push(String::new());
+            lines.push(Text(String::new()));
         }
-        lines.extend(harness_limit_detail_lines_for_entry(entry, now_epoch_secs));
+        lines.extend(harness_limit_detail_rows_for_entry(entry, now_epoch_secs));
     }
     if !entries
         .iter()
         .any(|entry| entry.harness == HarnessKind::Codex)
     {
-        lines.extend(["Reset Credits".to_owned(), BANKED_RESET_BUTTON.to_owned()]);
+        lines.push(HarnessLimitsDetailRow::ResetCredits(None));
     }
     lines
 }
 
-fn harness_limit_detail_lines_for_entry(
+fn harness_limit_detail_rows_for_entry(
     entry: &HarnessLimitEntry,
     now_epoch_secs: i64,
-) -> Vec<String> {
-    let mut lines = vec![harness_limit_detail_header(entry.harness).to_owned()];
+) -> Vec<HarnessLimitsDetailRow> {
+    use HarnessLimitsDetailRow::{ResetCredits, Text};
+
+    let mut lines = vec![Text(harness_limit_detail_header(entry.harness).to_owned())];
     match &entry.status {
         HarnessLimitStatus::CodexUsage(limits) => {
             for window in codex_usage_windows(limits) {
-                lines.push(format!(
+                lines.push(Text(format!(
                     "  {:<6} {:>3}% left  {}",
                     window.detail_label,
                     remaining_percent(window.used_percent),
                     reset_detail_text(window.resets_at_epoch_secs, now_epoch_secs)
-                ));
+                )));
             }
             if limits.is_reached() {
-                lines.push("  Rate Limit Reached".to_owned());
+                lines.push(Text("  Rate Limit Reached".to_owned()));
             }
         }
         HarnessLimitStatus::Unavailable { reason } => {
-            lines.push(format!("  unavailable: {reason}"));
+            lines.push(Text(format!("  unavailable: {reason}")));
         }
         HarnessLimitStatus::Error { message } => {
-            lines.push(format!("  error: {message}"));
+            lines.push(Text(format!("  error: {message}")));
         }
     }
     if entry.harness == HarnessKind::Codex {
-        lines.push("Reset Credits".to_owned());
-        if let HarnessLimitStatus::CodexUsage(limits) = &entry.status
-            && let Some(count) = limits.reset_credits.available_count()
-        {
-            lines.extend(reset_credit_detail_lines(
-                count,
-                &limits.reset_credits.expiries_at_epoch_secs(),
-                now_epoch_secs,
-            ));
+        if let HarnessLimitStatus::CodexUsage(limits) = &entry.status {
+            lines.push(ResetCredits(limits.reset_credits.available_count()));
+            for expiry in limits.reset_credits.expiries_at_epoch_secs() {
+                lines.push(Text(format!(
+                    "  expires {} ({})",
+                    reset_credit_expiry_date_text(expiry),
+                    relative_epoch_text(expiry, now_epoch_secs)
+                )));
+            }
+        } else {
+            lines.push(ResetCredits(None));
         }
-        lines.push(BANKED_RESET_BUTTON.to_owned());
     }
     lines
 }
@@ -474,22 +525,6 @@ fn reset_detail_text(resets_at_epoch_secs: Option<i64>, now_epoch_secs: i64) -> 
         || "reset unavailable".to_owned(),
         |resets_at| format!("resets {}", relative_epoch_text(resets_at, now_epoch_secs)),
     )
-}
-
-fn reset_credit_detail_lines(
-    reset_credits_available: u64,
-    expiries_at_epoch_secs: &[i64],
-    now_epoch_secs: i64,
-) -> Vec<String> {
-    let mut lines = vec![format!("  {reset_credits_available} available")];
-    lines.extend(expiries_at_epoch_secs.iter().map(|&expires_at_epoch_secs| {
-        format!(
-            "  expires {} ({})",
-            reset_credit_expiry_date_text(expires_at_epoch_secs),
-            relative_epoch_text(expires_at_epoch_secs, now_epoch_secs)
-        )
-    }));
-    lines
 }
 
 fn reset_credit_expiry_date_text(expires_at_epoch_secs: i64) -> String {
@@ -745,6 +780,27 @@ fn harness_limit_label(harness: HarnessKind) -> &'static str {
         | HarnessKind::FakeAntigravity
         | HarnessKind::FakeOpenCode => harness.display_name(),
     }
+}
+
+#[cfg(test)]
+pub(super) fn harness_limits_detail_lines_at(
+    entries: &[HarnessLimitEntry],
+    pending: bool,
+    last_refresh_elapsed: Option<Duration>,
+    warning: Option<&str>,
+    now_epoch_secs: i64,
+) -> Vec<String> {
+    let palette = default_theme_palette();
+    harness_limits_detail_rows_at(
+        entries,
+        pending,
+        last_refresh_elapsed,
+        warning,
+        now_epoch_secs,
+    )
+    .into_iter()
+    .map(|line| line.into_line(palette, palette.muted_style()).to_string())
+    .collect()
 }
 
 #[cfg(test)]

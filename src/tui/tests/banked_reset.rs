@@ -39,14 +39,25 @@ async fn harness_limits_banked_reset_confirms_rechecks_and_refreshes() {
     };
     seed(&mut app);
     app.harness_limits_warning = Some("wrapped warning ".repeat(15));
-    open_harness_limits_overlay_for_test(&mut app, 52, 10);
+    open_harness_limits_overlay_for_test(&mut app, 38, 10);
     assert!(app.layout.banked_reset_hits.is_empty());
     key(&mut app, KeyCode::End);
-    render_to_text(&mut app, 52, 10);
-    let hit = app.layout.banked_reset_hits[0];
-    click(&mut app, hit.right(), hit.y);
+    let buffer = render_to_buffer(&mut app, 38, 10);
+    let hits = app.layout.banked_reset_hits.clone();
+    assert_eq!(hits.len(), 2);
+    let fragments: Vec<_> = hits
+        .iter()
+        .map(|hit| buffer_area_text(&buffer, *hit))
+        .collect();
+    assert_eq!(fragments.join(" "), BANKED_RESET_BUTTON);
+    for label in ["Reset Credits", "2 available"] {
+        let (x, y) = buffer_fragment_position(&buffer, label, label);
+        click(&mut app, x, y);
+        assert!(!app.confirming_banked_reset());
+    }
+    click(&mut app, hits[1].right(), hits[1].y);
     assert!(!app.confirming_banked_reset());
-    click(&mut app, hit.x, hit.y);
+    click(&mut app, hits[1].x, hits[1].y);
     let text = render_to_text(&mut app, 100, 20);
     assert!(text.contains("5.00%") && text.contains("2100-01-01"));
     let cancel = app
@@ -228,6 +239,12 @@ async fn harness_limits_banked_reset_confirms_rechecks_and_refreshes() {
                 .contains(expected)
         );
         assert_eq!(app.banked_reset_choice().is_ok(), outcome == "rejected");
+        if outcome == "reset" {
+            let buffer = render_to_buffer(&mut app, 100, 30);
+            let row = row_containing(&buffer, "Reset Credits  1 available  [ Use banked reset ]")
+                .unwrap();
+            assert!(row_containing(&buffer, expected).unwrap() > row);
+        }
     }
 }
 
@@ -257,14 +274,14 @@ async fn receive_banked_reset_update(
 }
 
 #[test]
-fn banked_reset_keyboard_reviews_non_expiring_credit_and_explains_disabled_action() {
+fn harness_limits_banked_reset_styles_eligibility_and_reviews_non_expiring_credit() {
     let (_temp, root) = temp_root();
     let (mut app, tx, logs) = test_app_with_channels(root);
     let entry = app.palette_entries("Harness Limits").pop().unwrap();
     app.execute_palette_entry(entry, &tx);
     let text = render_to_text(&mut app, 100, 20);
-    assert!(text.contains(BANKED_RESET_BUTTON));
-    assert!(text.contains("Weekly allowance is unknown"));
+    assert!(text.contains("Reset Credits  [ Use banked reset ]"));
+    assert!(!text.contains("Weekly allowance is unknown"));
     assert!(app.layout.banked_reset_hits.is_empty());
     let key = |app: &mut TuiApp, code| {
         app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
@@ -272,16 +289,39 @@ fn banked_reset_keyboard_reviews_non_expiring_credit_and_explains_disabled_actio
     };
     key(&mut app, KeyCode::Enter);
     assert!(!app.confirming_banked_reset());
-    let payload = json!({
-        "rateLimits": {"secondary": {"windowDurationMins": 10080, "usedPercent": 95.25}},
+    let mut payload = json!({
+        "rateLimits": {"secondary": {"windowDurationMins": 10080, "usedPercent": 94.999}},
         "rateLimitResetCredits":{"availableCount":1, "credits":[
             {"id":"forever","status":"available","resetType":"codexRateLimits","expiresAt":null}
         ]}
     });
-    app.harness_limits = vec![HarnessLimitEntry {
+    let entry = |payload: &serde_json::Value| HarnessLimitEntry {
         harness: HarnessKind::Codex,
-        status: HarnessLimitStatus::CodexUsage(parse_codex_rate_limit_payload(&payload).unwrap()),
-    }];
+        status: HarnessLimitStatus::CodexUsage(parse_codex_rate_limit_payload(payload).unwrap()),
+    };
+    app.harness_limits = vec![entry(&payload)];
+    let row = "Reset Credits  1 available  [ Use banked reset ]";
+    let buffer = render_to_buffer(&mut app, 100, 20);
+    assert_eq!(
+        buffer_fragment_style(&buffer, row, BANKED_RESET_BUTTON),
+        (app.palette.muted, Modifier::empty())
+    );
+    assert!(!buffer_to_text(&buffer).contains("Weekly allowance is above 5%."));
+    assert!(app.layout.banked_reset_hits.is_empty());
+    key(&mut app, KeyCode::Enter);
+    assert!(!app.confirming_banked_reset());
+
+    payload["rateLimits"]["secondary"]["usedPercent"] = json!(95);
+    app.harness_limits = vec![entry(&payload)];
+    let buffer = render_to_buffer(&mut app, 100, 20);
+    let (x, y) = buffer_fragment_position(&buffer, row, BANKED_RESET_BUTTON);
+    let button = Rect::new(x, y, BANKED_RESET_BUTTON.len() as u16, 1);
+    assert_eq!(app.layout.banked_reset_hits, [button]);
+    assert_button_focused(&buffer, &app, button);
+    let popup = app.harness_limits_overlay.as_ref().unwrap().area.unwrap();
+    assert!(!buffer_area_text(&buffer, popup).contains("Enter"));
+    payload["rateLimits"]["secondary"]["usedPercent"] = json!(95.25);
+    app.harness_limits = vec![entry(&payload)];
     key(&mut app, KeyCode::Enter);
     let text = render_to_text(&mut app, 100, 20);
     assert!(text.contains("4.75%") && text.contains("does not expire"));

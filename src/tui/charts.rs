@@ -3228,7 +3228,7 @@ diff --git a/a.txt b/a.txt
         assert_eq!(aggregate.step_cost_time[0].step_id, "review");
         assert_eq!(aggregate.totals.elapsed_ms, 2_000);
         assert_eq!(aggregate.cost_histogram.no_known_cost_count, 0);
-        assert_cost_close(aggregate.cost_histogram.buckets[5].total_cost_usd, 3.0);
+        assert_cost_close(aggregate.cost_histogram.buckets[4].total_cost_usd, 2.0);
     }
 
     #[test]

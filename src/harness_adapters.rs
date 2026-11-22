@@ -807,6 +807,16 @@ fn main() {
         return;
     }
 
+    if let Some(id) = args.windows(2).find(|p| p[0]=="--session-id").map(|p| &p[1]) {
+        let dir = Path::new(&env::var_os("CLAUDE_CONFIG_DIR").unwrap()).join("projects/fixture");
+        std::fs::create_dir_all(&dir).unwrap();
+        let event = format!("{{\"type\":\"assistant\",\"sessionId\":\"{id}\",\"message\":{{\"id\":\"msg_A\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":7,\"output_tokens\":3,\"cache_read_input_tokens\":2,\"cache_creation_input_tokens\":1}}}}}}");
+        std::fs::write(dir.join(format!("{id}.jsonl")),format!("{event}\n{event}\n")).unwrap();
+        if mode=="success-json" {
+            println!("{{\"type\":\"result\",\"session_id\":\"{id}\",\"structured_output\":{{\"harness\":\"claude\",\"ok\":true}},\"modelUsage\":{{\"claude-sonnet-5-5\":{{\"inputTokens\":7,\"outputTokens\":3,\"cacheReadInputTokens\":2,\"cacheCreationInputTokens\":1}}}}}}");
+            return;
+        }
+    }
     match mode.as_str() {
         "success-json" => println!("{{\"harness\":{},\"ok\":true}}", json_string(&harness)),
         "success-text" => println!("markdown output from {harness}"),
@@ -1032,6 +1042,8 @@ fn main() {
             let joined_path = env::join_paths(paths).expect("join PATH entries");
             let mut originals = vec![
                 ("PATH", original_path),
+                ("CLAUDE_CONFIG_DIR", env::var_os("CLAUDE_CONFIG_DIR")),
+                ("OPENCODE_DB", env::var_os("OPENCODE_DB")),
                 (
                     "FORGRA_FAKE_AGENT_RECORD",
                     env::var_os("FORGRA_FAKE_AGENT_RECORD"),
@@ -1055,6 +1067,8 @@ fn main() {
             // original values in Drop before releasing ENV_LOCK.
             unsafe {
                 env::set_var("PATH", joined_path);
+                env::set_var("CLAUDE_CONFIG_DIR", path.join("claude-config"));
+                env::set_var("OPENCODE_DB", path.join("opencode.db"));
                 env::set_var("FORGRA_FAKE_AGENT_RECORD", record_path);
                 env::set_var("FORGRA_FAKE_AGENT_MODE", mode.as_str());
             }
@@ -1459,7 +1473,18 @@ fn main() {
             fs::canonicalize(PathBuf::from(&record.cwd)).unwrap(),
             fs::canonicalize(cwd.as_std_path()).unwrap()
         );
-        assert_eq!(record.args, args);
+        let mut expected = args;
+        let binding = match harness {
+            "claude" => Some(("--session-id", "")),
+            "opencode" => Some(("--title", "Forgra ")),
+            _ => None,
+        };
+        if let Some((flag, prefix)) = binding {
+            let value = record.args.last().expect("session binding");
+            uuid::Uuid::parse_str(value.strip_prefix(prefix).unwrap()).expect("unique launch id");
+            expected.extend([flag.to_owned(), value.clone()]);
+        }
+        assert_eq!(record.args, expected);
     }
 
     fn assert_codex_app_server_record(record: &ShimRecord, cwd: &Utf8PathBuf) {
@@ -1964,6 +1989,8 @@ fn main() {
         )
         .await
         .unwrap_or_else(|error| panic!("{error:#}; records={:?}", shim.records()));
+        assert_eq!(response.usage.tokens_read, 10);
+        assert_eq!(response.request_usage.len(), 1);
         assert_eq!(
             response.output,
             Some(HarnessOutput::Json(
@@ -2087,7 +2114,7 @@ fn main() {
         assert_codex_app_server_record(&records[0], &cwd);
         assert_eq!(records[1].args[1], "/grill-me test prompt");
         let open_code_prompt = expected_opencode_json_prompt(&cwd, "/grill-me test prompt");
-        assert_eq!(records[2].args.last().unwrap(), &open_code_prompt);
+        assert!(records[2].args.contains(&open_code_prompt));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2333,6 +2360,8 @@ fn main() {
         )
         .await
         .unwrap();
+        assert_eq!(claude_response.usage.tokens_written, 3);
+        assert_eq!(claude_response.request_usage.len(), 1);
         assert_eq!(
             claude_response
                 .output

@@ -47929,6 +47929,13 @@ fn opencode_plan_spawn_uses_plan_agent_and_prompt_arg() {
     let exe = build_fake_interactive_recorder(&root, "opencode", &args_path, &input_path);
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
 
+    let db_path = root.join("opencode.db");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE session(id TEXT,parent_id TEXT,title TEXT);
+        CREATE TABLE event(seq INTEGER,aggregate_id TEXT,type TEXT,data TEXT);",
+    )
+    .unwrap();
     let mut tab = spawn_interactive_tab(
         42,
         &root,
@@ -47944,7 +47951,10 @@ fn opencode_plan_spawn_uses_plan_agent_and_prompt_arg() {
             harness_options: HarnessOptions::default(),
             image_attachments: Vec::new(),
         },
-        crate::project_environment::ProjectCommandEnvironment::default(),
+        crate::project_environment::ProjectCommandEnvironment::for_test_variable(
+            "OPENCODE_DB",
+            db_path.as_os_str().into(),
+        ),
         app_tx,
     )
     .unwrap();
@@ -47956,11 +47966,60 @@ fn opencode_plan_spawn_uses_plan_agent_and_prompt_arg() {
     ))
     .unwrap();
     assert_eq!(
-        args.lines().collect::<Vec<_>>(),
+        args.lines()
+            .take_while(|arg| *arg != "--title")
+            .collect::<Vec<_>>(),
         ["run", "--interactive", "--agent", "plan", "inspect changes"]
     );
 
-    std::thread::sleep(Duration::from_millis(250));
+    let title = args.lines().last().unwrap();
+    assert!(title.starts_with("Forgra "));
+    db.execute("INSERT INTO session VALUES ('session',NULL,?1)", [title])
+        .unwrap();
+    let message = serde_json::json!({"info":{"role":"assistant","id":"request","providerID":"opencode","modelID":"gpt-5.6-sol",
+        "tokens":{"input":100000,"output":5,"reasoning":2,"cache":{"read":20,"write":0}}}});
+    for seq in 1..=2 {
+        db.execute(
+            "INSERT INTO event VALUES (?1,'session','message.updated.1',?2)",
+            rusqlite::params![seq, message.to_string()],
+        )
+        .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(TuiMessage::InteractiveUsage {
+            session_id,
+            usage,
+            request_usage,
+        }) = app_rx.try_recv()
+        {
+            assert_eq!(session_id, tab.session_id);
+            assert_eq!((usage.tokens_read, usage.tokens_written), (100020, 7));
+            assert_eq!(request_usage.len(), 1);
+            assert_eq!(request_usage[0].provider.as_deref(), Some("opencode"));
+            let mut saved = InteractiveSessionRecord::new(
+                InteractiveHarness::OpenCode,
+                "Plan".into(),
+                root.clone(),
+                Some(tab.transcript_path.clone()),
+                Vec::new(),
+                Vec::new(),
+                42,
+            );
+            let turn = saved.push_running_turn(None, None);
+            saved.update_turn_usage(Some(turn), usage, request_usage);
+            let estimate = super::task_cost::estimate_interactive_turn_cost(
+                HarnessKind::OpenCode,
+                &saved.turns[0],
+                super::task_cost::PricingPeriod::Verified,
+            )
+            .unwrap();
+            assert_eq!(estimate.text().as_deref(), Some("$0.40"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "interactive usage timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(
         !input_path.exists(),
         "Plan prompt should be passed as argv, not written to stdin"
@@ -48105,7 +48164,9 @@ fn interactive_picker_launch_uses_effective_default_options() {
     ))
     .unwrap();
     assert_eq!(
-        args.lines().collect::<Vec<_>>(),
+        args.lines()
+            .take_while(|arg| *arg != "--title")
+            .collect::<Vec<_>>(),
         ["run", "--interactive", "--variant", "medium"]
     );
 

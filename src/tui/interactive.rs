@@ -365,7 +365,7 @@ impl TuiApp {
         );
         record.prompt_snapshot = Some(prompt_snapshot);
         record.push_running_turn(requested_model, None);
-        tab.session_id = record.id;
+        record.id = tab.session_id;
         if let Err(error) = self.add_interactive_session(record) {
             let _ = kill_running_interactive(&mut tab);
             return Err(error);
@@ -588,7 +588,9 @@ pub(super) fn spawn_interactive_tab(
         initial_input,
         transcript_header_command,
     } = interactive_command_launch(harness.harness, &options);
+    let session_id = Uuid::new_v4();
     let spawned = spawn_pty_tab(PtySpawnConfig {
+        usage_session: Some((session_id, harness.harness.harness_kind())),
         target: PtyTabTarget::Interactive { tab_id },
         transcript_dir: interactive_transcript_dir(transcript_base),
         transcript_slug: harness.harness.command().to_owned(),
@@ -610,7 +612,7 @@ pub(super) fn spawn_interactive_tab(
         app_tx,
     })?;
     Ok(InteractiveTab {
-        session_id: Uuid::nil(),
+        session_id,
         harness: harness.harness,
         cwd: spawned.cwd,
         transcript_path: spawned.transcript_path,

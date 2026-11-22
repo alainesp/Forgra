@@ -7,6 +7,11 @@ pub(super) enum TuiMessage {
         result: Result<QueueDrainReport, String>,
     },
     Session(TuiSessionMessage),
+    InteractiveUsage {
+        session_id: Uuid,
+        usage: StepUsageMetrics,
+        request_usage: Vec<RequestUsageRecord>,
+    },
     InteractiveExited {
         tab_id: u64,
         result: Result<PtyExit, String>,
@@ -174,7 +179,8 @@ impl TuiMessage {
             Self::Task(message) => message.effects(),
             Self::Backlog(message) => message.effects(),
             Self::QueueFinished { .. } => TuiMessageEffects::redraw_and_check_work_queues(),
-            Self::InteractiveExited { .. }
+            Self::InteractiveUsage { .. }
+            | Self::InteractiveExited { .. }
             | Self::InteractivePtyReaderFinished { .. }
             | Self::ProcessExited { .. }
             | Self::ProcessPtyReaderFinished { .. } => TuiMessageEffects::redraw(),
@@ -325,6 +331,13 @@ impl TuiApp {
                 self.refresh_workflows();
             }
             TuiMessage::Session(message) => self.handle_session_message(message, app_tx),
+            TuiMessage::InteractiveUsage {
+                session_id,
+                usage,
+                request_usage,
+            } => {
+                self.mark_interactive_session_turn_usage(session_id, Some(1), usage, request_usage)
+            }
             TuiMessage::InteractiveExited { tab_id, result } => {
                 self.handle_interactive_session_exited(tab_id, result);
             }

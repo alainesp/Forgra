@@ -1,7 +1,7 @@
 use super::*;
 
 const USAGE_LIMIT_ESTIMATE_CACHE_FILE: &str = "usage-limit-estimates.json";
-const USAGE_LIMIT_ESTIMATE_CACHE_VERSION: u32 = 2;
+const USAGE_LIMIT_ESTIMATE_CACHE_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct UsageLimitEstimateSnapshot {
@@ -79,9 +79,8 @@ impl UsageLimitEstimateSnapshot {
                     .copied()
                     .filter(|window| window.is_valid_at(now))
                     .filter_map(|window| {
-                        let reprice = harness == HarnessKind::Codex
-                            && (self.version < USAGE_LIMIT_ESTIMATE_CACHE_VERSION
-                                || PricingPeriod::at(window.estimated_at) != period);
+                        let reprice = self.version < USAGE_LIMIT_ESTIMATE_CACHE_VERSION
+                            || PricingPeriod::at(window.estimated_at) != period;
                         let (full_limit_usd, remaining_usd) = if reprice {
                             let estimate = limit_window_dollar_estimate(
                                 tasks,

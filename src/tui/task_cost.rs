@@ -1,4 +1,8 @@
+mod anthropic;
+mod catalog;
+mod google;
 mod openai;
+mod opencode;
 pub(in crate::tui) use openai::PricingPeriod;
 
 use crate::artifacts::{
@@ -11,6 +15,9 @@ enum Provider {
     OpenAi,
     Anthropic,
     OpenCodeZen,
+    Google,
+    Antigravity,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -19,7 +26,7 @@ struct TokenRates {
     cached_input_per_million: Option<f64>,
     cache_write_input_per_million: Option<f64>,
     output_per_million: f64,
-    cache_write_12h_per_million: Option<f64>,
+    long_write_per_million: Option<f64>,
 }
 
 impl TokenRates {
@@ -32,7 +39,7 @@ impl TokenRates {
             input_per_million,
             cached_input_per_million: Some(cached_input_per_million),
             cache_write_input_per_million: None,
-            cache_write_12h_per_million: None,
+            long_write_per_million: None,
             output_per_million,
         }
     }
@@ -42,7 +49,7 @@ impl TokenRates {
             input_per_million,
             cached_input_per_million: None,
             cache_write_input_per_million: None,
-            cache_write_12h_per_million: None,
+            long_write_per_million: None,
             output_per_million,
         }
     }
@@ -51,14 +58,14 @@ impl TokenRates {
         input_per_million: f64,
         cached_input_per_million: f64,
         cache_write_input_per_million: f64,
-        cache_write_12h_per_million: f64,
+        long_write_per_million: f64,
         output_per_million: f64,
     ) -> Self {
         Self {
             input_per_million,
             cached_input_per_million: Some(cached_input_per_million),
             cache_write_input_per_million: Some(cache_write_input_per_million),
-            cache_write_12h_per_million: Some(cache_write_12h_per_million),
+            long_write_per_million: Some(long_write_per_million),
             output_per_million,
         }
     }
@@ -71,412 +78,10 @@ impl TokenRates {
                 .cache_write_input_per_million
                 .map(|rate| rate * scale),
             output_per_million: self.output_per_million * scale,
-            cache_write_12h_per_million: self.cache_write_12h_per_million.map(|rate| rate * scale),
+            long_write_per_million: self.long_write_per_million.map(|rate| rate * scale),
         }
     }
 }
-
-#[derive(Debug, Clone, Copy)]
-struct PriceTier {
-    input_token_threshold: u64,
-    rates: TokenRates,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ModelPrice {
-    providers: &'static [Provider],
-    aliases: &'static [&'static str],
-    rates: TokenRates,
-    tiers: &'static [PriceTier],
-}
-
-impl ModelPrice {
-    fn supports_provider(self, provider: Provider) -> bool {
-        self.providers.contains(&provider)
-    }
-
-    fn rates_for_usage(self, usage: StepUsageMetrics) -> TokenRates {
-        self.tiers
-            .iter()
-            .filter(|tier| usage.tokens_read > tier.input_token_threshold)
-            .map(|tier| tier.rates)
-            .next_back()
-            .unwrap_or(self.rates)
-    }
-}
-
-const ANTHROPIC_PROVIDER: &[Provider] = &[Provider::Anthropic];
-const OPENCODE_PROVIDER: &[Provider] = &[Provider::OpenCodeZen];
-const ANTHROPIC_OPENCODE_PROVIDERS: &[Provider] = &[Provider::Anthropic, Provider::OpenCodeZen];
-
-const GPT_55_LONG_CONTEXT: &[PriceTier] = &[PriceTier {
-    input_token_threshold: 272_000,
-    rates: TokenRates::new(10.00, 1.00, 45.00),
-}];
-const GPT_54_LONG_CONTEXT: &[PriceTier] = &[PriceTier {
-    input_token_threshold: 272_000,
-    rates: TokenRates::new(5.00, 0.50, 22.50),
-}];
-const CLAUDE_SONNET_LONG_CONTEXT: &[PriceTier] = &[PriceTier {
-    input_token_threshold: 200_000,
-    rates: TokenRates::new(6.00, 0.60, 22.50),
-}];
-const CLAUDE_OPUS_LONG_CONTEXT: &[PriceTier] = &[PriceTier {
-    input_token_threshold: 200_000,
-    rates: TokenRates::new(30.00, 3.00, 112.50),
-}];
-const GEMINI_3_PRO_LONG_CONTEXT: &[PriceTier] = &[PriceTier {
-    input_token_threshold: 200_000,
-    rates: TokenRates::new(4.00, 0.400, 18.00),
-}];
-
-const MODEL_PRICES: &[ModelPrice] = &[
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gpt-5.6-sol"],
-        rates: TokenRates::new(5.00, 0.50, 30.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gpt-5.6-terra"],
-        rates: TokenRates::new(2.50, 0.25, 15.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gpt-5.6-luna"],
-        rates: TokenRates::new(1.00, 0.10, 6.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gpt-5.5"],
-        rates: TokenRates::new(5.00, 0.50, 30.00),
-        tiers: GPT_55_LONG_CONTEXT,
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gpt-5.4"],
-        rates: TokenRates::new(2.50, 0.25, 15.00),
-        tiers: GPT_54_LONG_CONTEXT,
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gpt-5.4-mini"],
-        rates: TokenRates::new(0.75, 0.075, 4.50),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gpt-5.4-nano"],
-        rates: TokenRates::new(0.20, 0.02, 1.25),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gpt-5.3-codex"],
-        rates: TokenRates::new(1.75, 0.175, 14.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: ANTHROPIC_OPENCODE_PROVIDERS,
-        aliases: &["claude-fable-5", "fable-5", "fable"],
-        rates: TokenRates::new(10.00, 1.00, 50.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: ANTHROPIC_OPENCODE_PROVIDERS,
-        aliases: &["claude-mythos-5", "mythos-5", "mythos"],
-        rates: TokenRates::new(10.00, 1.00, 50.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: ANTHROPIC_OPENCODE_PROVIDERS,
-        aliases: &[
-            "claude-opus-4.8",
-            "claude-opus-4-8",
-            "opus-4.8",
-            "opus-4-8",
-            "opus",
-        ],
-        rates: TokenRates::new(5.00, 0.50, 25.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: ANTHROPIC_OPENCODE_PROVIDERS,
-        aliases: &[
-            "claude-opus-4.7",
-            "claude-opus-4-7",
-            "opus-4.7",
-            "opus-4-7",
-            "claude-opus-4.6",
-            "claude-opus-4-6",
-            "opus-4.6",
-            "opus-4-6",
-        ],
-        rates: TokenRates::new(5.00, 0.50, 25.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: ANTHROPIC_PROVIDER,
-        aliases: &[
-            "claude-opus-4.1",
-            "claude-opus-4-1",
-            "opus-4.1",
-            "opus-4-1",
-            "claude-opus-4",
-            "opus-4",
-        ],
-        rates: TokenRates::new(15.00, 1.50, 75.00),
-        tiers: CLAUDE_OPUS_LONG_CONTEXT,
-    },
-    ModelPrice {
-        providers: ANTHROPIC_OPENCODE_PROVIDERS,
-        aliases: &[
-            "claude-sonnet-4.6",
-            "claude-sonnet-4-6",
-            "sonnet-4.6",
-            "sonnet-4-6",
-            "sonnet",
-        ],
-        rates: TokenRates::new(3.00, 0.30, 15.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: ANTHROPIC_PROVIDER,
-        aliases: &[
-            "claude-sonnet-4.5",
-            "claude-sonnet-4-5",
-            "sonnet-4.5",
-            "sonnet-4-5",
-            "claude-sonnet-4",
-            "sonnet-4",
-            "claude-sonnet-3.7",
-            "claude-sonnet-3-7",
-            "sonnet-3.7",
-            "sonnet-3-7",
-        ],
-        rates: TokenRates::new(3.00, 0.30, 15.00),
-        tiers: CLAUDE_SONNET_LONG_CONTEXT,
-    },
-    ModelPrice {
-        providers: ANTHROPIC_OPENCODE_PROVIDERS,
-        aliases: &[
-            "claude-haiku-4.5",
-            "claude-haiku-4-5",
-            "haiku-4.5",
-            "haiku-4-5",
-            "haiku",
-        ],
-        rates: TokenRates::new(1.00, 0.10, 5.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: ANTHROPIC_PROVIDER,
-        aliases: &[
-            "claude-haiku-3.5",
-            "claude-haiku-3-5",
-            "haiku-3.5",
-            "haiku-3-5",
-        ],
-        rates: TokenRates::new(0.80, 0.08, 4.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gpt-5.5-pro"],
-        rates: TokenRates::new(30.00, 30.00, 180.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gpt-5.4-pro"],
-        rates: TokenRates::new(30.00, 30.00, 180.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gpt-5.3-codex-spark"],
-        rates: TokenRates::new(1.75, 0.175, 14.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gpt-5.2"],
-        rates: TokenRates::new(1.75, 0.175, 14.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gpt-5.2-codex"],
-        rates: TokenRates::new(1.75, 0.175, 14.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gpt-5.1"],
-        rates: TokenRates::new(1.07, 0.107, 8.50),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gpt-5.1-codex"],
-        rates: TokenRates::new(1.07, 0.107, 8.50),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gpt-5.1-codex-max"],
-        rates: TokenRates::new(1.25, 0.125, 10.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gpt-5.1-codex-mini"],
-        rates: TokenRates::new(0.25, 0.025, 2.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gpt-5"],
-        rates: TokenRates::new(1.07, 0.107, 8.50),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gpt-5-codex"],
-        rates: TokenRates::new(1.07, 0.107, 8.50),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gpt-5-nano"],
-        rates: TokenRates::new(0.05, 0.005, 0.40),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["minimax-m2.7", "minimax-m2-7"],
-        rates: TokenRates::new(0.30, 0.06, 1.20),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["minimax-m2.5", "minimax-m2-5"],
-        rates: TokenRates::new(0.30, 0.06, 1.20),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["glm-5.2", "glm-5-2"],
-        rates: TokenRates::new(1.40, 0.26, 4.40),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["glm-5.1", "glm-5-1"],
-        rates: TokenRates::new(1.40, 0.26, 4.40),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["glm-5"],
-        rates: TokenRates::new(1.00, 0.20, 3.20),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["kimi-k2.6", "kimi-k2-6"],
-        rates: TokenRates::new(0.95, 0.16, 4.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["kimi-k2.5", "kimi-k2-5"],
-        rates: TokenRates::new(0.60, 0.10, 3.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["qwen3.7-max", "qwen-3.7-max", "qwen3-7-max"],
-        rates: TokenRates::new(2.50, 0.50, 7.50),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["qwen3.7-plus", "qwen-3.7-plus", "qwen3-7-plus"],
-        rates: TokenRates::new(0.40, 0.04, 1.60),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["qwen3.6-plus", "qwen-3.6-plus", "qwen3-6-plus"],
-        rates: TokenRates::new(0.50, 0.05, 3.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["qwen3.5-plus", "qwen-3.5-plus", "qwen3-5-plus"],
-        rates: TokenRates::new(0.20, 0.02, 1.20),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["deepseek-v4-pro", "deepseek-v4.0-pro"],
-        rates: TokenRates::new(1.74, 0.145, 3.48),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["deepseek-v4-flash", "deepseek-v4.0-flash"],
-        rates: TokenRates::new(0.14, 0.028, 0.28),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["grok-build-0.1", "grok-build-0-1"],
-        rates: TokenRates::new(1.00, 0.20, 2.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["claude-opus-4.1", "claude-opus-4-1", "opus-4.1", "opus-4-1"],
-        rates: TokenRates::new(15.00, 1.50, 75.00),
-        tiers: CLAUDE_OPUS_LONG_CONTEXT,
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &[
-            "claude-sonnet-4.5",
-            "claude-sonnet-4-5",
-            "sonnet-4.5",
-            "sonnet-4-5",
-            "claude-sonnet-4",
-            "sonnet-4",
-        ],
-        rates: TokenRates::new(3.00, 0.30, 15.00),
-        tiers: CLAUDE_SONNET_LONG_CONTEXT,
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gemini-3.1-pro", "gemini-3-1-pro"],
-        rates: TokenRates::new(2.00, 0.20, 12.00),
-        tiers: GEMINI_3_PRO_LONG_CONTEXT,
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gemini-3.5-flash", "gemini-3-5-flash"],
-        rates: TokenRates::new(1.50, 0.15, 9.00),
-        tiers: &[],
-    },
-    ModelPrice {
-        providers: OPENCODE_PROVIDER,
-        aliases: &["gemini-3-flash"],
-        rates: TokenRates::new(0.50, 0.05, 3.00),
-        tiers: &[],
-    },
-];
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(in crate::tui) struct UsageCostResult {
@@ -559,38 +164,38 @@ pub(in crate::tui) fn estimate_step_cost_result_at(
     }
 }
 
-pub(in crate::tui) fn estimate_codex_interactive_cost_result(
-    requested_model: Option<&str>,
-    requested_service_tier: Option<&str>,
-    effective_service_tier: Option<&str>,
-    usage: StepUsageMetrics,
-    request_usage: &[RequestUsageRecord],
-) -> Option<UsageCostResult> {
-    estimate_codex_interactive_cost_at(
-        requested_model,
-        requested_service_tier,
-        effective_service_tier,
-        usage,
-        request_usage,
-        PricingPeriod::current(),
-    )
-}
-
-pub(in crate::tui) fn estimate_codex_interactive_cost_at(
-    requested_model: Option<&str>,
-    requested_service_tier: Option<&str>,
-    effective_service_tier: Option<&str>,
-    usage: StepUsageMetrics,
-    request_usage: &[RequestUsageRecord],
+pub(in crate::tui) fn estimate_interactive_turn_cost(
+    harness: HarnessKind,
+    turn: &super::InteractiveSessionTurnRecord,
     period: PricingPeriod,
 ) -> Option<UsageCostResult> {
     estimate_cost_result(
+        turn.usage,
+        &turn.request_usage,
+        provider_from_harness(harness)?,
+        turn.requested_model.as_deref(),
+        turn.effective_service_tier
+            .as_deref()
+            .or(turn.requested_service_tier.as_deref()),
+        period,
+    )
+}
+
+#[cfg(test)]
+fn estimate_codex_interactive_cost_result(
+    requested_model: Option<&str>,
+    requested_service_tier: Option<&str>,
+    effective_service_tier: Option<&str>,
+    usage: StepUsageMetrics,
+    requests: &[RequestUsageRecord],
+) -> Option<UsageCostResult> {
+    estimate_cost_result(
         usage,
-        request_usage,
+        requests,
         Provider::OpenAi,
         requested_model,
         effective_service_tier.or(requested_service_tier),
-        period,
+        PricingPeriod::current(),
     )
 }
 
@@ -676,8 +281,8 @@ fn provider_from_harness(harness: HarnessKind) -> Option<Provider> {
         HarnessKind::Codex => Some(Provider::OpenAi),
         HarnessKind::Claude => Some(Provider::Anthropic),
         HarnessKind::OpenCode => Some(Provider::OpenCodeZen),
-        HarnessKind::Antigravity
-        | HarnessKind::FakeCodex
+        HarnessKind::Antigravity => Some(Provider::Antigravity),
+        HarnessKind::FakeCodex
         | HarnessKind::FakeClaude
         | HarnessKind::FakeAntigravity
         | HarnessKind::FakeOpenCode => None,
@@ -685,7 +290,8 @@ fn provider_from_harness(harness: HarnessKind) -> Option<Provider> {
 }
 
 fn provider_from_id(provider: &str) -> Option<Provider> {
-    match normalize_model_id(provider).as_str() {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "google" | "google-ai-studio" | "gemini" => Some(Provider::Google),
         "openai" | "codex" => Some(Provider::OpenAi),
         "anthropic" | "claude" => Some(Provider::Anthropic),
         "opencode" | "open-code" | "opencode-zen" | "zen" => Some(Provider::OpenCodeZen),
@@ -711,7 +317,8 @@ impl<'a> CostLookup<'a> {
                 invocation.and_then(|invocation| invocation.actual_provider.as_deref()),
                 invocation.map(|invocation| invocation.harness),
                 step.harness,
-            )?,
+            )
+            .unwrap_or(Provider::Unknown),
             model: invocation
                 .and_then(|invocation| invocation.actual_model.as_deref())
                 .or_else(|| {
@@ -738,7 +345,8 @@ impl<'a> CostLookup<'a> {
                 actual.and_then(|actual| actual.provider.as_deref()),
                 Some(invocation.harness),
                 None,
-            )?,
+            )
+            .unwrap_or(Provider::Unknown),
             model: actual
                 .and_then(|actual| actual.model.as_deref())
                 .or(invocation.requested_model.as_deref()),
@@ -767,7 +375,7 @@ fn lookup_provider(
     step_harness: Option<HarnessKind>,
 ) -> Option<Provider> {
     if let Some(provider) = actual_provider {
-        return provider_from_id(provider);
+        return Some(provider_from_id(provider).unwrap_or(Provider::Unknown));
     }
     if let Some(provider) = invocation_harness.and_then(provider_from_harness) {
         return Some(provider);
@@ -830,7 +438,14 @@ fn estimate_cost_result(
                 total.merge(estimate_request_cost(
                     &aggregate_fallback_record(residual),
                     provider,
-                    model,
+                    model.filter(|model| {
+                        request_usage.iter().all(|r| {
+                            r.model.as_deref().is_none_or(|id| id == *model)
+                                && r.provider
+                                    .as_deref()
+                                    .is_none_or(|id| provider_from_id(id) == Some(provider))
+                        })
+                    }),
                     service_tier,
                     period,
                 ));
@@ -910,39 +525,101 @@ fn estimate_request_cost(
         .iter()
         .any(|reason| reason == "request_boundaries_unknown"))
     .then_some(request.input_tokens);
-    let rates = request
-        .model
+    let observed_model = if request
+        .incomplete_reasons
+        .iter()
+        .any(|r| r == "observed_model_missing")
+    {
+        None
+    } else {
+        request.model.as_deref().or(fallback_model)
+    };
+    let provider = request
+        .provider
         .as_deref()
-        .or(fallback_model)
-        .and_then(|model| {
-            if provider == Provider::OpenAi {
-                openai::rates_for_request(
-                    model,
-                    request.service_tier.as_deref().or(fallback_service_tier),
-                    request_input,
-                    period,
-                    &mut result,
-                )
-            } else {
-                let price = price_for_model(provider, model)?;
-                Some(if request_input.is_some() {
-                    price.rates_for_usage(usage)
-                } else {
-                    price.rates
-                })
-            }
+        .map(|id| provider_from_id(id).unwrap_or(Provider::Unknown))
+        .unwrap_or(provider);
+    let tier = request.service_tier.as_deref().or(fallback_service_tier);
+    let rates = observed_model.and_then(|model| {
+        if provider == Provider::OpenAi {
+            return openai::rates_for_request(model, tier, request_input, period, &mut result);
+        }
+        let tier = match tier.unwrap_or("standard") {
+            "default" | "auto" => "standard",
+            value => value,
+        };
+        let model = normalize_model_id(if provider == Provider::Anthropic {
+            crate::session_usage::claude_api_model(model)
+        } else {
+            model
         });
+        let input = request_input.unwrap_or_default();
+        match provider {
+            Provider::Anthropic => anthropic::rates(&model, tier, input, period),
+            Provider::OpenCodeZen => opencode::rates(&model, tier, input, period),
+            Provider::Google | Provider::Antigravity => {
+                if provider == Provider::Antigravity && !model.starts_with("gemini-") {
+                    return None;
+                }
+                let model = ["-low", "-medium", "-high", "-xhigh", "-max"]
+                    .iter()
+                    .find_map(|effort| model.strip_suffix(effort))
+                    .unwrap_or(&model);
+                let rates = google::rates(model, tier, input, period)?;
+                if provider == Provider::Antigravity {
+                    result.add_incomplete_reason("google_api_equivalent");
+                }
+                Some(rates)
+            }
+            _ => None,
+        }
+    });
     let Some(rates) = rates else {
         result.unpriced_usage = usage;
         return result;
     };
+    let anthropic_retention = provider == Provider::Anthropic
+        || (provider == Provider::OpenCodeZen
+            && observed_model.is_some_and(|id| id.contains("claude")));
+    let (short, long, other_short, other_long) = if anthropic_retention {
+        (
+            request.cache_write_5m_tokens,
+            request.cache_write_1h_tokens,
+            request.cache_write_30m_tokens,
+            request.cache_write_12h_tokens,
+        )
+    } else {
+        (
+            request.cache_write_30m_tokens,
+            request.cache_write_12h_tokens,
+            request.cache_write_5m_tokens,
+            request.cache_write_1h_tokens,
+        )
+    };
+    let long_writes = long.unwrap_or_default();
+    let classified = short.unwrap_or_default().saturating_add(long_writes);
     let cache_writes = request.cache_write_input_tokens.unwrap_or_else(|| {
-        result.add_incomplete_reason("cache_write_tokens_missing");
-        0
+        if short.is_none() && long.is_none() {
+            result.add_incomplete_reason("cache_write_tokens_missing");
+        }
+        classified
     });
-    if cache_writes > 0 && rates.cache_write_12h_per_million != rates.cache_write_input_per_million
+    if classified > cache_writes
+        || other_short.unwrap_or_default() > 0
+        || other_long.unwrap_or_default() > 0
     {
-        result.add_incomplete_reason("cache_write_retention_assumed_30m");
+        result.unpriced_usage = usage;
+        return result;
+    }
+    if classified < cache_writes
+        && rates.long_write_per_million.is_some()
+        && rates.long_write_per_million != rates.cache_write_input_per_million
+    {
+        result.add_incomplete_reason(if anthropic_retention {
+            "cache_write_retention_assumed_5m"
+        } else {
+            "cache_write_retention_assumed_30m"
+        });
     }
     if request.cached_input_tokens.saturating_add(cache_writes) > request.input_tokens {
         result.add_incomplete_reason("input_token_categories_exceed_total");
@@ -958,54 +635,33 @@ fn estimate_request_cost(
             .cached_input_per_million
             .map(|rate| per_million_cost(request.cached_input_tokens, rate))
     };
-    let cache_write_cost = if cache_writes == 0 {
+    let cache_write_cost = if cache_writes == long_writes {
         Some(0.0)
     } else {
         rates
             .cache_write_input_per_million
-            .map(|rate| per_million_cost(cache_writes, rate))
+            .map(|rate| per_million_cost(cache_writes - long_writes, rate))
     };
     let (Some(cached_cost), Some(cache_write_cost)) = (cached_cost, cache_write_cost) else {
         result.unpriced_usage = usage;
         return result;
     };
-    result.amount_usd = per_million_cost(ordinary_input, rates.input_per_million)
+    let long_cost = if long_writes > 0 {
+        let Some(rate) = rates.long_write_per_million else {
+            result.unpriced_usage = usage;
+            return result;
+        };
+        per_million_cost(long_writes, rate)
+    } else {
+        0.0
+    };
+    result.amount_usd = long_cost
+        + per_million_cost(ordinary_input, rates.input_per_million)
         + cached_cost
         + cache_write_cost
         + per_million_cost(request.output_tokens, rates.output_per_million);
     result.priced_requests = 1;
     result
-}
-
-fn price_for_model(provider: Provider, model: &str) -> Option<ModelPrice> {
-    let model = normalize_model_id(model);
-    MODEL_PRICES
-        .iter()
-        .copied()
-        .find(|price| price.supports_provider(provider) && price.matches_model(&model))
-}
-
-impl ModelPrice {
-    fn matches_model(self, model: &str) -> bool {
-        self.aliases.iter().any(|alias| model_matches(alias, model))
-    }
-}
-
-fn model_matches(alias: &str, model: &str) -> bool {
-    let alias = normalize_model_id(alias);
-    if model == alias {
-        return true;
-    }
-    if !alias_allows_prefix_match(&alias) {
-        return false;
-    }
-    model
-        .strip_prefix(&format!("{alias}-"))
-        .is_some_and(|suffix| suffix.chars().next().is_some_and(|ch| ch.is_ascii_digit()))
-}
-
-fn alias_allows_prefix_match(alias: &str) -> bool {
-    alias.chars().any(|ch| ch.is_ascii_digit())
 }
 
 fn normalize_model_id(value: &str) -> String {
@@ -1115,7 +771,170 @@ mod tests {
     }
 
     #[test]
-    fn current_openai_models_use_refreshed_rates_and_opencode_prices_stay_unchanged() {
+    fn price_boundaries_are_provider_specific_at_the_effective_instant() {
+        use time::macros::datetime;
+        for (model, provider, at, before, after) in [
+            (
+                "claude-sonnet-4-5-20250929",
+                Provider::Anthropic,
+                datetime!(2026-11-30 0:00 UTC),
+                Some(3.),
+                None,
+            ),
+            (
+                "claude-sonnet-4-5",
+                Provider::OpenCodeZen,
+                datetime!(2026-11-30 0:00 UTC),
+                Some(3.),
+                Some(3.),
+            ),
+            (
+                "gemini-4-carbon",
+                Provider::Google,
+                datetime!(2026-12-01 0:00 UTC),
+                Some(2.),
+                Some(4.),
+            ),
+            (
+                "gemini-2.5-pro",
+                Provider::Google,
+                datetime!(2026-12-01 0:00 UTC),
+                Some(1.25),
+                Some(0.75),
+            ),
+            (
+                "gpt-5.6-sol",
+                Provider::OpenAi,
+                datetime!(2026-12-01 8:00 UTC),
+                Some(4.),
+                None,
+            ),
+            (
+                "gpt-5",
+                Provider::OpenAi,
+                datetime!(2026-12-11 0:00 UTC),
+                Some(1.25),
+                None,
+            ),
+            (
+                "gemini-3.7-flash",
+                Provider::Google,
+                datetime!(2027-01-01 0:00 UTC),
+                Some(0.75),
+                Some(1.5),
+            ),
+            (
+                "gpt-6-rosalind",
+                Provider::OpenAi,
+                datetime!(2027-01-01 8:00 UTC),
+                Some(10.),
+                None,
+            ),
+            (
+                "ft:gpt-4o-2024-08-06:org:example",
+                Provider::OpenAi,
+                datetime!(2027-01-14 0:00 UTC),
+                Some(3.75),
+                None,
+            ),
+            (
+                "gpt-audio",
+                Provider::OpenAi,
+                datetime!(2027-01-20 0:00 UTC),
+                Some(2.5),
+                None,
+            ),
+            (
+                "gpt-5.5-cyber-preview",
+                Provider::OpenAi,
+                datetime!(2027-02-01 0:00 UTC),
+                Some(12.5),
+                None,
+            ),
+            (
+                "gpt-5.3-codex",
+                Provider::OpenAi,
+                datetime!(2027-04-01 0:00 UTC),
+                Some(1.75),
+                None,
+            ),
+        ] {
+            let request = request_usage(model, "standard", 100_000, 0, Some(0), 0);
+            for (date, rate) in [(at - time::Duration::NANOSECOND, before), (at, after)] {
+                let result =
+                    estimate_request_cost(&request, provider, None, None, PricingPeriod::at(date));
+                assert_eq!(
+                    result.amount(),
+                    rate.map(|price| price / 10.),
+                    "{model} at {date}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reads_writes_thresholds_and_provider_identity_apply_to_each_request() {
+        let estimate = |r: &RequestUsageRecord, provider| {
+            estimate_request_cost(r, provider, None, None, PricingPeriod::Verified)
+        };
+        let mut r = request_usage(
+            "claude-sonnet-5-5",
+            "standard",
+            1_000_000,
+            0,
+            Some(600_000),
+            0,
+        );
+        r.cache_write_5m_tokens = Some(400_000);
+        r.cache_write_1h_tokens = Some(200_000);
+        r.provider = Some("anthropic".into());
+        assert_cost(estimate(&r, Provider::OpenAi).amount(), 2.6);
+        r.model = Some("claude-sonnet-5-5[1m]".into());
+        assert_cost(estimate(&r, Provider::OpenAi).amount(), 2.6);
+        r.model = Some("claude-opus-4-1-20250805[1m]".into());
+        assert_eq!(estimate(&r, Provider::OpenAi).amount(), None);
+        let mut r = request_usage("gpt-5.6-terra", "standard", 100_000, 0, Some(100_000), 0);
+        r.cache_write_30m_tokens = Some(40_000);
+        r.cache_write_12h_tokens = Some(60_000);
+        assert_cost(estimate(&r, Provider::OpenCodeZen).amount(), 0.4);
+        for (model, provider, threshold, short, long) in [
+            ("claude-haiku-5-5", Provider::Anthropic, 100_000, 0.1, 0.5),
+            ("gemini-3.1-pro-preview", Provider::Google, 200_000, 2., 4.),
+            ("gpt-5.6-sol", Provider::OpenCodeZen, 272_000, 4., 8.),
+            ("gpt-5.6-terra", Provider::OpenCodeZen, 272_000, 2., 4.),
+            ("gpt-5.6-luna", Provider::OpenCodeZen, 272_000, 0.2, 0.4),
+        ] {
+            for (input, price) in [(threshold, short), (threshold + 1, long)] {
+                let r = request_usage(model, "standard", input, 0, Some(0), 0);
+                assert_cost(
+                    estimate(&r, provider).amount(),
+                    per_million_cost(input, price),
+                );
+            }
+        }
+        let free = request_usage("big-pickle", "standard", 27, 0, Some(0), 12);
+        assert_eq!(
+            estimate(&free, Provider::OpenCodeZen).text().as_deref(),
+            Some("$0.00")
+        );
+        let mut r = request_usage("gemini-4-carbon", "standard", 10_000, 0, Some(0), 0);
+        assert_eq!(
+            estimate(&r, Provider::Antigravity).text().as_deref(),
+            Some("~$0.02")
+        );
+        r.provider = Some("google".into());
+        assert_eq!(
+            estimate(&r, Provider::OpenCodeZen).text().as_deref(),
+            Some("$0.02")
+        );
+        r.cache_write_input_tokens = Some(1);
+        assert_eq!(estimate(&r, Provider::Google).amount(), None);
+        r.provider = Some("vertex".into());
+        assert_eq!(estimate(&r, Provider::Antigravity).amount(), None);
+    }
+
+    #[test]
+    fn current_openai_and_opencode_models_use_verified_rates() {
         const CASES: &[(&str, TokenRates)] = &[
             (
                 "gpt-6-astra",
@@ -1179,14 +998,14 @@ mod tests {
                 rates.input_per_million / 10.0,
             );
         }
-        assert_eq!(
+        assert_cost(
             estimate_usage_cost_usd(uncached_input, Provider::OpenCodeZen, "gpt-6-astra"),
-            None
+            1.0,
         );
         for (model, expected) in [
-            ("gpt-5.6-sol", 0.50),
-            ("gpt-5.6-terra", 0.25),
-            ("gpt-5.6-luna", 0.10),
+            ("gpt-5.6-sol", 0.40),
+            ("gpt-5.6-terra", 0.20),
+            ("gpt-5.6-luna", 0.02),
         ] {
             assert_cost(
                 estimate_usage_cost_usd(uncached_input, Provider::OpenCodeZen, model),
@@ -1215,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_write_pricing_is_ignored() {
+    fn sonnet_alias_uses_current_cache_read_price() {
         let usage = StepUsageMetrics {
             tokens_read: 1_000_000,
             tokens_cached: 1_000_000,
@@ -1229,7 +1048,7 @@ mod tests {
             usage,
         );
 
-        assert_cost(estimate_step_cost_usd(&step), 0.30);
+        assert_cost(estimate_step_cost_usd(&step), 0.10);
     }
 
     #[test]
@@ -1351,7 +1170,7 @@ mod tests {
             usage,
         );
 
-        assert_cost(estimate_step_cost_usd(&step), 15.00);
+        assert_eq!(estimate_step_cost_usd(&step), None);
     }
 
     #[test]
@@ -1737,22 +1556,13 @@ mod tests {
     }
 
     #[test]
-    fn prices_exact_ids_before_applying_a_dated_family_fallback() {
+    fn only_served_snapshots_and_fine_tuned_bases_are_priced() {
         for (model, input_price, approximate) in [
-            ("openai/gpt-4o-2024-05-13", 5.0, false),
             ("gpt-4o-2024-08-06", 2.5, false),
             ("gpt-4o-2024-11-20", 2.5, false),
             ("gpt-4o-2027-03-02", 2.5, true),
-            ("gpt-5.1-codex-max", 1.25, false),
-            ("text-davinci-003", 20.0, false),
-            ("gpt-3.5-turbo-0613", 1.5, false),
-            ("gpt-4-32k-0613", 60.0, false),
-            ("o4-mini-deep-research-2025-06-26", 2.0, false),
             ("gpt-rosalind-discovery", 5.0, false),
             ("ft:gpt-4o-2024-08-06:org:custom:id", 3.75, false),
-            ("ada:ft-example-2022-11-11", 1.6, false),
-            ("ft:babbage-002:org:custom:id", 1.6, false),
-            ("ft:davinci-002:org:custom:id", 12.0, false),
         ] {
             let result =
                 interactive_result(&[request_usage(model, "standard", 100_000, 0, Some(0), 0)]);
@@ -1760,6 +1570,17 @@ mod tests {
             assert_eq!(result.is_incomplete(), approximate, "{model}");
         }
         for id in [
+            "gpt-audio-mini-2025-10-06",
+            "gpt-realtime-mini-2025-10-06",
+            "openai/gpt-4o-2024-05-13",
+            "gpt-5.1-codex-max",
+            "text-davinci-003",
+            "gpt-3.5-turbo-0613",
+            "gpt-4-32k-0613",
+            "o4-mini-deep-research-2025-06-26",
+            "ada:ft-example-2022-11-11",
+            "ft:babbage-002:org:custom:id",
+            "ft:davinci-002:org:custom:id",
             "gpt-4o-2027-x",
             "gpt-4o-2027-02-30",
             "gpt-4o-7-preview",
@@ -1797,8 +1618,7 @@ mod tests {
             ("gpt-6.2-astra", "standard", 272_001, 4.352016),
             ("gpt-6.2-sol", "fast", 272_001, 2.176008),
             ("gpt-5.5", "standard", 100_000, 0.5),
-            ("gpt-4o-2024-05-13", "priority", 100_000, 0.875),
-            ("gpt-5.1-codex", "fast", 100_000, 0.25),
+            ("gpt-4o-2024-08-06", "priority", 100_000, 0.425),
             ("gpt-5.5", "priority", 272_000, 3.4),
             ("gpt-5-mini", "fast", 100_000, 0.045),
             ("gpt-5.4-nano", "batch", 100_000, 0.01),
@@ -1812,12 +1632,14 @@ mod tests {
             ("gpt-5.5", "fast", 272_001),
             ("codex-mini-latest", "ultrafast", 100),
             ("gpt-5.5", "scale", 100),
+            ("gpt-5.5", "unknown-tier", 100),
         ] {
             let result = interactive_result(&[request_usage(model, tier, input, 0, Some(0), 0)]);
             assert_eq!(result.amount(), None);
             assert_eq!(result.unpriced_usage.tokens_read, input);
         }
-        for tier in ["", "unknown-tier"] {
+        {
+            let tier = "";
             let result =
                 interactive_result(&[request_usage("gpt-5.5", tier, 100_000, 0, Some(0), 0)]);
             assert_eq!(result.text().as_deref(), Some("~$0.50"));
@@ -1854,7 +1676,7 @@ mod tests {
             let before = result_at(id, "standard", boundary - time::Duration::NANOSECOND);
             let after = result_at(id, "standard", boundary);
             assert_cost(before.amount(), cost);
-            assert_cost(after.amount(), cost);
+            assert_eq!(after.amount(), None);
             assert!(!before.is_incomplete());
             assert_eq!(after.incomplete_reasons, ["promotion_rate_unconfirmed"]);
         }

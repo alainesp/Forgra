@@ -5,24 +5,51 @@ use time::{Date, OffsetDateTime, macros::datetime};
 
 mod catalog;
 
-// Each boundary is midnight Pacific, during standard time on all three dates.
+// Date-only provider notices use UTC. Explicit Pacific promotion times are separate boundaries.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::tui) enum PricingPeriod {
     #[default]
     Verified,
+    SonnetRetired,
+    DecemberRates,
     SolPromotionEnded,
+    Gpt5Retired,
+    JanuaryRates,
     SpecializedPromotionUnconfirmed,
+    Gpt4Retired,
+    AudioRetired,
+    CyberPreviewRetired,
+    UltrafastUtc,
     UltrafastList,
+    LegacyCodexRetired,
 }
 
 impl PricingPeriod {
     pub(in crate::tui) fn at(now: OffsetDateTime) -> Self {
-        if now >= datetime!(2027-03-01 00:00 -08:00) {
+        if now >= datetime!(2027-04-01 00:00 UTC) {
+            Self::LegacyCodexRetired
+        } else if now >= datetime!(2027-03-01 08:00 UTC) {
             Self::UltrafastList
-        } else if now >= datetime!(2027-01-01 00:00 -08:00) {
+        } else if now >= datetime!(2027-03-01 00:00 UTC) {
+            Self::UltrafastUtc
+        } else if now >= datetime!(2027-02-01 00:00 UTC) {
+            Self::CyberPreviewRetired
+        } else if now >= datetime!(2027-01-20 00:00 UTC) {
+            Self::AudioRetired
+        } else if now >= datetime!(2027-01-14 00:00 UTC) {
+            Self::Gpt4Retired
+        } else if now >= datetime!(2027-01-01 08:00 UTC) {
             Self::SpecializedPromotionUnconfirmed
-        } else if now >= datetime!(2026-12-01 00:00 -08:00) {
+        } else if now >= datetime!(2027-01-01 00:00 UTC) {
+            Self::JanuaryRates
+        } else if now >= datetime!(2026-12-11 00:00 UTC) {
+            Self::Gpt5Retired
+        } else if now >= datetime!(2026-12-01 08:00 UTC) {
             Self::SolPromotionEnded
+        } else if now >= datetime!(2026-12-01 00:00 UTC) {
+            Self::DecemberRates
+        } else if now >= datetime!(2026-11-30 00:00 UTC) {
+            Self::SonnetRetired
         } else {
             Self::Verified
         }
@@ -44,24 +71,26 @@ enum ServiceTier {
 }
 
 impl ServiceTier {
-    fn observed(value: Option<&str>, result: &mut UsageCostResult) -> Self {
+    fn observed(value: Option<&str>, result: &mut UsageCostResult) -> Option<Self> {
         let value = value.unwrap_or_default().trim();
-        match value.to_ascii_lowercase().replace('_', "-").as_str() {
-            "standard" | "default" | "codex-default" => Self::Standard,
-            "priority" | "fast" => Self::Fast,
-            "flex" => Self::Flex,
-            "batch" => Self::Batch,
-            "ultrafast" => Self::Ultrafast,
-            "scale" => Self::Scale,
-            "" | "auto" => {
-                result.add_incomplete_reason("service_tier_unresolved");
-                Self::Standard
-            }
-            _ => {
-                result.add_incomplete_reason(format!("unrecognized_service_tier:{value}"));
-                Self::Standard
-            }
-        }
+        Some(
+            match value.to_ascii_lowercase().replace('_', "-").as_str() {
+                "standard" | "default" | "codex-default" => Self::Standard,
+                "priority" | "fast" => Self::Fast,
+                "flex" => Self::Flex,
+                "batch" => Self::Batch,
+                "ultrafast" => Self::Ultrafast,
+                "scale" => Self::Scale,
+                "" | "auto" => {
+                    result.add_incomplete_reason("service_tier_unresolved");
+                    Self::Standard
+                }
+                _ => {
+                    result.add_incomplete_reason(format!("unrecognized_service_tier:{value}"));
+                    return None;
+                }
+            },
+        )
     }
 }
 
@@ -154,15 +183,46 @@ pub(super) fn rates_for_request(
     let model = if let Some(model) = BY_ID.get(id) {
         model
     } else {
+        // A retired deployment may share a family with a currently served snapshot.
+        if matches!(
+            id,
+            "gpt-4o-2024-05-13" | "gpt-audio-mini-2025-10-06" | "gpt-realtime-mini-2025-10-06"
+        ) || id.starts_with("ft:")
+        {
+            return None;
+        }
         let family = dated_family(id)?;
-        if dated_family(family).is_some() || id.starts_with("ft:") {
+        if dated_family(family).is_some() {
             return None;
         }
         let model = BY_ID.get(family)?;
         result.add_incomplete_reason("undocumented_snapshot_family_rate");
         model
     };
-    let tier = ServiceTier::observed(service_tier, result);
+    let base = model.ids[0].trim_start_matches("ft:");
+    let shutdown = match base {
+        "gpt-5" | "gpt-5-mini" | "gpt-5-nano" | "gpt-5-pro" | "o3" | "o3-pro" => {
+            Some(PricingPeriod::Gpt5Retired)
+        }
+        "gpt-4o"
+        | "gpt-4o-mini"
+        | "gpt-4.1"
+        | "gpt-4.1-mini"
+        | "gpt-4.1-2025-04-14"
+        | "gpt-4.1-mini-2025-04-14"
+        | "gpt-4o-2024-08-06"
+        | "gpt-4o-mini-2024-07-18" => Some(PricingPeriod::Gpt4Retired),
+        "gpt-audio" | "gpt-audio-mini" | "gpt-realtime" | "gpt-realtime-mini" => {
+            Some(PricingPeriod::AudioRetired)
+        }
+        "gpt-5.5-cyber-preview" => Some(PricingPeriod::CyberPreviewRetired),
+        "gpt-5.3-codex" | "gpt-5.4-nano" | "gpt-5.1" => Some(PricingPeriod::LegacyCodexRetired),
+        _ => None,
+    };
+    if shutdown.is_some_and(|end| period >= end) {
+        return None;
+    }
+    let tier = ServiceTier::observed(service_tier, result)?;
     let rates = model
         .tiers
         .iter()
@@ -175,6 +235,7 @@ pub(super) fn rates_for_request(
     match model.promotion {
         Promotion::LastVerifiedUntil(end) if period >= end => {
             result.add_incomplete_reason("promotion_rate_unconfirmed");
+            return None;
         }
         Promotion::IntroductoryUltrafast
             if tier == ServiceTier::Ultrafast && period < PricingPeriod::UltrafastList =>

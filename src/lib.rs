@@ -35,6 +35,7 @@ pub(crate) mod rate_limits;
 pub mod registry;
 pub(crate) mod remote_tracker_prompt;
 pub(crate) mod runtime_config;
+mod session_usage;
 #[allow(dead_code)]
 pub(crate) mod skills;
 pub(crate) mod structured_output;
@@ -52,6 +53,12 @@ pub(crate) mod user_questions;
 pub mod workflows;
 
 pub async fn run() -> anyhow::Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "__antigravity_usage")
+    {
+        return session_usage::antigravity_callback();
+    }
     crash::init();
     log_redaction::initialize_redaction_patterns();
     cli::run().await

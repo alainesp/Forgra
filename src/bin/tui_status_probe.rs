@@ -2858,7 +2858,7 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
         return Ok(());
     };
 
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
@@ -2866,7 +2866,7 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
         "interactive startup",
         &["Dashboard"],
         true,
-        Duration::from_millis(900),
+        launch_timeout,
     )?;
     for (slash, harness, label) in [
         ("/claude", "claude", "Claude"),
@@ -2876,7 +2876,19 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
         focus_composer(&session)?;
         let prompt = format!("{slash} probe {harness} interactive session\r");
         session.send(prompt.as_bytes())?;
-        thread::sleep(Duration::from_millis(300));
+        wait_for_capture_step(
+            ctx,
+            state,
+            &mut scenario,
+            &session,
+            &format!("{harness} interactive prompt ready"),
+            &[
+                format!("Interactive: {label}"),
+                format!("> probe {harness} interactive session"),
+            ],
+            true,
+            launch_timeout,
+        )?;
         session.send(b"\r")?;
         wait_for_capture_step(
             ctx,
@@ -2920,18 +2932,29 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
         true,
         launch_timeout,
     )?;
-    let start = Instant::now();
-    send_and_capture(
-        ctx,
-        state,
-        &mut scenario,
-        &session,
-        "interactive session card opens transcript",
-        b"\x1b[A\r",
-        &[".log"],
-        true,
-    )?;
-    scenario.update_last_step_duration(start.elapsed().as_millis());
+    let step = "interactive session card opens transcript";
+    if let Some((x, y)) = screen_text_position(&session, "Probe opencode interactive", &[]) {
+        session.send(sgr_mouse_click(x, y).as_bytes())?;
+        session.send(b"\r")?;
+        wait_for_capture_step(
+            ctx,
+            state,
+            &mut scenario,
+            &session,
+            step,
+            &["-opencode.log", "read-only"],
+            true,
+            launch_timeout,
+        )?;
+    } else {
+        scenario.push_step(
+            step,
+            ProbeStatus::Fail,
+            true,
+            "OpenCode session card is missing",
+            None,
+        );
+    }
 
     let _ = session.send(b"q");
     wait_for_exit_step(
@@ -2955,7 +2978,7 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
         state.scenarios.push(scenario.finish());
         return Ok(());
     };
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
@@ -2963,11 +2986,20 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
         "live interactive startup",
         &["Dashboard"],
         false,
-        Duration::from_millis(900),
+        launch_timeout,
     )?;
     focus_composer(&live_session)?;
     live_session.send(b"/opencode probe live interactive hold\r")?;
-    thread::sleep(Duration::from_millis(300));
+    wait_for_capture_step(
+        ctx,
+        state,
+        &mut scenario,
+        &live_session,
+        "live interactive prompt ready",
+        &["Interactive: OpenCode", "> probe live interactive hold"],
+        false,
+        launch_timeout,
+    )?;
     live_session.send(b"\r")?;
     wait_for_capture_step(
         ctx,
@@ -4556,15 +4588,25 @@ fn screen_text_position(
     let bytes = session.bytes();
     let mut parser = vt100::Parser::new(session.size.rows, session.size.cols, 10_000);
     parser.process(&bytes);
-    let contents = parser.screen().contents();
-    contents.lines().enumerate().find_map(|(row, line)| {
-        if !row_markers.iter().all(|marker| line.contains(marker)) {
-            return None;
-        }
-        let byte_col = line.find(needle)?;
-        let col = line[..byte_col].chars().count();
-        Some(((col + 1) as u16, (row + 1) as u16))
-    })
+    find_screen_label(parser.screen(), needle, row_markers)
+}
+
+fn find_screen_label(
+    screen: &vt100::Screen,
+    needle: &str,
+    row_markers: &[&str],
+) -> Option<(u16, u16)> {
+    screen
+        .rows(0, screen.size().1)
+        .enumerate()
+        .find_map(|(row, line)| {
+            if !row_markers.iter().all(|marker| line.contains(marker)) {
+                return None;
+            }
+            let byte_col = line.find(needle)?;
+            let col = unicode_width::UnicodeWidthStr::width(&line[..byte_col]);
+            Some(((col + 1) as u16, (row + 1) as u16))
+        })
 }
 
 fn sample_cells(screen: &vt100::Screen, size: TerminalSize) -> Vec<CellSample> {
@@ -5462,6 +5504,17 @@ mod tests {
         ] {
             assert!(value.get(key).is_some(), "missing {key}");
         }
+    }
+
+    #[test]
+    fn mouse_target_uses_physical_rows_and_display_columns() {
+        let mut parser = vt100::Parser::new(3, 8, 0);
+        parser.process("12345678界 chat".as_bytes());
+        assert_eq!(
+            find_screen_label(parser.screen(), "chat", &["界"]),
+            Some((4, 2))
+        );
+        assert_eq!(find_screen_label(parser.screen(), "chat", &["1234"]), None);
     }
 
     #[test]

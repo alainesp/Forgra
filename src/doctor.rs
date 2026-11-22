@@ -649,11 +649,12 @@ mod tests {
         let temp = tempdir().unwrap();
         let hanging = write_version_script(temp.path(), "hanging-version", ScriptMode::Hanging);
         let test_binary = std::env::current_exe().unwrap();
+        // Starting the test binary and locking the file are part of the probe's deadline.
+        let timeout = DOCTOR_PROBE_TIMEOUT;
         let started = Instant::now();
 
         assert!(command_version(&hanging, &[test_binary.to_str().unwrap()]).is_none());
         let elapsed = started.elapsed();
-        let timeout = DOCTOR_PROBE_TIMEOUT;
         assert!(
             (timeout..timeout + Duration::from_secs(2)).contains(&elapsed),
             "probe took {elapsed:?}"

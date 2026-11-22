@@ -103,6 +103,7 @@ impl PtyTabTarget {
 }
 
 pub(super) struct PtySpawnConfig {
+    pub(super) usage_session: Option<(Uuid, HarnessKind)>,
     pub(super) target: PtyTabTarget,
     pub(super) transcript_dir: Utf8PathBuf,
     pub(super) transcript_slug: String,
@@ -162,6 +163,19 @@ pub(super) fn spawn_pty_tab(config: PtySpawnConfig) -> Result<SpawnedPtyTab> {
         command.arg(arg);
     }
 
+    let mut capture = config.usage_session.and_then(|(_, kind)| {
+        crate::session_usage::UsageCapture::new(
+            kind,
+            &config.project_environment,
+            Some(config.transcript_dir.as_std_path()),
+        )
+    });
+    if let Some(observer) = &capture {
+        command.args(&observer.args);
+        for (key, value) in &observer.env {
+            command.env(key, value);
+        }
+    }
     let mut child = match pair.slave.spawn_command(command) {
         Ok(child) => child,
         Err(error) => {
@@ -262,8 +276,21 @@ pub(super) fn spawn_pty_tab(config: PtySpawnConfig) -> Result<SpawnedPtyTab> {
     let app_tx = config.app_tx;
     let wait_error_prefix = config.wait_error_prefix;
     thread::spawn(move || {
+        let mut ledger = crate::session_usage::UsageLedger::default();
         loop {
-            match child.try_wait() {
+            let status = child.try_wait();
+            if let (Some(capture), Some((session_id, _))) = (&mut capture, config.usage_session) {
+                capture.poll(&mut ledger, !matches!(status, Ok(None)));
+                if ledger.take_changed() {
+                    let (usage, request_usage) = ledger.snapshot();
+                    let _ = app_tx.send(TuiMessage::InteractiveUsage {
+                        session_id,
+                        usage,
+                        request_usage,
+                    });
+                }
+            }
+            match status {
                 Ok(Some(status)) => {
                     if let Ok(mut transcript_file) = transcript_writer.lock() {
                         let _ = transcript_file.flush();

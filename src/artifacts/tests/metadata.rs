@@ -339,6 +339,9 @@ fn harness_invocation_usage_deserializes_legacy_and_serializes_sparsely() {
             cache_write_input_tokens: Some(1),
         }),
         incomplete_reasons: Vec::new(),
+        provider: Some("openai".into()),
+        cache_write_12h_tokens: Some(1),
+        ..Default::default()
     });
     let value = serde_json::to_value(&populated).unwrap();
     assert_eq!(value["request_usage"][0]["model"], json!("gpt-6-astra"));

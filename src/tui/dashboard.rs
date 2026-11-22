@@ -159,6 +159,7 @@ pub(in crate::tui) struct DashboardFrameCache {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DashboardFrameCacheKey {
+    pricing_period: PricingPeriod,
     task_generation: u64,
     queue_generation: u64,
     runtime_signature: u64,
@@ -731,6 +732,7 @@ impl TuiApp {
     ) {
         let scope = hit.scope;
         self.dashboard_frame_cache.prepare(DashboardFrameCacheKey {
+            pricing_period: PricingPeriod::current(),
             task_generation: self.task_dashboard_projection.published_generation(),
             queue_generation: self.queue_projection.published_generation(),
             runtime_signature: self.dashboard_runtime_signature(),
@@ -4009,16 +4011,10 @@ fn interactive_session_cost_summary(record: &InteractiveSessionRecord) -> Dashbo
         if turn.status.is_pending() {
             continue;
         }
-        if record.harness != InteractiveHarness::Codex {
-            summary.add_unpriceable_attempt();
-            continue;
-        }
-        match estimate_codex_interactive_cost_result(
-            turn.requested_model.as_deref(),
-            turn.requested_service_tier.as_deref(),
-            turn.effective_service_tier.as_deref(),
-            turn.usage,
-            &turn.request_usage,
+        match estimate_interactive_turn_cost(
+            record.harness.harness_kind(),
+            turn,
+            PricingPeriod::current(),
         ) {
             Some(result) => summary.add_cost_result(result),
             None => summary.add_unpriceable_attempt(),
@@ -4083,15 +4079,10 @@ fn interactive_session_turn_cost_text(
     record: &InteractiveSessionRecord,
     turn: &InteractiveSessionTurnRecord,
 ) -> String {
-    if record.harness != InteractiveHarness::Codex {
-        return "$--".to_owned();
-    }
-    estimate_codex_interactive_cost_result(
-        turn.requested_model.as_deref(),
-        turn.requested_service_tier.as_deref(),
-        turn.effective_service_tier.as_deref(),
-        turn.usage,
-        &turn.request_usage,
+    estimate_interactive_turn_cost(
+        record.harness.harness_kind(),
+        turn,
+        PricingPeriod::current(),
     )
     .and_then(|result| result.text())
     .unwrap_or_else(|| "$--".to_owned())

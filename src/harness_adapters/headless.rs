@@ -4,6 +4,7 @@ use crate::harness_output::{
     BoundedByteTail, BoundedTextTail, append_bytes_lossless, append_bytes_lossless_blocking,
     format_harness_error_tail, format_harness_error_tail_from_normalized,
 };
+use crate::session_usage::{UsageCapture, UsageLedger};
 
 const JSON_PENDING_WHITESPACE_CAP: usize = 8 * 1024;
 
@@ -350,7 +351,56 @@ pub(super) async fn run_headless_pty(request: HarnessRequest) -> Result<HarnessR
         .with_context(|| "joining headless pty worker")?
 }
 
-pub(super) fn run_headless_pty_blocking(mut request: HarnessRequest) -> Result<HarnessResponse> {
+fn usage_capture(request: &HarnessRequest) -> Option<UsageCapture> {
+    UsageCapture::new(
+        request.harness,
+        &request.execution.workspace.project_environment,
+        request
+            .execution
+            .output
+            .stdout_log_path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(|p| p.as_std_path()),
+    )
+}
+
+fn poll_usage(
+    request: &HarnessRequest,
+    capture: &mut Option<UsageCapture>,
+    ledger: &mut UsageLedger,
+    final_read: bool,
+) {
+    if let Some(capture) = capture {
+        capture.poll(ledger, final_read);
+    }
+    if ledger.take_changed()
+        && let Some(tx) = &request.execution.output.event_sender
+    {
+        let (usage, request_usage) = ledger.snapshot();
+        let _ = tx.send(HarnessStreamEvent::Usage {
+            step_id: request.step_id.clone(),
+            usage,
+            request_usage,
+        });
+    }
+}
+
+pub(super) fn run_headless_pty_blocking(request: HarnessRequest) -> Result<HarnessResponse> {
+    let mut capture = usage_capture(&request);
+    let mut ledger = UsageLedger::default();
+    let response = run_observed_pty(request.clone(), &mut capture, &mut ledger);
+    poll_usage(&request, &mut capture, &mut ledger, true);
+    let mut response = response?;
+    (response.usage, response.request_usage) = ledger.snapshot();
+    Ok(response)
+}
+
+fn run_observed_pty(
+    mut request: HarnessRequest,
+    capture: &mut Option<UsageCapture>,
+    ledger: &mut UsageLedger,
+) -> Result<HarnessResponse> {
     if request.harness.real_kind() == HarnessKind::Codex {
         bail!("Codex headless PTY execution has been replaced by codex app-server --stdio");
     }
@@ -371,6 +421,12 @@ pub(super) fn run_headless_pty_blocking(mut request: HarnessRequest) -> Result<H
         .project_environment
         .apply_to_pty_command(&mut command);
 
+    if let Some(observer) = capture.as_ref() {
+        command.args(&observer.args);
+        for (key, value) in &observer.env {
+            command.env(key, value);
+        }
+    }
     let pty_label = format!("{} headless pty", request.harness.display_name());
     let mut child = pair
         .slave
@@ -424,6 +480,7 @@ pub(super) fn run_headless_pty_blocking(mut request: HarnessRequest) -> Result<H
     }
 
     loop {
+        poll_usage(&request, capture, ledger, false);
         resize_headless_pty_if_needed(&mut request, pair.master.as_ref())?;
         if request.execution.control.cancellation_token.is_cancelled() {
             return fail_headless_pty(
@@ -1537,11 +1594,28 @@ pub(super) async fn run_harness_command_with_builder(
     let mut stdout = BoundedTextTail::default();
     let mut stderr = BoundedTextTail::default();
     let mut last_output = None;
+    let mut ledger = UsageLedger::default();
 
     loop {
         request.prompt = prepare_prompt(&semantic_request, recoveries > 0)?;
-        let command = build_command(&request)?;
-        let attempt = run_process_attempt(command, &request, None, deadline).await?;
+        let mut command = build_command(&request)?;
+        let mut capture = usage_capture(&request);
+        if let Some(observer) = &capture {
+            command
+                .args(&observer.args)
+                .envs(observer.env.iter().cloned());
+        }
+        let attempt = run_process_attempt(command, &request, None, deadline);
+        tokio::pin!(attempt);
+        let mut ticker = tokio::time::interval(Duration::from_millis(500));
+        let attempt = loop {
+            tokio::select! {
+                result=&mut attempt => break result,
+                _=ticker.tick() => poll_usage(&request,&mut capture,&mut ledger,false)
+            }
+        };
+        poll_usage(&request, &mut capture, &mut ledger, true);
+        let attempt = attempt?;
         match attempt {
             ProcessAttemptOutcome::Exited {
                 status,
@@ -1551,7 +1625,21 @@ pub(super) async fn run_harness_command_with_builder(
             } => {
                 stdout.push(&attempt_stdout.tail);
                 stderr.push(&attempt_stderr.tail);
-                if let Some(output) = attempt_output {
+                if let Some(HarnessOutput::Json(envelope)) = &attempt_output
+                    && capture
+                        .as_ref()
+                        .is_some_and(|observer| observer.claude_result(envelope, &mut ledger))
+                {
+                    poll_usage(&request, &mut capture, &mut ledger, false);
+                    if status.success() {
+                        let artifact = envelope
+                            .get("structured_output")
+                            .cloned()
+                            .or_else(|| serde_json::from_str(envelope["result"].as_str()?).ok())
+                            .context("Claude result contained no JSON artifact")?;
+                        last_output = Some(HarnessOutput::Json(artifact));
+                    }
+                } else if let Some(output) = attempt_output {
                     last_output = Some(output);
                 }
                 if !status.success() {
@@ -1579,6 +1667,7 @@ pub(super) async fn run_harness_command_with_builder(
                         format_harness_error_tail(stdout.as_str())
                     );
                 }
+                let (usage, request_usage) = ledger.snapshot();
                 return Ok(HarnessResponse {
                     stdout: stdout.into_string(),
                     stderr: stderr.into_string(),
@@ -1586,8 +1675,8 @@ pub(super) async fn run_harness_command_with_builder(
                     output: parsed,
                     user_question: None,
                     actual_invocation: None,
-                    usage: crate::artifacts::StepUsageMetrics::default(),
-                    request_usage: Vec::new(),
+                    usage,
+                    request_usage,
                 });
             }
             ProcessAttemptOutcome::Idle {
@@ -2042,7 +2131,10 @@ pub(super) fn parse_harness_json(stdout: &str) -> Result<Option<Value>> {
         return Ok(None);
     }
 
-    if let Ok(value) = serde_json::from_str(trimmed) {
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        if is_opencode_part(&value) {
+            return Ok(opencode_part_output(&value));
+        }
         return Ok(Some(value));
     }
 
@@ -2055,12 +2147,30 @@ pub(super) fn parse_harness_json(stdout: &str) -> Result<Option<Value>> {
     bail!("harness stdout did not contain valid JSON")
 }
 
+fn is_opencode_part(value: &Value) -> bool {
+    value["sessionID"].is_string()
+        && value["part"].is_object()
+        && matches!(
+            value["type"].as_str(),
+            Some("text" | "step_start" | "step_finish" | "reasoning" | "tool_use")
+        )
+}
+fn opencode_part_output(value: &Value) -> Option<Value> {
+    if value["type"] != "text" {
+        return None;
+    }
+    serde_json::from_str(value.pointer("/part/text")?.as_str()?).ok()
+}
+
 fn parse_harness_json_line(line: &str) -> Option<Value> {
     let line = line.trim();
     if line.is_empty() {
         return None;
     }
-    let value = serde_json::from_str(line).ok()?;
+    let value: Value = serde_json::from_str(line).ok()?;
+    if is_opencode_part(&value) {
+        return opencode_part_output(&value);
+    }
     if let Some(output) = codex_agent_message_output(&value) {
         return Some(output);
     }

@@ -2,18 +2,8 @@
 //! IDs and snapshots reconciled with https://developers.openai.com/api/docs/models/all.md
 //! and https://developers.openai.com/api/docs/deprecations.md.
 
+use super::super::catalog::{cached, uncached, writes};
 use super::{ContextRates::*, Model, PricingPeriod, Promotion, ServiceTier::*, model};
-use crate::tui::task_cost::TokenRates;
-
-const fn uncached(input: f64, output: f64) -> TokenRates {
-    TokenRates::without_cached_input(input, output)
-}
-const fn cached(input: f64, read: f64, output: f64) -> TokenRates {
-    TokenRates::new(input, read, output)
-}
-const fn writes(input: f64, read: f64, write_30m: f64, write_12h: f64, output: f64) -> TokenRates {
-    TokenRates::with_cache_writes(input, read, write_30m, write_12h, output)
-}
 
 #[rustfmt::skip]
 pub(super) const MODELS: &[Model] = &[
@@ -200,122 +190,15 @@ pub(super) const MODELS: &[Model] = &[
     ]),
     model(&["gpt-5-search-api", "gpt-5-search-api-2025-10-14"], &[(Standard, Flat(cached(1.25, 0.125, 10.0)))]),
 
-    // Individual model pages at https://developers.openai.com/api/docs/models/<first ID>.md.
-    // Fast rates for retired models: https://openai.com/api-fast-mode/
-    // Where the page supports Batch, input and output use the documented 50% discount.
-    // https://developers.openai.com/api/docs/guides/batch.md
-    model(&["babbage-002"], &[(Standard, Flat(uncached(0.4, 0.4)))]),
-    model(&["chatgpt-4o-latest"], &[(Standard, Flat(uncached(5.0, 15.0)))]),
-    model(&["codex-mini-latest"], &[(Standard, Flat(cached(1.5, 0.375, 6.0)))]),
-    model(&["computer-use-preview", "computer-use-preview-2025-03-11"], &[
-        (Standard, Flat(uncached(3.0, 12.0))),
-        (Batch, Flat(uncached(1.5, 6.0))),
-    ]),
-    model(&["davinci-002"], &[(Standard, Flat(uncached(2.0, 2.0)))]),
-    model(&["gpt-3.5-turbo", "gpt-3.5-turbo-0125", "gpt-3.5-turbo-completions"], &[
-        (Standard, Flat(uncached(0.5, 1.5))),
-        (Batch, Flat(uncached(0.25, 0.75))),
-    ]),
-    model(&["gpt-3.5-turbo-instruct", "gpt-3.5-turbo-instruct-0914"], &[(Standard, Flat(uncached(1.5, 2.0)))]),
-    model(&["gpt-4", "gpt-4-0613", "gpt-4-0314", "gpt-4-completions", "gpt-4-0613-completions"], &[
-        (Standard, Flat(uncached(30.0, 60.0))),
-        (Batch, Flat(uncached(15.0, 30.0))),
-    ]),
-    model(&["gpt-4-turbo", "gpt-4-turbo-2024-04-09", "gpt-4-turbo-completions"], &[
-        (Standard, Flat(uncached(10.0, 30.0))),
-        (Batch, Flat(uncached(5.0, 15.0))),
-    ]),
-    model(&["gpt-4-turbo-preview", "gpt-4-0125-preview", "gpt-4-turbo-preview-completions", "gpt-4-1106-preview"], &[(Standard, Flat(uncached(10.0, 30.0)))]),
-    model(&["gpt-4.1-nano", "gpt-4.1-nano-2025-04-14"], &[
-        (Standard, Flat(cached(0.1, 0.025, 0.4))),
-        (Batch, Flat(uncached(0.05, 0.2))),
-        (Fast, Flat(cached(0.2, 0.05, 0.8))),
-    ]),
-    model(&["gpt-4.5-preview", "gpt-4.5-preview-2025-02-27"], &[
-        (Standard, Flat(cached(75.0, 37.5, 150.0))),
-        (Batch, Flat(uncached(37.5, 75.0))),
-    ]),
-    model(&["gpt-4o-mini-search-preview", "gpt-4o-mini-search-preview-2025-03-11"], &[(Standard, Flat(uncached(0.15, 0.6)))]),
-    model(&["gpt-4o-search-preview", "gpt-4o-search-preview-2025-03-11"], &[(Standard, Flat(uncached(2.5, 10.0)))]),
-    model(&["gpt-5-chat-latest"], &[(Standard, Flat(cached(1.25, 0.125, 10.0)))]),
-    model(&["gpt-5-codex"], &[
-        (Standard, Flat(cached(1.25, 0.125, 10.0))),
-        (Fast, Flat(cached(2.5, 0.25, 20.0))),
-    ]),
-    model(&["gpt-5.1-chat-latest"], &[(Standard, Flat(cached(1.25, 0.125, 10.0)))]),
-    model(&["gpt-5.1-codex"], &[
-        (Standard, Flat(cached(1.25, 0.125, 10.0))),
-        (Fast, Flat(cached(2.5, 0.25, 20.0))),
-    ]),
-    model(&["gpt-5.1-codex-max"], &[(Standard, Flat(cached(1.25, 0.125, 10.0)))]),
-    model(&["gpt-5.1-codex-mini"], &[(Standard, Flat(cached(0.25, 0.025, 2.0)))]),
-    model(&["gpt-5.2-chat-latest"], &[(Standard, Flat(cached(1.75, 0.175, 14.0)))]),
-    model(&["gpt-5.2-codex"], &[(Standard, Flat(cached(1.75, 0.175, 14.0)))]),
-    model(&["gpt-5.3-chat-latest"], &[(Standard, Flat(cached(1.75, 0.175, 14.0)))]),
-    model(&["o1", "o1-2024-12-17"], &[
-        (Standard, Flat(cached(15.0, 7.5, 60.0))),
-        (Batch, Flat(uncached(7.5, 30.0))),
-    ]),
-    model(&["o1-mini", "o1-mini-2024-09-12"], &[(Standard, Flat(cached(1.1, 0.55, 4.4)))]),
-    model(&["o1-preview", "o1-preview-2024-09-12"], &[(Standard, Flat(cached(15.0, 7.5, 60.0)))]),
-    model(&["o1-pro", "o1-pro-2025-03-19"], &[
-        (Standard, Flat(uncached(150.0, 600.0))),
-        (Batch, Flat(uncached(75.0, 300.0))),
-    ]),
-    model(&["o3-deep-research", "o3-deep-research-2025-06-26"], &[
-        (Standard, Flat(cached(10.0, 2.5, 40.0))),
-        (Batch, Flat(uncached(5.0, 20.0))),
-    ]),
-    model(&["o3-mini", "o3-mini-2025-01-31"], &[
-        (Standard, Flat(cached(1.1, 0.55, 4.4))),
-        (Batch, Flat(uncached(0.55, 2.2))),
-    ]),
-    model(&["o4-mini", "o4-mini-2025-04-16"], &[
-        (Standard, Flat(cached(1.1, 0.275, 4.4))),
-        (Batch, Flat(uncached(0.55, 2.2))),
-        (Fast, Flat(cached(2.0, 0.5, 8.0))),
-    ]),
-    model(&["o4-mini-deep-research", "o4-mini-deep-research-2025-06-26"], &[
-        (Standard, Flat(cached(2.0, 0.5, 8.0))),
-        (Batch, Flat(uncached(1.0, 4.0))),
-    ]),
-
-    // Snapshot comparison: https://openai.com/index/introducing-structured-outputs-in-the-api/
-    model(&["gpt-4o-2024-05-13"], &[
-        (Standard, Flat(uncached(5.0, 15.0))),
-        (Batch, Flat(uncached(2.5, 7.5))),
-        (Fast, Flat(uncached(8.75, 26.25))),
-    ]),
-
-    // https://openai.com/index/new-models-and-developer-products-announced-at-devday/
-    model(&["gpt-3.5-turbo-1106"], &[
-        (Standard, Flat(uncached(1.0, 2.0))),
-        (Batch, Flat(uncached(0.5, 1.0))),
-    ]),
-    model(&["ft:gpt-3.5-turbo-0613", "ft:gpt-3.5-turbo-1106", "ft:gpt-3.5-turbo-0125"], &[(Standard, Flat(uncached(3.0, 6.0)))]),
-
-    // Historical inference prices from https://developers.openai.com/api/docs/deprecations.md.
-    model(&["gpt-4-32k", "gpt-4-32k-0314", "gpt-4-32k-0613"], &[(Standard, Flat(uncached(60.0, 120.0)))]),
-    model(&["gpt-4-vision-preview", "gpt-4-1106-vision-preview"], &[(Standard, Flat(uncached(10.0, 30.0)))]),
-    model(&["gpt-3.5-turbo-0613"], &[(Standard, Flat(uncached(1.5, 2.0)))]),
-    model(&["gpt-3.5-turbo-16k-0613", "gpt-3.5-turbo-16k"], &[(Standard, Flat(uncached(3.0, 4.0)))]),
-    model(&["gpt-3.5-turbo-0301"], &[(Standard, Flat(uncached(15.0, 20.0)))]),
-    model(&["ada", "text-ada-001"], &[(Standard, Flat(uncached(0.4, 0.4)))]),
-    model(&["babbage", "text-babbage-001"], &[(Standard, Flat(uncached(0.5, 0.5)))]),
-    model(&["curie", "text-curie-001"], &[(Standard, Flat(uncached(2.0, 2.0)))]),
-    model(&["davinci", "text-davinci-001", "text-davinci-002", "text-davinci-003"], &[(Standard, Flat(uncached(20.0, 20.0)))]),
-
-    // Legacy fine-tuned inference. These keys also cover base:ft-... deployment IDs.
-    // https://developers.openai.com/api/docs/deprecations.md
-    model(&["ft:ada"], &[(Standard, Flat(uncached(1.6, 1.6)))]),
-    model(&["ft:babbage"], &[(Standard, Flat(uncached(2.4, 2.4)))]),
-    model(&["ft:curie"], &[(Standard, Flat(uncached(12.0, 12.0)))]),
-
-    // Published per 1K input and output tokens in the GPT-3 fine-tuning table.
-    // https://openai.com/index/gpt-3-5-turbo-fine-tuning-and-api-updates/
-    model(&["ft:babbage-002"], &[(Standard, Flat(uncached(1.6, 1.6)))]),
-    model(&["ft:davinci-002"], &[(Standard, Flat(uncached(12.0, 12.0)))]),
-
+    model(&["gpt-realtime-2.1"], &[(Standard, Flat(cached(4.0, 0.4, 24.0)))]),
+    model(&["gpt-realtime-2.1-mini"], &[(Standard, Flat(cached(0.6, 0.06, 2.4)))]),
+    model(&["gpt-realtime-2"], &[(Standard, Flat(cached(4.0, 0.4, 24.0)))]),
+    model(&["gpt-realtime-1.5"], &[(Standard, Flat(cached(4.0, 0.4, 16.0)))]),
+    model(&["gpt-realtime-mini", "gpt-realtime-mini-2025-12-15"], &[(Standard, Flat(cached(0.6, 0.06, 2.4)))]),
+    model(&["gpt-realtime", "gpt-realtime-2025-08-28"], &[(Standard, Flat(cached(4.0, 0.4, 16.0)))]),
+    model(&["gpt-audio-1.5"], &[(Standard, Flat(uncached(2.5, 10.0)))]),
+    model(&["gpt-audio-mini", "gpt-audio-mini-2025-12-15"], &[(Standard, Flat(uncached(0.6, 2.4)))]),
+    model(&["gpt-audio", "gpt-audio-2025-08-28"], &[(Standard, Flat(uncached(2.5, 10.0)))]),
     // Fine-tuned inference, keyed by the base snapshot in the deployment ID.
     // https://developers.openai.com/api/docs/pricing.md
     model(&["ft:gpt-4.1-2025-04-14"], &[
@@ -333,13 +216,6 @@ pub(super) const MODELS: &[Model] = &[
     model(&["ft:gpt-4o-mini-2024-07-18"], &[
         (Standard, Flat(cached(0.3, 0.15, 1.2))),
         (Batch, Flat(cached(0.15, 0.075, 0.6))),
-    ]),
-
-    // Retired o4-mini reinforcement fine-tuning, published global inference rates without data sharing.
-    // https://developers.openai.com/api/docs/pricing.md
-    model(&["ft:o4-mini-2025-04-16", "ft-o4-mini-2025-04-16"], &[
-        (Standard, Flat(cached(4.0, 1.0, 16.0))),
-        (Batch, Flat(cached(2.0, 0.5, 8.0))),
     ]),
 
 ];

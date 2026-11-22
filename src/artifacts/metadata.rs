@@ -198,6 +198,16 @@ pub struct RequestUsageRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_5m_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_30m_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_12h_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
@@ -208,12 +218,26 @@ pub struct RequestUsageRecord {
 }
 
 impl RequestUsageRecord {
+    pub fn cache_writes(&self) -> Option<u64> {
+        self.cache_write_input_tokens.or_else(|| {
+            [
+                self.cache_write_5m_tokens,
+                self.cache_write_1h_tokens,
+                self.cache_write_30m_tokens,
+                self.cache_write_12h_tokens,
+            ]
+            .into_iter()
+            .flatten()
+            .reduce(u64::saturating_add)
+        })
+    }
+
     pub fn usage(&self) -> StepUsageMetrics {
         StepUsageMetrics {
             tokens_read: self.input_tokens,
             tokens_written: self.output_tokens,
             tokens_cached: self.cached_input_tokens,
-            tokens_cache_written: self.cache_write_input_tokens.unwrap_or_default(),
+            tokens_cache_written: self.cache_writes().unwrap_or_default(),
             ..StepUsageMetrics::default()
         }
     }

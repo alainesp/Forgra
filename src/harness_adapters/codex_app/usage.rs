@@ -11,6 +11,7 @@ pub(crate) struct CodexUsageTracker {
     request_usage: Vec<RequestUsageRecord>,
     watermarks: BTreeMap<String, RequestUsageWatermark>,
     observed_model: Option<String>,
+    observed_provider: Option<String>,
     observed_service_tier: Option<String>,
     fallback_model: Option<String>,
     fallback_service_tier: Option<String>,
@@ -77,6 +78,11 @@ impl CodexUsageTracker {
         }
         if method == "thread/settings/updated" {
             let settings = params.get("threadSettings").unwrap_or(params);
+            if let Some(provider) =
+                telemetry_string(settings, &["modelProvider", "provider", "model_provider"])
+            {
+                self.observed_provider = Some(provider);
+            }
             if let Some(model) = telemetry_string(settings, &["model", "modelId", "model_id"]) {
                 self.observed_model = Some(model);
             }
@@ -121,6 +127,14 @@ impl CodexUsageTracker {
         let thread_id = telemetry_string(params, &["threadId", "thread_id"]);
         let turn_id = telemetry_string(params, &["turnId", "turn_id"]);
         let last_value = token_usage.get("last").filter(|value| !value.is_null());
+        let provider_keys = &["provider", "modelProvider", "model_provider"];
+        if let Some(provider) = last_value
+            .and_then(|v| telemetry_string(v, provider_keys))
+            .or_else(|| telemetry_string(token_usage, provider_keys))
+            .or_else(|| telemetry_string(params, provider_keys))
+        {
+            self.observed_provider = Some(provider);
+        }
         if let Some(model) = last_value
             .and_then(|last| telemetry_string(last, &["model", "modelId", "model_id"]))
             .or_else(|| telemetry_string(token_usage, &["model", "modelId", "model_id"]))
@@ -208,6 +222,25 @@ impl CodexUsageTracker {
                 Some(total),
                 reasons,
             );
+            if let (Some(last), Some(record)) = (last_value, self.request_usage.last_mut()) {
+                record.cache_write_30m_tokens = u64_fields(
+                    last,
+                    &["cacheWrite30mInputTokens", "cache_write_30m_input_tokens"],
+                );
+                record.cache_write_12h_tokens = u64_fields(
+                    last,
+                    &["cacheWrite12hInputTokens", "cache_write_12h_input_tokens"],
+                );
+                if record.cache_write_input_tokens.is_none()
+                    && let Some(writes) = record.cache_writes()
+                {
+                    self.usage.tokens_cache_written =
+                        self.usage.tokens_cache_written.saturating_add(writes);
+                    record
+                        .incomplete_reasons
+                        .retain(|reason| reason != "cache_write_tokens_missing");
+                }
+            }
         } else if !watermark_is_empty(expected_delta) {
             let mut reasons = vec!["request_boundaries_unknown".to_owned()];
             reasons.extend(cumulative_incomplete_reasons);
@@ -256,6 +289,19 @@ impl CodexUsageTracker {
                 .to_owned(),
             );
         }
+        let mixed_gap = incomplete_reasons
+            .iter()
+            .any(|r| r == "request_boundaries_unknown")
+            && self.request_usage.iter().any(|previous| {
+                previous.thread_id == thread_id
+                    && (previous.model != model || previous.provider != self.observed_provider)
+            });
+        let model = if mixed_gap {
+            incomplete_reasons.push("observed_model_missing".to_owned());
+            None
+        } else {
+            model
+        };
         let service_tier = self
             .observed_service_tier
             .clone()
@@ -281,8 +327,10 @@ impl CodexUsageTracker {
             cache_write_input_tokens: counts.cache_write_input_tokens,
             model,
             service_tier,
+            provider: self.observed_provider.clone(),
             cumulative_watermark,
             incomplete_reasons,
+            ..RequestUsageRecord::default()
         };
         self.usage.saturating_add_assign(record.usage());
         self.request_usage.push(record);

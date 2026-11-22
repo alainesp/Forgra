@@ -374,6 +374,7 @@ pub(super) fn spawn_process_tab(
 ) -> Result<ProcessTab> {
     let command_line = spec.command_line_label();
     let spawned = spawn_pty_tab(PtySpawnConfig {
+        usage_session: None,
         target: PtyTabTarget::Process { tab_id },
         transcript_dir: terminal_transcript_dir(transcript_base),
         transcript_slug: spec.transcript_slug,

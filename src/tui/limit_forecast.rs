@@ -487,12 +487,9 @@ fn known_interactive_cost_in_limit_window(
     window_end: OffsetDateTime,
     period: PricingPeriod,
 ) -> f64 {
-    if harness.real_kind() != HarnessKind::Codex {
-        return 0.0;
-    }
     sessions
         .iter()
-        .filter(|session| session.harness == InteractiveHarness::Codex)
+        .filter(|session| session.harness.harness_kind() == harness.real_kind())
         .flat_map(|session| {
             session.turns.iter().filter_map(move |turn| {
                 if turn.status.is_pending() {
@@ -502,15 +499,8 @@ fn known_interactive_cost_in_limit_window(
                 if timestamp < window_start || timestamp > window_end {
                     return None;
                 }
-                estimate_codex_interactive_cost_at(
-                    turn.requested_model.as_deref(),
-                    turn.requested_service_tier.as_deref(),
-                    turn.effective_service_tier.as_deref(),
-                    turn.usage,
-                    &turn.request_usage,
-                    period,
-                )
-                .and_then(|result| result.amount())
+                estimate_interactive_turn_cost(harness, turn, period)
+                    .and_then(|result| result.amount())
             })
         })
         .sum()

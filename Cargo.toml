@@ -40,6 +40,7 @@ required-features = ["probe-tests"]
 
 [dependencies]
 anyhow = "1.0.98"
+base64 = "0.22"
 arboard = "3"
 async-trait = "0.1.88"
 camino = { version = "1.1.10", features = ["serde1"] }

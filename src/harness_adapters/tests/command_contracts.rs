@@ -526,45 +526,6 @@ fn codex_headless_pty_command_is_retired() {
 }
 
 #[test]
-fn antigravity_headless_args_map_models_and_permission_flags() {
-    let (_temp, cwd) = temp_utf8_dir();
-    let mut request = harness_request_for_command_contract(
-        cwd,
-        Some(HarnessRole::WorkflowPlan),
-        HarnessOptions {
-            model: Some("Gemini 3.5 Flash".to_owned()),
-            effort: Some("High".to_owned()),
-            codex_sandbox: None,
-            approval_policy: Some(ApprovalPolicy::AskUser),
-        },
-        PermissionPosture::ReadOnly,
-        StepArtifactFormat::Json,
-    );
-    request.harness = HarnessKind::Antigravity;
-
-    assert_eq!(
-        antigravity_headless_args(&request),
-        ["--model", "Gemini 3.5 Flash (High)", "--sandbox"]
-    );
-
-    request.permission = PermissionPosture::WorkspaceWrite;
-    assert_eq!(
-        antigravity_headless_args(&request),
-        ["--model", "Gemini 3.5 Flash (High)"]
-    );
-
-    request.options.approval_policy = Some(ApprovalPolicy::FullAccess);
-    assert_eq!(
-        antigravity_headless_args(&request),
-        [
-            "--model",
-            "Gemini 3.5 Flash (High)",
-            "--dangerously-skip-permissions"
-        ]
-    );
-}
-
-#[test]
 fn backend_resolver_covers_full_current_role_matrix() {
     let all_roles = [
         None,
@@ -623,7 +584,7 @@ fn backend_resolver_covers_full_current_role_matrix() {
         assert_backend(
             HarnessKind::Antigravity,
             role,
-            ResolvedHarnessBackend::HeadlessPty,
+            ResolvedHarnessBackend::Acp,
         );
     }
 

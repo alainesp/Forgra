@@ -7530,7 +7530,7 @@ fn workflow_composer_step_fields_open_popovers_and_skip_persists() {
 }
 
 #[test]
-fn workflow_composer_diagram_harness_selection_persists_antigravity_defaults() {
+fn workflow_composer_harness_selection_clears_stale_model_for_acp() {
     let AppFixture {
         workspace: _workspace,
         mut app,
@@ -7559,8 +7559,8 @@ fn workflow_composer_diagram_harness_selection_persists_antigravity_defaults() {
         .and_then(|steps| steps.get("plan"))
         .unwrap();
     assert_eq!(override_config.harness, Some(HarnessKind::Antigravity));
-    assert_eq!(override_config.model.as_deref(), Some("Gemini 3.5 Flash"));
-    assert_eq!(override_config.effort.as_deref(), Some("Medium"));
+    assert!(override_config.model.is_none());
+    assert!(override_config.effort.is_none());
 
     let buffer = render_to_buffer(&mut app, 220, 30);
     let harness = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Harness);
@@ -7572,11 +7572,11 @@ fn workflow_composer_diagram_harness_selection_persists_antigravity_defaults() {
     );
     assert_eq!(
         buffer_row_text(&buffer, model.area.y, model.area.x, model.area.width),
-        "Gemini 3.5 Flash"
+        "Auto"
     );
     assert_eq!(
         buffer_row_text(&buffer, effort.area.y, effort.area.x, effort.area.width),
-        "Medium"
+        "Auto"
     );
 }
 
@@ -7617,8 +7617,8 @@ fn workflow_composer_diagram_picker_mouse_clicks_commit_and_stay_open() {
         .and_then(|steps| steps.get("plan"))
         .unwrap();
     assert_eq!(override_config.harness, Some(HarnessKind::Antigravity));
-    assert_eq!(override_config.model.as_deref(), Some("Gemini 3.5 Flash"));
-    assert_eq!(override_config.effort.as_deref(), Some("Medium"));
+    assert!(override_config.model.is_none());
+    assert!(override_config.effort.is_none());
 
     let buffer = render_to_buffer(&mut app, 260, 30);
     let harness = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Harness);
@@ -7630,11 +7630,11 @@ fn workflow_composer_diagram_picker_mouse_clicks_commit_and_stay_open() {
     );
     assert_eq!(
         buffer_row_text(&buffer, model.area.y, model.area.x, model.area.width),
-        "Gemini 3.5 Flash"
+        "Auto"
     );
     assert_eq!(
         buffer_row_text(&buffer, effort.area.y, effort.area.x, effort.area.width),
-        "Medium"
+        "Auto"
     );
 
     let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
@@ -8460,7 +8460,7 @@ fn interactive_composer_codex_presets_use_role_default_efforts() {
 }
 
 #[test]
-fn interactive_composer_antigravity_defaults_use_shared_static_catalog() {
+fn interactive_composer_antigravity_defers_unspecified_model_and_effort() {
     let AppFixture {
         workspace: _workspace,
         mut app,
@@ -8473,11 +8473,11 @@ fn interactive_composer_antigravity_defaults_use_shared_static_catalog() {
     let lines = text.lines().collect::<Vec<_>>();
     let header_line = lines[composer.y as usize];
 
-    assert!(header_line.contains("Interactive: Antigravity / Default / Gemini 3.5 Flash / Medium"));
+    assert!(header_line.contains("Interactive: Antigravity / Default"));
     let options = app
         .interactive_harness_options(InteractiveHarness::Antigravity, InteractivePreset::Default);
-    assert_eq!(options.model.as_deref(), Some("Gemini 3.5 Flash"));
-    assert_eq!(options.effort.as_deref(), Some("Medium"));
+    assert!(options.model.is_none());
+    assert!(options.effort.is_none());
     assert_eq!(
         interactive_command_args(
             InteractiveHarness::Antigravity,
@@ -8489,7 +8489,7 @@ fn interactive_composer_antigravity_defaults_use_shared_static_catalog() {
                 image_attachments: Vec::new(),
             },
         ),
-        ["--model", "Gemini 3.5 Flash (Medium)"]
+        ["acp"]
     );
 }
 
@@ -9583,7 +9583,7 @@ fn interactive_composer_args_include_prompt_model_and_effort() {
     );
     assert_eq!(
         interactive_command_args(InteractiveHarness::Antigravity, &options),
-        ["--model", "model-a (high)"]
+        ["acp"]
     );
     assert_eq!(
         interactive_command_args(InteractiveHarness::OpenCode, &options),
@@ -9603,11 +9603,7 @@ fn interactive_composer_args_include_prompt_model_and_effort() {
     );
     assert_eq!(
         interactive_command_launch(InteractiveHarness::Antigravity, &options),
-        InteractiveCommandLaunch {
-            args: vec!["--model".to_owned(), "model-a (high)".to_owned()],
-            initial_input: Some("\u{1b}[200~start\nhere\u{1b}[201~\r".to_owned()),
-            transcript_header_command: "agy --model 'model-a (high)'".to_owned(),
-        }
+        InteractiveCommandLaunch {args:vec!["acp".into()],initial_input:None,transcript_header_command:"agy acp".into()}
     );
     assert_eq!(
         interactive_command_launch(InteractiveHarness::OpenCode, &options)
@@ -9640,12 +9636,7 @@ fn interactive_non_codex_launch_prompts_include_image_attachment_paths() {
     assert!(claude_prompt.contains("whiteboard.png (800x600, 4.0 KB):"));
     assert!(claude_prompt.contains("C:/tasks/interactive/attachments/image-01.png"));
 
-    let antigravity_input = interactive_command_launch(InteractiveHarness::Antigravity, &options)
-        .initial_input
-        .unwrap();
-    assert!(antigravity_input.contains("inspect\n\nAttached images:"));
-    assert!(antigravity_input.contains("whiteboard.png (800x600, 4.0 KB):"));
-    assert!(antigravity_input.contains("C:/tasks/interactive/attachments/image-01.png"));
+    assert!(interactive_command_launch(InteractiveHarness::Antigravity,&options).initial_input.is_none());
 
     let opencode_args = interactive_command_args(InteractiveHarness::OpenCode, &options);
     let opencode_prompt = opencode_args.last().unwrap();
@@ -9860,11 +9851,7 @@ fn interactive_composer_skill_commands_translate_by_harness() {
     );
     assert_eq!(
         interactive_command_launch(InteractiveHarness::Antigravity, &options),
-        InteractiveCommandLaunch {
-            args: Vec::new(),
-            initial_input: Some("/grill-me \u{1b}[200~stress the plan\u{1b}[201~\r".to_owned()),
-            transcript_header_command: "agy".to_owned(),
-        }
+        InteractiveCommandLaunch {args:vec!["acp".into()],initial_input:None,transcript_header_command:"agy acp".into()}
     );
 }
 
@@ -9890,7 +9877,7 @@ fn interactive_composer_args_omit_empty_prompt_but_keep_options() {
     );
     assert_eq!(
         interactive_command_args(InteractiveHarness::Antigravity, &options),
-        ["--model", "model-a (high)"]
+        ["acp"]
     );
     assert_eq!(
         interactive_command_args(InteractiveHarness::OpenCode, &options),
@@ -9927,7 +9914,7 @@ fn interactive_composer_args_omit_whitespace_only_prompt_but_keep_options() {
     );
     assert_eq!(
         interactive_command_args(InteractiveHarness::Antigravity, &options),
-        ["--model", "model-a (high)"]
+        ["acp"]
     );
     assert_eq!(
         interactive_command_args(InteractiveHarness::OpenCode, &options),
@@ -10007,16 +9994,7 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
             image_attachments: Vec::new(),
         },
     );
-    assert_eq!(
-        antigravity_full_access.args,
-        ["--dangerously-skip-permissions"]
-    );
-    assert!(
-        !antigravity_full_access
-            .args
-            .iter()
-            .any(|arg| arg == "--sandbox")
-    );
+    assert_eq!(antigravity_full_access.args,["acp","--sandbox"]);
 
     let opencode_plan = interactive_command_launch(InteractiveHarness::OpenCode, &plan);
     assert!(!opencode_plan.args.iter().any(|arg| arg == "--sandbox"));
@@ -10081,14 +10059,8 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     );
 
     let antigravity_review = interactive_command_launch(InteractiveHarness::Antigravity, &review);
-    assert_eq!(antigravity_review.args, ["--sandbox"]);
-    assert!(
-        antigravity_review
-            .initial_input
-            .as_deref()
-            .unwrap()
-            .contains("Review mode: inspect the repository")
-    );
+    assert_eq!(antigravity_review.args,["acp","--sandbox"]);
+    assert!(antigravity_review.initial_input.is_none());
 
     let opencode_review = interactive_command_launch(InteractiveHarness::OpenCode, &review);
     assert_eq!(
@@ -12228,6 +12200,7 @@ fn codex_running_composer_enter_enqueues_prompt_without_rendering_until_turn_sta
     let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(codex_session_stub(
         "Codex session",
     ))));
+    attach_codex_session_record_for_tab(&mut app, tab_id, "test-model");
     app.focus_pane = FocusPane::Composer;
     app.composer.mode = ComposerMode::Interactive;
     app.composer.interactive_harness = InteractiveHarness::Codex;

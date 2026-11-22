@@ -116,9 +116,6 @@ pub(super) const HEADLESS_RESPONSE_MARKER: &str = "FORGRA_JSON_RESPONSE_BEGIN";
 pub(super) const HEADLESS_MARKDOWN_BEGIN_MARKER: &str = "FORGRA_MARKDOWN_RESPONSE_BEGIN";
 pub(super) const HEADLESS_MARKDOWN_END_MARKER: &str = "FORGRA_MARKDOWN_RESPONSE_END";
 pub(super) const HEADLESS_QUIT_KEYS: &[u8] = b"/quit\r\x04";
-pub(super) const ANTIGRAVITY_AUTH_PROMPT_GRACE: Duration = Duration::from_secs(10);
-pub(super) const ANTIGRAVITY_STARTUP_NO_OUTPUT_GRACE: Duration = Duration::from_secs(2);
-pub(super) const ANTIGRAVITY_STARTUP_QUIET_GRACE: Duration = Duration::from_millis(250);
 const HEADLESS_PROCESS_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 pub(super) fn harness_idle_recovery_prompt(
@@ -175,8 +172,6 @@ struct HeadlessPtyLoopState {
     quit_sent: bool,
     last_activity: Instant,
     idle_recoveries: u32,
-    antigravity_prompt_ready_at: Instant,
-    antigravity_prompts: AntigravityPromptState,
     terminal_queries: HeadlessTerminalQueryHandler,
     stdout: BoundedByteTail,
     output_scanner: HeadlessArtifactScanner,
@@ -189,8 +184,6 @@ impl HeadlessPtyLoopState {
             quit_sent: false,
             last_activity: Instant::now(),
             idle_recoveries: 0,
-            antigravity_prompt_ready_at: Instant::now() + ANTIGRAVITY_STARTUP_NO_OUTPUT_GRACE,
-            antigravity_prompts: AntigravityPromptState::default(),
             terminal_queries: HeadlessTerminalQueryHandler::default(),
             stdout: BoundedByteTail::default(),
             output_scanner: HeadlessArtifactScanner::new(request),
@@ -258,15 +251,9 @@ impl HeadlessPtyLoopState {
         self.terminal_queries.flush_pending()
     }
 
-    fn push_visible_chunk(&mut self, request: &HarnessRequest, chunk: &[u8]) {
+    fn push_visible_chunk(&mut self, chunk: &[u8]) {
         self.stdout.push(chunk);
         self.output_scanner.push(chunk);
-        if !self.prompt_sent
-            && request.harness.real_kind() == HarnessKind::Antigravity
-            && !chunk.is_empty()
-        {
-            self.defer_antigravity_prompt();
-        }
     }
 
     fn send_quit_if_output_ready<W: std::io::Write>(&mut self, writer: &mut W, chunk_seen: bool) {
@@ -285,61 +272,6 @@ impl HeadlessPtyLoopState {
         self.stdout.as_bytes()
     }
 
-    fn handle_antigravity_prompt<W: std::io::Write>(
-        &mut self,
-        request: &HarnessRequest,
-        writer: &mut W,
-        deadline: Option<Instant>,
-    ) -> Result<AntigravityPromptAction> {
-        let action = self.antigravity_prompts.handle_output(
-            request,
-            self.stdout.as_bytes(),
-            writer,
-            deadline,
-        )?;
-        match action {
-            AntigravityPromptAction::Handled => {
-                self.mark_activity();
-                if !self.prompt_sent {
-                    self.defer_antigravity_prompt();
-                }
-            }
-            AntigravityPromptAction::Waiting => {
-                if !self.prompt_sent {
-                    self.defer_antigravity_prompt();
-                }
-            }
-            AntigravityPromptAction::None => {}
-        }
-        Ok(action)
-    }
-
-    fn send_antigravity_prompt_if_ready<W: std::io::Write>(
-        &mut self,
-        request: &HarnessRequest,
-        writer: &mut W,
-        typed_prompt: &str,
-        deadline: Option<Instant>,
-    ) -> Result<bool> {
-        if self.prompt_sent
-            || request.harness.real_kind() != HarnessKind::Antigravity
-            || Instant::now() < self.antigravity_prompt_ready_at
-        {
-            return Ok(false);
-        }
-        match self.handle_antigravity_prompt(request, writer, deadline)? {
-            AntigravityPromptAction::None => {
-                self.send_prompt(writer, typed_prompt)?;
-                Ok(true)
-            }
-            AntigravityPromptAction::Handled | AntigravityPromptAction::Waiting => Ok(false),
-        }
-    }
-
-    fn defer_antigravity_prompt(&mut self) {
-        self.antigravity_prompt_ready_at = Instant::now() + ANTIGRAVITY_STARTUP_QUIET_GRACE;
-    }
-
     fn finish(self) -> (BoundedByteTail, Option<HarnessOutput>) {
         (self.stdout, self.output_scanner.finish())
     }
@@ -355,13 +287,6 @@ fn usage_capture(request: &HarnessRequest) -> Option<UsageCapture> {
     UsageCapture::new(
         request.harness,
         &request.execution.workspace.project_environment,
-        request
-            .execution
-            .output
-            .stdout_log_path
-            .as_deref()
-            .and_then(|p| p.parent())
-            .map(|p| p.as_std_path()),
     )
 }
 
@@ -423,9 +348,6 @@ fn run_observed_pty(
 
     if let Some(observer) = capture.as_ref() {
         command.args(&observer.args);
-        for (key, value) in &observer.env {
-            command.env(key, value);
-        }
     }
     let pty_label = format!("{} headless pty", request.harness.display_name());
     let mut child = pair
@@ -467,9 +389,7 @@ fn run_observed_pty(
     let deadline = headless_wall_deadline(request.timeout);
     let policy = request.execution.idle_recovery.policy;
     let mut state = HeadlessPtyLoopState::new(&request);
-    if request.harness.real_kind() != HarnessKind::Antigravity
-        && let Err(error) = state.send_prompt(&mut writer, &typed_prompt)
-    {
+    if let Err(error) = state.send_prompt(&mut writer, &typed_prompt) {
         return fail_headless_pty(
             &mut process_tree,
             killer.as_mut(),
@@ -524,55 +444,11 @@ fn run_observed_pty(
                 };
                 if !chunk.is_empty() {
                     emit_headless_chunk(&request, &chunk)?;
-                    state.push_visible_chunk(&request, &chunk);
+                    state.push_visible_chunk(&chunk);
                 }
                 state.send_quit_if_output_ready(&mut writer, !chunk.is_empty());
-                if !state.output_ready()
-                    && !chunk.is_empty()
-                    && let Err(error) =
-                        state.handle_antigravity_prompt(&request, &mut writer, deadline)
-                {
-                    return fail_headless_pty(
-                        &mut process_tree,
-                        killer.as_mut(),
-                        child.as_mut(),
-                        &pty_label,
-                        error,
-                    );
-                }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if !state.output_ready() {
-                    match state.handle_antigravity_prompt(&request, &mut writer, deadline) {
-                        Ok(AntigravityPromptAction::Handled | AntigravityPromptAction::Waiting) => {
-                            continue;
-                        }
-                        Ok(AntigravityPromptAction::None) => {}
-                        Err(error) => {
-                            return fail_headless_pty(
-                                &mut process_tree,
-                                killer.as_mut(),
-                                child.as_mut(),
-                                &pty_label,
-                                error,
-                            );
-                        }
-                    }
-                }
-                if let Err(error) = state.send_antigravity_prompt_if_ready(
-                    &request,
-                    &mut writer,
-                    &typed_prompt,
-                    deadline,
-                ) {
-                    return fail_headless_pty(
-                        &mut process_tree,
-                        killer.as_mut(),
-                        child.as_mut(),
-                        &pty_label,
-                        error,
-                    );
-                }
                 if state.idle_timed_out(policy) {
                     if state.idle_recoveries() >= policy.max_recoveries {
                         return fail_headless_pty(
@@ -642,24 +518,12 @@ fn run_observed_pty(
                     let chunk = state.flush_terminal_queries();
                     if !chunk.is_empty() {
                         emit_headless_chunk(&request, &chunk)?;
-                        state.push_visible_chunk(&request, &chunk);
+                        state.push_visible_chunk(&chunk);
                     }
                     let (stdout, output) = state.finish();
                     return finish_headless_response(&request, status, stdout, output);
                 }
             }
-        }
-
-        if let Err(error) =
-            state.send_antigravity_prompt_if_ready(&request, &mut writer, &typed_prompt, deadline)
-        {
-            return fail_headless_pty(
-                &mut process_tree,
-                killer.as_mut(),
-                child.as_mut(),
-                &pty_label,
-                error,
-            );
         }
 
         if let Some(status) = child
@@ -673,13 +537,13 @@ fn run_observed_pty(
                 let chunk = state.visible_terminal_chunk(&chunk, &mut writer)?;
                 if !chunk.is_empty() {
                     emit_headless_chunk(&request, &chunk)?;
-                    state.push_visible_chunk(&request, &chunk);
+                    state.push_visible_chunk(&chunk);
                 }
             }
             let chunk = state.flush_terminal_queries();
             if !chunk.is_empty() {
                 emit_headless_chunk(&request, &chunk)?;
-                state.push_visible_chunk(&request, &chunk);
+                state.push_visible_chunk(&chunk);
             }
             let (stdout, output) = state.finish();
             return finish_headless_response(&request, status, stdout, output);
@@ -789,11 +653,7 @@ pub(super) fn headless_command(request: &HarnessRequest) -> Result<CommandBuilde
             optional_builder_arg(&mut command, "--model", request.options.model.as_deref());
             optional_builder_arg(&mut command, "--variant", request.options.effort.as_deref());
         }
-        HarnessKind::Antigravity => {
-            for arg in antigravity_headless_args(request) {
-                command.arg(arg);
-            }
-        }
+        HarnessKind::Antigravity => bail!("Antigravity requires agy acp"),
         HarnessKind::FakeCodex
         | HarnessKind::FakeClaude
         | HarnessKind::FakeAntigravity
@@ -802,233 +662,6 @@ pub(super) fn headless_command(request: &HarnessRequest) -> Result<CommandBuilde
         }
     }
     Ok(command)
-}
-
-pub(super) fn antigravity_headless_args(request: &HarnessRequest) -> Vec<String> {
-    let mut args = Vec::new();
-    if let Some(model) = request.options.model.as_deref() {
-        args.push("--model".to_owned());
-        args.push(antigravity_model_arg(
-            model,
-            request.options.effort.as_deref(),
-        ));
-    }
-    if request.options.full_access_requested() {
-        args.push("--dangerously-skip-permissions".to_owned());
-    } else if request.permission == PermissionPosture::ReadOnly {
-        args.push("--sandbox".to_owned());
-    }
-    args
-}
-
-#[derive(Debug, Default)]
-pub(super) struct AntigravityPromptState {
-    trust_answered: bool,
-    auth_seen_at: Option<Instant>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AntigravityHeadlessPrompt {
-    WorkspaceTrust,
-    SignInRequired,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AntigravityPromptAction {
-    None,
-    Handled,
-    Waiting,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AntigravityWorkspaceTrustAnswer {
-    Trust,
-    Decline,
-}
-
-impl AntigravityPromptState {
-    pub(super) fn handle_output<W: std::io::Write>(
-        &mut self,
-        request: &HarnessRequest,
-        stdout: &[u8],
-        writer: &mut W,
-        deadline: Option<Instant>,
-    ) -> Result<AntigravityPromptAction> {
-        if request.harness.real_kind() != HarnessKind::Antigravity {
-            return Ok(AntigravityPromptAction::None);
-        }
-
-        let screen = antigravity_headless_prompt_screen(request, stdout);
-        match detect_antigravity_headless_prompt(&screen) {
-            Some(AntigravityHeadlessPrompt::WorkspaceTrust) if !self.trust_answered => {
-                match ask_antigravity_workspace_trust(request, deadline)? {
-                    AntigravityWorkspaceTrustAnswer::Trust => {
-                        writer
-                            .write_all(b"\r")
-                            .with_context(|| "answering Antigravity workspace trust prompt")?;
-                        writer
-                            .flush()
-                            .with_context(|| "flushing Antigravity workspace trust answer")?;
-                        self.trust_answered = true;
-                        self.auth_seen_at = None;
-                        Ok(AntigravityPromptAction::Handled)
-                    }
-                    AntigravityWorkspaceTrustAnswer::Decline => {
-                        let _ = writer.write_all(b"\x1b[B\r");
-                        let _ = writer.flush();
-                        bail!("Antigravity workspace trust was declined by the user")
-                    }
-                }
-            }
-            Some(AntigravityHeadlessPrompt::SignInRequired) => {
-                let first_seen = *self.auth_seen_at.get_or_insert_with(Instant::now);
-                if first_seen.elapsed() >= ANTIGRAVITY_AUTH_PROMPT_GRACE {
-                    bail!("{}", antigravity_auth_required_message(&request.cwd));
-                }
-                Ok(AntigravityPromptAction::Waiting)
-            }
-            _ => {
-                self.auth_seen_at = None;
-                Ok(AntigravityPromptAction::None)
-            }
-        }
-    }
-}
-
-pub(super) fn detect_antigravity_headless_prompt(text: &str) -> Option<AntigravityHeadlessPrompt> {
-    let normalized = normalize_plain_text(text);
-    let lower = normalized.to_ascii_lowercase();
-    if lower.contains("do you trust the contents of this project") {
-        Some(AntigravityHeadlessPrompt::WorkspaceTrust)
-    } else if lower.contains("you are currently not signed in") {
-        Some(AntigravityHeadlessPrompt::SignInRequired)
-    } else {
-        None
-    }
-}
-
-fn antigravity_headless_prompt_screen(request: &HarnessRequest, stdout: &[u8]) -> String {
-    let screen = replay_headless_terminal_text(request.execution.terminal.terminal_size, stdout);
-    if screen.trim().is_empty() {
-        normalize_plain_text(&String::from_utf8_lossy(stdout))
-    } else {
-        screen
-    }
-}
-
-fn ask_antigravity_workspace_trust(
-    request: &HarnessRequest,
-    deadline: Option<Instant>,
-) -> Result<AntigravityWorkspaceTrustAnswer> {
-    let Some((sender, _receiver)) = request.execution.live_question_channels() else {
-        bail!(
-            "{}",
-            antigravity_workspace_trust_unavailable_message(&request.cwd)
-        );
-    };
-
-    let options = antigravity_workspace_trust_options();
-    sender
-        .send(HarnessStreamEvent::UserQuestion {
-            step_id: request.step_id.clone(),
-            user_question: HarnessUserQuestion {
-                question: antigravity_workspace_trust_question(&request.cwd),
-                options,
-                kind: HarnessQuestionKind::AntigravityWorkspaceTrust,
-            },
-        })
-        .map_err(|_| {
-            anyhow!(
-                "live harness event channel closed while sending Antigravity workspace trust request"
-            )
-        })?;
-
-    let answer =
-        wait_for_headless_live_answer_blocking(request, deadline, "Antigravity workspace trust")?;
-    Ok(if answer.selected_index == 0 {
-        AntigravityWorkspaceTrustAnswer::Trust
-    } else {
-        AntigravityWorkspaceTrustAnswer::Decline
-    })
-}
-
-fn wait_for_headless_live_answer_blocking(
-    request: &HarnessRequest,
-    deadline: Option<Instant>,
-    label: &str,
-) -> Result<HarnessLiveAnswer> {
-    let Some(receiver) = &request.execution.control.live_answer_receiver else {
-        bail!(
-            "{}",
-            antigravity_workspace_trust_unavailable_message(&request.cwd)
-        );
-    };
-    loop {
-        if request.execution.control.cancellation_token.is_cancelled() {
-            bail!("aborted by user");
-        }
-        let wait = if let Some(deadline) = deadline {
-            let now = Instant::now();
-            if now >= deadline {
-                bail!(
-                    "harness headless pty timed out after {}s while waiting for {label}",
-                    request.timeout.as_secs()
-                );
-            }
-            deadline
-                .saturating_duration_since(now)
-                .min(Duration::from_millis(50))
-        } else {
-            Duration::from_millis(50)
-        };
-        let result = {
-            let guard = receiver.lock().expect("live answer receiver lock");
-            guard.recv_timeout(wait)
-        };
-        match result {
-            Ok(answer) => return Ok(answer),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                bail!("live harness answer receiver closed while waiting for {label}")
-            }
-        }
-    }
-}
-
-fn antigravity_workspace_trust_options() -> Vec<UserQuestionOption> {
-    vec![
-        UserQuestionOption {
-            label: "Yes, I trust this folder".to_owned(),
-            description: "Continue this Antigravity run in the current workspace.".to_owned(),
-            recommended: true,
-        },
-        UserQuestionOption {
-            label: "No, exit".to_owned(),
-            description: "Decline the Antigravity workspace prompt and stop this task.".to_owned(),
-            recommended: false,
-        },
-    ]
-}
-
-fn antigravity_workspace_trust_question(cwd: &Utf8PathBuf) -> String {
-    format!(
-        "Antigravity CLI is asking whether to trust this workspace.\n{}",
-        cwd
-    )
-}
-
-fn antigravity_workspace_trust_unavailable_message(cwd: &Utf8PathBuf) -> String {
-    format!(
-        "Antigravity CLI asked whether to trust this workspace, but this task is not connected to a live answer dialog. Run `agy` in {} and trust the folder, or launch the workflow from the TUI and answer the Antigravity trust prompt. The raw prompt is captured in the step stdout/transcript logs.",
-        cwd
-    )
-}
-
-fn antigravity_auth_required_message(cwd: &Utf8PathBuf) -> String {
-    format!(
-        "Antigravity CLI is waiting for sign-in. Forgra does not manage Antigravity authentication or trusted-workspace settings; run `agy` in {} and complete Antigravity sign-in/trust setup, then rerun the workflow. The raw prompt is captured in the step stdout/transcript logs.",
-        cwd
-    )
 }
 
 pub(super) fn optional_builder_arg(command: &mut CommandBuilder, flag: &str, value: Option<&str>) {
@@ -1424,8 +1057,6 @@ pub(super) fn append_harness_stderr_note_blocking(
     Ok(())
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
 pub(super) fn prompt_with_schema(prompt: &str, schema: &Value) -> Result<String> {
     Ok(format!(
         "{prompt}\n\nRespond with JSON matching this schema:\n{}",
@@ -1601,9 +1232,7 @@ pub(super) async fn run_harness_command_with_builder(
         let mut command = build_command(&request)?;
         let mut capture = usage_capture(&request);
         if let Some(observer) = &capture {
-            command
-                .args(&observer.args)
-                .envs(observer.env.iter().cloned());
+            command.args(&observer.args);
         }
         let attempt = run_process_attempt(command, &request, None, deadline);
         tokio::pin!(attempt);
@@ -2297,68 +1926,5 @@ mod tests {
             scanner.output.as_deref(),
             Some("# Result\n\ncomplete artifact")
         );
-    }
-
-    #[test]
-    fn headless_pty_loop_state_sends_antigravity_prompt_when_ready() {
-        let request = antigravity_loop_request();
-        let mut state = HeadlessPtyLoopState::new(&request);
-        state.antigravity_prompt_ready_at = Instant::now() - Duration::from_millis(1);
-        let mut writer = Vec::new();
-
-        let sent = state
-            .send_antigravity_prompt_if_ready(&request, &mut writer, "typed\r\nprompt", None)
-            .unwrap();
-
-        assert!(sent);
-        assert!(state.prompt_sent);
-        assert_eq!(writer, b"typed\r\nprompt");
-        assert!(
-            !state
-                .send_antigravity_prompt_if_ready(&request, &mut writer, "again", None)
-                .unwrap()
-        );
-        assert_eq!(writer, b"typed\r\nprompt");
-    }
-
-    #[test]
-    fn headless_pty_loop_state_defers_antigravity_prompt_while_auth_prompt_waits() {
-        let request = antigravity_loop_request();
-        let mut state = HeadlessPtyLoopState::new(&request);
-        state.push_visible_chunk(
-            &request,
-            b"Welcome to the Antigravity CLI. You are currently not signed in.",
-        );
-        state.antigravity_prompt_ready_at = Instant::now() - Duration::from_millis(1);
-        let mut writer = Vec::new();
-
-        let sent = state
-            .send_antigravity_prompt_if_ready(&request, &mut writer, "typed prompt", None)
-            .unwrap();
-
-        assert!(!sent);
-        assert!(!state.prompt_sent);
-        assert!(writer.is_empty());
-        assert!(state.antigravity_prompt_ready_at > Instant::now());
-    }
-
-    fn antigravity_loop_request() -> HarnessRequest {
-        HarnessRequest {
-            harness: HarnessKind::Antigravity,
-            harness_role: Some(HarnessRole::LegacyTriage),
-            step_id: "test".to_owned(),
-            skill: None,
-            skill_source: None,
-            prompt: "prompt".to_owned(),
-            image_attachments: Vec::new(),
-            cwd: Utf8PathBuf::from("."),
-            output_schema: json!({}),
-            output_format: StepArtifactFormat::Json,
-            timeout: Duration::from_secs(1),
-            mode: StepMode::ReadOnly,
-            permission: PermissionPosture::ReadOnly,
-            options: HarnessOptions::default(),
-            execution: HarnessExecution::default(),
-        }
     }
 }

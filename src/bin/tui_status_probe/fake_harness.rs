@@ -1,3 +1,6 @@
+#[path = "fake_harness/acp.rs"]
+mod acp;
+use acp::run_fake_acp;
 use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
@@ -37,6 +40,15 @@ pub(super) fn maybe_run() -> Result<bool> {
     let record_path = env::var_os("FORGRA_FAKE_AGENT_RECORDS")
         .ok_or_else(|| anyhow!("FORGRA_FAKE_AGENT_RECORDS is required for fake harness shim"))?;
 
+    if stem == "agy" && args.first().is_some_and(|arg| arg == "acp") {
+        if args.iter().any(|a| a == "--help") {
+            println!("agy acp");
+            return Ok(true);
+        }
+        record_fake_harness_invocation(&record_path, &stem, &args, &joined, "")?;
+        run_fake_acp()?;
+        return Ok(true);
+    }
     if is_codex_app_server_command(&stem, &args) {
         record_fake_harness_invocation(&record_path, &stem, &args, &joined, "")?;
         run_fake_codex_app_server()?;

@@ -250,6 +250,10 @@ pub(super) enum ConfirmAction {
     KillInteractive {
         tab_id: u64,
     },
+    StopAcpTurn {
+        tab_id: u64,
+        generation: u64,
+    },
     KillCodexSession {
         tab_id: u64,
     },
@@ -301,6 +305,7 @@ impl ConfirmAction {
             Self::ApplyFinal { task_id } | Self::CleanupSelected { task_id } => Some(*task_id),
             Self::AbortInteractiveSession { .. } | Self::CleanupInteractiveSession { .. } => None,
             Self::KillInteractive { .. }
+            | Self::StopAcpTurn { .. }
             | Self::KillCodexSession { .. }
             | Self::KillProcess { .. }
             | Self::ClosePane { .. }
@@ -330,6 +335,7 @@ impl ConfirmAction {
             | Self::AbortInteractiveSession { .. }
             | Self::CleanupInteractiveSession { .. }
             | Self::KillInteractive { .. }
+            | Self::StopAcpTurn { .. }
             | Self::KillCodexSession { .. }
             | Self::KillProcess { .. }
             | Self::ClosePane { .. }
@@ -354,6 +360,7 @@ impl ConfirmAction {
             Self::ApplyFinal { .. }
             | Self::CleanupSelected { .. }
             | Self::KillInteractive { .. }
+            | Self::StopAcpTurn { .. }
             | Self::KillCodexSession { .. }
             | Self::KillProcess { .. }
             | Self::ClosePane { .. }
@@ -401,6 +408,7 @@ impl ConfirmAction {
             Self::ContinueLimitRisk { .. } => Some("continue queued tasks"),
             Self::QuitAfterAbortAllTasks => Some("abort tasks before quit"),
             Self::KillInteractive { .. }
+            | Self::StopAcpTurn { .. }
             | Self::KillCodexSession { .. }
             | Self::KillProcess { .. }
             | Self::ClosePane { .. }
@@ -514,6 +522,7 @@ impl DialogTextEditState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct UserQuestionDraftState {
+    pub(super) acp_request: Option<String>,
     pub(super) selected_option: usize,
     pub(super) approval_body_scroll: usize,
     pub(super) editing_notes: bool,
@@ -542,6 +551,7 @@ impl UserQuestionDraftState {
         Self {
             selected_option: 0,
             approval_body_scroll: 0,
+            acp_request: None,
             editing_notes: false,
             notes: DialogTextEditState::new(),
             review_filter: ReviewFindingFilter::All,

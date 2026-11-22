@@ -2640,6 +2640,15 @@ impl TuiApp {
     }
 
     fn confirm_abort_interactive_session(&mut self, session_id: Uuid) {
+        if let Some(id) = self
+            .interactive_sessions
+            .iter()
+            .find(|r| r.id == session_id)
+            .and_then(|r| r.live_tab_id)
+            && self.confirm_acp_stop(id)
+        {
+            return;
+        }
         self.confirmation = Some((
             "Abort this interactive session?".to_owned(),
             ConfirmAction::AbortInteractiveSession { session_id },
@@ -4056,11 +4065,7 @@ fn interactive_session_cost_summary(record: &InteractiveSessionRecord) -> Dashbo
         if turn.status.is_pending() {
             continue;
         }
-        match estimate_interactive_turn_cost(
-            record.harness.harness_kind(),
-            turn,
-            PricingPeriod::current(),
-        ) {
+        match estimate_interactive_turn_cost(record, turn, PricingPeriod::current()) {
             Some(result) => summary.add_cost_result(result),
             None => summary.add_unpriceable_attempt(),
         }
@@ -4124,13 +4129,9 @@ fn interactive_session_turn_cost_text(
     record: &InteractiveSessionRecord,
     turn: &InteractiveSessionTurnRecord,
 ) -> String {
-    estimate_interactive_turn_cost(
-        record.harness.harness_kind(),
-        turn,
-        PricingPeriod::current(),
-    )
-    .and_then(|result| result.text())
-    .unwrap_or_else(|| "$--".to_owned())
+    estimate_interactive_turn_cost(record, turn, PricingPeriod::current())
+        .and_then(|result| result.text())
+        .unwrap_or_else(|| "$--".to_owned())
 }
 
 fn interactive_session_status_color(
@@ -5448,6 +5449,7 @@ mod tests {
         record.turns = [7, 8]
             .into_iter()
             .map(|index| InteractiveSessionTurnRecord {
+                acp_launch: None,
                 index,
                 status: InteractiveSessionTurnStatus::Pending,
                 turn_generation: None,

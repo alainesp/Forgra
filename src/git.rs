@@ -12,7 +12,7 @@ pub(crate) use patch::UntrackedPathCaptureBudgetExceeded;
 
 pub(crate) use commands::{
     GitCommandOutput, git_command, run_git_at, run_git_bytes_at, run_git_checked_at,
-    run_git_raw_at, run_git_status_at, with_queue_git_context,
+    run_git_raw_at, run_git_raw_with_env_at, run_git_status_at, with_queue_git_context,
 };
 pub use repo::GitRepo;
 pub(crate) use repo::discover_forgra_state_root;

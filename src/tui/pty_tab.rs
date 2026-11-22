@@ -164,17 +164,10 @@ pub(super) fn spawn_pty_tab(config: PtySpawnConfig) -> Result<SpawnedPtyTab> {
     }
 
     let mut capture = config.usage_session.and_then(|(_, kind)| {
-        crate::session_usage::UsageCapture::new(
-            kind,
-            &config.project_environment,
-            Some(config.transcript_dir.as_std_path()),
-        )
+        crate::session_usage::UsageCapture::new(kind, &config.project_environment)
     });
     if let Some(observer) = &capture {
         command.args(&observer.args);
-        for (key, value) in &observer.env {
-            command.env(key, value);
-        }
     }
     let mut child = match pair.slave.spawn_command(command) {
         Ok(child) => child,

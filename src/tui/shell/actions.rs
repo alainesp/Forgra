@@ -94,6 +94,14 @@ impl TuiApp {
             ConfirmAction::KillInteractive { tab_id } => {
                 self.kill_interactive_tab(tab_id);
             }
+            ConfirmAction::StopAcpTurn { tab_id, generation } => {
+                if self
+                    .codex_session_tab_mut_by_id(tab_id)
+                    .is_some_and(|tab| tab.active_turn_generation == Some(generation))
+                {
+                    self.stop_codex_session_turn(tab_id);
+                }
+            }
             ConfirmAction::KillCodexSession { tab_id } => {
                 self.kill_codex_session_tab(tab_id);
             }

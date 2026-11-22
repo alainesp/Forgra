@@ -150,6 +150,7 @@ impl TuiApp {
             self.layout.approval_button_hits = hits.approval_buttons;
             self.layout.approval_body_hit = hits.approval_body;
             self.layout.user_question_option_hits = hits.option_hits;
+            self.layout.displayed_acp_request = question.acp_request_token().map(str::to_owned);
             if let Some(hit) = self.layout.approval_body_hit.as_ref() {
                 self.sync_dialog_body_selection_geometry(
                     selection_target,
@@ -256,6 +257,7 @@ impl TuiApp {
             self.layout.approval_button_hits = hits.approval_buttons;
             self.layout.approval_body_hit = hits.approval_body;
             self.layout.user_question_option_hits = hits.option_hits;
+            self.layout.displayed_acp_request = question.acp_request_token().map(str::to_owned);
             if let Some(hit) = self.layout.approval_body_hit.as_ref() {
                 self.sync_dialog_body_selection_geometry(
                     selection_target,
@@ -1808,7 +1810,7 @@ impl TuiApp {
             Some(MainTabKind::Task(_)) => "Task details",
             Some(MainTabKind::ActiveTask(_)) => "Active task",
             Some(MainTabKind::Interactive(_)) => "Interactive",
-            Some(MainTabKind::CodexSession(_)) => "Codex",
+            Some(MainTabKind::CodexSession(tab)) => tab.harness.label(),
             Some(MainTabKind::Process(_)) => "Terminal",
             Some(MainTabKind::File(_)) => "File",
             Some(MainTabKind::BacklogDetail(_)) => "Backlog item",

@@ -1,11 +1,13 @@
 use super::*;
+use serde_json::json;
 use std::fs;
+use std::io::Write;
 
 #[test]
 fn claude_replays_partial_transcripts_and_reconciles_result_totals() {
     let root = tempfile::tempdir().unwrap();
     let env = ProjectCommandEnvironment::for_test_variable("CLAUDE_CONFIG_DIR", root.path().into());
-    let mut capture = UsageCapture::new(HarnessKind::Claude, &env, None).unwrap();
+    let mut capture = UsageCapture::new(HarnessKind::Claude, &env).unwrap();
     let session = capture.launch_id.clone();
     let dir = root.path().join("projects/project");
     fs::create_dir_all(&dir).unwrap();
@@ -77,7 +79,7 @@ fn claude_replays_partial_transcripts_and_reconciles_result_totals() {
 fn claude_result_before_transcript_retains_only_unrepresented_cache_writes() {
     let root = tempfile::tempdir().unwrap();
     let env = ProjectCommandEnvironment::for_test_variable("CLAUDE_CONFIG_DIR", root.path().into());
-    let mut capture = UsageCapture::new(HarnessKind::Claude, &env, None).unwrap();
+    let mut capture = UsageCapture::new(HarnessKind::Claude, &env).unwrap();
     let id = capture.launch_id.clone();
     let mut ledger = UsageLedger::default();
     let totals = json!({"type":"result", "session_id":id,
@@ -126,7 +128,7 @@ fn opencode_session_replay_keeps_step_identity_and_reconciles_cumulative_usage()
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("opencode.db");
     let env = ProjectCommandEnvironment::for_test_variable("OPENCODE_DB", path.clone().into());
-    let mut capture = UsageCapture::new(HarnessKind::OpenCode, &env, None).unwrap();
+    let mut capture = UsageCapture::new(HarnessKind::OpenCode, &env).unwrap();
     let mut ledger = UsageLedger::default();
     let db = Connection::open(path).unwrap();
     db.execute_batch("CREATE TABLE session(id TEXT,parent_id TEXT,title TEXT,tokens_input INTEGER,tokens_output INTEGER,tokens_reasoning INTEGER,tokens_cache_read INTEGER,tokens_cache_write INTEGER);
@@ -174,66 +176,6 @@ fn opencode_session_replay_keeps_step_identity_and_reconciles_cumulative_usage()
 }
 
 #[test]
-fn antigravity_session_callback_filters_metadata_and_deduplicates_redraws() {
-    let root = tempfile::tempdir().unwrap();
-    let mut capture = UsageCapture::new(
-        HarnessKind::Antigravity,
-        &Default::default(),
-        Some(root.path()),
-    )
-    .unwrap();
-    assert_eq!(capture.args[0], "--settings");
-    let mut file = OpenOptions::new()
-        .append(true)
-        .open(&capture.env[0].1)
-        .unwrap();
-    let mut ledger = UsageLedger::default();
-    let mut event = json!({"conversation_id":"chat","user":"private@example.com","model":{"id":"gemini-4-carbon"},"context_window":{
-        "total_input_tokens":1000,"total_output_tokens":10,"current_usage":{"input_tokens":1000,"output_tokens":10,"cache_read_input_tokens":100}}});
-    write_antigravity_observation(&event, &mut file).unwrap();
-    write_antigravity_observation(&event, &mut file).unwrap();
-    event["conversation_id"] = json!("foreign");
-    write_antigravity_observation(&event, &mut file).unwrap();
-    event["conversation_id"] = json!("chat");
-    event["model"]["id"] = json!("gemini-4-hydrogen");
-    event["context_window"] = json!({"total_input_tokens":1500,"total_output_tokens":14,"current_usage":{"input_tokens":500,"output_tokens":4}});
-    write_antigravity_observation(&event, &mut file).unwrap();
-    capture.poll(&mut ledger, true);
-    let (totals, requests) = ledger.snapshot();
-    assert_eq!(
-        (
-            totals.tokens_read,
-            totals.tokens_written,
-            totals.tokens_cached
-        ),
-        (1500, 14, 100)
-    );
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1].model.as_deref(), Some("gemini-4-hydrogen"));
-    assert!(
-        requests[1]
-            .incomplete_reasons
-            .iter()
-            .any(|r| r == "cached_input_tokens_missing")
-    );
-    event["context_window"] = json!({"total_input_tokens":1700,"total_output_tokens":40});
-    write_antigravity_observation(&event, &mut file).unwrap();
-    capture.poll(&mut ledger, true);
-    assert_eq!(ledger.snapshot().0.tokens_read, 1700);
-    assert!(ledger.snapshot().1.last().unwrap().model.is_none());
-    event["context_window"]["current_usage"] = json!({"input_tokens":200,"output_tokens":26});
-    write_antigravity_observation(&event, &mut file).unwrap();
-    event["model"]["id"] = json!("gemini-4-neon");
-    write_antigravity_observation(&event, &mut file).unwrap();
-    capture.poll(&mut ledger, true);
-    let (totals, requests) = ledger.snapshot();
-    assert_eq!((totals.tokens_read, totals.tokens_written), (1700, 40));
-    assert_eq!(requests.len(), 3);
-    assert!(requests.iter().all(|r| r.model.is_some()));
-    assert_eq!(requests[2].model.as_deref(), Some("gemini-4-hydrogen"));
-    assert!(
-        !fs::read_to_string(&capture.env[0].1)
-            .unwrap()
-            .contains("private")
-    );
+fn antigravity_uses_only_acp_for_usage() {
+    assert!(UsageCapture::new(HarnessKind::Antigravity, &Default::default()).is_none());
 }

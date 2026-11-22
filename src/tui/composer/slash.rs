@@ -6,6 +6,7 @@ const AUDIT_CODEBASE_DEFAULT_MAX_MODULES: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) enum SlashCommandKind {
+    Acp,
     WorkflowSelector {
         workflow_id: String,
     },
@@ -213,6 +214,7 @@ pub(in crate::tui) fn slash_command_completion(
     slash_command_completion_with_skills(prompt, selected, workflows, &[])
 }
 
+#[cfg(test)]
 pub(in crate::tui) fn slash_command_completion_with_skills(
     prompt: &str,
     selected: usize,
@@ -293,6 +295,7 @@ fn slash_command_generic_hint(command: &SlashCommandMetadata) -> Option<&'static
         SlashCommandKind::Terminal => Some("[command]"),
         SlashCommandKind::WorkflowSelector { .. }
         | SlashCommandKind::InteractiveSelector { .. }
+        | SlashCommandKind::Acp
         | SlashCommandKind::Exit
         | SlashCommandKind::ForEach
         | SlashCommandKind::Skill { .. } => None,
@@ -430,6 +433,7 @@ fn slash_history_scan_mode(kind: &SlashCommandKind) -> SlashHistoryScanMode {
         }
         SlashCommandKind::WorkflowSelector { .. }
         | SlashCommandKind::InteractiveSelector { .. }
+        | SlashCommandKind::Acp
         | SlashCommandKind::Exit
         | SlashCommandKind::ForEach
         | SlashCommandKind::Backlog
@@ -471,6 +475,7 @@ fn slash_history_flag_value(kind: &SlashCommandKind, flag: &str) -> Option<Slash
             _ => None,
         },
         SlashCommandKind::InteractiveSelector { .. }
+        | SlashCommandKind::Acp
         | SlashCommandKind::Exit
         | SlashCommandKind::SuggestFeatures
         | SlashCommandKind::Terminal
@@ -624,6 +629,7 @@ pub(in crate::tui) fn slash_command_spec(prompt: &str) -> Result<Option<ProcessC
     };
     let rest = rest.trim_start();
     let spec = match &command.kind {
+        SlashCommandKind::Acp => bail!("ACP commands run in the active session"),
         SlashCommandKind::WorkflowSelector { .. }
         | SlashCommandKind::InteractiveSelector { .. } => {
             bail!("selector slash commands are handled by the composer")

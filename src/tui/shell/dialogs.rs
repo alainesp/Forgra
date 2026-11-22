@@ -2862,7 +2862,8 @@ pub(in crate::tui) fn render_user_question_dialog(
         .into_iter()
         .map(Line::from)
         .collect::<Vec<_>>();
-    let question_height = (question_lines.len().min(3) as u16)
+    let max_question_lines = ordinary_question_body_line_cap(question.question_kind);
+    let question_height = (question_lines.len().min(max_question_lines) as u16)
         .max(1)
         .min(inner.height);
     let question_area = Rect {
@@ -2871,8 +2872,58 @@ pub(in crate::tui) fn render_user_question_dialog(
         width: inner.width,
         height: question_height,
     };
+    let scrollable = question
+        .question_kind
+        .is_some_and(HarnessQuestionKind::is_acp);
+    let max_scroll = question_lines
+        .len()
+        .saturating_sub(usize::from(question_height));
+    let scroll = if scrollable {
+        state.as_deref_mut().map_or(0, |state| {
+            state.approval_body_scroll = state.approval_body_scroll.min(max_scroll);
+            state.approval_body_scroll
+        })
+    } else {
+        0
+    };
+    let approval_body = (scrollable && max_scroll > 0).then(|| ApprovalBodyHit {
+        key: question.key.clone(),
+        task_id: question.task_id,
+        step_id: question.step_id.clone(),
+        dialog_area: popup,
+        body_area: question_area,
+        text_area: question_area,
+        viewport_height: question_height,
+        wrapped_row_count: question_lines.len(),
+        scroll,
+        max_scroll,
+        review_filter_row: None,
+    });
+    if approval_body.is_some() {
+        frame.render_widget(
+            Paragraph::new(format!(
+                " PgUp/PgDn  {}–{} of {} ",
+                scroll + 1,
+                scroll + usize::from(question_height),
+                question_lines.len()
+            ))
+            .style(palette.muted_style()),
+            Rect {
+                y: popup.bottom().saturating_sub(1),
+                height: 1,
+                ..inner
+            },
+        );
+    }
     frame.render_widget(
-        Paragraph::new(question_lines).style(
+        Paragraph::new(
+            question_lines
+                .into_iter()
+                .skip(scroll)
+                .take(question_height.into())
+                .collect::<Vec<_>>(),
+        )
+        .style(
             Style::default()
                 .fg(palette.accent)
                 .add_modifier(Modifier::BOLD),
@@ -2984,7 +3035,7 @@ pub(in crate::tui) fn render_user_question_dialog(
     }
     UserQuestionDialogHits {
         approval_buttons: Vec::new(),
-        approval_body: None,
+        approval_body,
         option_hits,
         cursor_target,
     }
@@ -3013,8 +3064,10 @@ fn ordinary_question_popup_rect(
         USER_QUESTION_DIALOG_MAX_WIDTH,
     );
     let content_width = width.saturating_sub(6).max(1);
-    let question_height =
-        (wrapped_message_line_count(question_body, content_width as usize).min(3) as u16).max(1);
+    let max_question_lines = ordinary_question_body_line_cap(question.question_kind);
+    let question_height = (wrapped_message_line_count(question_body, content_width as usize)
+        .min(max_question_lines) as u16)
+        .max(1);
     let option_layout = question_option_layout(&question.options, content_width, icon_mode);
     let option_height = question
         .options
@@ -3662,7 +3715,13 @@ pub(in crate::tui) fn user_question_presentation_label(
 fn modal_notice_kind_for_question(question: &UserQuestionDialog) -> ModalDialogNoticeKind {
     match question.presentation {
         UserQuestionPresentation::Question
-            if question.question_kind != Some(HarnessQuestionKind::CodexAppServerApproval) =>
+            if !matches!(
+                question.question_kind,
+                Some(
+                    HarnessQuestionKind::CodexAppServerApproval
+                        | HarnessQuestionKind::AcpPermission
+                )
+            ) =>
         {
             ModalDialogNoticeKind::Question
         }
@@ -3759,6 +3818,25 @@ fn approval_button_row_width(question: &UserQuestionDialog, buttons: &[ApprovalB
     labels.saturating_add(gaps).min(usize::from(u16::MAX)) as u16
 }
 
+fn option_opens_notes(
+    question: &UserQuestionDialog,
+    index: usize,
+    option: &UserQuestionOption,
+) -> bool {
+    is_none_of_the_above(option)
+        || (question.question_kind == Some(HarnessQuestionKind::AcpForm)
+            && index == 0
+            && matches!(option.label.as_str(), "Enter value" | "Submit form"))
+}
+
+fn ordinary_question_body_line_cap(kind: Option<HarnessQuestionKind>) -> usize {
+    if kind.is_some_and(HarnessQuestionKind::is_acp) {
+        12
+    } else {
+        3
+    }
+}
+
 pub(in crate::tui) fn codex_question_title_and_body(
     kind: Option<HarnessQuestionKind>,
     question: &str,
@@ -3768,11 +3846,18 @@ pub(in crate::tui) fn codex_question_title_and_body(
         Some(
             HarnessQuestionKind::CodexAppServerUserInput
                 | HarnessQuestionKind::CodexAppServerApproval
+                | HarnessQuestionKind::AcpPermission
+                | HarnessQuestionKind::AcpForm
         )
     ) {
         return None;
     }
-    let question = question.trim();
+    let question = if kind.is_some_and(HarnessQuestionKind::is_acp) {
+        crate::acp::strip_question_request_token(question)
+    } else {
+        question
+    }
+    .trim();
     let (title, body) = question.split_once('\n')?;
     let title = title.trim();
     let body = body.trim();
@@ -6834,11 +6919,16 @@ impl TuiApp {
         let key = user_question_key(question);
         let reset = !matches!(
             self.user_question_state.as_ref(),
-            Some(state) if state.key == key
+            Some(state) if state.key == key && state.acp_request.as_deref() == question.acp_request_token()
         );
         if reset {
-            let saved = self.saved_user_question_drafts.get(&key).cloned();
+            let saved = self
+                .saved_user_question_drafts
+                .get(&key)
+                .filter(|draft| draft.acp_request.as_deref() == question.acp_request_token())
+                .cloned();
             let mut draft = saved.clone().unwrap_or_else(UserQuestionDraftState::new);
+            draft.acp_request = question.acp_request_token().map(str::to_owned);
             if saved.is_none() && blocking_review(question).is_some() {
                 draft.review_filter = ReviewFindingFilter::MustFix;
             }
@@ -6962,9 +7052,15 @@ impl TuiApp {
             self.protected_user_question_key = None;
         }
 
+        let confirmation_visible = self.confirmation_host_visible(dashboard_visible);
+
         if let Some(latched) = self.visible_non_question_modal.clone() {
             if self.visible_non_question_modal_backed(&latched) {
-                if dashboard_visible {
+                let host_visible = match &latched {
+                    VisibleNonQuestionModal::Confirmation { .. } => confirmation_visible,
+                    _ => dashboard_visible,
+                };
+                if host_visible {
                     return Some(latched.dialog());
                 }
             } else {
@@ -6973,7 +7069,7 @@ impl TuiApp {
         }
 
         if let Some((message, action)) = &self.confirmation
-            && dashboard_visible
+            && confirmation_visible
         {
             if !matches!(action, ConfirmAction::PruneIdleWorktrees) {
                 self.worktree_prune_confirmation_anchor = None;
@@ -7018,16 +7114,20 @@ impl TuiApp {
             return None;
         }
         let dashboard_visible = self.dashboard_visible_in_any_pane();
+        let confirmation_visible = self.confirmation_host_visible(dashboard_visible);
         if self.protected_user_question_dialog().is_some() {
             return Some(VisibleModalDialog::ProtectedUserQuestion);
         }
         if let Some(latched) = self.visible_non_question_modal.as_ref()
             && self.visible_non_question_modal_backed(latched)
-            && dashboard_visible
+            && match latched {
+                VisibleNonQuestionModal::Confirmation { .. } => confirmation_visible,
+                _ => dashboard_visible,
+            }
         {
             return Some(latched.dialog());
         }
-        if dashboard_visible && self.confirmation.is_some() {
+        if confirmation_visible {
             return Some(VisibleModalDialog::Confirmation);
         }
         let visible_question = if dashboard_visible {
@@ -7152,8 +7252,23 @@ impl TuiApp {
         self.clear_transient_overlays();
     }
 
+    fn confirmation_host_visible(&self, dashboard_visible: bool) -> bool {
+        let Some((_, action)) = &self.confirmation else {
+            return false;
+        };
+        if dashboard_visible {
+            return true;
+        }
+        matches!(action, ConfirmAction::StopAcpTurn { tab_id, .. } if self
+            .pane_tree
+            .active_tab_ids()
+            .into_iter()
+            .any(|visible_tab_id| visible_tab_id == *tab_id))
+    }
+
     fn pending_modal_dialog_host_visible(&self) -> bool {
         let dashboard_visible = self.dashboard_visible_in_any_pane();
+        let confirmation_visible = self.confirmation_host_visible(dashboard_visible);
         if let Some(question) = self.protected_user_question_dialog() {
             return match modal_dialog_reveal_target_for_question(&question) {
                 ModalDialogRevealTarget::Dashboard => dashboard_visible,
@@ -7164,15 +7279,16 @@ impl TuiApp {
                     .any(|visible_tab_id| visible_tab_id == tab_id),
             };
         }
-        if dashboard_visible
-            && self
-                .visible_non_question_modal
-                .as_ref()
-                .is_some_and(|latched| self.visible_non_question_modal_backed(latched))
+        if let Some(latched) = self.visible_non_question_modal.as_ref()
+            && self.visible_non_question_modal_backed(latched)
+            && match latched {
+                VisibleNonQuestionModal::Confirmation { .. } => confirmation_visible,
+                _ => dashboard_visible,
+            }
         {
             return true;
         }
-        if dashboard_visible && self.confirmation.is_some() {
+        if confirmation_visible {
             return true;
         }
         if self.pending_codex_session_user_question_dialog().is_some() {
@@ -7202,8 +7318,15 @@ impl TuiApp {
         {
             return Some(ModalDialogRevealTarget::CodexSession(tab_id));
         }
-        if self.confirmation.is_some() {
-            return Some(ModalDialogRevealTarget::Dashboard);
+        if let Some((_, action)) = &self.confirmation {
+            return Some(match action {
+                ConfirmAction::StopAcpTurn { tab_id, .. }
+                    if !self.dashboard_visible_in_any_pane() =>
+                {
+                    ModalDialogRevealTarget::CodexSession(*tab_id)
+                }
+                _ => ModalDialogRevealTarget::Dashboard,
+            });
         }
         if let Some(question) = self.pending_codex_session_user_question_dialog_including_hidden() {
             return Some(modal_dialog_reveal_target_for_question(&question));
@@ -8049,6 +8172,14 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<()> {
+        if question
+            .question_kind
+            .is_some_and(HarnessQuestionKind::is_acp)
+            && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+            && self.handle_approval_scroll_key(question, key, true)
+        {
+            return Ok(());
+        }
         let state = self.ensure_user_question_state(question);
         match key.code {
             KeyCode::Esc if state.editing_notes => state.editing_notes = false,
@@ -8097,7 +8228,10 @@ impl TuiApp {
                 | UserQuestionPresentation::ReviewApproval { .. }
                 | UserQuestionPresentation::Failure { .. }
                 | UserQuestionPresentation::GitConflictResolution { .. }
-        ) {
+        ) && !question
+            .question_kind
+            .is_some_and(HarnessQuestionKind::is_acp)
+        {
             return;
         }
         self.scroll_approval_body_by_rows(&question, delta.saturating_mul(3));
@@ -8215,12 +8349,15 @@ impl TuiApp {
         };
         let state = self.ensure_user_question_state(question);
         state.selected_option = index;
-        if is_none_of_the_above(option) {
+        if option_opens_notes(question, index, option) {
             state.editing_notes = true;
             return Ok(());
         }
         if index != state.initial_selected_option
             && question.question_kind != Some(HarnessQuestionKind::CodexAppServerApproval)
+            && !question
+                .question_kind
+                .is_some_and(HarnessQuestionKind::is_acp)
         {
             self.pending_user_question_submission = Some(PendingUserQuestionSubmission {
                 key: question.key.clone(),
@@ -8479,8 +8616,24 @@ impl TuiApp {
             .map(|notes| notes.trim().to_owned())
             .filter(|notes| !notes.is_empty());
         let key_id = user_question_key(question);
-        let answer_payload = user_question_answer_payload(index, option, notes.as_deref());
+        let mut answer_payload = user_question_answer_payload(index, option, notes.as_deref());
+        if self.layout.displayed_acp_request.as_deref() != question.acp_request_token() {
+            self.user_question_state = None;
+            self.status_message =
+                Some("The request changed. Review the current question before answering.".into());
+            return Ok(());
+        }
+        if let Some(token) = &self.layout.displayed_acp_request {
+            answer_payload["acpRequest"] = serde_json::json!(token);
+        }
         if let Some((tab_id, turn_generation)) = key_id.codex_session_identity() {
+            let session_label = self
+                .tab_by_id(tab_id)
+                .and_then(|tab| match &tab.kind {
+                    MainTabKind::CodexSession(session) => Some(session.harness.label()),
+                    _ => None,
+                })
+                .unwrap_or("Codex");
             let answer = HarnessLiveAnswer {
                 selected_index: index,
                 answer: answer_payload,
@@ -8497,7 +8650,7 @@ impl TuiApp {
             self.release_protected_user_question(&key_id);
             self.user_question_state = None;
             self.saved_user_question_drafts.remove(&key_id);
-            self.status_message = Some("sent Codex session response".to_owned());
+            self.status_message = Some(format!("sent {session_label} session response"));
             self.sync_modal_dialog_reveal_override();
             return Ok(());
         }
@@ -8533,14 +8686,17 @@ impl TuiApp {
             self.saved_user_question_drafts.remove(&key_id);
             self.status_message = Some(match question.question_kind {
                 Some(HarnessQuestionKind::CodexUpdate) => "sent Codex update choice".to_owned(),
-                Some(HarnessQuestionKind::AntigravityWorkspaceTrust) => {
-                    "sent Antigravity trust choice".to_owned()
-                }
                 _ => "sent live answer".to_owned(),
             });
             self.refresh_tasks();
             self.sync_modal_dialog_reveal_override();
             return Ok(());
+        }
+        if question
+            .question_kind
+            .is_some_and(HarnessQuestionKind::is_acp)
+        {
+            answer_payload = crate::acp::encode_dialog_selection(answer_payload);
         }
         answer_user_step(
             &self.state_dir,

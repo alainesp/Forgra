@@ -1,0 +1,299 @@
+use super::*;
+use crate::acp::{self, AcpDialog, Host, PendingAnswer, Session};
+
+fn session_file(state_dir: &Utf8Path, id: Uuid) -> Utf8PathBuf {
+    interactive_session_dir(state_dir, id).join("acp.json")
+}
+
+struct ChatHost<'a> {
+    context: CodexSessionTurnContext<'a>,
+    writer: CodexSessionLogWriter,
+}
+impl Host for ChatHost<'_> {
+    fn session(&mut self, session: &Session) -> Result<()> {
+        self.context
+            .app_tx
+            .send(codex_session_event_message(
+                self.context.identity,
+                CodexSessionEvent::AcpOpened {
+                    session: session.clone(),
+                },
+            ))
+            .map_err(|_| anyhow!("Forgra session owner closed"))?;
+        Ok(())
+    }
+    fn event(&mut self, event: crate::artifacts::TranscriptEvent) -> Result<()> {
+        self.writer.write_semantic_event(&event)?;
+        self.writer.flush()?;
+        push_codex_session_semantic_event(
+            self.context.output_buffer,
+            self.context.identity.turn_generation,
+            event,
+        );
+        Ok(())
+    }
+    fn question(&mut self, dialog: &AcpDialog) -> Result<PendingAnswer> {
+        let dialog = dialog.clone();
+        let identity = self.context.identity;
+        let tx = self.context.app_tx.clone();
+        let token = self.context.cancellation_token.clone();
+        Ok(Box::pin(async move {
+            dialog
+                .interact(|mut q| {
+                    acp::tag_question_request(&mut q.question);
+                    ask_codex_session_question(
+                        identity,
+                        q.question,
+                        q.options,
+                        q.kind,
+                        token.clone(),
+                        tx.clone(),
+                    )
+                })
+                .await
+        }))
+    }
+}
+
+pub(super) async fn run_acp_chat(
+    mut launch: CodexSessionTurnLaunch,
+    app_tx: mpsc::UnboundedSender<TuiMessage>,
+) -> Result<CodexSessionTurnOutcome> {
+    let mut writer = CodexSessionLogWriter::open(&launch.log_paths)?;
+    if let Some(marker) =
+        codex_session_prompt_marker_event(launch.identity.turn_generation, &launch.options.prompt)
+    {
+        writer.write_semantic_event(&marker)?;
+        writer.flush()?;
+    }
+    let context = CodexSessionTurnContext {
+        identity: launch.identity,
+        base_dir: &launch.cwd,
+        state_dir: &launch.state_dir,
+        options: &launch.options,
+        cancellation_token: launch.cancellation_token.clone(),
+        output_buffer: &launch.output_buffer,
+        app_tx: app_tx.clone(),
+    };
+    let path = session_file(&launch.state_dir, launch.identity.session_id);
+    let prompt = crate::skills::apply_skill_prompt(
+        HarnessKind::Antigravity,
+        launch.options.skill.as_deref(),
+        &launch.options.prompt,
+    );
+    let mut host = ChatHost { context, writer };
+    let result = acp::run(
+        acp::Turn {
+            cwd: &launch.cwd,
+            environment: &launch.project_environment,
+            options: &launch.options.harness_options,
+            read_only: launch.options.preset.read_only_intent(),
+            plan: launch.options.preset == InteractivePreset::Plan,
+            prompt: &prompt,
+            images: &launch.options.image_attachments,
+            resume: launch.thread_id.is_some() || path.try_exists()?,
+            session_file: Some(&path),
+            cancellation: launch.cancellation_token.clone(),
+            steer: launch.steer.take(),
+        },
+        &mut host,
+        Duration::ZERO,
+    )
+    .await;
+    if launch.cancellation_token.is_cancelled() {
+        return Ok(CodexSessionTurnOutcome::Stopped);
+    }
+    let outcome = result?;
+    let event = persist_codex_session_terminal_success(
+        &host.context,
+        &mut host.writer,
+        outcome.usage,
+        vec![],
+    )?;
+    app_tx
+        .send(codex_session_event_message(launch.identity, event))
+        .map_err(|_| anyhow!("session owner closed"))?;
+    Ok(CodexSessionTurnOutcome::Finished)
+}
+
+impl TuiApp {
+    pub(in crate::tui) fn confirm_acp_stop(&mut self, tab_id: u64) -> bool {
+        let Some(MainTabKind::CodexSession(tab)) = self.tab_by_id(tab_id).map(|tab| &tab.kind)
+        else {
+            return false;
+        };
+        if tab.harness != InteractiveHarness::Antigravity {
+            return false;
+        }
+        if let Some(generation) = tab.active_turn_generation {
+            let question_key = UserQuestionKey::codex_session(tab_id, generation);
+            self.release_protected_user_question(&question_key);
+            self.confirmation = Some((
+                "Stop this Antigravity turn and discard its queued follow-ups?".into(),
+                ConfirmAction::StopAcpTurn { tab_id, generation },
+            ));
+        }
+        true
+    }
+
+    pub(in crate::tui) fn focused_acp_session(&self) -> Option<&CodexSessionTab> {
+        let tab = self.tab_by_id(self.active_pane_tab_id()?)?;
+        match &tab.kind {
+            MainTabKind::CodexSession(s) if s.harness == InteractiveHarness::Antigravity => Some(s),
+            _ => None,
+        }
+    }
+    pub(in crate::tui) fn focused_acp_settings(&self) -> Option<&Session> {
+        let s = self.focused_acp_session()?;
+        s.acp_settings.as_ref()
+    }
+    pub(in crate::tui) fn steer_focused_acp_turn(&mut self) -> bool {
+        let Some(sender) = self
+            .focused_acp_session()
+            .filter(|s| s.status.is_running())
+            .and_then(|s| s.steer.clone())
+        else {
+            return false;
+        };
+        let text = self.composer.prompt.trim().to_owned();
+        if !text.is_empty() {
+            if sender.send(text).is_err() {
+                self.error_message = Some("ACP turn has finished".to_owned());
+                return true;
+            }
+            self.record_composer_prompt_history();
+            self.composer.clear_prompt();
+            self.composer.slash_completion = None;
+            self.composer.file_completion = None;
+            self.composer.reset_caret_blink();
+            self.status_message = Some("sent Antigravity steering prompt".to_owned());
+        }
+        true
+    }
+    pub(in crate::tui) fn reopen_acp_session(
+        &mut self,
+        record: &InteractiveSessionRecord,
+    ) -> Result<()> {
+        let id = self.next_tab_id;
+        let log_dir = forgra_root(&self.state_dir).join(CODEX_SESSION_LOG_DIR);
+        let checkout = crate::path_containment::ContainmentRoots::from_existing_dirs([(
+            self.state_dir.as_path(),
+            "current workspace",
+        )])?;
+        checkout.resolve_relative_or_missing(
+            &self.state_dir,
+            log_dir.strip_prefix(&self.state_dir)?,
+            "ACP session log directory",
+        )?;
+        let roots = crate::path_containment::ContainmentRoots::from_existing_dirs([(
+            log_dir.as_path(),
+            "ACP session log directory",
+        )])?;
+        let validate = |path: &Utf8Path, extension: &str| -> Result<Utf8PathBuf> {
+            let path = self.state_dir.join(path);
+            anyhow::ensure!(
+                path.parent() == Some(log_dir.as_path()) && path.extension() == Some(extension),
+                "Invalid ACP session log path: {path}"
+            );
+            match fs::symlink_metadata(&path) {
+                Ok(_) => roots.resolve_existing_file(&self.state_dir, &path, "ACP session log"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path),
+                Err(error) => Err(error.into()),
+            }
+        };
+        let markdown = validate(
+            record
+                .transcript_path
+                .as_deref()
+                .context("ACP session has no transcript path")?,
+            "md",
+        )?;
+        let jsonl = validate(
+            record
+                .log_paths
+                .first()
+                .context("ACP session has no log path")?,
+            "jsonl",
+        )?;
+        let events = if markdown.try_exists()? {
+            use crate::tui::tasks::{
+                SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT, SAVED_TASK_REPLAY_SIZE_LIMIT,
+                TranscriptAwareContent, read_transcript_aware_tail,
+            };
+            let tail = read_transcript_aware_tail(
+                &markdown,
+                SAVED_TASK_REPLAY_SIZE_LIMIT,
+                SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT,
+            )
+            .map_err(anyhow::Error::msg)?;
+            match tail.content {
+                TranscriptAwareContent::Semantic(history) => history.events,
+                TranscriptAwareContent::Plain(bytes) => {
+                    crate::artifacts::decode_transcript_events_lossy(&String::from_utf8_lossy(
+                        &bytes,
+                    ))
+                    .map(|history| history.events)
+                    .unwrap_or_default()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let state = read_json::<Session>(session_file(&self.state_dir, record.id));
+        let acp_settings = state.as_ref().ok().cloned();
+        let (thread_id, reopen_error) = match state {
+            Ok(s) => (Some(s.session_id), None),
+            Err(e) => (
+                Some(String::new()),
+                Some(format!(
+                    "Cannot reopen saved session: {e:#}. Use /fresh for a linked chat."
+                )),
+            ),
+        };
+        let environment = self.project_environment_for_new_session(&record.cwd);
+        // The next submitted turn binds its buffer to the event loop that owns it.
+        let output_buffer =
+            shared_codex_session_output_buffer(id, markdown.clone(), mpsc::unbounded_channel().0);
+        let mut tab = CodexSessionTab::new(
+            InteractiveHarness::Antigravity,
+            record.id,
+            record.title.clone(),
+            record.cwd.clone(),
+            self.state_dir.clone(),
+            environment,
+            output_buffer,
+            markdown,
+            jsonl,
+            None,
+        );
+        tab.acp_settings = acp_settings;
+        tab.thread_id = thread_id;
+        tab.turn_generation = record
+            .turns
+            .iter()
+            .filter_map(|t| t.turn_generation)
+            .max()
+            .unwrap_or_default();
+        for event in events {
+            append_codex_session_semantic_event(&mut tab, event);
+        }
+        if let Some(error) = reopen_error {
+            append_codex_session_failure(&mut tab, &error);
+            tab.status = CodexSessionStatus::Failed(error);
+        }
+        let mut record = record.clone();
+        record.attach_live_tab(id);
+        save_interactive_session(&self.state_dir, &record)?;
+        if let Some(r) = self
+            .interactive_sessions
+            .iter_mut()
+            .find(|r| r.id == record.id)
+        {
+            *r = record;
+        }
+        self.composer.interactive_harness = InteractiveHarness::Antigravity;
+        self.composer.mode = ComposerMode::Interactive;
+        self.push_tab_with_id_dashboard_pane(id, MainTabKind::CodexSession(Box::new(tab)));
+        Ok(())
+    }
+}

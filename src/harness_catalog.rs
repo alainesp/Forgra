@@ -835,13 +835,6 @@ pub fn split_antigravity_model_effort(value: &str) -> Option<(String, String)> {
     Some((model, effort))
 }
 
-pub fn antigravity_model_arg(model: &str, effort: Option<&str>) -> String {
-    match effort.and_then(normalized_string) {
-        Some(effort) => format!("{} ({effort})", model.trim()),
-        None => model.trim().to_owned(),
-    }
-}
-
 fn push_antigravity_model(models: &mut Vec<HarnessModel>, model: String, effort: String) {
     if let Some(existing) = models.iter_mut().find(|entry| entry.value == model) {
         push_unique(&mut existing.efforts, &effort);
@@ -1813,18 +1806,6 @@ mod tests {
         assert_eq!(catalog.models[1].value, "Gemini Experimental (Preview)");
         assert_eq!(catalog.models[1].efforts, ["Max"]);
         assert!(catalog.fallback_efforts.is_empty());
-        assert_eq!(
-            antigravity_model_arg("Gemini 3.5 Flash", Some("High")).as_str(),
-            "Gemini 3.5 Flash (High)"
-        );
-        assert_eq!(
-            antigravity_model_arg("Gemini Experimental (Preview)", Some("Max")).as_str(),
-            "Gemini Experimental (Preview) (Max)"
-        );
-        assert_eq!(
-            antigravity_model_arg("Gemini 3.5 Flash (High)", None).as_str(),
-            "Gemini 3.5 Flash (High)"
-        );
         assert!(parse_antigravity_models("").unwrap().models.is_empty());
     }
 

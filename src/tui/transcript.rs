@@ -61,6 +61,17 @@ impl Default for SemanticTranscriptRenderOptions {
     }
 }
 
+pub(super) fn native_prompt_text(event: &TranscriptEvent) -> Option<&str> {
+    match event {
+        TranscriptEvent::ToolOutput {
+            method: Some(method),
+            body,
+            ..
+        } if method == CODEX_SESSION_PROMPT_METHOD => Some(body),
+        _ => None,
+    }
+}
+
 pub(super) fn codex_session_prompt_marker_event(
     turn_generation: u64,
     prompt: &str,

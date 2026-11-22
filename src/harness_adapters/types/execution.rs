@@ -59,7 +59,16 @@ pub enum HarnessQuestionKind {
     CodexUpdate,
     CodexAppServerUserInput,
     CodexAppServerApproval,
+    // Interrupted sessions from the legacy PTY adapter can still have this question.
     AntigravityWorkspaceTrust,
+    AcpPermission,
+    AcpForm,
+}
+
+impl HarnessQuestionKind {
+    pub fn is_acp(self) -> bool {
+        matches!(self, Self::AcpPermission | Self::AcpForm)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -201,6 +210,7 @@ impl HarnessExecutionTerminal {
 
 #[derive(Debug, Clone, Default)]
 pub struct HarnessExecutionWorkspace {
+    pub acp_recovery: Option<crate::harness_adapters::AcpRecovery>,
     pub codex_process_owner: Option<Arc<CodexProcessOwner>>,
     pub workspace_writable_root: Option<Utf8PathBuf>,
     pub project_environment: ProjectCommandEnvironment,
@@ -214,11 +224,20 @@ impl HarnessExecutionWorkspace {
         project_environment: ProjectCommandEnvironment,
     ) -> Self {
         Self {
+            acp_recovery: None,
             codex_process_owner,
             workspace_writable_root,
             project_environment,
             prompt_snapshot: None,
         }
+    }
+
+    pub fn with_acp_recovery(
+        mut self,
+        recovery: Option<crate::harness_adapters::AcpRecovery>,
+    ) -> Self {
+        self.acp_recovery = recovery;
+        self
     }
 
     pub fn with_prompt_snapshot(mut self, prompt_snapshot: Option<Box<PromptSnapshot>>) -> Self {

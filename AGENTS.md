@@ -51,7 +51,8 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 | Codex app-server path | `src/harness_adapters/codex_app.rs`, `src/codex_app_server.rs`, `src/codex_process_pool.rs`, `src/codex_semantic.rs` |
 | Interactive Codex sessions | `src/tui/codex_session.rs` runs turns. `src/tui/interactive_sessions.rs` persists session and turn records and restores them on startup. |
 | Per-request Codex usage | `src/harness_adapters/codex_app/usage.rs` captures usage. `src/artifacts/metadata.rs` defines the durable request record. |
-| Non-Codex process paths | `src/harness_adapters/headless.rs`, `src/harness_adapters/pty.rs`, `src/harness_adapters/routing.rs` |
+| Antigravity ACP | `src/acp.rs` owns the connection. `src/acp/dialog.rs` handles provider requests, `src/harness_adapters/acp_workflow.rs` handles workflow recovery, and `src/tui/codex_session/acp_chat.rs` runs native chats. |
+| CLI and PTY process paths | `src/harness_adapters/headless.rs`, `src/harness_adapters/pty.rs`, `src/harness_adapters/routing.rs` |
 | TUI application and scheduler | `src/tui/app.rs`, `src/tui/mod.rs`, `src/tui/owner.rs`, `src/tui/scheduler.rs`, `src/tui/active_task.rs` |
 | TUI state and surfaces | `src/tui/config.rs`, `src/tui/state.rs`, `src/tui/workspace_state.rs`, `src/tui/composer.rs`, `src/tui/panes.rs`, `src/tui/tabs.rs` |
 | TUI cost estimates | `src/tui/task_cost.rs` estimates costs from recorded usage. See the [TUI pricing guide](docs/tui.md#api-equivalent-cost-estimates). |

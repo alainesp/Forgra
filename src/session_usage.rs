@@ -1,14 +1,13 @@
 //! Session-scoped observation for CLI harnesses. PTY output is never a billing source.
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
 use rusqlite::{Connection, OpenFlags};
-use serde_json::{Value, json};
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::artifacts::{RequestUsageRecord, StepUsageMetrics};
@@ -297,16 +296,10 @@ enum Source {
         seq: i64,
         models: BTreeMap<String, (String, Option<String>)>,
     },
-    Antigravity {
-        directory: tempfile::TempDir,
-        session: Option<String>,
-        cursor: AntigravityCursor,
-    },
 }
 
 pub(crate) struct UsageCapture {
     pub(crate) args: Vec<OsString>,
-    pub(crate) env: Vec<(&'static str, OsString)>,
     launch_id: String,
     offset: u64,
     next_poll: Instant,
@@ -314,11 +307,7 @@ pub(crate) struct UsageCapture {
 }
 
 impl UsageCapture {
-    pub(crate) fn new(
-        kind: HarnessKind,
-        environment: &ProjectCommandEnvironment,
-        parent: Option<&Path>,
-    ) -> Option<Self> {
+    pub(crate) fn new(kind: HarnessKind, environment: &ProjectCommandEnvironment) -> Option<Self> {
         let var = |key: &str| {
             environment
                 .variables()
@@ -329,7 +318,6 @@ impl UsageCapture {
         };
         let id = Uuid::new_v4().to_string();
         let mut args = Vec::new();
-        let mut env = Vec::new();
         let source = match kind.real_kind() {
             HarnessKind::Claude => {
                 let config = var("CLAUDE_CONFIG_DIR")
@@ -378,45 +366,10 @@ impl UsageCapture {
                     models: BTreeMap::new(),
                 }
             }
-            HarnessKind::Antigravity => {
-                let directory = match parent {
-                    Some(p) => {
-                        std::fs::create_dir_all(p).ok()?;
-                        tempfile::tempdir_in(p)
-                    }
-                    None => tempfile::tempdir(),
-                }
-                .ok()?;
-                let file = directory.path().join("usage.jsonl");
-                File::create(&file).ok()?;
-                env.push(("FORGRA_USAGE_FILE", file.into_os_string()));
-                env.push((
-                    "FORGRA_USAGE_EXE",
-                    std::env::current_exe().ok()?.into_os_string(),
-                ));
-                let command = if cfg!(windows) {
-                    r#""%FORGRA_USAGE_EXE%" __antigravity_usage"#
-                } else {
-                    r#""$FORGRA_USAGE_EXE" __antigravity_usage"#
-                };
-                let settings = directory.path().join("settings.json");
-                std::fs::write(
-                    &settings,
-                    json!({"title":{"type":"command","command":command}}).to_string(),
-                )
-                .ok()?;
-                args.extend(["--settings".into(), settings.into_os_string()]);
-                Source::Antigravity {
-                    directory,
-                    session: None,
-                    cursor: AntigravityCursor::default(),
-                }
-            }
             _ => return None,
         };
         Some(Self {
             args,
-            env,
             launch_id: id,
             offset: 0,
             next_poll: Instant::now(),
@@ -522,17 +475,6 @@ impl UsageCapture {
                 models,
             } => {
                 let _ = opencode_events(database, &self.launch_id, session, seq, models, ledger);
-            }
-            Source::Antigravity {
-                directory,
-                session,
-                cursor,
-            } => {
-                read_new_lines(
-                    &directory.path().join("usage.jsonl"),
-                    &mut self.offset,
-                    |event| antigravity_record(&event, session, cursor, ledger),
-                );
             }
         }
     }
@@ -684,119 +626,6 @@ fn opencode_events(
             )]),
         );
     }
-    Ok(())
-}
-
-#[derive(Default)]
-struct AntigravityCursor {
-    total: (u64, u64),
-    delta: (u64, u64),
-    recorded_current_request: bool,
-}
-
-fn antigravity_record(
-    event: &Value,
-    bound: &mut Option<String>,
-    cursor: &mut AntigravityCursor,
-    ledger: &mut UsageLedger,
-) {
-    let Some(session) = event["session_id"].as_str().filter(|s| !s.is_empty()) else {
-        return;
-    };
-    let (Some(input), Some(output)) = (
-        event["total_input"].as_u64(),
-        event["total_output"].as_u64(),
-    ) else {
-        return;
-    };
-    if (input, output) == (0, 0)
-        || bound.get_or_insert_with(|| session.to_owned()) != session
-        || input < cursor.total.0
-        || output < cursor.total.1
-    {
-        return;
-    }
-    if (input, output) != cursor.total {
-        cursor.delta = (input - cursor.total.0, output - cursor.total.1);
-        cursor.total = (input, output);
-        cursor.recorded_current_request = false;
-        ledger.set_totals(
-            session,
-            BTreeMap::from([(
-                None,
-                RequestUsageRecord {
-                    input_tokens: input,
-                    output_tokens: output,
-                    ..Default::default()
-                },
-            )]),
-        );
-    } else if cursor.recorded_current_request {
-        return;
-    }
-    let delta = cursor.delta;
-    let usage = &event["usage"];
-    let mut record = counts(
-        &usage["input_tokens"],
-        &usage["output_tokens"],
-        &usage["cache_read_input_tokens"],
-        &usage["cache_creation_input_tokens"],
-    );
-    // Gemini counters can report total prompt tokens including cache hits.
-    if usage["input_tokens"].as_u64() == Some(delta.0) {
-        record.input_tokens = delta.0;
-    }
-    let key = format!("{input}-{output}");
-    let can_attribute = usage["input_tokens"].is_u64()
-        && usage["output_tokens"].is_u64()
-        && record.input_tokens <= delta.0
-        && record.output_tokens <= delta.1;
-    if can_attribute {
-        record.model = string(&event["model"]);
-        record.provider = string(&event["provider"]);
-        cursor.recorded_current_request = !record.usage().is_empty() && record.model.is_some();
-        ledger.observe(session, &key, record);
-    }
-}
-
-// Private child-process callback for Antigravity's session-local title setting.
-// Only billing fields reach the file. In particular, the payload can also contain the account email.
-pub(crate) fn antigravity_callback() -> Result<()> {
-    let path = std::env::var_os("FORGRA_USAGE_FILE")
-        .ok_or_else(|| anyhow::anyhow!("missing usage capture path"))?;
-    let payload: Value = serde_json::from_reader(std::io::stdin().lock().take(1024 * 1024))?;
-    let mut file = OpenOptions::new().append(true).open(path)?;
-    write_antigravity_observation(&payload, &mut file)?;
-    // A title hook replaces the built-in title. Preserve the conversation title when available.
-    if let Some(title) = payload["conversation_title"].as_str() {
-        print!(
-            "{}",
-            title
-                .chars()
-                .filter(|c| !c.is_control())
-                .collect::<String>()
-        );
-    }
-    Ok(())
-}
-
-fn write_antigravity_observation(payload: &Value, file: &mut impl Write) -> Result<()> {
-    let context = &payload["context_window"];
-    let current = &context["current_usage"];
-
-    if context["total_input_tokens"].as_u64().is_none()
-        || context["total_output_tokens"].as_u64().is_none()
-    {
-        return Ok(());
-    }
-    let mut line = serde_json::to_vec(&json!({
-        "session_id":payload["conversation_id"].as_str().or(payload["session_id"].as_str()),
-        "model":payload["model"]["id"].as_str(),"provider":payload["billing_provider"].as_str().or(payload["provider"].as_str()),
-        "total_input":context["total_input_tokens"].as_u64(),"total_output":context["total_output_tokens"].as_u64(),
-        "usage":{"input_tokens":current["input_tokens"].as_u64(),"output_tokens":current["output_tokens"].as_u64(),"cache_read_input_tokens":current["cache_read_input_tokens"].as_u64(),"cache_creation_input_tokens":current["cache_creation_input_tokens"].as_u64()}
-    }))?;
-    line.push(b'\n');
-    file.write_all(&line)?;
     Ok(())
 }
 

@@ -70,6 +70,7 @@ pub enum StepUserAnswerKind {
     #[default]
     Clarification,
     TerminalControl,
+    ResolverClarification,
 }
 
 impl StepUserAnswerKind {

@@ -33,7 +33,7 @@ where
         .await
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct GitCommandOutput {
     pub(crate) status_code: Option<i32>,
     pub(crate) stdout: String,
@@ -84,7 +84,29 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    git_output_with_args(cwd, args).map(GitCommandOutput::from_output)
+    run_git_raw_with_env_at(cwd, args, std::iter::empty::<(&str, &str)>())
+}
+
+pub(crate) fn run_git_raw_with_env_at<I, S, E, K, V>(
+    cwd: &Utf8Path,
+    args: I,
+    envs: E,
+) -> Result<GitCommandOutput>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+    E: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    let args = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_os_string())
+        .collect::<Vec<_>>();
+    let mut command = git_command(cwd);
+    command.envs(envs);
+    command.args(&args);
+    run_git_command(command, &args).map(GitCommandOutput::from_output)
 }
 
 pub(crate) fn run_git_checked_at<I, S>(cwd: &Utf8Path, args: I) -> Result<GitCommandOutput>

@@ -18,6 +18,12 @@ impl TuiApp {
         let Some(index) = self.tab_index_by_id(tab_id) else {
             return;
         };
+        if is_detachable_running_acp_tab(&self.tabs[index]) {
+            self.remove_tab_from_panes(tab_id);
+            self.ensure_active_pane_valid();
+            self.sync_context_from_active_tab();
+            return;
+        }
         if let Some(confirmation) = close_tab_confirmation(tab_id, &self.tabs[index]) {
             self.confirmation = Some(confirmation);
             return;
@@ -139,10 +145,21 @@ fn close_tab_confirmation(tab_id: u64, tab: &MainTab) -> Option<(String, Confirm
     tab_close_guard(tab).map(|guard| guard.confirmation(tab_id))
 }
 
+pub(in crate::tui) fn is_detachable_running_acp_tab(tab: &MainTab) -> bool {
+    matches!(
+        &tab.kind,
+        MainTabKind::CodexSession(session)
+            if session.harness == InteractiveHarness::Antigravity && session.status.is_running()
+    )
+}
+
 fn tab_close_guard(tab: &MainTab) -> Option<TabCloseGuard> {
     match &tab.kind {
         MainTabKind::Interactive(tab) if tab.is_running() => Some(TabCloseGuard::Interactive),
-        MainTabKind::CodexSession(tab) if tab.status.is_running() => {
+        MainTabKind::CodexSession(session)
+            if session.status.is_running()
+                && session.harness != InteractiveHarness::Antigravity =>
+        {
             Some(TabCloseGuard::CodexSession)
         }
         MainTabKind::Process(tab) if tab.is_running() => Some(TabCloseGuard::Process),

@@ -199,7 +199,9 @@ fn check_harness(harness: HarnessKind, options: DoctorOptions) -> HarnessCapabil
     let status = command_status(harness.command_name(), VERSION_ARGS);
     HarnessCapability {
         name: name.to_owned(),
-        available: status.version.is_some(),
+        available: status.version.is_some()
+            && (harness != HarnessKind::Antigravity
+                || command_status("agy", &["acp", "--help"]).version.is_some()),
         path: status.path,
         version: status.version,
         auth: "managed by the harness CLI; Forgra only checks command availability".into(),
@@ -247,9 +249,9 @@ fn harness_adapter_detail(harness: HarnessKind) -> Option<&'static str> {
             "codex app-server --stdio; sandbox read-only/workspace-write/danger-full-access; reasoning effort medium/high/xhigh",
         ),
         HarnessKind::Claude => Some("claude -p --output-format json"),
-        HarnessKind::Antigravity => Some(
-            "agy headless PTY; --sandbox for read-only roles; --dangerously-skip-permissions only for Full Access",
-        ),
+        HarnessKind::Antigravity => {
+            Some("agy acp (ACP v1), --sandbox for read-only roles, sign in with agy acp --login")
+        }
         HarnessKind::OpenCode => Some(
             "opencode run --format json --dir <worktree>; no dangerous permission bypass by default",
         ),
@@ -434,7 +436,7 @@ mod tests {
                 (
                     HarnessKind::Antigravity,
                     "antigravity",
-                    "agy headless PTY; --sandbox for read-only roles; --dangerously-skip-permissions only for Full Access",
+                    "agy acp (ACP v1), --sandbox for read-only roles, sign in with agy acp --login",
                 ),
                 (
                     HarnessKind::OpenCode,

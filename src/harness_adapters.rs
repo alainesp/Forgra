@@ -23,7 +23,6 @@ mod deps {
         AsyncProcessTree, ProcessTermination, PtyProcessTree, configure_async_process_group,
     };
     pub(super) use crate::commands::resolve_command;
-    pub(super) use crate::harness_catalog::antigravity_model_arg;
     pub(super) use crate::skills::apply_skill_prompt;
     #[cfg(test)]
     pub(super) use crate::workflows::types::StepMode;
@@ -33,6 +32,7 @@ mod deps {
     };
 }
 
+mod acp_workflow;
 mod codex_app;
 mod codex_approval;
 mod codex_questions;
@@ -44,6 +44,8 @@ mod routing;
 mod stream_display;
 mod types;
 
+pub use self::acp_workflow::AcpRecovery;
+pub(crate) use self::acp_workflow::LiveAcpPermissionRequired;
 pub(crate) use self::codex_app::CodexUsageTracker;
 pub(crate) use self::codex_approval::{codex_approval_command_display, codex_approval_decision};
 pub(crate) use self::codex_questions::{
@@ -2591,161 +2593,6 @@ fn main() {
     }
 
     #[test]
-    fn antigravity_headless_args_map_models_and_permission_flags() {
-        let (_temp, cwd) = temp_utf8_dir();
-        let mut request = harness_request_for_command_contract(
-            cwd,
-            Some(HarnessRole::WorkflowPlan),
-            HarnessOptions {
-                model: Some("Gemini 3.5 Flash".to_owned()),
-                effort: Some("High".to_owned()),
-                codex_service_tier: None,
-                codex_sandbox: None,
-                approval_policy: Some(ApprovalPolicy::AskUser),
-            },
-            PermissionPosture::ReadOnly,
-            StepArtifactFormat::Json,
-        );
-        request.harness = HarnessKind::Antigravity;
-
-        assert_eq!(
-            antigravity_headless_args(&request),
-            ["--model", "Gemini 3.5 Flash (High)", "--sandbox"]
-        );
-
-        request.permission = PermissionPosture::WorkspaceWrite;
-        assert_eq!(
-            antigravity_headless_args(&request),
-            ["--model", "Gemini 3.5 Flash (High)"]
-        );
-
-        request.options.approval_policy = Some(ApprovalPolicy::FullAccess);
-        assert_eq!(
-            antigravity_headless_args(&request),
-            [
-                "--model",
-                "Gemini 3.5 Flash (High)",
-                "--dangerously-skip-permissions"
-            ]
-        );
-    }
-
-    #[test]
-    fn antigravity_headless_prompt_detection_covers_trust_and_auth() {
-        assert_eq!(
-            detect_antigravity_headless_prompt(
-                "\x1b[33mAccessing workspace:\x1b[0m\nDo you trust the contents of this project?"
-            ),
-            Some(AntigravityHeadlessPrompt::WorkspaceTrust)
-        );
-        assert_eq!(
-            detect_antigravity_headless_prompt(
-                "Welcome to the Antigravity CLI. You are currently not signed in."
-            ),
-            Some(AntigravityHeadlessPrompt::SignInRequired)
-        );
-        assert_eq!(detect_antigravity_headless_prompt("ready"), None);
-    }
-
-    #[test]
-    fn antigravity_trust_prompt_uses_live_answer_dialog() {
-        let (_temp, cwd) = temp_utf8_dir();
-        let mut request = harness_request_for_command_contract(
-            cwd,
-            Some(HarnessRole::LegacyTriage),
-            HarnessOptions::default(),
-            PermissionPosture::ReadOnly,
-            StepArtifactFormat::Markdown,
-        );
-        request.harness = HarnessKind::Antigravity;
-        request.step_id = "ask".to_owned();
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-        let (answer_tx, answer_rx) = std::sync::mpsc::channel();
-        answer_tx
-            .send(HarnessLiveAnswer {
-                selected_index: 0,
-                answer: json!("Yes, I trust this folder"),
-                notes: None,
-            })
-            .unwrap();
-        request.execution = HarnessExecution::new(
-            HarnessExecutionControl::with_live_answers(
-                CancellationToken::new(),
-                0,
-                HarnessExecutionControl::live_answer_receiver(answer_rx),
-            ),
-            HarnessExecutionOutput::new(Some(event_tx), None, None, None),
-            HarnessExecutionTerminal::default(),
-            HarnessExecutionWorkspace::default(),
-        );
-
-        let mut state = AntigravityPromptState::default();
-        let mut writer = Vec::new();
-        let handled = state
-            .handle_output(
-                &request,
-                b"Do you trust the contents of this project?",
-                &mut writer,
-                None,
-            )
-            .unwrap();
-
-        assert_eq!(handled, AntigravityPromptAction::Handled);
-        assert_eq!(writer, b"\r");
-        let event = event_rx.try_recv().unwrap();
-        let HarnessStreamEvent::UserQuestion {
-            step_id,
-            user_question,
-        } = event
-        else {
-            panic!("expected user question event");
-        };
-        assert_eq!(step_id, "ask");
-        assert!(
-            user_question
-                .question
-                .contains("Antigravity CLI is asking whether to trust")
-        );
-        assert_eq!(
-            user_question.kind,
-            HarnessQuestionKind::AntigravityWorkspaceTrust
-        );
-        assert_eq!(user_question.options[0].label, "Yes, I trust this folder");
-        assert!(user_question.options[0].recommended);
-        assert_eq!(user_question.options[1].label, "No, exit");
-    }
-
-    #[test]
-    fn antigravity_trust_prompt_without_live_answer_fails_with_guidance() {
-        let (_temp, cwd) = temp_utf8_dir();
-        let mut request = harness_request_for_command_contract(
-            cwd,
-            Some(HarnessRole::LegacyTriage),
-            HarnessOptions::default(),
-            PermissionPosture::ReadOnly,
-            StepArtifactFormat::Markdown,
-        );
-        request.harness = HarnessKind::Antigravity;
-        let mut state = AntigravityPromptState::default();
-        let mut writer = Vec::new();
-
-        let error = state
-            .handle_output(
-                &request,
-                b"Do you trust the contents of this project?",
-                &mut writer,
-                None,
-            )
-            .unwrap_err();
-
-        assert!(
-            format!("{error:#}").contains("not connected to a live answer dialog"),
-            "{error:#}"
-        );
-        assert!(writer.is_empty());
-    }
-
-    #[test]
     fn headless_terminal_query_handler_answers_standalone_cursor_query() {
         let (visible, responses) = handle_terminal_query_chunks(&[&b"\x1b[6n"[..]]);
 
@@ -2940,11 +2787,7 @@ fn main() {
         }
 
         for role in all_roles {
-            assert_backend(
-                HarnessKind::Antigravity,
-                role,
-                ResolvedHarnessBackend::HeadlessPty,
-            );
+            assert_backend(HarnessKind::Antigravity, role, ResolvedHarnessBackend::Acp);
         }
 
         for (role, expected) in [

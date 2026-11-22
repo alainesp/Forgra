@@ -23,8 +23,8 @@ const TASK_OUTPUT_CONTENT_MIN_WIDTH: u16 = 44;
 const TASK_OUTPUT_HEADER_ACTION_RIGHT_GUTTER: u16 = 1;
 const TASK_OUTPUT_CONTENT_COPY_ACTION_RIGHT_GUTTER: u16 = 2;
 const TASK_ARTIFACT_PREVIEW_OVERSCAN_ROWS: usize = 2;
-const SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT: u64 = 4 * 1024;
-const SAVED_TASK_REPLAY_SIZE_LIMIT: u64 = FILE_SIZE_LIMIT;
+pub(super) const SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT: u64 = 4 * 1024;
+pub(super) const SAVED_TASK_REPLAY_SIZE_LIMIT: u64 = FILE_SIZE_LIMIT;
 const STARTUP_INTERRUPTED_TASK_ERROR: &str = "Task interrupted before startup recovery.";
 const TASK_EVENT_BATCH_WINDOW: Duration = Duration::from_millis(50);
 const TASK_EVENT_BATCH_EVENT_CAP: usize = 64;
@@ -2440,7 +2440,7 @@ impl TuiApp {
         ) {
             Ok(snapshot) => {
                 self.recent_tasks = snapshot.tasks.clone();
-                self.interactive_sessions = snapshot.interactive_sessions.clone();
+                self.publish_session_snapshot(snapshot.interactive_sessions.clone());
                 self.recent_task_cache = snapshot.recent_cache.clone();
                 self.dashboard_audit_cache = snapshot.audit_cache.clone();
                 self.dashboard_task_projections = snapshot.dashboard.clone();

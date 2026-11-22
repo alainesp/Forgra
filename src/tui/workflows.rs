@@ -1307,6 +1307,11 @@ fn composer_workflow_harness_detail_row(
     density: ComposerWorkflowLabelDensity,
 ) -> (String, Vec<ComposerWorkflowDetailSegment>) {
     let profile = workflow_step_display_profile(step, profile);
+    let default = if profile.harness.real_kind() == HarnessKind::Antigravity {
+        "Auto"
+    } else {
+        ""
+    };
     let all_parts = [
         (
             ComposerWorkflowDetailField::Harness,
@@ -1314,11 +1319,11 @@ fn composer_workflow_harness_detail_row(
         ),
         (
             ComposerWorkflowDetailField::Model,
-            profile.model.as_deref().unwrap_or("").to_owned(),
+            profile.model.as_deref().unwrap_or(default).to_owned(),
         ),
         (
             ComposerWorkflowDetailField::Effort,
-            profile.effort.as_deref().unwrap_or("").to_owned(),
+            profile.effort.as_deref().unwrap_or(default).to_owned(),
         ),
     ];
     let parts = match density {

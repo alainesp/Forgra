@@ -653,12 +653,15 @@ pub fn effective_profile_with_effort(
     if profile.harness.real_kind() != HarnessKind::Codex {
         profile.codex_service_tier = None;
     }
+    if profile.harness.real_kind() == HarnessKind::Antigravity {
+        profile.model = normalized_optional_value(profile.model.as_deref());
+        profile.effort = normalized_optional_value(profile.effort.as_deref());
+        return profile;
+    }
     let explicit_effort = normalized_optional_value(profile.effort.as_deref());
     profile.model = normalized_optional_value(profile.model.as_deref())
         .or_else(|| catalog.default_model_for_harness(profile.harness));
     profile.effort = match profile.harness.real_kind() {
-        HarnessKind::Antigravity => explicit_effort
-            .or_else(|| antigravity_default_effort(catalog, profile.model.as_deref())),
         HarnessKind::Codex => explicit_effort.or_else(|| {
             Some(catalog.codex_default_effort_for_model(profile.model.as_deref(), preferred_effort))
         }),
@@ -671,14 +674,6 @@ pub fn effective_profile_with_effort(
         }),
     };
     profile
-}
-
-pub fn antigravity_default_effort(catalog: &HarnessCatalog, model: Option<&str>) -> Option<String> {
-    model.and_then(|model| {
-        catalog
-            .efforts_for_model(HarnessKind::Antigravity, model)
-            .and_then(|efforts| efforts.into_iter().next())
-    })
 }
 
 pub fn default_effort_for_role(role: HarnessRole) -> &'static str {
@@ -1965,7 +1960,7 @@ mod tests {
     }
 
     #[test]
-    fn effective_profile_uses_antigravity_static_default_and_model_effort() {
+    fn antigravity_profiles_defer_unspecified_settings_to_the_acp_session() {
         let empty_config = parse_forgra_config(
             r#"{
                 "harness_profiles": {
@@ -1981,8 +1976,8 @@ mod tests {
             effective_profile_for_role(&empty_config, &empty_catalog, HarnessRole::WorkflowPlan);
 
         assert_eq!(profile.harness, HarnessKind::Antigravity);
-        assert_eq!(profile.model.as_deref(), Some("Gemini 3.5 Flash"));
-        assert_eq!(profile.effort.as_deref(), Some("Medium"));
+        assert!(profile.model.is_none());
+        assert!(profile.effort.is_none());
 
         let configured = parse_forgra_config(
             r#"{
@@ -2016,7 +2011,7 @@ mod tests {
 
         assert_eq!(profile.harness, HarnessKind::Antigravity);
         assert_eq!(profile.model.as_deref(), Some("Gemini 3.5 Flash"));
-        assert_eq!(profile.effort.as_deref(), Some("High"));
+        assert!(profile.effort.is_none());
     }
 
     fn assert_effective_role(

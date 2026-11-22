@@ -1,0 +1,657 @@
+use super::*;
+use crate::harness_adapters::HarnessLiveAnswer;
+use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
+use tokio::sync::oneshot;
+
+type Wire = Connection<WriteHalf<DuplexStream>, ReadHalf<DuplexStream>>;
+fn wire(stream: DuplexStream) -> Wire {
+    let (read, input) = tokio::io::split(stream);
+    Connection {
+        input,
+        lines: BufReader::new(read).lines(),
+        process: None,
+        next_id: 0,
+        commands: Default::default(),
+    }
+}
+
+type ReplySender = oneshot::Sender<Value>;
+struct TestHost {
+    idle_timeout: Option<Duration>,
+    opened: bool,
+    events: Vec<TranscriptEvent>,
+    questions: mpsc::UnboundedSender<(Value, ReplySender)>,
+}
+impl Host for TestHost {
+    fn idle_timeout(&self) -> Option<Duration> {
+        self.idle_timeout
+    }
+    fn recover_idle(&mut self, prior: u32) -> Result<String> {
+        ensure!(prior == 0, "test idle stall");
+        Ok("continue".into())
+    }
+    fn session(&mut self, _: &Session) -> Result<()> {
+        self.opened = true;
+        Ok(())
+    }
+    fn event(&mut self, e: TranscriptEvent) -> Result<()> {
+        self.events.push(e);
+        Ok(())
+    }
+    fn question(&mut self, d: &AcpDialog) -> Result<PendingAnswer> {
+        let (send, recv) = oneshot::channel();
+        self.questions.send((d.id.clone(), send)).unwrap();
+        Ok(Box::pin(async { Ok(DialogAnswer::Reply(recv.await?)) }))
+    }
+}
+async fn boot(server: &mut Wire, method: &str) {
+    let init = server.read().await.unwrap();
+    assert_eq!(init["method"], "initialize");
+    server.send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}})).await.unwrap();
+    let new = server.read().await.unwrap();
+    assert_eq!(new["method"], method);
+    // A load can replay both output and provider events before it responds.
+    if method == "session/load" {
+        update(server,json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"prior history"}})).await;
+    }
+    server
+        .send(json!({"id":new["id"],"result":{"sessionId":"s"}}))
+        .await
+        .unwrap();
+}
+async fn update(server: &mut Wire, update: Value) {
+    server
+        .send(json!({"method":"session/update","params":{"sessionId":"s","update":update}}))
+        .await
+        .unwrap();
+}
+async fn permission(server: &mut Wire, id: u64) {
+    server.send(json!({"id":id,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"kind":"other","title":"Inspect"},"options":[{"name":"Allow once","optionId":"ok","kind":"allow_once"}]}})).await.unwrap();
+}
+
+#[tokio::test]
+async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
+    let (a, b) = tokio::io::duplex(16384);
+    let mut client = wire(a);
+    let mut server = wire(b);
+    let (_tmp, root) = crate::test_support::temp_utf8_dir();
+    let path = root.join("acp.json");
+    write_json(
+        &path,
+        &Session {
+            session_id: "s".into(),
+            cwd: root.clone(),
+            commands: Value::Null,
+            images: None,
+            config: Value::Null,
+        },
+    )
+    .unwrap();
+    let (steer, rx) = mpsc::unbounded_channel();
+    let (qtx, mut qrx) = mpsc::unbounded_channel();
+    let mut host = TestHost {
+        idle_timeout: None,
+        opened: false,
+        events: vec![],
+        questions: qtx,
+    };
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        cwd: &root,
+        environment: &env,
+        options: &opts,
+        read_only: true,
+        plan: false,
+        prompt: "start",
+        images: &[],
+        session_file: Some(&path),
+        resume: true,
+        cancellation: CancellationToken::new(),
+        steer: Some(rx),
+    };
+    let script = async {
+        boot(&mut server, "session/load").await;
+        let original = server.read().await.unwrap();
+        assert_eq!(original["method"], "session/prompt");
+        for (id, title) in [("1", "write"), ("2", "read")] {
+            update(&mut server,json!({"sessionUpdate":"tool_call","toolCallId":id,"title":title,"status":"pending"})).await;
+        }
+        update(&mut server, json!({"sessionUpdate":"tool_call_update","toolCallId":"1","kind":"edit","rawInput":{"path":"file"}})).await;
+        server.send(json!({"id":100, "method":"session/request_permission",
+            "params":{"sessionId":"s","toolCall":{"toolCallId":"1"},"options":[{"kind":"reject_once","optionId":"deny","name":"Deny"}]}})).await.unwrap();
+        let denied = server.read().await.unwrap();
+        assert_eq!(denied["id"], 100);
+        assert_eq!(denied["result"]["outcome"]["optionId"], "deny");
+        permission(&mut server, 101).await;
+        permission(&mut server, 102).await;
+        let (id, first) = qrx.recv().await.unwrap();
+        assert_eq!(id, 101);
+        steer.send("steer me".into()).unwrap();
+        update(&mut server,json!({"sessionUpdate":"tool_call_update","toolCallId":"1","status":"completed","content":[{"type":"diff","path":"result","oldText":"old","newText":"new"}]})).await;
+        first.send(json!({"choice":1})).unwrap();
+        assert_eq!(server.read().await.unwrap()["id"], 101);
+        let (id, second) = qrx.recv().await.unwrap();
+        assert_eq!(id, 102);
+        second.send(json!({"choice":2})).unwrap();
+        assert_eq!(server.read().await.unwrap()["id"], 102);
+        let steering = server.read().await.unwrap();
+        assert_eq!(steering["params"]["prompt"][0]["text"], "steer me");
+        server
+            .send(json!({"id":original["id"],"result":{"stopReason":"end_turn"}}))
+            .await
+            .unwrap();
+
+        update(
+            &mut server,
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}),
+        )
+        .await;
+        steer.send("last steer".into()).unwrap();
+        let late = server.read().await.unwrap();
+        server.send(json!({"id":steering["id"],"result":{"stopReason":"end_turn","usage":{"inputTokens":8,"outputTokens":3}}})).await.unwrap();
+        server
+            .send(json!({"id":late["id"],"error":{"code":-1,"message":"declined"}}))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    let result = result.unwrap();
+    assert!(host.opened);
+    assert_eq!(result.text, "done");
+    assert_eq!(result.usage.tool_calls, 2);
+    assert_eq!(result.usage.tokens_read, 8);
+    assert!(
+        host.events
+            .iter()
+            .any(|e| e.body().contains("Steering input was declined"))
+    );
+    assert!(host.events.iter().any(|e| e.body().contains("+new")));
+}
+
+#[tokio::test]
+async fn cancel_with_pending_permission_discards_its_reply() {
+    let (a, b) = tokio::io::duplex(8192);
+    let mut c = wire(a);
+    let mut s = wire(b);
+    let (_tmp, root) = crate::test_support::temp_utf8_dir();
+    let (q, mut questions) = mpsc::unbounded_channel();
+    let mut host = TestHost {
+        idle_timeout: None,
+        opened: false,
+        events: vec![],
+        questions: q,
+    };
+    let token = CancellationToken::new();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        cwd: &root,
+        environment: &env,
+        options: &opts,
+        read_only: false,
+        plan: false,
+        prompt: "start",
+        images: &[],
+        session_file: None,
+        resume: false,
+        cancellation: token.clone(),
+        steer: None,
+    };
+    let script = async {
+        boot(&mut s, "session/new").await;
+        let msg = s.read().await.unwrap();
+        permission(&mut s, 7).await;
+        let (_, answer) = questions.recv().await.unwrap();
+        token.cancel();
+        let cancel = s.read().await.unwrap();
+        assert_eq!(cancel["method"], "session/cancel");
+        assert_eq!(cancel["params"]["sessionId"], "s");
+        s.send(json!({"id":msg["id"],"result":{"stopReason":"cancelled"}}))
+            .await
+            .unwrap();
+        answer
+    };
+    let (result, late) = tokio::join!(
+        run_connected(&mut c, turn, &mut host, Duration::ZERO),
+        script
+    );
+    assert!(result.is_err());
+    assert!(late.send(json!(true)).is_err());
+}
+
+#[tokio::test]
+async fn failed_session_binding_or_missing_provider_session_never_sends_a_prompt() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    for resume in [false, true] {
+        let (a, b) = tokio::io::duplex(8192);
+        let mut client = wire(a);
+        let mut server = wire(b);
+        let path = if resume {
+            root.join("acp.json")
+        } else {
+            root.clone()
+        };
+        if resume {
+            write_json(
+                &path,
+                &Session {
+                    session_id: "missing".into(),
+                    cwd: root.clone(),
+                    config: Value::Null,
+                    commands: Value::Null,
+                    images: None,
+                },
+            )
+            .unwrap();
+        }
+        let (questions, _rx) = mpsc::unbounded_channel();
+        let mut host = TestHost {
+            idle_timeout: None,
+            opened: false,
+            events: vec![],
+            questions,
+        };
+        let turn = Turn {
+            cwd: &root,
+            environment: &env,
+            options: &opts,
+            read_only: true,
+            plan: false,
+            prompt: "saved prompt",
+            images: &[],
+            session_file: Some(&path),
+            resume,
+            cancellation: CancellationToken::new(),
+            steer: None,
+        };
+        let script = async {
+            if resume {
+                let init = server.read().await.unwrap();
+                server.send(json!({"id":init["id"], "result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}})).await.unwrap();
+                let load = server.read().await.unwrap();
+                assert_eq!(load["method"], "session/load");
+                server.send(json!({"id":load["id"],"error":{"code":-32001,"message":"Unknown session"}})).await.unwrap();
+            } else {
+                boot(&mut server, "session/new").await;
+            }
+        };
+        let (outcome, ()) = tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script
+        );
+        assert!(outcome.is_err() && !host.opened && host.events.is_empty());
+        if resume {
+            assert_eq!(read_json::<Session>(&path).unwrap().session_id, "missing");
+        }
+        drop(client);
+        assert!(server.lines.next_line().await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn form_preserves_ids_choice_values_types_and_optional_omissions() {
+    let d=AcpDialog::new(&json!({"id":4,"method":"elicitation/create","params":{"sessionId":"s","message":"Configure","requestedSchema":{"type":"object","properties":{"enabled":{"type":"boolean"},"mode":{"type":"string","oneOf":[{"const":"a","title":"Choice A"}]},"optional":{"type":"string"}},"required":["enabled","mode"]}}}),&HarnessOptions::default(),false,Utf8Path::new(".")).unwrap().unwrap();
+    let result = d
+        .interact(|q| async move {
+            let selection = q
+                .options
+                .iter()
+                .position(|o| o.label == "Skip")
+                .unwrap_or(0);
+            Ok(HarnessLiveAnswer {
+                selected_index: selection,
+                notes: None,
+                answer: Value::Null,
+            })
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(result,DialogAnswer::Reply(v) if v==json!({"action":"accept","content":{"enabled":true,"mode":"a"}}))
+    );
+}
+
+#[tokio::test]
+async fn acp_idle_recovers_once_after_user_answer_then_reports_stall() {
+    let (a, b) = tokio::io::duplex(8192);
+    let (mut client, mut server) = (wire(a), wire(b));
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let idle = Duration::from_millis(80);
+    let mut host = TestHost {
+        idle_timeout: Some(idle),
+        opened: false,
+        events: vec![],
+        questions: tx,
+    };
+    let turn = Turn {
+        cwd: &root,
+        environment: &ProjectCommandEnvironment::default(),
+        options: &HarnessOptions::default(),
+        read_only: false,
+        plan: false,
+        prompt: "start",
+        images: &[],
+        session_file: None,
+        resume: false,
+        cancellation: CancellationToken::new(),
+        steer: None,
+    };
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let _ = server.read().await.unwrap();
+        permission(&mut server, 82).await;
+        let (_, answer) = rx.recv().await.unwrap();
+        assert!(tokio::time::timeout(idle * 2, server.read()).await.is_err());
+        answer.send(json!({"choice":1})).unwrap();
+        assert_eq!(server.read().await.unwrap()["id"], 82);
+        assert_eq!(
+            server.read().await.unwrap()["params"]["prompt"][0]["text"],
+            "continue"
+        );
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.err().unwrap().to_string(), "test idle stall");
+}
+
+#[tokio::test]
+async fn idle_recovery_rpc_error_fails_turn_instead_of_declined_steer() {
+    let (a, b) = tokio::io::duplex(8192);
+    let (mut client, mut server) = (wire(a), wire(b));
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut host = TestHost {
+        idle_timeout: Some(Duration::from_millis(40)),
+        opened: false,
+        events: vec![],
+        questions: tx,
+    };
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        cwd: &root,
+        environment: &env,
+        options: &opts,
+        read_only: false,
+        plan: false,
+        prompt: "start",
+        images: &[],
+        session_file: None,
+        resume: false,
+        cancellation: CancellationToken::new(),
+        steer: None,
+    };
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let _primary = server.read().await.unwrap();
+        let recovery = server.read().await.unwrap();
+        assert_eq!(recovery["params"]["prompt"][0]["text"], "continue");
+        server
+            .send(json!({"id":recovery["id"],"error":{"code":-32000,"message":"auth expired"}}))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    let error = result.err().unwrap().to_string();
+    assert!(error.contains("authentication required"), "{error}");
+    assert!(
+        !host
+            .events
+            .iter()
+            .any(|e| e.body().contains("Steering input was declined"))
+    );
+}
+
+#[tokio::test]
+async fn open_supports_grouped_config_options_and_custom_non_plan_mode() {
+    let (a, b) = tokio::io::duplex(8192);
+    let (mut client, mut server) = (wire(a), wire(b));
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut host = TestHost {
+        idle_timeout: None,
+        opened: false,
+        events: vec![],
+        questions: tx,
+    };
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions {
+        model: Some("Gemini Pro".into()),
+        ..Default::default()
+    };
+    let turn = Turn {
+        cwd: &root,
+        environment: &env,
+        options: &opts,
+        read_only: false,
+        plan: false,
+        prompt: "hello",
+        images: &[],
+        session_file: None,
+        resume: false,
+        cancellation: CancellationToken::new(),
+        steer: None,
+    };
+    let config_options = json!([
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "gemini-flash",
+            "options": [
+                {"group": "gemini", "name": "Gemini", "options": [
+                    {"value": "gemini-flash", "name": "Gemini Flash"},
+                    {"value": "gemini-pro", "name": "Gemini Pro"}
+                ]}
+            ]
+        },
+        {
+            "id": "mode",
+            "category": "mode",
+            "currentValue": "plan",
+            "options": [
+                {"value": "code", "name": "Code"},
+                {"value": "plan", "name": "Plan"}
+            ]
+        }
+    ]);
+    let session = Session {
+        session_id: "s".into(),
+        cwd: root.clone(),
+        config: config_options.clone(),
+        commands: json!([{"name": "/compact", "description": "Compact context"}]),
+        images: Some(true),
+    };
+    assert_eq!(
+        session.select_option_entries("model").unwrap(),
+        vec![
+            ("Gemini Flash".into(), "gemini-flash".into()),
+            ("Gemini Pro".into(), "gemini-pro".into()),
+        ]
+    );
+    assert_eq!(
+        session.available_commands(),
+        vec![("compact".into(), "Compact context".into())]
+    );
+    let script = async {
+        let init = server.read().await.unwrap();
+        server
+            .send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{}}}))
+            .await
+            .unwrap();
+        let new = server.read().await.unwrap();
+        server
+            .send(json!({"id":new["id"],"result":{"sessionId":"s","configOptions":config_options}}))
+            .await
+            .unwrap();
+        let set_model = server.read().await.unwrap();
+        assert_eq!(set_model["method"], "session/set_config_option");
+        assert_eq!(set_model["params"]["value"], "gemini-pro");
+        server
+            .send(json!({"id":set_model["id"],"result":{"configOptions":config_options}}))
+            .await
+            .unwrap();
+        let mode = server.read().await.unwrap();
+        assert_eq!(mode["method"], "session/set_config_option");
+        assert_eq!(mode["params"]["value"], "code");
+        server
+            .send(json!({"id":mode["id"], "result":{}}))
+            .await
+            .unwrap();
+        let prompt = server.read().await.unwrap();
+        assert_eq!(prompt["method"], "session/prompt");
+        for text in ["API_", "KEY=secretvalue"] {
+            update(&mut server, json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}})).await;
+        }
+        server
+            .send(json!({"id":prompt["id"],"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":2}}}))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    let outcome = result.unwrap();
+    assert_eq!(outcome.text, "API_KEY=secretvalue");
+    assert_eq!(
+        host.events
+            .iter()
+            .map(|event| event.body())
+            .collect::<String>(),
+        "API_KEY=[REDACTED]"
+    );
+    assert_eq!(outcome.usage.tokens_read, 5);
+    assert_eq!(outcome.usage.tokens_written, 2);
+}
+
+#[tokio::test]
+async fn form_review_validation_failure_returns_to_edit_instead_of_aborting() {
+    let dialog = AcpDialog::new(
+        &json!({
+            "id": 9,
+            "method": "elicitation/create",
+            "params": {
+                "sessionId": "s",
+                "message": "Pick at least one",
+                "requestedSchema": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "properties": {
+                        "note": {"type": "string"}
+                    }
+                }
+            }
+        }),
+        &HarnessOptions::default(),
+        false,
+        Utf8Path::new("."),
+    )
+    .unwrap()
+    .unwrap();
+    let step = std::sync::atomic::AtomicUsize::new(0);
+    let result = dialog
+        .interact(|q| {
+            let n = step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                match n {
+                    // First pass: skip optional field, then try to submit empty object (fails minProperties).
+                    0 => Ok(HarnessLiveAnswer {
+                        selected_index: q.options.iter().position(|o| o.label == "Skip").unwrap(),
+                        notes: None,
+                        answer: Value::Null,
+                    }),
+                    1 => Ok(HarnessLiveAnswer {
+                        selected_index: 0,
+                        notes: None,
+                        answer: Value::Null,
+                    }),
+                    // Second pass: prompt mentions validation failure; provide value and submit.
+                    2 => {
+                        assert!(
+                            q.question.contains("Form validation failed"),
+                            "{}",
+                            q.question
+                        );
+                        Ok(HarnessLiveAnswer {
+                            selected_index: 0,
+                            notes: Some("provided".into()),
+                            answer: Value::Null,
+                        })
+                    }
+                    _ => Ok(HarnessLiveAnswer {
+                        selected_index: 0,
+                        notes: None,
+                        answer: Value::Null,
+                    }),
+                }
+            }
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        result,
+        DialogAnswer::Reply(v) if v == json!({"action":"accept","content":{"note":"provided"}})
+    ));
+}
+
+#[test]
+fn permission_decision_supports_absolute_path_and_normalized_locations() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let file = root.join("src/lib.rs");
+    let opts = HarnessOptions {
+        approval_policy: Some(crate::harness_adapters::ApprovalPolicy::Auto),
+        ..Default::default()
+    };
+    let dialog = AcpDialog::new(
+        &json!({
+            "id": 1,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s",
+                "toolCall": {
+                    "kind": "edit",
+                    "rawInput": {"AbsolutePath": file.as_str()},
+                    "locations": [{"path": "src/lib.rs"}]
+                },
+                "options": [{"optionId": "ok", "kind": "allow_once", "name": "Allow once"}]
+            }
+        }),
+        &opts,
+        false,
+        &root,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        dialog.automatic,
+        Some(json!({"outcome":{"outcome":"selected","optionId":"ok"}}))
+    );
+}

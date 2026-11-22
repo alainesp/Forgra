@@ -21,6 +21,8 @@ pub(crate) struct QueuedUserQuestion {
     pub(crate) presentation: UserQuestionPresentation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) question_kind: Option<HarnessQuestionKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resolver_invocation: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) options: Vec<UserQuestionOption>,
     pub(crate) output_schema: Value,
@@ -249,6 +251,19 @@ mod tests {
             description: description.to_owned(),
             recommended,
         }
+    }
+
+    #[test]
+    fn reads_legacy_workspace_trust_question() {
+        let queued: QueuedUserQuestion = serde_json::from_value(json!({
+            "task_id":Uuid::nil(), "step_id":"plan", "question":"Trust workspace?",
+            "presentation":{"kind":"question"}, "question_kind":"antigravity_workspace_trust", "output_schema":{}
+        })).unwrap();
+        assert_eq!(
+            queued.question_kind,
+            Some(HarnessQuestionKind::AntigravityWorkspaceTrust)
+        );
+        assert!(!queued.question_kind.unwrap().is_acp());
     }
 
     #[test]

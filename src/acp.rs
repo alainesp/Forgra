@@ -1,0 +1,808 @@
+//! Bidirectional ACP v1 connection owned by one Forgra turn.
+mod dialog;
+pub(crate) use dialog::{
+    AcpDialog, DialogAnswer, dialog_selection, encode_dialog_selection, validate_form_answer,
+};
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::process::Stdio;
+use std::time::Duration;
+
+use crate::artifacts::{StepUsageMetrics, TranscriptEvent, read_json, write_json};
+use crate::bounded_process::{AsyncProcessTree, ProcessTermination, configure_async_process_group};
+use crate::harness_adapters::{HarnessOptions, HarnessUserQuestion};
+use crate::project_environment::ProjectCommandEnvironment;
+use crate::workflows::types::HarnessImageAttachment;
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use camino::{Utf8Path, Utf8PathBuf};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Session {
+    pub session_id: String,
+    pub cwd: Utf8PathBuf,
+    #[serde(default)]
+    pub config: Value,
+    #[serde(default)]
+    pub commands: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<bool>,
+}
+
+const REQUEST_TOKEN_PREFIX: &str = "Request ";
+
+pub(crate) fn tag_question_request(question: &mut String) -> String {
+    let token = uuid::Uuid::new_v4().to_string();
+    question.push('\n');
+    question.push_str(REQUEST_TOKEN_PREFIX);
+    question.push_str(&token);
+    token
+}
+
+pub(crate) fn question_request_token(question: &str) -> Option<&str> {
+    question
+        .lines()
+        .last()
+        .and_then(|line| line.strip_prefix(REQUEST_TOKEN_PREFIX))
+        .filter(|token| !token.is_empty())
+}
+
+pub(crate) fn strip_question_request_token(question: &str) -> &str {
+    let trimmed = question.trim_end();
+    if let Some((head, tail)) = trimmed.rsplit_once('\n')
+        && tail
+            .strip_prefix(REQUEST_TOKEN_PREFIX)
+            .is_some_and(|token| !token.is_empty())
+    {
+        head
+    } else {
+        trimmed
+    }
+}
+
+fn find_config_option<'a>(config_options: &'a Value, category: &str) -> Option<&'a Value> {
+    config_options
+        .as_array()?
+        .iter()
+        .find(|o| o["category"] == category || o["id"] == category)
+}
+
+fn select_options(option: &Value) -> Vec<&Value> {
+    let mut choices = Vec::new();
+    for item in option["options"].as_array().into_iter().flatten() {
+        if let Some(group_options) = item["options"].as_array() {
+            choices.extend(group_options.iter());
+        } else {
+            choices.push(item);
+        }
+    }
+    choices
+}
+
+impl Session {
+    pub(crate) fn config_option(&self, category: &str) -> Option<&Value> {
+        find_config_option(&self.config, category)
+    }
+
+    pub(crate) fn select_option_entries(&self, category: &str) -> Option<Vec<(String, String)>> {
+        let option = self.config_option(category)?;
+        let entries = select_options(option)
+            .into_iter()
+            .filter_map(|choice| {
+                Some((
+                    choice["name"].as_str()?.to_owned(),
+                    choice["value"].as_str()?.to_owned(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        (!entries.is_empty()).then_some(entries)
+    }
+
+    pub(crate) fn available_commands(&self) -> Vec<(String, String)> {
+        self.commands
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|command| {
+                let name = command["name"].as_str()?.trim().trim_start_matches('/');
+                (!name.is_empty()).then(|| {
+                    (
+                        name.to_owned(),
+                        command["description"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    )
+                })
+            })
+            .collect()
+    }
+}
+
+pub(crate) trait Host {
+    fn idle_timeout(&self) -> Option<Duration> {
+        None
+    }
+    fn recover_idle(&mut self, _recoveries: u32) -> Result<String> {
+        bail!("ACP idle recovery unavailable")
+    }
+    fn session(&mut self, session: &Session) -> Result<()>;
+    fn event(&mut self, event: TranscriptEvent) -> Result<()>;
+    fn question(&mut self, request: &AcpDialog) -> Result<PendingAnswer>;
+}
+
+pub(crate) type PendingAnswer = Pin<Box<dyn Future<Output = Result<DialogAnswer>> + Send>>;
+pub(crate) struct Turn<'a> {
+    pub cwd: &'a Utf8Path,
+    pub environment: &'a ProjectCommandEnvironment,
+    pub options: &'a HarnessOptions,
+    pub read_only: bool,
+    pub plan: bool,
+    pub prompt: &'a str,
+    pub images: &'a [HarnessImageAttachment],
+    pub resume: bool,
+    pub session_file: Option<&'a Utf8Path>,
+    pub cancellation: CancellationToken,
+    pub steer: Option<mpsc::UnboundedReceiver<String>>,
+}
+
+#[derive(Default)]
+pub(crate) struct Outcome {
+    pub text: String,
+    pub usage: StepUsageMetrics,
+    pub question: Option<HarnessUserQuestion>,
+}
+
+struct OwnedProcess {
+    child: Child,
+    tree: AsyncProcessTree,
+}
+
+struct Connection<W = ChildStdin, R = ChildStdout> {
+    process: Option<OwnedProcess>,
+    input: W,
+    lines: Lines<BufReader<R>>,
+    next_id: u64,
+    commands: BTreeMap<String, Value>,
+}
+
+impl Drop for OwnedProcess {
+    fn drop(&mut self) {
+        let _ = self.tree.terminate(&mut self.child, "Antigravity ACP");
+    }
+}
+
+pub(crate) fn command_args(read_only: bool, options: &HarnessOptions) -> Vec<&'static str> {
+    let mut args = vec!["acp"];
+    if read_only {
+        args.push("--sandbox");
+    } else if options.full_access_requested() {
+        args.push("--dangerously-skip-permissions");
+    }
+    args
+}
+
+impl Connection {
+    fn spawn(turn: &Turn<'_>) -> Result<Self> {
+        let mut command = Command::new(crate::commands::resolve_command("agy")?);
+        command.args(command_args(turn.read_only, turn.options));
+        turn.environment.apply_to_tokio_command(&mut command);
+        command
+            .current_dir(turn.cwd)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        configure_async_process_group(&mut command, ProcessTermination::ProcessTree);
+        let mut child = command.spawn().context("starting agy acp")?;
+        let tree =
+            AsyncProcessTree::attach(&child, "Antigravity ACP", ProcessTermination::ProcessTree);
+        let input = child.stdin.take().context("opening ACP stdin")?;
+        let lines = BufReader::new(child.stdout.take().context("opening ACP stdout")?).lines();
+        Ok(Self {
+            process: Some(OwnedProcess { child, tree }),
+            input,
+            lines,
+            next_id: 0,
+            commands: BTreeMap::new(),
+        })
+    }
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connection<W, R> {
+    async fn send(&mut self, mut msg: Value) -> Result<()> {
+        msg["jsonrpc"] = json!("2.0");
+        let mut bytes = serde_json::to_vec(&msg)?;
+        bytes.push(b'\n');
+        tokio::time::timeout(Duration::from_secs(5), async {
+            self.input.write_all(&bytes).await?;
+            self.input.flush().await
+        })
+        .await
+        .context("agy acp stopped reading requests")??;
+        Ok(())
+    }
+    async fn start(&mut self, method: &str, params: Value) -> Result<u64> {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(json!({ "id":id, "method":method, "params":params }))
+            .await?;
+        Ok(id)
+    }
+    async fn read(&mut self) -> Result<Value> {
+        let line = self
+            .lines
+            .next_line()
+            .await?
+            .context("agy acp closed its connection")?;
+        serde_json::from_str(&line).context("invalid ACP message")
+    }
+    async fn unsupported(&mut self, id: &Value) -> Result<()> {
+        self.send(json!({"id":id,"error":{"code":-32601,"message":"Unsupported ACP request"}}))
+            .await
+    }
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let id = self.start(method, params).await?;
+            loop {
+                let msg = self.read().await?;
+                if msg.get("method").is_none() && msg["id"] == id {
+                    return response(&msg, method);
+                }
+                if msg.get("method").is_some() && msg.get("id").is_some() {
+                    self.unsupported(&msg["id"]).await?;
+                } else if msg["method"] == "session/update"
+                    && msg.pointer("/params/update/sessionUpdate")
+                        == Some(&json!("available_commands_update"))
+                    && let Some(s) = msg.pointer("/params/sessionId").and_then(Value::as_str)
+                {
+                    self.commands.insert(
+                        s.to_owned(),
+                        msg["params"]["update"]["availableCommands"].clone(),
+                    );
+                }
+                // session/load can replay the entire previous conversation here.
+            }
+        })
+        .await
+        .with_context(|| format!("agy acp timed out during {method}"))?
+    }
+
+    async fn open(&mut self, turn: &Turn<'_>, host: &mut impl Host) -> Result<(Session, bool)> {
+        let init = self
+            .call(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientInfo": {"name": "Forgra", "version": env!("CARGO_PKG_VERSION")},
+                    "clientCapabilities": {"elicitation": {"form": {}}}
+                }),
+            )
+            .await?;
+        ensure!(init["protocolVersion"] == 1, "agy must support ACP v1");
+        let caps = &init["agentCapabilities"];
+        let mut params = json!({"cwd":turn.cwd,"mcpServers":[]});
+        let prior = turn
+            .session_file
+            .filter(|_| turn.resume)
+            .map(read_json::<Session>)
+            .transpose()?;
+        let (id, mut config) = if let Some(prior) = prior {
+            ensure!(
+                prior.cwd == turn.cwd,
+                "ACP session belongs to {}; retry explicitly in the restored workspace",
+                prior.cwd
+            );
+            params["sessionId"] = json!(prior.session_id);
+            let method = if caps
+                .pointer("/sessionCapabilities/resume")
+                .is_some_and(Value::is_object)
+            {
+                "session/resume"
+            } else if caps["loadSession"] == true {
+                "session/load"
+            } else {
+                bail!("agy cannot reopen the saved ACP session")
+            };
+            let config = self.call(method, params).await.with_context(|| {
+                format!(
+                    "reopening ACP session {}. Use /fresh in chat or task retry-step in a workflow to continue from saved work",
+                    prior.session_id
+                )
+            })?;
+            ensure!(
+                config["sessionId"]
+                    .as_str()
+                    .is_none_or(|id| id == prior.session_id),
+                "agy reopened a different session"
+            );
+            (prior.session_id, config)
+        } else {
+            let config = self.call("session/new", params).await?;
+            let id = config["sessionId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("agy omitted its session ID")?
+                .to_owned();
+            (id, config)
+        };
+        let images = caps.pointer("/promptCapabilities/image") == Some(&Value::Bool(true));
+        let mut session = Session {
+            session_id: id,
+            cwd: turn.cwd.to_owned(),
+            images: Some(images),
+            commands: Value::Null,
+            config: config["configOptions"].clone(),
+        };
+        session.commands = self
+            .commands
+            .remove(&session.session_id)
+            .unwrap_or_default();
+        save_session(turn, host, &session)?;
+        let mut config_changed = false;
+        for (category, value) in [
+            ("model", turn.options.model.as_deref()),
+            ("thought_level", turn.options.effort.as_deref()),
+            ("mode", Some(if turn.plan { "plan" } else { "default" })),
+        ] {
+            let Some(value) = value else { continue };
+            if let Some(option) = find_config_option(&config["configOptions"], category) {
+                let choices = select_options(option);
+                let chosen = choices.iter().copied().find(|choice| {
+                    ["value", "name"].iter().any(|key| {
+                        choice[key]
+                            .as_str()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(value))
+                    })
+                });
+                let chosen = chosen.or_else(|| {
+                    if category != "mode" || turn.plan {
+                        return None;
+                    }
+                    let normal = |choice: &&Value| {
+                        !["name", "value"].iter().any(|key| {
+                            choice[key]
+                                .as_str()
+                                .is_some_and(|s| s.eq_ignore_ascii_case("plan"))
+                        })
+                    };
+                    choices
+                        .iter()
+                        .copied()
+                        .filter(normal)
+                        .find(|choice| choice["value"] == option["currentValue"])
+                        .or_else(|| choices.iter().copied().find(normal))
+                });
+                let Some(chosen) = chosen else {
+                    bail!(
+                        "ACP {category} selection '{value}' is unavailable. Offered choices: {}",
+                        option["options"]
+                    );
+                };
+                if chosen["value"] != option["currentValue"] {
+                    let selection = json!({"sessionId": session.session_id, "configId": option["id"], "value": chosen["value"]});
+                    let updated = self.call("session/set_config_option", selection).await?;
+                    if updated["configOptions"].is_array() {
+                        config["configOptions"] = updated["configOptions"].clone();
+                        config_changed = true;
+                    }
+                }
+            } else if category == "mode"
+                && let Some(modes) = config
+                    .pointer("/modes/availableModes")
+                    .and_then(Value::as_array)
+            {
+                let current = config
+                    .pointer("/modes/currentModeId")
+                    .and_then(Value::as_str);
+                let ids = || modes.iter().filter_map(|mode| mode["id"].as_str());
+                let value = ids()
+                    .find(|id| id.eq_ignore_ascii_case(value))
+                    .or_else(|| {
+                        (!turn.plan)
+                            .then(|| {
+                                current
+                                    .filter(|id| !id.eq_ignore_ascii_case("plan"))
+                                    .or_else(|| ids().find(|id| !id.eq_ignore_ascii_case("plan")))
+                            })
+                            .flatten()
+                    })
+                    .with_context(|| format!("ACP session does not offer mode '{value}'"))?;
+                if current != Some(value) {
+                    self.call(
+                        "session/set_mode",
+                        json!({"sessionId":session.session_id,"modeId":value}),
+                    )
+                    .await?;
+                }
+            } else if category != "mode" || turn.plan {
+                bail!("ACP session does not offer {category} '{value}'");
+            }
+        }
+        if config_changed {
+            session.config = config["configOptions"].clone();
+            save_session(turn, host, &session)?;
+        }
+        Ok((session, images))
+    }
+}
+
+fn response(msg: &Value, method: &str) -> Result<Value> {
+    if let Some(error) = msg.get("error") {
+        if error["code"] == -32000 {
+            bail!("Antigravity authentication required. Sign in using agy acp --login");
+        }
+        bail!(
+            "agy {method}: {}",
+            crate::log_redaction::redact_secrets(&error.to_string())
+        );
+    }
+    msg.get("result")
+        .cloned()
+        .context("ACP response omitted result")
+}
+fn save_session(turn: &Turn<'_>, host: &mut impl Host, session: &Session) -> Result<()> {
+    if let Some(path) = turn.session_file {
+        write_json(path, session)?;
+    }
+    host.session(session)
+}
+pub(crate) async fn run(
+    turn: Turn<'_>,
+    host: &mut impl Host,
+    timeout: Duration,
+) -> Result<Outcome> {
+    let mut client = Connection::spawn(&turn)?;
+    let result = run_connected(&mut client, turn, host, timeout).await;
+    let _ = client.input.shutdown().await;
+    if let Some(process) = client.process.as_mut()
+        && matches!(
+            tokio::time::timeout(Duration::from_secs(2), process.child.wait()).await,
+            Ok(Ok(_))
+        )
+    {
+        process.tree.root_exited()?;
+    }
+    result
+}
+
+fn flush_agent_text(host: &mut impl Host, pending: &mut String) -> Result<()> {
+    if !pending.is_empty() {
+        host.event(TranscriptEvent::agent(
+            crate::log_redaction::redact_secrets(pending),
+        ))?;
+        pending.clear();
+    }
+    Ok(())
+}
+
+pub(super) fn emit_agent_chunk(
+    host: &mut impl Host,
+    pending: &mut String,
+    text: &str,
+) -> Result<()> {
+    if let Some(end) = text.rfind('\n') {
+        pending.push_str(&text[..=end]);
+        flush_agent_text(host, pending)?;
+        pending.push_str(&text[end + 1..]);
+    } else {
+        pending.push_str(text);
+    }
+    Ok(())
+}
+
+async fn run_connected<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin>(
+    client: &mut Connection<W, R>,
+    turn: Turn<'_>,
+    host: &mut impl Host,
+    timeout: Duration,
+) -> Result<Outcome> {
+    let mut pending_text = String::new();
+    let prompt = run_prompt(client, turn, &mut pending_text, host);
+    let result = if timeout.is_zero() {
+        prompt.await
+    } else {
+        tokio::time::timeout(timeout, prompt)
+            .await
+            .context("Antigravity ACP step timed out")
+            .and_then(|r| r)
+    };
+    flush_agent_text(host, &mut pending_text)?;
+    result
+}
+
+async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin>(
+    client: &mut Connection<W, R>,
+    mut turn: Turn<'_>,
+    pending_text: &mut String,
+    host: &mut impl Host,
+) -> Result<Outcome> {
+    let token = turn.cancellation.clone();
+    let (mut session, image_cap) = tokio::select! {
+        biased;
+        _ = token.cancelled() => bail!("aborted by user"),
+        opened = client.open(&turn, host) => opened?,
+    };
+    ensure!(
+        image_cap || turn.images.is_empty(),
+        "ACP session does not accept images"
+    );
+    let mut prompt = vec![json!({"type":"text","text":turn.prompt})];
+    for image in turn.images {
+        let bytes = std::fs::read(&image.path)
+            .with_context(|| format!("reading image attachment {}", image.path))?;
+        prompt
+            .push(json!({"type":"image","mimeType":image.mime_type,"data":STANDARD.encode(bytes)}));
+    }
+    let id = client
+        .start(
+            "session/prompt",
+            json!({"sessionId":session.session_id,"prompt":prompt}),
+        )
+        .await?;
+    let mut result = Outcome::default();
+    let mut dialogs = VecDeque::<AcpDialog>::new();
+    let mut pending: Option<(AcpDialog, PendingAnswer)> = None;
+    let mut calls = BTreeMap::<String, Value>::new();
+    let mut assistant_message = None::<String>;
+    let mut after_tool = false;
+    let mut outstanding_prompts = BTreeMap::from([(id, PromptKind::Primary)]);
+    let mut idle_recoveries = 0;
+    let idle_timeout = host.idle_timeout();
+    loop {
+        if outstanding_prompts.is_empty() && pending.is_none() && dialogs.is_empty() {
+            result.usage.tool_calls = calls.len() as u64;
+            return Ok(result);
+        }
+        if pending.is_none()
+            && let Some(dialog) = dialogs.pop_front()
+        {
+            let answer = host.question(&dialog)?;
+            pending = Some((dialog, answer));
+        }
+        let event = tokio::select! {
+            biased;
+            _=token.cancelled()=>TurnEvent::Cancel,
+            answer=async{pending.as_mut().expect("pending dialog").1.as_mut().await},if pending.is_some()=>TurnEvent::Answer(answer?),
+            input = async { turn.steer.as_mut().expect("steer channel").recv().await },
+                if turn.steer.is_some() && pending.is_none() && dialogs.is_empty() => TurnEvent::Steer(input),
+            msg=client.read()=>TurnEvent::Message(msg?),
+            _=tokio::time::sleep(idle_timeout.unwrap_or_default()), if idle_timeout.is_some() && pending.is_none() => TurnEvent::Idle,
+        };
+        match event {
+            TurnEvent::Idle => {
+                let continuation = host.recover_idle(idle_recoveries)?;
+                idle_recoveries += 1;
+                let params = json!({"sessionId":session.session_id, "prompt":[{"type":"text","text":continuation}]});
+                outstanding_prompts.insert(
+                    client.start("session/prompt", params).await?,
+                    PromptKind::Recovery,
+                );
+            }
+            TurnEvent::Cancel => {
+                let _=tokio::time::timeout(Duration::from_secs(1),client.send(json!({"method":"session/cancel","params":{"sessionId":session.session_id}}))).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    while !outstanding_prompts.is_empty()
+                        && let Ok(message) = client.read().await
+                    {
+                        if message.get("method").is_none()
+                            && let Some(reply_id) = message["id"].as_u64()
+                        {
+                            outstanding_prompts.remove(&reply_id);
+                        }
+                    }
+                })
+                .await;
+                bail!("aborted by user")
+            }
+            TurnEvent::Answer(answer) => {
+                let (dialog, _) = pending.take().expect("active dialog");
+                match answer {
+                    DialogAnswer::Reply(value) => {
+                        client.send(json!({"id":dialog.id,"result":value})).await?;
+                    }
+                    DialogAnswer::Pause(question) => {
+                        result.question = Some(question);
+                        return Ok(result);
+                    }
+                }
+            }
+            TurnEvent::Steer(input) => {
+                if let Some(input) = input {
+                    host.event(TranscriptEvent::tool_output(
+                        Some("acp/steer".into()),
+                        Some("Steer".into()),
+                        crate::log_redaction::redact_secrets(&input),
+                    ))?;
+                    let params = json!({"sessionId":session.session_id, "prompt":[{"type":"text","text":input}]});
+                    let steer_id = client.start("session/prompt", params).await?;
+                    outstanding_prompts.insert(steer_id, PromptKind::Steer);
+                } else {
+                    turn.steer = None
+                }
+            }
+            TurnEvent::Message(mut msg) => {
+                let Some(method) = msg["method"].as_str() else {
+                    if let Some(reply_id) = msg["id"].as_u64()
+                        && let Some(kind) = outstanding_prompts.remove(&reply_id)
+                    {
+                        let done = match response(&msg, "session/prompt") {
+                            Err(error) if kind == PromptKind::Steer => {
+                                host.event(TranscriptEvent::tool_output(
+                                    Some("acp/steer".into()),
+                                    Some("Steer".into()),
+                                    format!("Steering input was declined: {error}"),
+                                ))?;
+                                continue;
+                            }
+                            reply => reply?,
+                        };
+                        ensure!(
+                            done["stopReason"] == "end_turn",
+                            "ACP prompt stopped: {}",
+                            done["stopReason"]
+                        );
+                        if let Some(u) = done.get("usage").filter(|v| v.is_object()) {
+                            result.usage.saturating_add_assign(StepUsageMetrics {
+                                tokens_read: u["inputTokens"].as_u64().unwrap_or(0),
+                                tokens_written: u["outputTokens"].as_u64().unwrap_or(0),
+                                tokens_cached: u["cachedReadTokens"].as_u64().unwrap_or(0),
+                                tokens_cache_written: u["cachedWriteTokens"].as_u64().unwrap_or(0),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    continue;
+                };
+                let params = &msg["params"];
+                if params["sessionId"] != session.session_id {
+                    if msg.get("id").is_some() {
+                        client.unsupported(&msg["id"]).await?;
+                    }
+                    continue;
+                }
+                if msg.get("id").is_some() {
+                    if method == "session/request_permission"
+                        && let Some(known) = params["toolCall"]["toolCallId"]
+                            .as_str()
+                            .and_then(|id| calls.get(id))
+                    {
+                        let mut action = known.clone();
+                        merge_tool_update(&mut action, &params["toolCall"]);
+                        msg["params"]["toolCall"] = action;
+                    }
+                    if let Some(dialog) =
+                        AcpDialog::new(&msg, turn.options, turn.read_only, turn.cwd)?
+                    {
+                        if let Some(value) = dialog.automatic.clone() {
+                            client.send(json!({"id":dialog.id,"result":value})).await?;
+                        } else {
+                            dialogs.push_back(dialog);
+                        }
+                    } else {
+                        client.unsupported(&msg["id"]).await?;
+                    }
+                } else if method == "session/update" {
+                    let u = &params["update"];
+                    match u["sessionUpdate"].as_str() {
+                        Some("agent_message_chunk") => {
+                            if let Some(s) = u
+                                .pointer("/content/text")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                let message_id = u["messageId"].as_str();
+                                if after_tool
+                                    || message_id
+                                        .is_some_and(|id| assistant_message.as_deref() != Some(id))
+                                {
+                                    flush_agent_text(host, pending_text)?;
+                                    result.text.clear();
+                                }
+                                after_tool = false;
+                                if let Some(id) = message_id {
+                                    assistant_message = Some(id.to_owned());
+                                }
+                                result.text.push_str(s);
+                                emit_agent_chunk(host, pending_text, s)?;
+                            }
+                        }
+                        Some("tool_call" | "tool_call_update") => {
+                            if u["sessionUpdate"] == "tool_call" {
+                                flush_agent_text(host, pending_text)?;
+                                after_tool = true;
+                            }
+                            if let Some(event) = tool_event(&mut calls, u) {
+                                host.event(event)?;
+                            }
+                        }
+                        Some("available_commands_update") => {
+                            session.commands = u["availableCommands"].clone();
+                            save_session(&turn, host, &session)?;
+                        }
+                        Some("config_option_update") => {
+                            session.config = u["configOptions"].clone();
+                            save_session(&turn, host, &session)?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptKind {
+    Primary,
+    Steer,
+    Recovery,
+}
+
+enum TurnEvent {
+    Idle,
+    Cancel,
+    Answer(DialogAnswer),
+    Steer(Option<String>),
+    Message(Value),
+}
+
+fn merge_tool_update(state: &mut Value, update: &Value) {
+    for (k, v) in update.as_object().into_iter().flatten() {
+        if k == "sessionUpdate"
+            || v.is_null()
+            || (k == "content" && v.as_array().is_some_and(Vec::is_empty))
+        {
+            continue;
+        }
+        state[k] = v.clone();
+    }
+}
+
+fn tool_event(calls: &mut BTreeMap<String, Value>, update: &Value) -> Option<TranscriptEvent> {
+    let id = update["toolCallId"].as_str()?;
+    let state = calls.entry(id.to_owned()).or_insert_with(|| json!({}));
+    merge_tool_update(state, update);
+    let mut body = String::new();
+    for content in state["content"].as_array().into_iter().flatten() {
+        if content["type"] == "diff" {
+            use std::fmt::Write;
+            let _ = writeln!(
+                body,
+                "--- {}\n+++ {}",
+                content["path"].as_str().unwrap_or(""),
+                content["path"].as_str().unwrap_or("")
+            );
+            for (prefix, field) in [('-', "oldText"), ('+', "newText")] {
+                for line in content[field].as_str().unwrap_or("").lines() {
+                    let _ = writeln!(body, "{prefix}{line}");
+                }
+            }
+        } else if let Some(text) = content.pointer("/content/text").and_then(Value::as_str) {
+            body.push_str(text);
+        }
+    }
+    if body.is_empty() && !state["rawOutput"].is_null() {
+        body = state["rawOutput"].to_string();
+    }
+    Some(TranscriptEvent::ToolOutput {
+        method: Some("acp/tool".into()),
+        name: state["title"]
+            .as_str()
+            .map(crate::log_redaction::redact_secrets),
+        body: crate::log_redaction::redact_secrets(&body),
+        item_id: Some(id.to_owned()),
+        command: None,
+        status: state["status"].as_str().map(str::to_owned),
+    })
+}
+
+#[cfg(test)]
+mod tests;

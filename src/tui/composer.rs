@@ -861,7 +861,7 @@ enum ComposerWorkflowTitleMenuAction {
     ToggleDeliveryPullRequest,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct InteractiveLaunchOptions {
     pub(super) prompt: String,
     pub(super) skill: Option<String>,
@@ -2909,6 +2909,13 @@ impl TuiApp {
             return Ok(should_quit);
         }
 
+        if self.composer.focus == ComposerFocus::Prompt
+            && key.code == KeyCode::Enter
+            && key.modifiers == KeyModifiers::ALT
+            && self.steer_focused_acp_turn()
+        {
+            return Ok(false);
+        }
         let mut should_quit = false;
         match key.code {
             KeyCode::Esc => {
@@ -3268,6 +3275,7 @@ impl TuiApp {
                 self.composer.interactive_preset = *preset;
             }
             SlashCommandKind::AuditCodebase
+            | SlashCommandKind::Acp
             | SlashCommandKind::Exit
             | SlashCommandKind::ForEach
             | SlashCommandKind::ForEachTemplate { .. }
@@ -3293,7 +3301,7 @@ impl TuiApp {
         true
     }
 
-    fn refresh_slash_completion(&mut self, preserve_selection: bool) {
+    pub(in crate::tui) fn refresh_slash_completion(&mut self, preserve_selection: bool) {
         let selected = if preserve_selection {
             self.composer
                 .slash_completion
@@ -3301,12 +3309,14 @@ impl TuiApp {
         } else {
             0
         };
-        self.composer.slash_completion = slash_command_completion_with_skills(
-            &self.composer.prompt,
-            selected,
-            &self.workflows,
-            self.discovered_skill_names(),
-        );
+        self.composer.slash_completion = slash_command_line(&self.composer.prompt)
+            .filter(|line| line.find(char::is_whitespace).is_none())
+            .map(|_| {
+                let matches = self.composer_slash_command_matches();
+                SlashCommandCompletion {
+                    selected: selected.min(matches.len().saturating_sub(1)),
+                }
+            });
     }
 
     pub(in crate::tui) fn refresh_file_completion(&mut self, preserve_selection: bool) {
@@ -3377,14 +3387,49 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn composer_slash_command_matches(&self) -> Vec<SlashCommandMetadata> {
-        slash_command_matches_with_skills(
+        let mut matches = slash_command_matches_with_skills(
             &self.composer.prompt,
             &self.workflows,
             self.discovered_skill_names(),
-        )
+        );
+        if let Some(line) = slash_command_line(&self.composer.prompt)
+            && let Some(session) = self.focused_acp_session()
+        {
+            let (prefix, _) = split_slash_command_line(line);
+            if !session.status.is_running()
+                && "/fresh".starts_with(prefix)
+                && !matches.iter().any(|m| m.name == "/fresh")
+            {
+                matches.push(SlashCommandMetadata {
+                    name: "/fresh".to_owned(),
+                    description: "Start a linked Antigravity chat".to_owned(),
+                    kind: SlashCommandKind::Acp,
+                });
+            }
+            if let Some(settings) = session.acp_settings.as_ref() {
+                for (name, description) in settings.available_commands() {
+                    let name = format!("/{name}");
+                    if name.starts_with(prefix) && !matches.iter().any(|m| m.name == name) {
+                        matches.push(SlashCommandMetadata {
+                            name,
+                            description,
+                            kind: SlashCommandKind::Acp,
+                        });
+                    }
+                }
+            }
+        }
+        matches
     }
 
     fn composer_slash_command_token_is_complete(&self) -> bool {
+        if let Some(line) = slash_command_line(&self.composer.prompt)
+            && self.composer_slash_command_matches().iter().any(|c| {
+                c.kind == SlashCommandKind::Acp && c.name == split_slash_command_line(line).0
+            })
+        {
+            return true;
+        }
         slash_command_token_is_complete_with_skills(
             &self.composer.prompt,
             &self.workflows,
@@ -5012,7 +5057,9 @@ impl TuiApp {
         }
         if self.focused_codex_session_embeds_composer() {
             self.composer.mode = ComposerMode::Interactive;
-            self.composer.interactive_harness = InteractiveHarness::Codex;
+            if let Some(MainTabKind::CodexSession(s)) = self.active_pane_tab().map(|t| &t.kind) {
+                self.composer.interactive_harness = s.harness;
+            }
             self.submit_interactive_composer(app_tx)?;
             return Ok(false);
         }
@@ -5028,7 +5075,7 @@ impl TuiApp {
         }
     }
 
-    fn submit_slash_command(
+    pub(in crate::tui) fn submit_slash_command(
         &mut self,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
@@ -5036,6 +5083,88 @@ impl TuiApp {
         if let Some(line) = slash_command_line(&self.composer.prompt) {
             let line = line.to_owned();
             let (token, rest) = split_slash_command_line(&line);
+            if let Some(session) = self.focused_acp_session() {
+                if token == "/fresh" {
+                    if session.status.is_running() {
+                        self.error_message = Some(
+                            "Stop the running Antigravity turn before using /fresh".to_owned(),
+                        );
+                        return Ok(false);
+                    }
+                    let linked = (session.session_id, session.cwd.clone());
+                    let saved = self
+                        .interactive_sessions
+                        .iter()
+                        .find(|r| r.id == session.session_id)
+                        .and_then(|r| r.turns.iter().rev().find_map(|t| t.acp_launch.as_ref()))
+                        .cloned();
+                    let mut options = InteractiveLaunchOptions {
+                        prompt: if rest.trim().is_empty() {
+                            session
+                                .semantic_transcript
+                                .iter()
+                                .rev()
+                                .find_map(super::transcript::native_prompt_text)
+                                .unwrap_or_default()
+                                .to_owned()
+                        } else {
+                            rest.trim().to_owned()
+                        },
+                        skill: None,
+                        preset: self.composer.interactive_preset,
+                        harness_options: self.interactive_harness_options(
+                            InteractiveHarness::Antigravity,
+                            self.composer.interactive_preset,
+                        ),
+                        image_attachments: self
+                            .persist_composer_images_for_interactive_submission()?,
+                    };
+                    if let Some(saved) = saved {
+                        if rest.trim().is_empty() {
+                            options.prompt = saved.prompt;
+                            options.skill = saved.skill;
+                        }
+                        if options.image_attachments.is_empty() {
+                            options.image_attachments = saved.image_attachments;
+                        }
+                    }
+                    if options.prompt.trim().is_empty() && options.image_attachments.is_empty() {
+                        self.error_message =
+                            Some("No saved prompt to reuse; pass /fresh <prompt>".to_owned());
+                        return Ok(false);
+                    }
+                    self.error_message = None;
+                    self.open_native_chat(
+                        InteractiveHarness::Antigravity,
+                        options,
+                        app_tx,
+                        Some(linked),
+                    );
+                    if self.error_message.is_none() {
+                        self.clear_submitted_composer_prompt();
+                    }
+                    return Ok(false);
+                }
+                let is_builtin = slash_command_by_name_with_skills(
+                    token,
+                    &self.workflows,
+                    self.discovered_skill_names(),
+                )
+                .is_some();
+                if !is_builtin
+                    && let Some(command_name) = token.strip_prefix('/')
+                    && session.acp_settings.as_ref().is_some_and(|s| {
+                        s.available_commands()
+                            .iter()
+                            .any(|(name, _)| name == command_name)
+                    })
+                {
+                    self.composer.mode = ComposerMode::Interactive;
+                    self.composer.interactive_harness = InteractiveHarness::Antigravity;
+                    self.submit_interactive_composer(app_tx)?;
+                    return Ok(false);
+                }
+            }
             if !self.composer.image_attachments.is_empty()
                 && slash_command_rejects_image_attachments(token)
             {
@@ -6227,63 +6356,8 @@ impl TuiApp {
         &mut self,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
-        let selected_harness = self.composer.interactive_harness;
-        let preset = self.composer.interactive_preset;
-        let prompt = self
-            .composer_submission_prompt(&self.composer.prompt)?
-            .unwrap_or_default();
-        let harness_options = self.interactive_harness_options(selected_harness, preset);
-        if !self.validate_composer_image_input(
-            selected_harness.harness_kind(),
-            harness_options.model.as_deref(),
-        ) {
-            return Ok(());
-        }
-        let harness = if selected_harness == InteractiveHarness::Codex {
-            None
-        } else {
-            match available_interactive_harnesses()
-                .into_iter()
-                .find(|harness| harness.harness == selected_harness)
-            {
-                Some(harness) => Some(harness),
-                None => {
-                    self.error_message = Some(format!(
-                        "{} is not available on PATH",
-                        selected_harness.command()
-                    ));
-                    return Ok(());
-                }
-            }
-        };
-        let image_attachments = self.persist_composer_images_for_interactive_submission()?;
-        let options = InteractiveLaunchOptions {
-            prompt,
-            skill: None,
-            preset,
-            harness_options,
-            image_attachments,
-        };
-        if selected_harness == InteractiveHarness::Codex {
-            if !self.submit_focused_codex_session_turn(options.clone(), app_tx) {
-                self.open_codex_session_tab(options, app_tx);
-            }
-            self.composer.clear_submitted_prompt_and_attachments();
-            self.reset_file_mention_candidate_refresh_session();
-            self.composer.file_completion = None;
-            self.composer.reset_caret_blink();
-            return Ok(());
-        }
-        self.open_interactive_tab(
-            harness.expect("non-Codex harness was resolved"),
-            options,
-            app_tx,
-        )?;
-        self.composer.clear_submitted_prompt_and_attachments();
-        self.reset_file_mention_candidate_refresh_session();
-        self.composer.file_completion = None;
-        self.composer.reset_caret_blink();
-        Ok(())
+        let prompt = self.composer.prompt.clone();
+        self.submit_interactive_launch(None, &prompt, app_tx)
     }
 
     fn submit_interactive_skill_command(
@@ -6297,9 +6371,20 @@ impl TuiApp {
                 Some("skill slash commands are available only in interactive mode".to_owned());
             return Ok(());
         }
+        self.submit_interactive_launch(Some(skill), prompt, app_tx)
+    }
+
+    fn submit_interactive_launch(
+        &mut self,
+        skill: Option<String>,
+        raw_prompt: &str,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
         let selected_harness = self.composer.interactive_harness;
         let preset = self.composer.interactive_preset;
-        let prompt = self.composer_submission_prompt(prompt)?.unwrap_or_default();
+        let prompt = self
+            .composer_submission_prompt(raw_prompt)?
+            .unwrap_or_default();
         let harness_options = self.interactive_harness_options(selected_harness, preset);
         if !self.validate_composer_image_input(
             selected_harness.harness_kind(),
@@ -6307,7 +6392,7 @@ impl TuiApp {
         ) {
             return Ok(());
         }
-        let harness = if selected_harness == InteractiveHarness::Codex {
+        let harness = if selected_harness.uses_native_chat() {
             None
         } else {
             match available_interactive_harnesses()
@@ -6327,27 +6412,26 @@ impl TuiApp {
         let image_attachments = self.persist_composer_images_for_interactive_submission()?;
         let options = InteractiveLaunchOptions {
             prompt,
-            skill: Some(skill),
+            skill,
             preset,
             harness_options,
             image_attachments,
         };
-        if selected_harness == InteractiveHarness::Codex {
+        if selected_harness.uses_native_chat() {
+            self.error_message = None;
             if !self.submit_focused_codex_session_turn(options.clone(), app_tx) {
-                self.open_codex_session_tab(options, app_tx);
+                self.open_native_chat(selected_harness, options, app_tx, None);
             }
-            self.composer.clear_submitted_prompt_and_attachments();
-            self.reset_file_mention_candidate_refresh_session();
-            self.composer.slash_completion = None;
-            self.composer.file_completion = None;
-            self.composer.reset_caret_blink();
-            return Ok(());
+            if self.error_message.is_some() {
+                return Ok(());
+            }
+        } else {
+            self.open_interactive_tab(
+                harness.expect("non-native harness was resolved"),
+                options,
+                app_tx,
+            )?;
         }
-        self.open_interactive_tab(
-            harness.expect("non-Codex harness was resolved"),
-            options,
-            app_tx,
-        )?;
         self.composer.clear_submitted_prompt_and_attachments();
         self.reset_file_mention_candidate_refresh_session();
         self.composer.slash_completion = None;
@@ -6422,6 +6506,16 @@ impl TuiApp {
     }
 
     fn validate_composer_image_input(&mut self, harness: HarnessKind, model: Option<&str>) -> bool {
+        if harness.real_kind() == HarnessKind::Antigravity
+            && !self.composer.image_attachments.is_empty()
+            && self
+                .focused_acp_settings()
+                .and_then(|session| session.images)
+                == Some(false)
+        {
+            self.error_message = Some("This Antigravity session does not accept images".to_owned());
+            return false;
+        }
         if !self.composer.image_attachments.is_empty()
             && let Err(error) = self.model_catalog.validate_image_input(harness, model)
         {
@@ -6464,7 +6558,19 @@ impl TuiApp {
         }
     }
 
+    fn acp_picker_entries(&self, category: &str) -> Option<Vec<PickerEntry>> {
+        Some(
+            self.focused_acp_settings()?
+                .select_option_entries(category)?
+                .into_iter()
+                .map(|(label, value)| PickerEntry { label, value })
+                .collect(),
+        )
+    }
     fn composer_model_entries(&self) -> Vec<PickerEntry> {
+        if let Some(entries) = self.acp_picker_entries("model") {
+            return entries;
+        }
         let harness = self.composer.active_harness();
         let target_config = self.composer.active_target_config();
         let mut entries = self
@@ -6494,15 +6600,27 @@ impl TuiApp {
         if harness_kind != HarnessKind::Codex {
             config.codex_service_tier = None;
         }
+        if harness_kind == HarnessKind::Antigravity {
+            if let Some(session) = self.focused_acp_settings() {
+                for (category, value) in [
+                    ("model", &mut config.model),
+                    ("thought_level", &mut config.effort),
+                ] {
+                    if value.is_none() {
+                        *value = session
+                            .config_option(category)
+                            .and_then(|o| o["currentValue"].as_str())
+                            .map(str::to_owned);
+                    }
+                }
+            }
+            return config;
+        }
         if config.model.is_none() {
             config.model = self.model_catalog.default_model_for_harness(harness_kind);
         }
         if config.effort.is_none() {
-            config.effort = if harness_kind == HarnessKind::Antigravity && config.model.is_none() {
-                None
-            } else if harness_kind == HarnessKind::Antigravity {
-                antigravity_default_effort(&self.model_catalog, config.model.as_deref())
-            } else if harness_kind == HarnessKind::Codex {
+            config.effort = if harness_kind == HarnessKind::Codex {
                 Some(self.model_catalog.codex_default_effort_for_model(
                     config.model.as_deref(),
                     default_effort_for_harness_role(harness_kind, interactive_preset_role(preset)),
@@ -6533,6 +6651,12 @@ impl TuiApp {
                 .map(|(config, _trust)| config)
                 .unwrap_or(config);
             let profile = profile_for_role_or_default(&config, role);
+            if harness == InteractiveHarness::Antigravity
+                && profile.harness.real_kind() == HarnessKind::Antigravity
+            {
+                options.model = options.model.or(profile.model);
+                options.effort = options.effort.or(profile.effort);
+            }
             options.approval_policy = profile.approval_policy;
             options.codex_sandbox = profile.codex_sandbox;
             if options.codex_service_tier.is_none() {
@@ -6543,6 +6667,9 @@ impl TuiApp {
     }
 
     fn composer_effort_entries(&self) -> Vec<PickerEntry> {
+        if let Some(entries) = self.acp_picker_entries("thought_level") {
+            return entries;
+        }
         let harness = self.composer.active_harness();
         let target_config =
             self.effective_composer_target_config(harness, self.composer.interactive_preset);
@@ -7547,30 +7674,14 @@ pub(super) fn interactive_command_launch(
             }
         }
         InteractiveHarness::Antigravity => {
-            if let Some(model) = options.harness_options.model.as_deref() {
-                args.push("--model".to_owned());
-                args.push(antigravity_model_arg(
-                    model,
-                    options.harness_options.effort.as_deref(),
-                ));
-            }
-            if options.harness_options.approval_policy == Some(ApprovalPolicy::FullAccess) {
-                args.push("--dangerously-skip-permissions".to_owned());
-            } else if options.preset.read_only_intent() {
-                args.push("--sandbox".to_owned());
-            }
-            if let Some(skill) = options.skill.as_deref() {
-                initial_input = Some(interactive_skill_initial_input(
-                    harness.harness_kind(),
-                    skill,
-                    &launch_prompt,
-                ));
-            } else {
-                let prompt = launch_prompt.trim();
-                if !prompt.is_empty() {
-                    initial_input = Some(interactive_prompt_initial_input(prompt));
-                }
-            }
+            args.extend(
+                crate::acp::command_args(
+                    options.preset.read_only_intent(),
+                    &options.harness_options,
+                )
+                .into_iter()
+                .map(str::to_owned),
+            );
         }
         InteractiveHarness::OpenCode => {
             args.push("run".to_owned());
@@ -7667,10 +7778,9 @@ fn interactive_launch_prompt_for_harness(
     options: &InteractiveLaunchOptions,
 ) -> String {
     let prompt = match harness {
-        InteractiveHarness::Codex | InteractiveHarness::Claude => {
-            interactive_launch_prompt(options)
-        }
-        InteractiveHarness::Antigravity => interactive_launch_prompt(options),
+        InteractiveHarness::Codex
+        | InteractiveHarness::Claude
+        | InteractiveHarness::Antigravity => interactive_launch_prompt(options),
         InteractiveHarness::OpenCode => options.prompt.trim().to_owned(),
     };
     if harness == InteractiveHarness::Codex {
@@ -7695,10 +7805,6 @@ fn opencode_review_initial_input(prompt: &str) -> String {
     } else {
         format!("/review {}\r", bracketed_paste(prompt))
     }
-}
-
-fn interactive_prompt_initial_input(prompt: &str) -> String {
-    format!("{}\r", bracketed_paste(prompt))
 }
 
 fn bracketed_paste(text: &str) -> String {

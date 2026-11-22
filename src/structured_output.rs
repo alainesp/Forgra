@@ -11,6 +11,13 @@ use crate::prompt_catalog::{PromptCatalog, PromptValues};
 pub const OUTPUT_CONTRACT_VERSION: u32 = 2;
 const REJECTED_OUTPUT_END_LIMIT: usize = 16 * 1024;
 
+#[derive(Debug, thiserror::Error)]
+#[error("harness requested user input: {}", question.question)]
+pub(crate) struct PendingHarnessQuestion {
+    pub(crate) question: crate::harness_adapters::HarnessUserQuestion,
+    pub(crate) invocation: String,
+}
+
 pub struct StructuredExecution<T> {
     pub response: HarnessResponse,
     pub parsed: T,
@@ -34,6 +41,13 @@ where
     let mut repaired = false;
     loop {
         let response = adapters.execute(request.clone()).await?;
+        if let Some(q) = response.user_question {
+            return Err(PendingHarnessQuestion {
+                question: q,
+                invocation: request.step_id,
+            }
+            .into());
+        }
         match validate_direct_response::<T, _>(
             &response,
             &request.output_schema,

@@ -263,6 +263,315 @@ fn interactive_session_card_opens_live_tab_or_persisted_transcript() {
 }
 
 #[test]
+fn antigravity_cards_reattach_to_detached_owner_and_open_legacy_transcript() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let mut tab = codex_session_stub("Gemini");
+    tab.harness = InteractiveHarness::Antigravity;
+    let session = tab.session_id;
+    let transcript = root.join("legacy.log");
+    fs::write(&transcript, "Saved terminal output").unwrap();
+    let id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::Antigravity,
+        "Gemini".into(),
+        root,
+        Some(transcript.clone()),
+        vec![],
+        vec![],
+        id,
+    );
+    record.id = session;
+    record.acp = Some(true);
+    app.add_interactive_session(record.clone()).unwrap();
+    app.close_tab_by_id(id);
+    assert!(app.pane_tree.pane_for_tab(id).is_none());
+    assert!(codex_session_tab_ref(&app, id).status.is_running());
+    app.refresh_tasks();
+    app.open_interactive_session_card(session);
+    assert_eq!(app.active_pane_tab_id(), Some(id));
+
+    let mut historical = serde_json::to_value(record).unwrap();
+    historical.as_object_mut().unwrap().remove("acp");
+    let mut legacy: InteractiveSessionRecord = serde_json::from_value(historical).unwrap();
+    legacy.id = uuid::Uuid::new_v4();
+    legacy.live_tab_id = None;
+    app.add_interactive_session(legacy.clone()).unwrap();
+    app.open_interactive_session_card(legacy.id);
+    assert!(matches!(active_tab_kind(&app), Some(MainTabKind::File(f)) if f.path == transcript));
+}
+
+#[test]
+fn acp_form_notes_entry_and_permission_dialog_render_body_without_request_trailer() {
+    let (_temp, root) = temp_root();
+    let log_dir = root.join("logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    clear_startup_tab(&mut app);
+    let mut tab = codex_session_stub("Antigravity chat");
+    tab.harness = InteractiveHarness::Antigravity;
+    tab.cwd = root.clone();
+    tab.state_dir = root;
+    tab.markdown_log_path = log_dir.join("acp.md");
+    tab.jsonl_log_path = log_dir.join("acp.jsonl");
+    tab.output_buffer =
+        shared_codex_session_output_buffer(0, tab.markdown_log_path.clone(), app_tx.clone());
+    let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
+
+    let (perm_tx, mut perm_rx) = mpsc::unbounded_channel();
+    let mut perm_question =
+        "Antigravity requests permission\n{\n  \"kind\": \"execute\",\n  \"rawInput\": {\n    \"command\": \"cargo test --lib\"\n  }\n}"
+            .to_owned();
+    perm_question.push_str(&"\n    location".repeat(20));
+    perm_question.push_str("\nlast location");
+    let perm_token = crate::acp::tag_question_request(&mut perm_question);
+    app.handle_codex_session_event(
+        tab_id,
+        CodexSessionEvent::UserQuestion {
+            question: perm_question,
+            options: vec![UserQuestionOption {
+                label: "Allow once".to_owned(),
+                description: "allow".to_owned(),
+                recommended: false,
+            }],
+            kind: HarnessQuestionKind::AcpPermission,
+            answer_sender: perm_tx,
+        },
+    );
+    let rendered = render_to_text(&mut app, 110, 30);
+    assert!(
+        rendered.contains("Antigravity requests permission"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("cargo test --lib"), "{rendered}");
+    assert!(!rendered.contains(&perm_token), "{rendered}");
+    assert!(!rendered.contains("last location"));
+    for _ in 0..3 {
+        app.handle_key(
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        render_to_text(&mut app, 110, 30);
+    }
+    assert!(render_to_text(&mut app, 110, 30).contains("last location"));
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let perm_answer = perm_rx.try_recv().unwrap();
+    assert_eq!(perm_answer.answer["acpRequest"], perm_token);
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("sent Antigravity session response")
+    );
+
+    let (form_tx, mut form_rx) = mpsc::unbounded_channel();
+    let mut form_question =
+        "Configure\nProject name (name, string, required)\nEnter a name".to_owned();
+    let form_token = crate::acp::tag_question_request(&mut form_question);
+    app.handle_codex_session_event(
+        tab_id,
+        CodexSessionEvent::UserQuestion {
+            question: form_question,
+            options: vec![
+                UserQuestionOption {
+                    label: "Enter value".to_owned(),
+                    description: "Use the answer notes".to_owned(),
+                    recommended: false,
+                },
+                UserQuestionOption {
+                    label: "Cancel form".to_owned(),
+                    description: "Dismiss this request".to_owned(),
+                    recommended: false,
+                },
+            ],
+            kind: HarnessQuestionKind::AcpForm,
+            answer_sender: form_tx,
+        },
+    );
+    // The preceding permission was the last painted dialog. A keypress arriving before
+    // the new form is drawn must not submit any of its options.
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(form_rx.try_recv().is_err());
+    let _ = render_to_text(&mut app, 110, 30);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(
+        app.user_question_state
+            .as_ref()
+            .is_some_and(|state| state.editing_notes),
+        "activating ACP form Enter value must open notes input"
+    );
+    assert!(form_rx.try_recv().is_err());
+
+    for ch in "forgra".chars() {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+    }
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let form_answer = form_rx.try_recv().unwrap();
+    assert_eq!(form_answer.notes.as_deref(), Some("forgra"));
+    assert_eq!(form_answer.answer["acpRequest"], form_token);
+}
+
+#[test]
+fn acp_stop_confirmation_renders_on_chat_tab_without_dashboard_and_over_pending_question() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    clear_startup_tab(&mut app);
+    let mut tab = codex_session_stub("Antigravity chat");
+    tab.harness = InteractiveHarness::Antigravity;
+    let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
+    let (answer_tx, _answer_rx) = mpsc::unbounded_channel();
+    app.handle_codex_session_event(
+        tab_id,
+        CodexSessionEvent::UserQuestion {
+            question: "Antigravity requests permission\n{}".to_owned(),
+            options: vec![UserQuestionOption {
+                label: "Allow once".to_owned(),
+                description: "allow".to_owned(),
+                recommended: false,
+            }],
+            kind: HarnessQuestionKind::AcpPermission,
+            answer_sender: answer_tx,
+        },
+    );
+    let _ = render_to_text(&mut app, 100, 26);
+    assert!(!app.dashboard_visible_in_any_pane());
+    assert!(app.protected_user_question_key.is_some());
+
+    assert!(app.confirm_acp_stop(tab_id));
+    let text = render_to_text(&mut app, 100, 26);
+    assert!(
+        text.contains("Stop this Antigravity turn") && text.contains("[ Confirm ]"),
+        "{text}"
+    );
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(!codex_session_tab_ref(&app, tab_id).status.is_running());
+}
+
+#[test]
+fn closing_pane_detaches_running_acp_session_and_uses_harness_view_label() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let mut tab = codex_session_stub("Antigravity chat");
+    tab.harness = InteractiveHarness::Antigravity;
+    let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
+    assert_eq!(app.view_label(), "Antigravity");
+
+    app.close_active_pane();
+    assert!(app.confirmation.is_none());
+    assert!(app.pane_tree.pane_for_tab(tab_id).is_none());
+    assert!(codex_session_tab_ref(&app, tab_id).status.is_running());
+}
+
+#[test]
+fn acp_slash_completion_includes_fresh_prioritizes_builtins_and_reopen_surfaces_missing_session() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    let mut tab = codex_session_stub("Antigravity chat");
+    tab.harness = InteractiveHarness::Antigravity;
+    tab.status = CodexSessionStatus::Idle;
+    tab.acp_settings = Some(crate::acp::Session {
+        session_id: "s-1".into(),
+        cwd: root.clone(),
+        config: serde_json::Value::Null,
+        commands: json!([
+            {"name": "compact", "description": "Compact context"},
+            {"name": "exit", "description": "Provider exit"}
+        ]),
+        images: Some(true),
+    });
+    let _tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
+
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Prompt;
+    app.composer.set_prompt("/fr".into());
+    app.refresh_slash_completion(false);
+    let matches = app.composer_slash_command_matches();
+    assert!(matches.iter().any(|m| m.name == "/fresh"), "{matches:?}");
+
+    app.composer.set_prompt("/".into());
+    let all_matches = app.composer_slash_command_matches();
+    let compact_idx = all_matches
+        .iter()
+        .position(|m| m.name == "/compact")
+        .expect("ACP command in matches");
+    app.composer.slash_completion = Some(SlashCommandCompletion {
+        selected: compact_idx,
+    });
+    app.refresh_slash_completion(true);
+    assert_eq!(app.composer.slash_completion.unwrap().selected, compact_idx);
+
+    // Built-in /exit must still quit Forgra instead of being hijacked by an ACP command of the same name.
+    app.composer.set_prompt("/exit".into());
+    let should_quit = app.submit_slash_command(&app_tx, &log_tx).unwrap();
+    assert!(should_quit);
+
+    // Reopening a persisted ACP session whose acp.json is missing appends a visible failure entry.
+    let dir = forgra_root(&root).join(crate::tui::codex_session::CODEX_SESSION_LOG_DIR);
+    fs::create_dir_all(&dir).unwrap();
+    let transcript = dir.join("missing-acp.md");
+    fs::write(&transcript, "").unwrap();
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::Antigravity,
+        "Missing ACP state".into(),
+        root.clone(),
+        Some(transcript),
+        vec![dir.join("missing-acp.jsonl")],
+        vec![],
+        99,
+    );
+    record.acp = Some(true);
+    save_interactive_session(&root, &record).unwrap();
+    app.interactive_sessions = load_interactive_sessions(&root).unwrap();
+    let mut stale = record.clone();
+    stale.log_paths[0] = root.join("outside.jsonl");
+    assert!(app.reopen_acp_session(&stale).is_err());
+    app.reopen_acp_session(&record).unwrap();
+    let reopened = app.active_pane_tab_id().unwrap();
+    let tab = codex_session_tab_ref(&app, reopened);
+    assert!(
+        tab.transcript
+            .iter()
+            .any(|chunk| chunk.contains("Use /fresh for a linked chat"))
+            || tab
+                .semantic_transcript
+                .iter()
+                .any(|event| event.body().contains("Use /fresh for a linked chat")),
+        "missing acp.json error should be visible in reopened tab"
+    );
+}
+
+#[test]
 fn interactive_session_card_abort_marks_live_pty_session_killed() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
@@ -552,6 +861,7 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
     record.updated_at = base + time::Duration::seconds(100);
     record.turns = vec![
         InteractiveSessionTurnRecord {
+            acp_launch: None,
             index: 1,
             status: InteractiveSessionTurnStatus::Completed,
             turn_generation: Some(1),
@@ -567,6 +877,7 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
             request_usage: Vec::new(),
         },
         InteractiveSessionTurnRecord {
+            acp_launch: None,
             index: 2,
             status: InteractiveSessionTurnStatus::Completed,
             turn_generation: Some(2),
@@ -582,6 +893,7 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
             request_usage: Vec::new(),
         },
         InteractiveSessionTurnRecord {
+            acp_launch: None,
             index: 3,
             status: InteractiveSessionTurnStatus::Pending,
             turn_generation: None,
@@ -684,6 +996,7 @@ fn dashboard_interactive_turns_truncate_to_first_ellipsis_and_latest() {
     record.updated_at = base;
     record.turns = (1..=10)
         .map(|index| InteractiveSessionTurnRecord {
+            acp_launch: None,
             index,
             status: InteractiveSessionTurnStatus::Pending,
             turn_generation: None,
@@ -34714,7 +35027,7 @@ fn settings_approval_is_disabled_for_unsupported_harness_and_harness_change_clea
 }
 
 #[test]
-fn settings_antigravity_static_fallback_defaults_and_persists_empty_profile() {
+fn settings_antigravity_empty_profile_keeps_session_defaults() {
     let (_temp, root) = temp_root();
     write_forgra_config(
         &root,
@@ -34742,13 +35055,7 @@ fn settings_antigravity_static_fallback_defaults_and_persists_empty_profile() {
             "GPT-OSS 120B",
         ]
     );
-    assert_eq!(
-        app.settings_effort_entries(HarnessRole::Git)
-            .iter()
-            .map(|entry| entry.value.as_str())
-            .collect::<Vec<_>>(),
-        ["Medium", "High", "Low"]
-    );
+    assert!(app.settings_effort_entries(HarnessRole::Git).is_empty());
 
     app.settings.selected_column = SettingsColumn::Harness;
     app.settings.popover = Some(SettingsPopover::Harness { selected: 2 });
@@ -34762,11 +35069,8 @@ fn settings_antigravity_static_fallback_defaults_and_persists_empty_profile() {
     let value: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(forgra_config_path(&root)).unwrap()).unwrap();
     assert_eq!(value["harness_profiles"]["git"]["harness"], "antigravity");
-    assert_eq!(
-        value["harness_profiles"]["git"]["model"],
-        "Gemini 3.5 Flash"
-    );
-    assert_eq!(value["harness_profiles"]["git"]["effort"], "Medium");
+    assert!(value["harness_profiles"]["git"]["model"].is_null());
+    assert!(value["harness_profiles"]["git"]["effort"].is_null());
 }
 
 #[test]
@@ -44929,7 +45233,7 @@ fn workflow_composer_step_fields_open_popovers_and_skip_persists() {
 }
 
 #[test]
-fn workflow_composer_diagram_harness_selection_persists_antigravity_defaults() {
+fn workflow_composer_harness_selection_clears_stale_model_for_acp() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     let workflow_id = app.composer.workflow_id.clone();
@@ -44956,8 +45260,8 @@ fn workflow_composer_diagram_harness_selection_persists_antigravity_defaults() {
         .and_then(|steps| steps.get("plan"))
         .unwrap();
     assert_eq!(override_config.harness, Some(HarnessKind::Antigravity));
-    assert_eq!(override_config.model.as_deref(), Some("Gemini 3.5 Flash"));
-    assert_eq!(override_config.effort.as_deref(), Some("Medium"));
+    assert!(override_config.model.is_none());
+    assert!(override_config.effort.is_none());
 
     let buffer = render_to_buffer(&mut app, 220, 30);
     let harness = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Harness);
@@ -44969,11 +45273,11 @@ fn workflow_composer_diagram_harness_selection_persists_antigravity_defaults() {
     );
     assert_eq!(
         buffer_row_text(&buffer, model.area.y, model.area.x, model.area.width),
-        "Gemini 3.5 Flash"
+        "Auto"
     );
     assert_eq!(
         buffer_row_text(&buffer, effort.area.y, effort.area.x, effort.area.width),
-        "Medium"
+        "Auto"
     );
 }
 
@@ -45006,8 +45310,8 @@ fn workflow_composer_diagram_picker_mouse_clicks_commit_and_close() {
         .and_then(|steps| steps.get("plan"))
         .unwrap();
     assert_eq!(override_config.harness, Some(HarnessKind::Antigravity));
-    assert_eq!(override_config.model.as_deref(), Some("Gemini 3.5 Flash"));
-    assert_eq!(override_config.effort.as_deref(), Some("Medium"));
+    assert!(override_config.model.is_none());
+    assert!(override_config.effort.is_none());
 
     let buffer = render_to_buffer(&mut app, 260, 30);
     let harness = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Harness);
@@ -45019,11 +45323,11 @@ fn workflow_composer_diagram_picker_mouse_clicks_commit_and_close() {
     );
     assert_eq!(
         buffer_row_text(&buffer, model.area.y, model.area.x, model.area.width),
-        "Gemini 3.5 Flash"
+        "Auto"
     );
     assert_eq!(
         buffer_row_text(&buffer, effort.area.y, effort.area.x, effort.area.width),
-        "Medium"
+        "Auto"
     );
 
     let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
@@ -46051,7 +46355,7 @@ fn interactive_composer_codex_presets_use_role_default_efforts() {
 }
 
 #[test]
-fn interactive_composer_antigravity_defaults_use_shared_static_catalog() {
+fn interactive_composer_antigravity_defers_unspecified_model_and_effort() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.composer.mode = ComposerMode::Interactive;
@@ -46062,11 +46366,11 @@ fn interactive_composer_antigravity_defaults_use_shared_static_catalog() {
     let lines = text.lines().collect::<Vec<_>>();
     let header_line = lines[composer.y as usize];
 
-    assert!(header_line.contains("Interactive: Antigravity / Default / Gemini 3.5 Flash / Medium"));
+    assert!(header_line.contains("Interactive: Antigravity / Default"));
     let options = app
         .interactive_harness_options(InteractiveHarness::Antigravity, InteractivePreset::Default);
-    assert_eq!(options.model.as_deref(), Some("Gemini 3.5 Flash"));
-    assert_eq!(options.effort.as_deref(), Some("Medium"));
+    assert!(options.model.is_none());
+    assert!(options.effort.is_none());
     assert_eq!(
         interactive_command_args(
             InteractiveHarness::Antigravity,
@@ -46078,7 +46382,7 @@ fn interactive_composer_antigravity_defaults_use_shared_static_catalog() {
                 image_attachments: Vec::new(),
             },
         ),
-        ["--model", "Gemini 3.5 Flash (Medium)"]
+        ["acp"]
     );
 }
 
@@ -47525,7 +47829,7 @@ fn interactive_composer_args_include_prompt_model_and_effort() {
     );
     assert_eq!(
         interactive_command_args(InteractiveHarness::Antigravity, &options),
-        ["--model", "model-a (high)"]
+        ["acp"]
     );
     assert_eq!(
         interactive_command_args(InteractiveHarness::OpenCode, &options),
@@ -47546,9 +47850,9 @@ fn interactive_composer_args_include_prompt_model_and_effort() {
     assert_eq!(
         interactive_command_launch(InteractiveHarness::Antigravity, &options),
         InteractiveCommandLaunch {
-            args: vec!["--model".to_owned(), "model-a (high)".to_owned()],
-            initial_input: Some("\u{1b}[200~start\nhere\u{1b}[201~\r".to_owned()),
-            transcript_header_command: "agy --model 'model-a (high)'".to_owned(),
+            args: vec!["acp".into()],
+            initial_input: None,
+            transcript_header_command: "agy acp".into()
         }
     );
     assert_eq!(
@@ -47582,12 +47886,11 @@ fn interactive_non_codex_launch_prompts_include_image_attachment_paths() {
     assert!(claude_prompt.contains("whiteboard.png (800x600, 4.0 KB):"));
     assert!(claude_prompt.contains("C:/tasks/interactive/attachments/image-01.png"));
 
-    let antigravity_input = interactive_command_launch(InteractiveHarness::Antigravity, &options)
-        .initial_input
-        .unwrap();
-    assert!(antigravity_input.contains("inspect\n\nAttached images:"));
-    assert!(antigravity_input.contains("whiteboard.png (800x600, 4.0 KB):"));
-    assert!(antigravity_input.contains("C:/tasks/interactive/attachments/image-01.png"));
+    assert!(
+        interactive_command_launch(InteractiveHarness::Antigravity, &options)
+            .initial_input
+            .is_none()
+    );
 
     let opencode_args = interactive_command_args(InteractiveHarness::OpenCode, &options);
     let opencode_prompt = opencode_args.last().unwrap();
@@ -47811,7 +48114,8 @@ fn interactive_codex_image_submit_retains_draft_until_model_switch() {
     clear_startup_tab(&mut app);
     let mut session = codex_session_stub("Codex");
     session.cwd = app.base_dir.clone();
-    app.push_tab(MainTabKind::CodexSession(Box::new(session)));
+    let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(session)));
+    attach_codex_session_record_for_tab(&mut app, tab_id, "text-only");
     app.focus_pane = FocusPane::Composer;
     app.composer.set_prompt("Look here".to_owned());
     app.composer.mode = ComposerMode::Interactive;
@@ -47913,9 +48217,9 @@ fn interactive_composer_skill_commands_translate_by_harness() {
     assert_eq!(
         interactive_command_launch(InteractiveHarness::Antigravity, &options),
         InteractiveCommandLaunch {
-            args: Vec::new(),
-            initial_input: Some("/grill-me \u{1b}[200~stress the plan\u{1b}[201~\r".to_owned()),
-            transcript_header_command: "agy".to_owned(),
+            args: vec!["acp".into()],
+            initial_input: None,
+            transcript_header_command: "agy acp".into()
         }
     );
 }
@@ -47943,7 +48247,7 @@ fn interactive_composer_args_omit_empty_prompt_but_keep_options() {
     );
     assert_eq!(
         interactive_command_args(InteractiveHarness::Antigravity, &options),
-        ["--model", "model-a (high)"]
+        ["acp"]
     );
     assert_eq!(
         interactive_command_args(InteractiveHarness::OpenCode, &options),
@@ -47981,7 +48285,7 @@ fn interactive_composer_args_omit_whitespace_only_prompt_but_keep_options() {
     );
     assert_eq!(
         interactive_command_args(InteractiveHarness::Antigravity, &options),
-        ["--model", "model-a (high)"]
+        ["acp"]
     );
     assert_eq!(
         interactive_command_args(InteractiveHarness::OpenCode, &options),
@@ -48041,14 +48345,8 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     assert_eq!(claude_plan.last().unwrap(), "inspect changes");
 
     let antigravity_plan = interactive_command_launch(InteractiveHarness::Antigravity, &plan);
-    assert_eq!(
-        antigravity_plan.args,
-        ["--model", "model-a (high)", "--sandbox"]
-    );
-    assert_eq!(
-        antigravity_plan.initial_input.as_deref(),
-        Some("\u{1b}[200~inspect changes\u{1b}[201~\r")
-    );
+    assert_eq!(antigravity_plan.args, ["acp", "--sandbox"]);
+    assert!(antigravity_plan.initial_input.is_none());
 
     let (full_access_plan, _) = catalog_interactive_launch_options(
         &root,
@@ -48066,16 +48364,7 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     .unwrap();
     let antigravity_full_access =
         interactive_command_launch(InteractiveHarness::Antigravity, &full_access_plan);
-    assert_eq!(
-        antigravity_full_access.args,
-        ["--dangerously-skip-permissions"]
-    );
-    assert!(
-        !antigravity_full_access
-            .args
-            .iter()
-            .any(|arg| arg == "--sandbox")
-    );
+    assert_eq!(antigravity_full_access.args, ["acp", "--sandbox"]);
 
     let opencode_plan = interactive_command_launch(InteractiveHarness::OpenCode, &plan);
     assert!(!opencode_plan.args.iter().any(|arg| arg == "--sandbox"));
@@ -48143,14 +48432,8 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     );
 
     let antigravity_review = interactive_command_launch(InteractiveHarness::Antigravity, &review);
-    assert_eq!(antigravity_review.args, ["--sandbox"]);
-    assert!(
-        antigravity_review
-            .initial_input
-            .as_deref()
-            .unwrap()
-            .contains("## Objective\nReview the requested repository surface")
-    );
+    assert_eq!(antigravity_review.args, ["acp", "--sandbox"]);
+    assert!(antigravity_review.initial_input.is_none());
 
     let opencode_review = interactive_command_launch(InteractiveHarness::OpenCode, &review);
     assert_eq!(
@@ -48272,7 +48555,7 @@ fn opencode_plan_spawn_uses_plan_agent_and_prompt_arg() {
             let turn = saved.push_running_turn(None, None);
             saved.update_turn_usage(Some(turn), usage, request_usage);
             let estimate = super::task_cost::estimate_interactive_turn_cost(
-                HarnessKind::OpenCode,
+                &saved,
                 &saved.turns[0],
                 super::task_cost::PricingPeriod::Verified,
             )
@@ -48346,6 +48629,33 @@ fn interactive_picker_uses_windows_cmd_shim_over_extensionless_file() {
     assert_eq!(harnesses.len(), 1);
     assert_eq!(harnesses[0].harness, InteractiveHarness::OpenCode);
     assert_eq!(harnesses[0].command_path, shim);
+}
+
+#[test]
+fn acp_picker_focuses_composer_without_creating_a_turn() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, log_tx) = test_app_with_channels(root.clone());
+    app.command_palette = None;
+    app.interactive_picker = Some(InteractiveHarnessPicker {
+        harnesses: vec![AvailableInteractiveHarness {
+            harness: InteractiveHarness::Antigravity,
+            command_path: root.join("unused-agy").into_std_path_buf(),
+        }],
+        selected: 0,
+    });
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.interactive_picker.is_none());
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    assert_eq!(
+        app.composer.interactive_harness,
+        InteractiveHarness::Antigravity
+    );
+    assert!(app.interactive_sessions.is_empty());
 }
 
 #[test]
@@ -49544,6 +49854,7 @@ fn queue_tab_renders_recovery_lines_and_row_hitbox_height() {
         failure_reason: Some("queue check failed".to_owned()),
         pending_question: None,
         question_answer: None,
+        direct_target: None,
     });
     item.ai_conflict_recovery_conflicted_paths = vec!["README.md".to_owned()];
     store.write_item(&item).unwrap();
@@ -52482,6 +52793,7 @@ fn codex_running_composer_enter_enqueues_prompt_without_rendering_until_turn_sta
     let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(codex_session_stub(
         "Codex session",
     ))));
+    attach_codex_session_record_for_tab(&mut app, tab_id, "test-model");
     app.focus_pane = FocusPane::Composer;
     app.composer.mode = ComposerMode::Interactive;
     app.composer.interactive_harness = InteractiveHarness::Codex;
@@ -52521,7 +52833,12 @@ fn codex_session_terminal_event_atomically_updates_only_active_turn_record() {
     ))));
     let (session_id, turn_index, turn_generation) =
         attach_codex_session_record_for_tab(&mut app, tab_id, "gpt-5.3-codex");
-    app.add_interactive_session_pending_turn(session_id, Some("gpt-5.3-codex".to_owned()), None);
+    app.add_interactive_session_pending_turn(
+        session_id,
+        Some("gpt-5.3-codex".to_owned()),
+        None,
+        None,
+    );
 
     app.handle_codex_session_event_with_sender(
         tab_id,
@@ -52602,7 +52919,12 @@ fn codex_terminal_metadata_save_failure_blocks_queued_turn_and_preserves_recover
     let (session_id, turn_index, turn_generation) =
         attach_codex_session_record_for_tab(&mut app, tab_id, "gpt-5.3-codex");
     let queued_turn_index = app
-        .add_interactive_session_pending_turn(session_id, Some("gpt-5.3-codex".to_owned()), None)
+        .add_interactive_session_pending_turn(
+            session_id,
+            Some("gpt-5.3-codex".to_owned()),
+            None,
+            None,
+        )
         .expect("persisted queued turn");
     let mut queued_options = codex_launch_options("queued prompt");
     queued_options.harness_options.model = Some("gpt-5.3-codex".to_owned());
@@ -53147,14 +53469,14 @@ fn process_success_exit_auto_closes_when_reader_finishes_first() {
 #[test]
 fn windows_conpty_interactive_zero_exit_drains_and_completes_dashboard_session() {
     let (_temp, root) = temp_root();
-    let exe = build_fake_harness_executable(&root, "agy-clean-exit", 0);
+    let exe = build_fake_harness_executable(&root, "claude-clean-exit", 0);
     let mut app = test_app(root.clone());
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     let tab_id = app.next_tab_id;
 
     app.open_interactive_tab(
         AvailableInteractiveHarness {
-            harness: InteractiveHarness::Antigravity,
+            harness: InteractiveHarness::Claude,
             command_path: exe,
         },
         InteractiveLaunchOptions {
@@ -57534,6 +57856,10 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
         .join("stub-codex-session.jsonl");
     let (tx, _rx) = mpsc::unbounded_channel();
     CodexSessionTab {
+        harness: InteractiveHarness::Codex,
+        project_environment: Default::default(),
+        steer: None,
+        acp_settings: None,
         session_id: uuid::Uuid::new_v4(),
         title: title.to_owned(),
         cwd,
@@ -61918,6 +62244,153 @@ fn write_test_skill(root: &Utf8Path, name: &str) {
 
 fn temp_root() -> (TempDir, Utf8PathBuf) {
     temp_utf8_dir()
+}
+
+#[test]
+#[ignore = "requires an authenticated agy acp; creates a chat in a disposable workspace"]
+fn live_antigravity_native_chat_lifecycle() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.composer.interactive_harness = InteractiveHarness::Antigravity;
+    let options = |prompt: &str| InteractiveLaunchOptions {
+        prompt: prompt.to_owned(),
+        preset: InteractivePreset::Default,
+        skill: None,
+        image_attachments: vec![],
+        harness_options: HarnessOptions::default(),
+    };
+    let tab_id = app.next_tab_id;
+    app.open_codex_session_tab(options("First run exactly Get-ChildItem in the workspace. Create chat-smoke.txt with the text OK using your file editor. Then ask me a yes/no question with ask_question. After my answer finish the turn."), &tx);
+    let session_id = codex_session_tab_ref(&app, tab_id).session_id;
+    let start = Instant::now();
+    let mut form_seen = false;
+    let mut steered = false;
+    loop {
+        assert!(
+            start.elapsed() < Duration::from_secs(160),
+            "live ACP turn timed out"
+        );
+        while let Ok(message) = rx.try_recv() {
+            app.handle_tui_message_with_sender(message, &tx);
+        }
+        let tab = codex_session_tab_ref(&app, tab_id);
+        if let Some(request) = tab.pending_question.clone() {
+            let index = if request.kind == HarnessQuestionKind::AcpPermission {
+                let body = request
+                    .question
+                    .strip_prefix("Antigravity requests permission\n")
+                    .unwrap()
+                    .split_once("\nRequest ")
+                    .unwrap()
+                    .0;
+                let tool: serde_json::Value = serde_json::from_str(body).unwrap();
+                let raw = &tool["rawInput"];
+                let scoped_edit = tool["kind"] == "edit"
+                    && ["TargetFile", "Path", "path"]
+                        .iter()
+                        .filter_map(|k| raw[k].as_str())
+                        .any(|p| root.join(p) == root.join("chat-smoke.txt"));
+                let scoped_command = tool["kind"] == "execute"
+                    && raw["CommandLine"]
+                        .as_str()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("Get-ChildItem"));
+                assert!(
+                    scoped_command || scoped_edit,
+                    "unexpected action {}",
+                    request.question
+                );
+                request
+                    .options
+                    .iter()
+                    .position(|o| o.description == "allow")
+                    .expect("one-time approval")
+            } else {
+                form_seen = true;
+                request
+                    .options
+                    .iter()
+                    .position(|o| o.label == "Skip")
+                    .unwrap_or(0)
+            };
+            if !steered {
+                app.composer
+                    .set_prompt("Finish with the text smoke complete.".into());
+                assert!(app.steer_focused_acp_turn());
+                assert!(app.submit_focused_codex_session_turn(
+                    options("Reply with the single word ACK."),
+                    &tx
+                ));
+                steered = true;
+            }
+            let answer = HarnessLiveAnswer {
+                selected_index: index,
+                notes: None,
+                answer: json!({"acpRequest":crate::acp::question_request_token(&request.question).unwrap()}),
+            };
+            let generation = codex_session_tab_ref(&app, tab_id)
+                .active_turn_generation
+                .unwrap();
+            if let Err(error) = app.answer_codex_session_user_question(
+                tab_id,
+                generation,
+                answer,
+                "Smoke test answer",
+            ) {
+                let until = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < until {
+                    while let Ok(message) = rx.try_recv() {
+                        app.handle_tui_message_with_sender(message, &tx);
+                    }
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                panic!(
+                    "Answering {:?}: {error}, turn status {:?}",
+                    request.kind,
+                    codex_session_tab_ref(&app, tab_id).status
+                );
+            }
+        } else if !tab.status.is_running() {
+            assert_eq!(tab.status, CodexSessionStatus::Idle);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(form_seen && steered);
+    assert_eq!(
+        fs::read_to_string(root.join("chat-smoke.txt"))
+            .unwrap()
+            .trim(),
+        "OK"
+    );
+    let prior = codex_session_tab_ref(&app, tab_id).thread_id.clone();
+    app.close_tab_by_id(tab_id);
+    app.open_interactive_session_card(session_id);
+    let reopened = app.active_pane_tab_id().unwrap();
+    assert_eq!(codex_session_tab_ref(&app, reopened).thread_id, prior);
+    assert!(app.submit_focused_codex_session_turn(
+        options("Ask me a question using ask_question before continuing."),
+        &tx
+    ));
+    let start = Instant::now();
+    while codex_session_tab_ref(&app, reopened)
+        .pending_question
+        .is_none()
+    {
+        assert!(start.elapsed() < Duration::from_secs(90));
+        while let Ok(message) = rx.try_recv() {
+            app.handle_tui_message_with_sender(message, &tx);
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(app.confirm_acp_stop(reopened));
+    let (_, action) = app.confirmation.take().unwrap();
+    app.execute_confirmed(action, &tx, &mpsc::unbounded_channel().0)
+        .unwrap();
+    assert_eq!(
+        interactive_session_status(&app, session_id),
+        InteractiveSessionStatus::Killed
+    );
 }
 
 static TUI_GIT_ROOT_TEMPLATE: OnceLock<TempDir> = OnceLock::new();

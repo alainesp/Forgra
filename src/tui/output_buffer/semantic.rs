@@ -18,7 +18,15 @@ pub(in crate::tui) fn append_bounded_semantic_event(
     overflow: &mut SemanticOverflowStats,
     transcript_path: &str,
 ) {
-    if let Some(last) = events.last_mut()
+    let prior = match &event {
+        TranscriptEvent::ToolOutput { method: Some(method), item_id: Some(id), .. } if method == "acp/tool" => {
+            events.iter_mut().rev().take_while(|previous| crate::tui::transcript::native_prompt_text(previous).is_none()).find(|previous| matches!(previous, TranscriptEvent::ToolOutput { method: Some(m), item_id: Some(i), .. } if m == method && i == id))
+        }
+        _ => None,
+    };
+    if let Some(previous) = prior {
+        *previous = event;
+    } else if let Some(last) = events.last_mut()
         && semantic_overflow_marker_body(last).is_none()
         && last.coalesces_with(&event)
     {

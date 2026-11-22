@@ -1,0 +1,868 @@
+use super::*;
+use crate::acp::{self, AcpDialog, DialogAnswer, Host, PendingAnswer, Session};
+use crate::artifacts::{
+    ArtifactStore, TranscriptEvent, encode_transcript_event, read_json, write_json,
+};
+use crate::git::GitRepo;
+use crate::harness_output::append_bytes_lossless_blocking;
+use crate::workflows::types::{HarnessKind, HarnessRole, PermissionPosture, StepArtifactFormat};
+use anyhow::{Context, Result, bail};
+use camino::Utf8PathBuf;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::time::Duration;
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "This ACP permission requires live review. Retry the task step in the TUI to review the action."
+)]
+pub(crate) struct LiveAcpPermissionRequired;
+
+#[derive(Clone, Debug)]
+pub struct AcpRecovery {
+    pub(crate) path: Utf8PathBuf,
+    pub(crate) answer: Option<(String, Value)>,
+    pub(crate) fresh: bool,
+}
+
+impl AcpRecovery {
+    pub(crate) fn continues_in_workspace(
+        store: &ArtifactStore,
+        step: &str,
+        cwd: &camino::Utf8Path,
+    ) -> Result<bool> {
+        Self::continues_invocation(store, step, step, cwd)
+    }
+    pub(crate) fn continues_invocation(
+        store: &ArtifactStore,
+        step: &str,
+        invocation: &str,
+        cwd: &camino::Utf8Path,
+    ) -> Result<bool> {
+        let path = Self::path(store, step);
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        let pause: Pause = read_json(path)?;
+        Ok(!pause.completed && pause.workspace == cwd && pause.step == invocation)
+    }
+    pub(crate) fn for_harness(
+        harness: HarnessKind,
+        store: &ArtifactStore,
+        step: &str,
+        retry: Option<&str>,
+    ) -> Result<Option<Self>> {
+        (harness.real_kind() == HarnessKind::Antigravity)
+            .then(|| Self::for_step(store, step, retry == Some(step)))
+            .transpose()
+    }
+
+    fn path(store: &ArtifactStore, step: &str) -> Utf8PathBuf {
+        store
+            .root()
+            .join(format!("acp-{:x}.json", Sha256::digest(step.as_bytes())))
+    }
+
+    pub(crate) fn validate_step_answer(
+        store: &ArtifactStore,
+        step: &str,
+        kind: Option<HarnessQuestionKind>,
+        question: &str,
+        answer: Value,
+    ) -> Result<Value> {
+        if !kind.is_some_and(HarnessQuestionKind::is_acp) {
+            anyhow::ensure!(
+                acp::dialog_selection(&answer).is_none(),
+                "This ACP request is no longer pending"
+            );
+            return Ok(answer);
+        }
+        let pause: Pause = read_json(Self::path(store, step))?;
+        anyhow::ensure!(
+            pause.question == question && !pause.consumed && !pause.completed,
+            "This ACP request is no longer pending"
+        );
+        pause.validate_answer(answer)
+    }
+
+    pub(crate) fn record_queue_answer(
+        path: &camino::Utf8Path,
+        question: &str,
+        answer: &str,
+    ) -> Result<()> {
+        if !path.try_exists()? {
+            return Ok(());
+        }
+        let pause: Pause = read_json(path)?;
+        if pause.completed
+            || !question
+                .strip_prefix(&pause.question)
+                .is_some_and(|rest| rest.starts_with('\n'))
+        {
+            return Ok(());
+        }
+        let value = serde_json::from_str(answer).unwrap_or_else(|_| Value::String(answer.into()));
+        let value = pause.validate_answer(value)?;
+        let receipt = QueueAnswer {
+            question: pause.question,
+            raw: answer.to_owned(),
+            value,
+        };
+        write_json(path.with_extension("answer.json"), &receipt)
+    }
+
+    pub(crate) fn for_queue(
+        path: Utf8PathBuf,
+        raw: Option<&str>,
+    ) -> Result<(Self, Option<String>)> {
+        let mut clarification = raw.map(str::to_owned);
+        let receipt_path = path.with_extension("answer.json");
+        let mut answer = None;
+        if raw.is_some() && receipt_path.try_exists()? && path.try_exists()? {
+            let receipt: QueueAnswer = read_json(&receipt_path)?;
+            let pending: Pause = read_json(&path)?;
+            if !pending.completed && Some(receipt.raw.as_str()) == raw {
+                clarification = None;
+                if receipt.question == pending.question {
+                    answer = Some((receipt.question, receipt.value));
+                }
+            }
+        }
+        Ok((
+            Self {
+                path,
+                answer,
+                fresh: raw.is_none(),
+            },
+            clarification,
+        ))
+    }
+
+    pub(crate) fn for_step(store: &ArtifactStore, step: &str, fresh: bool) -> Result<Self> {
+        let answer = store
+            .step_user_answers(step)?
+            .pop()
+            .map(|a| (a.question, a.answer));
+        Ok(Self {
+            path: Self::path(store, step),
+            answer,
+            fresh,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct QueueAnswer {
+    question: String,
+    raw: String,
+    value: Value,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Pause {
+    #[serde(default)]
+    step: String,
+    session: String,
+    workspace: Utf8PathBuf,
+    question: String,
+    fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    form: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    form_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    permission_options: Option<Value>,
+    #[serde(default)]
+    live_form_field: bool,
+    consumed: bool,
+    #[serde(default)]
+    completed: bool,
+}
+
+impl Pause {
+    fn validate_answer(&self, answer: Value) -> Result<Value> {
+        let selection = acp::dialog_selection(&answer);
+        let control = selection.or_else(|| self.permission_options.as_ref().map(|_| &answer));
+        if let Some(submitted) = control.and_then(|answer| answer.get("acpRequest")) {
+            anyhow::ensure!(
+                submitted
+                    .as_str()
+                    .is_some_and(|id| acp::question_request_token(&self.question) == Some(id)),
+                "This ACP request is no longer pending"
+            );
+        }
+        if let Some(options) = &self.permission_options {
+            anyhow::ensure!(
+                self.fingerprint.is_some(),
+                "This permission requires live interaction in the TUI"
+            );
+            anyhow::ensure!(
+                permission_selection(options, selection.unwrap_or(&answer)).is_some(),
+                "Select one of the offered permission option IDs"
+            );
+            return Ok(selection.cloned().unwrap_or(answer));
+        }
+        if let Some(schema) = &self.form {
+            if self.live_form_field {
+                // A restarted turn receives this field and its answer as clarification.
+                return Ok(selection.cloned().unwrap_or(answer));
+            }
+            return acp::validate_form_answer(schema, answer);
+        }
+        Ok(answer)
+    }
+}
+
+struct WorkflowHost<'a> {
+    request: &'a HarnessRequest,
+    session: Option<Session>,
+    prior: Option<Pause>,
+}
+
+fn fingerprint(dialog: &AcpDialog, request: &HarnessRequest) -> Option<String> {
+    let action = &dialog.params["toolCall"];
+    let raw = &action["rawInput"];
+    let move_paths = match action["kind"].as_str()? {
+        "move" => {
+            let (from, to) = [
+                ("source", "destination"),
+                ("from", "to"),
+                ("Source", "Destination"),
+            ]
+            .into_iter()
+            .find(|(from, to)| {
+                [*from, *to]
+                    .iter()
+                    .all(|key| raw[key].as_str().is_some_and(|s| !s.trim().is_empty()))
+                    && raw.as_object().is_some_and(|o| {
+                        o.keys().all(|k| k == from || k == to || k == "toolSummary")
+                    })
+            })?;
+            Some([raw[from].as_str()?, raw[to].as_str()?])
+        }
+        _ => None,
+    };
+    let fields: &[&str] = match action["kind"].as_str()? {
+        "move" => &[],
+        // A shell command can reach beyond its declared cwd and locations.
+        "execute" => return None,
+        "read" | "edit" | "delete" => &["Path", "TargetFile", "AbsolutePath", "path"],
+        _ => return None,
+    };
+    if move_paths.is_none()
+        && !fields.iter().any(|field| {
+            action["rawInput"][field]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+    {
+        return None;
+    }
+    let workspace = request
+        .execution
+        .workspace
+        .workspace_writable_root
+        .as_deref()?;
+    let roots = crate::path_containment::ContainmentRoots::from_existing_dirs([(
+        workspace,
+        "ACP workspace",
+    )])
+    .ok()?;
+    let scoped_paths = ["Path", "TargetFile", "AbsolutePath", "path", "Cwd", "cwd"]
+        .into_iter()
+        .filter_map(|key| action["rawInput"][key].as_str())
+        .chain(move_paths.into_iter().flatten())
+        .chain(
+            action["locations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|location| location["path"].as_str().unwrap_or("")),
+        );
+    for path in scoped_paths {
+        let path = camino::Utf8Path::new(path);
+        let absolute = request.cwd.join(path);
+        if absolute == workspace {
+            continue;
+        }
+        let relative = absolute.strip_prefix(workspace).ok()?;
+        roots
+            .resolve_relative_or_missing(workspace, relative, "ACP action")
+            .ok()?;
+    }
+    let head = GitRepo::head_sha_at(workspace).ok()?;
+    let patch = GitRepo::diff_binary_without_index_mutation(workspace).ok()?;
+    let stages = crate::git::run_git_bytes_at(workspace, ["ls-files", "--stage", "-z"]).ok()?;
+    let mut details = dialog.params.clone();
+    if let Some(o) = details["toolCall"].as_object_mut() {
+        for key in ["toolCallId", "status", "toolSummary", "title"] {
+            o.remove(key);
+        }
+        for key in ["rawInput", "args"] {
+            if let Some(inputs) = o.get_mut(key).and_then(Value::as_object_mut) {
+                inputs.remove("toolSummary");
+            }
+        }
+    }
+    Some(format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&json!([
+                request.step_id,
+                request.cwd,
+                request.options,
+                request.permission,
+                request
+                    .execution
+                    .workspace
+                    .project_environment
+                    .fingerprint(),
+                head,
+                format!("{:x}", Sha256::digest(stages)),
+                patch,
+                details
+            ]))
+            .ok()?
+        )
+    ))
+}
+
+impl Host for WorkflowHost<'_> {
+    fn idle_timeout(&self) -> Option<Duration> {
+        let policy = self.request.execution.idle_recovery.policy;
+        policy.enabled().then_some(policy.idle_timeout)
+    }
+    fn recover_idle(&mut self, recoveries: u32) -> Result<String> {
+        let policy = self.request.execution.idle_recovery.policy;
+        if recoveries >= policy.max_recoveries {
+            bail!(
+                "{}",
+                harness_idle_stall_error(self.request.harness, policy.idle_timeout, recoveries)
+            );
+        }
+        let note = harness_idle_recovery_note(
+            self.request.harness,
+            policy.idle_timeout,
+            recoveries + 1,
+            policy.max_recoveries,
+            "sending an ACP continuation prompt",
+        );
+        self.request
+            .execution
+            .record_idle_recovery_note(note.trim());
+        self.event(TranscriptEvent::tool_output(
+            Some("acp/recovery".into()),
+            Some("Idle recovery".into()),
+            note,
+        ))?;
+        harness_idle_recovery_continuation(self.request)
+    }
+    fn session(&mut self, s: &Session) -> Result<()> {
+        self.session = Some(s.clone());
+        Ok(())
+    }
+    fn event(&mut self, event: TranscriptEvent) -> Result<()> {
+        let out = &self.request.execution.output;
+        if let TranscriptEvent::Agent { body } = &event
+            && let Some(path) = &out.stdout_log_path
+        {
+            append_bytes_lossless_blocking(path, body.as_bytes())?;
+        }
+        if let Some(sender) = &out.event_sender {
+            sender
+                .send(HarnessStreamEvent::SemanticTranscript {
+                    step_id: self.request.step_id.clone(),
+                    event,
+                })
+                .context("workflow transcript receiver closed")?;
+        } else if let Some(path) = &out.transcript_log_path {
+            append_bytes_lossless_blocking(path, encode_transcript_event(&event)?.as_bytes())?;
+        }
+        Ok(())
+    }
+    fn question(&mut self, dialog: &AcpDialog) -> Result<PendingAnswer> {
+        let session = self
+            .session
+            .as_ref()
+            .context("ACP session has not opened")?;
+        let recovery = self.request.execution.workspace.acp_recovery.as_ref();
+        let permission = dialog.question.kind == HarnessQuestionKind::AcpPermission;
+        let fingerprint = permission
+            .then(|| fingerprint(dialog, self.request))
+            .flatten();
+        // Bind the response to the entire elicitation, including provider tool context.
+        // The JSON-RPC request ID is outside params and can change on resume.
+        let form_identity =
+            (!permission).then(|| format!("{:x}", Sha256::digest(dialog.params.to_string())));
+        if let Some(recovery) = recovery
+            && let Some(prior) = self.prior.as_mut()
+            && !prior.consumed
+            && prior.session == session.session_id
+            && prior.workspace == session.cwd
+            && let Some((question, answer)) = &recovery.answer
+            && question == &prior.question
+        {
+            let replay = if permission
+                && fingerprint.is_some()
+                && fingerprint == prior.fingerprint
+                && let Some(selection) = permission_selection(&dialog.params["options"], answer)
+            {
+                Some(dialog.reply_permission(selection)?)
+            } else if !permission
+                && !prior.live_form_field
+                && prior.form_identity.is_some()
+                && prior.form_identity == form_identity
+                && prior.form.as_ref() == Some(&dialog.params["requestedSchema"])
+                && matches!(
+                    answer["action"].as_str(),
+                    Some("accept" | "decline" | "cancel")
+                )
+            {
+                Some(answer.clone())
+            } else {
+                None
+            };
+            if let Some(value) = replay {
+                prior.consumed = true;
+                write_json(&recovery.path, &prior)?;
+                return Ok(Box::pin(async move { Ok(DialogAnswer::Reply(value)) }));
+            }
+        }
+        let mut pause = Pause {
+            session: session.session_id.clone(),
+            step: self.request.step_id.clone(),
+            workspace: session.cwd.clone(),
+            question: String::new(),
+            fingerprint,
+            form: (!permission).then(|| dialog.params["requestedSchema"].clone()),
+            form_identity,
+            permission_options: permission.then(|| dialog.params["options"].clone()),
+            live_form_field: false,
+            consumed: false,
+            completed: false,
+        };
+        self.prior = None;
+        if let Some((sender, receiver)) = self.request.execution.live_question_channels() {
+            let receiver = receiver.clone();
+            let sender = sender.clone();
+            let dialog = dialog.clone();
+            let step = self.request.step_id.clone();
+            let path = recovery.map(|r| r.path.clone());
+            return Ok(Box::pin(async move {
+                dialog
+                    .interact(|mut q| {
+                        let token = acp::tag_question_request(&mut q.question);
+                        let path = path.clone();
+                        let mut pause = pause.clone();
+                        pause.question = q.question.clone();
+                        pause.live_form_field = !permission;
+                        let receiver = receiver.clone();
+                        let sender = sender.clone();
+                        let event = HarnessStreamEvent::UserQuestion {
+                            step_id: step.clone(),
+                            user_question: q,
+                        };
+                        async move {
+                            if let Some(path) = &path {
+                                write_json(path, &pause)?;
+                            }
+                            sender
+                                .send(event)
+                                .context("workflow question receiver closed")?;
+                            loop {
+                                match receiver
+                                    .lock()
+                                    .map_err(|_| {
+                                        anyhow::anyhow!("workflow answer channel poisoned")
+                                    })?
+                                    .try_recv()
+                                {
+                                    Ok(answer) if answer.answer["acpRequest"] == token => {
+                                        if let Some(path) = &path {
+                                            pause.consumed = true;
+                                            write_json(path, &pause)?;
+                                        }
+                                        return Ok(answer);
+                                    }
+                                    Ok(_) | Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                                    Err(_) => bail!("workflow answer channel closed"),
+                                };
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                            }
+                        }
+                    })
+                    .await
+            }));
+        }
+        if permission && pause.fingerprint.is_none() {
+            return Err(LiveAcpPermissionRequired.into());
+        }
+        let mut question = dialog.question.clone();
+        acp::tag_question_request(&mut question.question);
+        pause.question = question.question.clone();
+        if let Some(recovery) = recovery {
+            write_json(&recovery.path, &pause)?;
+        }
+        Ok(Box::pin(async move { Ok(DialogAnswer::Pause(question)) }))
+    }
+}
+
+fn permission_selection(options: &Value, answer: &Value) -> Option<usize> {
+    let options = options.as_array()?;
+    if let Some(id) = answer.as_str().or_else(|| answer["optionId"].as_str()) {
+        return options.iter().position(|o| o["optionId"] == id);
+    }
+    let index = usize::try_from(answer["index"].as_u64()?)
+        .ok()?
+        .checked_sub(1)?;
+    (options.get(index)?["optionId"] == answer["description"]).then_some(index)
+}
+
+fn workflow_prompt(request: &HarnessRequest, prompt: String) -> Result<(String, bool)> {
+    let markdown_plan = request.harness_role == Some(HarnessRole::WorkflowPlan)
+        && request.output_format == StepArtifactFormat::Markdown;
+    let prompt = match (markdown_plan, request.permission) {
+        (true, _) => format!(
+            "Prepare the implementation plan for this request. Return the plan as Markdown in your final message. This is a read-only planning step. Leave all workspace files unchanged.\n\n{prompt}"
+        ),
+        (_, PermissionPosture::ReadOnly) => format!(
+            "This is a read-only workflow step. Inspect the workspace and return the requested result in your final message. Leave workspace files unchanged.\n\n{prompt}"
+        ),
+        _ => prompt,
+    };
+    let prompt = if request.output_format == StepArtifactFormat::Json {
+        prompt_with_schema(&prompt, &request.output_schema)?
+    } else {
+        prompt
+    };
+    Ok((prompt, markdown_plan))
+}
+
+pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> {
+    let recovery = request.execution.workspace.acp_recovery.as_ref();
+    let mut prior: Option<Pause> = match recovery {
+        Some(r) if r.path.try_exists()? => Some(read_json(&r.path)?),
+        _ => None,
+    };
+    if let Some(r) = recovery
+        && r.fresh
+        && let Some(old) = prior.as_mut()
+        && !old.completed
+    {
+        old.completed = true;
+        write_json(&r.path, old)?;
+    }
+    let session_file = recovery.map(|r| r.path.with_extension("session.json"));
+    let prior = prior.filter(|p| !p.completed && (p.step.is_empty() || p.step == request.step_id));
+    let resume = prior.is_some();
+    let mut prompt = prompt_with_requested_skill(&request)?;
+    if let Some(pause) = prior.as_ref().filter(|p| {
+        !p.consumed && !p.live_form_field && (p.fingerprint.is_some() || p.form.is_some())
+    }) {
+        if pause.fingerprint.is_some() {
+            prompt.push_str("\n\nThe previous turn paused for the following permission request. If this action is still needed, reissue its exact tool inputs so Forgra can evaluate the saved decision.\n");
+        } else {
+            prompt.push_str("\n\nThe previous turn paused for the following form. If this input is still needed, reissue the elicitation with its original message, tool context, and schema so Forgra can deliver the saved response.\n");
+        }
+        prompt.push_str(acp::strip_question_request_token(&pause.question));
+    }
+
+    let (prompt, markdown_plan) = workflow_prompt(&request, prompt)?;
+    let mut host = WorkflowHost {
+        request: &request,
+        session: None,
+        prior,
+    };
+    let result = acp::run(
+        acp::Turn {
+            cwd: &request.cwd,
+            environment: &request.execution.workspace.project_environment,
+            options: &request.options,
+            read_only: request.permission == PermissionPosture::ReadOnly,
+            plan: markdown_plan,
+            prompt: &prompt,
+            images: &request.image_attachments,
+            session_file: session_file.as_deref(),
+            resume,
+            cancellation: request.execution.control.cancellation_token.clone(),
+            steer: None,
+        },
+        &mut host,
+        request.timeout,
+    )
+    .await?;
+    if result.question.is_none()
+        && let Some(r) = recovery
+        && r.path.try_exists()?
+    {
+        let mut prior: Pause = read_json(&r.path)?;
+        if host
+            .session
+            .as_ref()
+            .is_some_and(|s| s.session_id == prior.session)
+        {
+            prior.completed = true;
+            write_json(&r.path, &prior)?;
+        }
+    }
+    let output = if result.question.is_some() {
+        None
+    } else {
+        match request.output_format {
+            StepArtifactFormat::Markdown => Some(HarnessOutput::Markdown(result.text.clone())),
+            StepArtifactFormat::Json => {
+                let text = result.text.trim();
+                let text = text
+                    .strip_prefix("```json")
+                    .and_then(|s| s.strip_suffix("```"))
+                    .unwrap_or(text);
+                serde_json::from_str(text.trim())
+                    .ok()
+                    .map(HarnessOutput::Json)
+            }
+        }
+    };
+    Ok(HarnessResponse {
+        stdout: crate::log_redaction::redact_secrets(&result.text),
+        stderr: String::new(),
+        final_prompt: Some(prompt),
+        output,
+        user_question: result.question,
+        actual_invocation: host.session.as_ref().map(|s| {
+            crate::artifacts::HarnessInvocationActual {
+                thread_id: Some(s.session_id.clone()),
+                ..Default::default()
+            }
+        }),
+        usage: result.usage,
+        request_usage: Vec::new(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn extraction_request(cwd: Utf8PathBuf) -> HarnessRequest {
+        HarnessRequest {
+            harness: HarnessKind::Antigravity,
+            harness_role: Some(HarnessRole::WorkflowPlan),
+            step_id: "extract".into(),
+            skill: None,
+            skill_source: None,
+            prompt: "Extract features".into(),
+            image_attachments: vec![],
+            cwd,
+            output_schema: json!({"type":"object"}),
+            output_format: StepArtifactFormat::Json,
+            timeout: Duration::ZERO,
+            mode: crate::workflows::types::StepMode::ReadOnly,
+            permission: PermissionPosture::ReadOnly,
+            options: Default::default(),
+            execution: Default::default(),
+        }
+    }
+
+    #[test]
+    fn acp_plan_role_respects_json_extraction_schema() {
+        let (_temp, cwd) = crate::test_support::temp_utf8_dir();
+        let request = extraction_request(cwd);
+        let (prompt, plan) = workflow_prompt(&request, request.prompt.clone()).unwrap();
+        assert!(!plan && !prompt.contains("Markdown") && prompt.contains("Respond with JSON"));
+    }
+
+    #[test]
+    fn acp_queue_logs_redact_secrets_split_across_chunks() {
+        let (_temp, cwd) = crate::test_support::temp_utf8_dir();
+        let stdout = cwd.join("queue.stdout");
+        let transcript = cwd.join("queue.md");
+        let mut request = extraction_request(cwd);
+        request.execution.output.stdout_log_path = Some(stdout.clone());
+        request.execution.output.transcript_log_path = Some(transcript.clone());
+        let mut host = WorkflowHost {
+            request: &request,
+            session: None,
+            prior: None,
+        };
+        let mut pending = String::new();
+        for chunk in ["API_", "KEY=example", "secret\n", "done\n"] {
+            acp::emit_agent_chunk(&mut host, &mut pending, chunk).unwrap();
+        }
+        let text = std::fs::read_to_string(stdout).unwrap();
+        assert_eq!(text, "API_KEY=[REDACTED]\ndone\n");
+        let events = crate::artifacts::decode_transcript_events(
+            &std::fs::read_to_string(transcript).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(events.iter().map(|e| e.body()).collect::<String>(), text);
+    }
+    #[test]
+    fn acp_shell_command_requires_live_review_even_with_contained_locations() {
+        let (_temp, cwd) = crate::test_support::temp_git_repo();
+        let mut request = extraction_request(cwd.clone());
+        request.execution.workspace.workspace_writable_root = Some(cwd.clone());
+        let dialog = AcpDialog::new(&json!({"id":1,"method":"session/request_permission","params":{
+            "toolCall":{"kind":"execute","rawInput":{"command":"read ../sample","cwd":cwd},"locations":[{"path":"README.md"}]},
+            "options":[{"name":"Allow","optionId":"once","kind":"allow_once"}]
+        }}), &request.options, false, &cwd).unwrap().unwrap();
+        assert!(fingerprint(&dialog, &request).is_none());
+    }
+
+    #[test]
+    fn acp_move_replay_requires_both_paths_within_the_workspace() {
+        let (_temp, cwd) = crate::test_support::temp_git_repo();
+        let mut request = extraction_request(cwd.clone());
+        request.permission = PermissionPosture::WorkspaceWrite;
+        request.execution.workspace.workspace_writable_root = Some(cwd);
+        let check = |raw| {
+            fingerprint(
+                &AcpDialog {
+                    id: json!(1),
+                    params: json!({"toolCall":{"kind":"move","rawInput":raw}}),
+                    question: HarnessUserQuestion {
+                        question: "Move file".into(),
+                        kind: HarnessQuestionKind::AcpPermission,
+                        options: vec![],
+                    },
+                    automatic: None,
+                },
+                &request,
+            )
+        };
+        let original = check(json!({"from":"README.md","to":"renamed.md"})).unwrap();
+        assert_ne!(
+            Some(original),
+            check(json!({"from":"README.md","to":"different.md"}))
+        );
+        assert!(check(json!({"from":"README.md"})).is_none());
+        assert!(check(json!({"from":"README.md","to":"../outside"})).is_none());
+    }
+
+    #[test]
+    fn acp_queue_recovery_starts_fresh_without_answer_and_accepts_explicit_form_decline() {
+        let (_temp, cwd) = crate::test_support::temp_utf8_dir();
+        let pause_path = cwd.join("queue-acp.json");
+        let schema =
+            json!({"type":"object","properties":{"keep":{"type":"string"}},"required":["keep"]});
+        let pause = Pause {
+            step: "queue_conflict_resolution".into(),
+            session: "s-1".into(),
+            workspace: cwd.clone(),
+            question: "Resolve form\nRequest tok".into(),
+            fingerprint: None,
+            form: Some(schema),
+            form_identity: None,
+            permission_options: None,
+            live_form_field: false,
+            consumed: false,
+            completed: false,
+        };
+        assert!(
+            pause
+                .validate_answer(acp::encode_dialog_selection(
+                    json!({"acpRequest":"previous","index":2})
+                ))
+                .is_err()
+        );
+        write_json(&pause_path, &pause).unwrap();
+
+        let (fresh_recovery, clarification) =
+            AcpRecovery::for_queue(pause_path.clone(), None).unwrap();
+        assert!(fresh_recovery.fresh);
+        assert!(clarification.is_none());
+
+        AcpRecovery::record_queue_answer(
+            &pause_path,
+            "Resolve form\nRequest tok\nSubmit form, Decline, Cancel",
+            r#"{"action":"decline"}"#,
+        )
+        .unwrap();
+        let (resumed, clarification) =
+            AcpRecovery::for_queue(pause_path, Some(r#"{"action":"decline"}"#)).unwrap();
+        assert!(!resumed.fresh);
+        assert_eq!(
+            resumed.answer,
+            Some((
+                "Resolve form\nRequest tok".into(),
+                json!({"action": "decline"})
+            ))
+        );
+        assert!(clarification.is_none());
+    }
+
+    #[tokio::test]
+    async fn acp_unattended_form_replays_saved_answer_once() {
+        let (_temp, cwd) = crate::test_support::temp_utf8_dir();
+        let pause_path = cwd.join("step-acp.json");
+        let schema =
+            json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]});
+        let prior = Pause {
+            step: "extract".into(),
+            session: "s-form".into(),
+            workspace: cwd.clone(),
+            question: "Form?\nRequest tok".into(),
+            fingerprint: None,
+            form: Some(schema.clone()),
+            form_identity: Some(format!(
+                "{:x}",
+                Sha256::digest(
+                    json!({"sessionId":"s-form","message":"Form?","requestedSchema":schema})
+                        .to_string()
+                )
+            )),
+            permission_options: None,
+            live_form_field: false,
+            consumed: false,
+            completed: false,
+        };
+        write_json(&pause_path, &prior).unwrap();
+        let mut request = extraction_request(cwd.clone());
+        request.execution.workspace.acp_recovery = Some(AcpRecovery {
+            path: pause_path.clone(),
+            answer: Some((
+                prior.question.clone(),
+                json!({"action":"accept","content":{"name":"forgra"}}),
+            )),
+            fresh: false,
+        });
+        let mut host = WorkflowHost {
+            request: &request,
+            session: Some(Session {
+                session_id: "s-form".into(),
+                cwd: cwd.clone(),
+                config: Value::Null,
+                commands: Value::Null,
+                images: None,
+            }),
+            prior: Some(prior),
+        };
+        let dialog = AcpDialog::new(
+            &json!({
+                "id": 7,
+                "method": "elicitation/create",
+                "params": {"sessionId": "s-form", "message": "Form?", "requestedSchema": schema}
+            }),
+            &request.options,
+            false,
+            &cwd,
+        )
+        .unwrap()
+        .unwrap();
+        let mut changed = dialog.clone();
+        changed.params["message"] = json!("Different question");
+        let saved = host.prior.clone();
+        assert!(matches!(
+            host.question(&changed).unwrap().await.unwrap(),
+            DialogAnswer::Pause(_)
+        ));
+        host.prior = saved;
+        let first = host.question(&dialog).unwrap().await.unwrap();
+        assert!(matches!(
+            first,
+            DialogAnswer::Reply(v) if v == json!({"action":"accept","content":{"name":"forgra"}})
+        ));
+        let second = host.question(&dialog).unwrap().await.unwrap();
+        assert!(matches!(second, DialogAnswer::Pause(_)));
+    }
+}

@@ -28,6 +28,8 @@ pub(super) enum InteractiveSessionTurnStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct InteractiveSessionTurnRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) acp_launch: Option<InteractiveLaunchOptions>,
     pub(super) index: u32,
     pub(super) status: InteractiveSessionTurnStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,6 +52,10 @@ pub(super) struct InteractiveSessionTurnRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct InteractiveSessionRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) acp: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) linked_session: Option<Uuid>,
     pub(super) id: Uuid,
     pub(super) harness: InteractiveHarness,
     pub(super) title: String,
@@ -141,6 +147,7 @@ impl InteractiveSessionTurnRecord {
         requested_service_tier: Option<String>,
     ) -> Self {
         Self {
+            acp_launch: None,
             index,
             status: InteractiveSessionTurnStatus::Pending,
             turn_generation: None,
@@ -219,6 +226,8 @@ impl InteractiveSessionRecord {
     ) -> Self {
         let now = OffsetDateTime::now_utc();
         Self {
+            acp: None,
+            linked_session: None,
             id: Uuid::new_v4(),
             harness,
             title,
@@ -409,6 +418,15 @@ impl InteractiveSessionRecord {
 
     pub(super) fn detach_live_tab(&mut self) {
         self.live_tab_id = None;
+    }
+
+    fn saved_images(&self) -> impl Iterator<Item = &HarnessImageAttachment> {
+        self.attachments.iter().chain(
+            self.turns
+                .iter()
+                .filter_map(|turn| turn.acp_launch.as_ref())
+                .flat_map(|launch| &launch.image_attachments),
+        )
     }
 
     fn extend_attachments(&mut self, attachments: Vec<HarnessImageAttachment>) {
@@ -602,7 +620,21 @@ pub(super) fn cleanup_interactive_session(base: &Utf8Path, session_id: Uuid) -> 
     }
     let mut attachment_dirs = BTreeSet::new();
     if let Some(attachment_roots) = &attachment_roots {
-        for attachment in &record.attachments {
+        let surviving_sessions = load_interactive_sessions(base)?;
+        let shared = surviving_sessions
+            .iter()
+            .filter(|other| other.id != session_id)
+            .flat_map(InteractiveSessionRecord::saved_images)
+            .filter_map(|image| {
+                contained_existing_artifact_path(
+                    attachment_roots,
+                    base,
+                    &image.path,
+                    "interactive session attachment",
+                )
+            })
+            .collect::<BTreeSet<_>>();
+        for attachment in record.saved_images() {
             let Some(path) = contained_existing_artifact_path(
                 attachment_roots,
                 base,
@@ -611,6 +643,9 @@ pub(super) fn cleanup_interactive_session(base: &Utf8Path, session_id: Uuid) -> 
             ) else {
                 continue;
             };
+            if shared.contains(&path) {
+                continue;
+            }
             if let Some(parent) = path.parent() {
                 attachment_dirs.insert(parent.to_path_buf());
             }
@@ -631,6 +666,9 @@ pub(super) fn cleanup_interactive_session(base: &Utf8Path, session_id: Uuid) -> 
     crate::artifacts::remove_file_if_exists(&path)
         .with_context(|| format!("removing interactive session metadata {path}"))?;
     let session_dir = interactive_session_dir(base, session_id);
+    if record.acp == Some(true) {
+        crate::artifacts::remove_file_if_exists(session_dir.join("acp.json"))?;
+    }
     match fs::remove_dir(&session_dir) {
         Ok(()) => {}
         Err(error)
@@ -693,6 +731,18 @@ pub(super) fn interactive_session_archived(
 }
 
 impl TuiApp {
+    pub(super) fn publish_session_snapshot(&mut self, mut records: Vec<InteractiveSessionRecord>) {
+        let owners = self
+            .interactive_sessions
+            .iter()
+            .filter_map(|r| r.live_tab_id.map(|tab| (r.id, tab)))
+            .collect::<BTreeMap<_, _>>();
+        for record in &mut records {
+            record.live_tab_id = owners.get(&record.id).copied();
+        }
+        self.interactive_sessions = records;
+    }
+
     pub(super) fn add_interactive_session(
         &mut self,
         record: InteractiveSessionRecord,
@@ -744,9 +794,16 @@ impl TuiApp {
         session_id: Uuid,
         requested_model: Option<String>,
         requested_service_tier: Option<String>,
+        acp_launch: Option<InteractiveLaunchOptions>,
     ) -> Option<u32> {
         self.update_interactive_session(session_id, |record| {
-            record.push_pending_turn(requested_model, requested_service_tier)
+            let index = record.push_pending_turn(requested_model, requested_service_tier);
+            record
+                .turns
+                .last_mut()
+                .expect("newly appended turn")
+                .acp_launch = acp_launch;
+            index
         })
         .and_then(|update| update.persistence.ok().map(|()| update.result))
     }
@@ -890,7 +947,16 @@ impl TuiApp {
         if let Some(tab_id) = record.live_tab_id
             && self.session_tab_matches(tab_id, session_id)
         {
+            if self.pane_tree.pane_for_tab(tab_id).is_none() {
+                self.pane_tree.insert_tab(self.active_pane_id, tab_id, None);
+            }
             self.activate_tab_by_id(tab_id);
+            return;
+        }
+        if record.acp == Some(true) && self.owns_workspace() {
+            if let Err(error) = self.reopen_acp_session(&record) {
+                self.error_message = Some(format!("{error:#}"));
+            }
             return;
         }
         if let Some(path) = record
@@ -1089,8 +1155,16 @@ mod tests {
         )
         .unwrap();
 
+        let mut linked = record.clone();
+        linked.id = Uuid::new_v4();
+        linked.linked_session = Some(session_id);
+        linked.transcript_path = None;
+        linked.log_paths.clear();
+        save_interactive_session(&root, &linked).unwrap();
         cleanup_interactive_session(&root, session_id).unwrap();
         assert!(!transcript.exists());
+        assert!(attachment_path.exists());
+        cleanup_interactive_session(&root, linked.id).unwrap();
         assert!(!attachment_path.exists());
         assert!(!terminal_result_path.exists());
         assert!(!interactive_session_metadata_path(&root, session_id).exists());
@@ -1392,24 +1466,122 @@ mod tests {
         let owner = TuiApp::new(root.clone()).unwrap();
         assert!(owner.owns_workspace());
 
+        let transcript = interactive_transcript_dir(&root).join("owner.md");
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(&transcript, "owned transcript").unwrap();
         let mut record = InteractiveSessionRecord::new(
-            InteractiveHarness::Codex,
+            InteractiveHarness::Antigravity,
             "Owned live session".to_owned(),
             root.clone(),
-            None,
+            Some(transcript.clone()),
             Vec::new(),
             Vec::new(),
             17,
         );
+        record.acp = Some(true);
         let turn_index = record.push_pending_turn(Some("gpt-5.3-codex".to_owned()), None);
         record.mark_turn_running(Some(turn_index), 3);
         save_interactive_session(&root, &record).unwrap();
 
-        let passive = TuiApp::new(root.clone()).unwrap();
+        let mut passive = TuiApp::new(root.clone()).unwrap();
         assert!(!passive.owns_workspace());
+        passive.interactive_sessions = load_interactive_sessions(&root).unwrap();
+        passive.open_interactive_session_card(record.id);
+        assert!(
+            matches!(passive.active_pane_tab().map(|t| &t.kind), Some(MainTabKind::File(tab)) if tab.path == transcript)
+        );
         let persisted: InteractiveSessionRecord =
             read_json(interactive_session_metadata_path(&root, record.id)).unwrap();
+        assert_eq!(persisted.live_tab_id, Some(17));
         assert_eq!(persisted.status, InteractiveSessionStatus::Running);
+    }
+
+    #[test]
+    fn acp_reopen_recovers_recent_history_and_keeps_the_launch_that_failed() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        let dir = forgra_root(&root).join(super::super::codex_session::CODEX_SESSION_LOG_DIR);
+        fs::create_dir_all(&dir).unwrap();
+        let transcript = dir.join("chat.md");
+        let encode = |body: &str| {
+            crate::artifacts::encode_transcript_event(&crate::artifacts::TranscriptEvent::agent(
+                body,
+            ))
+            .unwrap()
+        };
+        let history = encode("omitted early turn")
+            + &encode(&"diff line\n".repeat(40000))
+            + &encode("recent answer")
+            + "<!-- forgra:transcript-v3 {";
+        fs::write(&transcript, history).unwrap();
+        let mut record = InteractiveSessionRecord::new(
+            InteractiveHarness::Antigravity,
+            "saved chat".into(),
+            root.clone(),
+            Some(transcript),
+            vec![dir.join("chat.jsonl")],
+            vec![],
+            11,
+        );
+        record.acp = Some(true);
+        let launch = InteractiveLaunchOptions {
+            prompt: "old prompt".into(),
+            skill: None,
+            preset: Default::default(),
+            harness_options: Default::default(),
+            image_attachments: vec![],
+        };
+        let first = record.push_pending_turn(None, None);
+        record.turns.last_mut().unwrap().acp_launch = Some(launch.clone());
+        record.mark_turn_running(Some(first), 1);
+        record.mark_terminal(InteractiveSessionStatus::Completed);
+        save_interactive_session(&root, &record).unwrap();
+        app.interactive_sessions = load_interactive_sessions(&root).unwrap();
+        app.open_interactive_session_card(record.id);
+        let tab_id = app.active_pane_tab_id().unwrap();
+        let index = app.tab_index_by_id(tab_id).unwrap();
+        let MainTabKind::CodexSession(tab) = &mut app.tabs[index].kind else {
+            panic!("ACP chat did not reopen");
+        };
+        assert!(
+            tab.semantic_transcript
+                .iter()
+                .any(|e| e.body().contains("recent answer"))
+        );
+        assert!(
+            !tab.semantic_transcript
+                .iter()
+                .any(|e| e.body().contains("omitted early turn"))
+        );
+        tab.active_turn_generation = Some(2);
+        tab.active_turn_index = Some(first + 1);
+        for prompt in ["failed follow-up", "queued follow-up"] {
+            app.add_interactive_session_pending_turn(
+                record.id,
+                None,
+                None,
+                Some(InteractiveLaunchOptions {
+                    prompt: prompt.into(),
+                    ..launch.clone()
+                }),
+            )
+            .unwrap();
+        }
+        app.handle_codex_session_event(tab_id, CodexSessionEvent::AcpLaunchStarted);
+        app.handle_codex_session_event(
+            tab_id,
+            CodexSessionEvent::Failed {
+                error: "missing provider session".into(),
+            },
+        );
+        let saved: InteractiveSessionRecord =
+            read_json(interactive_session_metadata_path(&root, record.id)).unwrap();
+        let failed = saved.turns.last().unwrap();
+        assert_eq!(failed.status, InteractiveSessionTurnStatus::Failed);
+        assert_eq!(
+            failed.acp_launch.as_ref().unwrap().prompt,
+            "failed follow-up"
+        );
     }
 
     #[test]

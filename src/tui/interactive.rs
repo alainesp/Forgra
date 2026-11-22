@@ -70,6 +70,10 @@ impl InteractiveHarness {
         self.info().kind
     }
 
+    pub(super) fn uses_native_chat(self) -> bool {
+        matches!(self, Self::Codex | Self::Antigravity)
+    }
+
     fn info(self) -> &'static InteractiveHarnessInfo {
         INTERACTIVE_AGENT_INFOS
             .iter()
@@ -78,7 +82,8 @@ impl InteractiveHarness {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum InteractivePreset {
     #[default]
     Default,
@@ -337,6 +342,19 @@ impl TuiApp {
         options: InteractiveLaunchOptions,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
+        if harness.harness == InteractiveHarness::Antigravity {
+            if options.prompt.trim().is_empty() && options.image_attachments.is_empty() {
+                self.open_existing_dashboard_or_create();
+                self.composer.mode = ComposerMode::Interactive;
+                self.composer.interactive_harness = harness.harness;
+                self.composer.focus = ComposerFocus::Prompt;
+                self.focus_pane = FocusPane::Composer;
+                return Ok(());
+            }
+            self.composer.interactive_harness = harness.harness;
+            self.open_codex_session_tab(options, app_tx);
+            return Ok(());
+        }
         let tab_id = self.next_tab_id;
         let cwd = self.current_target_dir()?;
         let project_environment = self.project_environment_for_new_session(&cwd);
@@ -583,6 +601,10 @@ pub(super) fn spawn_interactive_tab(
     if harness.harness == InteractiveHarness::Codex {
         bail!("Codex interactive PTY tabs have been replaced by app-server structured sessions");
     }
+    anyhow::ensure!(
+        harness.harness != InteractiveHarness::Antigravity,
+        "Antigravity interactive sessions require ACP"
+    );
     let InteractiveCommandLaunch {
         args,
         initial_input,

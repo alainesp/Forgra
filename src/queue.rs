@@ -63,7 +63,9 @@ use crate::workflows::types::{
     FinalWorkflowResult, RunChecksResult, StepKind, ToolSpec,
     validate_conflict_resolution_contract,
 };
-use crate::workflows::types::{HarnessRole, PermissionPosture, StepArtifactFormat, StepMode};
+use crate::workflows::types::{
+    HarnessKind, HarnessRole, PermissionPosture, StepArtifactFormat, StepMode,
+};
 
 pub const QUEUE_DIR: &str = "queue";
 const LOGS_DIR: &str = "logs";
@@ -617,6 +619,16 @@ pub struct QueueConflictResolutionMetadata {
     pub pending_question: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_answer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_target: Option<DirectTargetConflict>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectTargetConflict {
+    operation: DirectConflictOperation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<String>,
+    scope: DirectRecoveryScopeSnapshot,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1145,6 +1157,13 @@ impl QueueStore {
         if item.status == QueueItemStatus::Running {
             bail!("cannot retry a running queue item");
         }
+        let direct = item.conflict_resolution.clone().filter(|metadata| {
+            metadata.direct_target.is_some()
+                && matches!(
+                    item.status,
+                    QueueItemStatus::Conflict | QueueItemStatus::WaitingForUser
+                )
+        });
         let preserved_rehearsal = preserved_task_delivery_rehearsal_for_retry(&item);
         let preserved_conflict = if preserved_rehearsal.is_none() {
             preserved_task_delivery_conflict_for_retry(&item)
@@ -1173,6 +1192,12 @@ impl QueueStore {
             self.cleanup_conflict_resolution_lease(&mut item, true)?;
         }
         item.reset_to_pending();
+        if let Some(mut metadata) = direct {
+            // An explicit retry follows the manual resolution path.
+            metadata.pending_question = None;
+            metadata.question_answer = None;
+            item.conflict_resolution = Some(metadata);
+        }
         if let Some(rehearsal) = preserved_rehearsal {
             item.task_delivery_rehearsal = Some(rehearsal);
         } else if let Some(preserved) = preserved_conflict {
@@ -1230,6 +1255,14 @@ impl QueueStore {
         if conflict.pending_question.is_none() {
             bail!("queue item {id} has no pending conflict question");
         }
+        crate::harness_adapters::AcpRecovery::record_queue_answer(
+            &self.logs_dir().join(format!("{id}-acp.json")),
+            conflict
+                .pending_question
+                .as_deref()
+                .expect("checked pending question"),
+            answer,
+        )?;
         conflict.question_answer = Some(answer.to_owned());
         conflict.pending_question = None;
         item.ai_conflict_recovery_attempted = false;
@@ -2749,7 +2782,8 @@ enum TaskDeliveryFinishOutcome {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum DirectConflictOperation {
     Rebase,
     Merge,
@@ -2760,6 +2794,31 @@ enum DirectConflictOperation {
 }
 
 impl DirectConflictOperation {
+    fn identity(self, repo: &GitRepo) -> Result<Option<String>> {
+        use sha2::{Digest, Sha256};
+        let marker = match self {
+            Self::Merge => "MERGE_HEAD",
+            Self::CherryPick => "CHERRY_PICK_HEAD",
+            Self::Revert => "REVERT_HEAD",
+            Self::Rebase => "REBASE_HEAD",
+            Self::Am => "rebase-apply/patch",
+            Self::ApplyThreeWay => {
+                // Plain apply has no operation ref. Its unmerged stages identify the patch inputs.
+                let stages =
+                    crate::git::run_git_bytes_at(&repo.root, ["ls-files", "--unmerged", "-z"])?;
+                return Ok((!stages.is_empty()).then(|| format!("{:x}", Sha256::digest(stages))));
+            }
+        };
+        let path = git_state_path(repo, marker)?;
+        match fs::read(&path) {
+            Ok(bytes) => Ok((!bytes.is_empty()).then(|| format!("{:x}", Sha256::digest(bytes)))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => {
+                Err(error).with_context(|| format!("reading paused Git operation {path}"))
+            }
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Rebase => "rebase",
@@ -2799,18 +2858,9 @@ enum DirectRecoveryValidationPhase {
     AfterContinue,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct DirectRecoveryScopeSnapshot {
-    dirty_paths: BTreeMap<String, DirtyPathSnapshot>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DirtyPathSnapshot {
-    status_entries: Vec<GitStatusEntry>,
-    cached_diff: String,
-    worktree_diff: String,
-    index_entries: String,
-    worktree_hash: Option<String>,
+    dirty_paths: BTreeMap<String, String>,
 }
 
 impl DirectRecoveryScopeSnapshot {
@@ -2827,7 +2877,7 @@ impl DirectRecoveryScopeSnapshot {
             }
             dirty_paths.insert(
                 path.clone(),
-                DirtyPathSnapshot::capture(repo, &path, &status_entries)?,
+                dirty_path_fingerprint(repo, &path, &status_entries)?,
             );
         }
         Ok(Self { dirty_paths })
@@ -2841,7 +2891,7 @@ impl DirectRecoveryScopeSnapshot {
         let status_entries = repo.dirty_status_entries()?;
         let mut changed = Vec::new();
         for (path, before) in &self.dirty_paths {
-            let after = DirtyPathSnapshot::capture(repo, path, &status_entries)?;
+            let after = dirty_path_fingerprint(repo, path, &status_entries)?;
             if &after != before {
                 changed.push(path.clone());
             }
@@ -2850,34 +2900,40 @@ impl DirectRecoveryScopeSnapshot {
     }
 }
 
-impl DirtyPathSnapshot {
-    fn capture(repo: &GitRepo, path: &str, status_entries: &[GitStatusEntry]) -> Result<Self> {
-        let status_entries = status_entries
-            .iter()
-            .filter(|entry| entry.touches_path(path))
-            .cloned()
-            .collect();
-        let cached_diff = git_path_output(repo, ["diff", "--cached", "--binary", "--", path])?;
-        let worktree_diff = git_path_output(repo, ["diff", "--binary", "--", path])?;
-        let index_entries = git_path_output(repo, ["ls-files", "--stage", "--", path])?;
-        let worktree_path = repo.root.join(path);
-        let worktree_hash = if worktree_path.is_file() {
-            Some(
-                git_path_output(repo, ["hash-object", "--", path])?
-                    .trim()
-                    .to_owned(),
-            )
-        } else {
-            None
-        };
-        Ok(Self {
-            status_entries,
+fn dirty_path_fingerprint(
+    repo: &GitRepo,
+    path: &str,
+    status_entries: &[GitStatusEntry],
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let entries = status_entries
+        .iter()
+        .filter(|entry| entry.touches_path(path))
+        .map(|entry| (&entry.status, &entry.paths))
+        .collect::<Vec<_>>();
+    let cached_diff = git_path_output(repo, ["diff", "--cached", "--binary", "--", path])?;
+    let worktree_diff = git_path_output(repo, ["diff", "--binary", "--", path])?;
+    let index_entries = git_path_output(repo, ["ls-files", "--stage", "--", path])?;
+    let worktree_path = repo.root.join(path);
+    let worktree_hash = if worktree_path.is_file() {
+        Some(
+            git_path_output(repo, ["hash-object", "--", path])?
+                .trim()
+                .to_owned(),
+        )
+    } else {
+        None
+    };
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(
+            entries,
             cached_diff,
             worktree_diff,
             index_entries,
-            worktree_hash,
-        })
-    }
+            worktree_hash
+        ))?)
+    ))
 }
 
 #[cfg(test)]
@@ -3174,7 +3230,10 @@ impl QueueExecutor {
         self.store
             .append_log(item.id, format!("remote sync reason: {reason}"))?;
         let repo = GitRepo::require(self.store.base())?;
-        if self.try_continue_existing_direct_target_resolution(item, &repo, None)? {
+        if self
+            .try_continue_existing_direct_target_resolution(item, &repo, None)
+            .await?
+        {
             return Ok(());
         }
         self.set_phase(item, QueuePhase::CheckClean)?;
@@ -3809,7 +3868,10 @@ impl QueueExecutor {
         }
 
         let repo = GitRepo::require(self.store.base())?;
-        if self.try_continue_existing_direct_target_resolution(item, &repo, Some(&args))? {
+        if self
+            .try_continue_existing_direct_target_resolution(item, &repo, Some(&args))
+            .await?
+        {
             self.finish_queue_commit_after_direct_recovery(item, &repo, &args, queue_commit)
                 .await?;
             return Ok(());
@@ -3915,19 +3977,46 @@ impl QueueExecutor {
         };
 
         let target_head = repo.head_sha()?;
-        let pre_recovery_scope = DirectRecoveryScopeSnapshot::capture(repo, &conflicts)?;
-        self.set_phase(item, QueuePhase::ResolvingConflicts)?;
+        let scope = DirectRecoveryScopeSnapshot::capture(repo, &conflicts)?;
         item.ai_conflict_recovery_conflicted_paths = conflicts.clone();
         item.conflict_resolution = Some(QueueConflictResolutionMetadata {
-            base_head: Some(target_head.clone()),
+            base_head: Some(target_head),
             attempt_count: 1,
-            pooled_worktree_path: None,
-            resolved_patch_path: None,
-            failure_reason: None,
-            pending_question: None,
-            question_answer: None,
+            direct_target: Some(DirectTargetConflict {
+                operation,
+                identity: operation.identity(repo)?,
+                scope,
+            }),
+            ..Default::default()
         });
-        self.store.write_item(item)?;
+        self.resolve_direct_target_conflict(item, repo, operation, source_label, git_output)
+            .await?;
+        Ok(true)
+    }
+
+    async fn resolve_direct_target_conflict(
+        &self,
+        item: &mut QueueItem,
+        repo: &GitRepo,
+        operation: DirectConflictOperation,
+        source_label: &str,
+        git_output: &str,
+    ) -> Result<()> {
+        let metadata = item
+            .conflict_resolution
+            .as_ref()
+            .context("missing direct-target conflict state")?;
+        let target_head = metadata
+            .base_head
+            .clone()
+            .context("missing direct-target conflict HEAD")?;
+        let conflicts = item.ai_conflict_recovery_conflicted_paths.clone();
+        let pre_recovery_scope = metadata
+            .direct_target
+            .as_ref()
+            .map(|d| d.scope.clone())
+            .unwrap_or_default();
+        self.set_phase(item, QueuePhase::ResolvingConflicts)?;
         if !self.consume_ai_conflict_recovery_attempt(item)? {
             self.mark_ai_conflict_recovery_failed(
                 item,
@@ -3935,7 +4024,6 @@ impl QueueExecutor {
             )?;
             bail!("AI conflict recovery was already attempted for this queue item");
         }
-
         let context = QueueConflictResolutionContext {
             title: format!(
                 "Resolve the target worktree conflicts for queued {}.",
@@ -3958,16 +4046,76 @@ impl QueueExecutor {
             &conflicts,
             Some(&target_head),
             Some(&pre_recovery_scope),
-        )?;
-        Ok(true)
+        )
     }
 
-    fn try_continue_existing_direct_target_resolution(
+    async fn try_continue_existing_direct_target_resolution(
         &self,
         item: &mut QueueItem,
         repo: &GitRepo,
         command_args: Option<&[String]>,
     ) -> Result<bool> {
+        if let Some(metadata) = item
+            .conflict_resolution
+            .as_ref()
+            .filter(|m| m.direct_target.is_some() || m.question_answer.is_some())
+        {
+            let answered = metadata.question_answer.is_some();
+            let operation = direct_conflict_operation(repo, command_args)?;
+            let matches = match (operation, &metadata.direct_target) {
+                (Some(operation), Some(saved)) if operation == saved.operation => {
+                    // Staging a manual plain-apply resolution removes its unmerged stages.
+                    (!answered && operation == DirectConflictOperation::ApplyThreeWay)
+                        || (saved.identity.is_some() && operation.identity(repo)? == saved.identity)
+                }
+                _ => false,
+            };
+            let conflicts = item.ai_conflict_recovery_conflicted_paths.clone();
+            if !matches
+                || (command_args.is_none() && operation != Some(DirectConflictOperation::Rebase))
+                || metadata.base_head.as_deref() != Some(repo.head_sha()?.as_str())
+                || conflicts.is_empty()
+                || repo
+                    .conflicted_paths()?
+                    .iter()
+                    .any(|path| !conflicts.contains(path))
+            {
+                self.mark_ai_conflict_recovery_failed(
+                    item,
+                    "the paused target conflict no longer matches the saved operation",
+                )?;
+                bail!("the paused target conflict no longer matches the saved operation");
+            }
+            let saved = metadata
+                .direct_target
+                .as_ref()
+                .expect("validated operation");
+            if answered {
+                let source = command_args
+                    .map(|args| format!("git {}", redacted_command_line(args)))
+                    .unwrap_or_else(|| "remote sync rebase".into());
+                self.resolve_direct_target_conflict(
+                    item,
+                    repo,
+                    saved.operation,
+                    &source,
+                    "Resuming the existing conflict after a user answer.",
+                )
+                .await?;
+            } else {
+                let scope = saved.scope.clone();
+                let head = metadata.base_head.clone();
+                self.finish_direct_target_conflict_recovery(
+                    item,
+                    repo,
+                    saved.operation,
+                    &conflicts,
+                    head.as_deref(),
+                    Some(&scope),
+                )?;
+            }
+            return Ok(true);
+        }
         if !item.ai_conflict_recovery_attempted {
             return Ok(false);
         }
@@ -4063,6 +4211,19 @@ impl QueueExecutor {
             return Err(error);
         }
 
+        if let Some(saved) = item
+            .conflict_resolution
+            .as_ref()
+            .and_then(|metadata| metadata.direct_target.as_ref())
+            && operation != DirectConflictOperation::ApplyThreeWay
+            && (saved.identity.is_none() || operation.identity(repo)? != saved.identity)
+        {
+            self.mark_ai_conflict_recovery_failed(
+                item,
+                "the target Git operation changed before continuation",
+            )?;
+            bail!("the target Git operation changed before continuation");
+        }
         let Some(args) = operation.continue_args() else {
             self.store.append_log(
                 item.id,
@@ -4072,7 +4233,11 @@ impl QueueExecutor {
         };
 
         self.set_phase(item, QueuePhase::RunningGit)?;
-        let output = run_git_raw_at(&repo.root, args.iter().copied())?;
+        let output = crate::git::run_git_raw_with_env_at(
+            &repo.root,
+            args.iter().copied(),
+            [("GIT_EDITOR", "true"), ("GIT_SEQUENCE_EDITOR", "true")],
+        )?;
         self.log_git_output(item, &output)?;
         if !output.success {
             let failure = format!(
@@ -4653,7 +4818,12 @@ impl QueueExecutor {
                 )?;
                 bail!("AI conflict recovery retry was already attempted after the user answer");
             }
-            let conflicts = GitRepo::conflicted_paths_at(&rehearsal_worktree)?;
+            let mut conflicts = GitRepo::conflicted_paths_at(&rehearsal_worktree)?;
+            for path in &item.ai_conflict_recovery_conflicted_paths {
+                if !conflicts.contains(path) {
+                    conflicts.push(path.clone());
+                }
+            }
             let rehearsal_process_cwd =
                 mirrored_task_process_cwd(&repo.root, &rehearsal_worktree, &metadata.target)?;
             let context = QueueConflictResolutionContext {
@@ -4764,6 +4934,7 @@ impl QueueExecutor {
                 item.error = Some(format!("patch did not apply: {}", apply.stderr.trim()));
                 bail!("patch did not apply");
             }
+            item.ai_conflict_recovery_conflicted_paths = conflicts.clone();
             item.conflict_resolution = Some(QueueConflictResolutionMetadata {
                 base_head: Some(base_head.to_owned()),
                 attempt_count,
@@ -4772,6 +4943,7 @@ impl QueueExecutor {
                 failure_reason: None,
                 pending_question: None,
                 question_answer: None,
+                direct_target: None,
             });
             self.store.write_item(item)?;
             self.set_phase(item, QueuePhase::ResolvingConflicts)?;
@@ -5104,6 +5276,7 @@ impl QueueExecutor {
         }
         if let Some(conflict_resolution) = item.conflict_resolution.as_mut() {
             conflict_resolution.failure_reason = Some(failure.to_owned());
+            conflict_resolution.question_answer = None;
         }
         item.status = QueueItemStatus::Conflict;
         item.error = Some(AI_CONFLICT_RECOVERY_FAILED_ERROR.to_owned());
@@ -5130,11 +5303,22 @@ impl QueueExecutor {
             &model_catalog,
             HarnessRole::ConflictResolution,
         );
+        let answer = item
+            .conflict_resolution
+            .as_ref()
+            .and_then(|c| c.question_answer.as_deref());
+        let (acp_recovery, clarification) =
+            if profile.harness.real_kind() == HarnessKind::Antigravity {
+                let (recovery, clarification) = crate::harness_adapters::AcpRecovery::for_queue(
+                    self.store.logs_dir().join(format!("{}-acp.json", item.id)),
+                    answer,
+                )?;
+                (Some(recovery), clarification)
+            } else {
+                (None, answer.map(str::to_owned))
+            };
         let source_context = context.source.clone()
-            + &item
-                .conflict_resolution
-                .as_ref()
-                .and_then(|metadata| metadata.question_answer.as_deref())
+            + &clarification
                 .map(|answer| {
                     format!(
                         "\n\nLatest explicit user answer to the prior intent question:\n{answer}"
@@ -5163,6 +5347,21 @@ impl QueueExecutor {
         )?)?;
         let codex_process_owner = CodexProcessPool::global()
             .acquire_owner_with_environment(process_cwd, project_environment.clone())?;
+        let acp_logs = if acp_recovery.is_some() {
+            HarnessExecutionOutput {
+                stdout_log_path: Some(
+                    self.store
+                        .logs_dir()
+                        .join(format!("{}-acp.stdout", item.id)),
+                ),
+                transcript_log_path: Some(
+                    self.store.logs_dir().join(format!("{}-acp.md", item.id)),
+                ),
+                ..Default::default()
+            }
+        } else {
+            HarnessExecutionOutput::default()
+        };
         let request = HarnessRequest {
             harness: profile.harness,
             harness_role: Some(HarnessRole::ConflictResolution),
@@ -5180,13 +5379,14 @@ impl QueueExecutor {
             options: profile.harness_options(),
             execution: HarnessExecution::new(
                 HarnessExecutionControl::default(),
-                HarnessExecutionOutput::default(),
+                acp_logs,
                 HarnessExecutionTerminal::default(),
                 HarnessExecutionWorkspace::new(
                     Some(codex_process_owner),
                     Some(cwd.to_path_buf()),
                     project_environment,
                 )
+                .with_acp_recovery(acp_recovery)
                 .with_prompt_snapshot(item.prompt_snapshot.clone()),
             ),
         };
@@ -5201,7 +5401,30 @@ impl QueueExecutor {
         {
             Ok(execution) => execution,
             Err(error) => {
-                let failure = format!("running git_conflict_resolution harness: {error:#}");
+                if let Some(q) =
+                    error.downcast_ref::<crate::structured_output::PendingHarnessQuestion>()
+                {
+                    let choices = q
+                        .question
+                        .options
+                        .iter()
+                        .map(|o| format!("{} ({})", o.label, o.description))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.wait_for_conflict_answer(
+                        item,
+                        &format!("{}\n{choices}", q.question.question),
+                    )?;
+                    bail!("AI conflict recovery is waiting for a user answer");
+                }
+                let failure = if error.is::<crate::harness_adapters::LiveAcpPermissionRequired>() {
+                    format!(
+                        "This ACP permission requires live review. Resolve and stage the originally conflicted paths in {cwd}, leave the Git operation in place, then run 'forgra queue retry {}'.",
+                        item.id
+                    )
+                } else {
+                    format!("running git_conflict_resolution harness: {error:#}")
+                };
                 self.mark_ai_conflict_recovery_failed(item, &failure)?;
                 return Err(anyhow!(failure));
             }
@@ -5221,19 +5444,7 @@ impl QueueExecutor {
                     .expect("validated intent ambiguity question")
                     .trim()
                     .to_owned();
-                if let Some(metadata) = item.conflict_resolution.as_mut() {
-                    metadata.pending_question = Some(question.clone());
-                    metadata.question_answer = None;
-                    metadata.failure_reason = None;
-                }
-                item.status = QueueItemStatus::WaitingForUser;
-                item.phase = QueuePhase::WaitingForUser;
-                item.error = Some(question.clone());
-                self.store.append_log(
-                    item.id,
-                    format!("AI conflict recovery is waiting for user: {question}"),
-                )?;
-                self.store.write_item(item)?;
+                self.wait_for_conflict_answer(item, &question)?;
                 bail!("AI conflict recovery is waiting for a user answer");
             }
             let failure = format!(
@@ -5249,6 +5460,22 @@ impl QueueExecutor {
         }
         item.error = None;
         Ok(())
+    }
+
+    fn wait_for_conflict_answer(&self, item: &mut QueueItem, question: &str) -> Result<()> {
+        if let Some(metadata) = item.conflict_resolution.as_mut() {
+            metadata.pending_question = Some(question.into());
+            metadata.question_answer = None;
+            metadata.failure_reason = None;
+        }
+        item.status = QueueItemStatus::WaitingForUser;
+        item.phase = QueuePhase::WaitingForUser;
+        item.error = Some(question.into());
+        self.store.append_log(
+            item.id,
+            format!("AI conflict recovery is waiting for user: {question}"),
+        )?;
+        self.store.write_item(item)
     }
 
     fn rework_run_after_queue_check_failure(
@@ -10383,21 +10610,40 @@ mod tests {
 
         let fake = Arc::new(FakeHarnessAdapter::with_actions([(
             "queue_conflict_resolution".to_owned(),
-            vec![FakeAction::json_with_effects(
-                resolved_response("resolved remote rebase"),
-                [FakeEffect::write_file_and_stage(
-                    "README.md".to_owned(),
-                    "resolved remote\n".to_owned(),
-                )],
-            )],
+            vec![
+                FakeAction::ask_user(crate::harness_adapters::HarnessUserQuestion {
+                    kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
+                    question: "Keep the remote wording?".into(),
+                    options: vec![],
+                }),
+                FakeAction::json_with_effects(
+                    resolved_response("resolved remote rebase"),
+                    [FakeEffect::write_file_and_stage(
+                        "README.md".to_owned(),
+                        "resolved remote\n".to_owned(),
+                    )],
+                ),
+            ],
         )]));
         let mut adapters = HarnessAdapterMap::new();
         adapters.insert(HarnessKind::Codex, fake.clone());
 
-        let report = QueueExecutor::new(root.clone(), adapters)
+        let executor = QueueExecutor::new(root.clone(), adapters);
+        let pause = executor
             .drain()
             .await
+            .unwrap()
+            .blocked
+            .expect("paused resolver");
+        let queue = QueueStore::new(root.clone());
+        assert_eq!(
+            queue.read_item(pause.id).unwrap().status,
+            QueueItemStatus::WaitingForUser
+        );
+        queue
+            .answer_conflict_question(pause.id, "Keep the remote wording.")
             .unwrap();
+        let report = executor.drain().await.unwrap();
 
         assert_eq!(report.processed, 1);
         assert!(report.blocked.is_none());
@@ -10415,7 +10661,8 @@ mod tests {
         assert!(item.ai_conflict_recovery_attempted);
         assert_eq!(item.status, QueueItemStatus::Succeeded);
         let requests = fake.requests();
-        assert_eq!(requests.len(), 1);
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].prompt.contains("Keep the remote wording."));
         assert_eq!(requests[0].cwd, root);
         assert!(requests[0].prompt.contains("remote sync rebase"));
     }
@@ -10428,21 +10675,40 @@ mod tests {
         enqueue_git_command(&root, args.clone(), false).unwrap();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([(
             "queue_conflict_resolution".to_owned(),
-            vec![FakeAction::json_with_effects(
-                resolved_response(case.label()),
-                [FakeEffect::write_file_and_stage(
-                    "README.md".to_owned(),
-                    format!("resolved {}\n", case.label()),
-                )],
-            )],
+            vec![
+                FakeAction::ask_user(crate::harness_adapters::HarnessUserQuestion {
+                    kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
+                    question: "Keep the remote wording?".into(),
+                    options: vec![],
+                }),
+                FakeAction::json_with_effects(
+                    resolved_response(case.label()),
+                    [FakeEffect::write_file_and_stage(
+                        "README.md".to_owned(),
+                        format!("resolved {}\n", case.label()),
+                    )],
+                ),
+            ],
         )]));
         let mut adapters = HarnessAdapterMap::new();
         adapters.insert(HarnessKind::Codex, fake.clone());
 
-        let report = QueueExecutor::new(root.clone(), adapters)
+        let executor = QueueExecutor::new(root.clone(), adapters);
+        let pause = executor
             .drain()
             .await
+            .unwrap()
+            .blocked
+            .expect("paused resolver");
+        let queue = QueueStore::new(root.clone());
+        assert_eq!(
+            queue.read_item(pause.id).unwrap().status,
+            QueueItemStatus::WaitingForUser
+        );
+        queue
+            .answer_conflict_question(pause.id, "Keep the remote wording.")
             .unwrap();
+        let report = executor.drain().await.unwrap();
 
         if let Some(blocked) = report.blocked.as_ref() {
             let item = QueueStore::new(root.clone()).read_item(blocked.id).unwrap();
@@ -10467,7 +10733,8 @@ mod tests {
         assert_eq!(git_item.status, QueueItemStatus::Succeeded);
         assert!(git_item.ai_conflict_recovery_attempted);
         let requests = fake.requests();
-        assert_eq!(requests.len(), 1);
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].prompt.contains("Keep the remote wording."));
         assert_eq!(requests[0].cwd, root);
         assert!(requests[0].prompt.contains(case.label()));
         assert!(requests[0].prompt.contains("Source context:"));
@@ -10835,6 +11102,55 @@ mod tests {
                 .and_then(|metadata| metadata.failure_reason.as_deref())
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn direct_conflict_answer_requires_the_saved_merge_head() {
+        let (_temp, root) = temp_git_repo();
+        let args = prepare_direct_git_conflict(&root, DirectGitConflictCase::Merge);
+        let queued = enqueue_git_command(&root, args.clone(), false).unwrap();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "queue_conflict_resolution".to_owned(),
+            vec![FakeAction::ask_user(
+                crate::harness_adapters::HarnessUserQuestion {
+                    kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
+                    question: "Which wording?".into(),
+                    options: vec![],
+                },
+            )],
+        )]));
+        let mut adapters = HarnessAdapterMap::new();
+        adapters.insert(HarnessKind::Codex, fake.clone());
+        let executor = QueueExecutor::new(root.clone(), adapters);
+        let report = executor.drain().await.unwrap();
+        assert_eq!(
+            report.blocked.unwrap().status,
+            QueueItemStatus::WaitingForUser
+        );
+        let mut item = executor
+            .store
+            .answer_conflict_question(queued, "Keep target wording")
+            .unwrap();
+        let repo = GitRepo::require(&root).unwrap();
+        let saved = item
+            .conflict_resolution
+            .as_mut()
+            .unwrap()
+            .direct_target
+            .as_mut()
+            .unwrap();
+        assert_eq!(
+            saved.identity,
+            DirectConflictOperation::Merge.identity(&repo).unwrap()
+        );
+        saved.identity = Some("other paused merge".into());
+        let error = executor
+            .try_continue_existing_direct_target_resolution(&mut item, &repo, Some(&args))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("no longer matches"));
+        assert_eq!(fake.requests().len(), 1);
+        assert!(!repo.conflicted_paths().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -12156,6 +12472,7 @@ mod tests {
             failure_reason: None,
             pending_question: None,
             question_answer: None,
+            direct_target: None,
         });
         executor.store.write_item(&item).unwrap();
         let context = QueueConflictResolutionContext {
@@ -12433,6 +12750,7 @@ mod tests {
             failure_reason: Some("conflicts remain after AI resolution attempt".to_owned()),
             pending_question: None,
             question_answer: None,
+            direct_target: None,
         });
         queue_store.write_item(&item).unwrap();
         assert_eq!(
@@ -12553,6 +12871,7 @@ mod tests {
             failure_reason: Some("conflicts remain after AI resolution attempt".to_owned()),
             pending_question: None,
             question_answer: None,
+            direct_target: None,
         });
         queue_store.write_item(&item).unwrap();
         assert_pool_slot_leased_to(

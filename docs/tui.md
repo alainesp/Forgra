@@ -12,7 +12,7 @@ Startup acquires the workspace owner lock, loads lightweight config and durable 
 | --- | --- |
 | Side-panel visibility, auto-hide, active panel, width, and focus | Active-task output tabs |
 | Explorer expansion/selection and Git status/history selection/scroll | Live Codex app-server tabs |
-| Backlog selection/scroll and Charts filters | Claude Code, Antigravity, and opencode PTY tabs |
+| Backlog selection/scroll and Charts filters | Claude Code and opencode PTY tabs |
 | Prompt history | Local `/terminal` process tabs |
 | Core tabs; read-only file, Backlog detail, Git diff, and task detail tabs | Preview/render caches and collapsed paste markers |
 | A pane tree pruned to durable tabs, including Markdown source/preview mode | In-memory app-server thread/session state |
@@ -112,6 +112,8 @@ Dashboard automatic archiving uses `TaskMetadata.updated_at`. Only completed, de
 
 - Handle keyboard actions only for key-press events, never release or repeat events.
 - File, diff, Backlog-detail, and task-detail views are read-only. Settings persists configuration, while Queue exposes confirm, retry, and cancel actions. Markdown opens in preview, persists source/preview mode per durable tab, and rebuilds width-aware preview caches transiently.
+- Antigravity chats open in the native composer. Enter queues a follow-up. Alt+Enter steers the active turn. If a permission dialog or form is open, Forgra delivers steering after the answer. The stop control asks for confirmation and clears queued follow-ups. Closing the tab detaches the view.
+- In the TUI that owns the workspace, reopening an Antigravity dashboard card returns to the running chat or continues its saved ACP session. A passive TUI opens the saved transcript read-only. In a stopped chat, `/fresh` starts a linked session with the saved prompt and attachments. Use `/fresh <prompt>` to supply a new prompt. Earlier terminal cards open their saved transcripts.
 - Closing a live Codex session requires interruption confirmation. Closing an interactive PTY or local process requires kill confirmation. Shell focus/navigation shortcuts remain TUI-owned while ordinary main-focus keys go to the PTY.
 - `/git` creates queue work; `/terminal` creates a user-controlled local process rooted at the current target and can mutate it directly. They do not share lifecycle or mutation semantics.
 - Multi-line paste never submits automatically. Three or more physical lines render as one transient marker while preserving full prompt text; prompt history stores the expanded text.
@@ -201,7 +203,7 @@ KPI totals include known cost, unknown-price usage, elapsed step time, token mix
 
 Dashboard, task details, Charts, and limit forecasts use the same offline USD estimator. It prices saved usage at the rates effective on the estimate date. A retired deployment can therefore change a saved task’s cost to unknown. Charts includes workflow tasks only. [Catalog audit and scheduled changes](model-pricing.md)
 
-For Claude, OpenCode, and Antigravity workflow steps and standalone chats, Forgra reads usage reported by the launched session. Claude assistant message IDs and OpenCode request IDs identify repeated updates. Claude’s structured result can fill gaps in the transcript. Antigravity’s session-local title command observes cumulative usage and the current request. It returns the conversation title to the CLI. Request records contain billing metadata. A provider/model switch can produce several separately priced requests within a single chat card. Usage with no attributable model stays unpriced. [Claude structured output](https://code.claude.com/docs/en/headless) · [OpenCode events](https://opencode.ai/docs/api) · [Antigravity usage fields](https://antigravity.google/docs/cli/statusline/)
+For Claude, OpenCode, and Antigravity workflow steps and standalone chats, Forgra reads usage reported by the launched session. Claude assistant message IDs and OpenCode request IDs identify repeated updates. Claude’s structured result can fill gaps in the transcript. Antigravity ACP reports usage at turn completion. Forgra records these totals once. A turn with aggregate usage alone displays an unknown cost. Existing terminal sessions retain their historical estimates. [Claude structured output](https://code.claude.com/docs/en/headless) · [OpenCode events](https://opencode.ai/docs/api) · [Antigravity ACP](https://antigravity.google/docs/cli/acp/)
 
 The estimator subtracts cache reads and writes from total input before pricing ordinary input. Thresholds use the entire request’s input count. With missing request boundaries it assumes short context. Unclassified writes use the short retention price when available. An identifiable Gemini request in Antigravity with no reported billing provider uses an approximate Google API equivalent. Task details list the assumptions. An explicitly free rate displays as `$0.00`, `~` marks an approximation, `+` marks a subtotal with unpriced usage, and `$--` means no priced amount is available.
 

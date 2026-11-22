@@ -238,18 +238,26 @@ impl TuiApp {
         if self.live_interactive_count() > 0 {
             sessions.push("interactive");
         }
-        if self.live_codex_session_count() > 0 {
+        let live_codex = self
+            .tabs
+            .iter()
+            .any(|tab| matches!(&tab.kind, MainTabKind::CodexSession(s) if s.status.is_running() && s.harness == InteractiveHarness::Codex));
+        let live_antigravity = self
+            .tabs
+            .iter()
+            .any(|tab| matches!(&tab.kind, MainTabKind::CodexSession(s) if s.status.is_running() && s.harness == InteractiveHarness::Antigravity));
+        if live_codex {
             sessions.push("Codex");
+        }
+        if live_antigravity {
+            sessions.push("Antigravity");
         }
 
         match sessions.as_slice() {
             [] => String::new(),
             [session] => format!("{session} sessions"),
             [first, second] => format!("{first} and {second} sessions"),
-            _ => format!(
-                "{}, {}, and {} sessions",
-                sessions[0], sessions[1], sessions[2]
-            ),
+            [head @ .., last] => format!("{}, and {last} sessions", head.join(", ")),
         }
     }
 
@@ -992,7 +1000,7 @@ impl TuiApp {
     fn handle_composer_control_mouse_down(&mut self, column: u16, row: u16) -> bool {
         if let Some(hit) = self.codex_composer_control_hit_at(column, row) {
             self.activate_tab_by_id(hit.tab_id);
-            if hit.enabled {
+            if hit.enabled && !self.confirm_acp_stop(hit.tab_id) {
                 self.stop_codex_session_turn(hit.tab_id);
             }
             return true;

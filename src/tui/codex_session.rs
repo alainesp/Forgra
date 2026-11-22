@@ -12,12 +12,19 @@ use crate::codex_semantic::{
 use crate::harness_adapters::CodexUsageTracker;
 use serde_json::{Value, json};
 
+mod acp_chat;
+use acp_chat::run_acp_chat;
+
 const CODEX_SESSION_METHOD_TIMEOUT: Duration = Duration::from_secs(20);
 const CODEX_SESSION_STOP_BUTTON_ROWS: u16 = 3;
 pub(super) const CODEX_SESSION_LOG_DIR: &str = "codex-sessions";
 
 #[derive(Debug, Clone)]
 pub(super) struct CodexSessionTab {
+    pub(super) harness: InteractiveHarness,
+    pub(super) project_environment: crate::project_environment::ProjectCommandEnvironment,
+    pub(super) acp_settings: Option<crate::acp::Session>,
+    pub(super) steer: Option<mpsc::UnboundedSender<String>>,
     pub(super) session_id: Uuid,
     pub(super) title: String,
     pub(super) cwd: Utf8PathBuf,
@@ -44,6 +51,55 @@ pub(super) struct CodexSessionTab {
     pub(super) queued_turns: CodexQueuedTurns,
     pub(super) scroll: usize,
     pub(super) follow_tail: bool,
+}
+
+impl CodexSessionTab {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        harness: InteractiveHarness,
+        session_id: Uuid,
+        title: String,
+        cwd: Utf8PathBuf,
+        state_dir: Utf8PathBuf,
+        project_environment: crate::project_environment::ProjectCommandEnvironment,
+        output_buffer: SharedCodexSessionOutputBuffer,
+        markdown_log_path: Utf8PathBuf,
+        jsonl_log_path: Utf8PathBuf,
+        codex_process_owner: Option<Arc<CodexProcessOwner>>,
+    ) -> Self {
+        Self {
+            harness,
+            project_environment,
+            acp_settings: None,
+            steer: None,
+            session_id,
+            title,
+            cwd,
+            state_dir,
+            thread_id: None,
+            transcript: Vec::new(),
+            raw_transcript_version: 0,
+            transcript_overflow_bytes: 0,
+            transcript_overflow_chunks: 0,
+            semantic_transcript: Vec::new(),
+            semantic_transcript_version: 0,
+            semantic_overflow: SemanticOverflowStats::default(),
+            render_cache: None,
+            output_buffer,
+            markdown_log_path,
+            jsonl_log_path,
+            status: CodexSessionStatus::Idle,
+            turn_generation: 0,
+            active_turn_generation: None,
+            active_turn_index: None,
+            cancellation_token: CancellationToken::new(),
+            codex_process_owner,
+            pending_question: None,
+            queued_turns: CodexQueuedTurns::new(),
+            scroll: 0,
+            follow_tail: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -150,6 +206,10 @@ pub(super) fn codex_session_agent_state(tab: &CodexSessionTab) -> AgentSessionSt
 
 #[derive(Debug)]
 pub(super) enum CodexSessionEvent {
+    AcpLaunchStarted,
+    AcpOpened {
+        session: crate::acp::Session,
+    },
     Started {
         thread_id: String,
         requested_service_tier: String,
@@ -202,7 +262,20 @@ impl TuiApp {
         options: InteractiveLaunchOptions,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
-        let cwd = match codex_session_launch_dir(&self.target_input, &self.base_dir) {
+        self.open_native_chat(self.composer.interactive_harness, options, app_tx, None);
+    }
+    pub(in crate::tui) fn open_native_chat(
+        &mut self,
+        harness: InteractiveHarness,
+        options: InteractiveLaunchOptions,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        linked: Option<(Uuid, Utf8PathBuf)>,
+    ) {
+        let cwd = match linked
+            .as_ref()
+            .map(|(_, cwd)| Ok(cwd.clone()))
+            .unwrap_or_else(|| codex_session_launch_dir(&self.target_input, &self.base_dir))
+        {
             Ok(cwd) => cwd,
             Err(error) => {
                 self.error_message = Some(format!("{error:#}"));
@@ -210,8 +283,12 @@ impl TuiApp {
             }
         };
         let project_environment = self.project_environment_for_new_session(&cwd);
-        let codex_process_owner = match CodexProcessPool::global()
-            .acquire_owner_with_environment(&cwd, project_environment)
+        let codex_process_owner = match (harness == InteractiveHarness::Codex)
+            .then(|| {
+                CodexProcessPool::global()
+                    .acquire_owner_with_environment(&cwd, project_environment.clone())
+            })
+            .transpose()
         {
             Ok(owner) => owner,
             Err(error) => {
@@ -229,7 +306,8 @@ impl TuiApp {
         };
         let output_buffer =
             shared_codex_session_output_buffer(tab_id, log_paths.markdown.clone(), app_tx.clone());
-        let session_title = interactive_session_title(InteractiveHarness::Codex, &options);
+        let acp_launch = (harness == InteractiveHarness::Antigravity).then(|| options.clone());
+        let session_title = interactive_session_title(harness, &options);
         let session_attachments = options.image_attachments.clone();
         let (options, prompt_snapshot) = match catalog_interactive_launch_options(&cwd, options) {
             Ok(prepared) => prepared,
@@ -238,36 +316,32 @@ impl TuiApp {
                 return;
             }
         };
-        let mut tab = CodexSessionTab {
-            session_id: Uuid::new_v4(),
-            title: codex_session_title(&options),
-            cwd: cwd.clone(),
-            state_dir: self.state_dir.clone(),
-            thread_id: None,
-            transcript: Vec::new(),
-            raw_transcript_version: 0,
-            transcript_overflow_bytes: 0,
-            transcript_overflow_chunks: 0,
-            semantic_transcript: Vec::new(),
-            semantic_transcript_version: 0,
-            semantic_overflow: SemanticOverflowStats::default(),
-            render_cache: None,
-            output_buffer: output_buffer.clone(),
-            markdown_log_path: log_paths.markdown.clone(),
-            jsonl_log_path: log_paths.jsonl.clone(),
-            status: CodexSessionStatus::Idle,
-            turn_generation: 0,
-            active_turn_generation: None,
-            active_turn_index: None,
-            cancellation_token: CancellationToken::new(),
-            codex_process_owner: Some(codex_process_owner.clone()),
-            pending_question: None,
-            queued_turns: CodexQueuedTurns::new(),
-            scroll: 0,
-            follow_tail: true,
+        let tab_title = if harness == InteractiveHarness::Codex {
+            codex_session_title(&options)
+        } else {
+            format!(
+                "Antigravity {}",
+                match options.preset {
+                    InteractivePreset::Default => "chat",
+                    InteractivePreset::Plan => "plan",
+                    InteractivePreset::Review => "review",
+                }
+            )
         };
+        let mut tab = CodexSessionTab::new(
+            harness,
+            Uuid::new_v4(),
+            tab_title,
+            cwd.clone(),
+            self.state_dir.clone(),
+            project_environment,
+            output_buffer,
+            log_paths.markdown,
+            log_paths.jsonl,
+            codex_process_owner,
+        );
         let mut record = InteractiveSessionRecord::new(
-            InteractiveHarness::Codex,
+            harness,
             session_title,
             cwd,
             Some(tab.markdown_log_path.clone()),
@@ -275,11 +349,15 @@ impl TuiApp {
             session_attachments,
             tab_id,
         );
+        record.linked_session = linked.map(|(id, _)| id);
+        record.acp = (harness == InteractiveHarness::Antigravity).then_some(true);
         record.prompt_snapshot = Some(prompt_snapshot);
         let turn_index = record.push_pending_turn(
             options.harness_options.model.clone(),
-            Some(codex_requested_service_tier_label(&options).to_owned()),
+            (harness == InteractiveHarness::Codex)
+                .then(|| codex_requested_service_tier_label(&options).to_owned()),
         );
+        record.turns.last_mut().expect("first turn").acp_launch = acp_launch;
         tab.session_id = record.id;
         let launch = begin_codex_session_turn(tab_id, &mut tab, options, Some(turn_index));
         if let Err(error) = self.add_interactive_session(record) {
@@ -287,9 +365,9 @@ impl TuiApp {
             return;
         }
         self.composer.mode = ComposerMode::Interactive;
-        self.composer.interactive_harness = InteractiveHarness::Codex;
+        self.composer.interactive_harness = harness;
         self.push_tab_with_id_dashboard_pane(tab_id, MainTabKind::CodexSession(Box::new(tab)));
-        self.status_message = Some("Codex app-server session started".to_owned());
+        self.status_message = Some(format!("{} session started", harness.label()));
         spawn_codex_session_turn(launch, app_tx.clone());
     }
 
@@ -307,10 +385,15 @@ impl TuiApp {
         let MainTabKind::CodexSession(tab) = &self.tabs[index].kind else {
             return false;
         };
+        let harness = tab.harness;
+        if harness != self.composer.interactive_harness {
+            return false;
+        }
         let session_id = tab.session_id;
         let cwd = tab.cwd.clone();
         let is_running = tab.status.is_running();
-        let session_title = interactive_session_title(InteractiveHarness::Codex, &options);
+        let acp_launch = (harness == InteractiveHarness::Antigravity).then(|| options.clone());
+        let session_title = interactive_session_title(harness, &options);
         let existing_snapshot = self
             .interactive_sessions
             .iter()
@@ -345,30 +428,41 @@ impl TuiApp {
                 self.invalidate_task_dashboard_projection(None);
             }
         }
-        if is_running {
-            let turn_index = self.add_interactive_session_pending_turn(
-                session_id,
-                options.harness_options.model.clone(),
-                Some(codex_requested_service_tier_label(&options).to_owned()),
-            );
-            let MainTabKind::CodexSession(tab) = &mut self.tabs[index].kind else {
-                return false;
-            };
-            tab.queued_turns
-                .push_back_with_turn_index(options, turn_index);
-            tab.follow_tail = true;
-            self.status_message = Some(format!("queued Codex prompt ({})", tab.queued_turns.len()));
-            return true;
-        }
-        let session_attachments = options.image_attachments.clone();
         let turn_index = self.add_interactive_session_pending_turn(
             session_id,
             options.harness_options.model.clone(),
-            Some(codex_requested_service_tier_label(&options).to_owned()),
+            (harness == InteractiveHarness::Codex)
+                .then(|| codex_requested_service_tier_label(&options).to_owned()),
+            acp_launch,
         );
         let MainTabKind::CodexSession(tab) = &mut self.tabs[index].kind else {
             return false;
         };
+        if turn_index.is_none() {
+            self.error_message = Some(if is_running {
+                "Could not persist queued turn".into()
+            } else {
+                "Could not persist the new turn".into()
+            });
+            return true;
+        }
+        if is_running {
+            tab.queued_turns
+                .push_back_with_turn_index(options, turn_index);
+            tab.follow_tail = true;
+            self.status_message = Some(format!(
+                "queued {} prompt ({})",
+                harness.label(),
+                tab.queued_turns.len()
+            ));
+            return true;
+        }
+        let session_attachments = options.image_attachments.clone();
+        tab.output_buffer = shared_codex_session_output_buffer(
+            tab_id,
+            tab.markdown_log_path.clone(),
+            app_tx.clone(),
+        );
         let launch = begin_codex_session_turn(tab_id, tab, options, turn_index);
         self.mark_interactive_session_running(
             session_id,
@@ -415,7 +509,17 @@ impl TuiApp {
             return;
         }
         let mut clear_transcript_selection = false;
+        let harness = tab.harness.label();
         match event {
+            CodexSessionEvent::AcpLaunchStarted => {
+                let id = tab.session_id;
+                let index = tab.active_turn_index;
+                self.mark_interactive_session_turn_running(id, index, turn_generation);
+            }
+            CodexSessionEvent::AcpOpened { session } => {
+                tab.thread_id = Some(session.session_id.clone());
+                tab.acp_settings = Some(session);
+            }
             CodexSessionEvent::Started {
                 thread_id,
                 requested_service_tier,
@@ -483,7 +587,7 @@ impl TuiApp {
                 });
                 tab.status = CodexSessionStatus::Running;
                 self.clear_codex_session_question_dialog_state(&key);
-                self.status_message = Some("Codex session is waiting for input".to_owned());
+                self.status_message = Some(format!("{harness} session is waiting for input"));
             }
             CodexSessionEvent::Finished {
                 turn_index,
@@ -496,8 +600,7 @@ impl TuiApp {
                 let session_id = tab.session_id;
                 let continuation = app_tx.filter(|_| !tab.queued_turns.is_empty()).map(|_| {
                     let next_options = &tab.queued_turns[0];
-                    let session_title =
-                        interactive_session_title(InteractiveHarness::Codex, next_options);
+                    let session_title = interactive_session_title(tab.harness, next_options);
                     let session_attachments = next_options.image_attachments.clone();
                     (tab_id, session_title, session_attachments)
                 });
@@ -541,10 +644,10 @@ impl TuiApp {
                 });
                 self.clear_codex_session_question_dialog_state(&key);
                 if let (Some(app_tx), Some(next_turn)) = (app_tx, next_turn) {
-                    self.status_message = Some("started queued Codex prompt".to_owned());
+                    self.status_message = Some(format!("started queued {harness} prompt"));
                     spawn_codex_session_turn(next_turn, app_tx.clone());
                 } else {
-                    self.status_message = Some("Codex session finished".to_owned());
+                    self.status_message = Some(format!("{harness} session finished"));
                 }
             }
             CodexSessionEvent::Stopped => {
@@ -553,7 +656,7 @@ impl TuiApp {
                 stop_active_codex_session_turn(tab);
                 self.mark_interactive_session_killed(session_id);
                 self.clear_codex_session_question_dialog_state(&key);
-                self.status_message = Some("Codex turn stopped".to_owned());
+                self.status_message = Some(format!("{harness} turn stopped"));
             }
             CodexSessionEvent::Failed { error } => {
                 let key = UserQuestionKey::codex_session(tab_id, turn_generation);
@@ -707,7 +810,9 @@ impl TuiApp {
         tab_id: u64,
     ) {
         self.composer.mode = ComposerMode::Interactive;
-        self.composer.interactive_harness = InteractiveHarness::Codex;
+        if let Some(MainTabKind::CodexSession(s)) = self.tab_by_id(tab_id).map(|t| &t.kind) {
+            self.composer.interactive_harness = s.harness;
+        }
 
         let Some(state) = self.tab_by_id(tab_id).and_then(|tab| match &tab.kind {
             MainTabKind::CodexSession(session) => Some(codex_session_agent_state(session)),
@@ -1270,6 +1375,23 @@ impl TuiApp {
         if tab.active_turn_generation != Some(turn_generation) {
             bail!("Codex session question is stale");
         }
+        if let Some(q) = &tab.pending_question
+            && q.kind.is_acp()
+            && crate::acp::question_request_token(&q.question)
+                != answer.answer["acpRequest"].as_str()
+        {
+            bail!("Antigravity question has changed");
+        }
+        if tab.harness == InteractiveHarness::Antigravity
+            && let Some(marker) = codex_session_answer_marker_event(turn_generation, answer_text)
+        {
+            let mut writer = CodexSessionLogWriter::open(&CodexSessionLogPaths {
+                markdown: tab.markdown_log_path.clone(),
+                jsonl: tab.jsonl_log_path.clone(),
+            })?;
+            writer.write_semantic_event(&marker)?;
+            writer.flush()?;
+        }
         let Some(request) = tab.pending_question.take() else {
             bail!("Codex session is not waiting for input");
         };
@@ -1312,17 +1434,19 @@ impl TuiApp {
         if let Some(index) = self.tab_index_by_id(tab_id) {
             self.clear_codex_session_question_dialog_state_for_tab(tab_id);
             let mut killed_session = None;
-            if let MainTabKind::CodexSession(tab) = &mut self.tabs[index].kind
-                && tab.status.is_running()
-            {
-                killed_session = Some(tab.session_id);
-                kill_running_codex_session(tab);
+            let mut harness_label = "Codex";
+            if let MainTabKind::CodexSession(tab) = &mut self.tabs[index].kind {
+                harness_label = tab.harness.label();
+                if tab.status.is_running() {
+                    killed_session = Some(tab.session_id);
+                    kill_running_codex_session(tab);
+                }
             }
             if let Some(session_id) = killed_session {
                 self.mark_interactive_session_killed(session_id);
             }
             self.remove_tab_by_index(index);
-            self.status_message = Some("Codex session killed".to_owned());
+            self.status_message = Some(format!("{harness_label} session killed"));
         }
     }
 
@@ -1359,6 +1483,7 @@ impl TuiApp {
             return;
         }
         let session_id = tab.session_id;
+        let harness = tab.harness.label();
         tab.cancellation_token.cancel();
         stop_active_codex_session_turn(tab);
         tab.follow_tail = true;
@@ -1366,7 +1491,7 @@ impl TuiApp {
         if let Some(key) = key {
             self.clear_codex_session_question_dialog_state(&key);
         }
-        self.status_message = Some("Codex turn stopped".to_owned());
+        self.status_message = Some(format!("{harness} turn stopped"));
     }
 }
 
@@ -1390,7 +1515,15 @@ fn begin_codex_session_turn(
     if let Some(event) = codex_session_prompt_marker_event(tab.turn_generation, &options.prompt) {
         append_codex_session_semantic_event(tab, event);
     }
+    let steer = (tab.harness == InteractiveHarness::Antigravity).then(|| {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tab.steer = Some(tx);
+        rx
+    });
     CodexSessionTurnLaunch {
+        harness: tab.harness,
+        project_environment: tab.project_environment.clone(),
+        steer,
         identity: CodexSessionTurnIdentity {
             tab_id,
             session_id: tab.session_id,
@@ -1412,6 +1545,9 @@ fn begin_codex_session_turn(
 }
 
 pub(super) struct CodexSessionTurnLaunch {
+    harness: InteractiveHarness,
+    project_environment: crate::project_environment::ProjectCommandEnvironment,
+    steer: Option<mpsc::UnboundedReceiver<String>>,
     pub(super) identity: CodexSessionTurnIdentity,
     pub(super) cwd: Utf8PathBuf,
     pub(super) state_dir: Utf8PathBuf,
@@ -1438,6 +1574,7 @@ pub(super) fn prepare_next_queued_codex_session_turn(
 
 fn finish_active_codex_session_turn(tab: &mut CodexSessionTab) {
     tab.pending_question = None;
+    tab.steer = None;
     tab.active_turn_generation = None;
     tab.active_turn_index = None;
     tab.status = CodexSessionStatus::Idle;
@@ -1445,6 +1582,7 @@ fn finish_active_codex_session_turn(tab: &mut CodexSessionTab) {
 
 fn stop_active_codex_session_turn(tab: &mut CodexSessionTab) {
     tab.pending_question = None;
+    tab.steer = None;
     tab.queued_turns.clear();
     tab.active_turn_generation = None;
     tab.active_turn_index = None;
@@ -1453,6 +1591,7 @@ fn stop_active_codex_session_turn(tab: &mut CodexSessionTab) {
 
 fn fail_active_codex_session_turn(tab: &mut CodexSessionTab, error: &str) {
     tab.pending_question = None;
+    tab.steer = None;
     tab.queued_turns.clear();
     tab.active_turn_generation = None;
     tab.active_turn_index = None;
@@ -1485,6 +1624,12 @@ fn spawn_codex_session_turn(
     app_tx: mpsc::UnboundedSender<TuiMessage>,
 ) {
     let identity = launch.identity;
+    if launch.harness == InteractiveHarness::Antigravity {
+        let _ = app_tx.send(codex_session_event_message(
+            identity,
+            CodexSessionEvent::AcpLaunchStarted,
+        ));
+    }
     thread::spawn(move || {
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1543,6 +1688,9 @@ async fn run_codex_session_turn(
     launch: CodexSessionTurnLaunch,
     app_tx: mpsc::UnboundedSender<TuiMessage>,
 ) -> Result<CodexSessionTurnOutcome> {
+    if launch.harness == InteractiveHarness::Antigravity {
+        return run_acp_chat(launch, app_tx).await;
+    }
     let CodexSessionTurnLaunch {
         identity,
         cwd,
@@ -1553,6 +1701,7 @@ async fn run_codex_session_turn(
         codex_process_owner,
         output_buffer,
         log_paths,
+        ..
     } = launch;
     let codex_process_owner = match codex_process_owner {
         Some(owner) => owner,

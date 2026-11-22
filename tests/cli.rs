@@ -745,6 +745,7 @@ fn queue_show_text_includes_recovery_lines_but_json_stays_persisted() {
         failure_reason: Some("resolver failed".to_owned()),
         pending_question: None,
         question_answer: None,
+        direct_target: None,
     });
     item.ai_conflict_recovery_conflicted_paths =
         vec!["README.md".to_owned(), "README.md".to_owned()];
@@ -1190,30 +1191,6 @@ fn answer_accept_reject_and_dismiss_for_blocked_checkpoint() {
         dismissed.step("gate").unwrap().error.as_deref(),
         Some("checkpoint blocked the workflow")
     );
-}
-
-#[test]
-fn antigravity_title_callback_returns_title_and_retains_only_usage_fields() {
-    let directory = tempdir().unwrap();
-    let path = directory.path().join("usage.jsonl");
-    std::fs::File::create(&path).unwrap();
-    let payload = serde_json::json!({"conversation_id":"fixture","conversation_title":"Fixture chat",
-        "email":"private@example.com","cwd":"/private","model":{"id":"gemini-4-carbon"},
-        "context_window":{"total_input_tokens":11,"total_output_tokens":2,
-            "current_usage":{"input_tokens":11,"output_tokens":2,"cache_read_input_tokens":1}}});
-    forgra()
-        .arg("__antigravity_usage")
-        .env("FORGRA_USAGE_FILE", &path)
-        .write_stdin(payload.to_string())
-        .assert()
-        .success()
-        .stdout("Fixture chat");
-    let data = std::fs::read_to_string(path).unwrap();
-    let record: serde_json::Value = serde_json::from_str(&data).unwrap();
-    assert_eq!(record["session_id"], "fixture");
-    assert_eq!(record["usage"]["cache_read_input_tokens"], 1);
-    assert!(!data.contains("private"));
-    assert!(!data.contains("Fixture chat"));
 }
 
 fn forgra() -> Command {

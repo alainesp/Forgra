@@ -2876,6 +2876,34 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
         focus_composer(&session)?;
         let prompt = format!("{slash} probe {harness} interactive session\r");
         session.send(prompt.as_bytes())?;
+        if harness == "agy" {
+            wait_for_capture_step(
+                ctx,
+                state,
+                &mut scenario,
+                &session,
+                "Antigravity native composer ready",
+                &[
+                    format!("Interactive: {label}"),
+                    format!("> probe {harness} interactive session"),
+                ],
+                true,
+                launch_timeout,
+            )?;
+            session.send(b"\r")?;
+            wait_for_capture_step(
+                ctx,
+                state,
+                &mut scenario,
+                &session,
+                "Antigravity ACP turn completed",
+                &["Gemini ACP response".to_owned()],
+                true,
+                launch_timeout,
+            )?;
+            session.send(b"\x17")?;
+            continue;
+        }
         wait_for_capture_step(
             ctx,
             state,
@@ -2911,53 +2939,10 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
     scenario.push_result(
         "interactive transcript files",
         true,
-        assert_new_interactive_transcripts(
-            ctx,
-            &transcripts_before,
-            &["claude", "agy", "opencode"],
-        ),
+        assert_new_interactive_transcripts(ctx, &transcripts_before, &["claude", "opencode"]),
     );
-    wait_for_capture_step(
-        ctx,
-        state,
-        &mut scenario,
-        &session,
-        "interactive session cards visible",
-        &[
-            "Probe claude interactive",
-            "Probe agy interactive",
-            "Probe opencode interactive",
-            "$--",
-        ],
-        true,
-        launch_timeout,
-    )?;
-    let step = "interactive session card opens transcript";
-    if let Some((x, y)) = screen_text_position(&session, "Probe opencode interactive", &[]) {
-        session.send(sgr_mouse_click(x, y).as_bytes())?;
-        session.send(b"\r")?;
-        wait_for_capture_step(
-            ctx,
-            state,
-            &mut scenario,
-            &session,
-            step,
-            &["-opencode.log", "read-only"],
-            true,
-            launch_timeout,
-        )?;
-    } else {
-        scenario.push_step(
-            step,
-            ProbeStatus::Fail,
-            true,
-            "OpenCode session card is missing",
-            None,
-        );
-    }
-
-    let _ = session.send(b"q");
-    wait_for_exit_step(
+    focus_composer(&session)?;
+    request_tui_quit_and_wait_step(
         &mut session,
         &mut scenario,
         "quit interactive launch session",
@@ -2988,6 +2973,45 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
         false,
         launch_timeout,
     )?;
+    wait_for_capture_step(
+        ctx,
+        state,
+        &mut scenario,
+        &live_session,
+        "persisted interactive session cards visible after restart",
+        &[
+            "Probe claude interactive",
+            "Probe agy interactive",
+            "Probe opencode interactive",
+            "$--",
+        ],
+        true,
+        launch_timeout,
+    )?;
+    let step = "interactive session card opens transcript";
+    if let Some((x, y)) = screen_text_position(&live_session, "Probe opencode interactive", &[]) {
+        live_session.send(sgr_mouse_click(x, y).as_bytes())?;
+        live_session.send(b"\r")?;
+        wait_for_capture_step(
+            ctx,
+            state,
+            &mut scenario,
+            &live_session,
+            step,
+            &["-opencode.log", "read-only"],
+            true,
+            launch_timeout,
+        )?;
+    } else {
+        scenario.push_step(
+            step,
+            ProbeStatus::Fail,
+            true,
+            "OpenCode session card is missing",
+            None,
+        );
+    }
+
     focus_composer(&live_session)?;
     live_session.send(b"/opencode probe live interactive hold\r")?;
     wait_for_capture_step(
@@ -3021,7 +3045,10 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
         &["Git", "branch:"],
         false,
     )?;
-    live_session.send(b"\x17")?;
+    if let Some((x, y)) = screen_text_position(&live_session, "OpenCode terminal x", &["Dashboard"])
+    {
+        live_session.send(sgr_mouse_click(x + "OpenCode terminal ".len() as u16, y).as_bytes())?;
+    }
     wait_for_capture_step(
         ctx,
         state,
@@ -3043,8 +3070,8 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
         false,
         live_timeout,
     )?;
-    let _ = live_session.send(b"q");
-    wait_for_exit_step(
+    focus_composer(&live_session)?;
+    request_tui_quit_and_wait_step(
         &mut live_session,
         &mut scenario,
         "quit live interactive session",
@@ -3618,6 +3645,17 @@ fn prepare_fixture_for_workflow(ctx: &ProbeContext) -> Result<()> {
 
 fn prepare_generated_commit_fixture(ctx: &ProbeContext) -> Result<()> {
     reset_probe_tui_state(ctx)?;
+    // Exercise a configured prompt that includes the staged diff.
+    let root = utf8_path_buf(ctx.fixture_dir.clone(), "fixture path")?;
+    let mut catalog = PromptCatalog::load_from_owner(&root)?;
+    let id = "tui.git.commit_generation";
+    let template = "Write the commit message for the current changes.\n## Authoritative Context\n{{commit_context}}";
+    let warnings = catalog.validate_draft(id, template)?;
+    catalog.save_override(
+        id,
+        template.into(),
+        forgra::prompt_catalog::warning_acknowledgments(template, &warnings),
+    )?;
     let _ = git(ctx, &ctx.fixture_dir, ["merge", "--abort"]);
     git(ctx, &ctx.fixture_dir, ["reset", "--hard", "HEAD"])?;
     let _ = git(

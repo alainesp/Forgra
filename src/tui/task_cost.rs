@@ -165,14 +165,20 @@ pub(in crate::tui) fn estimate_step_cost_result_at(
 }
 
 pub(in crate::tui) fn estimate_interactive_turn_cost(
-    harness: HarnessKind,
+    record: &super::InteractiveSessionRecord,
     turn: &super::InteractiveSessionTurnRecord,
     period: PricingPeriod,
 ) -> Option<UsageCostResult> {
+    if record.acp == Some(true) && turn.request_usage.is_empty() {
+        return token_usage_present(turn.usage).then_some(UsageCostResult {
+            unpriced_usage: turn.usage,
+            ..Default::default()
+        });
+    }
     estimate_cost_result(
         turn.usage,
         &turn.request_usage,
-        provider_from_harness(harness)?,
+        provider_from_harness(record.harness.harness_kind())?,
         turn.requested_model.as_deref(),
         turn.effective_service_tier
             .as_deref()
@@ -311,6 +317,12 @@ struct CostLookup<'a> {
 impl<'a> CostLookup<'a> {
     fn from_step(step: &'a StepTaskMetadata) -> Option<Self> {
         let invocation = step.latest_harness_invocation.as_ref();
+        if invocation.is_some_and(|i| {
+            i.harness.real_kind() == HarnessKind::Antigravity && i.actual_thread_id.is_some()
+        }) && step.request_usage.is_empty()
+        {
+            return None;
+        }
         Some(Self {
             usage: step_token_usage(step)?,
             provider: lookup_provider(
@@ -335,6 +347,12 @@ impl<'a> CostLookup<'a> {
 
     fn from_harness_invocation(invocation: &'a HarnessInvocationAudit) -> Option<Self> {
         let actual = invocation.actual.as_ref();
+        if invocation.harness.real_kind() == HarnessKind::Antigravity
+            && actual.is_some_and(|a| a.thread_id.is_some())
+            && invocation.request_usage.is_empty()
+        {
+            return None;
+        }
         Some(Self {
             usage: if token_usage_present(invocation.usage) {
                 invocation.usage

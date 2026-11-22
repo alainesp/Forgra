@@ -6182,7 +6182,7 @@ fn settings_approval_is_disabled_for_unsupported_harness_and_harness_change_clea
 }
 
 #[test]
-fn settings_antigravity_static_fallback_defaults_and_persists_empty_profile() {
+fn settings_antigravity_empty_profile_keeps_session_defaults() {
     let (_temp, root) = temp_root();
     write_forgra_config(
         &root,
@@ -6210,13 +6210,7 @@ fn settings_antigravity_static_fallback_defaults_and_persists_empty_profile() {
             "GPT-OSS 120B",
         ]
     );
-    assert_eq!(
-        app.settings_effort_entries(HarnessRole::Git)
-            .iter()
-            .map(|entry| entry.value.as_str())
-            .collect::<Vec<_>>(),
-        ["Medium", "High", "Low"]
-    );
+    assert!(app.settings_effort_entries(HarnessRole::Git).is_empty());
 
     app.settings.selected_column = SettingsColumn::Harness;
     app.settings.popover = Some(SettingsPopover::Harness { selected: 2 });
@@ -6230,11 +6224,8 @@ fn settings_antigravity_static_fallback_defaults_and_persists_empty_profile() {
     let value: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(forgra_config_path(&root)).unwrap()).unwrap();
     assert_eq!(value["harness_profiles"]["git"]["harness"], "antigravity");
-    assert_eq!(
-        value["harness_profiles"]["git"]["model"],
-        "Gemini 3.5 Flash"
-    );
-    assert_eq!(value["harness_profiles"]["git"]["effort"], "Medium");
+    assert!(value["harness_profiles"]["git"]["model"].is_null());
+    assert!(value["harness_profiles"]["git"]["effort"].is_null());
 }
 
 #[test]

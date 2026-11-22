@@ -27,6 +27,8 @@ Commands discover the nearest git or Forgra state root from the current director
 
 ## Workflows and tasks
 
+For Antigravity, doctor checks that `agy acp --help` succeeds. Sign in using `agy acp --login` before launching a Gemini chat or workflow.
+
 | Command | Purpose and class | Safety or recovery semantics |
 | --- | --- | --- |
 | `forgra workflow list` | Lists public workflows and, with `--json`, their input schemas. **Inspect.** | Hidden support workflows are omitted. |

@@ -811,10 +811,163 @@ enum StepDisposition {
     Stopped,
 }
 
-#[derive(Debug)]
-struct QueuedHarnessAnswerContext {
-    question: String,
-    options: Vec<UserQuestionOption>,
+// A resolver can pause after staging part (or all) of the conflict. Preserve the
+// original apply result and paths so resuming never recaptures a conflicted diff.
+#[derive(Serialize, Deserialize)]
+struct PendingPatchConflict {
+    worktree: Utf8PathBuf,
+    target_head: String,
+    conflicts: Vec<String>,
+    apply: crate::git::GitCommandOutput,
+    // Git steps keep original.patch separately.
+    original_patch: Option<String>,
+}
+
+struct PatchReplay {
+    phase_file: Utf8PathBuf,
+    pending: Option<PendingPatchConflict>,
+}
+
+impl PatchReplay {
+    fn load(
+        store: &ArtifactStore,
+        metadata: &TaskMetadata,
+        step: &Step,
+        cwd: &Utf8Path,
+    ) -> Result<Self> {
+        let execution = metadata
+            .latest_step_execution(&step.id)
+            .context("missing patch replay execution")?;
+        let phase_file = store
+            .root()
+            .join(&execution.execution_dir)
+            .join("pending-conflict.json");
+        let pending = if phase_file.try_exists()? {
+            let saved: PendingPatchConflict = read_json(&phase_file)?;
+            anyhow::ensure!(
+                saved.worktree == cwd,
+                "paused conflict resolver belongs to {}",
+                saved.worktree
+            );
+            GitRepo::ensure_head_at(cwd, &saved.target_head, "paused conflict resolver worktree")?;
+            Some(saved)
+        } else {
+            None
+        };
+        Ok(Self {
+            phase_file,
+            pending,
+        })
+    }
+
+    // Older ACP pauses saved the failed apply log and the index, before the dedicated
+    // phase file existed. Recover the original paths even if the resolver staged one.
+    fn restore_legacy_git_conflict(
+        &mut self,
+        store: &ArtifactStore,
+        step: &StepTaskMetadata,
+        cwd: &Utf8Path,
+        touched_paths: &BTreeSet<String>,
+    ) -> Result<()> {
+        let logged = step
+            .auxiliary_artifacts
+            .iter()
+            .rev()
+            .find(|a| a.label == "git_apply.log")
+            .context("missing apply log for paused Git resolver")?;
+        let log = fs::read_to_string(store.root().join(&logged.path))?;
+        let mut conflicts = GitRepo::conflicted_paths_at(cwd)?
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        for path in log.lines().filter_map(|line| line.strip_prefix("U ")) {
+            if touched_paths.contains(path) {
+                conflicts.insert(path.to_owned());
+            }
+        }
+        anyhow::ensure!(
+            !conflicts.is_empty() && conflicts.is_subset(touched_paths),
+            "Cannot identify the paused Git conflict. Use task retry-step to replay the saved original patch."
+        );
+        let saved = PendingPatchConflict {
+            worktree: cwd.to_owned(),
+            target_head: GitRepo::head_sha_at(cwd)?,
+            conflicts: conflicts.into_iter().collect(),
+            apply: crate::git::GitCommandOutput {
+                success: false,
+                status_code: None,
+                stdout: String::new(),
+                stderr: log,
+            },
+            original_patch: None,
+        };
+        crate::artifacts::write_json(&self.phase_file, &saved)?;
+        self.pending = Some(saved);
+        Ok(())
+    }
+
+    fn prepare_worktree(
+        &self,
+        repo: &GitRepo,
+        cwd: &Utf8Path,
+        process_cwd: &Utf8Path,
+        options: &GraphExecutionOptions,
+        logs: &mut StepLogBuffer,
+        phase: &str,
+    ) -> Result<String> {
+        if let Some(saved) = &self.pending {
+            logs.push_stdout("resuming conflict resolver in retained worktree");
+            return Ok(saved.target_head.clone());
+        }
+        let target_head = repo.head_sha()?;
+        logs.push_stdout(&format!(
+            "{phase}: resetting worktree to target HEAD {target_head}"
+        ));
+        shutdown_codex_process_before_worktree_reset(options)?;
+        GitRepo::reset_worktree_to(cwd, &target_head)
+            .with_context(|| format!("resetting workflow worktree to target HEAD {target_head}"))?;
+        ensure_task_process_cwd(process_cwd)?;
+        Ok(target_head)
+    }
+
+    fn apply(
+        &self,
+        apply: impl FnOnce() -> Result<crate::git::GitCommandOutput>,
+    ) -> Result<crate::git::GitCommandOutput> {
+        match &self.pending {
+            Some(saved) => Ok(saved.apply.clone()),
+            None => apply(),
+        }
+    }
+
+    fn conflicts(
+        &mut self,
+        cwd: &Utf8Path,
+        target_head: &str,
+        apply: &crate::git::GitCommandOutput,
+        patch: Option<&str>,
+    ) -> Result<Vec<String>> {
+        if let Some(saved) = self.pending.take() {
+            return Ok(saved.conflicts);
+        }
+        let conflicts = GitRepo::conflicted_paths_at(cwd)?;
+        if !conflicts.is_empty() {
+            crate::artifacts::write_json(
+                &self.phase_file,
+                &PendingPatchConflict {
+                    worktree: cwd.to_owned(),
+                    target_head: target_head.to_owned(),
+                    conflicts: conflicts.clone(),
+                    apply: crate::git::GitCommandOutput {
+                        stdout: redact_secrets(&apply.stdout),
+                        stderr: redact_secrets(&apply.stderr),
+                        ..apply.clone()
+                    },
+                    original_patch: patch.map(str::to_owned),
+                },
+            )?;
+        }
+        Ok(conflicts)
+    }
 }
 
 struct ConflictResolutionArtifactNames {
@@ -2543,6 +2696,19 @@ impl TaskRunner {
                         message,
                     )?,
                     Ok(disposition) => disposition,
+                    Err(error)
+                        if error.is::<crate::structured_output::PendingHarnessQuestion>() =>
+                    {
+                        let pending =
+                            error.downcast::<crate::structured_output::PendingHarnessQuestion>()?;
+                        queue_harness_user_question(
+                            &store,
+                            &mut metadata,
+                            step,
+                            pending.question,
+                            &pending.invocation,
+                        )?
+                    }
                     Err(error) => {
                         if is_patch_capture_budget_error(&error) {
                             StepDisposition::BlockedImmediate(format!("{error:#}"))
@@ -2796,10 +2962,17 @@ impl TaskRunner {
                 .validate_image_input(harness, harness_options.model.as_deref())?;
         }
 
-        let plan_preflight_runs = workflow_plan_preflight_applies(step);
+        // Replaying an up-to-date retained worktree through git apply changes its index.
+        // Preserve the exact state against which a paused ACP action was reviewed.
+        let continuing_acp = resume_running_step
+            && harness.real_kind() == HarnessKind::Antigravity
+            && crate::harness_adapters::AcpRecovery::continues_in_workspace(store, &step.id, &cwd)?
+            && GitRepo::head_sha_at(run_worktree)? == repo.head_sha()?;
+        let plan_preflight_runs = workflow_plan_preflight_applies(step) && !continuing_acp;
         let implement_preflight_runs = workflow_implement_preflight_applies(step);
-        let mut preflight_before_attempt = implement_preflight_runs;
-        let mut lifecycle_refresh_before_step = workflow_lifecycle_refresh_applies(step);
+        let mut preflight_before_attempt = implement_preflight_runs && !continuing_acp;
+        let mut lifecycle_refresh_before_step =
+            workflow_lifecycle_refresh_applies(step) && !continuing_acp;
         let mut previous_process_retry_error = None::<String>;
         let mut step_started = false;
 
@@ -2890,7 +3063,7 @@ impl TaskRunner {
             }
             if preflight_before_attempt {
                 preflight_before_attempt = false;
-                match self
+                let preflight = self
                     .run_workflow_implement_preflight(
                         step,
                         graph,
@@ -2903,9 +3076,20 @@ impl TaskRunner {
                         options,
                         &mut logs,
                     )
-                    .await?
-                {
+                    .await;
+                logs.flush_attempt_transcript(store, &step.id, attempt)?;
+                logs.flush_logs(store, &step.id)?;
+                match preflight? {
                     ImplementPreflightOutcome::Ready { prompt_note } => {
+                        let execution = metadata
+                            .latest_step_execution(&step.id)
+                            .context("missing preflight execution")?;
+                        crate::artifacts::remove_file_if_exists(
+                            store
+                                .root()
+                                .join(&execution.execution_dir)
+                                .join("retry-preflight.patch"),
+                        )?;
                         if let Some(note) = prompt_note {
                             let _ = write!(
                                 request_prompt,
@@ -2914,8 +3098,6 @@ impl TaskRunner {
                         }
                     }
                     ImplementPreflightOutcome::Blocked(message) => {
-                        logs.flush_attempt_transcript(store, &step.id, attempt)?;
-                        store.write_logs(&step.id, &logs.stdout, &logs.stderr)?;
                         return Ok(StepDisposition::Blocked(message));
                     }
                 }
@@ -2979,6 +3161,12 @@ impl TaskRunner {
                         Some(run_worktree.to_path_buf()),
                         options.project_environment.clone(),
                     )
+                    .with_acp_recovery(crate::harness_adapters::AcpRecovery::for_harness(
+                        harness,
+                        store,
+                        &step.id,
+                        options.retry_step.as_deref(),
+                    )?)
                     .with_prompt_snapshot(metadata.prompt_snapshot.clone()),
                 ),
             };
@@ -3113,7 +3301,7 @@ impl TaskRunner {
                 &response,
             )?;
             if let Some(user_question) = response.user_question {
-                return queue_harness_user_question(store, metadata, step, user_question);
+                return queue_harness_user_question(store, metadata, step, user_question, &step.id);
             }
             let validation_input = metadata.input.clone();
             let validation_context = WorkflowOutputSemanticContext {
@@ -3182,13 +3370,18 @@ impl TaskRunner {
         apply_parent_patch_after_refresh: bool,
         logs: &mut StepLogBuffer,
     ) -> Result<LifecycleWorktreeRefreshOutcome> {
+        let mut replay = PatchReplay::load(store, metadata, step, cwd)?;
         let target_head = repo.head_sha()?;
         let worktree_head = GitRepo::head_sha_at(cwd)?;
         let worktree_repo = GitRepo {
             root: cwd.to_path_buf(),
         };
         let worktree_dirty = !worktree_repo.dirty_status_entries()?.is_empty();
-        if !worktree_dirty && worktree_head == target_head && !apply_parent_patch_after_refresh {
+        if replay.pending.is_none()
+            && !worktree_dirty
+            && worktree_head == target_head
+            && !apply_parent_patch_after_refresh
+        {
             return apply_subtask_parent_patch_after_refresh(
                 store,
                 metadata,
@@ -3199,7 +3392,12 @@ impl TaskRunner {
         }
 
         let restore_durable_patch = strict_read_only_step(step);
-        let patch = if restore_durable_patch {
+        let patch = if let Some(saved) = &mut replay.pending {
+            saved
+                .original_patch
+                .take()
+                .context("missing paused lifecycle patch")?
+        } else if restore_durable_patch {
             read_durable_task_patch(store)?
         } else if preserve_edits {
             GitRepo::diff_binary(cwd)?
@@ -3209,15 +3407,14 @@ impl TaskRunner {
         let touched_paths = GitRepo::patch_touched_paths_from_text(&patch);
 
         loop {
-            let target_head = repo.head_sha()?;
-            logs.push_stdout(&format!(
-                "workflow lifecycle refresh: resetting worktree to target HEAD {target_head}"
-            ));
-            shutdown_codex_process_before_worktree_reset(options)?;
-            GitRepo::reset_worktree_to(cwd, &target_head).with_context(|| {
-                format!("resetting workflow task worktree to target HEAD {target_head}")
-            })?;
-            ensure_task_process_cwd(process_cwd)?;
+            let target_head = replay.prepare_worktree(
+                repo,
+                cwd,
+                process_cwd,
+                options,
+                logs,
+                "workflow lifecycle refresh",
+            )?;
 
             if patch.trim().is_empty() {
                 if restore_durable_patch {
@@ -3282,7 +3479,7 @@ impl TaskRunner {
             }
 
             logs.push_stdout("workflow lifecycle refresh: replaying retained task edits");
-            let apply = GitRepo::apply_patch_three_way_stdin_at(cwd, &patch)?;
+            let apply = replay.apply(|| GitRepo::apply_patch_three_way_stdin_at(cwd, &patch))?;
             logs.push_git_output(&apply);
             let apply_log_text = git_command_output_text(&apply);
             if apply.success {
@@ -3323,7 +3520,7 @@ impl TaskRunner {
                 return Ok(LifecycleWorktreeRefreshOutcome::Ready);
             }
 
-            let conflicts = GitRepo::conflicted_paths_at(cwd)?;
+            let conflicts = replay.conflicts(cwd, &target_head, &apply, Some(&patch))?;
             if conflicts.is_empty() {
                 record_step_auxiliary_text(
                     store,
@@ -3344,6 +3541,7 @@ impl TaskRunner {
                 .map(|step| step.attempts)
                 .unwrap_or_default();
             logs.flush_attempt_transcript(store, &step.id, attempt)?;
+
             let outcome = self
                 .run_worktree_refresh_conflict_resolution(
                     step,
@@ -3374,6 +3572,7 @@ impl TaskRunner {
                 )));
             }
 
+            crate::artifacts::remove_file_if_exists(&replay.phase_file)?;
             if let Err(error) =
                 validate_workflow_conflict_resolution(cwd, &target_head, &touched_paths)
             {
@@ -3419,19 +3618,36 @@ impl TaskRunner {
         options: &GraphExecutionOptions,
         logs: &mut StepLogBuffer,
     ) -> Result<ImplementPreflightOutcome> {
-        let patch = GitRepo::diff_binary(cwd)?;
+        let mut replay = PatchReplay::load(store, metadata, step, cwd)?;
+        let patch = match &mut replay.pending {
+            Some(saved) => saved
+                .original_patch
+                .take()
+                .context("missing paused preflight patch")?,
+            None => match read_optional_preflight_patch(
+                replay.phase_file.with_file_name("retry-preflight.patch"),
+            )? {
+                Some(patch) => patch,
+                None => {
+                    anyhow::ensure!(
+                        GitRepo::conflicted_paths_at(cwd)?.is_empty(),
+                        "Cannot capture implementation edits from an unresolved index without the original preflight patch"
+                    );
+                    GitRepo::diff_binary(cwd)?
+                }
+            },
+        };
         let touched_paths = GitRepo::patch_touched_paths_from_text(&patch);
 
         loop {
-            let target_head = repo.head_sha()?;
-            logs.push_stdout(&format!(
-                "workflow implement preflight: resetting worktree to target HEAD {target_head}"
-            ));
-            shutdown_codex_process_before_worktree_reset(options)?;
-            GitRepo::reset_worktree_to(cwd, &target_head).with_context(|| {
-                format!("resetting implementation worktree to target HEAD {target_head}")
-            })?;
-            ensure_task_process_cwd(process_cwd)?;
+            let target_head = replay.prepare_worktree(
+                repo,
+                cwd,
+                process_cwd,
+                options,
+                logs,
+                "workflow implement preflight",
+            )?;
 
             if patch.trim().is_empty() {
                 logs.push_stdout("workflow implement preflight: no implementation edits to replay");
@@ -3441,7 +3657,7 @@ impl TaskRunner {
             logs.push_stdout(
                 "workflow implement preflight: replaying existing implementation edits",
             );
-            let apply = GitRepo::apply_patch_three_way_stdin_at(cwd, &patch)?;
+            let apply = replay.apply(|| GitRepo::apply_patch_three_way_stdin_at(cwd, &patch))?;
             logs.push_git_output(&apply);
             let apply_log_text = git_command_output_text(&apply);
             if apply.success {
@@ -3482,7 +3698,7 @@ impl TaskRunner {
                 });
             }
 
-            let conflicts = GitRepo::conflicted_paths_at(cwd)?;
+            let conflicts = replay.conflicts(cwd, &target_head, &apply, Some(&patch))?;
             if conflicts.is_empty() {
                 record_step_auxiliary_text(
                     store,
@@ -3503,6 +3719,7 @@ impl TaskRunner {
                 .map(|step| step.attempts)
                 .unwrap_or_default();
             logs.flush_attempt_transcript(store, &step.id, attempt)?;
+
             let outcome = self
                 .run_implement_preflight_conflict_resolution(
                     step,
@@ -3538,6 +3755,7 @@ impl TaskRunner {
             {
                 return Ok(ImplementPreflightOutcome::Blocked(format!("{error:#}")));
             }
+            crate::artifacts::remove_file_if_exists(&replay.phase_file)?;
             if let Some(actual) = target_head_changed(repo, &target_head)? {
                 let message = format!(
                     "target HEAD changed from {target_head} to {actual} during conflict resolution"
@@ -3742,45 +3960,7 @@ impl TaskRunner {
                             )?;
                             continue;
                         }
-                        begin_live_harness_question(
-                            store,
-                            metadata,
-                            step,
-                            user_question.question.clone(),
-                            user_question.options.clone(),
-                            user_question.kind,
-                        )?;
-                        record_and_forward_harness_event(
-                            store,
-                            control,
-                            &step.id,
-                            attempt,
-                            event.clone(),
-                            stream_capture,
-                            &mut stream_formatter,
-                            &mut event_batcher,
-                        )?;
-                        let answer = wait_for_live_harness_answer(control).await?;
-                        append_live_harness_answer_transcript(
-                            store,
-                            control,
-                            &step.id,
-                            attempt,
-                            stream_capture,
-                            &answer,
-                            &user_question.options,
-                        )?;
-                        finish_live_harness_question(
-                            store,
-                            metadata,
-                            step,
-                            &user_question.question,
-                            answer.answer.clone(),
-                            answer_kind_for_harness_question(user_question.kind),
-                        )?;
-                        live_answer_sender
-                            .send(answer)
-                            .map_err(|_| anyhow!("live harness answer receiver closed"))?;
+                        answer_live_harness_question(store, metadata, step, control, None, &step.id, attempt, user_question, stream_capture, &mut stream_formatter, &mut event_batcher, &live_answer_sender).await?;
                         continue;
                     }
                     record_and_forward_harness_event(
@@ -4042,9 +4222,34 @@ impl TaskRunner {
             let mut conflict_resolution_execution_sequence = resume_conflict_continuation
                 .then(|| latest_conflict_resolution_execution_sequence(metadata, &step.id))
                 .flatten();
-            if !resume_conflict_continuation {
+            // Replaying an up-to-date worktree through git apply mutates its index and invalidates
+            // a paused ACP commit-message permission fingerprint.
+            let continuing_git_acp = !resume_conflict_continuation
+                && resume_running_step
+                && crate::harness_adapters::AcpRecovery::continues_in_workspace(
+                    store,
+                    &step.id,
+                    process_cwd,
+                )?
+                && GitRepo::head_sha_at(cwd)? == repo.head_sha()?;
+            if !resume_conflict_continuation && !continuing_git_acp {
+                let mut replay = PatchReplay::load(store, metadata, step, cwd)?;
                 let original_patch_path = git_step_original_patch_path(store, step);
-                let original_patch_path = if options
+                let resume_resolver = replay.pending.is_some()
+                    || (resume_running_step
+                        && crate::harness_adapters::AcpRecovery::continues_invocation(
+                            store,
+                            &step.id,
+                            &format!("{}_conflict_resolution", step.id),
+                            process_cwd,
+                        )?);
+                let original_patch_path = if resume_resolver {
+                    anyhow::ensure!(
+                        original_patch_path.is_file(),
+                        "missing original patch for paused Git conflict"
+                    );
+                    Some(original_patch_path)
+                } else if options
                     .recover_original_patch_step
                     .as_deref()
                     .is_some_and(|recover| recover == step.id)
@@ -4056,6 +4261,10 @@ impl TaskRunner {
                     ));
                     Some(original_patch_path)
                 } else {
+                    anyhow::ensure!(
+                        GitRepo::conflicted_paths_at(cwd)?.is_empty(),
+                        "Cannot capture an original patch from an unmerged worktree"
+                    );
                     let original_patch = GitRepo::diff_binary(cwd)?;
                     store
                         .write_execution_patch_file(&step.id, "original.patch", &original_patch)?
@@ -4066,21 +4275,32 @@ impl TaskRunner {
                     .map(|patch_path| GitRepo::patch_touched_paths(patch_path))
                     .transpose()?
                     .unwrap_or_default();
+                if resume_resolver && replay.pending.is_none() {
+                    replay.restore_legacy_git_conflict(
+                        store,
+                        metadata.step(&step.id).context("missing Git step")?,
+                        cwd,
+                        &touched_paths,
+                    )?;
+                }
                 let original_patch_text = original_patch_path
                     .as_deref()
                     .and_then(|path| fs::read_to_string(path).ok());
 
                 loop {
-                    let target_head = repo.head_sha()?;
-                    shutdown_codex_process_before_worktree_reset(options)?;
-                    GitRepo::reset_worktree_to(cwd, &target_head).with_context(|| {
-                        format!("resetting implementation worktree to target HEAD {target_head}")
-                    })?;
-                    ensure_task_process_cwd(process_cwd)?;
+                    let target_head = replay.prepare_worktree(
+                        repo,
+                        cwd,
+                        process_cwd,
+                        options,
+                        &mut logs,
+                        "git patch replay",
+                    )?;
                     let Some(patch_path) = original_patch_path.as_ref() else {
                         break;
                     };
-                    let apply = GitRepo::apply_patch_three_way_at(cwd, patch_path)?;
+                    let apply =
+                        replay.apply(|| GitRepo::apply_patch_three_way_at(cwd, patch_path))?;
                     logs.push_git_output(&apply);
                     let apply_log_text = git_command_output_text(&apply);
                     if apply.success {
@@ -4125,7 +4345,7 @@ impl TaskRunner {
                     }
 
                     logs.flush_attempt_transcript(store, &step.id, attempt)?;
-                    let conflicts = GitRepo::conflicted_paths_at(cwd)?;
+                    let conflicts = replay.conflicts(cwd, &target_head, &apply, None)?;
                     if conflicts.is_empty() {
                         record_step_auxiliary_text(
                             store,
@@ -4191,6 +4411,7 @@ impl TaskRunner {
                             outcome.resolution.summary
                         )));
                     }
+                    crate::artifacts::remove_file_if_exists(&replay.phase_file)?;
                     if let Err(error) =
                         validate_workflow_conflict_resolution(cwd, &target_head, &touched_paths)
                     {
@@ -4352,7 +4573,10 @@ impl TaskRunner {
         let answers = store
             .step_user_answers(step_id)?
             .into_iter()
-            .filter(|answer| answer.kind.replays_to_prompt())
+            .filter(|answer| {
+                answer.kind.replays_to_prompt()
+                    || answer.kind == StepUserAnswerKind::ResolverClarification
+            })
             .collect::<Vec<_>>();
         if answers.is_empty() {
             return Ok(());
@@ -4395,7 +4619,8 @@ impl TaskRunner {
             touched_paths,
             Some(task_patch),
         );
-        let source_context = format!("Workflow lifecycle refresh before step: {}", step.id);
+        let mut source_context = format!("Workflow lifecycle refresh before step: {}", step.id);
+        Self::append_conflict_question_answers(&mut source_context, store, &step.id)?;
         let prompt_values = conflict_resolution_prompt_values(
             cwd,
             ConflictResolutionPromptInput {
@@ -4454,7 +4679,8 @@ impl TaskRunner {
             touched_paths,
             Some(task_patch),
         );
-        let source_context = format!("Workflow implement preflight step: {}", step.id);
+        let mut source_context = format!("Workflow implement preflight step: {}", step.id);
+        Self::append_conflict_question_answers(&mut source_context, store, &step.id)?;
         let prompt_values = conflict_resolution_prompt_values(
             cwd,
             ConflictResolutionPromptInput {
@@ -4570,6 +4796,13 @@ impl TaskRunner {
         .await?;
         let (event_sender, mut event_receiver) = mpsc::unbounded_channel();
         request.execution.output.event_sender = Some(event_sender);
+        let (live_sender, live_receiver) = std::sync::mpsc::channel();
+        if request.harness.real_kind() == HarnessKind::Antigravity
+            && control.live_answer_receiver.is_some()
+        {
+            request.execution.control.live_answer_receiver =
+                Some(Arc::new(std::sync::Mutex::new(live_receiver)));
+        }
         let invocation_step_id = request.step_id.clone();
         let request_harness = request.harness;
         let worktree = request.execution.workspace.workspace_writable_root.clone();
@@ -4708,6 +4941,11 @@ impl TaskRunner {
                         events_open = false;
                         continue;
                     };
+                    if let HarnessStreamEvent::UserQuestion { user_question, .. } = &event && request_harness.real_kind() == HarnessKind::Antigravity {
+                        let step = metadata.graph.as_ref().and_then(|graph| graph.step(parent_step_id)).context("Missing parent step for ACP question")?.clone();
+                        answer_live_harness_question(store, metadata, &step, control, (invocation_step_id != step.id).then_some(invocation_step_id.as_str()), transcript_step_id, transcript_attempt, user_question, stream_capture, &mut stream_formatter, &mut event_batcher, &live_sender).await?;
+                        continue;
+                    }
                     record_harness_invocation_event(
                         store,
                         metadata,
@@ -4821,6 +5059,12 @@ impl TaskRunner {
                     Some(cwd.to_path_buf()),
                     options.project_environment.clone(),
                 )
+                .with_acp_recovery(crate::harness_adapters::AcpRecovery::for_harness(
+                    profile.harness,
+                    store,
+                    parent_step_id,
+                    options.retry_step.as_deref(),
+                )?)
                 .with_prompt_snapshot(metadata.prompt_snapshot.clone()),
             ),
         };
@@ -4864,8 +5108,12 @@ impl TaskRunner {
                     StepAuxiliaryArtifactKind::Prompt,
                 )?;
             }
-            if response.user_question.is_some() {
-                bail!("conflict-resolution harness requested user input");
+            if let Some(question) = response.user_question {
+                return Err(crate::structured_output::PendingHarnessQuestion {
+                    question,
+                    invocation: request.step_id.clone(),
+                }
+                .into());
             }
             let validated = (|| -> Result<(Value, ConflictResolutionResult)> {
                 let value = response
@@ -4997,6 +5245,12 @@ impl TaskRunner {
                         Some(cwd.to_path_buf()),
                         options.project_environment.clone(),
                     )
+                    .with_acp_recovery(crate::harness_adapters::AcpRecovery::for_harness(
+                        harness,
+                        store,
+                        &step.id,
+                        options.retry_step.as_deref(),
+                    )?)
                     .with_prompt_snapshot(metadata.prompt_snapshot.clone()),
                 ),
             };
@@ -5045,8 +5299,12 @@ impl TaskRunner {
             )?;
             logs.flush_logs(store, &step.id)?;
             append_response_logs_if_missing(store, &step.id, &response)?;
-            if response.user_question.is_some() {
-                bail!("git commit-message harness requested user input");
+            if let Some(question) = response.user_question {
+                return Err(crate::structured_output::PendingHarnessQuestion {
+                    question,
+                    invocation: step.id.clone(),
+                }
+                .into());
             }
             match validate_response(step, &response, &WorkflowOutputSemanticContext::empty()) {
                 Ok(output) => {
@@ -5086,7 +5344,14 @@ impl TaskRunner {
         control: &TaskControl,
         options: &GraphExecutionOptions,
     ) -> Result<StepDisposition> {
-        mark_step_running(store, metadata, step, run_worktree, None)?;
+        if metadata
+            .step(&step.id)
+            .is_some_and(|m| m.status == StepStatus::Running)
+        {
+            mark_step_resumed_running(store, metadata, step, run_worktree, None)?;
+        } else {
+            mark_step_running(store, metadata, step, run_worktree, None)?;
+        }
         if workflow_lifecycle_refresh_applies(step) {
             let preserve_refresh_edits = task_has_mutating_progress(store, metadata, graph)?;
             let apply_parent_patch_after_refresh =
@@ -5423,6 +5688,7 @@ fn queue_failure_checkpoint(
             step: step.id.clone(),
         },
         question_kind: None,
+        resolver_invocation: None,
         options: Vec::new(),
         output_schema: step.output_schema.clone(),
     };
@@ -5458,6 +5724,7 @@ fn queue_harness_user_question(
     metadata: &mut TaskMetadata,
     step: &Step,
     user_question: HarnessUserQuestion,
+    invocation: &str,
 ) -> Result<StepDisposition> {
     queue_user_question(
         store,
@@ -5465,7 +5732,7 @@ fn queue_harness_user_question(
         step,
         user_question.question,
         UserQuestionPresentation::Question,
-        Some(user_question.kind),
+        Some((user_question.kind, invocation)),
         user_question.options,
     )
 }
@@ -5476,7 +5743,7 @@ fn queue_user_question(
     step: &Step,
     question: String,
     presentation: UserQuestionPresentation,
-    question_kind: Option<HarnessQuestionKind>,
+    harness_question: Option<(HarnessQuestionKind, &str)>,
     options: Vec<UserQuestionOption>,
 ) -> Result<StepDisposition> {
     let queued = QueuedUserQuestion {
@@ -5484,7 +5751,9 @@ fn queue_user_question(
         step_id: step.id.clone(),
         question,
         presentation,
-        question_kind,
+        question_kind: harness_question.map(|(kind, _)| kind),
+        resolver_invocation: harness_question
+            .and_then(|(_, id)| (id != step.id).then(|| id.to_owned())),
         options,
         output_schema: step.output_schema.clone(),
     };
@@ -5497,6 +5766,79 @@ fn queue_user_question(
     Ok(StepDisposition::WaitingForUser)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn answer_live_harness_question(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    step: &Step,
+    control: &TaskControl,
+    resolver_invocation: Option<&str>,
+    transcript_step: &str,
+    attempt: u32,
+    question: &HarnessUserQuestion,
+    capture: &mut TranscriptStreamCapture,
+    formatter: &mut CodexJsonlDisplayFormatter,
+    batcher: &mut HarnessStreamBatcher,
+    sender: &std::sync::mpsc::Sender<HarnessLiveAnswer>,
+) -> Result<()> {
+    begin_live_harness_question(
+        store,
+        metadata,
+        step,
+        question.question.clone(),
+        question.options.clone(),
+        question.kind,
+        resolver_invocation,
+    )?;
+    record_and_forward_harness_event(
+        store,
+        control,
+        transcript_step,
+        attempt,
+        HarnessStreamEvent::UserQuestion {
+            step_id: step.id.clone(),
+            user_question: question.clone(),
+        },
+        capture,
+        formatter,
+        batcher,
+    )?;
+    let answer = loop {
+        let answer = wait_for_live_harness_answer(control).await?;
+        if !question.kind.is_acp()
+            || crate::acp::question_request_token(&question.question)
+                .is_some_and(|id| answer.answer["acpRequest"] == id)
+        {
+            break answer;
+        }
+    };
+    append_live_harness_answer_transcript(
+        store,
+        control,
+        transcript_step,
+        attempt,
+        capture,
+        &answer,
+        &question.options,
+    )?;
+    let kind = answer_kind_for_harness_question(question.kind);
+    finish_live_harness_question(
+        store,
+        metadata,
+        step,
+        &question.question,
+        answer.answer.clone(),
+        if resolver_invocation.is_some() && kind == StepUserAnswerKind::Clarification {
+            StepUserAnswerKind::ResolverClarification
+        } else {
+            kind
+        },
+    )?;
+    sender
+        .send(answer)
+        .map_err(|_| anyhow!("live harness answer receiver closed"))
+}
+
 fn begin_live_harness_question(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
@@ -5504,6 +5846,7 @@ fn begin_live_harness_question(
     question: String,
     options: Vec<UserQuestionOption>,
     kind: HarnessQuestionKind,
+    resolver_invocation: Option<&str>,
 ) -> Result<()> {
     let queued = QueuedUserQuestion {
         task_id: metadata.id,
@@ -5511,6 +5854,7 @@ fn begin_live_harness_question(
         question,
         presentation: UserQuestionPresentation::Question,
         question_kind: Some(kind),
+        resolver_invocation: resolver_invocation.map(str::to_owned),
         options,
         output_schema: step.output_schema.clone(),
     };
@@ -5736,12 +6080,13 @@ async fn wait_for_live_harness_answer(control: &TaskControl) -> Result<HarnessLi
 
 fn answer_kind_for_harness_question(kind: HarnessQuestionKind) -> StepUserAnswerKind {
     match kind {
-        HarnessQuestionKind::Clarification | HarnessQuestionKind::CodexAppServerUserInput => {
-            StepUserAnswerKind::Clarification
-        }
+        HarnessQuestionKind::Clarification
+        | HarnessQuestionKind::AcpForm
+        | HarnessQuestionKind::CodexAppServerUserInput => StepUserAnswerKind::Clarification,
         HarnessQuestionKind::CodexUpdate
         | HarnessQuestionKind::CodexAppServerApproval
-        | HarnessQuestionKind::AntigravityWorkspaceTrust => StepUserAnswerKind::TerminalControl,
+        | HarnessQuestionKind::AntigravityWorkspaceTrust
+        | HarnessQuestionKind::AcpPermission => StepUserAnswerKind::TerminalControl,
     }
 }
 
@@ -6706,6 +7051,16 @@ fn fail_step(
     stop_run(store, metadata)
 }
 
+fn read_optional_preflight_patch(path: Utf8PathBuf) -> Result<Option<String>> {
+    match fs::read_to_string(&path) {
+        Ok(patch) => Ok(Some(patch)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("reading original preflight patch {path}"))
+        }
+    }
+}
+
 fn mark_step_running(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
@@ -6722,7 +7077,37 @@ fn mark_step_running(
             step_meta.started_at.unwrap_or_else(OffsetDateTime::now_utc),
         )
     };
+    let retry_patch = if workflow_implement_preflight_applies(step)
+        && let Some(previous) = metadata.latest_step_execution(&step.id)
+    {
+        let dir = store.root().join(&previous.execution_dir);
+        let phase = dir.join("pending-conflict.json");
+        if phase.try_exists()? {
+            let saved: PendingPatchConflict = read_json(phase)?;
+            Some(
+                saved
+                    .original_patch
+                    .context("missing original implementation preflight patch")?,
+            )
+        } else {
+            read_optional_preflight_patch(dir.join("retry-preflight.patch"))?
+        }
+    } else {
+        None
+    };
     metadata.record_step_execution_start(&step.id, attempt, started_at);
+    if let Some(patch) = retry_patch {
+        let execution = metadata
+            .latest_step_execution(&step.id)
+            .expect("started step");
+        crate::artifacts::write_atomic_text(
+            store
+                .root()
+                .join(&execution.execution_dir)
+                .join("retry-preflight.patch"),
+            &patch,
+        )?;
+    }
     metadata.touch();
     store.write_runtime_metadata_preserving_user_fields(metadata)
 }
@@ -8265,6 +8650,7 @@ pub fn answer_user_step(
     answer: Value,
 ) -> Result<TaskOutcome> {
     let store = ArtifactStore::find_from(base, task_id)?;
+    let _lock = store.acquire_execution_lock()?;
     let mut metadata = store.read_metadata()?;
     reconcile_queued_user_question(&store, &mut metadata)?;
     if metadata.status != TaskStatus::WaitingForUser {
@@ -8289,18 +8675,53 @@ pub fn answer_user_step(
             step_meta.status
         );
     }
+    let queued = read_queued_user_question(&store, step_id)?;
+    let answer = crate::harness_adapters::AcpRecovery::validate_step_answer(
+        &store,
+        step_id,
+        queued.question_kind,
+        &queued.question,
+        answer,
+    )?;
+    // Older queued harness questions already carry their kind, including resolver questions.
+    let harness_question = matches!(queued.presentation, UserQuestionPresentation::Question)
+        && (queued.resolver_invocation.is_some() || queued.question_kind.is_some());
     match step.kind {
-        StepKind::AskUser { .. } => {
+        StepKind::AskUser { .. } if !harness_question => {
             write_completed_json_artifact(&store, &mut metadata, step, &answer)?;
         }
-        StepKind::Harness => {
-            let queued = queued_harness_answer_context(&store, step_id)?;
+        _ => {
+            anyhow::ensure!(
+                harness_question
+                    || matches!(step.kind, StepKind::Harness)
+                    || (matches!(
+                        step.kind,
+                        StepKind::Tool {
+                            tool: ToolSpec::Git { .. }
+                        }
+                    ) && matches!(queued.presentation, UserQuestionPresentation::Question)),
+                "step '{step_id}' is not waiting for a harness answer"
+            );
             let question = queued.question.clone();
             let attempt = metadata
                 .step(&step.id)
                 .map(|step_meta| step_meta.attempts)
                 .unwrap_or(0);
-            store.append_step_user_answer(&step.id, &question, answer.clone())?;
+            let kind = match queued.question_kind {
+                Some(
+                    HarnessQuestionKind::AcpPermission
+                    | HarnessQuestionKind::AntigravityWorkspaceTrust,
+                ) => StepUserAnswerKind::TerminalControl,
+                // Replay full form answers only after matching the elicitation identity.
+                Some(HarnessQuestionKind::AcpForm) if answer["action"].is_string() => {
+                    StepUserAnswerKind::TerminalControl
+                }
+                _ if queued.resolver_invocation.is_some() => {
+                    StepUserAnswerKind::ResolverClarification
+                }
+                _ => StepUserAnswerKind::Clarification,
+            };
+            store.append_step_user_answer_with_kind(&step.id, &question, answer.clone(), kind)?;
             append_queued_harness_answer_transcript(
                 &store,
                 &step.id,
@@ -8316,22 +8737,9 @@ pub fn answer_user_step(
             })?;
             store.remove_question(step_id)?;
         }
-        StepKind::Tool { .. } => {
-            bail!("step '{step_id}' is not an ask_user or harness question step");
-        }
     }
     store.set_task_status(&mut metadata, TaskStatus::Stopped)?;
     Ok(TaskOutcome::from_store(&store, &metadata))
-}
-
-fn queued_harness_answer_context(
-    store: &ArtifactStore,
-    step_id: &str,
-) -> Result<QueuedHarnessAnswerContext> {
-    let queued = read_queued_user_question(store, step_id)?;
-    let question = queued.question;
-    let options = queued.options;
-    Ok(QueuedHarnessAnswerContext { question, options })
 }
 
 pub fn accept_plan_approval(base: &Utf8Path, task_id: Uuid, step_id: &str) -> Result<TaskOutcome> {
@@ -19528,6 +19936,7 @@ exit 1
                         plan_step: "plan".to_owned(),
                     },
                     question_kind: None,
+                    resolver_invocation: None,
                     options: Vec::new(),
                     output_schema: step.output_schema.clone(),
                 },
@@ -19582,6 +19991,7 @@ exit 1
                         plan_step: "plan".to_owned(),
                     },
                     question_kind: None,
+                    resolver_invocation: None,
                     options: Vec::new(),
                     output_schema: step.output_schema.clone(),
                 },
@@ -20248,13 +20658,31 @@ exit 1
                         );
                         advance_target(
                             &target,
-                            "target.txt",
+                            "README.md",
                             "advanced before ask\n",
                             "advance before ask",
                         )?;
                         scripted_json_response(json!({"blockers": []}))
                     }
                 })],
+            ),
+            (
+                "confirm_worktree_refresh_conflict_resolution".into(),
+                vec![
+                    scripted_action(|_| {
+                        Ok(scripted_user_question_response(
+                            "Keep implementation wording?",
+                        ))
+                    }),
+                    scripted_action(|request| {
+                        assert!(request.prompt.contains("Use implementation wording"));
+                        fs::write(request.cwd.join("README.md"), "implementation\n")?;
+                        crate::git::run_git_status_at(&request.cwd, ["add", "--", "README.md"])?;
+                        scripted_json_response(
+                            json!({"resolved":true,"remaining_paths":[],"blocker":null,"summary":"Resolved README"}),
+                        )
+                    }),
+                ],
             ),
         ]));
         let mut implement =
@@ -20294,7 +20722,33 @@ exit 1
             .unwrap();
 
         assert_eq!(waiting.status, TaskStatus::WaitingForUser);
-        assert_eq!(adapter.calls(), ["implement", "review"]);
+        let store = ArtifactStore::open(&target, waiting.task_id).unwrap();
+        let queued = read_queued_user_question(&store, "confirm").unwrap();
+        assert_eq!(
+            queued.resolver_invocation.as_deref(),
+            Some("confirm_worktree_refresh_conflict_resolution")
+        );
+        answer_user_step(
+            &target,
+            waiting.task_id,
+            "confirm",
+            json!("Use implementation wording"),
+        )
+        .unwrap();
+        let waiting = runner.resume(&target, waiting.task_id).await.unwrap();
+        assert_eq!(waiting.status, TaskStatus::WaitingForUser);
+        let parent = read_queued_user_question(&store, "confirm").unwrap();
+        assert!(parent.resolver_invocation.is_none());
+        assert_eq!(parent.question, "Continue?");
+        assert_eq!(
+            adapter.calls(),
+            [
+                "implement",
+                "review",
+                "confirm_worktree_refresh_conflict_resolution",
+                "confirm_worktree_refresh_conflict_resolution"
+            ]
+        );
         let target_head = GitRepo::require(&target).unwrap().head_sha().unwrap();
         let worktree = recorded_step_worktree(&target, waiting.task_id, "confirm");
         assert_eq!(
@@ -20306,10 +20760,9 @@ exit 1
             "implementation\n"
         );
         assert_eq!(
-            fs::read_to_string(worktree.join("target.txt")).unwrap(),
+            fs::read_to_string(target.join("README.md")).unwrap(),
             "advanced before ask\n"
         );
-        let store = ArtifactStore::open(&target, waiting.task_id).unwrap();
         let stdout = fs::read_to_string(store.stdout_path("confirm")).unwrap();
         assert!(stdout.contains("workflow lifecycle refresh"));
         assert!(store.question_path("confirm").exists());
@@ -23452,6 +23905,15 @@ exit 1
 
     #[tokio::test]
     async fn implement_preflight_resolves_replay_conflict_before_normal_retry() {
+        check_implement_preflight_retry(false).await;
+    }
+
+    #[tokio::test]
+    async fn implement_preflight_explicit_retry_restores_original_patch_after_resolver_pause() {
+        check_implement_preflight_retry(true).await;
+    }
+
+    async fn check_implement_preflight_retry(explicit: bool) {
         let (_temp, target) = temp_git_repo();
         let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([
             (
@@ -23489,9 +23951,21 @@ exit 1
                     }),
                 ],
             ),
-            (
-                "implement_preflight_conflict_resolution".into(),
-                vec![scripted_action(|request| {
+            ("implement_preflight_conflict_resolution".into(), {
+                let mut actions = vec![];
+                if explicit {
+                    actions.push(scripted_action(|request| {
+                        fs::write(request.cwd.join("README.md"), "partial resolution\n")?;
+                        crate::git::run_git_status_at(&request.cwd, ["add", "--", "README.md"])?;
+                        Ok(scripted_user_question_response("Review this resolution?"))
+                    }));
+                }
+                actions.push(scripted_action(|request| {
+                    let conflicted = fs::read_to_string(request.cwd.join("README.md"))?;
+                    assert!(
+                        conflicted.contains("implementation")
+                            && !conflicted.contains("partial resolution")
+                    );
                     fs::write(request.cwd.join("README.md"), "resolved preflight\n")?;
                     crate::git::run_git_status_at(&request.cwd, ["add", "--", "README.md"])?;
                     scripted_json_response(json!({
@@ -23500,8 +23974,9 @@ exit 1
                         "blocker": null,
                         "summary": "resolved README"
                     }))
-                })],
-            ),
+                }));
+                actions
+            }),
         ]));
         let runner = scripted_runner(
             Box::new(WorkflowImplementPreflightWorkflow {
@@ -23525,15 +24000,34 @@ exit 1
             .await
             .unwrap();
 
+        let completed = if explicit {
+            assert_eq!(completed.status, TaskStatus::WaitingForUser);
+            runner
+                .retry_step(&target, completed.task_id, "implement")
+                .await
+                .unwrap()
+        } else {
+            completed
+        };
         assert_eq!(completed.status, TaskStatus::Completed);
         assert_eq!(
             adapter.calls(),
-            [
-                "plan",
-                "implement",
-                "implement_preflight_conflict_resolution",
-                "implement"
-            ]
+            if explicit {
+                vec![
+                    "plan",
+                    "implement",
+                    "implement_preflight_conflict_resolution",
+                    "implement_preflight_conflict_resolution",
+                    "implement",
+                ]
+            } else {
+                vec![
+                    "plan",
+                    "implement",
+                    "implement_preflight_conflict_resolution",
+                    "implement",
+                ]
+            }
         );
         let patch = fs::read_to_string(
             ArtifactStore::open(&target, completed.task_id)
@@ -23547,6 +24041,7 @@ exit 1
         let resolver = metadata
             .step_executions
             .iter()
+            .rev()
             .find(|execution| {
                 execution.role == Some(HarnessRole::ConflictResolution)
                     && execution.display_label.as_deref() == Some("implement-conflict-resolution")
@@ -23629,7 +24124,7 @@ exit 1
                 "plan",
                 "implement",
                 "implement_preflight_conflict_resolution",
-                "implement"
+                "implement_preflight_conflict_resolution"
             ]
         );
         let store = ArtifactStore::open(&target, waiting.task_id).unwrap();
@@ -24135,18 +24630,25 @@ exit 1
             ),
             (
                 "git_conflict_resolution".into(),
-                vec![FakeAction::json_with_effects(
-                    json!({
-                        "resolved": true,
-                        "remaining_paths": [],
-                        "blocker": null,
-                        "summary": "resolved README"
+                vec![
+                    FakeAction::ask_user(HarnessUserQuestion {
+                        question: "Confirm README resolution".into(),
+                        options: vec![],
+                        kind: HarnessQuestionKind::Clarification,
                     }),
-                    [FakeEffect::write_file_and_stage(
-                        "README.md".into(),
-                        "resolved\n".into(),
-                    )],
-                )],
+                    FakeAction::json_with_effects(
+                        json!({
+                            "resolved": true,
+                            "remaining_paths": [],
+                            "blocker": null,
+                            "summary": "resolved README"
+                        }),
+                        [FakeEffect::write_file_and_stage(
+                            "README.md".into(),
+                            "resolved\n".into(),
+                        )],
+                    ),
+                ],
             ),
             (
                 "git".into(),
@@ -24190,6 +24692,35 @@ exit 1
             .await
             .unwrap();
         assert_eq!(waiting.status, TaskStatus::WaitingForUser);
+        let store = ArtifactStore::open(&target, waiting.task_id).unwrap();
+        let git_execution = store.latest_execution("git").unwrap();
+        let original = fs::read(git_execution.auxiliary_path("original.patch").unwrap()).unwrap();
+        let worktree = store
+            .read_metadata()
+            .unwrap()
+            .step("git")
+            .unwrap()
+            .worktree
+            .clone()
+            .unwrap();
+        let partial = worktree.join("README.md");
+        let conflicted = fs::read_to_string(&partial).unwrap();
+        fs::write(&partial, format!("partial resolver edit\n{conflicted}")).unwrap();
+        answer_user_step(&target, waiting.task_id, "git", json!("confirm")).unwrap();
+        let waiting = runner
+            .resume_controlled_with_options(
+                &target,
+                waiting.task_id,
+                TaskControl::default(),
+                options.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(waiting.status, TaskStatus::WaitingForUser);
+        assert_eq!(
+            fs::read(git_execution.auxiliary_path("original.patch").unwrap()).unwrap(),
+            original
+        );
         accept_plan_approval(&target, waiting.task_id, "git").unwrap();
 
         let completed = runner
@@ -24209,6 +24740,7 @@ exit 1
                 "plan",
                 "implement",
                 "review",
+                "git_conflict_resolution",
                 "git_conflict_resolution",
                 "git"
             ]
@@ -24240,6 +24772,7 @@ exit 1
         assert!(prompt.contains("Changed files:\n- README.md"));
         assert!(prompt.contains("Conflicted paths:\n- README.md"));
         assert!(prompt.contains("Patch-touched paths:\n- README.md"));
+        assert!(prompt.contains("partial resolver edit"));
         assert!(prompt.contains("Conflict diff:"));
         assert!(prompt.contains("diff --cc README.md"));
         assert!(prompt.contains("never choose ours/theirs blindly"));
@@ -24255,6 +24788,7 @@ exit 1
         let resolver = metadata
             .step_executions
             .iter()
+            .rev()
             .find(|execution| {
                 execution.role == Some(HarnessRole::ConflictResolution)
                     && execution.display_label.as_deref() == Some("git-conflict-resolution")

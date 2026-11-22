@@ -175,6 +175,12 @@ impl TuiApp {
             tab_ids
         };
         for tab_id in tab_ids {
+            if self
+                .tab_by_id(tab_id)
+                .is_some_and(super::close::is_detachable_running_acp_tab)
+            {
+                continue;
+            }
             self.force_remove_tab_by_id(tab_id);
         }
         self.focus_pane = FocusPane::Main;

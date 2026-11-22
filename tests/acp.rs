@@ -1,0 +1,344 @@
+use serde_json::{Value, json};
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use tempfile::TempDir;
+
+struct Workspace {
+    _temp: TempDir,
+    root: PathBuf,
+    paths: OsString,
+    records: PathBuf,
+}
+
+impl Workspace {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        let bin = temp.path().join("bin");
+        fs::create_dir_all(root.join(".forgra")).unwrap();
+        fs::create_dir(&bin).unwrap();
+        fs::copy(
+            env!("CARGO_BIN_EXE_tui_status_probe"),
+            bin.join(format!("agy{}", std::env::consts::EXE_SUFFIX)),
+        )
+        .unwrap();
+        let paths = std::env::join_paths(
+            std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let records = temp.path().join("calls.jsonl");
+        fs::write(root.join(".forgra/config.json"),json!({"harnesses":{"enabled":["agy"]},"harness_profiles":{"gemini":{"harness":"agy","approval_policy":"ask_user","model":"Gemini Probe"}},"roles":{"ask":"gemini","plan":"gemini","implement":"gemini","review":"gemini","git":"gemini","git_conflict_resolution":"gemini"}}).to_string()).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "Test"],
+            &["config", "user.email", "test@example.invalid"],
+            &["commit", "--allow-empty", "-qm", "baseline"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .current_dir(&root)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        Self {
+            _temp: temp,
+            root,
+            paths,
+            records,
+        }
+    }
+    fn run_with_env(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Value {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgra"));
+        cmd.current_dir(&self.root)
+            .env("PATH", &self.paths)
+            .env("FORGRA_FAKE_AGENT_RECORDS", &self.records)
+            .env("FORGRA_FAKE_ACP_PARTIAL", "1")
+            .args(args);
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+    fn run(&self, args: &[&str], action: Option<&str>) -> Value {
+        let extra = action
+            .map(|a| vec![("FORGRA_FAKE_ACP_READ_PATH", a)])
+            .unwrap_or_default();
+        self.run_with_env(args, &extra)
+    }
+}
+
+#[test]
+fn acp_permission_survives_restart_and_changed_action_needs_a_fresh_answer() {
+    let ws = Workspace::new();
+    let first = ws.run(
+        &[
+            "task",
+            "run",
+            "ask",
+            "--target",
+            ".",
+            "--user-prompt",
+            "FORGRA_ACP_PERMISSION",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(first["status"], "waiting_for_user", "{first}");
+    let id = first["task_id"].as_str().unwrap();
+    let dir = Path::new(first["task_dir"].as_str().unwrap());
+    let metadata: Value =
+        serde_json::from_slice(&fs::read(dir.join("task.json")).unwrap()).unwrap();
+    let step = metadata["steps"][0]["id"].as_str().unwrap();
+    let answer = [
+        "task",
+        "answer",
+        id,
+        step,
+        "--answer-json",
+        r#"{"optionId":"this-one"}"#,
+        "--json",
+    ];
+    assert_eq!(ws.run(&answer, None)["status"], "stopped");
+    let changed = ws.run(&["task", "resume", id, "--json"], Some("Cargo.toml"));
+    assert_eq!(changed["status"], "waiting_for_user", "{changed}");
+    assert_eq!(ws.run(&answer, None)["status"], "stopped");
+    let finished = ws.run(&["task", "resume", id, "--json"], Some("Cargo.toml"));
+    assert_eq!(finished["status"], "completed", "{finished}");
+    let pause = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|f| f.path())
+        .find(|p| {
+            p.file_name().unwrap().to_string_lossy().starts_with("acp-")
+                && !p.to_string_lossy().ends_with("session.json")
+        })
+        .unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(pause).unwrap()).unwrap();
+    assert_eq!(saved["consumed"], true);
+    assert_eq!(saved["completed"], true);
+    assert!(fs::read_to_string(ws.records).unwrap().contains("acp"));
+}
+
+#[test]
+fn acp_implementation_releases_the_runner_and_preserves_partial_edits_across_resume() {
+    let ws = Workspace::new();
+    let plan = ws.run(
+        &[
+            "task",
+            "run",
+            "plan_implement_review",
+            "--target",
+            ".",
+            "--user-prompt",
+            "Implement the test change",
+            "--json",
+        ],
+        None,
+    );
+    let id = plan["task_id"].as_str().unwrap();
+    ws.run(&["task", "answer", id, "plan", "--accept", "--json"], None);
+    let paused = ws.run(&["task", "resume", id, "--json"], None);
+    assert_eq!(paused["status"], "waiting_for_user", "{paused}");
+    let dir = Path::new(paused["task_dir"].as_str().unwrap());
+    let metadata =
+        || serde_json::from_slice::<Value>(&fs::read(dir.join("task.json")).unwrap()).unwrap();
+    let m = metadata();
+    let step = m["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "implement")
+        .unwrap();
+    let pending: Value = serde_json::from_slice(
+        &fs::read(dir.join(step["pending_question"].as_str().unwrap())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pending["question_kind"], "acp_permission");
+    let files = Command::new("git")
+        .current_dir(step["worktree"].as_str().unwrap())
+        .args(["ls-files", "--others", "--exclude-standard"])
+        .output()
+        .unwrap();
+    let partial_file = String::from_utf8(files.stdout).unwrap();
+    let name = partial_file.trim();
+    assert!(!name.is_empty() && !ws.root.join(name).exists());
+    ws.run(
+        &[
+            "task",
+            "answer",
+            id,
+            "implement",
+            "--answer-json",
+            r#"{"optionId":"this-one"}"#,
+            "--json",
+        ],
+        None,
+    );
+    ws.run(&["task", "resume", id, "--json"], None);
+    let m = metadata();
+    let step = m["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "implement")
+        .unwrap();
+    assert_eq!(
+        step["latest_harness_invocation"]["status"], "completed",
+        "{step}"
+    );
+    assert!(dir.join(step["patch"].as_str().unwrap()).is_file());
+    assert!(!ws.root.join(name).exists());
+    // Advancing the target creates an add/add conflict in the lifecycle refresh before checks.
+    fs::write(ws.root.join(name), "target version\n").unwrap();
+    for args in [
+        vec!["add", "--", name],
+        vec!["commit", "-qm", "advance target"],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&ws.root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let checks = ws.run(
+        &["task", "answer", id, "implement", "--accept", "--json"],
+        None,
+    );
+    assert_eq!(checks["status"], "waiting_for_user", "{checks}");
+    let checked = metadata();
+    let step = checked["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "checks")
+        .unwrap();
+    assert_eq!(step["status"], "waiting_for_user", "{step}");
+    ws.run(
+        &[
+            "task",
+            "answer",
+            id,
+            "checks",
+            "--answer-json",
+            r#"{"optionId":"this-one"}"#,
+            "--json",
+        ],
+        None,
+    );
+    ws.run(&["task", "resume", id, "--json"], None);
+    let checked = metadata();
+    let step = checked["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "checks")
+        .unwrap();
+    assert_eq!(step["status"], "completed", "{step}");
+    assert_eq!(
+        fs::read_to_string(ws.root.join(name)).unwrap(),
+        "target version\n"
+    );
+    // Older Git resolver pauses have the original patch and apply log but no phase file.
+    fs::write(ws.root.join(name), "new target version\n").unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&ws.root)
+            .args(["commit", "-qam", "advance again"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let git = ws.run(
+        &["task", "answer", id, "review", "--accept", "--json"],
+        None,
+    );
+    assert_eq!(git["status"], "waiting_for_user", "{git}");
+    let m = metadata();
+    let execution = m["step_executions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e["step_id"] == "git")
+        .unwrap();
+    let execution = dir.join(execution["execution_dir"].as_str().unwrap());
+    let original = fs::read(execution.join("original.patch")).unwrap();
+    fs::remove_file(execution.join("pending-conflict.json")).unwrap();
+    ws.run(
+        &[
+            "task",
+            "answer",
+            id,
+            "git",
+            "--answer-json",
+            r#"{"optionId":"this-one"}"#,
+            "--json",
+        ],
+        None,
+    );
+    let resolved = ws.run(&["task", "resume", id, "--json"], None);
+    assert_eq!(resolved["status"], "waiting_for_user", "{resolved}");
+    let m = metadata();
+    let step = m["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "git")
+        .unwrap();
+    let question: Value = serde_json::from_slice(
+        &fs::read(dir.join(step["pending_question"].as_str().unwrap())).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        question["question"]
+            .as_str()
+            .unwrap()
+            .contains("Conflict resolution completed"),
+        "{question}"
+    );
+    assert_eq!(
+        fs::read(execution.join("original.patch")).unwrap(),
+        original
+    );
+    // Accept the git conflict checkpoint, then pause during git commit-message generation.
+    // Resuming must preserve the worktree index so the saved ACP permission replays cleanly.
+    let commit_paused = ws.run_with_env(
+        &["task", "answer", id, "git", "--accept", "--json"],
+        &[("FORGRA_FAKE_ACP_GIT_PERMISSION", "1")],
+    );
+    assert_eq!(
+        commit_paused["status"], "waiting_for_user",
+        "{commit_paused}"
+    );
+    ws.run(
+        &[
+            "task",
+            "answer",
+            id,
+            "git",
+            "--answer-json",
+            r#"{"optionId":"this-one"}"#,
+            "--json",
+        ],
+        None,
+    );
+    let completed = ws.run_with_env(
+        &["task", "resume", id, "--json"],
+        &[("FORGRA_FAKE_ACP_GIT_PERMISSION", "1")],
+    );
+    assert_eq!(completed["status"], "completed", "{completed}");
+}

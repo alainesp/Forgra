@@ -499,7 +499,7 @@ fn known_interactive_cost_in_limit_window(
                 if timestamp < window_start || timestamp > window_end {
                     return None;
                 }
-                estimate_interactive_turn_cost(harness, turn, period)
+                estimate_interactive_turn_cost(session, turn, period)
                     .and_then(|result| result.amount())
             })
         })
@@ -1008,6 +1008,8 @@ mod tests {
         turns: Vec<InteractiveSessionTurnRecord>,
     ) -> InteractiveSessionRecord {
         InteractiveSessionRecord {
+            acp: None,
+            linked_session: None,
             id: Uuid::new_v4(),
             harness,
             title: "interactive".to_owned(),
@@ -1034,6 +1036,7 @@ mod tests {
         timestamp: OffsetDateTime,
     ) -> InteractiveSessionTurnRecord {
         InteractiveSessionTurnRecord {
+            acp_launch: None,
             index,
             status,
             turn_generation: None,

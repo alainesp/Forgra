@@ -654,6 +654,14 @@ pub(in crate::tui) struct UserQuestionDialog {
     pub(in crate::tui) question_kind: Option<HarnessQuestionKind>,
 }
 
+impl UserQuestionDialog {
+    pub(in crate::tui) fn acp_request_token(&self) -> Option<&str> {
+        self.question_kind
+            .filter(|kind| kind.is_acp())
+            .and_then(|_| crate::acp::question_request_token(&self.question))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(in crate::tui) enum CheckpointBody {
     Text(String),
@@ -816,6 +824,7 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) approval_body_hit: Option<ApprovalBodyHit>,
     pub(in crate::tui) onboarding_body_hit: Option<OnboardingBodyHit>,
     pub(in crate::tui) user_question_option_hits: Vec<UserQuestionOptionHit>,
+    pub(in crate::tui) displayed_acp_request: Option<String>,
     pub(in crate::tui) git_diff_control_hits: Vec<GitDiffControlHit>,
     pub(in crate::tui) git_diff_rail_hits: Vec<GitDiffRailHit>,
     pub(in crate::tui) git_diff_rail_marker_hits: Vec<GitDiffRailMarkerHit>,

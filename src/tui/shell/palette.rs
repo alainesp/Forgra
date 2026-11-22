@@ -379,7 +379,7 @@ impl TuiApp {
                 let turn_generation = session.active_turn_generation?;
                 let question = session.pending_question.as_ref()?;
                 Some(PaletteEntry::with_search_terms(
-                    format!("Codex question: {}", tab.title()),
+                    format!("{} question: {}", session.harness.label(), tab.title()),
                     PaletteEntryKind::CodexQuestion {
                         key: UserQuestionKey::codex_session(tab.id, turn_generation),
                         tab_id: tab.id,

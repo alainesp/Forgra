@@ -1,5 +1,6 @@
 #![cfg_attr(all(test, not(feature = "tui-harness-tests")), allow(dead_code))]
 
+pub(crate) mod acp;
 pub mod artifacts;
 pub mod automation;
 pub(crate) mod bounded_http;
@@ -53,12 +54,6 @@ pub(crate) mod user_questions;
 pub mod workflows;
 
 pub async fn run() -> anyhow::Result<()> {
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "__antigravity_usage")
-    {
-        return session_usage::antigravity_callback();
-    }
     crash::init();
     log_redaction::initialize_redaction_patterns();
     cli::run().await

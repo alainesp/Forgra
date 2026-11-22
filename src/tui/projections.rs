@@ -722,17 +722,7 @@ impl TuiApp {
                 if outcome.published {
                     let snapshot = self.task_dashboard_projection.snapshot();
                     self.recent_tasks = snapshot.tasks.clone();
-                    let live_tabs = self
-                        .interactive_sessions
-                        .iter()
-                        .filter_map(|record| record.live_tab_id.map(|tab_id| (record.id, tab_id)))
-                        .collect::<BTreeMap<_, _>>();
-                    self.interactive_sessions = snapshot.interactive_sessions.clone();
-                    for record in &mut self.interactive_sessions {
-                        if let Some(tab_id) = live_tabs.get(&record.id) {
-                            record.live_tab_id = Some(*tab_id);
-                        }
-                    }
+                    let session_records = snapshot.interactive_sessions.clone();
                     self.recent_task_cache = snapshot.recent_cache.clone();
                     self.dashboard_audit_cache = snapshot.audit_cache.clone();
                     self.dashboard_task_projections = snapshot.dashboard.clone();
@@ -749,6 +739,7 @@ impl TuiApp {
                             tab.output.selected = selected;
                         }
                     }
+                    self.publish_session_snapshot(session_records);
                     self.refresh_chart_cache();
                     self.dashboard_frame_cache.clear();
                 }

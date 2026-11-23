@@ -1,4 +1,5 @@
 [alias]
+test-all = "test-full"
 test-full = "nextest run --show-progress none --features full-test-suite --all-targets"
 test-tui = "nextest run --show-progress none --features tui-harness-tests --lib tui::"
 test-cli = "nextest run --show-progress none --features cli-integration-tests --test cli --test acp"

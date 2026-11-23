@@ -53,7 +53,6 @@ const REVISED_PLAN_MARKDOWN: &str =
 const REQUIRED_WORKFLOW_STEPS: [&str; 5] = ["plan", "implement", "checks", "review", "git"];
 const FAKE_INTERACTIVE_HOLD_ENV: &str = "FORGRA_FAKE_INTERACTIVE_HOLD";
 const FAKE_CODEX_PLAN_QUESTION_ENV: &str = "FORGRA_FAKE_CODEX_PLAN_QUESTION";
-const SKIP_FULL_CARGO_TEST_ENV: &str = "FORGRA_TUI_PROBE_SKIP_FULL_CARGO_TEST";
 const COVERAGE_MODE_ENV: &str = "FORGRA_TUI_PROBE_COVERAGE_MODE";
 const GENERATED_COMMIT_FILE: &str = "generated-commit.txt";
 const GENERATED_COMMIT_CONTENT: &str = "generated commit probe content\n";
@@ -714,19 +713,6 @@ fn run_default_commands(ctx: &ProbeContext, report: &mut Report) -> Result<()> {
 
     for spec in [
         CommandSpec {
-            name: "run TUI tests",
-            argv: os_args([
-                "cargo",
-                "test",
-                "--features",
-                "tui-harness-tests",
-                "--lib",
-                "tui::",
-            ]),
-            cwd: ctx.root.clone(),
-            validation: CommandValidation::None,
-        },
-        CommandSpec {
             name: "workflow registry JSON smoke",
             argv: vec![
                 ctx.forgra_bin.as_os_str().to_os_string(),
@@ -777,89 +763,11 @@ fn run_all_commands(ctx: &ProbeContext, report: &mut Report) -> Result<()> {
             cwd: ctx.root.clone(),
             validation: CommandValidation::None,
         },
-        CommandSpec {
-            name: "full cargo test",
-            argv: os_args([
-                "cargo",
-                "test",
-                "--features",
-                "full-test-suite",
-                "--all-targets",
-            ]),
-            cwd: ctx.root.clone(),
-            validation: CommandValidation::None,
-        },
     ] {
-        if spec.name == "full cargo test"
-            && let Some(reason) = full_cargo_test_skip_reason(ctx)
-        {
-            report
-                .commands
-                .push(skipped_command_report(&ctx.out_dir, &spec, reason));
-            continue;
-        }
         let output = run_command(ctx, spec)?;
         report.commands.push(output);
     }
     Ok(())
-}
-
-fn full_cargo_test_skip_reason(ctx: &ProbeContext) -> Option<&'static str> {
-    if env::var_os(SKIP_FULL_CARGO_TEST_ENV).is_some() {
-        return Some("skipped to avoid recursive cargo coverage probe");
-    }
-    windows_cargo_run_self_lock_skip_reason(ctx)
-}
-
-#[cfg(windows)]
-fn windows_cargo_run_self_lock_skip_reason(ctx: &ProbeContext) -> Option<&'static str> {
-    let current_exe = env::current_exe().ok()?.canonicalize().ok()?;
-    let cargo_run_probe = ctx
-        .root
-        .join("target")
-        .join("debug")
-        .join("tui_status_probe.exe")
-        .canonicalize()
-        .ok()?;
-    if current_exe == cargo_run_probe {
-        Some(
-            "skipped because cargo run keeps target/debug/tui_status_probe.exe locked on Windows; run cargo test separately before the probe",
-        )
-    } else {
-        None
-    }
-}
-
-#[cfg(not(windows))]
-fn windows_cargo_run_self_lock_skip_reason(_ctx: &ProbeContext) -> Option<&'static str> {
-    None
-}
-
-fn skipped_command_report(out_dir: &Path, spec: &CommandSpec, reason: &str) -> CommandReport {
-    CommandReport {
-        name: spec.name.to_owned(),
-        argv: spec
-            .argv
-            .iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect(),
-        cwd: spec.cwd.display().to_string(),
-        status: ProbeStatus::Skip,
-        required: false,
-        duration_ms: 0,
-        exit_code: None,
-        timed_out: false,
-        stdout_log: relative_or_display(
-            out_dir,
-            &out_dir.join("commands").join("skipped.stdout.log"),
-        ),
-        stderr_log: relative_or_display(
-            out_dir,
-            &out_dir.join("commands").join("skipped.stderr.log"),
-        ),
-        validation_error: None,
-        summary: Some(reason.to_owned()),
-    }
 }
 
 fn run_command(ctx: &ProbeContext, spec: CommandSpec) -> Result<CommandReport> {
@@ -990,7 +898,7 @@ fn run_smoke_tui_scenario(ctx: &ProbeContext, state: &mut Report) -> Result<()> 
         return Ok(());
     };
 
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
@@ -998,7 +906,7 @@ fn run_smoke_tui_scenario(ctx: &ProbeContext, state: &mut Report) -> Result<()> 
         "startup dashboard",
         &["Dashboard", "Ask Forgra"],
         true,
-        Duration::from_millis(1200),
+        ctx.timeout.min(Duration::from_secs(20)),
     )?;
     send_slow_and_capture(
         ctx,
@@ -1321,7 +1229,7 @@ fn run_manual_reject_workflow_scenario(ctx: &ProbeContext, state: &mut Report) -
         return Ok(());
     };
 
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
@@ -1329,7 +1237,7 @@ fn run_manual_reject_workflow_scenario(ctx: &ProbeContext, state: &mut Report) -
         "workflow startup",
         &["Dashboard"],
         true,
-        Duration::from_millis(900),
+        ctx.timeout.min(Duration::from_secs(20)),
     )?;
     let keys = format!("{prompt}\r");
     send_slow_and_capture(
@@ -1349,7 +1257,7 @@ fn run_manual_reject_workflow_scenario(ctx: &ProbeContext, state: &mut Report) -
                 .is_some_and(|step| step.status == StepStatus::WaitingForUser)
     });
     scenario.push_result("metadata reached plan checkpoint", true, plan_wait);
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
@@ -1357,7 +1265,7 @@ fn run_manual_reject_workflow_scenario(ctx: &ProbeContext, state: &mut Report) -
         "plan checkpoint visible",
         &["## Plan", "Continue"],
         true,
-        Duration::from_millis(900),
+        ctx.timeout.min(Duration::from_secs(20)),
     )?;
 
     send_and_capture(
@@ -2763,7 +2671,7 @@ fn run_generated_git_commit_message_scenario(ctx: &ProbeContext, state: &mut Rep
         return Ok(());
     };
 
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
@@ -2771,17 +2679,18 @@ fn run_generated_git_commit_message_scenario(ctx: &ProbeContext, state: &mut Rep
         "commit generator startup",
         &["Dashboard"],
         true,
-        Duration::from_millis(900),
+        ctx.timeout.min(Duration::from_secs(20)),
     )?;
-    send_and_capture(
+    session.send(b"\x07")?;
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
         &session,
         "open Git panel with staged file",
-        b"\x07",
         &["Git", "Staged", GENERATED_COMMIT_FILE],
         true,
+        ctx.timeout.min(Duration::from_secs(20)),
     )?;
 
     session.send(b"m")?;

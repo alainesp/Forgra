@@ -56628,8 +56628,9 @@ fn workspace_restore_expanded_task_tab_with_large_transcript_keeps_input_respons
     .unwrap();
     let (app_tx, log_tx) = test_channels();
 
+    save_tui_onboarding_marker_config(&root, false, "2026-06-30T00:00:00Z").unwrap();
     let startup = Instant::now();
-    let mut app = test_app(root);
+    let mut app = TuiApp::new(root).unwrap();
     let startup_elapsed = startup.elapsed();
 
     assert!(

@@ -18,7 +18,6 @@ fn tui_status_probe_full_suite_passes_under_coverage() {
         .arg(out_dir.path())
         .arg("--forgra-bin")
         .arg(cargo_bin("forgra"));
-    command.env("FORGRA_TUI_PROBE_SKIP_FULL_CARGO_TEST", "1");
     command.env("FORGRA_TUI_PROBE_COVERAGE_MODE", "1");
     command.assert().success();
 }

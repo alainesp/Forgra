@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::Write;
-use std::sync::{Mutex as StdMutex, OnceLock};
+use std::sync::Mutex as StdMutex;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use tempfile::{TempDir, tempdir};
@@ -9,20 +9,11 @@ use crate::git::run_git_status_at;
 
 pub(crate) static ENV_LOCK: StdMutex<()> = StdMutex::new(());
 
-static DEFAULT_GIT_REPO_TEMPLATE: OnceLock<TempDir> = OnceLock::new();
-const TEST_GIT_CONFIG: &str = "
-[core]
-    autocrlf = false
-    logAllRefUpdates = false
-    fsyncObjectFiles = false
-[gc]
-    auto = 0
-[advice]
-    detachedHead = false
-[user]
-    email = test@example.com
-    name = Test User
-";
+pub(crate) mod fixtures {
+    include!(concat!(env!("OUT_DIR"), "/test-fixtures.rs"));
+}
+
+const TEST_GIT_CONFIG: &str = include_str!("../tests/fixtures/gitconfig");
 
 pub(crate) fn temp_utf8_dir() -> (TempDir, Utf8PathBuf) {
     let temp = tempdir().unwrap();
@@ -40,16 +31,13 @@ pub(crate) fn dead_test_pid() -> u32 {
 }
 
 pub(crate) fn temp_git_repo() -> (TempDir, Utf8PathBuf) {
-    let template = DEFAULT_GIT_REPO_TEMPLATE.get_or_init(|| {
-        let (temp, root) = temp_utf8_dir();
-        init_git_repo(&root);
-        fs::write(root.join("README.md"), "initial\n").unwrap();
-        commit_all(&root, "initial");
-        temp
-    });
-    let template_root =
-        Utf8Path::from_path(template.path()).expect("git repo template path is UTF-8");
-    copy_git_template(template_root)
+    let (temp, root) = temp_utf8_dir();
+    for (path, contents) in fixtures::GIT_SEED {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    (temp, root)
 }
 
 pub(crate) fn copy_git_template(template_root: &Utf8Path) -> (TempDir, Utf8PathBuf) {

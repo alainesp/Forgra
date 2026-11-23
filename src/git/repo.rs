@@ -6,7 +6,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 
 use super::commands::{
-    GitCommandOutput, git_output, run_git_at, run_git_checked_at, run_git_status_at,
+    GitCommandOutput, git_output, run_git_at, run_git_checked_at, run_git_raw_with_env_at,
+    run_git_status_at,
 };
 
 #[derive(Debug, Clone)]
@@ -22,6 +23,37 @@ impl GitRepo {
     pub fn require(target: &Utf8Path) -> Result<Self> {
         Self::discover(target)?
             .ok_or_else(|| anyhow!("target '{}' is not a git repository", target))
+    }
+
+    pub(crate) fn common_dir(&self) -> Result<Utf8PathBuf> {
+        Self::discover_common_dir(&self.root)?
+            .with_context(|| format!("no Git repository found at {}", self.root))
+    }
+
+    pub(crate) fn discover_common_dir(cwd: &Utf8Path) -> Result<Option<Utf8PathBuf>> {
+        let output = run_git_raw_with_env_at(
+            cwd,
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            [("LC_ALL", "C")],
+        )?;
+        if !output.success {
+            // Git also exits 128 for bad gitfiles, unsafe ownership and configuration errors.
+            if output
+                .stderr
+                .lines()
+                .any(|line| line.starts_with("fatal: not a git repository ("))
+            {
+                return Ok(None);
+            }
+            bail!(
+                "locating Git common directory at {cwd}: {}",
+                output.stderr.trim_end()
+            );
+        }
+        let path = Utf8Path::new(output.stdout.trim_end_matches(['\r', '\n']));
+        path.canonicalize_utf8()
+            .map(Some)
+            .with_context(|| format!("canonicalizing git common dir {path}"))
     }
 
     pub fn ensure_forgra_excluded(&self) -> Result<()> {

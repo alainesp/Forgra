@@ -3948,7 +3948,7 @@ impl QueueExecutor {
         self.stage_paths_with_index_lock_retries(item, &repo, &paths)?;
         self.require_selected_staged_paths(item, &repo, &allowlist, true)?;
         let config = load_validated_forgra_config(&repo.root)?;
-        self.run_queue_checks(item, &repo.root, &config)?;
+        self.run_queue_checks(item, &repo, &config).await?;
         let staged = self.require_selected_staged_paths(item, &repo, &allowlist, true)?;
         let source = format!("selected paths: {}", paths.join(", "));
         let message = self
@@ -5035,7 +5035,9 @@ impl QueueExecutor {
         };
         self.set_phase(item, QueuePhase::Staging)?;
         rehearsal_repo.stage_all()?;
-        let checks = self.run_queue_checks_collect(item, &rehearsal_process_cwd, config)?;
+        let checks = self
+            .run_queue_checks_collect(item, repo, &rehearsal_process_cwd, config)
+            .await?;
         if !checks.passed {
             self.ensure_clean_for_queue(item, repo)?;
             let actual_head = repo.head_sha()?;
@@ -5540,7 +5542,7 @@ impl QueueExecutor {
     ) -> Result<()> {
         let config = load_validated_forgra_config(&repo.root)?;
         if run_checks {
-            self.run_queue_checks(item, &repo.root, &config)?;
+            self.run_queue_checks(item, repo, &config).await?;
         }
         let message = self
             .prepare_commit_message(
@@ -5751,13 +5753,15 @@ impl QueueExecutor {
         Ok(())
     }
 
-    fn run_queue_checks(
+    async fn run_queue_checks(
         &self,
         item: &mut QueueItem,
-        cwd: &Utf8Path,
+        repo: &GitRepo,
         config: &ForgraConfig,
     ) -> Result<()> {
-        let checks = self.run_queue_checks_collect(item, cwd, config)?;
+        let checks = self
+            .run_queue_checks_collect(item, repo, &repo.root, config)
+            .await?;
         if checks.passed {
             return Ok(());
         }
@@ -5781,9 +5785,10 @@ impl QueueExecutor {
         bail!("queue check failed");
     }
 
-    fn run_queue_checks_collect(
+    async fn run_queue_checks_collect(
         &self,
         item: &mut QueueItem,
+        repo: &GitRepo,
         cwd: &Utf8Path,
         config: &ForgraConfig,
     ) -> Result<RunChecksResult> {
@@ -5795,6 +5800,7 @@ impl QueueExecutor {
             });
         }
         self.set_phase(item, QueuePhase::Checks)?;
+        let _slot = crate::check_slot::acquire(repo).await?;
         let resolution = resolve_project_environment(cwd, &config.project_environment);
         if let Some(warning) = resolution.warning {
             self.store.append_log(item.id, &warning)?;
@@ -8441,6 +8447,7 @@ mod tests {
         assert_eq!(fresh.phase, QueuePhase::Queued);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[test]
     fn enqueue_task_commit_rejects_blocked_and_succeeded_delivery_duplicates() {
         for status in [QueueItemStatus::Pending, QueueItemStatus::Running] {
@@ -8779,6 +8786,7 @@ mod tests {
         assert!(!stored.confirmed);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn issue_delivery_defaults_to_pushing_the_current_branch() {
         use crate::runtime_config::tui_document::read_remote_push_after_task_delivery;
@@ -8862,6 +8870,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn disabled_remote_push_option_creates_no_push_item() {
         let (_temp, root) = temp_git_repo();
@@ -8996,6 +9005,7 @@ mod tests {
         }));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn enabled_remote_push_option_inserts_push_after_task_delivery_before_later_work() {
         let (_temp, root) = temp_git_repo();
@@ -9054,6 +9064,7 @@ mod tests {
         assert_eq!(items[2].status, QueueItemStatus::Pending);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn remote_push_after_apply_skips_duplicate_active_delivery_item() {
         let (_temp, root) = temp_git_repo();
@@ -9321,6 +9332,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[test]
     fn remote_push_blocks_parent_with_unpublished_submodule_commit() {
         let (_temp, root) = temp_git_repo();
@@ -9403,6 +9415,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_branch_delivery_pushes_branch_when_enabled() {
         let (_temp, root) = temp_git_repo();
@@ -9457,6 +9470,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn invalid_push_remote_can_be_repaired_after_delivery_on_another_checkout() {
         let (_temp, root) = temp_git_repo();
@@ -9519,6 +9533,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn remote_push_failure_blocks_and_retry_reruns_only_push() {
         let (_temp, root) = temp_git_repo();
@@ -9628,6 +9643,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn remote_push_option_ignores_manual_git_and_selected_path_commits() {
         let (_temp, root) = temp_git_repo();
@@ -9676,6 +9692,7 @@ mod tests {
         adapters
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn selected_paths_commit_blocks_unrelated_prestaged_file_without_staging_selection() {
         let (_temp, root) = temp_git_repo();
@@ -9703,6 +9720,7 @@ mod tests {
         assert!(status.contains("A  unrelated.txt"), "{status}");
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn selected_paths_commit_stages_and_commits_untracked_file() {
         let (_temp, root) = temp_git_repo();
@@ -9724,6 +9742,7 @@ mod tests {
         assert!(status.trim().is_empty(), "{status}");
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn selected_paths_commit_commits_rename_when_old_and_new_paths_are_selected() {
         let (_temp, root) = temp_git_repo();
@@ -9819,6 +9838,7 @@ mod tests {
         assert_eq!(requests[0].options.effort.as_deref(), Some("medium"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn git_commit_stage_all_stages_before_running_commit() {
         let (_temp, root) = temp_git_repo();
@@ -9847,6 +9867,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_uses_workflow_final_commit_message() {
         let (_temp, root) = temp_git_repo();
@@ -9932,6 +9953,7 @@ mod tests {
         assert_eq!(subject.trim(), "Use workflow message");
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_uses_recorded_workflow_commit_message_artifact() {
         let (_temp, root) = temp_git_repo();
@@ -10094,6 +10116,7 @@ mod tests {
         assert_eq!(&requests[0].cwd, rehearsal_worktree);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_nested_target_uses_mirrored_cwd_for_rehearsal_checks_and_agents() {
         let (_temp, root) = temp_git_repo();
@@ -10302,6 +10325,7 @@ mod tests {
         assert_eq!(item.phase, QueuePhase::CheckClean);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_recovers_already_applied_started_replay() {
         let (_temp, root) = temp_git_repo();
@@ -10339,6 +10363,7 @@ mod tests {
         assert!(logs.contains("recovered already-applied task delivery patch"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_recovers_clean_post_commit_crash_without_replay() {
         let (_temp, root) = temp_git_repo();
@@ -10419,6 +10444,7 @@ mod tests {
         assert!(evaluation.is_satisfied());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_recovery_blocks_clean_post_commit_mismatch_without_mutating_target() {
         enum Case {
@@ -10592,6 +10618,7 @@ mod tests {
         assert!(logs.contains("preserved rehearsed patch failed reverse-check"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn remote_sync_rebase_conflict_ai_recovers_and_continues() {
         let (_temp, root) = temp_git_repo();
@@ -10667,6 +10694,7 @@ mod tests {
         assert!(requests[0].prompt.contains("remote sync rebase"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn queued_git_known_conflicts_ai_recover_and_continue() {
         let case = DirectGitConflictCase::Merge;
@@ -10785,6 +10813,7 @@ mod tests {
         assert!(!item.ai_conflict_recovery_attempted);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn direct_conflict_scope_allows_cleanly_applied_paths_from_operation() {
         let (_temp, root) = temp_git_repo();
@@ -10842,6 +10871,7 @@ mod tests {
         assert!(git_item.ai_conflict_recovery_attempted);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn direct_conflict_scope_rejects_cleanly_applied_path_mutation() {
         let (_temp, root) = temp_git_repo();
@@ -10899,6 +10929,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn direct_conflict_scope_rejects_preexisting_dirty_path_mutation() {
         let (_temp, root) = temp_git_repo();
@@ -10951,6 +10982,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn queued_git_apply_three_way_recovery_completes_staged_without_continue() {
         let (_temp, root) = temp_git_repo();
@@ -11001,6 +11033,7 @@ mod tests {
         assert!(item.ai_conflict_recovery_attempted);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn queued_git_apply_three_way_recovery_requires_staged_original_conflict_path() {
         let (_temp, root) = temp_git_repo();
@@ -11063,6 +11096,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn direct_conflict_recovery_failure_preserves_conflict_state() {
         let (_temp, root) = temp_git_repo();
@@ -11104,6 +11138,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn direct_conflict_answer_requires_the_saved_merge_head() {
         let (_temp, root) = temp_git_repo();
@@ -11153,6 +11188,7 @@ mod tests {
         assert!(!repo.conflicted_paths().unwrap().is_empty());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn direct_conflict_continue_failure_blocks_for_manual_retry() {
         let (_temp, root) = temp_git_repo();
@@ -11195,6 +11231,7 @@ mod tests {
         remove_file_if_exists(git_index_lock_path(&root)).unwrap();
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn direct_conflict_retry_continues_manual_resolution_without_ai() {
         let (_temp, root) = temp_git_repo();
@@ -11244,6 +11281,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_retry_after_failed_ai_recovery_does_not_invoke_ai_again() {
         let (_temp, root) = temp_git_repo();
@@ -11304,6 +11342,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn queue_commit_recovery_skips_commit_message_when_continue_already_committed() {
         let (_temp, root) = temp_git_repo();
@@ -11343,6 +11382,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn queue_commit_recovery_commits_staged_apply_three_way_resolution() {
         let (_temp, root) = temp_git_repo();
@@ -11563,6 +11603,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_in_scope_queue_check_mutation_is_included_in_rehearsed_patch() {
         let (_temp, root) = temp_git_repo();
@@ -11685,6 +11726,7 @@ mod tests {
         assert!(item.conflict_resolution.is_none());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_queue_check_failure_reworks_run_and_unblocks_later_items() {
         let (_temp, root) = temp_git_repo();
@@ -11815,6 +11857,7 @@ mod tests {
         assert!(check_rework.feedback.is_empty());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_missing_nextest_queue_check_blocks_without_rework() {
         let (_temp, root) = temp_git_repo();
@@ -11893,6 +11936,7 @@ mod tests {
         assert!(!logs.contains("queued for rework"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_queue_check_artifacts_redact_command_stdout_stderr() {
         let (_temp, root) = temp_git_repo();
@@ -11954,6 +11998,7 @@ mod tests {
         assert!(!logs.contains("QWxhZGRpbjpvcGVuIHNlc2FtZQ=="), "{logs}");
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_queue_check_failure_stops_after_rework_when_requested() {
         let (_temp, root) = temp_git_repo();
@@ -12007,6 +12052,7 @@ mod tests {
         assert_eq!(store.read_metadata().unwrap().status, TaskStatus::Queued);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_failed_queue_check_target_mutation_blocks_queue() {
         let (_temp, root) = temp_git_repo();
@@ -12156,8 +12202,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn queue_check_timeout_is_failed_check_result() {
+    #[tokio::test]
+    async fn queue_check_timeout_is_failed_check_result() {
         let (_temp, root) = temp_git_repo();
         let check = write_queue_check_script(
             &root,
@@ -12184,9 +12230,17 @@ mod tests {
             },
         );
 
-        let checks = executor
-            .run_queue_checks_collect(&mut item, &root, &config)
-            .unwrap();
+        let repo = GitRepo::require(&root).unwrap();
+        let held = crate::check_slot::acquire(&repo).await.unwrap();
+        let result = executor.run_queue_checks_collect(&mut item, &repo, &root, &config);
+        tokio::pin!(result);
+        tokio::select! {
+            biased;
+            checks = &mut result => panic!("queue checks bypassed the repository slot: {checks:?}"),
+            () = std::future::ready(()) => {}
+        }
+        drop(held);
+        let checks = result.await.unwrap();
 
         assert!(!checks.passed);
         assert_eq!(checks.commands.len(), 1);
@@ -12204,8 +12258,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn queue_check_launch_failure_is_failed_check_result() {
+    #[tokio::test]
+    async fn queue_check_launch_failure_is_failed_check_result() {
         let (_temp, root) = temp_git_repo();
         let command = vec!["forgra-definitely-missing-queue-check".to_owned()];
         let config = ForgraConfig {
@@ -12228,7 +12282,8 @@ mod tests {
         );
 
         let checks = executor
-            .run_queue_checks_collect(&mut item, &root, &config)
+            .run_queue_checks_collect(&mut item, &GitRepo::require(&root).unwrap(), &root, &config)
+            .await
             .unwrap();
 
         assert!(!checks.passed);
@@ -12242,6 +12297,7 @@ mod tests {
         ));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_conflict_resolution_uses_isolated_worktree_and_commits() {
         let (_temp, root) = temp_git_repo();
@@ -12509,6 +12565,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_nested_conflict_resolution_uses_mirrored_cwd_and_full_writable_root() {
         let (_temp, root) = temp_git_repo();
@@ -12596,6 +12653,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_blocks_when_original_target_cwd_no_longer_exists() {
         let (_temp, root) = temp_git_repo();
@@ -12635,6 +12693,7 @@ mod tests {
         assert!(GitRepo::require(&root).unwrap().is_clean().unwrap());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_blocks_when_stale_retry_removes_original_target_cwd() {
         let (_temp, root) = temp_git_repo();
@@ -12698,6 +12757,7 @@ mod tests {
         assert!(GitRepo::require(&root).unwrap().is_clean().unwrap());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn failed_queue_conflict_resolution_preserves_pool_and_leaves_target_clean() {
         let (_temp, root) = temp_git_repo();
@@ -12825,6 +12885,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_retry_releases_stale_retained_conflict_and_rehearses_current_head() {
         let (_temp, root) = temp_git_repo();
@@ -12932,6 +12993,7 @@ mod tests {
         assert!(logs.contains("retrying task delivery rehearsal"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn queue_check_out_of_scope_resolver_edit_blocks_before_target_apply() {
         let (_temp, root) = temp_git_repo();
@@ -13058,6 +13120,7 @@ mod tests {
         assert!(rehearsal.failure_reason.is_none());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn role_override_constructor_applies_to_queue_commit_message() {
         let (_temp, root) = temp_git_repo();
@@ -13101,6 +13164,7 @@ mod tests {
         assert_eq!(requests[0].options.effort.as_deref(), Some("max"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_pr_payload_uses_configured_repo_branch_head_title_and_body() {
         let (_temp, root) = temp_git_repo();
@@ -13368,6 +13432,7 @@ mod tests {
         assert_pool_slot_idle(&rehearsal_worktree);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_pr_push_failure_redacts_live_blocker_and_persisted_artifacts() {
         let (_temp, root) = temp_git_repo();

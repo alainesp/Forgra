@@ -3,6 +3,7 @@ name = "forgra"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
+build = "tests/fixtures/build.rs"
 
 [features]
 default = []
@@ -94,6 +95,9 @@ winapi = { version = "0.3.9", features = ["consoleapi", "handleapi", "processenv
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[build-dependencies]
+tempfile = "3.20.0"
 
 [dev-dependencies]
 assert_cmd = "2.0.17"

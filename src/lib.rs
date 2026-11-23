@@ -5,6 +5,7 @@ pub mod artifacts;
 pub mod automation;
 pub(crate) mod bounded_http;
 pub(crate) mod bounded_process;
+mod check_slot;
 pub mod cli;
 #[allow(dead_code)]
 pub(crate) mod codex_app_server;

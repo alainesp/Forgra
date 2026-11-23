@@ -3,3 +3,9 @@ status-level = "fail"
 final-status-level = "none"
 failure-output = "immediate"
 success-output = "never"
+
+# Measure workspace restoration with the runner's workers idle.
+[[profile.default.overrides]]
+filter = 'test(=tui::tests::workspace_restore_expanded_task_tab_with_large_transcript_keeps_input_responsive)'
+threads-required = "num-test-threads"
+priority = 100

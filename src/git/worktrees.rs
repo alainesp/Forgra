@@ -595,11 +595,7 @@ impl GitRepo {
         }
         let admin = super::commands::run_git_at(path, ["rev-parse", "--absolute-git-dir"])?;
         let admin = Utf8Path::new(admin.trim()).canonicalize_utf8()?;
-        let common =
-            self.git_stdout(["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
-        let registrations = Utf8Path::new(common.trim())
-            .canonicalize_utf8()?
-            .join("worktrees");
+        let registrations = self.common_dir()?.join("worktrees");
         if admin.parent() != Some(registrations.as_path()) {
             return Ok(false);
         }

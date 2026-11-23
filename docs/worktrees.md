@@ -89,7 +89,9 @@ Queue checks come from `.forgra/config.json`:
 }
 ```
 
-The batch timeout defaults to `1800` seconds and must be positive. A timeout is a failed check. Task delivery follows the normal check rework path; direct queued git work blocks with its retained output.
+Workflow, queue, and onboarding checks share one slot per Git repository, including its linked worktrees. For each non-empty batch, Forgra holds an OS lock on `.forgra/checks.lock` inside Git's common directory (usually `.git`). Onboarding outside a Git repository runs without a slot. Waiting workflows can be interrupted. Closing the process releases its slot. Planning, implementation, and review can continue while a suite runs.
+
+The batch timeout covers command execution after the slot is acquired. The queue default is `1800` seconds and must be positive. A timeout is a failed check. Task delivery follows the normal check rework path. Direct queued git work blocks with its retained output.
 
 After a successful current-branch rehearsal, the queue verifies that the target is still clean and still at the rehearsed `HEAD`, applies the rehearsed patch, stages it, and runs `git commit` with normal hooks. Queue checks are not rerun in the target checkout. If the target head changes, Forgra rehearses once more against the new head; a second race blocks for retry or cancellation.
 

@@ -1,0 +1,12 @@
+
+[core]
+    autocrlf = false
+    logAllRefUpdates = false
+    fsyncObjectFiles = false
+[gc]
+    auto = 0
+[advice]
+    detachedHead = false
+[user]
+    email = test@example.com
+    name = Test User

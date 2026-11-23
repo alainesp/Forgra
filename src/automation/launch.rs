@@ -615,6 +615,7 @@ mod tests {
         assert!(completed[2].outcome.is_ok());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn legacy_auto_learn_prepared_recovery_resumes_and_delivers_from_snapshots() {
         let (_temp, root) = crate::test_support::temp_git_repo();

@@ -4170,6 +4170,7 @@ impl TaskRunner {
                         .unwrap_or(commands);
                     let read_only_snapshot = read_only_worktree_snapshot(step, run_worktree)?;
                     let result = run_static_checks(
+                        Some(repo),
                         &cwd,
                         commands,
                         step_timeout_or_default(step),
@@ -4584,6 +4585,7 @@ impl TaskRunner {
 
             if resolved_conflicts {
                 let checks = run_static_checks(
+                    Some(repo),
                     process_cwd,
                     check_commands,
                     step_timeout_or_default(step),
@@ -8588,6 +8590,7 @@ where
     F: FnMut(WorkflowCheckCommandProgress),
 {
     run_static_checks(
+        None,
         cwd,
         commands,
         DEFAULT_RUN_CHECKS_TIMEOUT,
@@ -8599,6 +8602,7 @@ where
 }
 
 async fn run_static_checks<F>(
+    repo: Option<&GitRepo>,
     cwd: &Utf8Path,
     commands: &[Vec<String>],
     timeout: Duration,
@@ -8609,6 +8613,15 @@ async fn run_static_checks<F>(
 where
     F: FnMut(WorkflowCheckCommandProgress),
 {
+    let _slot = if commands.is_empty() {
+        None
+    } else {
+        tokio::select! {
+            biased;
+            _ = cancellation_token.cancelled() => bail!("aborted by user"),
+            slot = crate::check_slot::acquire_for_commands(repo, cwd) => slot?,
+        }
+    };
     run_static_checks_inner(
         cwd,
         commands,
@@ -11503,6 +11516,127 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workflow_checks_wait_for_the_repository_slot_and_can_cancel_before_launch() {
+        let (_temp, root) = temp_git_repo();
+        let repo = GitRepo::require(&root).unwrap();
+        let linked = repo.create_worktree(Uuid::new_v4(), "checks").unwrap();
+        let linked_repo = GitRepo::require(&linked).unwrap();
+        let held = crate::check_slot::acquire(&repo).await.unwrap();
+        let token = CancellationToken::new();
+        let commands = [pwd_command()];
+        let environment = ProjectCommandEnvironment::default();
+        let mut started = false;
+        {
+            let checks = run_static_checks(
+                Some(&linked_repo),
+                &linked,
+                &commands,
+                Duration::from_secs(10),
+                &token,
+                &environment,
+                |_| started = true,
+            );
+            tokio::pin!(checks);
+            tokio::select! {
+                biased;
+                result = &mut checks => panic!("checks bypassed the held slot: {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+            token.cancel();
+            assert!(
+                checks
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("aborted by user")
+            );
+        }
+        assert!(!started);
+
+        let (_other_temp, other) = temp_git_repo();
+        let other_repo = GitRepo::require(&other).unwrap();
+        let _other = tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::check_slot::acquire(&other_repo),
+        )
+        .await
+        .expect("independent repositories can run checks concurrently")
+        .unwrap();
+        drop(held);
+        let result = run_static_checks(
+            Some(&linked_repo),
+            &linked,
+            &commands,
+            Duration::from_secs(10),
+            &CancellationToken::new(),
+            &environment,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(result.passed);
+    }
+
+    #[tokio::test]
+    async fn onboarding_checks_share_the_slot_through_a_linked_git_directory() {
+        let (_temp, root) = temp_git_repo();
+        fs::rename(root.join(".git"), root.join("repository-data")).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/d", "/c", "mklink", "/J", ".git", "repository-data"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("repository-data", root.join(".git")).unwrap();
+
+        let repo = GitRepo::require(&root).unwrap();
+        let linked = repo.create_worktree(Uuid::new_v4(), "onboarding").unwrap();
+        let nested = linked.join("src");
+        fs::create_dir(&nested).unwrap();
+        let held = crate::check_slot::acquire(&repo).await.unwrap();
+        let token = CancellationToken::new();
+        let commands = [pwd_command()];
+        let environment = ProjectCommandEnvironment::default();
+        let started = std::cell::Cell::new(false);
+        let checks = run_workflow_check_commands_with_progress(
+            &nested,
+            &commands,
+            &token,
+            &environment,
+            |_| started.set(true),
+        );
+        tokio::pin!(checks);
+        tokio::select! {
+            biased;
+            result = &mut checks => panic!("onboarding bypassed the held slot: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(!started.get());
+        drop(held);
+        assert!(checks.await.unwrap().passed);
+    }
+
+    #[tokio::test]
+    async fn onboarding_checks_report_broken_git_metadata_before_launch() {
+        let (_temp, root) = temp_utf8_dir();
+        fs::write(root.join(".git"), "gitdir: missing-git-directory\n").unwrap();
+        let error = run_workflow_check_commands_with_progress(
+            &root,
+            &[pwd_command()],
+            &CancellationToken::new(),
+            &ProjectCommandEnvironment::default(),
+            |_| panic!("onboarding launched a command without a repository slot"),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("locating Git common directory"));
+    }
+
+    #[tokio::test]
     async fn workflow_check_commands_apply_project_environment() {
         let (_temp, root) = temp_utf8_dir();
         let environment =
@@ -13050,6 +13184,7 @@ mod tests {
         store
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[test]
     fn blocked_worktree_reconciliation_and_restore_are_restartable() {
         use crate::git::{run_git_at, run_git_status_at};
@@ -13249,6 +13384,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[test]
     fn blocked_worktree_restore_preserves_other_tasks_cache_and_uses_a_clean_slot() {
         for replace_directory in [false, true] {
@@ -13303,6 +13439,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn blocked_worktree_first_step_preparation_failure_releases_even_without_legacy_path() {
         for reuse in [false, true] {
@@ -13437,6 +13574,7 @@ mod tests {
         assert!(store.read_metadata().unwrap().worktree_recovery.is_none());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[test]
     fn blocked_worktree_failed_restore_retains_snapshot_and_skips_broken_slot() {
         let (_temp, target) = temp_git_repo();
@@ -14987,6 +15125,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn step_execution_records_follow_step_start_order() {
         let (_temp, target) = temp_git_repo();
@@ -15471,6 +15610,7 @@ mod tests {
         assert!(format!("{error:#}").contains("not parent target"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn subtask_children_use_cumulative_patches_and_queue_parent_only_when_complete() {
         let (_temp, target) = temp_git_repo();
@@ -15590,6 +15730,7 @@ mod tests {
         }));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn lifecycle_refresh_orders_subtask_parent_patch_and_replays_progressed_child() {
         let (_temp, target) = temp_git_repo();
@@ -15740,6 +15881,7 @@ mod tests {
         assert!(!patch.contains("target.txt"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn subtask_parent_delivery_queue_failure_leaves_parent_pending() {
         let (_temp, target) = temp_git_repo();
@@ -16961,6 +17103,7 @@ exit 1
         assert_eq!(metadata.runtime_options, Some(TaskOptions::default()));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn run_options_resolve_source_none_and_override_skills() {
         let (_temp, target) = temp_git_repo();
@@ -17119,6 +17262,7 @@ exit 1
         assert!(!metadata.pinned_skill_sources.contains_key("checks"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn downstream_codex_step_uses_pinned_skill_source_when_worktree_shadows_skill() {
         let (_temp, target) = temp_git_repo();
@@ -18338,6 +18482,7 @@ exit 1
         assert_archived_attempt_label(&store, "implement", 1, "prompt.md");
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn structured_repair_retry_budget_persists_after_interrupted_retry() {
         let (_temp, target) = temp_git_repo();
@@ -18440,6 +18585,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn frozen_implementation_repair_resumes_with_answer_and_process_error_once() {
         let (_temp, target) = temp_git_repo();
@@ -18545,6 +18691,7 @@ exit 1
         }
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn process_retry_budget_persists_after_interrupted_retry() {
         let (_temp, target) = temp_git_repo();
@@ -18644,6 +18791,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn manual_retry_does_not_refresh_structured_repair_budget() {
         let (_temp, target) = temp_git_repo();
@@ -18955,6 +19103,7 @@ exit 1
         assert!(step.error.is_none());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn user_retry_after_failure_checkpoint_does_not_reset_auto_budget() {
         let (_temp, target) = temp_git_repo();
@@ -19050,6 +19199,7 @@ exit 1
         assert_eq!(metadata.step("checks").unwrap().status, StepStatus::Pending);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn mutating_step_without_diff_retries_once_then_waits_before_downstream_steps() {
         let (_temp, target) = temp_git_repo();
@@ -19455,6 +19605,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn git_step_rejects_final_patch_outside_allowed_paths() {
         let (_temp, target) = temp_git_repo();
@@ -20066,6 +20217,7 @@ exit 1
         assert_eq!(fake.calls(), ["after"]);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn harness_user_question_waits_and_resume_replays_answer() {
         let (_temp, target) = temp_git_repo();
@@ -20220,6 +20372,7 @@ exit 1
         assert!(answer_user_step(&target, task_id, "plan", json!({"answer": "Continue"})).is_err());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn legacy_waiting_step_gap_reconciles_and_preserves_error() {
         let (_temp, target) = temp_git_repo();
@@ -20676,6 +20829,7 @@ exit 1
         assert_eq!(adapter.calls(), ["plan"]);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn workflow_plan_preflight_reruns_before_resumed_plan_question() {
         let (_temp, target) = temp_git_repo();
@@ -20838,6 +20992,7 @@ exit 1
         assert!(!store.final_patch_path().exists());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn lifecycle_refresh_replays_mutating_edits_and_updates_final_patch() {
         let (_temp, target) = temp_git_repo();
@@ -20920,6 +21075,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn workflow_lifecycle_refresh_resolves_replay_conflict_before_resumed_review() {
         let (_temp, target) = temp_git_repo();
@@ -21021,6 +21177,7 @@ exit 1
         }
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn lifecycle_refresh_runs_before_ask_user_after_prior_step_refresh() {
         let (_temp, target) = temp_git_repo();
@@ -21157,6 +21314,7 @@ exit 1
         assert!(store.question_path("confirm").exists());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn workflow_lifecycle_refresh_blocks_when_resolver_leaves_conflicts() {
         let (_temp, target) = temp_git_repo();
@@ -21244,6 +21402,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn workflow_lifecycle_refresh_blocks_non_conflict_apply_failure() {
         let (_temp, target) = temp_git_repo();
@@ -21310,6 +21469,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn workflow_lifecycle_refresh_survives_two_target_changes_during_resolution() {
         let (_temp, target) = temp_git_repo();
@@ -22353,6 +22513,7 @@ exit 1
         assert!(render_required_artifact(&store, &required).is_err());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn continue_after_failed_review_skips_it_and_reaches_git() {
         let (_temp, target) = temp_git_repo();
@@ -22443,6 +22604,7 @@ exit 1
         assert!(!patch.contains("target-review"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn harness_user_question_resume_preserves_step_automation_override() {
         let (_temp, target) = temp_git_repo();
@@ -22510,6 +22672,7 @@ exit 1
         assert!(!store.question_path("plan").exists());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn manual_implementation_checkpoint_waits_for_default_and_manual_tasks() {
         for (automation, label) in [
@@ -22646,6 +22809,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn manual_harness_checkpoint_can_continue_retry_with_optional_feedback_and_block() {
         let (_temp, target) = temp_git_repo();
@@ -22850,6 +23014,7 @@ exit 1
         assert_eq!(store.read_artifact("gate").unwrap()["passed"], false);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn plan_approval_reject_resets_plan_and_records_revision_history() {
         let (_temp, target) = temp_git_repo();
@@ -23076,6 +23241,7 @@ exit 1
         assert_eq!(fake.calls(), ["review"]);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn review_manual_block_waits_and_dismiss_blocks_run() {
         let (_temp, target) = temp_git_repo();
@@ -23142,6 +23308,7 @@ exit 1
         assert_eq!(blocked.status, TaskStatus::Blocked);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn review_automatic_reworks_once_then_continues() {
         let (_temp, target) = temp_git_repo();
@@ -23312,6 +23479,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn git_commit_message_repair_archives_previous_attempt() {
         let (_temp, target) = temp_git_repo();
@@ -23375,6 +23543,7 @@ exit 1
         assert_archived_attempt_label(&store, "git", 1, "stdout.log");
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn git_commit_message_preserves_full_adapter_logs() {
         let (_temp, target) = temp_git_repo();
@@ -23484,6 +23653,7 @@ exit 1
         assert!(stderr.len() > HARNESS_OUTPUT_TAIL_CAP);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn git_commit_message_structured_repair_retry_budget_persists_after_interrupted_retry() {
         let (_temp, target) = temp_git_repo();
@@ -23622,6 +23792,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn review_automatic_falls_back_to_manual_after_retry_limit() {
         let (_temp, target) = temp_git_repo();
@@ -23811,6 +23982,7 @@ exit 1
         assert_archived_attempt_label(&store, "checks", 1, "output.json");
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn workflow_implement_retry_context_preserves_checks_rework_feedback() {
         let (_temp, target) = temp_git_repo();
@@ -24007,11 +24179,13 @@ exit 1
         ));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn resuming_checks_failure_checkpoint_waits_for_user_action() {
         resume_checks_failure_checkpoint_waits_for_user_action(false).await;
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn resuming_queued_checks_failure_checkpoint_waits_for_user_action() {
         resume_checks_failure_checkpoint_waits_for_user_action(true).await;
@@ -24122,6 +24296,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn retrying_checks_checkpoint_reworks_implementation_with_failed_check_feedback() {
         let (_temp, target) = temp_git_repo();
@@ -24292,6 +24467,7 @@ exit 1
         assert!(prompt.contains("persistent failed stderr"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn implement_preflight_replays_edits_before_process_retry_after_target_advances() {
         let (_temp, target) = temp_git_repo();
@@ -24453,11 +24629,13 @@ exit 1
         assert!(retry_attempt_text.contains("workflow implement preflight"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn implement_preflight_resolves_replay_conflict_before_normal_retry() {
         check_implement_preflight_retry(false).await;
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn implement_preflight_explicit_retry_restores_original_patch_after_resolver_pause() {
         check_implement_preflight_retry(true).await;
@@ -24607,6 +24785,7 @@ exit 1
         }
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn implement_preflight_conflict_failure_retries_once_then_waits() {
         let (_temp, target) = temp_git_repo();
@@ -24706,6 +24885,7 @@ exit 1
         assert!(stdout.contains("workflow implement preflight"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn implement_preflight_stale_head_retry_usage_persists_for_manual_retry() {
         let (_temp, target) = temp_git_repo();
@@ -24905,6 +25085,7 @@ exit 1
         }));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn implement_preflight_runs_on_process_retry_but_not_json_repair_retry() {
         let (_temp, target) = temp_git_repo();
@@ -24987,6 +25168,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn git_step_replays_patch_onto_advanced_target_head() {
         let (_temp, target) = temp_git_repo();
@@ -25065,6 +25247,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn retry_completed_git_step_replays_durable_patch_after_worktree_release() {
         let (_temp, target) = temp_git_repo();
@@ -25150,6 +25333,7 @@ exit 1
         assert_eq!(fake.calls(), ["plan", "implement", "review", "git", "git"]);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn git_step_resolves_replay_conflict_runs_checks_and_writes_message() {
         let (_temp, target) = temp_git_repo();
@@ -25365,6 +25549,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn manual_git_conflict_resolution_queues_result_before_post_checks() {
         let fixture = start_manual_git_conflict_checkpoint(false).await;
@@ -25405,6 +25590,7 @@ exit 1
         assert!(body.status_porcelain.contains("README.md"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn accepting_manual_git_conflict_resolution_continues_without_rerunning_resolver() {
         let fixture = start_manual_git_conflict_checkpoint(false).await;
@@ -25452,6 +25638,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn blocking_manual_git_conflict_resolution_marks_run_blocked_and_preserves_state() {
         let fixture = start_manual_git_conflict_checkpoint(false).await;
@@ -25480,6 +25667,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn default_manual_checkpoint_git_conflict_resolution_queues_when_git_step_auto() {
         let (_temp, target) = temp_git_repo();
@@ -25587,6 +25775,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn automatic_git_conflict_resolution_skips_result_checkpoint() {
         let (_temp, target) = temp_git_repo();
@@ -25686,6 +25875,7 @@ exit 1
         assert_eq!(marker_runs.lines().count(), 2);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn git_patch_replay_stale_head_retry_usage_persists_for_manual_retry() {
         let (_temp, target) = temp_git_repo();
@@ -25923,6 +26113,7 @@ exit 1
         ));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn accepted_manual_git_conflict_resolution_queues_checks_when_post_checks_fail() {
         let fixture = start_manual_git_conflict_checkpoint(true).await;
@@ -25963,6 +26154,7 @@ exit 1
         assert!(store.check_reworks_for_step("checks").unwrap().is_empty());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn git_step_conflict_resolution_failure_retries_once_then_waits_and_persists_usage() {
         let (_temp, target) = temp_git_repo();
@@ -26071,6 +26263,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn git_step_commit_message_failure_retries_once_then_waits_and_persists_usage() {
         let (_temp, target) = temp_git_repo();
@@ -26170,6 +26363,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn git_conflict_resolution_repairs_invalid_structured_output_once() {
         let (_temp, target) = temp_git_repo();
@@ -26287,6 +26481,7 @@ exit 1
         assert_eq!(invocations[1].step_id, "git_conflict_resolution");
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn git_step_conflict_validation_failure_retries_once_then_waits() {
         let (_temp, target) = temp_git_repo();
@@ -26389,6 +26584,7 @@ exit 1
         assert!(!store.artifact_path("git").exists());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn git_step_unresolved_conflict_retry_waits_and_preserves_artifacts() {
         let (_temp, target) = temp_git_repo();
@@ -26523,6 +26719,7 @@ exit 1
         assert!(!store.final_patch_path().exists());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn git_conflict_automatic_retry_reuses_original_patch() {
         let (_temp, target) = temp_git_repo();
@@ -26647,6 +26844,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn git_conflict_automatic_retry_reuses_original_patch_after_unresolved_result() {
         let (_temp, target) = temp_git_repo();
@@ -26764,6 +26962,7 @@ exit 1
         assert!(!final_patch.contains("<<<<<<<"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn git_step_post_conflict_checks_rework_once_then_waits() {
         let (_temp, target) = temp_git_repo();
@@ -26911,11 +27110,13 @@ exit 1
         assert!(!store.artifact_path("git").exists());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn resuming_git_post_conflict_checks_waiting_run_waits_for_user_action() {
         resume_git_post_conflict_checks_waiting_run_waits_for_user_action(false).await;
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn resuming_queued_git_post_conflict_checks_waiting_run_waits_for_user_action() {
         resume_git_post_conflict_checks_waiting_run_waits_for_user_action(true).await;
@@ -27069,6 +27270,7 @@ exit 1
         assert!(!store.artifact_path("git").exists());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn git_step_ignores_dirty_target_but_queue_blocks_later() {
         let (_temp, target) = temp_git_repo();
@@ -27142,11 +27344,13 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn resuming_review_blocked_run_waits_for_user_action() {
         resume_review_blocked_run_waits_for_user_action(false).await;
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn resuming_queued_review_blocked_run_waits_for_user_action() {
         resume_review_blocked_run_waits_for_user_action(true).await;
@@ -27474,6 +27678,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn mutating_completion_queue_write_failure_leaves_delivery_pending() {
         let (_temp, target) = temp_git_repo();
@@ -27535,6 +27740,7 @@ exit 1
         assert!(QueueStore::new(target).list_items().is_err());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn idle_recovery_is_internal_to_invocation_and_preserves_mutating_edits() {
         let (_temp, target) = temp_git_repo();
@@ -27599,6 +27805,7 @@ exit 1
         assert!(patch.contains("changed after idle recovery"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn mutating_run_retains_idle_pool_slots_independent_of_tui_max_active() {
         let (_temp, target) = temp_git_repo();
@@ -27650,6 +27857,7 @@ exit 1
         assert_eq!(pooled_worktree_dir_count(&target), 2);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn mutating_run_emits_step_started_when_worktree_exists() {
         let (_temp, target) = temp_git_repo();
@@ -27734,6 +27942,7 @@ exit 1
         assert!(worktree.exists());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn run_scoped_worktree_is_used_for_all_flagship_steps_when_retained() {
         let (_temp, target) = temp_git_repo();
@@ -27879,6 +28088,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn completed_pooled_run_clears_all_step_worktree_metadata() {
         let (_temp, target) = temp_git_repo();
@@ -27934,6 +28144,7 @@ exit 1
         assert_eq!(pooled_worktree_dir_count(&target), 1);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn oversized_untracked_capture_blocks_without_retry_and_resumes_after_cleanup() {
         let (_temp, target) = temp_git_repo();
@@ -28146,6 +28357,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn strict_read_only_preflight_discards_dirt_and_replays_durable_patch() {
         let (_temp, target) = temp_git_repo();
@@ -28239,6 +28451,7 @@ exit 1
         assert!(!patch.contains("target-review"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn readonly_review_override_completes_and_queue_inherits_warning() {
         let (_temp, target) = temp_git_repo();
@@ -28348,6 +28561,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn readonly_commit_message_mutation_stops_before_final_patch_or_queue() {
         let (_temp, target) = temp_git_repo();
@@ -28848,6 +29062,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn failed_mutating_run_retries_automatically_and_retains_dirty_worktree() {
         let (_temp, target) = temp_git_repo();
@@ -28910,6 +29125,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn blocking_review_saves_and_releases_implementation_worktree() {
         let (_temp, target) = temp_git_repo();
@@ -28972,6 +29188,7 @@ exit 1
         assert!(folder.join("README.md").is_file());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn disabled_worktree_reuse_keeps_per_run_worktree_metadata() {
         let (_temp, target) = temp_git_repo();
@@ -29029,6 +29246,7 @@ exit 1
         assert!(worktree.exists());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn disabled_worktree_reuse_leaves_existing_idle_pool_slots() {
         let (_temp, target) = temp_git_repo();
@@ -29695,6 +29913,7 @@ exit 1
         assert_eq!(audit[0].requested_sandbox.as_deref(), Some("read-only"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn nested_git_target_records_worktree_root_but_runs_harness_from_mirrored_cwd() {
         let (_temp, repo_root) = temp_git_repo();
@@ -29901,6 +30120,7 @@ exit 1
         assert_eq!(requests[0].options.effort.as_deref(), Some("max"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn harness_invocation_audit_persists_explicit_step_overrides() {
         let (_temp, target) = temp_git_repo();
@@ -30410,6 +30630,7 @@ exit 1
         let error = tokio::time::timeout(
             Duration::from_secs(3),
             run_static_checks(
+                None,
                 &target,
                 &commands,
                 Duration::from_secs(1),
@@ -30445,6 +30666,7 @@ exit 1
         let result = tokio::time::timeout(
             Duration::from_secs(2),
             run_static_checks(
+                None,
                 &target,
                 &commands,
                 Duration::from_secs(10),

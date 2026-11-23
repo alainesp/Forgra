@@ -678,12 +678,22 @@ pub(in crate::tui) struct PopoverHit {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) struct FooterFieldHit {
+    pub(in crate::tui) view: LimitsView,
     pub(in crate::tui) field: FooterField,
     pub(in crate::tui) area: Rect,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::tui) enum LimitsView {
+    #[default]
+    Overview,
+    Codex,
+    Antigravity,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::tui) struct HarnessLimitsOverlay {
+    pub(in crate::tui) view: LimitsView,
     pub(in crate::tui) confirmation: Option<BankedResetConfirmation>,
     pub(in crate::tui) anchor: Rect,
     pub(in crate::tui) area: Option<Rect>,

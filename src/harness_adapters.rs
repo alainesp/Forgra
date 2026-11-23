@@ -39,7 +39,7 @@ mod codex_questions;
 mod fake;
 mod headless;
 #[allow(dead_code)]
-mod pty;
+pub(crate) mod pty;
 mod routing;
 mod stream_display;
 mod types;

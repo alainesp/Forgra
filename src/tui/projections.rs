@@ -225,6 +225,7 @@ pub(in crate::tui) struct DashboardStepProjection {
 
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct DashboardTaskProjection {
+    pub(in crate::tui) antigravity_models: BTreeSet<Option<String>>,
     pub(in crate::tui) cost: DashboardCostProjection,
     pub(in crate::tui) context_window_compactions: u64,
     pub(in crate::tui) steps: BTreeMap<String, DashboardStepProjection>,
@@ -281,6 +282,7 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
     }
     record_projection_load();
     let mut tasks = load_recent_tasks_cached(base, &mut recent_cache)?;
+    recent_cache.refresh_target_quota_models(base, &tasks);
     // Older dependency blocks did not persist a reason. Calculate it on the
     // projection worker so drawing the card never needs to inspect a dependency.
     for task in &mut tasks {
@@ -417,6 +419,15 @@ fn load_dashboard_task_projection(
             .entry(execution.step_id.clone())
             .or_default();
         for invocation in &invocations {
+            if invocation.harness.real_kind() == HarnessKind::Antigravity {
+                projection.antigravity_models.insert(
+                    invocation
+                        .actual
+                        .as_ref()
+                        .and_then(|actual| actual.model.clone())
+                        .or_else(|| invocation.requested_model.clone()),
+                );
+            }
             step.cost.add_invocation(invocation, period);
             step.context_window_compactions = step
                 .context_window_compactions

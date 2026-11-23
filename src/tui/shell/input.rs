@@ -890,7 +890,7 @@ impl TuiApp {
         } else if let Some(hit) = self.footer_field_hit_at(column, row)
             && hit.field == FooterField::HarnessLimits
         {
-            self.open_harness_limits(hit.area);
+            self.open_limits_view(hit.area, hit.view);
             return true;
         } else if let Some(hit) = self.footer_field_hit_at(column, row)
             && hit.field == FooterField::GitBranch
@@ -917,10 +917,14 @@ impl TuiApp {
         false
     }
 
-    pub(in crate::tui) fn open_harness_limits(&mut self, anchor: Rect) {
+    pub(in crate::tui) fn open_limits_view(&mut self, anchor: Rect, view: LimitsView) {
         self.clear_transient_overlays();
+        if self.agy_limits.shows_in(view) {
+            self.agy_limits.on_open();
+        }
         self.harness_limits_overlay = Some(HarnessLimitsOverlay {
             anchor,
+            view,
             ..Default::default()
         });
     }

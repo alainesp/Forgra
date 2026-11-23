@@ -1,4 +1,5 @@
 use super::*;
+mod antigravity;
 use crate::codex_app_server::{CodexAppServerMethodRejected, CodexAppServerMethodTimeout};
 use crate::codex_process_pool::CodexProcessPool;
 use crate::project_environment::ProjectCommandEnvironment;
@@ -7,6 +8,7 @@ use crate::rate_limits::{
     ProviderRateLimitDetails, SelectedResetCredit, parse_codex_rate_limit_payload,
     read_codex_rate_limits,
 };
+pub(super) use antigravity::AntigravityLimits;
 
 pub(super) const HARNESS_LIMITS_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const CODEX_STATIC_WARNING_PERCENT: u32 = 70;
@@ -92,7 +94,8 @@ async fn refresh_harness_limits_with_snapshot(
                 Some(limits) => HarnessLimitStatus::CodexUsage(limits),
                 None => read_codex_limit_status(|| collect_codex_limits(&base)).await,
             },
-            HarnessKind::Claude | HarnessKind::Antigravity => HarnessLimitStatus::Unavailable {
+            HarnessKind::Antigravity => continue,
+            HarnessKind::Claude => HarnessLimitStatus::Unavailable {
                 reason: "no rolling percentage API".to_owned(),
             },
             HarnessKind::FakeCodex | HarnessKind::FakeClaude | HarnessKind::FakeAntigravity => {
@@ -350,6 +353,9 @@ impl TuiApp {
         let Some(overlay) = &mut self.harness_limits_overlay else {
             return;
         };
+        if overlay.view == LimitsView::Antigravity {
+            return;
+        }
         let expiry = match credit.expiry {
             CreditExpiry::At(at) => format!(
                 "Expires {}",

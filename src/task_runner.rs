@@ -6641,7 +6641,7 @@ fn reset_descendant_steps_after_checkpoint(
     store.write_runtime_metadata_preserving_user_fields(metadata)
 }
 
-fn graph_bypass_steps(
+pub(crate) fn graph_bypass_steps(
     graph: &WorkflowGraph,
     requested: &BTreeSet<String>,
 ) -> Result<BTreeSet<String>> {

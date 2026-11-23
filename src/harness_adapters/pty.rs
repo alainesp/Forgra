@@ -5,12 +5,12 @@ const HEADLESS_CURSOR_POSITION_QUERY: &[u8] = b"\x1b[6n";
 const HEADLESS_CURSOR_POSITION_RESPONSE: &[u8] = b"\x1b[1;1R";
 
 #[derive(Debug, Default)]
-pub(super) struct HeadlessTerminalQueryHandler {
+pub(crate) struct HeadlessTerminalQueryHandler {
     pending: Vec<u8>,
 }
 
 impl HeadlessTerminalQueryHandler {
-    pub(super) fn handle_chunk<W: std::io::Write>(
+    pub(crate) fn handle_chunk<W: std::io::Write>(
         &mut self,
         chunk: &[u8],
         writer: &mut W,

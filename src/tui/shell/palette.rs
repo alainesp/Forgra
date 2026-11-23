@@ -19,7 +19,7 @@ pub(in crate::tui) struct PaletteEntry {
 #[derive(Debug, Clone)]
 pub(in crate::tui) enum PaletteEntryKind {
     Core(MainView),
-    HarnessLimits,
+    HarnessLimits(LimitsView),
     Interactive,
     File(Utf8PathBuf),
     GitChange(GitChangeEntry),
@@ -140,7 +140,14 @@ impl TuiApp {
             PaletteEntry::new("Doctor", PaletteEntryKind::Core(MainView::Doctor)),
             PaletteEntry::new("Interactive", PaletteEntryKind::Interactive),
             PaletteEntry::new("Settings", PaletteEntryKind::Core(MainView::Settings)),
-            PaletteEntry::new("Harness Limits", PaletteEntryKind::HarnessLimits),
+            PaletteEntry::new(
+                "Harness Limits",
+                PaletteEntryKind::HarnessLimits(LimitsView::Overview),
+            ),
+            PaletteEntry::new(
+                "Antigravity Harness Limits",
+                PaletteEntryKind::HarnessLimits(LimitsView::Antigravity),
+            ),
             PaletteEntry::new("Split pane right", PaletteEntryKind::SplitRight),
             PaletteEntry::new("Split pane down", PaletteEntryKind::SplitDown),
             PaletteEntry::new(
@@ -265,15 +272,18 @@ impl TuiApp {
         _app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
         match entry.kind {
-            PaletteEntryKind::HarnessLimits => {
+            PaletteEntryKind::HarnessLimits(view) => {
                 let anchor = self
                     .layout
                     .footer_field_hits
                     .iter()
-                    .find(|hit| hit.field == FooterField::HarnessLimits)
+                    .find(|hit| {
+                        hit.field == FooterField::HarnessLimits
+                            && (view == LimitsView::Overview || hit.view == view)
+                    })
                     .map(|hit| hit.area)
                     .unwrap_or_default();
-                self.open_harness_limits(anchor);
+                self.open_limits_view(anchor, view);
             }
             PaletteEntryKind::Core(view) => self.open_core_tab(view),
             PaletteEntryKind::Interactive => self.open_interactive_picker(),

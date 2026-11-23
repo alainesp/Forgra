@@ -754,6 +754,7 @@ impl TuiApp {
             self.show_pending_limit_confirmation(task_key);
             return Ok(StartQueuedRunResult::WaitingForLimitConfirmation);
         }
+        self.capture_run_quota_models(&run.metadata);
         let token = CancellationToken::new();
         if let Some(active) = self.active_tasks.get_mut(&task_key) {
             active.phase = ActiveTaskPhase::Running;
@@ -1057,7 +1058,7 @@ fn load_task_cost_forecast_input(
     )))
 }
 
-fn load_limit_forecast_harness_settings(
+pub(super) fn load_limit_forecast_harness_settings(
     base: &Utf8Path,
     metadata: &TaskMetadata,
 ) -> Result<(crate::harness_config::ForgraConfig, HarnessCatalog)> {
@@ -1066,7 +1067,13 @@ fn load_limit_forecast_harness_settings(
         .flatten()
         .map(|repo| repo.root)
         .unwrap_or_else(|| base.to_path_buf());
-    let harness_config = load_validated_forgra_config(&config_base)?;
-    let (model_catalog, _warning) = load_tui_model_catalog(&config_base);
+    load_harness_settings(&config_base)
+}
+
+pub(super) fn load_harness_settings(
+    config_base: &Utf8Path,
+) -> Result<(crate::harness_config::ForgraConfig, HarnessCatalog)> {
+    let harness_config = load_validated_forgra_config(config_base)?;
+    let (model_catalog, _warning) = load_tui_model_catalog(config_base);
     Ok((harness_config, model_catalog))
 }

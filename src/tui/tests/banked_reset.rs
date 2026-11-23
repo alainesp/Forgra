@@ -282,7 +282,11 @@ async fn receive_banked_reset_update(
 fn harness_limits_banked_reset_styles_eligibility_and_reviews_non_expiring_credit() {
     let (_temp, root) = temp_root();
     let (mut app, tx, logs) = test_app_with_channels(root);
-    let entry = app.palette_entries("Harness Limits").pop().unwrap();
+    let entry = app
+        .palette_entries("Harness Limits")
+        .into_iter()
+        .find(|entry| entry.label == "Harness Limits")
+        .unwrap();
     app.execute_palette_entry(entry, &tx);
     let text = render_to_text(&mut app, 100, 20);
     assert!(text.contains("Reset Credits  [ Use banked reset ]"));

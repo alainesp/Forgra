@@ -91,6 +91,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    #[command(name = "__agy-status-line", hide = true)]
+    AgyStatusLine,
     Tui,
     Doctor(DoctorArgs),
     Workflow {
@@ -532,6 +534,7 @@ where
     Fut: Future<Output = Result<()>>,
 {
     match cli.command {
+        Some(Command::AgyStatusLine) => crate::antigravity_limits::status_line_callback(),
         None => {
             if io::stdin().is_terminal() && io::stdout().is_terminal() {
                 run_tui_with_crash_report(tui_launcher).await

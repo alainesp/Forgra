@@ -8,7 +8,7 @@ const MAX_APP_MESSAGES_PER_LOOP: usize = 64;
 
 impl TuiApp {
     pub(super) fn next_animation_redraw_at(&self, now: Instant) -> Option<Instant> {
-        let mut deadline = None;
+        let mut deadline = self.agy_limits.next_reset_redraw(now);
         if self.has_running_dashboard_animation() {
             merge_deadline(
                 &mut deadline,
@@ -882,6 +882,8 @@ fn enabled_connector_sync_intervals(app: &TuiApp) -> BTreeMap<String, Duration> 
 }
 
 pub(super) async fn run_loop(terminal: &mut TuiTerminal, app: &mut TuiApp) -> Result<()> {
+    let probe_shutdown = CancellationToken::new();
+    let _cancel_probes_on_exit = probe_shutdown.drop_guard_ref();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     let (log_tx, _log_rx) = mpsc::unbounded_channel();
     let mut next_project_refresh = Instant::now() + PROJECT_REFRESH_INTERVAL;
@@ -953,6 +955,9 @@ pub(super) async fn run_loop(terminal: &mut TuiTerminal, app: &mut TuiApp) -> Re
             }
         }
         if app.pending_quit.is_none() {
+            if app.service_antigravity_limits(&app_tx, now, &probe_shutdown) {
+                redraw.request(RedrawRequest::StateRefresh);
+            }
             if app.service_pending_user_question_submission(now, &app_tx, &log_tx)? {
                 redraw.request(RedrawRequest::StateRefresh);
             }

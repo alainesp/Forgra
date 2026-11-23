@@ -103,6 +103,7 @@ pub(super) enum TuiSessionOutputTarget {
 pub(super) enum TuiRefreshMessage {
     ModelCatalog(CatalogRefresh),
     HarnessLimits(u64, HarnessLimitsRefresh),
+    AntigravityLimits(Result<crate::antigravity_limits::Snapshot, String>),
     BankedResetOutcome(String),
     Project {
         request_id: u64,
@@ -869,6 +870,9 @@ impl TuiApp {
                     self.status_message = Some("model catalog refreshed".to_owned());
                 }
             }
+            TuiRefreshMessage::AntigravityLimits(result) => self
+                .agy_limits
+                .finish(result, OffsetDateTime::now_utc().unix_timestamp()),
             TuiRefreshMessage::BankedResetOutcome(message) => {
                 self.banked_reset_message = Some(message)
             }

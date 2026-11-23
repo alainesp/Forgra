@@ -1,4 +1,5 @@
 mod antigravity;
+mod antigravity_limits;
 mod banked_reset;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -24810,6 +24811,7 @@ fn modal_dialogs_suppress_harness_limits_overlay() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.harness_limits_overlay = Some(HarnessLimitsOverlay {
+        view: LimitsView::Overview,
         confirmation: None,
         anchor: Rect::new(10, 10, 12, 1),
         area: Some(Rect::new(10, 4, 32, 8)),
@@ -24882,6 +24884,7 @@ fn codex_pending_request_suppresses_harness_limits_overlay() {
     assert!(app.harness_limits_overlay.is_none());
 
     app.harness_limits_overlay = Some(HarnessLimitsOverlay {
+        view: LimitsView::Overview,
         confirmation: None,
         anchor: hit.area,
         area: Some(Rect::new(40, 18, 32, 8)),
@@ -24893,6 +24896,7 @@ fn codex_pending_request_suppresses_harness_limits_overlay() {
     assert!(app.harness_limits_overlay.is_none());
 
     app.harness_limits_overlay = Some(HarnessLimitsOverlay {
+        view: LimitsView::Overview,
         confirmation: None,
         anchor: hit.area,
         area: Some(Rect::new(40, 18, 32, 8)),
@@ -35519,6 +35523,7 @@ fn command_palette_defaults_include_core_and_pane_commands() {
             "Interactive",
             "Settings",
             "Harness Limits",
+            "Antigravity Harness Limits",
             "Split pane right",
             "Split pane down",
             "Focus pane left",

@@ -6675,7 +6675,7 @@ impl TuiApp {
         config
     }
 
-    fn composer_launch_target_config(
+    pub(super) fn composer_launch_target_config(
         &self,
         harness: InteractiveHarness,
         preset: InteractivePreset,

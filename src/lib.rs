@@ -1,6 +1,7 @@
 #![cfg_attr(all(test, not(feature = "tui-harness-tests")), allow(dead_code))]
 
 pub(crate) mod acp;
+mod antigravity_limits;
 pub mod artifacts;
 pub mod automation;
 pub(crate) mod bounded_http;

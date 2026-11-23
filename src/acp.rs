@@ -106,6 +106,18 @@ impl Session {
         self.config_option(category)?["currentValue"].as_str()
     }
 
+    fn option_label(&self, category: &str, value: &str) -> Option<&str> {
+        select_options(self.config_option(category)?)
+            .into_iter()
+            .find(|choice| choice["value"] == value)
+            .and_then(|choice| choice["name"].as_str())
+    }
+
+    pub(crate) fn model_label<'a>(&'a self, requested: Option<&'a str>) -> Option<&'a str> {
+        let value = requested.or_else(|| self.current_value("model"))?;
+        Some(self.option_label("model", value).unwrap_or(value))
+    }
+
     pub(crate) fn changes_model(&self, model: Option<&str>) -> bool {
         let Some(model) = model else { return false };
         let Some((id, label)) = self.current_choice("model") else {
@@ -132,13 +144,8 @@ impl Session {
     }
 
     fn current_choice(&self, category: &str) -> Option<(&str, &str)> {
-        let option = self.config_option(category)?;
-        let id = option["currentValue"].as_str()?;
-        let label = select_options(option)
-            .into_iter()
-            .find(|choice| choice["value"] == id)
-            .and_then(|choice| choice["name"].as_str())
-            .unwrap_or(id);
+        let id = self.current_value(category)?;
+        let label = self.option_label(category, id).unwrap_or(id);
         Some((id, label))
     }
 

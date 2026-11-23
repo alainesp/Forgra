@@ -13,8 +13,54 @@ struct TaskCardDialogOwner {
 
 #[derive(Debug, Clone)]
 struct FooterRenderedField {
+    view: LimitsView,
     field: FooterField,
     spans: Vec<Span<'static>>,
+}
+
+fn fit_agy_entries(entries: &[String], available: u16, separator: u16) -> Vec<String> {
+    use unicode_width::UnicodeWidthStr;
+    let mut remaining = usize::from(available);
+    let gap = usize::from(separator);
+    let total: usize =
+        entries.iter().map(|s| s.width()).sum::<usize>() + gap * entries.len().saturating_sub(1);
+    if total <= remaining {
+        return entries.to_vec();
+    }
+    let mut hidden = entries.len();
+    let mut visible = Vec::new();
+    for entry in entries {
+        let width = entry.width() + gap;
+        if width + format!("agy +{}", hidden - 1).len() <= remaining {
+            remaining -= width;
+            visible.push(entry.clone());
+            hidden -= 1;
+        }
+    }
+    visible.push(format!("agy +{hidden}"));
+    visible
+}
+
+fn footer_fields_width(fields: &[FooterRenderedField], separator: u16) -> u16 {
+    fields
+        .iter()
+        .map(|f| spans_width(&f.spans))
+        .reduce(|a, b| a.saturating_add(separator).saturating_add(b))
+        .unwrap_or_default()
+}
+
+fn trim_footer_fields(fields: &mut Vec<FooterRenderedField>, mut remaining: u16, separator: u16) {
+    fields.retain_mut(|field| {
+        if remaining == 0 {
+            return false;
+        }
+        let width = spans_width(&field.spans);
+        if width > remaining {
+            field.spans = truncate_spans_to_width(std::mem::take(&mut field.spans), remaining);
+        }
+        remaining = remaining.saturating_sub(width.saturating_add(separator));
+        true
+    });
 }
 
 pub(in crate::tui) fn section_header(text: &'static str) -> Line<'static> {
@@ -1347,6 +1393,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn render_footer(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        self.sync_antigravity_models();
         self.layout.footer_field_hits.clear();
         if area.height == 0 || area.width == 0 {
             return;
@@ -1356,9 +1403,30 @@ impl TuiApp {
             area,
         );
 
-        let right_fields = self.footer_rendered_fields(&self.footer_config.right_fields);
+        let agy = self
+            .agy_limits
+            .footer_entries(OffsetDateTime::now_utc().unix_timestamp());
+        let minimum = self.agy_limits.minimum_footer_width(&agy);
+        let mut right_budget = area.width;
+        if self
+            .footer_config
+            .fields
+            .contains(&FooterField::HarnessLimits)
+            && !self
+                .footer_config
+                .right_fields
+                .contains(&FooterField::HarnessLimits)
+        {
+            right_budget = right_budget.saturating_sub(minimum);
+        }
+        let right_fields = self.footer_rendered_fields(
+            &self.footer_config.right_fields,
+            right_budget,
+            &agy,
+            minimum,
+        );
         let mut right_spans = self.footer_spans_from_rendered_fields(&right_fields);
-        let right_width = spans_width(&right_spans).min(area.width);
+        let right_width = spans_width(&right_spans).min(right_budget);
         if right_width > 0 {
             right_spans = truncate_spans_to_width(right_spans, right_width);
             let right_area = Rect {
@@ -1385,7 +1453,8 @@ impl TuiApp {
         if left_width == 0 {
             return;
         }
-        let left_fields = self.footer_rendered_fields(&self.footer_config.fields);
+        let left_fields =
+            self.footer_rendered_fields(&self.footer_config.fields, left_width, &agy, minimum);
         let spans = truncate_spans_to_width(
             self.footer_spans_from_rendered_fields(&left_fields),
             left_width,
@@ -1437,21 +1506,92 @@ impl TuiApp {
         &self,
         fields: &[FooterField],
     ) -> Vec<Span<'static>> {
-        let fields = self.footer_rendered_fields(fields);
+        let agy = self
+            .agy_limits
+            .footer_entries(OffsetDateTime::now_utc().unix_timestamp());
+        let fields = self.footer_rendered_fields(
+            fields,
+            u16::MAX,
+            &agy,
+            self.agy_limits.minimum_footer_width(&agy),
+        );
         self.footer_spans_from_rendered_fields(&fields)
     }
 
-    fn footer_rendered_fields(&self, fields: &[FooterField]) -> Vec<FooterRenderedField> {
-        fields
-            .iter()
-            .filter_map(|field| {
-                self.footer_field_spans(*field)
-                    .map(|spans| FooterRenderedField {
-                        field: *field,
+    fn footer_rendered_fields(
+        &self,
+        fields: &[FooterField],
+        width: u16,
+        agy: &[String],
+        minimum: u16,
+    ) -> Vec<FooterRenderedField> {
+        let mut rendered = Vec::new();
+        for &field in fields {
+            if field != FooterField::HarnessLimits {
+                if let Some(spans) = self.footer_field_spans(field) {
+                    rendered.push(FooterRenderedField {
+                        field,
                         spans,
-                    })
-            })
-            .collect()
+                        view: LimitsView::Overview,
+                    });
+                }
+                continue;
+            }
+
+            let mut providers = Vec::new();
+            if self.harness_limits.is_empty() && self.harness_limits_pending {
+                providers.push(FooterRenderedField {
+                    field,
+                    spans: self.footer_field_spans(field).unwrap_or_default(),
+                    view: LimitsView::Overview,
+                });
+            }
+            for entry in &self.harness_limits {
+                if let Some(spans) = harness_limits_footer_spans(
+                    std::slice::from_ref(entry),
+                    self.harness_limits_pending,
+                    self.palette,
+                ) {
+                    let view = if entry.harness == HarnessKind::Codex {
+                        LimitsView::Codex
+                    } else {
+                        LimitsView::Overview
+                    };
+                    providers.push(FooterRenderedField { field, spans, view });
+                }
+            }
+            if agy.is_empty() {
+                rendered.extend(providers);
+                continue;
+            }
+
+            let separator = self.footer_separator_span().width() as u16;
+            let prefix_budget = width.saturating_sub(minimum).saturating_sub(separator);
+            let mut prior_budget = prefix_budget;
+            if !providers.is_empty() {
+                prior_budget = prior_budget.saturating_sub(
+                    footer_fields_width(&providers, separator).saturating_add(separator),
+                );
+            }
+            trim_footer_fields(&mut rendered, prior_budget, separator);
+            rendered.extend(providers);
+            trim_footer_fields(&mut rendered, prefix_budget, separator);
+            let mut available = width.saturating_sub(footer_fields_width(&rendered, separator));
+            if !rendered.is_empty() {
+                available = available.saturating_sub(separator);
+            }
+            let style = self.palette.footer_style(FooterTone::Muted);
+            rendered.extend(
+                fit_agy_entries(agy, available, separator)
+                    .into_iter()
+                    .map(|entry| FooterRenderedField {
+                        field,
+                        view: LimitsView::Antigravity,
+                        spans: vec![Span::styled(entry, style)],
+                    }),
+            );
+        }
+        rendered
     }
 
     fn footer_spans_from_rendered_fields(
@@ -1503,6 +1643,7 @@ impl TuiApp {
                 let visible_width = field_width.min(rendered_width.saturating_sub(cursor));
                 if visible_width > 0 {
                     hits.push(FooterFieldHit {
+                        view: field.view,
                         field: field.field,
                         area: Rect {
                             x: area.x.saturating_add(cursor),
@@ -1551,13 +1692,36 @@ impl TuiApp {
             self.harness_limits_overlay = Some(overlay);
             return;
         }
-        let detail = harness_limits_detail_rows(
-            &self.harness_limits,
-            self.harness_limits_pending,
-            self.harness_limits_last_refresh
-                .map(|last_refresh| last_refresh.elapsed()),
-            self.harness_limits_warning.as_deref(),
-        );
+        let entries = if overlay.view == LimitsView::Codex {
+            self.harness_limits
+                .iter()
+                .find(|e| e.harness == HarnessKind::Codex)
+                .map(std::slice::from_ref)
+                .unwrap_or_default()
+        } else {
+            &self.harness_limits
+        };
+        let mut detail = if overlay.view == LimitsView::Antigravity {
+            Vec::new()
+        } else {
+            harness_limits_detail_rows(
+                entries,
+                self.harness_limits_pending,
+                self.harness_limits_last_refresh
+                    .map(|last_refresh| last_refresh.elapsed()),
+                self.harness_limits_warning.as_deref(),
+            )
+        };
+        if self.agy_limits.shows_in(overlay.view) {
+            if !detail.is_empty() {
+                detail.push(HarnessLimitsDetailRow::Text(String::new()));
+                detail.push(HarnessLimitsDetailRow::Text("Antigravity".to_owned()));
+            }
+            detail.extend(
+                self.agy_limits
+                    .detail_rows(OffsetDateTime::now_utc().unix_timestamp()),
+            );
+        }
         let button_index = detail
             .iter()
             .position(|line| matches!(line, HarnessLimitsDetailRow::ResetCredits));
@@ -1602,7 +1766,11 @@ impl TuiApp {
         overlay.viewport_rows = usize::from(popup.height.saturating_sub(2)).max(1);
         overlay.max_scroll = visual_row_count.saturating_sub(overlay.viewport_rows);
         overlay.scroll = overlay.scroll.min(overlay.max_scroll);
-        let mut title = Line::from("Harness Limits");
+        let mut title = Line::from(match overlay.view {
+            LimitsView::Overview => "Harness Limits",
+            LimitsView::Codex => "Codex Harness Limits",
+            LimitsView::Antigravity => "Antigravity Harness Limits",
+        });
         if overlay.max_scroll > 0 {
             let start = overlay.scroll.saturating_add(1);
             let end = overlay

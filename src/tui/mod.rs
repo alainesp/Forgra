@@ -20,9 +20,7 @@ mod deps {
     pub(super) use crossterm::terminal::{
         EnterAlternateScreen, LeaveAlternateScreen, enable_raw_mode,
     };
-    pub(super) use portable_pty::{
-        ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system,
-    };
+    pub(super) use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
     pub(super) use ratatui::Frame;
     pub(super) use ratatui::Terminal;
     pub(super) use ratatui::backend::CrosstermBackend;
@@ -103,7 +101,7 @@ mod deps {
         reconcile_pending_task_deliveries,
     };
     pub(super) use crate::registry::WorkflowSummary;
-    pub(super) use crate::skills::{SkillRegistry, apply_skill_prompt, skill_command_token};
+    pub(super) use crate::skills::{SkillRegistry, apply_skill_prompt};
     pub(super) use crate::task_dependencies::evaluate_task_dependencies;
     pub(super) use crate::task_runner::{
         ActionableBlockedTaskRecovery, StepHarnessOverride, StepSkillOverride, TaskControl,

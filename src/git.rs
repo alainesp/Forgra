@@ -15,7 +15,7 @@ pub(crate) use commands::{
     run_git_raw_at, run_git_raw_with_env_at, run_git_status_at, with_queue_git_context,
 };
 pub use repo::GitRepo;
-pub(crate) use repo::discover_forgra_state_root;
+pub(crate) use repo::{discover_forgra_state_root, managed_owner_for_git_root};
 #[allow(unused_imports)]
 pub(crate) use status::{GitNameStatusEntry, parse_nul_terminated_paths};
 pub(crate) use status::{

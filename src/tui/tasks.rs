@@ -1078,7 +1078,21 @@ impl TuiApp {
         }
     }
 
+    fn report_unsupported_task(&mut self, task_id: Uuid) -> bool {
+        if self.recent_task(task_id).is_none()
+            && let Err(error) = ArtifactStore::open(&self.state_dir, task_id)
+            && error.is::<crate::artifacts::UnsupportedHarness>()
+        {
+            self.error_message = Some(format!("task '{task_id}': {error}"));
+            return true;
+        }
+        false
+    }
+
     pub(super) fn open_task_tab(&mut self, task_id: Uuid) {
+        if self.report_unsupported_task(task_id) {
+            return;
+        }
         if let Some(tab_id) = self.find_tab_in_active_pane(|tab| tab_displays_task(tab, task_id)) {
             self.activate_tab_by_id(tab_id);
             return;
@@ -1089,6 +1103,9 @@ impl TuiApp {
     }
 
     pub(super) fn open_dashboard_task_output_tab(&mut self, task_id: Uuid) -> Option<u64> {
+        if self.report_unsupported_task(task_id) {
+            return None;
+        }
         if let Some(tab_id) = self
             .tabs
             .iter()

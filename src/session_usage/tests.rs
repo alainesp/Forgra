@@ -124,58 +124,6 @@ fn claude_result_before_transcript_retains_only_unrepresented_cache_writes() {
 }
 
 #[test]
-fn opencode_session_replay_keeps_step_identity_and_reconciles_cumulative_usage() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("opencode.db");
-    let env = ProjectCommandEnvironment::for_test_variable("OPENCODE_DB", path.clone().into());
-    let mut capture = UsageCapture::new(HarnessKind::OpenCode, &env).unwrap();
-    let mut ledger = UsageLedger::default();
-    let db = Connection::open(path).unwrap();
-    db.execute_batch("CREATE TABLE session(id TEXT,parent_id TEXT,title TEXT,tokens_input INTEGER,tokens_output INTEGER,tokens_reasoning INTEGER,tokens_cache_read INTEGER,tokens_cache_write INTEGER);
-        CREATE TABLE event(seq INTEGER,aggregate_id TEXT,type TEXT,data TEXT);").unwrap();
-    db.execute(
-        "INSERT INTO session VALUES ('bound',NULL,?1,30,6,2,4,0)",
-        [format!("Forgra {}", capture.launch_id)],
-    )
-    .unwrap();
-    let insert = |seq: i64, session: &str, kind: &str, data: Value| {
-        db.execute(
-            "INSERT INTO event VALUES (?1,?2,?3,?4)",
-            rusqlite::params![seq, session, kind, data.to_string()],
-        )
-        .unwrap();
-    };
-    let start =
-        json!({"assistantMessageID":"req","model":{"id":"gpt-5.6-sol","providerID":"opencode"}});
-    let end = json!({"assistantMessageID":"req","tokens":{"input":10,"output":3,"reasoning":1,"cache":{"read":2,"write":0}}});
-    insert(1, "bound", "session.step.started.1", start);
-    insert(2, "bound", "session.step.ended.1", end.clone());
-    insert(3, "bound", "session.step.ended.1", end.clone());
-    insert(4, "other", "session.step.ended.1", end);
-    capture.poll(&mut ledger, true);
-    let (usage, records) = ledger.snapshot();
-    assert_eq!((usage.tokens_read, usage.tokens_written), (34, 8));
-    assert_eq!(records.len(), 2);
-    assert!(
-        records
-            .iter()
-            .any(|r| r.model.is_none() && r.input_tokens == 22)
-    );
-    insert(
-        5,
-        "bound",
-        "message.updated.1",
-        json!({"info":{"id":"req2","role":"assistant","modelID":"gemini-4-carbon","providerID":"google","tokens":{"input":20,"output":3,"reasoning":1,"cache":{"read":2,"write":0}}}}),
-    );
-    capture.poll(&mut ledger, true);
-    assert_eq!(usage, ledger.snapshot().0);
-    assert!(ledger.snapshot().1.iter().all(|r| r.model.is_some()));
-    assert!(ledger.take_changed());
-    capture.poll(&mut ledger, true);
-    assert!(!ledger.take_changed());
-}
-
-#[test]
 fn antigravity_uses_only_acp_for_usage() {
     assert!(UsageCapture::new(HarnessKind::Antigravity, &Default::default()).is_none());
 }

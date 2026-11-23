@@ -6,7 +6,6 @@ async fn real_adapters_record_default_command_contracts() {
     let cwd = workdir(&shim);
     let codex = CodexAdapter;
     let claude = ClaudeAdapter;
-    let open_code = OpenCodeAdapter;
 
     let response = execute_adapter(
         &codex,
@@ -40,34 +39,14 @@ async fn real_adapters_record_default_command_contracts() {
         Some(HarnessOutput::Json(json!({"harness": "claude", "ok": true})))
     );
 
-    let response = execute_adapter_with_role(
-        &open_code,
-        HarnessKind::OpenCode,
-        Some(HarnessRole::Git),
-        &cwd,
-        HarnessOptions::default(),
-        StepMode::ReadOnly,
-        PermissionPosture::ReadOnly,
-        Duration::from_secs(5),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        response.output,
-        Some(HarnessOutput::Json(
-            json!({"harness": "opencode", "ok": true})
-        ))
-    );
-
-    let cwd_arg = cwd.as_str().to_owned();
     let records = shim.records();
-    assert_eq!(records.len(), 3);
+    assert_eq!(records.len(), 2);
     assert_eq!(
         records
             .iter()
             .map(|record| record.harness.as_str())
             .collect::<Vec<_>>(),
-        ["codex", "claude", "opencode"]
+        ["codex", "claude"]
     );
     assert_codex_app_server_record(&records[0], &cwd);
     assert_record(
@@ -83,20 +62,6 @@ async fn real_adapters_record_default_command_contracts() {
             "{}",
         ]),
     );
-    let open_code_prompt = prompt_with_schema(TEST_PROMPT, &json!({})).unwrap();
-    assert_record(
-        &records[2],
-        "opencode",
-        &cwd,
-        arg_vec(&[
-            "run",
-            "--format",
-            "json",
-            "--dir",
-            &cwd_arg,
-            &open_code_prompt,
-        ]),
-    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -107,7 +72,6 @@ async fn real_adapters_translate_skill_prompts_before_schema_wrapping() {
     fs::write(cwd.join(".agents/skills/grill-me/SKILL.md"), "grill").unwrap();
     let codex = CodexAdapter;
     let claude = ClaudeAdapter;
-    let open_code = OpenCodeAdapter;
 
     execute_adapter_with_format(
         &codex,
@@ -137,26 +101,10 @@ async fn real_adapters_translate_skill_prompts_before_schema_wrapping() {
     )
     .await
     .unwrap();
-    execute_adapter_with_format(
-        &open_code,
-        HarnessKind::OpenCode,
-        Some(HarnessRole::Git),
-        &cwd,
-        HarnessOptions::default(),
-        StepMode::ReadOnly,
-        PermissionPosture::ReadOnly,
-        Duration::from_secs(5),
-        Some("grill-me".to_owned()),
-        StepArtifactFormat::Json,
-    )
-    .await
-    .unwrap();
 
     let records = shim.records();
     assert_codex_app_server_record(&records[0], &cwd);
     assert_eq!(records[1].args[1], "/grill-me test prompt");
-    let open_code_prompt = prompt_with_schema("/grill-me test prompt", &json!({})).unwrap();
-    assert_eq!(records[2].args.last().unwrap(), &open_code_prompt);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -165,7 +113,6 @@ async fn real_adapters_record_override_command_contracts() {
     let cwd = workdir(&shim);
     let codex = CodexAdapter;
     let claude = ClaudeAdapter;
-    let open_code = OpenCodeAdapter;
 
     let codex_response = execute_adapter(
         &codex,
@@ -203,27 +150,8 @@ async fn real_adapters_record_override_command_contracts() {
     .await
     .unwrap();
 
-    execute_adapter_with_role(
-        &open_code,
-        HarnessKind::OpenCode,
-        Some(HarnessRole::Git),
-        &cwd,
-        HarnessOptions {
-            model: Some("opencode-model".into()),
-            effort: Some("review".into()),
-            codex_sandbox: None,
-            approval_policy: None,
-        },
-        StepMode::ReadOnly,
-        PermissionPosture::ReadOnly,
-        Duration::from_secs(5),
-    )
-    .await
-    .unwrap();
-
-    let cwd_arg = cwd.as_str().to_owned();
     let records = shim.records();
-    assert_eq!(records.len(), 3);
+    assert_eq!(records.len(), 2);
     assert_codex_app_server_record(&records[0], &cwd);
     assert_record(
         &records[1],
@@ -242,35 +170,14 @@ async fn real_adapters_record_override_command_contracts() {
             "{}",
         ]),
     );
-    let open_code_prompt = prompt_with_schema(TEST_PROMPT, &json!({})).unwrap();
-    assert_record(
-        &records[2],
-        "opencode",
-        &cwd,
-        arg_vec(&[
-            "run",
-            "--format",
-            "json",
-            "--dir",
-            &cwd_arg,
-            "--model",
-            "opencode-model",
-            "--variant",
-            "review",
-            &open_code_prompt,
-        ]),
-    );
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn real_adapters_record_role_specific_command_contracts() {
     let shim = HarnessCliShim::new(ShimMode::SuccessJson);
     let cwd = workdir(&shim);
-    fs::create_dir_all(cwd.join(".opencode/commands")).unwrap();
-    fs::write(cwd.join(".opencode/commands/review.md"), "review").unwrap();
     let codex = CodexAdapter;
     let claude = ClaudeAdapter;
-    let open_code = OpenCodeAdapter;
 
     execute_adapter_with_role(
         &claude,
@@ -298,36 +205,8 @@ async fn real_adapters_record_role_specific_command_contracts() {
     .await
     .unwrap();
 
-    execute_adapter_with_role(
-        &open_code,
-        HarnessKind::OpenCode,
-        Some(HarnessRole::WorkflowPlan),
-        &cwd,
-        HarnessOptions::default(),
-        StepMode::ReadOnly,
-        PermissionPosture::ReadOnly,
-        Duration::from_secs(5),
-    )
-    .await
-    .unwrap();
-
-    execute_adapter_with_role(
-        &open_code,
-        HarnessKind::OpenCode,
-        Some(HarnessRole::WorkflowReview),
-        &cwd,
-        HarnessOptions::default(),
-        StepMode::ReadOnly,
-        PermissionPosture::ReadOnly,
-        Duration::from_secs(5),
-    )
-    .await
-    .unwrap();
-
-    let cwd_arg = cwd.as_str().to_owned();
-    let open_code_prompt = prompt_with_schema(TEST_PROMPT, &json!({})).unwrap();
     let records = shim.records();
-    assert_eq!(records.len(), 4);
+    assert_eq!(records.len(), 2);
     assert_record(
         &records[0],
         "claude",
@@ -344,38 +223,6 @@ async fn real_adapters_record_role_specific_command_contracts() {
         ]),
     );
     assert_codex_app_server_record(&records[1], &cwd);
-    assert_record(
-        &records[2],
-        "opencode",
-        &cwd,
-        arg_vec(&[
-            "run",
-            "--agent",
-            "plan",
-            "--format",
-            "json",
-            "--dir",
-            &cwd_arg,
-            &open_code_prompt,
-        ]),
-    );
-    assert_record(
-        &records[3],
-        "opencode",
-        &cwd,
-        arg_vec(&[
-            "run",
-            "--command",
-            "review",
-            "--agent",
-            "plan",
-            "--format",
-            "json",
-            "--dir",
-            &cwd_arg,
-            &open_code_prompt,
-        ]),
-    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -383,7 +230,6 @@ async fn native_workflow_plan_markdown_uses_harness_output() {
     let shim = HarnessCliShim::new(ShimMode::SuccessText);
     let cwd = workdir(&shim);
     let claude = ClaudeAdapter;
-    let open_code = OpenCodeAdapter;
 
     let claude_response = execute_adapter_with_format(
         &claude,
@@ -407,68 +253,14 @@ async fn native_workflow_plan_markdown_uses_harness_output() {
         Some("markdown output from claude")
     );
 
-    let open_code_response = execute_adapter_with_format(
-        &open_code,
-        HarnessKind::OpenCode,
-        Some(HarnessRole::WorkflowPlan),
-        &cwd,
-        HarnessOptions::default(),
-        StepMode::ReadOnly,
-        PermissionPosture::ReadOnly,
-        Duration::from_secs(5),
-        None,
-        StepArtifactFormat::Markdown,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        open_code_response
-            .output
-            .as_ref()
-            .and_then(HarnessOutput::markdown),
-        Some("markdown output from opencode")
-    );
-
-    let cwd_arg = cwd.as_str().to_owned();
     let records = shim.records();
-    assert_eq!(records.len(), 2);
+    assert_eq!(records.len(), 1);
     assert_record(
         &records[0],
         "claude",
         &cwd,
         arg_vec(&["-p", TEST_PROMPT, "--permission-mode", "plan"]),
     );
-    assert_record(
-        &records[1],
-        "opencode",
-        &cwd,
-        arg_vec(&["run", "--agent", "plan", "--dir", &cwd_arg, TEST_PROMPT]),
-    );
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn opencode_workflow_review_requires_review_command_file() {
-    let shim = HarnessCliShim::new(ShimMode::SuccessJson);
-    let cwd = workdir(&shim);
-    let open_code = OpenCodeAdapter;
-
-    let error = execute_adapter_with_role(
-        &open_code,
-        HarnessKind::OpenCode,
-        Some(HarnessRole::WorkflowReview),
-        &cwd,
-        HarnessOptions::default(),
-        StepMode::ReadOnly,
-        PermissionPosture::ReadOnly,
-        Duration::from_secs(5),
-    )
-    .await
-    .unwrap_err();
-
-    let message = format!("{error:#}");
-    assert!(message.contains("OpenCode workflow review requires"));
-    assert!(message.contains(".opencode/commands/review.md"));
-    assert!(shim.records().is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -588,115 +380,9 @@ fn backend_resolver_covers_full_current_role_matrix() {
         );
     }
 
-    for (role, expected) in [
-        (None, Some(ResolvedHarnessBackend::Prompt)),
-        (Some(HarnessRole::Git), Some(ResolvedHarnessBackend::Prompt)),
-        (Some(HarnessRole::ConflictResolution), None),
-        (Some(HarnessRole::LegacyTriage), None),
-        (
-            Some(HarnessRole::WorkflowPlan),
-            Some(ResolvedHarnessBackend::NativeCli),
-        ),
-        (Some(HarnessRole::WorkflowImplement), None),
-        (
-            Some(HarnessRole::WorkflowReview),
-            Some(ResolvedHarnessBackend::NativeCli),
-        ),
-    ] {
-        if let Some(expected) = expected {
-            assert_backend(HarnessKind::OpenCode, role, expected);
-        } else {
-            assert_unsupported(HarnessKind::OpenCode, role);
-        }
-    }
-
     assert_backend(
         HarnessKind::FakeClaude,
         Some(HarnessRole::WorkflowReview),
         ResolvedHarnessBackend::HeadlessPty,
     );
-    assert_backend(
-        HarnessKind::FakeOpenCode,
-        Some(HarnessRole::Git),
-        ResolvedHarnessBackend::Prompt,
-    );
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn opencode_no_role_uses_prompt_run_without_role_flags() {
-    let shim = HarnessCliShim::new(ShimMode::SuccessJson);
-    let cwd = workdir(&shim);
-    let open_code = OpenCodeAdapter;
-
-    execute_adapter(
-        &open_code,
-        HarnessKind::OpenCode,
-        &cwd,
-        HarnessOptions::default(),
-        StepMode::ReadOnly,
-        PermissionPosture::ReadOnly,
-        Duration::from_secs(5),
-    )
-    .await
-    .unwrap();
-
-    let cwd_arg = cwd.as_str().to_owned();
-    let records = shim.records();
-    let open_code_prompt = prompt_with_schema(TEST_PROMPT, &json!({})).unwrap();
-    assert_eq!(records.len(), 1);
-    assert_record(
-        &records[0],
-        "opencode",
-        &cwd,
-        arg_vec(&[
-            "run",
-            "--format",
-            "json",
-            "--dir",
-            &cwd_arg,
-            &open_code_prompt,
-        ]),
-    );
-    assert!(!records[0].args.iter().any(|arg| arg == "--agent"));
-    assert!(!records[0].args.iter().any(|arg| arg == "--command"));
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn opencode_commit_message_auto_uses_prompt_run_without_role_flags() {
-    let shim = HarnessCliShim::new(ShimMode::SuccessJson);
-    let cwd = workdir(&shim);
-    let open_code = OpenCodeAdapter;
-
-    execute_adapter_with_role(
-        &open_code,
-        HarnessKind::OpenCode,
-        Some(HarnessRole::Git),
-        &cwd,
-        HarnessOptions::default(),
-        StepMode::ReadOnly,
-        PermissionPosture::ReadOnly,
-        Duration::from_secs(5),
-    )
-    .await
-    .unwrap();
-
-    let cwd_arg = cwd.as_str().to_owned();
-    let records = shim.records();
-    let open_code_prompt = prompt_with_schema(TEST_PROMPT, &json!({})).unwrap();
-    assert_eq!(records.len(), 1);
-    assert_record(
-        &records[0],
-        "opencode",
-        &cwd,
-        arg_vec(&[
-            "run",
-            "--format",
-            "json",
-            "--dir",
-            &cwd_arg,
-            &open_code_prompt,
-        ]),
-    );
-    assert!(!records[0].args.iter().any(|arg| arg == "--agent"));
-    assert!(!records[0].args.iter().any(|arg| arg == "--command"));
 }

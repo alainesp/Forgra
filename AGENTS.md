@@ -1,6 +1,6 @@
 # Forgra Maintainer Guide
 
-Forgra is a Rust CLI and terminal workspace for source-first, typed, resumable workflows across Codex, Claude Code, Antigravity, and opencode. This file is the repository entrypoint; topic guides own detailed behavior.
+Forgra is a Rust CLI and terminal workspace for source-first, typed, resumable workflows across Codex, Claude Code, and Antigravity. This file is the repository entrypoint; topic guides own detailed behavior.
 
 ## Architecture
 

@@ -389,9 +389,6 @@ pub(super) fn spawn_process_tab(
         input_writer_context: "opening terminal input writer",
         read_error_prefix: "terminal read failed",
         wait_error_prefix: "terminal wait failed",
-        initial_input: None,
-        initial_input_delay: None,
-        initial_input_error_prefix: None,
         scrollback_limit: PROCESS_SCROLLBACK_LIMIT,
         app_tx,
     })?;

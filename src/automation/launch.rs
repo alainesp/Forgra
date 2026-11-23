@@ -925,6 +925,21 @@ mod tests {
             TaskOptions::default().with_automation(TaskAutomationMode::Automatic),
         );
         write_tui_launch_manifest(store.root(), &manifest).unwrap();
+        let (older, older_dir) = prepared_automation_task(
+            &root,
+            "nightly",
+            AutomationTriggerKind::Schedule,
+            "schedule:nightly:answered",
+            metadata.created_at,
+            metadata.created_at - time::Duration::seconds(1),
+            TaskStatus::Running,
+        );
+        assert!(older.runtime_options.is_none());
+        let older_path = tui_launch_manifest_path(&older_dir);
+        let mut saved: serde_json::Value = crate::artifacts::read_json(&older_path).unwrap();
+        saved["options"]["step_harness_overrides"]["ask"] = json!({"harness":"opencode"});
+        let saved_bytes = serde_json::to_vec(&saved).unwrap();
+        std::fs::write(&older_path, &saved_bytes).unwrap();
         let tasks = load_task_metadata(&root).unwrap();
         let mut state = AutomationState::new();
         let rules = Vec::new();
@@ -945,6 +960,7 @@ mod tests {
         assert_eq!(launches.len(), 1);
         assert_eq!(launches[0].rule_id, "nightly");
         assert_eq!(launches[0].task_id, metadata.id);
+        assert_eq!(std::fs::read(older_path).unwrap(), saved_bytes);
         let crate::launch_manifest::TuiLaunchOperation::Resume { options } =
             launches[0].manifest.clone().operation
         else {

@@ -49,12 +49,12 @@ The hidden workflows remain ordinary validated workflow graphs. Deep-audit promp
 
 ## Harness and runtime resolution
 
-Harness profiles in `.forgra/config.json` can select `codex`, `claude`, `antigravity`, or `opencode`. The parser accepts `agy` as an Antigravity alias but writes and displays `antigravity`.
+Harness profiles in `.forgra/config.json` can select `codex`, `claude`, or `antigravity`. The parser accepts `agy` as an Antigravity alias but writes and displays `antigravity`.
 
 The public Ask workflow has a standalone `roles.ask` mapping. When that mapping is absent, Ask uses its own Codex profile with `xhigh` reasoning and `ask_user` approval; it never falls back to `roles.plan`. Explicit Ask profiles, task role overrides, and step overrides follow the normal precedence. A trusted Ask profile with `approval_policy: "full_access"` gives Codex the effective `danger-full-access` sandbox and automatically approves supported command, file-change, and permission requests. Repository trust gates an untrusted Full Access profile back to Ask the User and records the role warning. Model user-input questions remain interactive.
 
 - Codex workflow steps always use `codex app-server --stdio`; Ask uses the default collaboration mode rather than Plan mode.
-- Claude Code and opencode use their supported CLI and PTY backends. Claude Ask uses its native CLI and opencode Ask uses prompt routing.
+- Claude Code uses its native CLI for Ask, Plan, Implement, and Git roles. Workflow Review uses a PTY.
 - Every Antigravity role runs through `agy acp`. Markdown planning steps select the session’s plan mode. The completed assistant message supplies the Markdown or JSON artifact. Forgra validates it locally and captures implementation patches from Git.
 - With `model` and `effort` unset, a new Antigravity session selects Gemini 4 Neon and then High from the choices agy advertises. If Neon lacks High, Forgra keeps Neon's current effort. If agy omits Neon, it keeps the session's model and effort. A role or step can override either field. Unavailable explicit choices report an error before the prompt runs. When a step resumes, Forgra restores the session's saved model and effort before sending the next prompt.
 - Install a CLI with ACP v1 support and sign in with `agy acp --login`. Read-only steps run with `--sandbox`. Mutating steps use the configured approval policy. [Antigravity ACP guide](https://antigravity.google/docs/ide/extensions/acp/)
@@ -69,6 +69,12 @@ Only newly compiled Ask graphs carry `harness_role: "ask"`. Existing task graphs
 The retired `__subtask_planner` workflow is likewise absent from the registry. Historical planner tasks may resume from their embedded graph and render `workflow.__subtask_planner.plan_subtasks` only from their persisted prompt snapshot. The current prompt catalog has no active definition for that ID, so old configured overrides are inert orphan entries. Planner completion has no review or group-creation follow-up.
 
 Structured schemas are normalized once when a structured step or direct contract is built: local references are inlined, unsupported annotations/defaults are removed, every object is closed, every property is required, and optional values are represented by required nullable keys. Every adapter receives that identical schema, and Forgra validates the response with it before typed parsing and semantic validation. One repair attempt is allowed; it repeats the authoritative objective and includes a bounded head/tail excerpt of the rejected output as untrusted evidence. Non-Codex headless PTY JSON scanning continues after `FORGRA_JSON_RESPONSE_BEGIN`, ignoring terminal noise and invalid candidates until schema-valid JSON appears or the process exits/times out. Markdown output must be inside the expected markers and non-empty.
+
+### Upgrading a workspace that used opencode
+
+Edit the reported setting before launching again. In `.forgra/config.json`, remove opencode from `harnesses.enabled` and choose a supported harness in each affected `harness_profiles.<name>.harness`. In `.forgra/tui.json`, update `composer.interactive_harness` and affected `workflow_overrides.<workflow>.<step>.harness` entries, and remove `composer.targets.opencode`. Check model and effort choices for the replacement harness.
+
+Saved tasks and chats that require opencode stay on disk with their original metadata, transcripts, attachments, and worktrees. Background scans skip them and recover supported records. Opening, resuming, or retrying an incompatible run reports an unsupported harness. Start a new run with a supported harness to continue the work.
 
 ## Task lifecycle
 

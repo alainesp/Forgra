@@ -1,17 +1,13 @@
 use super::support::*;
 
 #[tokio::test]
-async fn fake_harnesses_simulate_codex_claude_antigravity_and_open_code() {
+async fn fake_harnesses_simulate_supported_harnesses() {
     let (_temp, cwd) = temp_utf8_dir();
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
         ("codex".into(), vec![FakeAction::json(json!({"ok": true}))]),
         ("claude".into(), vec![FakeAction::json(json!({"ok": true}))]),
         (
             "antigravity".into(),
-            vec![FakeAction::json(json!({"ok": true}))],
-        ),
-        (
-            "opencode".into(),
             vec![FakeAction::json_with_effects(
                 json!({"ok": true}),
                 [FakeEffect::write_file(
@@ -26,13 +22,11 @@ async fn fake_harnesses_simulate_codex_claude_antigravity_and_open_code() {
     map.insert(HarnessKind::FakeCodex, fake.clone());
     map.insert(HarnessKind::FakeClaude, fake.clone());
     map.insert(HarnessKind::FakeAntigravity, fake.clone());
-    map.insert(HarnessKind::FakeOpenCode, fake.clone());
 
     for (kind, step) in [
         (HarnessKind::FakeCodex, "codex"),
         (HarnessKind::FakeClaude, "claude"),
         (HarnessKind::FakeAntigravity, "antigravity"),
-        (HarnessKind::FakeOpenCode, "opencode"),
     ] {
         map.execute(HarnessRequest {
             harness: kind,
@@ -55,7 +49,7 @@ async fn fake_harnesses_simulate_codex_claude_antigravity_and_open_code() {
         .unwrap();
     }
 
-    assert_eq!(fake.calls(), ["codex", "claude", "antigravity", "opencode"]);
+    assert_eq!(fake.calls(), ["codex", "claude", "antigravity"]);
     assert_eq!(fs::read_to_string(cwd.join("changed.txt")).unwrap(), "done");
 }
 

@@ -5313,8 +5313,8 @@ mod tests {
         );
         let mut archived = dashboard_test_interactive_session(
             &root,
-            InteractiveHarness::OpenCode,
-            "OpenCode archived",
+            InteractiveHarness::Claude,
+            "Claude archived",
             InteractiveSessionStatus::Completed,
         );
         let old = OffsetDateTime::now_utc() - time::Duration::hours(2);
@@ -5409,7 +5409,7 @@ mod tests {
         assert_eq!(archived_card.section, DashboardCardSection::Done);
         assert_eq!(archived_card.status, "COMPLETED");
         assert_eq!(archived_card.actions, vec![DashboardCardAction::Cleanup]);
-        assert_eq!(archived_card.steps[0].label, "OpenCode");
+        assert_eq!(archived_card.steps[0].label, "Claude");
     }
 
     #[test]

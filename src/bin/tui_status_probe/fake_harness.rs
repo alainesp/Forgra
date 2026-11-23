@@ -31,7 +31,7 @@ pub(super) fn maybe_run() -> Result<bool> {
         .and_then(OsStr::to_str)
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if !matches!(stem.as_str(), "codex" | "claude" | "agy" | "opencode") {
+    if !matches!(stem.as_str(), "codex" | "claude" | "agy") {
         return Ok(false);
     }
 
@@ -617,9 +617,6 @@ pub(super) fn fake_harness_output(
     if is_version_command(args) {
         return Ok(FakeHarnessOutput::text(fake_version_output(harness)));
     }
-    if harness == "opencode" && args == ["models", "--verbose"] {
-        return FakeHarnessOutput::json(fake_opencode_models(), false);
-    }
     if harness == "agy" && args == ["models"] {
         return Ok(FakeHarnessOutput::text(fake_antigravity_models()));
     }
@@ -652,27 +649,12 @@ fn fake_version_output(harness: &str) -> String {
         "codex" => "codex-cli 0.0.0-probe\n".to_owned(),
         "claude" => "claude-code 0.0.0-forgra-probe\n".to_owned(),
         "agy" => "agy 0.0.0-forgra-probe\n".to_owned(),
-        "opencode" => "opencode 0.0.0-forgra-probe\n".to_owned(),
         _ => format!("{harness} 0.0.0-forgra-probe\n"),
     }
 }
 
 fn fake_antigravity_models() -> String {
     "Gemini Probe (High)\nGemini Probe (Low)\n".to_owned()
-}
-
-fn fake_opencode_models() -> Value {
-    json!({
-        "models": [
-            {
-                "id": "probe-model",
-                "name": "Probe Model",
-                "provider": { "id": "probe" },
-                "default": true,
-                "variants": ["low", "medium", "high"]
-            }
-        ]
-    })
 }
 
 fn should_hold_fake_interactive(harness: &str, args: &[String]) -> bool {
@@ -705,22 +687,12 @@ pub(super) fn is_fake_interactive_hold_command(harness: &str, args: &[String]) -
             )
         }),
         "agy" => true,
-        "opencode" => {
-            args.iter().any(|arg| arg == "--interactive")
-                && !args.iter().any(|arg| {
-                    matches!(
-                        arg.as_str(),
-                        "--format" | "--json-schema" | "--output-schema"
-                    )
-                })
-        }
         _ => false,
     }
 }
 
 fn is_model_catalog_command(harness: &str, args: &[String]) -> bool {
-    (harness == "opencode" && args == ["models", "--verbose"])
-        || (harness == "agy" && args == ["models"])
+    harness == "agy" && args == ["models"]
 }
 
 fn simulate_fake_interactive_hold(harness: &str) -> Result<()> {
@@ -737,11 +709,6 @@ fn is_markdown_plan_command(harness: &str, args: &[String], lower: &str) -> bool
             args.iter().any(|arg| arg == "--permission-mode")
                 && args.iter().any(|arg| arg == "plan")
                 && !args.iter().any(|arg| arg == "--output-format")
-        }
-        "opencode" => {
-            args.iter().any(|arg| arg == "--agent")
-                && args.iter().any(|arg| arg == "plan")
-                && !args.iter().any(|arg| arg == "--format")
         }
         _ => {
             lower.contains("create a concrete implementation plan")
@@ -760,7 +727,6 @@ fn is_headless_json_command(harness: &str, args: &[String]) -> bool {
                 "exec" | "-p" | "--json" | "--output-schema" | "--json-schema"
             )
         }),
-        "opencode" => args.iter().any(|arg| arg == "--interactive"),
         _ => false,
     }
 }

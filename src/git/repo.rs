@@ -137,13 +137,9 @@ impl GitRepo {
 
 pub(crate) fn discover_forgra_state_root(target: &Utf8Path) -> Result<Option<Utf8PathBuf>> {
     if let Some(repo) = GitRepo::discover(target)? {
-        if let Some(root_ancestry) = forgra_managed_worktree_ancestry(&repo.root)
-            && same_existing_path(&repo.root, &root_ancestry.worktree_root)
-        {
-            return managed_owner_state_root(root_ancestry).map(Some);
-        }
-
-        return Ok(Some(repo.root));
+        return Ok(Some(
+            managed_owner_for_git_root(&repo.root)?.unwrap_or(repo.root),
+        ));
     }
 
     if let Some(direct_ancestry) = forgra_managed_worktree_ancestry(target) {
@@ -151,6 +147,13 @@ pub(crate) fn discover_forgra_state_root(target: &Utf8Path) -> Result<Option<Utf
     }
 
     Ok(None)
+}
+
+pub(crate) fn managed_owner_for_git_root(root: &Utf8Path) -> Result<Option<Utf8PathBuf>> {
+    forgra_managed_worktree_ancestry(root)
+        .filter(|ancestry| same_existing_path(root, &ancestry.worktree_root))
+        .map(managed_owner_state_root)
+        .transpose()
 }
 
 fn managed_owner_state_root(ancestry: ForgraManagedWorktreeAncestry) -> Result<Utf8PathBuf> {

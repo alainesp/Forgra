@@ -193,6 +193,7 @@ impl TuiApp {
             Err(_) if git_warning.is_some() => current_dir.clone(),
             Err(error) => return Err(error).with_context(|| "resolving Forgra state root"),
         };
+        crate::runtime_config::check_launch_harness_settings(&state_dir)?;
         let git_status_dir = git_dir.as_deref().unwrap_or(base_dir.as_path());
         let ownership = TuiOwnerLock::acquire(&state_dir, &base_dir);
         let workspace_owner_warning = ownership.warning;

@@ -5,9 +5,11 @@ use anyhow::{Context, Result, bail};
 use camino::Utf8Path;
 use uuid::Uuid;
 
-use crate::artifacts::{ArtifactStore, TaskMetadata, TaskStatus};
+use crate::artifacts::{
+    TaskDependencyMetadata, TaskMetadata, TaskStatus, read_task_dependency_metadata,
+};
 use crate::queue::QueueItemStatus;
-use crate::task_delivery::{DeliveryChannel, TaskDeliveryState, classify_task_delivery};
+use crate::task_delivery::{DeliveryChannel, TaskDeliveryState, classify_dependency_delivery};
 
 pub(crate) const DEPENDENCY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -155,11 +157,8 @@ impl<'a> DependencyValidator<'a> {
             return Ok(());
         }
 
-        let store = ArtifactStore::find_from(self.base, current)
+        let metadata = read_task_dependency_metadata(self.base, current)
             .with_context(|| format!("validating dependency run '{current}'"))?;
-        let metadata = store
-            .read_metadata()
-            .with_context(|| format!("reading dependency run '{current}' metadata"))?;
         if metadata.target != self.target {
             bail!(
                 "dependency run '{}' targets '{}', not '{}'",
@@ -183,22 +182,27 @@ fn evaluate_one_dependency(
     owner: &TaskMetadata,
     dependency: Uuid,
 ) -> TaskDependencyState {
-    let Ok(store) = ArtifactStore::find_from(base, dependency) else {
+    let Ok(metadata) = read_task_dependency_metadata(base, dependency) else {
         return TaskDependencyState::Problem("is missing".to_owned());
-    };
-    let Ok(metadata) = store.read_metadata() else {
-        return TaskDependencyState::Problem("metadata cannot be read".to_owned());
     };
     if metadata.target != owner.target {
         return TaskDependencyState::Problem(format!("targets '{}'", metadata.target));
+    }
+    if let Some(error) = metadata.execution_blocker() {
+        return TaskDependencyState::Problem(format!("requires an {error}"));
     }
 
     if is_previous_sibling_dependency(owner, &metadata, dependency) {
         return previous_sibling_dependency_state(metadata.status);
     }
 
-    if let Some(state) = completed_dependency_state(base, dependency, metadata.status) {
-        return state;
+    if matches!(
+        metadata.status,
+        TaskStatus::Completed | TaskStatus::CompletedPendingDelivery
+    ) {
+        return dependency_state_from_delivery(classify_dependency_delivery(
+            base, dependency, &metadata,
+        ));
     }
 
     task_status_dependency_state(metadata.status, "is")
@@ -207,7 +211,7 @@ fn evaluate_one_dependency(
 
 fn is_previous_sibling_dependency(
     owner: &TaskMetadata,
-    dependency_metadata: &TaskMetadata,
+    dependency_metadata: &TaskDependencyMetadata,
     dependency: Uuid,
 ) -> bool {
     owner.parent_subtask.as_ref().is_some_and(|parent| {
@@ -226,18 +230,6 @@ fn previous_sibling_dependency_state(status: TaskStatus) -> TaskDependencyState 
         task_status_dependency_state(status, "sibling subtask is")
             .expect("non-completed sibling dependency status should classify")
     }
-}
-
-fn completed_dependency_state(
-    base: &Utf8Path,
-    dependency: Uuid,
-    status: TaskStatus,
-) -> Option<TaskDependencyState> {
-    matches!(
-        status,
-        TaskStatus::Completed | TaskStatus::CompletedPendingDelivery
-    )
-    .then(|| dependency_state_from_delivery(classify_task_delivery(base, dependency)))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -342,7 +334,7 @@ mod tests {
 
     use super::*;
     use crate::artifacts::{
-        TaskGitCommit, TaskKind, TaskMetadata, TaskParentSubtask, TaskPullRequest,
+        ArtifactStore, TaskGitCommit, TaskKind, TaskMetadata, TaskParentSubtask, TaskPullRequest,
     };
     use crate::queue::{
         QueueItem, QueueItemKind, QueueItemSource, QueuePhase, QueueStore,
@@ -448,6 +440,42 @@ mod tests {
             TaskDependencyState::Problem(_)
         ));
         assert!(evaluation.problem_message().is_some());
+    }
+
+    #[test]
+    fn completed_removed_harness_dependency_retains_delivery_state() {
+        let (_temp, root) = temp_utf8_dir();
+        let mut owner = TaskMetadata::new("owner", root.clone(), None, TaskKind::Workflow, 1);
+        let dependency = write_mutating_completed_run(&root, true);
+        let store = ArtifactStore::open(&root, dependency.id).unwrap();
+        owner.depends_on.push(dependency.id);
+        let mut saved = serde_json::to_value(dependency).unwrap();
+        saved["graph"]["steps"][0]["harness"] = json!("opencode");
+        crate::artifacts::write_json(store.metadata_path(), &saved).unwrap();
+        validate_task_dependencies(&root, &root, owner.id, &owner.depends_on).unwrap();
+        let pending = evaluate_task_dependencies(&root, &owner);
+        assert!(matches!(
+            pending.dependencies[0].state,
+            TaskDependencyState::Waiting(_)
+        ));
+        saved["git_commit"] = json!({"sha":"abc", "committed_at": OffsetDateTime::UNIX_EPOCH});
+        crate::artifacts::write_json(store.metadata_path(), &saved).unwrap();
+        let bytes = fs::read(store.metadata_path()).unwrap();
+        assert!(evaluate_task_dependencies(&root, &owner).is_satisfied());
+        assert!(
+            ArtifactStore::open(&root, store.task_id())
+                .unwrap_err()
+                .is::<crate::artifacts::UnsupportedHarness>()
+        );
+        assert_eq!(fs::read(store.metadata_path()).unwrap(), bytes);
+        saved["status"] = json!("running");
+        crate::artifacts::write_json(store.metadata_path(), &saved).unwrap();
+        assert!(
+            evaluate_task_dependencies(&root, &owner)
+                .problem_message()
+                .unwrap()
+                .contains("unsupported harness 'opencode'")
+        );
     }
 
     #[test]

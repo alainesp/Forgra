@@ -1,7 +1,6 @@
 use super::*;
 
 pub(super) const INTERACTIVE_SCROLLBACK_LIMIT: usize = PTY_SCROLLBACK_LIMIT;
-const INITIAL_INTERACTIVE_INPUT_DELAY: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -9,8 +8,6 @@ pub(super) enum InteractiveHarness {
     Codex,
     Claude,
     Antigravity,
-    #[serde(rename = "opencode")]
-    OpenCode,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -32,10 +29,6 @@ const INTERACTIVE_AGENT_INFOS: &[InteractiveHarnessInfo] = &[
         harness: InteractiveHarness::Antigravity,
         kind: HarnessKind::Antigravity,
     },
-    InteractiveHarnessInfo {
-        harness: InteractiveHarness::OpenCode,
-        kind: HarnessKind::OpenCode,
-    },
 ];
 
 impl InteractiveHarness {
@@ -49,7 +42,6 @@ impl InteractiveHarness {
             "codex" => Some(Self::Codex),
             "claude" => Some(Self::Claude),
             "antigravity" | "agy" => Some(Self::Antigravity),
-            "opencode" => Some(Self::OpenCode),
             _ => None,
         }
     }
@@ -342,6 +334,7 @@ impl TuiApp {
         options: InteractiveLaunchOptions,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
+        crate::runtime_config::check_launch_harness_settings(&self.state_dir)?;
         if harness.harness == InteractiveHarness::Antigravity {
             if options.prompt.trim().is_empty() && options.image_attachments.is_empty() {
                 self.open_existing_dashboard_or_create();
@@ -607,7 +600,6 @@ pub(super) fn spawn_interactive_tab(
     );
     let InteractiveCommandLaunch {
         args,
-        initial_input,
         transcript_header_command,
     } = interactive_command_launch(harness.harness, &options);
     let session_id = Uuid::new_v4();
@@ -627,9 +619,6 @@ pub(super) fn spawn_interactive_tab(
         input_writer_context: "opening interactive input writer",
         read_error_prefix: "interactive read failed",
         wait_error_prefix: "interactive wait failed",
-        initial_input,
-        initial_input_delay: Some(INITIAL_INTERACTIVE_INPUT_DELAY),
-        initial_input_error_prefix: Some("writing initial interactive input failed"),
         scrollback_limit: INTERACTIVE_SCROLLBACK_LIMIT,
         app_tx,
     })?;

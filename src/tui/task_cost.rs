@@ -2,7 +2,6 @@ mod anthropic;
 mod catalog;
 mod google;
 mod openai;
-mod opencode;
 pub(in crate::tui) use openai::PricingPeriod;
 
 use crate::artifacts::{
@@ -14,7 +13,6 @@ use crate::workflows::types::HarnessKind;
 enum Provider {
     OpenAi,
     Anthropic,
-    OpenCodeZen,
     Google,
     Antigravity,
     Unknown,
@@ -286,12 +284,8 @@ fn provider_from_harness(harness: HarnessKind) -> Option<Provider> {
     match harness.real_kind() {
         HarnessKind::Codex => Some(Provider::OpenAi),
         HarnessKind::Claude => Some(Provider::Anthropic),
-        HarnessKind::OpenCode => Some(Provider::OpenCodeZen),
         HarnessKind::Antigravity => Some(Provider::Antigravity),
-        HarnessKind::FakeCodex
-        | HarnessKind::FakeClaude
-        | HarnessKind::FakeAntigravity
-        | HarnessKind::FakeOpenCode => None,
+        HarnessKind::FakeCodex | HarnessKind::FakeClaude | HarnessKind::FakeAntigravity => None,
     }
 }
 
@@ -300,7 +294,6 @@ fn provider_from_id(provider: &str) -> Option<Provider> {
         "google" | "google-ai-studio" | "gemini" => Some(Provider::Google),
         "openai" | "codex" => Some(Provider::OpenAi),
         "anthropic" | "claude" => Some(Provider::Anthropic),
-        "opencode" | "open-code" | "opencode-zen" | "zen" => Some(Provider::OpenCodeZen),
         _ => None,
     }
 }
@@ -574,7 +567,6 @@ fn estimate_request_cost(
         let input = request_input.unwrap_or_default();
         match provider {
             Provider::Anthropic => anthropic::rates(&model, tier, input, period),
-            Provider::OpenCodeZen => opencode::rates(&model, tier, input, period),
             Provider::Google | Provider::Antigravity => {
                 if provider == Provider::Antigravity && !model.starts_with("gemini-") {
                     return None;
@@ -596,9 +588,7 @@ fn estimate_request_cost(
         result.unpriced_usage = usage;
         return result;
     };
-    let anthropic_retention = provider == Provider::Anthropic
-        || (provider == Provider::OpenCodeZen
-            && observed_model.is_some_and(|id| id.contains("claude")));
+    let anthropic_retention = provider == Provider::Anthropic;
     let (short, long, other_short, other_long) = if anthropic_retention {
         (
             request.cache_write_5m_tokens,
@@ -800,13 +790,6 @@ mod tests {
                 None,
             ),
             (
-                "claude-sonnet-4-5",
-                Provider::OpenCodeZen,
-                datetime!(2026-11-30 0:00 UTC),
-                Some(3.),
-                Some(3.),
-            ),
-            (
                 "gemini-4-carbon",
                 Provider::Google,
                 datetime!(2026-12-01 0:00 UTC),
@@ -911,16 +894,9 @@ mod tests {
         assert_cost(estimate(&r, Provider::OpenAi).amount(), 2.6);
         r.model = Some("claude-opus-4-1-20250805[1m]".into());
         assert_eq!(estimate(&r, Provider::OpenAi).amount(), None);
-        let mut r = request_usage("gpt-5.6-terra", "standard", 100_000, 0, Some(100_000), 0);
-        r.cache_write_30m_tokens = Some(40_000);
-        r.cache_write_12h_tokens = Some(60_000);
-        assert_cost(estimate(&r, Provider::OpenCodeZen).amount(), 0.4);
         for (model, provider, threshold, short, long) in [
             ("claude-haiku-5-5", Provider::Anthropic, 100_000, 0.1, 0.5),
             ("gemini-3.1-pro-preview", Provider::Google, 200_000, 2., 4.),
-            ("gpt-5.6-sol", Provider::OpenCodeZen, 272_000, 4., 8.),
-            ("gpt-5.6-terra", Provider::OpenCodeZen, 272_000, 2., 4.),
-            ("gpt-5.6-luna", Provider::OpenCodeZen, 272_000, 0.2, 0.4),
         ] {
             for (input, price) in [(threshold, short), (threshold + 1, long)] {
                 let r = request_usage(model, "standard", input, 0, Some(0), 0);
@@ -930,11 +906,6 @@ mod tests {
                 );
             }
         }
-        let free = request_usage("big-pickle", "standard", 27, 0, Some(0), 12);
-        assert_eq!(
-            estimate(&free, Provider::OpenCodeZen).text().as_deref(),
-            Some("$0.00")
-        );
         let mut r = request_usage("gemini-4-carbon", "standard", 10_000, 0, Some(0), 0);
         assert_eq!(
             estimate(&r, Provider::Antigravity).text().as_deref(),
@@ -942,7 +913,7 @@ mod tests {
         );
         r.provider = Some("google".into());
         assert_eq!(
-            estimate(&r, Provider::OpenCodeZen).text().as_deref(),
+            estimate(&r, Provider::Antigravity).text().as_deref(),
             Some("$0.02")
         );
         r.cache_write_input_tokens = Some(1);
@@ -952,7 +923,7 @@ mod tests {
     }
 
     #[test]
-    fn current_openai_and_opencode_models_use_verified_rates() {
+    fn current_openai_models_use_verified_rates() {
         const CASES: &[(&str, TokenRates)] = &[
             (
                 "gpt-6-astra",
@@ -1014,20 +985,6 @@ mod tests {
             assert_cost(
                 estimate_usage_cost_usd(uncached_input, Provider::OpenAi, dated_model.as_str()),
                 rates.input_per_million / 10.0,
-            );
-        }
-        assert_cost(
-            estimate_usage_cost_usd(uncached_input, Provider::OpenCodeZen, "gpt-6-astra"),
-            1.0,
-        );
-        for (model, expected) in [
-            ("gpt-5.6-sol", 0.40),
-            ("gpt-5.6-terra", 0.20),
-            ("gpt-5.6-luna", 0.02),
-        ] {
-            assert_cost(
-                estimate_usage_cost_usd(uncached_input, Provider::OpenCodeZen, model),
-                expected,
             );
         }
     }
@@ -1226,32 +1183,24 @@ mod tests {
     }
 
     #[test]
-    fn opencode_zen_gpt_5_2_and_gpt_5_use_distinct_current_rates() {
+    fn unsupported_billing_provider_keeps_tokens_unpriced() {
         let usage = StepUsageMetrics {
             tokens_read: 1_000_000,
             ..StepUsageMetrics::default()
         };
-        let gpt_52 = step(
-            Some(HarnessKind::OpenCode),
+        let step = step(
+            Some(HarnessKind::Codex),
             Some("opencode"),
             Some("gpt-5.2"),
             None,
             usage,
         );
-        let gpt_5 = step(
-            Some(HarnessKind::OpenCode),
-            Some("opencode"),
-            Some("gpt-5"),
-            None,
-            usage,
-        );
-
-        assert_cost(estimate_step_cost_usd(&gpt_52), 1.75);
-        assert_cost(estimate_step_cost_usd(&gpt_5), 1.07);
+        assert_eq!(step_token_usage(&step), Some(usage));
+        assert_eq!(estimate_step_cost_usd(&step), None);
     }
 
     #[test]
-    fn gpt_54_mini_has_the_same_standard_rate_at_both_providers() {
+    fn gpt_54_mini_standard_rate() {
         let usage = StepUsageMetrics {
             tokens_read: 1_000_000,
             ..StepUsageMetrics::default()
@@ -1261,14 +1210,10 @@ mod tests {
             estimate_usage_cost_usd(usage, Provider::OpenAi, "gpt-5.4-mini"),
             0.75,
         );
-        assert_cost(
-            estimate_usage_cost_usd(usage, Provider::OpenCodeZen, "gpt-5.4-mini"),
-            0.75,
-        );
     }
 
     #[test]
-    fn merged_anthropic_opencode_claude_row_prices_both_providers_identically() {
+    fn anthropic_sonnet_standard_rate() {
         let usage = StepUsageMetrics {
             tokens_read: 1_000_000,
             ..StepUsageMetrics::default()
@@ -1278,14 +1223,10 @@ mod tests {
             estimate_usage_cost_usd(usage, Provider::Anthropic, "claude-sonnet-4.6"),
             3.00,
         );
-        assert_cost(
-            estimate_usage_cost_usd(usage, Provider::OpenCodeZen, "claude-sonnet-4.6"),
-            3.00,
-        );
     }
 
     #[test]
-    fn provider_specific_pro_row_still_diverges_for_cached_input_pricing() {
+    fn unpriced_pro_cache_reads_yield_unknown_cost() {
         let usage = StepUsageMetrics {
             tokens_read: 1_000_000,
             tokens_cached: 100_000,
@@ -1295,10 +1236,6 @@ mod tests {
         assert_eq!(
             estimate_usage_cost_usd(usage, Provider::OpenAi, "gpt-5.5-pro"),
             None
-        );
-        assert_cost(
-            estimate_usage_cost_usd(usage, Provider::OpenCodeZen, "gpt-5.5-pro"),
-            30.00,
         );
     }
 
@@ -1620,13 +1557,14 @@ mod tests {
             tokens_read: 1_000_000,
             ..Default::default()
         };
-        for (harness, provider, price) in [
-            (HarnessKind::Codex, "openai", 1.25),
-            (HarnessKind::OpenCode, "opencode", 1.07),
-        ] {
-            let step = step(Some(harness), Some(provider), Some("gpt-5.1"), None, usage);
-            assert_cost(estimate_step_cost_usd(&step), price);
-        }
+        let step = step(
+            Some(HarnessKind::Codex),
+            Some("openai"),
+            Some("gpt-5.1"),
+            None,
+            usage,
+        );
+        assert_cost(estimate_step_cost_usd(&step), 1.25);
     }
 
     #[test]

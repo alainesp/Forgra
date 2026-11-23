@@ -5,9 +5,7 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 
 use super::{HarnessRequest, HarnessResponse};
-use crate::harness_adapters::routing::{
-    AntigravityAdapter, ClaudeAdapter, CodexAdapter, OpenCodeAdapter,
-};
+use crate::harness_adapters::routing::{AntigravityAdapter, ClaudeAdapter, CodexAdapter};
 use crate::workflows::types::HarnessKind;
 
 #[async_trait]
@@ -30,7 +28,6 @@ impl HarnessAdapterMap {
         map.insert(HarnessKind::Codex, Arc::new(CodexAdapter));
         map.insert(HarnessKind::Claude, Arc::new(ClaudeAdapter));
         map.insert(HarnessKind::Antigravity, Arc::new(AntigravityAdapter));
-        map.insert(HarnessKind::OpenCode, Arc::new(OpenCodeAdapter));
         map
     }
 
@@ -171,15 +168,13 @@ mod tests {
     async fn original_request_harness_is_preserved_inside_adapter() {
         let mut map = HarnessAdapterMap::new();
         let (calls, adapter) = recording_adapter("real");
-        map.insert(HarnessKind::OpenCode, adapter);
+        map.insert(HarnessKind::Claude, adapter);
 
-        map.execute(request(HarnessKind::FakeOpenCode))
-            .await
-            .unwrap();
+        map.execute(request(HarnessKind::FakeClaude)).await.unwrap();
 
         assert_eq!(
             *calls.lock().expect("recording adapter calls lock"),
-            vec![HarnessKind::FakeOpenCode]
+            vec![HarnessKind::FakeClaude]
         );
     }
 }

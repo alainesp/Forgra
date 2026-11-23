@@ -1,7 +1,7 @@
 use super::*;
 
 const USAGE_LIMIT_ESTIMATE_CACHE_FILE: &str = "usage-limit-estimates.json";
-const USAGE_LIMIT_ESTIMATE_CACHE_VERSION: u32 = 3;
+const USAGE_LIMIT_ESTIMATE_CACHE_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct UsageLimitEstimateSnapshot {
@@ -257,6 +257,11 @@ mod tests {
         );
         assert_eq!(snapshot.valid_estimates(&[], &[], before).len(), 1);
         assert!(snapshot.valid_estimates(&[], &[], boundary).is_empty());
+        let legacy = UsageLimitEstimateSnapshot {
+            version: 3,
+            ..snapshot
+        };
+        assert!(legacy.valid_estimates(&[], &[], before).is_empty());
     }
 
     #[test]

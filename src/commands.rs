@@ -41,11 +41,10 @@ mod tests {
     #[test]
     fn resolves_windows_cmd_shim_when_extensionless_shim_exists() {
         let temp = tempdir().unwrap();
-        fs::write(temp.path().join("opencode"), "#!/bin/sh\necho opencode\n").unwrap();
-        let shim = write_cmd_shim(temp.path(), "opencode");
+        fs::write(temp.path().join("claude"), "#!/bin/sh\necho claude\n").unwrap();
+        let shim = write_cmd_shim(temp.path(), "claude");
 
-        let resolved =
-            resolve_command_in("opencode", temp.path().as_os_str(), temp.path()).unwrap();
+        let resolved = resolve_command_in("claude", temp.path().as_os_str(), temp.path()).unwrap();
 
         assert_eq!(resolved, shim);
     }

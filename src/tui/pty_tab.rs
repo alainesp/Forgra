@@ -9,7 +9,43 @@ const DEFAULT_PTY_SIZE: PtySize = PtySize {
 };
 
 pub(super) type PtyWriter = Arc<Mutex<Box<dyn Write + Send>>>;
-pub(super) type PtyKiller = Box<dyn ChildKiller + Send + Sync>;
+#[cfg(not(windows))]
+pub(super) type PtyKiller = Box<dyn portable_pty::ChildKiller + Send + Sync>;
+
+#[cfg(windows)]
+pub(super) struct PtyKiller(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+impl PtyKiller {
+    fn for_child(child: &dyn portable_pty::Child) -> Result<Self> {
+        use std::os::windows::io::BorrowedHandle;
+
+        let handle = child
+            .as_raw_handle()
+            .context("missing PTY child process handle")?;
+        // The child owns the handle while we duplicate it for the UI thread.
+        let owned = unsafe { BorrowedHandle::borrow_raw(handle) }.try_clone_to_owned()?;
+        Ok(Self(owned))
+    }
+
+    fn kill(&mut self) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+
+        // portable-pty 0.9's cloned Windows killer inverts the BOOL result.
+        let handle = self.0.as_raw_handle();
+        if unsafe { TerminateProcess(handle, 1) } != 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 {
+            return Ok(());
+        }
+        Err(error)
+    }
+}
+
 pub(super) type PtyMaster = Box<dyn MasterPty + Send>;
 const PTY_KILLED_STATUS: &str = "killed";
 
@@ -118,9 +154,6 @@ pub(super) struct PtySpawnConfig {
     pub(super) input_writer_context: &'static str,
     pub(super) read_error_prefix: &'static str,
     pub(super) wait_error_prefix: &'static str,
-    pub(super) initial_input: Option<String>,
-    pub(super) initial_input_delay: Option<Duration>,
-    pub(super) initial_input_error_prefix: Option<&'static str>,
     pub(super) scrollback_limit: usize,
     pub(super) app_tx: mpsc::UnboundedSender<TuiMessage>,
 }
@@ -176,7 +209,17 @@ pub(super) fn spawn_pty_tab(config: PtySpawnConfig) -> Result<SpawnedPtyTab> {
             return Err(error).with_context(|| config.spawn_context);
         }
     };
+    #[cfg(not(windows))]
     let mut killer = child.clone_killer();
+    #[cfg(windows)]
+    let mut killer = match PtyKiller::for_child(child.as_ref()) {
+        Ok(killer) => killer,
+        Err(error) => {
+            let _ = child.kill();
+            remove_empty_file(&transcript_path);
+            return Err(error).context("duplicating PTY child process handle");
+        }
+    };
     let mut reader = match pair.master.try_clone_reader() {
         Ok(reader) => reader,
         Err(error) => {
@@ -208,14 +251,10 @@ pub(super) fn spawn_pty_tab(config: PtySpawnConfig) -> Result<SpawnedPtyTab> {
         output_tx.clone(),
     );
     let reader_output_buffer = output_buffer.clone();
-    let initial_input_writer = writer.clone();
     let transcript_writer = Arc::new(Mutex::new(BatchedTranscriptWriter::new(transcript_file)));
     let reader_transcript_writer = transcript_writer.clone();
     let target = config.target;
     let read_error_prefix = config.read_error_prefix;
-    let initial_input_delay = config.initial_input_delay;
-    let initial_input_error_prefix = config.initial_input_error_prefix;
-    let mut pending_initial_input = config.initial_input;
     thread::spawn(move || {
         let mut buffer = [0_u8; 8192];
         loop {
@@ -227,26 +266,6 @@ pub(super) fn spawn_pty_tab(config: PtySpawnConfig) -> Result<SpawnedPtyTab> {
                         let _ = transcript_file.write_all(bytes);
                     }
                     push_shared_output(&reader_output_buffer, bytes);
-                    if let Some(initial_input) = pending_initial_input.take() {
-                        if let Some(delay) = initial_input_delay {
-                            thread::sleep(delay);
-                        }
-                        if let Err(error) =
-                            write_pty_bytes(Some(&initial_input_writer), initial_input.as_bytes())
-                        {
-                            let prefix = initial_input_error_prefix
-                                .unwrap_or("writing initial pty input failed");
-                            if let Ok(mut transcript_file) = reader_transcript_writer.lock() {
-                                let _ = transcript_file.flush();
-                            }
-                            let _ =
-                                output_tx
-                                    .send(target.reader_finished_message(Err(format!(
-                                        "{prefix}: {error}"
-                                    ))));
-                            return;
-                        }
-                    }
                 }
                 Err(error) => {
                     if let Ok(mut transcript_file) = reader_transcript_writer.lock() {

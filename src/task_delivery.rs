@@ -3,7 +3,10 @@ use std::fs;
 use camino::Utf8Path;
 use uuid::Uuid;
 
-use crate::artifacts::{ArtifactStore, TaskMetadata, TaskStatus};
+use crate::artifacts::{
+    ArtifactStore, TaskDependencyMetadata, TaskGitCommit, TaskMetadata, TaskPullRequest,
+    TaskStatus, task_final_patch_path, task_root,
+};
 use crate::queue::{QueueItem, QueueItemKind, QueueItemStatus, QueueStore};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,15 +26,18 @@ impl DeliveryChannel {
     }
 
     pub(crate) fn from_metadata(metadata: &TaskMetadata) -> Option<Self> {
-        if metadata.pull_request.is_some() {
+        Self::from_records(metadata.pull_request.as_ref(), metadata.git_commit.as_ref())
+    }
+
+    fn from_records(
+        pull_request: Option<&TaskPullRequest>,
+        git_commit: Option<&TaskGitCommit>,
+    ) -> Option<Self> {
+        if pull_request.is_some() {
             Some(Self::PullRequest)
-        } else if metadata
-            .git_commit
-            .as_ref()
-            .is_some_and(|commit| commit.branch.is_some())
-        {
+        } else if git_commit.is_some_and(|commit| commit.branch.is_some()) {
             Some(Self::TaskBranch)
-        } else if metadata.git_commit.is_some() {
+        } else if git_commit.is_some() {
             Some(Self::DirectCommit)
         } else {
             None
@@ -57,24 +63,32 @@ pub(crate) enum TaskDeliveryState {
     Problem(String),
 }
 
+#[cfg(test)]
 pub(crate) fn classify_task_delivery(base: &Utf8Path, task_id: Uuid) -> TaskDeliveryState {
+    match crate::artifacts::read_task_dependency_metadata(base, task_id) {
+        Ok(metadata) => classify_dependency_delivery(base, task_id, &metadata),
+        Err(_) => TaskDeliveryState::Problem("task is missing".to_owned()),
+    }
+}
+
+pub(crate) fn classify_dependency_delivery(
+    base: &Utf8Path,
+    task_id: Uuid,
+    metadata: &TaskDependencyMetadata,
+) -> TaskDeliveryState {
     let queue_items = match QueueStore::new(base.to_path_buf()).list_items() {
         Ok(items) => items,
         Err(error) => {
             return TaskDeliveryState::Problem(format!("queue cannot be read: {error:#}"));
         }
     };
-    let store = match ArtifactStore::find_from(base, task_id) {
-        Ok(store) => store,
-        Err(_) => return TaskDeliveryState::Problem("task is missing".to_owned()),
-    };
-    let metadata = match store.read_metadata() {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            return TaskDeliveryState::Problem(format!("metadata cannot be read: {error:#}"));
-        }
-    };
-    classify_task_delivery_for_metadata(&store, &metadata, &queue_items)
+    classify_delivery(
+        task_id,
+        metadata.status,
+        DeliveryChannel::from_records(metadata.pull_request.as_ref(), metadata.git_commit.as_ref()),
+        final_patch_path_is_real(task_final_patch_path(&task_root(base, task_id))),
+        &queue_items,
+    )
 }
 
 pub(crate) fn classify_task_delivery_for_metadata(
@@ -90,18 +104,33 @@ pub(crate) fn classify_task_delivery_for_parts(
     has_final_patch: bool,
     queue_items: &[QueueItem],
 ) -> TaskDeliveryState {
-    if let Some(channel) = DeliveryChannel::from_metadata(metadata) {
+    classify_delivery(
+        metadata.id,
+        metadata.status,
+        DeliveryChannel::from_metadata(metadata),
+        has_final_patch,
+        queue_items,
+    )
+}
+
+fn classify_delivery(
+    id: Uuid,
+    status: TaskStatus,
+    channel: Option<DeliveryChannel>,
+    has_final_patch: bool,
+    queue_items: &[QueueItem],
+) -> TaskDeliveryState {
+    if let Some(channel) = channel {
         return TaskDeliveryState::Delivered { channel };
     }
 
-    if let Some(queue_state) = classify_delivery_queue_items(metadata.id, queue_items) {
+    if let Some(queue_state) = classify_delivery_queue_items(id, queue_items) {
         return queue_state;
     }
 
-    if !task_delivery_status_ready(metadata.status) {
+    if !task_delivery_status_ready(status) {
         return TaskDeliveryState::Problem(format!(
-            "task is not ready for delivery (status {:?})",
-            metadata.status
+            "task is not ready for delivery (status {status:?})"
         ));
     }
 

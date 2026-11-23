@@ -133,6 +133,10 @@ pub(super) fn main_tab_from_state(
                         selected_output_for_workspace_key(&entries, key).unwrap_or(selected_output);
                 }
                 selected_output = selected_output.min(entries.len().saturating_sub(1));
+            } else if ArtifactStore::open(context.state_dir, *task_id)
+                .is_err_and(|error| error.is::<crate::artifacts::UnsupportedHarness>())
+            {
+                return None;
             }
             MainTabKind::Task(TaskTab {
                 task_id: *task_id,

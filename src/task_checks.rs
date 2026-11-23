@@ -368,9 +368,18 @@ pub(crate) fn migrate_all_unfinished_checks_from_queue_config(
         bail!("refusing task checks migration while the TUI workspace lock is held");
     }
 
-    let stores = scan_task_stores(base)?;
-    let mut loaded = Vec::with_capacity(stores.len());
-    for store in stores {
+    let ids = scan_task_ids(base)?;
+    let scanned = ids.len();
+    let mut skipped = 0;
+    let mut loaded = Vec::with_capacity(scanned);
+    for id in ids {
+        let store = match ArtifactStore::open(base, id) {
+            Err(error) if error.is::<crate::artifacts::UnsupportedHarness>() => {
+                skipped += 1;
+                continue;
+            }
+            result => result?,
+        };
         let metadata = store.read_metadata()?;
         loaded.push((store, metadata));
     }
@@ -397,8 +406,6 @@ pub(crate) fn migrate_all_unfinished_checks_from_queue_config(
     }
 
     let commands = load_validated_forgra_config(base)?.queue.checks;
-    let scanned = loaded.len();
-    let mut skipped = 0;
     let mut planned = Vec::new();
     for (store, metadata) in loaded {
         match plan_task_migration(store, metadata, &commands)? {
@@ -424,7 +431,7 @@ pub(crate) fn migrate_all_unfinished_checks_from_queue_config(
     Ok(report)
 }
 
-fn scan_task_stores(base: &Utf8Path) -> Result<Vec<ArtifactStore>> {
+fn scan_task_ids(base: &Utf8Path) -> Result<Vec<Uuid>> {
     let root = tasks_root(base);
     if !root.exists() {
         return Ok(Vec::new());
@@ -448,9 +455,7 @@ fn scan_task_stores(base: &Utf8Path) -> Result<Vec<ArtifactStore>> {
         }
     }
     ids.sort_unstable();
-    ids.into_iter()
-        .map(|id| ArtifactStore::open(base, id))
-        .collect()
+    Ok(ids)
 }
 
 fn plan_task_migration(
@@ -752,6 +757,29 @@ mod tests {
         .unwrap();
         assert_eq!((rerun.updated, rerun.reset, rerun.requeued), (0, 0, 0));
         assert_eq!(rerun.skipped, 1);
+    }
+
+    #[test]
+    fn migration_skips_removed_harness_and_updates_supported_unfinished_task() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        seed_config(&root, &[vec!["cargo", "test"]]);
+        let legacy = seed_task(&root, TaskStatus::Completed, &["old"]);
+        let mut saved = serde_json::to_value(legacy.read_metadata().unwrap()).unwrap();
+        saved["steps"][0]["harness"] = serde_json::json!("opencode");
+        let bytes = serde_json::to_vec(&saved).unwrap();
+        fs::write(legacy.metadata_path(), &bytes).unwrap();
+        let supported = seed_task(&root, TaskStatus::Stopped, &["old"]);
+        let report = migrate_all_unfinished_checks_from_queue_config(
+            &root,
+            TaskChecksMigrationOptions { apply: true },
+        )
+        .unwrap();
+        assert_eq!((report.scanned, report.skipped, report.updated), (2, 1, 1));
+        assert_eq!(
+            supported.read_metadata().unwrap().status,
+            TaskStatus::Queued
+        );
+        assert_eq!(fs::read(legacy.metadata_path()).unwrap(), bytes);
     }
 
     #[test]

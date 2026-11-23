@@ -39,7 +39,7 @@ pub(super) fn task_attachments_dir(task_dir: &Utf8Path) -> Utf8PathBuf {
     task_dir.join(ATTACHMENTS_DIR)
 }
 
-pub(super) fn task_final_patch_path(task_dir: &Utf8Path) -> Utf8PathBuf {
+pub(crate) fn task_final_patch_path(task_dir: &Utf8Path) -> Utf8PathBuf {
     task_dir.join(FINAL_PATCH_FILE)
 }
 

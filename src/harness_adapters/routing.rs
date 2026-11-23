@@ -23,11 +23,6 @@ impl HarnessAdapter for ClaudeAdapter {
             ResolvedHarnessBackend::Acp => bail!("ACP is reserved for Antigravity"),
             ResolvedHarnessBackend::NativeCli => run_claude_native(request).await,
             ResolvedHarnessBackend::HeadlessPty => run_headless_pty(request).await,
-            ResolvedHarnessBackend::Prompt => bail!(
-                "{} does not support prompt routing for {}",
-                HarnessKind::Claude.display_name(),
-                role_label(request.harness_role)
-            ),
         }
     }
 }
@@ -42,27 +37,11 @@ impl HarnessAdapter for AntigravityAdapter {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct OpenCodeAdapter;
-
-#[async_trait]
-impl HarnessAdapter for OpenCodeAdapter {
-    async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
-        match resolve_harness_backend(HarnessKind::OpenCode, request.harness_role)? {
-            ResolvedHarnessBackend::Acp => bail!("ACP is reserved for Antigravity"),
-            ResolvedHarnessBackend::NativeCli => run_opencode_native(request).await,
-            ResolvedHarnessBackend::HeadlessPty => run_headless_pty(request).await,
-            ResolvedHarnessBackend::Prompt => run_opencode_prompt(request).await,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ResolvedHarnessBackend {
     Acp,
     NativeCli,
     HeadlessPty,
-    Prompt,
 }
 
 struct HarnessBackendRoute {
@@ -151,31 +130,6 @@ const HARNESS_BACKEND_ROUTES: &[HarnessBackendRoute] = &[
         harness: HarnessKind::Antigravity,
         role: Some(HarnessRole::WorkflowReview),
         backend: ResolvedHarnessBackend::Acp,
-    },
-    HarnessBackendRoute {
-        harness: HarnessKind::OpenCode,
-        role: None,
-        backend: ResolvedHarnessBackend::Prompt,
-    },
-    HarnessBackendRoute {
-        harness: HarnessKind::OpenCode,
-        role: Some(HarnessRole::Git),
-        backend: ResolvedHarnessBackend::Prompt,
-    },
-    HarnessBackendRoute {
-        harness: HarnessKind::OpenCode,
-        role: Some(HarnessRole::WorkflowAsk),
-        backend: ResolvedHarnessBackend::Prompt,
-    },
-    HarnessBackendRoute {
-        harness: HarnessKind::OpenCode,
-        role: Some(HarnessRole::WorkflowPlan),
-        backend: ResolvedHarnessBackend::NativeCli,
-    },
-    HarnessBackendRoute {
-        harness: HarnessKind::OpenCode,
-        role: Some(HarnessRole::WorkflowReview),
-        backend: ResolvedHarnessBackend::NativeCli,
     },
 ];
 

@@ -116,6 +116,117 @@ fn help_and_version_do_not_create_forgra_storage() {
 }
 
 #[test]
+fn removed_harness_settings_block_cli_launch_until_manually_corrected() {
+    let workspace = CliWorkspace::with_git();
+    let shims = tempdir().unwrap();
+    for name in ["codex", "claude", "agy"] {
+        let dest = shims
+            .path()
+            .join(format!("{name}{}", env::consts::EXE_SUFFIX));
+        std::fs::copy(env!("CARGO_BIN_EXE_tui_status_probe"), dest).unwrap();
+    }
+    let records = shims.path().join("invocations.jsonl");
+    let launch = || {
+        let mut cmd = workspace.command();
+        cmd.env("PATH", prepend_path(shims.path()))
+            .env("FORGRA_FAKE_AGENT_RECORDS", &records)
+            .args(["ask", "What files are present?"]);
+        cmd
+    };
+    let dir = workspace.root().join(".forgra");
+    std::fs::create_dir_all(&dir).unwrap();
+    let managed = dir.join("worktrees/pool/test");
+    run_git_status_at(
+        workspace.root(),
+        ["worktree", "add", "--detach", managed.as_str()],
+    )
+    .unwrap();
+    for (file, setting, stale) in [
+        (
+            "config.json",
+            "harnesses.enabled[0]",
+            r#"{"harnesses":{"enabled":["opencode"]}}"#,
+        ),
+        (
+            "config.json",
+            "harness_profiles.quick.harness",
+            r#"{"harness_profiles":{"quick":{"harness":"opencode"}}}"#,
+        ),
+        (
+            "tui.json",
+            "composer.interactive_harness",
+            r#"{"composer":{"interactive_harness":"opencode"}}"#,
+        ),
+        (
+            "tui.json",
+            "composer.targets.opencode",
+            r#"{"composer":{"targets":{"opencode":{}}}}"#,
+        ),
+        (
+            "tui.json",
+            "workflow_overrides.ask.ask.harness",
+            r#"{"workflow_overrides":{"ask":{"ask":{"harness":"opencode"}}}}"#,
+        ),
+    ] {
+        let path = dir.join(file);
+        std::fs::write(&path, stale).unwrap();
+        launch().assert().failure().stderr(
+            predicate::str::contains(file)
+                .and(predicate::str::contains(setting))
+                .and(predicate::str::contains("manually")),
+        );
+        launch()
+            .current_dir(&managed)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(file).and(predicate::str::contains(setting)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stale);
+        assert!(!records.exists());
+        std::fs::write(path, "{}").unwrap();
+    }
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{"roles":{"ask":"quick"},"harness_profiles":{"quick":{"harness":"claude"}}}"#,
+    )
+    .unwrap();
+    // An unreadable optional TUI document keeps its existing CLI fallback.
+    let tui_path = dir.join("tui.json");
+    std::fs::write(&tui_path, [0xff]).unwrap();
+    launch().assert().success();
+    assert_eq!(std::fs::read(tui_path).unwrap(), [0xff]);
+    assert!(std::fs::read_to_string(records).unwrap().contains("claude"));
+}
+
+#[test]
+fn removed_harness_saved_runs_reject_resume_and_retry_in_place() {
+    let workspace = CliWorkspace::with_git();
+    let task = workspace.create_task("ask");
+    let store = ArtifactStore::open(workspace.root(), task.id).unwrap();
+    let path = store.metadata_path();
+    for harness in ["opencode", "fake_opencode"] {
+        let mut stale = serde_json::to_value(&task).unwrap();
+        stale["steps"] = serde_json::json!([{"id":"ask","harness":harness,"mode":"read_only","status":"failed","attempts":1}]);
+        let bytes = serde_json::to_vec_pretty(&stale).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let id = task.id.to_string();
+        for args in [
+            vec!["task", "resume", &id],
+            vec!["task", "retry-step", &id, "ask"],
+        ] {
+            workspace
+                .command()
+                .args(args)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains(format!(
+                    "unsupported harness '{harness}'"
+                )));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
 fn existing_workflow_list_subcommand_still_works() {
     forgra()
         .args(["workflow", "list", "--json"])

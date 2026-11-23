@@ -300,6 +300,10 @@ pub fn read_tui_launch_manifest(task_dir: &Utf8Path) -> Result<TuiLaunchManifest
     let mut value: serde_json::Value =
         serde_json::from_str(&text).with_context(|| format!("parsing {path}"))?;
     normalize_historical_launch_manifest(&mut value);
+    let mut harnesses = crate::artifacts::SavedHarnessValidation::default();
+    if let Some(options) = value.get_mut("options") {
+        harnesses.inspect_options(options);
+    }
     let manifest: TuiLaunchManifest =
         serde_json::from_value(value).with_context(|| format!("parsing {path}"))?;
     if manifest.version != TUI_LAUNCH_MANIFEST_VERSION {
@@ -308,7 +312,19 @@ pub fn read_tui_launch_manifest(task_dir: &Utf8Path) -> Result<TuiLaunchManifest
             manifest.version
         );
     }
+    harnesses.require_supported()?;
     Ok(manifest)
+}
+
+/// Leave unrelated manifest errors to the existing launch/recovery path. A
+/// manifest error must never cause its sibling task.json to be quarantined.
+pub(crate) fn unsupported_manifest_harness(
+    task_dir: &Utf8Path,
+) -> Option<crate::artifacts::UnsupportedHarness> {
+    if tui_launch_manifest_path(task_dir).is_file() {
+        return read_tui_launch_manifest(task_dir).err()?.downcast().ok();
+    }
+    None
 }
 
 fn normalize_historical_launch_manifest(value: &mut serde_json::Value) {

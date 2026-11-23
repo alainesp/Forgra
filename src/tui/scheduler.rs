@@ -254,7 +254,13 @@ impl TuiApp {
             if self.active_task_key_for_task_id(task.metadata.id).is_some() {
                 continue;
             }
-            let mut manifest = read_tui_launch_manifest(&task.task_dir)?;
+            let mut manifest = match read_tui_launch_manifest(&task.task_dir) {
+                Err(error) if error.is::<crate::artifacts::UnsupportedHarness>() => continue,
+                result => result?,
+            };
+            if self.block_on_unsupported_serial_predecessor(&task, &manifest)? {
+                continue;
+            }
             let serial_predecessors =
                 self.serial_predecessors_for_hydrated_run(&task.metadata, &manifest)?;
             if manifest.serial_predecessors() != serial_predecessors.as_slice() {
@@ -629,6 +635,42 @@ impl TuiApp {
         let mut metadata = run.metadata;
         metadata.depends_on = run.serial_predecessors;
         Ok(evaluate_task_dependencies(&run.base, &metadata).is_satisfied())
+    }
+
+    fn block_on_unsupported_serial_predecessor(
+        &self,
+        task: &RecentTask,
+        manifest: &TuiLaunchManifest,
+    ) -> Result<bool> {
+        if !task.metadata.serial || manifest.serial_predecessors().is_empty() {
+            return Ok(false);
+        }
+        let base = task_base_from_task_dir(&task.task_dir, task.metadata.id)?;
+        for &id in manifest.serial_predecessors() {
+            if self.recent_task(id).is_some() {
+                continue;
+            }
+            let Ok(prior) = crate::artifacts::read_task_dependency_metadata(&base, id) else {
+                continue;
+            };
+            let Some(error) = prior.execution_blocker() else {
+                continue;
+            };
+            let store = ArtifactStore::open(&base, task.metadata.id)?;
+            if let Some(_lock) = store.try_acquire_execution_lock()? {
+                let mut metadata = store.read_metadata()?;
+                if matches!(
+                    metadata.status,
+                    TaskStatus::Queued | TaskStatus::WaitingForDependencies
+                ) {
+                    metadata.dependency_blocker =
+                        Some(format!("serial predecessor {id} requires an {error}"));
+                    store.set_task_status(&mut metadata, TaskStatus::Blocked)?;
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn serial_predecessors_for_hydrated_run(

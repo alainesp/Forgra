@@ -25,22 +25,20 @@ mod rework;
 mod store;
 mod transcript;
 
-pub use self::json::{insert_patch_output_fields, read_json, validate_json, write_json};
 pub(crate) use self::json::{
-    quarantine_corrupt_json, read_execution_task_metadata_or_quarantine, read_json_or_quarantine,
-    write_json_noclobber,
+    SavedHarnessValidation, UnsupportedHarness, quarantine_corrupt_json,
+    read_execution_task_metadata_or_quarantine, read_json_or_quarantine,
+    read_task_dependency_metadata, write_json_noclobber,
 };
+pub use self::json::{insert_patch_output_fields, read_json, validate_json, write_json};
 pub use self::metadata::*;
-pub(crate) use self::paths::task_execution_file_path;
 pub use self::paths::{
     FINAL_PATCH_SELECTOR, FORGRA_DIR, current_utf8_dir, forgra_root, normalize_existing_dir,
     task_metadata_path, task_root, tasks_root, utf8_path_buf, worktree_pool_root, worktree_root,
     worktrees_root,
 };
-use self::paths::{
-    relative_to_task, task_attachments_dir, task_execution_path, task_final_patch_path,
-    task_history_dir,
-};
+use self::paths::{relative_to_task, task_attachments_dir, task_execution_path, task_history_dir};
+pub(crate) use self::paths::{task_execution_file_path, task_final_patch_path};
 use self::persistence::ensure_parent_dir;
 #[cfg(test)]
 pub(crate) use self::persistence::set_before_persist_fault_hook;

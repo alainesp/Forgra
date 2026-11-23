@@ -189,11 +189,11 @@ fn headless_pty_streams_raw_transcript_chunks_without_touching_stdout_log() {
 async fn real_adapter_timeout_returns_timeout_error() {
     let shim = HarnessCliShim::new(ShimMode::SleepForTimeout);
     let cwd = workdir(&shim);
-    let open_code = OpenCodeAdapter;
+    let claude = ClaudeAdapter;
 
     let error = execute_adapter_with_role(
-        &open_code,
-        HarnessKind::OpenCode,
+        &claude,
+        HarnessKind::Claude,
         Some(HarnessRole::Git),
         &cwd,
         HarnessOptions::default(),
@@ -214,13 +214,13 @@ async fn native_timeout_kills_descendant_holding_stdout() {
     let cwd = workdir(&shim);
     let marker = cwd.join("held-stdout-marker.txt");
     shim.set_held_stdout_marker(marker.as_std_path());
-    let open_code = OpenCodeAdapter;
+    let claude = ClaudeAdapter;
 
     let error = tokio::time::timeout(
         Duration::from_secs(5),
         execute_adapter_with_role(
-            &open_code,
-            HarnessKind::OpenCode,
+            &claude,
+            HarnessKind::Claude,
             Some(HarnessRole::Git),
             &cwd,
             HarnessOptions::default(),
@@ -245,12 +245,12 @@ async fn native_cancellation_kills_descendant_holding_stdout() {
     let cwd = workdir(&shim);
     let marker = cwd.join("held-stdout-cancel-marker.txt");
     shim.set_held_stdout_marker(marker.as_std_path());
-    let open_code = OpenCodeAdapter;
+    let claude = ClaudeAdapter;
     let cancellation_token = CancellationToken::new();
     let request = HarnessRequest {
-        harness: HarnessKind::OpenCode,
+        harness: HarnessKind::Claude,
         harness_role: Some(HarnessRole::Git),
-        step_id: "opencode".into(),
+        step_id: "claude".into(),
         skill: None,
         skill_source: None,
         prompt: TEST_PROMPT.into(),
@@ -267,7 +267,7 @@ async fn native_cancellation_kills_descendant_holding_stdout() {
             ..HarnessExecution::default()
         },
     };
-    let response = open_code.execute(request);
+    let response = claude.execute(request);
     tokio::pin!(response);
 
     tokio::select! {
@@ -321,19 +321,19 @@ async fn real_adapter_zero_timeout_allows_process_completion() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn prompt_backend_idle_recovery_restarts_with_continuation_prompt() {
+async fn claude_idle_recovery_restarts_with_continuation_prompt() {
     let shim = HarnessCliShim::new(ShimMode::NativeIdleThenSuccess);
     let cwd = workdir(&shim);
-    let open_code = OpenCodeAdapter;
+    let claude = ClaudeAdapter;
     let mut execution = short_idle_execution();
     execution.idle_recovery_policy.idle_timeout = Duration::from_secs(1);
     let idle_notes = execution.idle_recovery_notes.clone();
 
-    let response = open_code
+    let response = claude
         .execute(HarnessRequest {
-            harness: HarnessKind::OpenCode,
+            harness: HarnessKind::Claude,
             harness_role: Some(HarnessRole::Git),
-            step_id: "opencode".into(),
+            step_id: "claude".into(),
             skill: None,
             skill_source: None,
             prompt: TEST_PROMPT.into(),

@@ -871,10 +871,7 @@ fn run_is_successful_workflow_history(metadata: &TaskMetadata) -> bool {
 }
 
 pub(super) fn harness_limit_display_name(harness: HarnessKind) -> &'static str {
-    match harness.real_kind() {
-        HarnessKind::OpenCode => "opencode",
-        _ => harness.real_kind().display_name(),
-    }
+    harness.real_kind().display_name()
 }
 
 #[cfg(test)]

@@ -918,15 +918,16 @@ fn run_smoke_tui_scenario(ctx: &ProbeContext, state: &mut Report) -> Result<()> 
         &["abcdefghijklmnopqrstuvwxyz"],
         true,
     )?;
-    send_slow_and_capture(
+    send_slowly(&session, b"\x10doctor\r")?;
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
         &session,
         "command palette Doctor",
-        b"\x10doctor\r",
         &["Doctor", "Tools"],
         true,
+        ctx.timeout.min(Duration::from_secs(60)),
     )?;
     send_and_capture(
         ctx,
@@ -955,7 +956,7 @@ fn run_smoke_tui_scenario(ctx: &ProbeContext, state: &mut Report) -> Result<()> 
         ],
         true,
     )?;
-    send_and_capture(
+    send_slow_and_capture(
         ctx,
         state,
         &mut scenario,
@@ -1090,7 +1091,7 @@ fn run_restored_task_tab_startup_scenario(ctx: &ProbeContext, state: &mut Report
         return Ok(());
     };
 
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
@@ -1102,7 +1103,7 @@ fn run_restored_task_tab_startup_scenario(ctx: &ProbeContext, state: &mut Report
             "transcript.md",
         ],
         true,
-        Duration::from_millis(1200),
+        ctx.timeout.min(Duration::from_secs(30)),
     )?;
     send_slow_and_capture(
         ctx,
@@ -1186,7 +1187,7 @@ fn run_automatic_workflow_scenario(ctx: &ProbeContext, state: &mut Report) -> Re
         scenario.push_result(
             "mixed harness participation",
             true,
-            assert_fake_harness_records(&records, &["codex", "claude", "opencode"]),
+            assert_fake_harness_records(&records, &["codex", "claude"]),
         );
     }
     capture_step(
@@ -1686,9 +1687,9 @@ fn run_codex_plan_question_workflow_scenario(ctx: &ProbeContext, state: &mut Rep
         );
         let records = fake_records_since(ctx, records_start);
         scenario.push_result(
-            "question workflow used all fake harnesses",
+            "question workflow used its configured harnesses",
             true,
-            assert_fake_harness_records(&records, &["codex", "claude", "opencode"]),
+            assert_fake_harness_records(&records, &["codex", "claude"]),
         );
     }
     capture_step(
@@ -2441,15 +2442,15 @@ fn run_mouse_best_effort_scenario(ctx: &ProbeContext, state: &mut Report) -> Res
         state.scenarios.push(scenario.finish());
         return Ok(());
     };
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
         &session,
         "startup",
-        &["Dashboard"],
+        &["Dashboard", "Explorer", "README.md"],
         false,
-        Duration::from_millis(900),
+        ctx.timeout.min(Duration::from_secs(30)),
     )?;
     send_and_capture(
         ctx,
@@ -2780,7 +2781,6 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
     for (slash, harness, label) in [
         ("/claude", "claude", "Claude"),
         ("/agy", "agy", "Antigravity"),
-        ("/opencode", "opencode", "OpenCode"),
     ] {
         focus_composer(&session)?;
         let prompt = format!("{slash} probe {harness} interactive session\r");
@@ -2843,12 +2843,12 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
     scenario.push_result(
         "interactive fake harness records",
         true,
-        assert_fake_harness_records(&records, &["claude", "agy", "opencode"]),
+        assert_fake_harness_records(&records, &["claude", "agy"]),
     );
     scenario.push_result(
         "interactive transcript files",
         true,
-        assert_new_interactive_transcripts(ctx, &transcripts_before, &["claude", "opencode"]),
+        assert_new_interactive_transcripts(ctx, &transcripts_before, &["claude"]),
     );
     focus_composer(&session)?;
     request_tui_quit_and_wait_step(
@@ -2859,7 +2859,7 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
     );
 
     let mut hold_env = ctx.env.clone();
-    set_env_value(&mut hold_env, FAKE_INTERACTIVE_HOLD_ENV, "opencode".into());
+    set_env_value(&mut hold_env, FAKE_INTERACTIVE_HOLD_ENV, "claude".into());
     let Some(mut live_session) = scenario.spawn_tui_with_env(
         ctx,
         &hold_env,
@@ -2888,17 +2888,12 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
         &mut scenario,
         &live_session,
         "persisted interactive session cards visible after restart",
-        &[
-            "Probe claude interactive",
-            "Probe agy interactive",
-            "Probe opencode interactive",
-            "$--",
-        ],
+        &["Probe claude interactive", "Probe agy interactive", "$--"],
         true,
         launch_timeout,
     )?;
     let step = "interactive session card opens transcript";
-    if let Some((x, y)) = screen_text_position(&live_session, "Probe opencode interactive", &[]) {
+    if let Some((x, y)) = screen_text_position(&live_session, "Probe claude interactive", &[]) {
         live_session.send(sgr_mouse_click(x, y).as_bytes())?;
         live_session.send(b"\r")?;
         wait_for_capture_step(
@@ -2907,7 +2902,7 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
             &mut scenario,
             &live_session,
             step,
-            &["-opencode.log", "read-only"],
+            &["-claude.log", "read-only"],
             true,
             launch_timeout,
         )?;
@@ -2916,20 +2911,20 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
             step,
             ProbeStatus::Fail,
             true,
-            "OpenCode session card is missing",
+            "Claude session card is missing",
             None,
         );
     }
 
     focus_composer(&live_session)?;
-    live_session.send(b"/opencode probe live interactive hold\r")?;
+    live_session.send(b"/claude probe live interactive hold\r")?;
     wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
         &live_session,
         "live interactive prompt ready",
-        &["Interactive: OpenCode", "> probe live interactive hold"],
+        &["Interactive: Claude", "> probe live interactive hold"],
         false,
         launch_timeout,
     )?;
@@ -2939,9 +2934,9 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
         state,
         &mut scenario,
         &live_session,
-        "live opencode output",
-        &["fake opencode interactive session holding"],
-        false,
+        "live claude output",
+        &["fake claude interactive session holding"],
+        true,
         live_timeout,
     )?;
     send_and_capture(
@@ -2954,9 +2949,21 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
         &["Git", "branch:"],
         false,
     )?;
-    if let Some((x, y)) = screen_text_position(&live_session, "OpenCode terminal x", &["Dashboard"])
-    {
-        live_session.send(sgr_mouse_click(x + "OpenCode terminal ".len() as u16, y).as_bytes())?;
+    if let Some((x, y)) = screen_text_position(&live_session, "Claude terminal x", &["Dashboard"]) {
+        live_session.send(sgr_mouse_click(x + "Claude terminal ".len() as u16, y).as_bytes())?;
+    }
+    wait_for_capture_step(
+        ctx,
+        state,
+        &mut scenario,
+        &live_session,
+        "pending live close confirmation",
+        &["Confirmation waiting"],
+        true,
+        live_timeout,
+    )?;
+    if let Some((x, y)) = screen_text_position(&live_session, "Confirmation waiting", &[]) {
+        live_session.send(sgr_mouse_click(x, y).as_bytes())?;
     }
     wait_for_capture_step(
         ctx,
@@ -2965,7 +2972,7 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
         &live_session,
         "live close confirmation",
         &["Kill this interactive session?"],
-        false,
+        true,
         live_timeout,
     )?;
     live_session.send(b"\r")?;
@@ -2976,7 +2983,7 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
         &live_session,
         "confirmed live interactive kill",
         &["Dashboard", "interactive session killed"],
-        false,
+        true,
         live_timeout,
     )?;
     focus_composer(&live_session)?;
@@ -3091,6 +3098,18 @@ function Read-TerminalText($Terminal) {
     return $pattern.DocumentRange.GetText(-1)
 }
 
+function Wait-ForTerminalText($Terminal, [string[]]$Needles) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    do {
+        $text = Read-TerminalText $Terminal
+        if (-not ($Needles | Where-Object { -not $text.Contains($_) })) {
+            return $text
+        }
+        Start-Sleep -Milliseconds 100
+    } while ((Get-Date) -lt $deadline)
+    return $text
+}
+
 function Terminal-Size($Text) {
     $lines = $Text -split "`r?`n"
     $rows = [Math]::Max(1, $lines.Length)
@@ -3139,9 +3158,7 @@ try {
     $terminal = $terminalInfo.Terminal
     [ForgraMouseProbeWin32]::ShowWindow($windowHandle, 9) | Out-Null
     [ForgraMouseProbeWin32]::SetForegroundWindow($windowHandle) | Out-Null
-    Start-Sleep -Milliseconds 2500
-
-    $startup = Read-TerminalText $terminal
+    $startup = Wait-ForTerminalText $terminal @('Explorer', 'README.md', 'Dashboard')
     Save-Screen 'startup' $startup | Out-Null
     Require-Text $startup @('Explorer', 'README.md', 'Dashboard') 'startup'
 
@@ -3227,8 +3244,7 @@ fn focus_composer(session: &PtySession) -> Result<()> {
 fn send_escape_then_quit(session: &PtySession) -> Result<()> {
     session.send(b"\x1b")?;
     thread::sleep(Duration::from_millis(150));
-    session.send(b"q")?;
-    Ok(())
+    send_slowly(session, b"\x10dashboard\rq")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3270,10 +3286,7 @@ fn send_slow_and_capture(
     required: bool,
 ) -> Result<()> {
     let start = Instant::now();
-    for byte in keys {
-        session.send(&[*byte])?;
-        thread::sleep(Duration::from_millis(20));
-    }
+    send_slowly(session, keys)?;
     wait_for_capture_step(
         ctx,
         state,
@@ -3285,6 +3298,14 @@ fn send_slow_and_capture(
         ctx.timeout.min(Duration::from_secs(5)),
     )?;
     scenario.update_last_step_duration(start.elapsed().as_millis());
+    Ok(())
+}
+
+fn send_slowly(session: &PtySession, keys: &[u8]) -> Result<()> {
+    for byte in keys {
+        session.send(&[*byte])?;
+        thread::sleep(Duration::from_millis(20));
+    }
     Ok(())
 }
 
@@ -3468,7 +3489,7 @@ fn request_tui_quit_and_wait_step(
     name: &str,
     required: bool,
 ) {
-    let _ = session.send(b"/quit\r");
+    let _ = send_escape_then_quit(session);
     let confirmation_deadline = Instant::now() + Duration::from_secs(3);
     while session.is_alive() && Instant::now() < confirmation_deadline {
         let text = screen_text(session);
@@ -3757,12 +3778,12 @@ fn write_workflow_probe_tui_config(
                         "commands": [["git", "status", "--short"]]
                     },
                     "review": {
-                        "harness": "opencode",
+                        "harness": "codex",
                         "automation": automation,
                         "skill": null
                     },
                     "git": {
-                        "harness": "opencode",
+                        "harness": "claude",
                         "skill": null
                     }
                 }
@@ -4105,7 +4126,7 @@ fn assert_fake_harness_records(records: &[Value], harnesses: &[&str]) -> Result<
 
 fn assert_generated_commit_message_record(records: &[Value]) -> Result<()> {
     let matched = records.iter().any(|record| {
-        record.get("harness").and_then(Value::as_str) == Some("opencode")
+        record.get("harness").and_then(Value::as_str) == Some("claude")
             && record
                 .get("prompt_excerpt")
                 .and_then(Value::as_str)
@@ -4129,7 +4150,7 @@ fn assert_generated_commit_message_record(records: &[Value]) -> Result<()> {
             })
             .collect::<Vec<_>>()
             .join(" | ");
-        bail!("missing opencode generated commit-message record; saw {seen}");
+        bail!("missing claude generated commit-message record; saw {seen}");
     }
     Ok(())
 }
@@ -4627,7 +4648,6 @@ fn create_fixture(ctx: &ProbeContext) -> Result<()> {
     }
     let fixture_root = utf8_path_buf(ctx.fixture_dir.clone(), "fixture path")?;
     fs::create_dir_all(ctx.fixture_dir.join("src"))?;
-    fs::create_dir_all(ctx.fixture_dir.join(".opencode").join("commands"))?;
     fs::create_dir_all(
         ctx.fixture_dir
             .join(".gemini")
@@ -4646,13 +4666,6 @@ fn create_fixture(ctx: &ProbeContext) -> Result<()> {
     fs::write(
         ctx.fixture_dir.join("src").join("lib.rs"),
         "pub fn answer() -> u32 {\n    42\n}\n",
-    )?;
-    fs::write(
-        ctx.fixture_dir
-            .join(".opencode")
-            .join("commands")
-            .join("review.md"),
-        "Review the current patch and return the requested structured result.\n",
     )?;
     fs::write(ctx.fixture_dir.join("tracked.txt"), "base tracked\n")?;
     fs::write(ctx.fixture_dir.join("staged.txt"), "base staged\n")?;
@@ -4699,14 +4712,13 @@ fn create_fixture(ctx: &ProbeContext) -> Result<()> {
         serde_json::to_string_pretty(&json!({
             "harness_profiles": {
                 "codex_probe": { "harness": "codex" },
-                "claude_probe": { "harness": "claude" },
-                "opencode_probe": { "harness": "opencode" }
+                "claude_probe": { "harness": "claude" }
             },
             "roles": {
                 "plan": "codex_probe",
                 "implement": "claude_probe",
-                "review": "opencode_probe",
-                "git": "opencode_probe"
+                "review": "codex_probe",
+                "git": "claude_probe"
             },
             "queue": {
                 "checks": [["git", "status", "--short"]]
@@ -4834,7 +4846,7 @@ fn install_fake_harness_shims(ctx: &mut ProbeContext) -> Result<()> {
     let shim_dir = ctx.fixture_dir.join("bin");
     fs::create_dir_all(&shim_dir)?;
     let probe_exe = env::current_exe().context("resolving current probe executable")?;
-    for harness in ["codex", "claude", "agy", "opencode"] {
+    for harness in ["codex", "claude", "agy"] {
         let shim = shim_dir.join(format!("{harness}{}", env::consts::EXE_SUFFIX));
         fs::copy(&probe_exe, &shim).with_context(|| format!("installing fake {harness} shim"))?;
         #[cfg(unix)]
@@ -4864,7 +4876,6 @@ fn write_compact_fixture_summary(ctx: &ProbeContext) -> Result<()> {
             "README.md",
             "Cargo.toml",
             ".gemini/antigravity-cli/skills/",
-            ".opencode/commands/review.md",
             "src/lib.rs",
             "staged.txt",
             "tracked.txt",
@@ -5501,8 +5512,8 @@ mod tests {
             "Implement the accepted plan\n\nRespond with JSON matching this schema:\n{}",
             schema("ImplementationResult")
         );
-        let args = strings(["run", "--format", "json", "--dir", ".", &prompt]);
-        let output = fake_harness_output("opencode", &args, "").unwrap();
+        let args = strings(["-p", &prompt]);
+        let output = fake_harness_output("claude", &args, "").unwrap();
 
         assert!(output.mutate);
         let value = output.value().unwrap();
@@ -5519,8 +5530,8 @@ mod tests {
             "Implement the accepted plan and keep changes scoped",
             "Review the implementation result",
         ] {
-            let args = strings(["run", "--format", "json", "--dir", ".", prompt]);
-            let output = fake_harness_output("opencode", &args, "").unwrap();
+            let args = strings(["-p", prompt]);
+            let output = fake_harness_output("claude", &args, "").unwrap();
             let value = output.value().unwrap();
 
             assert!(!output.mutate, "keyword-only prompt requested mutation");
@@ -5531,15 +5542,15 @@ mod tests {
     }
 
     #[test]
-    fn fake_harness_outputs_opencode_commit_payloads() {
-        let opencode_prompt = format!(
+    fn fake_harness_outputs_claude_commit_payloads() {
+        let claude_prompt = format!(
             "Write the commit message\n\nRespond with JSON matching this schema:\n{}",
             schema("CommitMessage")
         );
-        let opencode_args = strings(["run", "--format", "json", "--dir", ".", &opencode_prompt]);
-        let opencode = fake_harness_output("opencode", &opencode_args, "").unwrap();
+        let claude_args = strings(["-p", &claude_prompt]);
+        let claude = fake_harness_output("claude", &claude_args, "").unwrap();
         assert_eq!(
-            opencode.value().unwrap()["subject"],
+            claude.value().unwrap()["subject"],
             "Implement probe workflow change"
         );
 
@@ -5547,8 +5558,8 @@ mod tests {
             "Generate a commit message\n\nRespond with JSON matching this schema:\n{}",
             schema("QueueCommitMessage")
         );
-        let queue_args = strings(["run", "--format", "json", "--dir", ".", &queue_prompt]);
-        let queue = fake_harness_output("opencode", &queue_args, "").unwrap();
+        let queue_args = strings(["-p", &queue_prompt]);
+        let queue = fake_harness_output("claude", &queue_args, "").unwrap();
         assert_eq!(queue.value().unwrap()["body"], GENERATED_COMMIT_BODY);
     }
 
@@ -5573,8 +5584,8 @@ mod tests {
             "Review the implementation result\n\nRespond with JSON matching this schema:\n{}",
             schema("ReviewResultV2")
         );
-        let args = strings(["run", "--format", "json", "--dir", ".", "-"]);
-        let output = fake_harness_output("opencode", &args, &stdin).unwrap();
+        let args = strings(["-p", "-"]);
+        let output = fake_harness_output("claude", &args, &stdin).unwrap();
 
         assert!(!output.mutate);
         assert_eq!(output.value().unwrap(), serde_json::json!({"blockers": []}));
@@ -5590,13 +5601,6 @@ mod tests {
 
         let antigravity_models = fake_harness_output("agy", &strings(["models"]), "").unwrap();
         assert!(antigravity_models.stdout.contains("Gemini Probe (High)"));
-
-        let opencode_models =
-            fake_harness_output("opencode", &strings(["models", "--verbose"]), "").unwrap();
-        assert_eq!(
-            opencode_models.value().unwrap()["models"][0]["provider"]["id"],
-            "probe"
-        );
     }
 
     #[test]
@@ -5610,10 +5614,6 @@ mod tests {
             &strings(["probe interactive"])
         ));
         assert!(is_fake_interactive_hold_command("agy", &strings([])));
-        assert!(is_fake_interactive_hold_command(
-            "opencode",
-            &strings(["run", "--interactive", "probe interactive"])
-        ));
 
         assert!(!is_fake_interactive_hold_command(
             "codex",
@@ -5622,10 +5622,6 @@ mod tests {
         assert!(!is_fake_interactive_hold_command(
             "codex",
             &strings(["app-server", "--stdio"])
-        ));
-        assert!(!is_fake_interactive_hold_command(
-            "opencode",
-            &strings(["models", "--verbose"])
         ));
         assert!(!is_fake_interactive_hold_command(
             "agy",
@@ -5643,23 +5639,12 @@ mod tests {
                 &schema("CommitMessage"),
             ])
         ));
-        assert!(!is_fake_interactive_hold_command(
-            "opencode",
-            &strings([
-                "run",
-                "--format",
-                "json",
-                "--dir",
-                ".",
-                "Generate a commit message",
-            ])
-        ));
     }
 
     #[test]
     fn generated_commit_record_assertion_requires_staged_context() {
         let records = vec![json!({
-            "harness": "opencode",
+            "harness": "claude",
             "prompt_excerpt": format!(
                 "Write the commit message for the current changes\n## Authoritative Context\nstaged changes\n{}\n{}",
                 GENERATED_COMMIT_FILE,
@@ -5669,12 +5654,12 @@ mod tests {
         assert!(assert_generated_commit_message_record(&records).is_ok());
 
         let error = assert_generated_commit_message_record(&[json!({
-            "harness": "opencode",
+            "harness": "claude",
             "prompt_excerpt": "Generate a commit message for unrelated changes"
         })])
         .unwrap_err()
         .to_string();
-        assert!(error.contains("missing opencode generated commit-message record"));
+        assert!(error.contains("missing claude generated commit-message record"));
     }
 
     #[test]
@@ -5686,7 +5671,7 @@ mod tests {
         fs::create_dir_all(&transcript_dir).unwrap();
         let before = interactive_transcript_files(&ctx).unwrap();
 
-        for harness in ["codex", "claude", "agy", "opencode"] {
+        for harness in ["codex", "claude", "agy"] {
             fs::write(
                 transcript_dir.join(format!("123-{harness}.log")),
                 format!("{harness} transcript\n"),
@@ -5694,12 +5679,7 @@ mod tests {
             .unwrap();
         }
         assert!(
-            assert_new_interactive_transcripts(
-                &ctx,
-                &before,
-                &["codex", "claude", "agy", "opencode"]
-            )
-            .is_ok()
+            assert_new_interactive_transcripts(&ctx, &before, &["codex", "claude", "agy"]).is_ok()
         );
     }
 
@@ -5816,13 +5796,6 @@ mod tests {
         assert!(ctx.fixture_dir.join(".git").exists());
         assert!(forgra::artifacts::tasks_root(&fixture_root).exists());
         assert!(forgra_root(&fixture_root).join("config.json").exists());
-        assert!(
-            ctx.fixture_dir
-                .join(".opencode")
-                .join("commands")
-                .join("review.md")
-                .exists()
-        );
     }
 
     #[test]

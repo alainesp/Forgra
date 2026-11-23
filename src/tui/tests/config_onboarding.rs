@@ -416,17 +416,11 @@ fn harness_limits_footer_covers_loading_available_unavailable_and_error() {
                 reason: "no rolling percentage API".to_owned(),
             },
         },
-        HarnessLimitEntry {
-            harness: HarnessKind::OpenCode,
-            status: HarnessLimitStatus::Unavailable {
-                reason: "no API".to_owned(),
-            },
-        },
     ];
     assert_eq!(
         harness_limits_footer(&entries, false).unwrap(),
         (
-            "Codex 5h 4% wk 36%; Claude n/a; Antigravity n/a; opencode n/a".to_owned(),
+            "Codex 5h 4% wk 36%; Claude n/a; Antigravity n/a".to_owned(),
             FooterTone::Muted
         )
     );
@@ -578,12 +572,6 @@ fn harness_limits_detail_lines_cover_statuses_and_relative_times() {
         },
         HarnessLimitEntry {
             harness: HarnessKind::Antigravity,
-            status: HarnessLimitStatus::Unavailable {
-                reason: "no rolling percentage API".to_owned(),
-            },
-        },
-        HarnessLimitEntry {
-            harness: HarnessKind::OpenCode,
             status: HarnessLimitStatus::Error {
                 message: "credential lookup failed with full diagnostic".to_owned(),
             },
@@ -600,8 +588,7 @@ fn harness_limits_detail_lines_cover_statuses_and_relative_times() {
     assert!(!text.contains("rate limit reached: yes"));
     assert!(!text.contains("rate limit reached: no"));
     assert!(text.contains("Claude\n  unavailable: no rolling percentage API for this harness"));
-    assert!(text.contains("Antigravity\n  unavailable: no rolling percentage API"));
-    assert!(text.contains("opencode\n  error: credential lookup failed with full diagnostic"));
+    assert!(text.contains("Antigravity\n  error: credential lookup failed with full diagnostic"));
 }
 
 #[test]
@@ -886,13 +873,13 @@ fn configured_role_harnesses_deduplicates_current_profiles() {
             "harness_profiles": {
                 "codex": { "harness": "codex" },
                 "claude": { "harness": "claude" },
-                "opencode": { "harness": "opencode" }
+                "antigravity": { "harness": "antigravity" }
             },
             "roles": {
                 "git": "claude",
                 "triage": "claude",
                 "plan": "codex",
-                "implement": "opencode"
+                "implement": "antigravity"
             }
         }"#,
     );
@@ -905,7 +892,7 @@ fn configured_role_harnesses_deduplicates_current_profiles() {
         [
             HarnessKind::Claude,
             HarnessKind::Codex,
-            HarnessKind::OpenCode
+            HarnessKind::Antigravity
         ]
     );
 }
@@ -1782,7 +1769,7 @@ fn stale_composer_aliases_are_ignored() {
         r#"{
             "composer": {
                 "selected_workflow": "ask",
-                "selected_interactive_harness": "opencode"
+                "selected_interactive_harness": "claude"
             }
         }"#,
     )
@@ -1799,7 +1786,7 @@ fn stale_composer_aliases_are_ignored() {
             "composer": {
                 "workflow": "ask",
                 "selected_workflow": "plan_implement_review",
-                "interactive_harness": "opencode",
+                "interactive_harness": "claude",
                 "selected_interactive_harness": "claude"
             }
         }"#,
@@ -1809,7 +1796,7 @@ fn stale_composer_aliases_are_ignored() {
     assert_eq!(canonical.composer.workflow_id, "ask");
     assert_eq!(
         canonical.composer.interactive_harness,
-        InteractiveHarness::OpenCode
+        InteractiveHarness::Claude
     );
 }
 
@@ -1931,7 +1918,7 @@ fn removed_tui_composer_config_keys_are_rejected() {
         r#"{
             "composer": {
                 "role_overrides": {
-                    "review": { "harness": "opencode" }
+                    "review": { "harness": "claude" }
                 }
             }
         }"#,
@@ -1950,7 +1937,7 @@ fn composer_config_accepts_custom_target_specific_effort() {
         r#"{
             "composer": {
                 "targets": {
-                    "opencode": { "effort": "xhigh" }
+                    "claude": { "effort": "xhigh" }
                 }
             }
         }"#,
@@ -1961,7 +1948,7 @@ fn composer_config_accepts_custom_target_specific_effort() {
         config
             .composer
             .targets
-            .get(&InteractiveHarness::OpenCode)
+            .get(&InteractiveHarness::Claude)
             .and_then(|target| target.effort.as_deref()),
         Some("xhigh")
     );
@@ -2291,7 +2278,7 @@ fn onboarding_setup_page_renders_versions_and_states() {
                 adapter: "test".to_owned(),
             },
             HarnessCapability {
-                name: "opencode".to_owned(),
+                name: "antigravity".to_owned(),
                 path: None,
                 available: false,
                 version: None,
@@ -2316,20 +2303,20 @@ fn onboarding_setup_page_renders_versions_and_states() {
     let claude_row = row_containing(&buffer, "Claude")
         .map(|row| buffer_row_text(&buffer, row, 0, buffer.area.width))
         .expect("Claude row");
-    let opencode_row = row_containing(&buffer, "OpenCode")
+    let antigravity_row = row_containing(&buffer, "Antigravity")
         .map(|row| buffer_row_text(&buffer, row, 0, buffer.area.width))
-        .expect("OpenCode row");
+        .expect("Antigravity row");
 
     assert!(text.contains("Version"), "{text}");
     assert!(codex_row.contains("primary"), "{codex_row}");
     assert!(codex_row.contains("codex 1.2.3"), "{codex_row}");
     assert!(claude_row.contains("disabled"), "{claude_row}");
     assert!(claude_row.contains("-"), "{claude_row}");
-    assert!(opencode_row.contains("missing"), "{opencode_row}");
-    assert!(opencode_row.contains("-"), "{opencode_row}");
+    assert!(antigravity_row.contains("missing"), "{antigravity_row}");
+    assert!(antigravity_row.contains("-"), "{antigravity_row}");
     assert!(!codex_row.contains("available"), "{codex_row}");
     assert!(!claude_row.contains("available"), "{claude_row}");
-    assert!(!opencode_row.contains("available"), "{opencode_row}");
+    assert!(!antigravity_row.contains("available"), "{antigravity_row}");
 }
 
 #[test]
@@ -3087,7 +3074,7 @@ fn onboarding_primary_change_resets_detection_and_ignores_stale_result() {
                 adapter: "test".to_owned(),
             },
             HarnessCapability {
-                name: "opencode".to_owned(),
+                name: "antigravity".to_owned(),
                 path: None,
                 available: false,
                 version: None,
@@ -5138,13 +5125,13 @@ fn saving_composer_config_preserves_existing_fields() {
     let mut composer = ComposerConfig {
         mode: ComposerMode::Interactive,
         workflow_id: "plan_implement_review".to_owned(),
-        interactive_harness: InteractiveHarness::OpenCode,
+        interactive_harness: InteractiveHarness::Claude,
         interactive_preset: InteractivePreset::Review,
         targets: BTreeMap::new(),
         role_overrides: BTreeMap::new(),
     };
     composer.targets.insert(
-        InteractiveHarness::OpenCode,
+        InteractiveHarness::Claude,
         ComposerTargetConfig {
             model: Some("anthropic/claude-sonnet".to_owned()),
             effort: Some("high".to_owned()),
@@ -5154,8 +5141,8 @@ fn saving_composer_config_preserves_existing_fields() {
     composer.role_overrides.insert(
         HarnessRole::WorkflowReview,
         HarnessProfile {
-            harness: HarnessKind::OpenCode,
-            model: Some("opencode/gpt-5.5".to_owned()),
+            harness: HarnessKind::Claude,
+            model: Some("sonnet".to_owned()),
             effort: Some("none".to_owned()),
             codex_sandbox: None,
             approval_policy: None,
@@ -5179,9 +5166,9 @@ fn saving_composer_config_preserves_existing_fields() {
     assert_eq!(value["icons"], "ascii");
     assert_eq!(value["footer"]["fields"][0], "workspace");
     assert_eq!(value["composer"]["mode"], "interactive");
-    assert_eq!(value["composer"]["interactive_harness"], "opencode");
+    assert_eq!(value["composer"]["interactive_harness"], "claude");
     assert_eq!(value["composer"]["interactive_preset"], "review");
-    assert_eq!(value["composer"]["targets"]["opencode"]["effort"], "high");
+    assert_eq!(value["composer"]["targets"]["claude"]["effort"], "high");
     assert!(value["composer"].get("role_overrides").is_none());
 }
 
@@ -5661,8 +5648,6 @@ fn settings_table_renders_roles_and_edits_durable_role_profile() {
     assert_eq!(settings_harness_entries()[2].display_name(), "Antigravity");
     assert_eq!(settings_harness_entries()[2].harness_id(), "antigravity");
     assert_eq!(settings_harness_entries()[2].command_name(), "agy");
-    assert_eq!(settings_harness_entries()[3].display_name(), "OpenCode");
-    assert_eq!(settings_harness_entries()[3].harness_id(), "opencode");
 
     app.handle_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),

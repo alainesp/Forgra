@@ -38,7 +38,6 @@ const MODEL_DEFAULT_EFFORT_KEYS: &[&str] = &[
     "defaultReasoningLevel",
     "default_reasoning_level",
 ];
-const OPEN_CODE_CATALOG_ARGS: &[&str] = &["models", "--verbose"];
 const ANTIGRAVITY_CATALOG_ARGS: &[&str] = &["models"];
 pub const CODEX_FALLBACK_MODEL: &str = "gpt-6.2-astra";
 pub(crate) const ANTIGRAVITY_DEFAULT_MODEL: &str = "Gemini 4 Neon";
@@ -142,11 +141,6 @@ const FALLBACK_HARNESS_CATALOGS: &[FallbackHarnessCatalogEntryInfo] = &[
         harness: HarnessKind::Antigravity,
         efforts: &[],
         models: ANTIGRAVITY_FALLBACK_MODELS,
-    },
-    FallbackHarnessCatalogEntryInfo {
-        harness: HarnessKind::OpenCode,
-        efforts: &["low", "medium", "high", "max", "none"],
-        models: &[],
     },
 ];
 #[derive(Debug, Clone, Copy)]
@@ -494,7 +488,13 @@ pub fn load_tui_model_catalog(base: &Utf8Path) -> (HarnessCatalog, Option<String
         }
     };
 
-    match serde_json::from_str::<HarnessCatalog>(&text) {
+    let parsed = serde_json::from_str::<Value>(&text).and_then(|mut value| {
+        if let Some(harnesses) = value.get_mut("harnesses").and_then(Value::as_object_mut) {
+            harnesses.retain(|id, _| !crate::workflows::types::removed_harness_id(id));
+        }
+        serde_json::from_value::<HarnessCatalog>(value)
+    });
+    match parsed {
         Ok(mut catalog) => {
             catalog.ensure_static_fallbacks();
             let scrubbed_probe =
@@ -527,6 +527,12 @@ pub async fn refresh_tui_model_catalog(
     base: Utf8PathBuf,
     cached: HarnessCatalog,
 ) -> CatalogRefresh {
+    if let Err(error) = crate::runtime_config::check_launch_harness_settings(&base) {
+        return CatalogRefresh {
+            catalog: cached,
+            warnings: vec![error.to_string()],
+        };
+    }
     let mut results = Vec::new();
     for harness in HarnessKind::REAL_HARNESSES.iter().copied() {
         results.push((harness, discover_harness_catalog(&base, harness).await));
@@ -611,16 +617,12 @@ fn known_probe_model_text(value: &str) -> bool {
     let normalized = value.trim().to_ascii_lowercase();
     matches!(
         normalized.as_str(),
-        "gpt-probe" | "gpt probe" | "probe-model" | "probe/probe-model" | "gemini probe"
+        "gpt-probe" | "gpt probe" | "gemini probe"
     )
 }
 
 pub fn parse_codex_debug_models(text: &str) -> Result<HarnessCatalogEntry> {
     parse_harness_models(text, HarnessKind::Codex, collect_codex_models)
-}
-
-pub fn parse_open_code_verbose_models(text: &str) -> Result<HarnessCatalogEntry> {
-    parse_harness_models(text, HarnessKind::OpenCode, collect_open_code_models)
 }
 
 pub fn parse_antigravity_models(text: &str) -> Result<HarnessCatalogEntry> {
@@ -686,14 +688,6 @@ async fn discover_harness_catalog(
                 Ok(fallback_harness_catalog(harness))
             }
         },
-        HarnessKind::OpenCode => {
-            discover_command_catalog(
-                harness,
-                OPEN_CODE_CATALOG_ARGS,
-                parse_open_code_verbose_models,
-            )
-            .await
-        }
         _ => unreachable!("real_kind normalizes fake harness variants"),
     }
 }
@@ -881,28 +875,6 @@ fn collect_codex_model(object: &Map<String, Value>, models: &mut Vec<HarnessMode
     models.push(model);
 }
 
-fn collect_open_code_models(value: &Value, models: &mut Vec<HarnessModel>) {
-    collect_model_values(value, models, collect_open_code_model);
-}
-
-fn collect_open_code_model(object: &Map<String, Value>, models: &mut Vec<HarnessModel>) {
-    let Some(id) = first_string(object, &["id", "model", "slug", "name"]) else {
-        return;
-    };
-    let provider = provider_id(object);
-    let selectable = match provider {
-        Some(provider) if id.starts_with(&format!("{provider}/")) => id,
-        Some(provider) => format!("{provider}/{id}"),
-        None if id.contains('/') => id,
-        None => return,
-    };
-    let efforts = object
-        .get("variants")
-        .map(efforts_from_value)
-        .unwrap_or_default();
-    models.push(discovered_model(object, selectable, efforts));
-}
-
 fn collect_model_values(
     value: &Value,
     models: &mut Vec<HarnessModel>,
@@ -1006,7 +978,6 @@ fn parse_input_modalities(value: &Value) -> Option<Vec<String>> {
             if let Some(list) = first_value(object, &["values", "variants"]) {
                 return parse_input_modalities(list);
             }
-            // opencode reports a separate boolean per input format.
             object.get("image")?.as_bool()?;
             Some(
                 object
@@ -1066,14 +1037,6 @@ fn context_window_tokens_from_value(value: &Value) -> Option<u64> {
         )
         .and_then(context_window_tokens_from_value),
         _ => None,
-    }
-}
-
-fn provider_id(object: &Map<String, Value>) -> Option<String> {
-    match object.get("provider") {
-        Some(Value::String(provider)) => normalized_string(provider),
-        Some(Value::Object(provider)) => first_string(provider, &["id", "name", "slug"]),
-        _ => first_string(object, &["provider_id", "providerID"]),
     }
 }
 
@@ -1281,12 +1244,7 @@ mod tests {
                 HarnessKind::Codex,
                 HarnessKind::Claude,
                 HarnessKind::Antigravity,
-                HarnessKind::OpenCode,
             ]
-        );
-        assert_eq!(
-            catalog_command_label(HarnessKind::OpenCode, OPEN_CODE_CATALOG_ARGS),
-            "opencode models --verbose"
         );
         assert_eq!(
             catalog_command_label(HarnessKind::Antigravity, ANTIGRAVITY_CATALOG_ARGS),
@@ -1331,9 +1289,9 @@ mod tests {
         let (_temp, root) = temp_utf8_dir();
         let shim_dir = root.join("bin").into_std_path_buf();
         fs::create_dir_all(&shim_dir).unwrap();
-        let executable = write_catalog_shim(&shim_dir, "opencode", true);
+        let executable = write_catalog_shim(&shim_dir, "agy", true);
 
-        let mut child = catalog_command(executable, OPEN_CODE_CATALOG_ARGS)
+        let mut child = catalog_command(executable, ANTIGRAVITY_CATALOG_ARGS)
             .spawn()
             .unwrap();
         let mut stdout = child.stdout.take().expect("catalog stdout is piped");
@@ -1345,11 +1303,8 @@ mod tests {
         let status = child.wait().await.unwrap();
 
         assert!(status.success());
-        assert!(stdout_text.contains("\"opencode-model\""), "{stdout_text}");
-        assert!(
-            stderr_text.contains("captured opencode stderr"),
-            "{stderr_text}"
-        );
+        assert!(stdout_text.contains("Gemini Shim"), "{stdout_text}");
+        assert!(stderr_text.contains("captured agy stderr"), "{stderr_text}");
     }
 
     #[test]
@@ -1801,7 +1756,7 @@ mod tests {
 
     #[test]
     fn image_input_validation_uses_the_resolved_harness_and_only_advertised_inputs() {
-        let models = parse_open_code_verbose_models(r#"
+        let models = parse_codex_debug_models(r#"
             {"id":"p/audio","capabilities":{"input":{"image":false,"audio":true},"output":{"image":true}}}
             {"id":"p/vision","capabilities":{"input":{"text":true,"image":true}}}
             {"id":"p/unknown","capabilities":{"output":{"image":false}}}
@@ -1810,15 +1765,15 @@ mod tests {
             {"id":"p/malformed","inputModalities":[null]}
         "#).unwrap();
         let catalog = HarnessCatalog {
-            harnesses: BTreeMap::from([(HarnessKind::OpenCode, models)]),
+            harnesses: BTreeMap::from([(HarnessKind::Codex, models)]),
         };
         for id in ["p/audio", "p/off", "p/text"] {
             let message = catalog
-                .validate_image_input(HarnessKind::FakeOpenCode, Some(id))
+                .validate_image_input(HarnessKind::FakeCodex, Some(id))
                 .unwrap_err()
                 .to_string();
             assert!(
-                message.contains(id) && message.contains("OpenCode"),
+                message.contains(id) && message.contains("Codex"),
                 "{message}"
             );
         }
@@ -1830,32 +1785,12 @@ mod tests {
             None,
         ] {
             catalog
-                .validate_image_input(HarnessKind::OpenCode, model)
+                .validate_image_input(HarnessKind::Codex, model)
                 .unwrap();
         }
         catalog
-            .validate_image_input(HarnessKind::Codex, Some("p/text"))
+            .validate_image_input(HarnessKind::Claude, Some("p/text"))
             .unwrap();
-    }
-
-    #[test]
-    fn parses_open_code_verbose_models_and_variants() {
-        let catalog = parse_open_code_verbose_models(
-            r#"
-            {"provider":"opencode","id":"gpt-5.5","display":"OpenCode GPT","default":true,"variants":[{"id":"low"},{"id":"medium"},{"id":"none"}]}
-            {"provider":{"id":"opencode"},"id":"gpt-5.4-mini","display":"opencode/gpt-5.4-mini","variants":[]}
-            "#,
-        )
-        .unwrap();
-
-        assert_eq!(catalog.models.len(), 2);
-        assert_eq!(catalog.models[0].value, "opencode/gpt-5.5");
-        assert_eq!(catalog.models[0].display.as_deref(), Some("OpenCode GPT"));
-        assert!(catalog.models[0].is_default);
-        assert_eq!(catalog.models[0].efforts, ["low", "medium", "none"]);
-        assert_eq!(catalog.models[1].value, "opencode/gpt-5.4-mini");
-        assert!(catalog.models[1].display.is_none());
-        assert!(catalog.models[1].efforts.is_empty());
     }
 
     #[test]
@@ -2098,7 +2033,9 @@ mod tests {
                 },
             )]),
         };
-        save_tui_model_catalog(&root, &cached).unwrap();
+        let mut old_cache = serde_json::to_value(&cached).unwrap();
+        old_cache["harnesses"]["opencode"] = serde_json::json!({"models":[]});
+        write_json(tui_model_catalog_path(&root), &old_cache).unwrap();
         let (loaded, warning) = load_tui_model_catalog(&root);
         assert!(warning.is_none());
         assert_eq!(
@@ -2111,8 +2048,8 @@ mod tests {
             [
                 (HarnessKind::Codex, Err(anyhow!("missing codex"))),
                 (
-                    HarnessKind::OpenCode,
-                    Ok(fallback_harness_catalog(HarnessKind::OpenCode)),
+                    HarnessKind::Antigravity,
+                    Ok(fallback_harness_catalog(HarnessKind::Antigravity)),
                 ),
             ],
         );
@@ -2121,7 +2058,7 @@ mod tests {
             merged.models_for_harness(HarnessKind::Codex)[0].value,
             "cached-codex"
         );
-        assert!(merged.harnesses.contains_key(&HarnessKind::OpenCode));
+        assert!(merged.harnesses.contains_key(&HarnessKind::Antigravity));
     }
 
     #[test]
@@ -2141,8 +2078,8 @@ mod tests {
         let (invalid, warning) = load_tui_model_catalog(&root);
         assert!(warning.unwrap().contains("TUI model catalog ignored"));
         assert_eq!(
-            invalid.fallback_efforts_for_harness(HarnessKind::OpenCode),
-            ["low", "medium", "high", "max", "none"]
+            invalid.fallback_efforts_for_harness(HarnessKind::Claude),
+            ["low", "medium", "high", "xhigh", "max"]
         );
 
         fs::remove_file(&path).unwrap();
@@ -2195,23 +2132,6 @@ mod tests {
                         ..Default::default()
                     },
                 ),
-                (
-                    HarnessKind::OpenCode,
-                    HarnessCatalogEntry {
-                        models: vec![HarnessModel {
-                            value: "probe/probe-model".to_owned(),
-                            display: None,
-                            is_default: true,
-                            context_window_tokens: None,
-                            input_modalities: None,
-                            efforts: Vec::new(),
-                            default_effort: None,
-                            codex_fast: CodexFastCapability::Unknown,
-                        }],
-                        fallback_efforts: Vec::new(),
-                        ..Default::default()
-                    },
-                ),
             ]),
         };
         save_tui_model_catalog(&root, &catalog).unwrap();
@@ -2224,7 +2144,6 @@ mod tests {
             loaded.models_for_harness(HarnessKind::Antigravity)[0].value,
             "Gemini 4 Neon"
         );
-        assert!(loaded.models_for_harness(HarnessKind::OpenCode).is_empty());
     }
 
     #[test]
@@ -2272,9 +2191,17 @@ mod tests {
         fs::create_dir_all(&shim_dir).unwrap();
         write_catalog_shim(&shim_dir, "codex", true);
         write_catalog_shim(&shim_dir, "agy", true);
-        write_catalog_shim(&shim_dir, "opencode", true);
         let _env = PathEnvGuard::prepend(&shim_dir);
 
+        let settings = crate::harness_config::config_path(&root);
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(&settings, r#"{"harnesses":{"enabled":["opencode"]}}"#).unwrap();
+        let cached = HarnessCatalog::with_static_fallbacks();
+        let skipped = refresh_tui_model_catalog(root.clone(), cached.clone()).await;
+        assert_eq!(skipped.catalog, cached);
+        assert!(skipped.warnings[0].contains("harnesses.enabled[0]"));
+        assert!(!tui_model_catalog_path(&root).exists());
+        fs::write(settings, "{}").unwrap();
         let refresh =
             refresh_tui_model_catalog(root.clone(), HarnessCatalog::with_static_fallbacks()).await;
 
@@ -2284,20 +2211,16 @@ mod tests {
             "shim-codex"
         );
         assert_eq!(
-            refresh.catalog.models_for_harness(HarnessKind::OpenCode)[0].value,
-            "shim/opencode-model"
-        );
-        assert_eq!(
             refresh.catalog.models_for_harness(HarnessKind::Antigravity)[0].value,
             "Gemini Shim"
         );
         assert!(tui_model_catalog_path(&root).is_file());
 
-        let error = run_catalog_command(HarnessKind::OpenCode, &["bad"])
+        let error = run_catalog_command(HarnessKind::Antigravity, &["bad"])
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("opencode bad exited with status"), "{error}");
+        assert!(error.contains("agy bad exited with status"), "{error}");
         assert!(error.contains("bad args bad"), "{error}");
     }
 
@@ -2308,7 +2231,6 @@ mod tests {
         fs::create_dir_all(&shim_dir).unwrap();
         write_catalog_shim(&shim_dir, "codex", false);
         write_catalog_shim(&shim_dir, "agy", false);
-        write_catalog_shim(&shim_dir, "opencode", false);
         let _env = PathEnvGuard::prepend(&shim_dir);
 
         let cached = HarnessCatalog {
@@ -2332,7 +2254,7 @@ mod tests {
         };
         let refresh = refresh_tui_model_catalog(root, cached).await;
 
-        assert_eq!(refresh.warnings.len(), 2);
+        assert_eq!(refresh.warnings.len(), 1);
         assert_eq!(
             refresh.catalog.models_for_harness(HarnessKind::Codex)[0].value,
             "cached"
@@ -2346,7 +2268,6 @@ mod tests {
         fs::create_dir_all(&shim_dir).unwrap();
         write_codex_repeated_cursor_shim(&shim_dir);
         write_catalog_shim(&shim_dir, "agy", true);
-        write_catalog_shim(&shim_dir, "opencode", true);
         let _env = PathEnvGuard::prepend(&shim_dir);
         let cached = HarnessCatalog {
             harnesses: BTreeMap::from([(
@@ -2375,8 +2296,8 @@ mod tests {
             "cached-codex"
         );
         assert_eq!(
-            refresh.catalog.models_for_harness(HarnessKind::OpenCode)[0].value,
-            "shim/opencode-model"
+            refresh.catalog.models_for_harness(HarnessKind::Antigravity)[0].value,
+            "Gemini Shim"
         );
         assert!(
             refresh
@@ -2394,8 +2315,8 @@ mod tests {
             "cached-codex"
         );
         assert_eq!(
-            saved.models_for_harness(HarnessKind::OpenCode)[0].value,
-            "shim/opencode-model"
+            saved.models_for_harness(HarnessKind::Antigravity)[0].value,
+            "Gemini Shim"
         );
     }
 
@@ -2406,7 +2327,6 @@ mod tests {
         fs::create_dir_all(&shim_dir).unwrap();
         write_catalog_shim(&shim_dir, "codex", true);
         write_catalog_shim(&shim_dir, "agy", true);
-        write_catalog_shim(&shim_dir, "opencode", true);
         fs::write(root.join(".forgra"), "not a directory").unwrap();
         let _env = PathEnvGuard::prepend(&shim_dir);
 
@@ -2447,35 +2367,6 @@ mod tests {
         assert_eq!(codex.models[0].value, "nested-codex");
         assert_eq!(codex.models[0].display.as_deref(), Some("nested"));
         assert_eq!(codex.models[0].efforts, ["low", "high"]);
-
-        let open_code = parse_open_code_verbose_models(
-            r#"
-            [
-              {"provider_id":"provider","model":"model-a","variants":{"compact":true,"full":true}},
-              {"providerID":"provider","id":"provider/model-b"},
-              {"id":"standalone/model-c","variants":{"variants":[42, {"value":"none"}]}},
-              {"provider":"provider"},
-              {"provider":"provider","id":"provider/model-d","variants":true},
-              {"id":"missing-provider"}
-            ]
-            "#,
-        )
-        .unwrap();
-        assert_eq!(
-            open_code
-                .models
-                .iter()
-                .map(|model| model.value.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "provider/model-a",
-                "provider/model-b",
-                "standalone/model-c",
-                "provider/model-d"
-            ]
-        );
-        assert_eq!(open_code.models[0].efforts, ["compact", "full"]);
-        assert_eq!(open_code.models[2].efforts, ["none"]);
 
         let codex =
             parse_codex_debug_models(r#"[123, {"id":"codex-alt","supported_efforts":"medium"}]"#)
@@ -2646,17 +2537,6 @@ echo bad args %* 1>&2
 exit /b 7
 "#
                 }
-                "opencode" => {
-                    r#"@echo off
-if "%1"=="models" if "%2"=="--verbose" (
-  echo captured opencode stderr 1>&2
-  echo {"provider":"shim","id":"opencode-model","variants":["none"]}
-  exit /b 0
-)
-echo bad args %* 1>&2
-exit /b 7
-"#
-                }
                 "agy" => {
                     r#"@echo off
 if "%1"=="models" (
@@ -2717,17 +2597,6 @@ if [ "$1" = "app-server" ] && [ "$2" = "--stdio" ]; then
   printf '%s\n' '{"id":1,"result":{"userAgent":"forgra-catalog-shim/0.0.0","codexHome":"/tmp/fake","platformFamily":"unix","platformOs":"unix"}}'
   printf '%s\n' '{"id":2,"result":{"data":[{"id":"shim-codex","model":"shim-codex","displayName":"Shim Codex","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"low","description":"low"}],"defaultReasoningEffort":"low","isDefault":true}],"nextCursor":null}}'
   cat >/dev/null
-  exit 0
-fi
-echo "bad args $*" >&2
-exit 7
-"#
-                }
-                "opencode" => {
-                    r#"#!/bin/sh
-if [ "$1" = "models" ] && [ "$2" = "--verbose" ]; then
-  echo "captured opencode stderr" >&2
-  printf '%s\n' '{"provider":"shim","id":"opencode-model","variants":["none"]}'
   exit 0
 fi
 echo "bad args $*" >&2

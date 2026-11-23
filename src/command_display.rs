@@ -903,15 +903,8 @@ mod tests {
     #[test]
     fn quotes_full_launch_commands() {
         assert_eq!(
-            shell_quote_command_line(
-                "opencode",
-                &[
-                    "run".to_owned(),
-                    "--interactive".to_owned(),
-                    "inspect changes".to_owned()
-                ]
-            ),
-            "opencode run --interactive 'inspect changes'"
+            shell_quote_command_line("claude", &["-p".to_owned(), "inspect changes".to_owned()]),
+            "claude -p 'inspect changes'"
         );
     }
 }

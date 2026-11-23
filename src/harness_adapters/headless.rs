@@ -32,86 +32,6 @@ pub(super) async fn run_claude_native(request: HarnessRequest) -> Result<Harness
     .await
 }
 
-pub(super) async fn run_opencode_native(request: HarnessRequest) -> Result<HarnessResponse> {
-    if request.harness_role == Some(HarnessRole::WorkflowReview) {
-        ensure_opencode_review_command(&request.cwd)?;
-    }
-
-    run_harness_command_with_builder(
-        request,
-        opencode_prompt_with_inline_json_schema,
-        |request| {
-            let mut command = harness_command(HarnessKind::OpenCode)?;
-            command.arg("run");
-            match request.harness_role {
-                Some(HarnessRole::WorkflowPlan) => {
-                    command.arg("--agent").arg("plan");
-                }
-                Some(HarnessRole::WorkflowReview) => {
-                    command
-                        .arg("--command")
-                        .arg("review")
-                        .arg("--agent")
-                        .arg("plan");
-                }
-                _ => bail!(
-                    "{} does not support native CLI routing for {}",
-                    HarnessKind::OpenCode.display_name(),
-                    role_label(request.harness_role)
-                ),
-            }
-            if request.output_format == StepArtifactFormat::Json {
-                command.arg("--format").arg("json");
-            }
-            command.arg("--dir").arg(request.cwd.as_str());
-            optional_arg(&mut command, "--model", request.options.model.as_deref());
-            optional_arg(&mut command, "--variant", request.options.effort.as_deref());
-            command.arg(&request.prompt);
-            Ok(command)
-        },
-    )
-    .await
-}
-
-pub(super) async fn run_opencode_prompt(request: HarnessRequest) -> Result<HarnessResponse> {
-    run_harness_command_with_builder(
-        request,
-        opencode_prompt_with_inline_json_schema,
-        |request| {
-            let mut command = harness_command(HarnessKind::OpenCode)?;
-            command.arg("run");
-            if request.output_format == StepArtifactFormat::Json {
-                command.arg("--format").arg("json");
-            }
-            command.arg("--dir").arg(request.cwd.as_str());
-            optional_arg(&mut command, "--model", request.options.model.as_deref());
-            optional_arg(&mut command, "--variant", request.options.effort.as_deref());
-            command.arg(&request.prompt);
-            Ok(command)
-        },
-    )
-    .await
-}
-
-fn opencode_prompt_with_inline_json_schema(
-    request: &HarnessRequest,
-    recovery: bool,
-) -> Result<String> {
-    let prompt = prompt_for_non_codex_harness_with_recovery(request, recovery)?;
-    match request.output_format {
-        StepArtifactFormat::Json => catalog_headless_prompt(request, &prompt),
-        StepArtifactFormat::Markdown => Ok(prompt),
-    }
-}
-
-pub(super) fn ensure_opencode_review_command(cwd: &Utf8PathBuf) -> Result<()> {
-    let command_path = cwd.join(".opencode/commands/review.md");
-    if !command_path.is_file() {
-        bail!("OpenCode workflow review requires {}", command_path);
-    }
-    Ok(())
-}
-
 pub(super) const HEADLESS_RESPONSE_MARKER: &str = "FORGRA_JSON_RESPONSE_BEGIN";
 pub(super) const HEADLESS_MARKDOWN_BEGIN_MARKER: &str = "FORGRA_MARKDOWN_RESPONSE_BEGIN";
 pub(super) const HEADLESS_MARKDOWN_END_MARKER: &str = "FORGRA_MARKDOWN_RESPONSE_END";
@@ -647,17 +567,8 @@ pub(super) fn headless_command(request: &HarnessRequest) -> Result<CommandBuilde
             optional_builder_arg(&mut command, "--model", request.options.model.as_deref());
             optional_builder_arg(&mut command, "--effort", request.options.effort.as_deref());
         }
-        HarnessKind::OpenCode => {
-            command.arg("run");
-            command.arg("--interactive");
-            optional_builder_arg(&mut command, "--model", request.options.model.as_deref());
-            optional_builder_arg(&mut command, "--variant", request.options.effort.as_deref());
-        }
         HarnessKind::Antigravity => bail!("Antigravity requires agy acp"),
-        HarnessKind::FakeCodex
-        | HarnessKind::FakeClaude
-        | HarnessKind::FakeAntigravity
-        | HarnessKind::FakeOpenCode => {
+        HarnessKind::FakeCodex | HarnessKind::FakeClaude | HarnessKind::FakeAntigravity => {
             unreachable!("real_kind normalizes fake harness variants")
         }
     }
@@ -1761,9 +1672,6 @@ pub(super) fn parse_harness_json(stdout: &str) -> Result<Option<Value>> {
     }
 
     if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-        if is_opencode_part(&value) {
-            return Ok(opencode_part_output(&value));
-        }
         return Ok(Some(value));
     }
 
@@ -1776,30 +1684,12 @@ pub(super) fn parse_harness_json(stdout: &str) -> Result<Option<Value>> {
     bail!("harness stdout did not contain valid JSON")
 }
 
-fn is_opencode_part(value: &Value) -> bool {
-    value["sessionID"].is_string()
-        && value["part"].is_object()
-        && matches!(
-            value["type"].as_str(),
-            Some("text" | "step_start" | "step_finish" | "reasoning" | "tool_use")
-        )
-}
-fn opencode_part_output(value: &Value) -> Option<Value> {
-    if value["type"] != "text" {
-        return None;
-    }
-    serde_json::from_str(value.pointer("/part/text")?.as_str()?).ok()
-}
-
 fn parse_harness_json_line(line: &str) -> Option<Value> {
     let line = line.trim();
     if line.is_empty() {
         return None;
     }
     let value: Value = serde_json::from_str(line).ok()?;
-    if is_opencode_part(&value) {
-        return opencode_part_output(&value);
-    }
     if let Some(output) = codex_agent_message_output(&value) {
         return Some(output);
     }

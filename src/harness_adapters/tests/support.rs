@@ -974,7 +974,7 @@ impl HarnessCliShim {
     pub(super) fn new(mode: ShimMode) -> Self {
         let temp = tempdir().unwrap();
         let executable = build_fake_harness_executable(temp.path());
-        for name in ["codex", "claude", "agy", "opencode"] {
+        for name in ["codex", "claude", "agy"] {
             expose_fake_harness(temp.path(), &executable, name);
         }
         let record_path = temp.path().join("records.jsonl");

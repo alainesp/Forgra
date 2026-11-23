@@ -330,7 +330,7 @@ fn parse_harnesses_config(raw: RawHarnessesConfig) -> Result<HarnessesConfig> {
     let mut enabled = Vec::new();
     for harness in raw.enabled {
         let harness = HarnessKind::from_harness_id(harness.trim())
-            .ok_or_else(|| anyhow!("unknown enabled harness '{}'", harness))?;
+            .ok_or_else(|| anyhow!("unknown enabled harness '{}' in harnesses.enabled", harness))?;
         if !enabled.contains(&harness) {
             enabled.push(harness);
         }
@@ -339,8 +339,12 @@ fn parse_harnesses_config(raw: RawHarnessesConfig) -> Result<HarnessesConfig> {
 }
 
 fn parse_harness_profile(name: &str, profile: RawHarnessProfile) -> Result<HarnessProfile> {
-    let harness = HarnessKind::from_harness_id(&profile.harness)
-        .ok_or_else(|| anyhow!("unknown harness '{}'", profile.harness))?;
+    let harness = HarnessKind::from_harness_id(&profile.harness).ok_or_else(|| {
+        anyhow!(
+            "unknown harness '{}' in harness_profiles.{name}.harness",
+            profile.harness
+        )
+    })?;
     for (field, value) in [("model", &profile.model), ("effort", &profile.effort)] {
         if value
             .as_deref()
@@ -866,7 +870,7 @@ mod tests {
                     "approval_policy": "full_access"
                 },
                 "reviewer": {
-                    "harness": "opencode"
+                    "harness": "claude"
                 }
             },
             "roles": {
@@ -1154,7 +1158,7 @@ mod tests {
         let before = fs::read_to_string(&path).unwrap();
         let error = update_onboarding_forgra_config(
             &root,
-            &[HarnessKind::Claude, HarnessKind::OpenCode],
+            &[HarnessKind::Claude, HarnessKind::Codex],
             HarnessKind::Claude,
             ApprovalPolicy::Auto,
             &[vec!["cargo".to_owned(), "test".to_owned()]],
@@ -1267,63 +1271,62 @@ mod tests {
 
     #[test]
     fn onboarding_config_update_clears_approval_policy_for_unsupported_harnesses() {
-        for primary_harness in [HarnessKind::Claude, HarnessKind::OpenCode] {
-            let (_temp, root) = temp_utf8_dir();
-            let path = config_path(&root);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(
-                &path,
-                serde_json::to_string_pretty(&json!({
-                    "harness_profiles": {
-                        "plan": {
-                            "harness": "codex",
-                            "approval_policy": "auto",
-                            "codex_sandbox": "danger_full_access"
-                        }
-                    },
-                    "roles": {
-                        "plan": "plan"
+        let primary_harness = HarnessKind::Claude;
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&json!({
+                "harness_profiles": {
+                    "plan": {
+                        "harness": "codex",
+                        "approval_policy": "auto",
+                        "codex_sandbox": "danger_full_access"
                     }
-                }))
-                .unwrap(),
-            )
-            .unwrap();
+                },
+                "roles": {
+                    "plan": "plan"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
 
-            update_onboarding_forgra_config(
-                &root,
-                &[primary_harness],
-                primary_harness,
-                ApprovalPolicy::FullAccess,
-                &[vec!["cargo".to_owned(), "test".to_owned()]],
-                None,
-            )
-            .unwrap();
+        update_onboarding_forgra_config(
+            &root,
+            &[primary_harness],
+            primary_harness,
+            ApprovalPolicy::FullAccess,
+            &[vec!["cargo".to_owned(), "test".to_owned()]],
+            None,
+        )
+        .unwrap();
 
-            let value: serde_json::Value =
-                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-            for info in HARNESS_ROLE_INFOS {
-                let profile = &value["harness_profiles"][info.id];
-                assert_eq!(profile["harness"], primary_harness.harness_id());
-                assert!(
-                    profile.get("approval_policy").is_none(),
-                    "{} should not retain approval_policy for {}",
-                    info.id,
-                    primary_harness.display_name()
-                );
-                assert!(
-                    profile.get("codex_sandbox").is_none(),
-                    "{} should not retain codex_sandbox for {}",
-                    info.id,
-                    primary_harness.display_name()
-                );
-            }
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for info in HARNESS_ROLE_INFOS {
+            let profile = &value["harness_profiles"][info.id];
+            assert_eq!(profile["harness"], primary_harness.harness_id());
+            assert!(
+                profile.get("approval_policy").is_none(),
+                "{} should not retain approval_policy for {}",
+                info.id,
+                primary_harness.display_name()
+            );
+            assert!(
+                profile.get("codex_sandbox").is_none(),
+                "{} should not retain codex_sandbox for {}",
+                info.id,
+                primary_harness.display_name()
+            );
+        }
 
-            let config = load_validated_forgra_config(&root).unwrap();
-            for info in HARNESS_ROLE_INFOS {
-                let profile = profile_for_role(&config, info.role).unwrap();
-                assert_eq!(profile.approval_policy, None);
-                assert_eq!(profile.codex_sandbox, None);
-            }
+        let config = load_validated_forgra_config(&root).unwrap();
+        for info in HARNESS_ROLE_INFOS {
+            let profile = profile_for_role(&config, info.role).unwrap();
+            assert_eq!(profile.approval_policy, None);
+            assert_eq!(profile.codex_sandbox, None);
         }
     }
 
@@ -1982,26 +1985,6 @@ mod tests {
         let profile = effective_profile_for_role(&config, &catalog, HarnessRole::WorkflowReview);
 
         assert_eq!(profile.effort.as_deref(), Some("max"));
-    }
-
-    #[test]
-    fn effective_profile_does_not_invent_non_codex_model_without_catalog_model() {
-        let config = parse_forgra_config(
-            r#"{
-                "harness_profiles": {
-                    "opencode": { "harness": "opencode" }
-                },
-                "roles": { "implement": "opencode" }
-            }"#,
-        )
-        .unwrap();
-        let catalog = HarnessCatalog::with_static_fallbacks();
-
-        let profile = effective_profile_for_role(&config, &catalog, HarnessRole::WorkflowImplement);
-
-        assert_eq!(profile.harness, HarnessKind::OpenCode);
-        assert_eq!(profile.model, None);
-        assert_eq!(profile.effort.as_deref(), Some("medium"));
     }
 
     #[test]

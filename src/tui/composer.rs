@@ -873,7 +873,6 @@ pub(super) struct InteractiveLaunchOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct InteractiveCommandLaunch {
     pub(super) args: Vec<String>,
-    pub(super) initial_input: Option<String>,
     pub(super) transcript_header_command: String,
 }
 
@@ -6414,6 +6413,10 @@ impl TuiApp {
         raw_prompt: &str,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
+        if let Err(error) = crate::runtime_config::check_launch_harness_settings(&self.state_dir) {
+            self.error_message = Some(error.to_string());
+            return Ok(());
+        }
         let selected_harness = self.composer.interactive_harness;
         let preset = self.composer.interactive_preset;
         let prompt = self
@@ -7744,12 +7747,8 @@ pub(super) fn interactive_command_launch(
         options.skill.as_deref(),
         &launch_prompt,
     );
-    let has_skill = options.skill.is_some();
-    let mut initial_input = None;
     match harness {
-        InteractiveHarness::Codex => {
-            let _ = (prompt, has_skill, options);
-        }
+        InteractiveHarness::Codex => {}
         InteractiveHarness::Claude => {
             push_optional_arg(
                 &mut args,
@@ -7779,59 +7778,11 @@ pub(super) fn interactive_command_launch(
                 .map(str::to_owned),
             );
         }
-        InteractiveHarness::OpenCode => {
-            args.push("run".to_owned());
-            args.push("--interactive".to_owned());
-            if options.preset == InteractivePreset::Plan {
-                args.push("--agent".to_owned());
-                args.push("plan".to_owned());
-            }
-            push_optional_arg(
-                &mut args,
-                "--model",
-                options.harness_options.model.as_deref(),
-            );
-            push_optional_arg(
-                &mut args,
-                "--variant",
-                options.harness_options.effort.as_deref(),
-            );
-            if let Some(skill) = options.skill.as_deref() {
-                initial_input = Some(interactive_skill_initial_input(
-                    harness.harness_kind(),
-                    skill,
-                    &launch_prompt,
-                ));
-            } else {
-                match options.preset {
-                    InteractivePreset::Default | InteractivePreset::Plan => {
-                        let prompt = launch_prompt.trim();
-                        if !prompt.is_empty() {
-                            args.push(prompt.to_owned());
-                        }
-                    }
-                    InteractivePreset::Review => {
-                        initial_input = Some(opencode_review_initial_input(&launch_prompt));
-                    }
-                }
-            }
-        }
     }
     let transcript_header_command = shell_quote_command_line(harness.command(), &args);
     InteractiveCommandLaunch {
         args,
-        initial_input,
         transcript_header_command,
-    }
-}
-
-fn interactive_skill_initial_input(harness: HarnessKind, skill: &str, prompt: &str) -> String {
-    let token = skill_command_token(harness, skill);
-    let prompt = prompt.trim();
-    if prompt.is_empty() {
-        format!("{token}\r")
-    } else {
-        format!("{token} {}\r", bracketed_paste(prompt))
     }
 }
 
@@ -7873,12 +7824,7 @@ fn interactive_launch_prompt_for_harness(
     harness: InteractiveHarness,
     options: &InteractiveLaunchOptions,
 ) -> String {
-    let prompt = match harness {
-        InteractiveHarness::Codex
-        | InteractiveHarness::Claude
-        | InteractiveHarness::Antigravity => interactive_launch_prompt(options),
-        InteractiveHarness::OpenCode => options.prompt.trim().to_owned(),
-    };
+    let prompt = interactive_launch_prompt(options);
     if harness == InteractiveHarness::Codex {
         prompt
     } else {
@@ -7892,19 +7838,6 @@ pub(super) fn interactive_preset_role(preset: InteractivePreset) -> HarnessRole 
         InteractivePreset::Review => HarnessRole::WorkflowReview,
         InteractivePreset::Default => HarnessRole::WorkflowImplement,
     }
-}
-
-fn opencode_review_initial_input(prompt: &str) -> String {
-    let prompt = prompt.trim();
-    if prompt.is_empty() {
-        "/review\r".to_owned()
-    } else {
-        format!("/review {}\r", bracketed_paste(prompt))
-    }
-}
-
-fn bracketed_paste(text: &str) -> String {
-    format!("\x1b[200~{text}\x1b[201~")
 }
 
 fn push_optional_arg(args: &mut Vec<String>, flag: &str, value: Option<&str>) {

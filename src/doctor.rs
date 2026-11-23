@@ -252,13 +252,7 @@ fn harness_adapter_detail(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Antigravity => {
             Some("agy acp (ACP v1), --sandbox for read-only roles, sign in with agy acp --login")
         }
-        HarnessKind::OpenCode => Some(
-            "opencode run --format json --dir <worktree>; no dangerous permission bypass by default",
-        ),
-        HarnessKind::FakeCodex
-        | HarnessKind::FakeClaude
-        | HarnessKind::FakeAntigravity
-        | HarnessKind::FakeOpenCode => None,
+        HarnessKind::FakeCodex | HarnessKind::FakeClaude | HarnessKind::FakeAntigravity => None,
     }
 }
 
@@ -438,11 +432,6 @@ mod tests {
                     "antigravity",
                     "agy acp (ACP v1), --sandbox for read-only roles, sign in with agy acp --login",
                 ),
-                (
-                    HarnessKind::OpenCode,
-                    "opencode",
-                    "opencode run --format json --dir <worktree>; no dangerous permission bypass by default",
-                ),
             ]
         );
     }
@@ -531,7 +520,6 @@ mod tests {
             HarnessKind::FakeCodex,
             HarnessKind::FakeClaude,
             HarnessKind::FakeAntigravity,
-            HarnessKind::FakeOpenCode,
         ] {
             assert_eq!(harness_adapter_detail(harness), None);
         }

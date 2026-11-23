@@ -86,7 +86,6 @@ unicode-width = "0.2.0"
 shell-words = "1.1.1"
 pulldown-cmark = "0.13.4"
 mermaid-text = "0.56.0"
-rusqlite = { version = "0.38", features = ["bundled"] }
 
 [target.'cfg(windows)'.dependencies]
 clipboard-win = { version = "5.4.1", features = ["std"] }

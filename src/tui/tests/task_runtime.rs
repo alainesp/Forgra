@@ -2203,7 +2203,7 @@ fn terminal_and_interactive_launches_follow_current_target() {
     app.target_input = second_target.to_string();
     app.open_interactive_tab(
         AvailableInteractiveHarness {
-            harness: InteractiveHarness::OpenCode,
+            harness: InteractiveHarness::Claude,
             command_path: exe.clone(),
         },
         InteractiveLaunchOptions {

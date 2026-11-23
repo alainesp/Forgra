@@ -273,6 +273,10 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         linked: Option<(Uuid, Utf8PathBuf)>,
     ) {
+        if let Err(error) = crate::runtime_config::check_launch_harness_settings(&self.state_dir) {
+            self.error_message = Some(error.to_string());
+            return;
+        }
         let cwd = match linked
             .as_ref()
             .map(|(_, cwd)| Ok(cwd.clone()))

@@ -505,12 +505,29 @@ pub(super) fn interactive_sessions_dir(base: &Utf8Path) -> Utf8PathBuf {
     interactive_transcript_dir(base).join(INTERACTIVE_SESSIONS_DIR)
 }
 
-pub(super) fn load_interactive_sessions(base: &Utf8Path) -> Result<Vec<InteractiveSessionRecord>> {
+fn read_interactive_session(path: &Utf8Path) -> Result<InteractiveSessionRecord> {
+    let mut value = read_json(path)?;
+    let mut harnesses = crate::artifacts::SavedHarnessValidation::default();
+    harnesses.inspect(&mut value);
+    let record = serde_json::from_value(value).with_context(|| format!("parsing {path}"))?;
+    harnesses.require_supported()?;
+    Ok(record)
+}
+
+fn scan_interactive_session(path: &Utf8Path) -> Result<Option<InteractiveSessionRecord>> {
+    match read_interactive_session(path) {
+        Ok(record) => Ok(Some(record)),
+        Err(error) if error.is::<crate::artifacts::UnsupportedHarness>() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn interactive_session_metadata_paths(base: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
     let dir = interactive_sessions_dir(base);
     if !dir.exists() {
         return Ok(Vec::new());
     }
-    let mut sessions = Vec::new();
+    let mut paths = Vec::new();
     for entry in fs::read_dir(&dir).with_context(|| format!("reading {dir}"))? {
         let entry = entry.with_context(|| format!("reading {dir} entry"))?;
         if !entry
@@ -526,7 +543,17 @@ pub(super) fn load_interactive_sessions(base: &Utf8Path) -> Result<Vec<Interacti
         if !path.exists() {
             continue;
         }
-        let mut record: InteractiveSessionRecord = read_json(&path)?;
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
+pub(super) fn load_interactive_sessions(base: &Utf8Path) -> Result<Vec<InteractiveSessionRecord>> {
+    let mut sessions = Vec::new();
+    for path in interactive_session_metadata_paths(base)? {
+        let Some(mut record) = scan_interactive_session(&path)? else {
+            continue;
+        };
         record.live_tab_id = None;
         sessions.push(record);
     }
@@ -552,32 +579,16 @@ pub(super) fn save_interactive_session_terminal_result(
 }
 
 pub(super) fn recover_running_interactive_sessions_on_startup(base: &Utf8Path) -> Result<usize> {
-    let dir = interactive_sessions_dir(base);
-    if !dir.exists() {
-        return Ok(0);
-    }
     let mut recovered = 0;
-    for entry in fs::read_dir(&dir).with_context(|| format!("reading {dir}"))? {
-        let entry = entry.with_context(|| format!("reading {dir} entry"))?;
-        if !entry
-            .file_type()
-            .with_context(|| format!("reading file type in {dir}"))?
-            .is_dir()
-        {
+    for metadata_path in interactive_session_metadata_paths(base)? {
+        let Some(mut record) = scan_interactive_session(&metadata_path)? else {
             continue;
-        }
-        let session_dir = Utf8PathBuf::from_path_buf(entry.path())
-            .map_err(|path| anyhow!("interactive session path is not UTF-8: {}", path.display()))?;
-        let metadata_path = session_dir.join(INTERACTIVE_SESSION_METADATA_FILE);
-        if !metadata_path.exists() {
-            continue;
-        }
-        let mut record: InteractiveSessionRecord = read_json(&metadata_path)?;
+        };
         if record.status != InteractiveSessionStatus::Running {
             continue;
         }
         let terminal_result = read_json::<InteractiveSessionTerminalResult>(
-            session_dir.join(INTERACTIVE_SESSION_TERMINAL_RESULT_FILE),
+            metadata_path.with_file_name(INTERACTIVE_SESSION_TERMINAL_RESULT_FILE),
         )
         .ok();
         let completed = terminal_result
@@ -596,7 +607,7 @@ pub(super) fn recover_running_interactive_sessions_on_startup(base: &Utf8Path) -
 
 pub(super) fn cleanup_interactive_session(base: &Utf8Path, session_id: Uuid) -> Result<()> {
     let path = interactive_session_metadata_path(base, session_id);
-    let record = read_json::<InteractiveSessionRecord>(&path)
+    let record = read_interactive_session(&path)
         .with_context(|| format!("reading interactive session {session_id}"))?;
     let artifact_roots = interactive_session_cleanup_artifact_roots(base)?;
     let attachment_roots = interactive_session_cleanup_attachment_roots(base);
@@ -620,20 +631,35 @@ pub(super) fn cleanup_interactive_session(base: &Utf8Path, session_id: Uuid) -> 
     }
     let mut attachment_dirs = BTreeSet::new();
     if let Some(attachment_roots) = &attachment_roots {
-        let surviving_sessions = load_interactive_sessions(base)?;
-        let shared = surviving_sessions
-            .iter()
-            .filter(|other| other.id != session_id)
-            .flat_map(InteractiveSessionRecord::saved_images)
-            .filter_map(|image| {
+        // A retired harness can still own a reference to a shared image.
+        #[derive(Deserialize)]
+        struct AttachmentReferences {
+            #[serde(default)]
+            attachments: Vec<HarnessImageAttachment>,
+            #[serde(default)]
+            turns: Vec<InteractiveSessionTurnRecord>,
+        }
+        let mut shared = BTreeSet::new();
+        for other in interactive_session_metadata_paths(base)? {
+            if other == path {
+                continue;
+            }
+            let refs: AttachmentReferences = read_json(other)?;
+            let images = refs.attachments.into_iter().chain(
+                refs.turns
+                    .into_iter()
+                    .filter_map(|turn| turn.acp_launch)
+                    .flat_map(|launch| launch.image_attachments),
+            );
+            shared.extend(images.filter_map(|image| {
                 contained_existing_artifact_path(
                     attachment_roots,
                     base,
                     &image.path,
                     "interactive session attachment",
                 )
-            })
-            .collect::<BTreeSet<_>>();
+            }));
+        }
         for attachment in record.saved_images() {
             let Some(path) = contained_existing_artifact_path(
                 attachment_roots,
@@ -942,6 +968,12 @@ impl TuiApp {
             .find(|record| record.id == session_id)
             .cloned()
         else {
+            let path = interactive_session_metadata_path(&self.state_dir, session_id);
+            if path.exists()
+                && let Err(error) = read_interactive_session(&path)
+            {
+                self.error_message = Some(format!("{error:#}"));
+            }
             return;
         };
         if let Some(tab_id) = record.live_tab_id
@@ -1079,6 +1111,159 @@ mod tests {
                 .templates
                 .contains_key("tui.interactive.plan")
         );
+    }
+
+    #[test]
+    fn mixed_workspace_skips_removed_harnesses_and_recovers_supported_records() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut task = TaskMetadata::new("ask", root.clone(), None, TaskKind::Workflow, 1);
+        task.status = TaskStatus::Running;
+        ArtifactStore::create(&root, &task).unwrap();
+        let mut legacy = serde_json::to_value(&task).unwrap();
+        let id = Uuid::new_v4();
+        legacy["task_id"] = serde_json::json!(id);
+        let graph = crate::workflows::built_in_registry()
+            .unwrap()
+            .require("ask")
+            .unwrap()
+            .graph(&crate::workflows::types::WorkflowInput {
+                user_prompt: "Saved question".into(),
+                target: root.clone(),
+                input: None,
+                image_attachments: vec![],
+            })
+            .unwrap();
+        let worktree = root.join(".forgra/worktrees").join(id.to_string());
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(worktree.join("draft"), "local changes").unwrap();
+        let mut step = crate::artifacts::StepTaskMetadata::pending(&graph.steps()[0]);
+        step.mark_running(Some(worktree.clone()));
+        legacy["steps"] = serde_json::json!([step]);
+        legacy["graph"] = serde_json::json!(graph);
+        legacy["graph"]["steps"][0]["harness"] = serde_json::json!("fake_opencode");
+        let task_dir = task_root(&root, id);
+        let task_path = task_metadata_path(&task_dir);
+        crate::artifacts::write_json(&task_path, &legacy).unwrap();
+        let task_bytes = fs::read(&task_path).unwrap();
+        let corrupt_dir = task_root(&root, Uuid::new_v4());
+        let corrupt_path = task_metadata_path(&corrupt_dir);
+        let mut corrupt = legacy.clone();
+        corrupt.as_object_mut().unwrap().remove("prompt");
+        crate::artifacts::write_json(&corrupt_path, &corrupt).unwrap();
+
+        let mut older = task.clone();
+        older.id = Uuid::new_v4();
+        let older_store = ArtifactStore::create(&root, &older).unwrap();
+        let older_bytes = fs::read(older_store.metadata_path()).unwrap();
+        let mut manifest = serde_json::json!(
+            crate::launch_manifest::TuiLaunchManifest::resume_workflow(TaskOptions::default())
+        );
+        manifest["options"]["step_harness_overrides"]["ask"] =
+            serde_json::json!({"harness":"opencode"});
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let manifest_path = crate::launch_manifest::tui_launch_manifest_path(older_store.root());
+        fs::write(&manifest_path, &manifest_bytes).unwrap();
+        let transcripts = interactive_transcript_dir(&root);
+        let image_path = transcripts.join("attachments/images/shared.png");
+        fs::create_dir_all(image_path.parent().unwrap()).unwrap();
+        fs::write(&image_path, b"image").unwrap();
+        let attachment = HarnessImageAttachment {
+            path: image_path.clone(),
+            name: "shared".into(),
+            mime_type: "image/png".into(),
+            width: 1,
+            height: 1,
+            size_bytes: 5,
+        };
+        let transcript = transcripts.join("saved.log");
+        fs::write(&transcript, "chat history").unwrap();
+        let chat = InteractiveSessionRecord::new(
+            InteractiveHarness::Claude,
+            "supported".into(),
+            root.clone(),
+            None,
+            vec![],
+            vec![attachment],
+            1,
+        );
+        save_interactive_session(&root, &chat).unwrap();
+        let chat_id = Uuid::new_v4();
+        let chat_path = interactive_session_metadata_path(&root, chat_id);
+        let mut legacy_chat = serde_json::to_value(&chat).unwrap();
+        legacy_chat["harness"] = serde_json::json!("opencode");
+        legacy_chat["id"] = serde_json::json!(chat_id);
+        legacy_chat["transcript_path"] = serde_json::json!(transcript);
+        crate::artifacts::write_json(&chat_path, &legacy_chat).unwrap();
+        let chat_bytes = fs::read(&chat_path).unwrap();
+
+        assert_eq!(recover_running_tasks_on_startup(&root).unwrap(), 1);
+        assert!(!corrupt_path.exists());
+        assert_eq!(
+            fs::read_dir(corrupt_dir.join(".corrupt")).unwrap().count(),
+            1
+        );
+        assert!(
+            ArtifactStore::open(&root, older.id)
+                .unwrap_err()
+                .is::<crate::artifacts::UnsupportedHarness>()
+        );
+        assert_eq!(fs::read(&manifest_path).unwrap(), manifest_bytes);
+        assert_eq!(fs::read(older_store.metadata_path()).unwrap(), older_bytes);
+        assert_eq!(
+            recover_running_interactive_sessions_on_startup(&root).unwrap(),
+            1
+        );
+        let tasks = load_recent_tasks(&root).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].metadata.id, task.id);
+        assert_eq!(tasks[0].metadata.status, TaskStatus::Stopped);
+        let chats = load_interactive_sessions(&root).unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].id, chat.id);
+        assert_eq!(chats[0].status, InteractiveSessionStatus::Killed);
+        crate::artifacts::write_json(
+            tui_state_path(&root),
+            &serde_json::json!({
+                "tabs": [
+                    {"id": 2, "kind": "task", "task_id": id, "scroll": 0},
+                    {"id": 3, "kind": "task", "task_id": task.id, "scroll": 0}
+                ]
+            }),
+        )
+        .unwrap();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        let restored_tasks: Vec<_> = app
+            .tabs
+            .iter()
+            .filter_map(|tab| match &tab.kind {
+                MainTabKind::Task(tab) => Some(tab.task_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(restored_tasks, [task.id]);
+        app.open_task_tab(id);
+        assert!(
+            app.error_message
+                .take()
+                .unwrap()
+                .contains("unsupported harness 'fake_opencode'")
+        );
+        app.open_interactive_session_card(chat_id);
+        assert!(
+            app.error_message
+                .take()
+                .unwrap()
+                .contains("unsupported harness 'opencode'")
+        );
+        cleanup_interactive_session(&root, chat.id).unwrap();
+        assert_eq!(fs::read_to_string(transcript).unwrap(), "chat history");
+        assert_eq!(fs::read(image_path).unwrap(), b"image");
+        assert_eq!(
+            fs::read_to_string(worktree.join("draft")).unwrap(),
+            "local changes"
+        );
+        assert_eq!(fs::read(chat_path).unwrap(), chat_bytes);
+        assert_eq!(fs::read(task_path).unwrap(), task_bytes);
     }
 
     #[test]

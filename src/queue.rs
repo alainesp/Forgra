@@ -3923,6 +3923,7 @@ impl QueueExecutor {
         paths: Vec<String>,
     ) -> Result<()> {
         let repo = GitRepo::require(self.store.base())?;
+        crate::runtime_config::check_repo_launch_harness_settings(&repo.root, self.store.base())?;
         let paths = match repo.normalize_selected_paths(&paths) {
             Ok(paths) => paths,
             Err(error) => {
@@ -5296,6 +5297,7 @@ impl QueueExecutor {
         process_cwd: &Utf8Path,
         context: &QueueConflictResolutionContext,
     ) -> Result<()> {
+        crate::runtime_config::check_repo_launch_harness_settings(&repo.root, self.store.base())?;
         let (model_catalog, _model_catalog_warning) = load_tui_model_catalog(&repo.root);
         let config = load_validated_forgra_config(&repo.root)?;
         let project_environment =
@@ -5950,6 +5952,7 @@ impl QueueExecutor {
         config_root: &Utf8Path,
         process_cwd: &Utf8Path,
     ) -> Result<QueueCommitMessage> {
+        crate::runtime_config::check_repo_launch_harness_settings(config_root, self.store.base())?;
         self.set_phase(item, QueuePhase::GeneratingCommitMessage)?;
         let (model_catalog, _model_catalog_warning) = load_tui_model_catalog(config_root);
         let profile = self.profile_for_role_or_default(config, &model_catalog, HarnessRole::Git);
@@ -9808,7 +9811,7 @@ mod tests {
     async fn selected_paths_commit_runs_and_commits() {
         let (_temp, root) = temp_git_repo();
         fs::write(root.join("README.md"), "changed\n").unwrap();
-        enqueue_selected_paths_commit(&root, vec!["README.md".to_owned()]).unwrap();
+        let id = enqueue_selected_paths_commit(&root, vec!["README.md".to_owned()]).unwrap();
 
         let fake = Arc::new(FakeHarnessAdapter::with_actions([(
             "queue_commit_message".to_owned(),
@@ -9820,11 +9823,24 @@ mod tests {
         let mut adapters = HarnessAdapterMap::new();
         adapters.insert(HarnessKind::Codex, fake.clone());
 
-        QueueStore::new(root.clone()).recover_interrupted().unwrap();
-        QueueExecutor::new(root.clone(), adapters)
-            .drain()
-            .await
-            .unwrap();
+        let queue = QueueStore::new(root.clone());
+        queue.recover_interrupted().unwrap();
+        let executor = QueueExecutor::new(root.clone(), adapters);
+        let path = crate::runtime_config::tui_document::tui_config_path(&root);
+        let stale = r#"{"workflow_overrides":{"ask":{"ask":{"harness":"opencode"}}}}"#;
+        fs::write(&path, stale).unwrap();
+        let blocked = executor.drain().await.unwrap().blocked.unwrap();
+        assert!(
+            blocked
+                .error
+                .unwrap()
+                .contains("workflow_overrides.ask.ask.harness")
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), stale);
+        assert!(fake.requests().is_empty());
+        fs::write(path, "{}").unwrap();
+        queue.retry_item(id).unwrap();
+        executor.drain().await.unwrap();
         let log = crate::git::run_git_at(&root, ["log", "-1", "--pretty=%s"]).unwrap();
         assert_eq!(log.trim(), "Update readme");
         let requests = fake.requests();

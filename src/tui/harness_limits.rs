@@ -92,17 +92,14 @@ async fn refresh_harness_limits_with_snapshot(
                 Some(limits) => HarnessLimitStatus::CodexUsage(limits),
                 None => read_codex_limit_status(|| collect_codex_limits(&base)).await,
             },
-            HarnessKind::Claude | HarnessKind::Antigravity | HarnessKind::OpenCode => {
+            HarnessKind::Claude | HarnessKind::Antigravity => HarnessLimitStatus::Unavailable {
+                reason: "no rolling percentage API".to_owned(),
+            },
+            HarnessKind::FakeCodex | HarnessKind::FakeClaude | HarnessKind::FakeAntigravity => {
                 HarnessLimitStatus::Unavailable {
-                    reason: "no rolling percentage API".to_owned(),
+                    reason: "fake harness".to_owned(),
                 }
             }
-            HarnessKind::FakeCodex
-            | HarnessKind::FakeClaude
-            | HarnessKind::FakeAntigravity
-            | HarnessKind::FakeOpenCode => HarnessLimitStatus::Unavailable {
-                reason: "fake harness".to_owned(),
-            },
         };
         entries.push(HarnessLimitEntry { harness, status });
     }
@@ -132,6 +129,9 @@ where
 }
 
 pub(super) fn configured_role_harnesses(base: &Utf8Path) -> (Vec<HarnessKind>, Option<String>) {
+    if let Err(error) = crate::runtime_config::check_launch_harness_settings(base) {
+        return (Vec::new(), Some(error.to_string()));
+    }
     let (config, warning) = load_forgra_config(base);
     let mut seen = BTreeSet::new();
     let mut harnesses = Vec::new();
@@ -424,6 +424,7 @@ async fn recheck_and_consume(
     confirmed: &SelectedResetCredit,
     timeout: Duration,
 ) -> Result<(String, Option<ProviderRateLimitDetails>)> {
+    crate::runtime_config::check_launch_harness_settings(base)?;
     let mut client = CodexProcessPool::global().borrow(base).await?;
     client.initialize().await?;
     let snapshot = parse_codex_rate_limit_payload(&client.read_rate_limits(timeout).await?)?;
@@ -761,16 +762,7 @@ fn current_epoch_secs() -> i64 {
 }
 
 fn harness_limit_label(harness: HarnessKind) -> &'static str {
-    match harness.real_kind() {
-        HarnessKind::Codex => "Codex",
-        HarnessKind::Claude => "Claude",
-        HarnessKind::Antigravity => "Antigravity",
-        HarnessKind::OpenCode => "opencode",
-        HarnessKind::FakeCodex
-        | HarnessKind::FakeClaude
-        | HarnessKind::FakeAntigravity
-        | HarnessKind::FakeOpenCode => harness.display_name(),
-    }
+    harness.real_kind().display_name()
 }
 
 #[cfg(test)]
@@ -813,6 +805,30 @@ mod refresh_tests {
                 resets_at_epoch_secs: Some(2_000),
             }],
         }
+    }
+
+    #[tokio::test]
+    async fn limits_refresh_skips_removed_harness_after_settings_change() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let path = crate::harness_config::config_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let stale = r#"{"harness_profiles":{"git":{"harness":"opencode"}}}"#;
+        std::fs::write(&path, stale).unwrap();
+        let refresh = refresh_harness_limits(root.clone()).await;
+        assert!(refresh.entries.unwrap().is_empty());
+        assert!(
+            refresh
+                .warning
+                .unwrap()
+                .contains("harness_profiles.git.harness")
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stale);
+        std::fs::write(path, "{}").unwrap();
+        assert!(
+            configured_role_harnesses(&root)
+                .0
+                .contains(&HarnessKind::Codex)
+        );
     }
 
     #[tokio::test]

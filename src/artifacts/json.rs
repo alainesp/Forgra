@@ -7,10 +7,10 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::TaskMetadata;
 use super::persistence::{
     sync_parent_dir_best_effort, write_atomic_text, write_atomic_text_noclobber,
 };
+use super::{TaskDependencyMetadata, TaskMetadata};
 
 pub fn read_json<T: DeserializeOwned>(path: impl AsRef<Path>) -> Result<T> {
     let path = path.as_ref();
@@ -48,17 +48,120 @@ pub(crate) fn read_json_or_quarantine<T: DeserializeOwned>(
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("unsupported harness '{0}' in saved run")]
+pub(crate) struct UnsupportedHarness(pub String);
+
+/// Validate the rest of a retired record with the normal serde types. The
+/// substitute exists only in memory and must never reach execution or disk.
+#[derive(Default)]
+pub(crate) struct SavedHarnessValidation(Option<UnsupportedHarness>);
+
+impl SavedHarnessValidation {
+    pub(crate) fn inspect(&mut self, record: &mut Value) {
+        if let Some(field) = record.get_mut("harness")
+            && let Some(id) = field.as_str()
+            && crate::workflows::types::removed_harness_id(id)
+        {
+            self.0
+                .get_or_insert_with(|| UnsupportedHarness(id.to_owned()));
+            *field = Value::String("codex".to_owned());
+        }
+    }
+
+    pub(crate) fn inspect_options(&mut self, options: &mut Value) {
+        for key in ["step_harness_overrides", "role_overrides"] {
+            if let Some(profiles) = options.get_mut(key).and_then(Value::as_object_mut) {
+                for profile in profiles.values_mut() {
+                    self.inspect(profile);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn require_supported(self) -> Result<()> {
+        match self.0 {
+            Some(error) => Err(error.into()),
+            None => Ok(()),
+        }
+    }
+}
+
+fn validate_task_metadata(mut value: Value) -> Result<(TaskMetadata, SavedHarnessValidation)> {
+    let mut harnesses = SavedHarnessValidation::default();
+    if let Some(steps) = value.get_mut("steps").and_then(Value::as_array_mut) {
+        for step in steps {
+            harnesses.inspect(step);
+            if let Some(invocation) = step.get_mut("latest_harness_invocation") {
+                harnesses.inspect(invocation);
+            }
+        }
+    }
+    if let Some(steps) = value
+        .pointer_mut("/graph/steps")
+        .and_then(Value::as_array_mut)
+    {
+        for step in steps {
+            harnesses.inspect(step);
+        }
+    }
+    if let Some(options) = value.get_mut("runtime_options") {
+        harnesses.inspect_options(options);
+    }
+    Ok((serde_json::from_value(value)?, harnesses))
+}
+
+fn parse_task_metadata(path: &camino::Utf8Path, value: Value) -> Result<TaskMetadata> {
+    let (metadata, harnesses) = validate_task_metadata(value)?;
+    harnesses.require_supported()?;
+    if let Some(error) = path
+        .parent()
+        .and_then(crate::launch_manifest::unsupported_manifest_harness)
+    {
+        return Err(error.into());
+    }
+    Ok(metadata)
+}
+
+pub(super) fn read_task_metadata(path: &camino::Utf8Path) -> Result<TaskMetadata> {
+    parse_task_metadata(path, read_json(path)?)
+        .with_context(|| format!("reading task metadata {path}"))
+}
+
+pub(crate) fn read_task_dependency_metadata(
+    base: &camino::Utf8Path,
+    id: Uuid,
+) -> Result<TaskDependencyMetadata> {
+    let root = super::task_root(base, id);
+    let (metadata, harnesses) =
+        validate_task_metadata(read_json(super::task_metadata_path(&root))?)?;
+    if metadata.id != id {
+        bail!("dependency task id does not match '{id}'");
+    }
+    Ok(TaskDependencyMetadata {
+        unsupported_harness: harnesses
+            .0
+            .or_else(|| crate::launch_manifest::unsupported_manifest_harness(&root)),
+        target: metadata.target,
+        status: metadata.status,
+        depends_on: metadata.depends_on,
+        parent_subtask: metadata.parent_subtask,
+        git_commit: metadata.git_commit,
+        pull_request: metadata.pull_request,
+    })
+}
+
 pub(crate) fn read_execution_task_metadata_or_quarantine(
-    path: impl AsRef<Path>,
+    path: &camino::Utf8Path,
     label: &str,
 ) -> Option<TaskMetadata> {
-    let path = path.as_ref();
     let value = read_json_or_quarantine::<Value>(path, label)?;
     if value.get("storage_layout").and_then(Value::as_str) != Some("execution_v1") {
         return None;
     }
-    match serde_json::from_value(value) {
+    match parse_task_metadata(path, value) {
         Ok(metadata) => Some(metadata),
+        Err(error) if error.is::<UnsupportedHarness>() => None,
         Err(error) => {
             quarantine_corrupt_json(path, label, &error);
             None

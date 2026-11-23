@@ -1100,7 +1100,9 @@ impl TuiApp {
             }
             return;
         }
-        let plan_profile = onboarding_plan_profile(&self.state_dir, &self.model_catalog);
+        let Some(plan_profile) = self.onboarding_plan_profile() else {
+            return;
+        };
         let plan_harness = plan_profile.harness;
         let harness_options = plan_profile.harness_options();
         let fallback = detect_project_locally(&self.base_dir);
@@ -1203,7 +1205,9 @@ impl TuiApp {
                 onboarding.detection_result.environment_setup.clone(),
             )
         };
-        let plan_profile = onboarding_plan_profile(&self.state_dir, &self.model_catalog);
+        let Some(plan_profile) = self.onboarding_plan_profile() else {
+            return;
+        };
         let plan_harness = plan_profile.harness;
         let harness_options = plan_profile.harness_options();
         let request_id = self.next_onboarding_request_id();
@@ -2166,14 +2170,21 @@ fn is_onboarding_stop_key(key: KeyEvent) -> bool {
     matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) && key.modifiers.is_empty()
 }
 
-fn onboarding_plan_profile(base: &Utf8Path, model_catalog: &HarnessCatalog) -> HarnessProfile {
-    let (config, _warning) = load_forgra_config(base);
-    let mut profile = effective_profile_for_role(&config, model_catalog, HarnessRole::WorkflowPlan);
-    if profile.harness == HarnessKind::Codex {
-        profile.model = Some("gpt-6.2-sol".to_owned());
-        profile.effort = Some("high".to_owned());
+impl TuiApp {
+    fn onboarding_plan_profile(&mut self) -> Option<HarnessProfile> {
+        if let Err(error) = crate::runtime_config::check_launch_harness_settings(&self.state_dir) {
+            self.error_message = Some(error.to_string());
+            return None;
+        }
+        let (config, _) = load_forgra_config(&self.state_dir);
+        let mut profile =
+            effective_profile_for_role(&config, &self.model_catalog, HarnessRole::WorkflowPlan);
+        if profile.harness == HarnessKind::Codex {
+            profile.model = Some("gpt-6.2-sol".to_owned());
+            profile.effort = Some("high".to_owned());
+        }
+        Some(profile)
     }
-    profile
 }
 
 pub(super) async fn detect_project_with_harness(

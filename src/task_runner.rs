@@ -690,8 +690,11 @@ struct GraphExecutionSettings {
     worktrees: WorktreeConfig,
 }
 
-fn load_graph_execution_settings(repo: &GitRepo) -> Result<GraphExecutionSettings> {
-    let config_base = &repo.root;
+fn load_graph_execution_settings(
+    config_base: &Utf8Path,
+    storage_base: &Utf8Path,
+) -> Result<GraphExecutionSettings> {
+    crate::runtime_config::check_repo_launch_harness_settings(config_base, storage_base)?;
     let harness_config = load_validated_forgra_config(config_base)
         .with_context(|| format!("loading Forgra config from git root '{config_base}'"))?;
     let (harness_config, codex_trust) = gate_repo_codex_config(config_base, harness_config)?;
@@ -712,7 +715,7 @@ pub(crate) fn validate_workflow_image_input(
 ) -> Result<()> {
     let bypassed = graph_bypass_steps(graph, options.bypass_steps())?;
     let repo = GitRepo::require(target)?;
-    let settings = load_graph_execution_settings(&repo)?;
+    let settings = load_graph_execution_settings(&repo.root, &repo.root)?;
     for step in graph
         .steps()
         .iter()
@@ -1874,7 +1877,7 @@ impl TaskRunner {
         let target = normalize_existing_dir(&input.target, "target")?;
         let repo = prepare_target(&target)?;
         let repo_root = repo.root.clone();
-        let settings = load_graph_execution_settings(&repo)?;
+        let settings = load_graph_execution_settings(&repo.root, &repo.root)?;
         let bypassed_steps = graph_bypass_steps(&graph, options.bypass_steps())?;
 
         let mut metadata = TaskMetadata::new(
@@ -1960,7 +1963,7 @@ impl TaskRunner {
         let graph = effective_prepared_graph(workflow_id, graph, &options)?;
         let target = normalize_existing_dir(&input.target, "target")?;
         let repo = prepare_target(&target)?;
-        let settings = load_graph_execution_settings(&repo)?;
+        let settings = load_graph_execution_settings(&repo.root, &repo.root)?;
         let bypassed_steps = graph_bypass_steps(&graph, options.bypass_steps())?;
 
         let mut metadata = TaskMetadata::new(
@@ -2146,7 +2149,7 @@ impl TaskRunner {
             Some(base) => normalize_existing_dir(base, "storage base")?,
             None => repo.root.clone(),
         };
-        let settings = load_graph_execution_settings(&repo)?;
+        let settings = load_graph_execution_settings(&repo.root, &storage_base)?;
         let bypassed_steps = graph_bypass_steps(&graph, options.bypass_steps())?;
 
         let mut metadata = TaskMetadata::new(
@@ -2197,8 +2200,8 @@ impl TaskRunner {
         let workflow = self.registry.require(workflow_id)?;
         let target = normalize_existing_dir(&input.target, "target")?;
         let repo = prepare_target(&target)?;
-        let settings = load_graph_execution_settings(&repo)?;
         let storage_base = normalize_existing_dir(base, "storage base")?;
+        let settings = load_graph_execution_settings(&repo.root, &storage_base)?;
         let store = ArtifactStore::find_from(&storage_base, task_id)?;
         let mut metadata = store.read_metadata()?;
         ensure_existing_workflow_task_can_be_prepared(&metadata)?;
@@ -2291,6 +2294,7 @@ impl TaskRunner {
                 metadata.status
             );
         }
+        let settings = load_graph_execution_settings(&repo.root, base)?;
         if metadata.status == TaskStatus::Backlog {
             store.set_task_status(&mut metadata, TaskStatus::Queued)?;
         }
@@ -2299,7 +2303,6 @@ impl TaskRunner {
         if matches!(metadata.status, TaskStatus::Blocked | TaskStatus::Stopped) {
             return run_outcome_from_base(base, &metadata);
         }
-        let settings = load_graph_execution_settings(&repo)?;
         let metadata_target = metadata.target.clone();
         if reconcile_pinned_skill_sources(
             &metadata_target,
@@ -2411,7 +2414,7 @@ impl TaskRunner {
         let (store, mut metadata, graph, repo) =
             self.load_existing_workflow(base, task_id, &control)?;
         persist_runtime_options_snapshot(&store, &mut metadata, &run_options)?;
-        let settings = load_graph_execution_settings(&repo)?;
+        let settings = load_graph_execution_settings(&repo.root, base)?;
         metadata =
             wait_for_run_dependencies(base, &store, metadata, TaskStatus::Queued, &control).await?;
         if dependency_wait_returned_terminal(&metadata)
@@ -2485,7 +2488,7 @@ impl TaskRunner {
         let _execution_lock = execution_store.acquire_execution_lock()?;
         let (store, mut metadata, graph, repo) =
             self.load_existing_workflow(base, task_id, &control)?;
-        let settings = load_graph_execution_settings(&repo)?;
+        let settings = load_graph_execution_settings(&repo.root, base)?;
         let run_options = restore_task_options(&metadata);
         persist_runtime_options_snapshot(&store, &mut metadata, &run_options)?;
         if !metadata.depends_on.is_empty() {
@@ -12533,7 +12536,7 @@ mod tests {
                     )?,
                     read_only_step::<ReviewResult>(
                         "review",
-                        HarnessKind::FakeOpenCode,
+                        HarnessKind::FakeClaude,
                         vec!["implement".into()],
                     )?,
                     Step::tool::<GateResult>(
@@ -12967,7 +12970,7 @@ mod tests {
                     .with_description("run checks"),
                     read_only_step::<ReviewResult>(
                         "review",
-                        HarnessKind::FakeOpenCode,
+                        HarnessKind::FakeClaude,
                         vec!["plan".into(), "implement".into(), "checks".into()],
                     )?
                     .with_automation(self.review_automation),
@@ -13101,7 +13104,7 @@ mod tests {
             .with_automation(StepAutomationMode::Manual),
             read_only_step::<ReviewResult>(
                 "review",
-                HarnessKind::FakeOpenCode,
+                HarnessKind::FakeClaude,
                 vec!["implement".into()],
             )
             .unwrap(),
@@ -13643,7 +13646,7 @@ mod tests {
                 .unwrap();
         let review = read_only_step::<ReviewResult>(
             "review",
-            HarnessKind::FakeOpenCode,
+            HarnessKind::FakeClaude,
             vec!["implement".to_owned()],
         )
         .unwrap();
@@ -13894,7 +13897,7 @@ mod tests {
                 .unwrap();
         let review = read_only_step::<ReviewResult>(
             "review",
-            HarnessKind::FakeOpenCode,
+            HarnessKind::FakeClaude,
             vec!["implement".to_owned()],
         )
         .unwrap();
@@ -14556,14 +14559,14 @@ mod tests {
     fn fake_runner(workflow: Box<dyn Workflow>, fake: Arc<FakeHarnessAdapter>) -> TaskRunner {
         let mut adapters = HarnessAdapterMap::new();
         adapters.insert(HarnessKind::Codex, fake.clone());
-        adapters.insert(HarnessKind::OpenCode, fake);
+        adapters.insert(HarnessKind::Claude, fake);
         TaskRunner::new(WorkflowRegistry::new(vec![workflow]).unwrap(), adapters)
     }
 
     fn fake_builtin_runner(fake: Arc<FakeHarnessAdapter>) -> TaskRunner {
         let mut adapters = HarnessAdapterMap::new();
         adapters.insert(HarnessKind::Codex, fake.clone());
-        adapters.insert(HarnessKind::OpenCode, fake);
+        adapters.insert(HarnessKind::Claude, fake);
         TaskRunner::new(
             WorkflowRegistry::new(crate::workflows::built_in_workflows()).unwrap(),
             adapters,
@@ -15136,12 +15139,8 @@ mod tests {
                 StepMode::ReadOnly,
             )
             .unwrap(),
-            read_only_step::<GateResult>(
-                "review",
-                HarnessKind::FakeOpenCode,
-                vec!["checks".into()],
-            )
-            .unwrap(),
+            read_only_step::<GateResult>("review", HarnessKind::FakeClaude, vec!["checks".into()])
+                .unwrap(),
         ];
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
@@ -15440,7 +15439,7 @@ mod tests {
         let options = TaskOptions::with_step_harness_overrides([(
             "plan".to_owned(),
             StepHarnessOverride {
-                harness: Some(HarnessKind::FakeOpenCode),
+                harness: Some(HarnessKind::FakeClaude),
                 model: Some("persisted-model".to_owned()),
                 ..StepHarnessOverride::default()
             },
@@ -15463,7 +15462,7 @@ mod tests {
         assert_eq!(started.status, TaskStatus::Completed);
         let requests = fake.requests();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].harness, HarnessKind::FakeOpenCode);
+        assert_eq!(requests[0].harness, HarnessKind::FakeClaude);
         assert_eq!(
             requests[0].options.model.as_deref(),
             Some("persisted-model")
@@ -16310,7 +16309,7 @@ mod tests {
     ) -> TaskRunner {
         let mut adapters = HarnessAdapterMap::new();
         adapters.insert(HarnessKind::Codex, adapter.clone());
-        adapters.insert(HarnessKind::OpenCode, adapter);
+        adapters.insert(HarnessKind::Claude, adapter);
         TaskRunner::new(WorkflowRegistry::new(vec![workflow]).unwrap(), adapters)
     }
 
@@ -16935,7 +16934,7 @@ exit 1
         )]));
         let runner = fake_runner(Box::new(AskThenPlanWorkflow), fake.clone());
         let step_override = StepHarnessOverride {
-            harness: Some(HarnessKind::FakeOpenCode),
+            harness: Some(HarnessKind::FakeClaude),
             model: Some("runtime-model".to_owned()),
             effort: Some("high".to_owned()),
             codex_service_tier: None,
@@ -16977,7 +16976,7 @@ exit 1
         assert_eq!(completed.status, TaskStatus::Completed);
         let request = fake.requests().pop().expect("plan request");
         assert_eq!(request.step_id, "plan");
-        assert_eq!(request.harness, HarnessKind::FakeOpenCode);
+        assert_eq!(request.harness, HarnessKind::FakeClaude);
         assert_eq!(request.options.model.as_deref(), Some("runtime-model"));
         assert_eq!(request.options.effort.as_deref(), Some("high"));
         assert_eq!(
@@ -23426,13 +23425,13 @@ exit 1
                 .unwrap(),
                 read_only_step::<ReviewResult>(
                     "review_a",
-                    HarnessKind::FakeOpenCode,
+                    HarnessKind::FakeClaude,
                     vec!["implement".into()],
                 )
                 .unwrap(),
                 read_only_step::<ReviewResult>(
                     "review_b",
-                    HarnessKind::FakeOpenCode,
+                    HarnessKind::FakeClaude,
                     vec!["implement".into()],
                 )
                 .unwrap(),
@@ -27473,7 +27472,7 @@ exit 1
                 .unwrap();
         let review = read_only_step::<ReviewResult>(
             "review",
-            HarnessKind::FakeOpenCode,
+            HarnessKind::FakeClaude,
             vec!["implement".into()],
         )
         .unwrap();
@@ -28481,7 +28480,7 @@ exit 1
         ]));
         let review = read_only_step::<ReviewResult>(
             "review",
-            HarnessKind::FakeOpenCode,
+            HarnessKind::FakeClaude,
             vec!["plan".into(), "implement".into(), "checks".into()],
         )
         .unwrap()
@@ -29944,7 +29943,7 @@ exit 1
         ]));
         let mut adapters = HarnessAdapterMap::new();
         adapters.insert(HarnessKind::FakeCodex, fake.clone());
-        adapters.insert(HarnessKind::FakeOpenCode, fake.clone());
+        adapters.insert(HarnessKind::FakeClaude, fake.clone());
         let runner = TaskRunner::new(
             WorkflowRegistry::new(vec![
                 Box::new(TestWorkflow { mutating: true }) as Box<dyn Workflow>
@@ -30197,6 +30196,49 @@ exit 1
     }
 
     #[tokio::test]
+    async fn prepared_start_reports_removed_harness_before_waiting_for_dependencies() {
+        let (_temp, target) = temp_git_repo();
+        let dependency = create_run_with_status(&target, "dependency", TaskStatus::Running);
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([]));
+        let runner = fake_runner(Box::new(TestWorkflow { mutating: false }), fake.clone());
+        let prepared = runner
+            .create_pending_with_options(
+                "readonly",
+                WorkflowInput {
+                    user_prompt: "test".into(),
+                    target: target.clone(),
+                    input: None,
+                    image_attachments: Vec::new(),
+                },
+                1,
+                TaskOptions::default().with_depends_on([dependency.id]),
+            )
+            .unwrap();
+        let path = crate::runtime_config::tui_document::tui_config_path(&target);
+        let stale = r#"{"composer":{"interactive_harness":"opencode"}}"#;
+        fs::write(&path, stale).unwrap();
+        // A cancelled wait would immediately return Stopped if start entered polling.
+        let control = TaskControl::default();
+        control.cancellation_token.cancel();
+        let error = runner
+            .start_prepared(&target, prepared.task_id, control)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("composer.interactive_harness"));
+        assert!(error.to_string().contains("tui.json"));
+        assert!(fake.requests().is_empty());
+        assert_eq!(fs::read_to_string(path).unwrap(), stale);
+        assert_eq!(
+            ArtifactStore::open(&target, prepared.task_id)
+                .unwrap()
+                .read_metadata()
+                .unwrap()
+                .status,
+            TaskStatus::Backlog
+        );
+    }
+
+    #[tokio::test]
     async fn run_with_dependencies_waits_until_dependency_is_applied() {
         let (_temp, target) = temp_git_repo();
         let dependency = create_run_with_status(&target, "dependency", TaskStatus::Running);
@@ -30257,6 +30299,8 @@ exit 1
             .set_task_status(&mut dependency_metadata, TaskStatus::Completed)
             .unwrap();
 
+        // Bound the dependency poll independently of the subsequent Git and
+        // worktree operations, which can take longer on a busy machine.
         let outcome = match tokio::time::timeout(Duration::from_secs(60), &mut run).await {
             Ok(result) => result,
             Err(_) => {

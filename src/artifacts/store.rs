@@ -404,7 +404,7 @@ impl ArtifactStore {
     }
 
     pub fn read_metadata(&self) -> Result<TaskMetadata> {
-        read_json(self.metadata_path())
+        super::json::read_task_metadata(&self.metadata_path())
     }
 
     pub fn replace_metadata(&self, metadata: &TaskMetadata) -> Result<()> {
@@ -1161,7 +1161,10 @@ impl ArtifactStore {
 
     fn ensure_execution_layout_task(&self) -> Result<TaskMetadata> {
         let path = self.metadata_path();
-        let metadata = read_json::<TaskMetadata>(&path).map_err(|_| {
+        let metadata = super::json::read_task_metadata(&path).map_err(|error| {
+            if let Ok(unsupported) = error.downcast::<UnsupportedHarness>() {
+                return unsupported.into();
+            }
             anyhow!(
                 "task '{}' was not found under the execution-v1 storage layout",
                 self.task_id
@@ -1242,7 +1245,11 @@ impl ArtifactStore {
             return Ok(());
         };
         let base = self.storage_base()?;
-        let parent_store = ArtifactStore::find_from(&base, parent_subtask.parent_task_id)?;
+        let parent_store = match ArtifactStore::find_from(&base, parent_subtask.parent_task_id) {
+            Ok(store) => store,
+            Err(error) if error.is::<UnsupportedHarness>() => return Ok(()),
+            Err(error) => return Err(error),
+        };
         let mut parent = parent_store.read_metadata()?;
         if !matches!(parent.kind, TaskKind::SubtaskGroup { .. }) {
             return Ok(());
@@ -1254,10 +1261,9 @@ impl ArtifactStore {
         let mut first_non_completed = None;
         let mut latest_completed_patch = None;
         for child in &subtasks.children {
-            let child_store = ArtifactStore::find_from(&base, child.task_id)?;
-            let child_metadata = child_store.read_metadata()?;
+            let child_metadata = read_task_dependency_metadata(&base, child.task_id)?;
             if child_metadata.status == TaskStatus::Completed {
-                let patch_path = child_store.final_patch_path();
+                let patch_path = task_final_patch_path(&task_root(&base, child.task_id));
                 latest_completed_patch = Some(patch_path.exists().then_some(patch_path));
             } else if first_non_completed.is_none() {
                 first_non_completed = Some(child_metadata.status);

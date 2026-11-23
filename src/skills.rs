@@ -14,14 +14,12 @@ use crate::workflows::types::HarnessKind;
 const PROJECT_SKILL_ROOTS: &[&str] = &[
     ".agents/skills",
     ".claude/skills",
-    ".opencode/skills",
     ".gemini/antigravity-cli/skills",
 ];
 const GLOBAL_SKILL_ROOTS: &[&str] = &[
     ".agents/skills",
     ".codex/skills",
     ".claude/skills",
-    ".config/opencode/skills",
     ".gemini/antigravity-cli/skills",
 ];
 const SKILL_FILE: &str = "SKILL.md";
@@ -222,9 +220,7 @@ pub fn skill_command_token(harness: HarnessKind, skill: &str) -> String {
         HarnessKind::Claude
         | HarnessKind::FakeClaude
         | HarnessKind::Antigravity
-        | HarnessKind::FakeAntigravity
-        | HarnessKind::OpenCode
-        | HarnessKind::FakeOpenCode => format!("/{skill}"),
+        | HarnessKind::FakeAntigravity => format!("/{skill}"),
     }
 }
 
@@ -363,10 +359,6 @@ mod tests {
             "/grill-me task"
         );
         assert_eq!(
-            apply_skill_prompt(HarnessKind::OpenCode, Some("grill-me"), "task"),
-            "/grill-me task"
-        );
-        assert_eq!(
             apply_skill_prompt(HarnessKind::Codex, Some("grill-me"), "   "),
             "$grill-me"
         );
@@ -404,7 +396,7 @@ mod tests {
         let registry = SkillRegistry::discover_with_home(&project, Some(home)).unwrap();
         assert_eq!(
             registry.names().collect::<Vec<_>>(),
-            ["agy-skill", "claude-plan", "grill-me", "open-skill"]
+            ["agy-skill", "claude-plan", "grill-me"]
         );
         assert_eq!(registry.get("grill-me").unwrap().sources.len(), 2);
         assert!(registry.warnings().is_empty());

@@ -19,7 +19,6 @@ pub(in crate::tui) enum PricingPeriod {
     Gpt4Retired,
     AudioRetired,
     CyberPreviewRetired,
-    UltrafastUtc,
     UltrafastList,
     LegacyCodexRetired,
 }
@@ -30,8 +29,6 @@ impl PricingPeriod {
             Self::LegacyCodexRetired
         } else if now >= datetime!(2027-03-01 08:00 UTC) {
             Self::UltrafastList
-        } else if now >= datetime!(2027-03-01 00:00 UTC) {
-            Self::UltrafastUtc
         } else if now >= datetime!(2027-02-01 00:00 UTC) {
             Self::CyberPreviewRetired
         } else if now >= datetime!(2027-01-20 00:00 UTC) {

@@ -6,7 +6,6 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -284,30 +283,21 @@ fn apply_claude_usage_details(record: &mut RequestUsageRecord, usage: &Value) {
     }
 }
 
-enum Source {
-    Claude {
-        projects: PathBuf,
-        file: Option<PathBuf>,
-        provider: String,
-    },
-    OpenCode {
-        database: PathBuf,
-        session: Option<String>,
-        seq: i64,
-        models: BTreeMap<String, (String, Option<String>)>,
-    },
-}
-
 pub(crate) struct UsageCapture {
     pub(crate) args: Vec<OsString>,
     launch_id: String,
     offset: u64,
     next_poll: Instant,
-    source: Source,
+    projects: PathBuf,
+    file: Option<PathBuf>,
+    provider: String,
 }
 
 impl UsageCapture {
     pub(crate) fn new(kind: HarnessKind, environment: &ProjectCommandEnvironment) -> Option<Self> {
+        if kind.real_kind() != HarnessKind::Claude {
+            return None;
+        }
         let var = |key: &str| {
             environment
                 .variables()
@@ -317,72 +307,40 @@ impl UsageCapture {
                 .or_else(|| std::env::var_os(key))
         };
         let id = Uuid::new_v4().to_string();
-        let mut args = Vec::new();
-        let source = match kind.real_kind() {
-            HarnessKind::Claude => {
-                let config = var("CLAUDE_CONFIG_DIR")
-                    .map(PathBuf::from)
-                    .or_else(|| std::env::home_dir().map(|p| p.join(".claude")))?;
-                args.extend(["--session-id".into(), id.clone().into()]);
-                let provider = [
-                    ("CLAUDE_CODE_USE_BEDROCK", "bedrock"),
-                    ("CLAUDE_CODE_USE_VERTEX", "vertex"),
-                    ("CLAUDE_CODE_USE_FOUNDRY", "foundry"),
-                ]
-                .into_iter()
-                .find(|(key, _)| var(key).is_some_and(|v| v == "1" || v == "true"))
-                .map(|(_, p)| p)
-                .unwrap_or_else(|| {
-                    if var("ANTHROPIC_BASE_URL").is_some_and(|v| {
-                        v.to_string_lossy().trim_end_matches('/') != "https://api.anthropic.com"
-                    }) {
-                        "gateway"
-                    } else {
-                        "anthropic"
-                    }
-                });
-                Source::Claude {
-                    projects: config.join("projects"),
-                    file: None,
-                    provider: provider.to_owned(),
-                }
+        let config = var("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .or_else(|| std::env::home_dir().map(|p| p.join(".claude")))?;
+        let provider = [
+            ("CLAUDE_CODE_USE_BEDROCK", "bedrock"),
+            ("CLAUDE_CODE_USE_VERTEX", "vertex"),
+            ("CLAUDE_CODE_USE_FOUNDRY", "foundry"),
+        ]
+        .into_iter()
+        .find(|(key, _)| var(key).is_some_and(|v| v == "1" || v == "true"))
+        .map(|(_, p)| p)
+        .unwrap_or_else(|| {
+            if var("ANTHROPIC_BASE_URL").is_some_and(|v| {
+                v.to_string_lossy().trim_end_matches('/') != "https://api.anthropic.com"
+            }) {
+                "gateway"
+            } else {
+                "anthropic"
             }
-            HarnessKind::OpenCode => {
-                args.extend(["--title".into(), format!("Forgra {id}").into()]);
-                let database = var("OPENCODE_DB").map(PathBuf::from).unwrap_or_else(|| {
-                    var("XDG_DATA_HOME")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| {
-                            std::env::home_dir()
-                                .unwrap_or_default()
-                                .join(".local/share")
-                        })
-                        .join("opencode/opencode.db")
-                });
-                Source::OpenCode {
-                    database,
-                    session: None,
-                    seq: -1,
-                    models: BTreeMap::new(),
-                }
-            }
-            _ => return None,
-        };
+        });
         Some(Self {
-            args,
+            args: vec!["--session-id".into(), id.clone().into()],
             launch_id: id,
             offset: 0,
             next_poll: Instant::now(),
-            source,
+            projects: config.join("projects"),
+            file: None,
+            provider: provider.to_owned(),
         })
     }
 
     /// Claude's result envelope supplies per-model totals when transcripts are disabled.
     /// Fill only the portion not already represented by individual assistant messages.
     pub(crate) fn claude_result(&self, event: &Value, ledger: &mut UsageLedger) -> bool {
-        let Source::Claude { provider, .. } = &self.source else {
-            return false;
-        };
         if event["type"] != "result" || event["session_id"] != self.launch_id {
             return false;
         }
@@ -403,7 +361,7 @@ impl UsageCapture {
                     .entry(model.clone())
                     .or_insert_with(|| RequestUsageRecord {
                         model,
-                        provider: Some(provider.clone()),
+                        provider: Some(self.provider.clone()),
                         cache_write_input_tokens: Some(0),
                         ..Default::default()
                     });
@@ -446,36 +404,20 @@ impl UsageCapture {
             return;
         }
         self.next_poll = Instant::now() + Duration::from_millis(500);
-        match &mut self.source {
-            Source::Claude {
-                projects,
-                file,
-                provider,
-            } => {
-                if file.is_none() {
-                    let Ok(dirs) = std::fs::read_dir(projects) else {
-                        return;
-                    };
-                    let name = format!("{}.jsonl", self.launch_id);
-                    *file = dirs
-                        .flatten()
-                        .map(|d| d.path().join(&name))
-                        .find(|p| p.is_file());
-                }
-                if let Some(path) = file {
-                    read_new_lines(path, &mut self.offset, |event| {
-                        claude_record(event, &self.launch_id, provider, ledger)
-                    });
-                }
-            }
-            Source::OpenCode {
-                database,
-                session,
-                seq,
-                models,
-            } => {
-                let _ = opencode_events(database, &self.launch_id, session, seq, models, ledger);
-            }
+        if self.file.is_none() {
+            let Ok(dirs) = std::fs::read_dir(&self.projects) else {
+                return;
+            };
+            let name = format!("{}.jsonl", self.launch_id);
+            self.file = dirs
+                .flatten()
+                .map(|d| d.path().join(&name))
+                .find(|p| p.is_file());
+        }
+        if let Some(path) = &self.file {
+            read_new_lines(path, &mut self.offset, |event| {
+                claude_record(event, &self.launch_id, &self.provider, ledger)
+            });
         }
     }
 }
@@ -524,109 +466,6 @@ fn read_new_lines<T: serde::de::DeserializeOwned>(
         *offset += length;
         length = 0;
     }
-}
-
-// Read the persisted event stream from the session opened with our unique launch title.
-// Select billing metadata in SQLite so prompts, tool arguments and responses never enter the ledger.
-fn opencode_events(
-    database: &Path,
-    launch: &str,
-    session: &mut Option<String>,
-    seq: &mut i64,
-    models: &mut BTreeMap<String, (String, Option<String>)>,
-    ledger: &mut UsageLedger,
-) -> rusqlite::Result<()> {
-    let db = Connection::open_with_flags(
-        database,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    db.busy_timeout(Duration::ZERO)?;
-    if session.is_none() {
-        *session = Some(db.query_row(
-            "SELECT id FROM session WHERE title=?1 AND parent_id IS NULL LIMIT 1",
-            [format!("Forgra {launch}")],
-            |r| r.get(0),
-        )?);
-    }
-    let Some(session) = session.as_deref() else {
-        return Ok(());
-    };
-    let mut query = db.prepare(
-        "SELECT seq, coalesce(data->>'$.info.id', data->>'$.assistantMessageID'),
-                coalesce(data->>'$.info.modelID', data->>'$.model.id'),
-                coalesce(data->>'$.info.providerID', data->>'$.model.providerID'),
-                coalesce(data->'$.info.tokens', data->'$.tokens'), data->>'$.info.serviceTier'
-         FROM event WHERE aggregate_id=?1 AND seq>?2 AND
-              ((type LIKE 'message.updated%' AND data->>'$.info.role'='assistant')
-               OR type LIKE 'session.step.started%' OR type LIKE 'session.step.ended%')
-         ORDER BY seq",
-    )?;
-    let mut rows = query.query(rusqlite::params![session, *seq])?;
-    while let Some(row) = rows.next()? {
-        *seq = row.get(0)?;
-        let Some(id) = row.get::<_, Option<String>>(1)? else {
-            continue;
-        };
-        let model: Option<String> = row.get(2)?;
-        let provider: Option<String> = row.get(3)?;
-        if let Some(model) = model {
-            models.insert(id.clone(), (model, provider));
-        }
-        let Some(tokens) = row
-            .get::<_, Option<String>>(4)?
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        else {
-            continue;
-        };
-        let mut record = counts(
-            &tokens["input"],
-            &tokens["output"],
-            &tokens["cache"]["read"],
-            &tokens["cache"]["write"],
-        );
-        record.output_tokens = record
-            .output_tokens
-            .saturating_add(tokens["reasoning"].as_u64().unwrap_or_default());
-        if let Some((model, provider)) = models.get(&id) {
-            record.model = Some(model.clone());
-            record.provider = provider.clone();
-        }
-        if record.provider.is_none() {
-            record.provider = Some("unknown".into());
-        }
-        record.service_tier = row.get(5)?;
-        ledger.observe(session, &id, record);
-    }
-    // session.usage.updated is transient. Its cumulative counters are persisted on the session.
-    let cumulative = db.query_row(
-        "SELECT tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write
-         FROM session WHERE id=?1",
-        [session],
-        |row| {
-            let mut counters = [0u64; 5];
-            for (i, count) in counters.iter_mut().enumerate() {
-                let value: i64 = row.get(i)?;
-                *count = u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(i, value))?;
-            }
-            Ok(counters)
-        },
-    );
-    if let Ok([input, output, reasoning, read, write]) = cumulative {
-        ledger.set_totals(
-            session,
-            BTreeMap::from([(
-                None,
-                RequestUsageRecord {
-                    input_tokens: input.saturating_add(read).saturating_add(write),
-                    output_tokens: output.saturating_add(reasoning),
-                    cached_input_tokens: read,
-                    cache_write_input_tokens: Some(write),
-                    ..Default::default()
-                },
-            )]),
-        );
-    }
-    Ok(())
 }
 
 #[cfg(test)]

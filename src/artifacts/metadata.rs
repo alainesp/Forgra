@@ -838,6 +838,26 @@ pub struct TaskMetadata {
     pub graph: Option<WorkflowGraph>,
 }
 
+/// Historical facts used by dependents, including after a harness is retired.
+pub(crate) struct TaskDependencyMetadata {
+    pub unsupported_harness: Option<UnsupportedHarness>,
+    pub target: Utf8PathBuf,
+    pub status: TaskStatus,
+    pub depends_on: Vec<Uuid>,
+    pub parent_subtask: Option<TaskParentSubtask>,
+    pub git_commit: Option<TaskGitCommit>,
+    pub pull_request: Option<TaskPullRequest>,
+}
+
+impl TaskDependencyMetadata {
+    pub(crate) fn execution_blocker(&self) -> Option<&UnsupportedHarness> {
+        match self.status {
+            TaskStatus::Completed | TaskStatus::CompletedPendingDelivery => None,
+            _ => self.unsupported_harness.as_ref(),
+        }
+    }
+}
+
 impl TaskMetadata {
     pub(crate) fn compact_implementation_rework(&self) -> bool {
         self.prompt_snapshot

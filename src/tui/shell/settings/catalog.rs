@@ -238,14 +238,16 @@ pub(in crate::tui) fn model_picker_entries(
     catalog: &HarnessCatalog,
     harness: HarnessKind,
 ) -> Vec<PickerEntry> {
+    picker_entries_for_models(harness, catalog.selectable_models_for_harness(harness))
+}
+
+pub(in crate::tui) fn picker_entries_for_models(
+    harness: HarnessKind,
+    models: Vec<HarnessModel>,
+) -> Vec<PickerEntry> {
     automatic_acp_entry(harness)
         .into_iter()
-        .chain(
-            catalog
-                .selectable_models_for_harness(harness)
-                .into_iter()
-                .map(model_picker_entry),
-        )
+        .chain(models.into_iter().map(model_picker_entry))
         .collect()
 }
 
@@ -255,11 +257,19 @@ pub(in crate::tui) fn effort_picker_entries(
     model: Option<&str>,
     saved_effort: Option<&str>,
 ) -> Vec<PickerEntry> {
-    let mut values = Vec::new();
     let catalog_efforts = model
         .and_then(|model| catalog.efforts_for_model(harness, model))
         .filter(|efforts| !efforts.is_empty());
     let efforts = catalog_efforts.unwrap_or_else(|| catalog.fallback_efforts_for_harness(harness));
+    picker_entries_for_efforts(harness, efforts, saved_effort)
+}
+
+pub(in crate::tui) fn picker_entries_for_efforts(
+    harness: HarnessKind,
+    efforts: Vec<String>,
+    saved_effort: Option<&str>,
+) -> Vec<PickerEntry> {
+    let mut values = Vec::new();
     for effort in efforts {
         push_picker_value(&mut values, effort);
     }

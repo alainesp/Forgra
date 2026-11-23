@@ -290,7 +290,7 @@ impl TuiApp {
                             .and_then(|index| entries.get(index).map(|entry| entry.value.clone()))
                             .unwrap_or(value);
                         let mut profile = self.effective_role_profile(role);
-                        profile.model = normalized_optional_value(Some(&model));
+                        profile.select_model(&self.model_catalog, &model);
                         if profile.codex_service_tier == Some(CodexServiceTier::Fast)
                             && self
                                 .model_catalog

@@ -628,7 +628,7 @@ async fn antigravity_selects_only_advertised_defaults_before_the_first_prompt() 
 }
 
 #[tokio::test]
-async fn open_supports_grouped_config_options_and_custom_non_plan_mode() {
+async fn antigravity_open_sets_advertised_model_then_effort_and_custom_non_plan_mode() {
     let (a, b) = tokio::io::duplex(8192);
     let (mut client, mut server) = (wire(a), wire(b));
     let (_temp, root) = crate::test_support::temp_utf8_dir();
@@ -641,7 +641,8 @@ async fn open_supports_grouped_config_options_and_custom_non_plan_mode() {
     };
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions {
-        model: Some("Gemini Pro".into()),
+        model: Some("Gemini 4 Neon".into()),
+        effort: Some("XHigh".into()),
         ..Default::default()
     };
     let turn = Turn {
@@ -665,7 +666,7 @@ async fn open_supports_grouped_config_options_and_custom_non_plan_mode() {
             "options": [
                 {"group": "gemini", "name": "Gemini", "options": [
                     {"value": "gemini-flash", "name": "Gemini Flash"},
-                    {"value": "gemini-pro", "name": "Gemini Pro"}
+                    {"value": "gemini-4-neon", "name": "Gemini 4 Neon"}
                 ]}
             ]
         },
@@ -690,7 +691,7 @@ async fn open_supports_grouped_config_options_and_custom_non_plan_mode() {
         session.select_option_entries("model").unwrap(),
         vec![
             ("Gemini Flash".into(), "gemini-flash".into()),
-            ("Gemini Pro".into(), "gemini-pro".into()),
+            ("Gemini 4 Neon".into(), "gemini-4-neon".into()),
         ]
     );
     assert_eq!(
@@ -710,9 +711,24 @@ async fn open_supports_grouped_config_options_and_custom_non_plan_mode() {
             .unwrap();
         let set_model = server.read().await.unwrap();
         assert_eq!(set_model["method"], "session/set_config_option");
-        assert_eq!(set_model["params"]["value"], "gemini-pro");
+        assert_eq!(set_model["params"]["value"], "gemini-4-neon");
+        let mut updated = config_options.clone();
+        updated.as_array_mut().unwrap().push(json!({
+            "id": "thought_level", "category": "thought_level", "currentValue": "high",
+            "options": [{"value": "high", "name": "High"}, {"value": "xhigh", "name": "Extra"}]
+        }));
         server
-            .send(json!({"id":set_model["id"],"result":{"configOptions":config_options}}))
+            .send(json!({"id":set_model["id"],"result":{"configOptions":updated}}))
+            .await
+            .unwrap();
+        let effort = server.read().await.unwrap();
+        assert_eq!(effort["method"], "session/set_config_option");
+        assert_eq!(
+            effort["params"],
+            json!({"sessionId":"s", "configId":"thought_level","value":"xhigh"})
+        );
+        server
+            .send(json!({"id":effort["id"],"result":{}}))
             .await
             .unwrap();
         let mode = server.read().await.unwrap();
@@ -751,6 +767,54 @@ async fn open_supports_grouped_config_options_and_custom_non_plan_mode() {
     );
     assert_eq!(outcome.usage.tokens_read, 5);
     assert_eq!(outcome.usage.tokens_written, 2);
+}
+
+#[test]
+fn antigravity_combined_acp_choices_resolve_to_the_advertised_variant() {
+    let session = Session {
+        session_id: "s".into(),
+        cwd: ".".into(),
+        images: None,
+        commands: Value::Null,
+        config: json!([{"id":"model","currentValue":"opaque-high","options":[
+            {"value":"opaque-high","name":"Gemini 4 Neon (High)"},
+            {"value":"opaque-extra","name":"Gemini 4 Neon (XHigh)"},
+            {"value":"orchestrator","name":"Orchestrator (Neon)"},
+            {"value":"g1-pro","name":"Orchestrator (Argon)"}
+        ]}]),
+    };
+    let catalog = session
+        .model_catalog(&HarnessCatalogEntry::default())
+        .unwrap();
+    assert_eq!(catalog.models.len(), 3);
+    assert_eq!(catalog.models[0].efforts, ["High", "XHigh"]);
+    let mut options = HarnessOptions {
+        model: Some("Gemini 4 Neon".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        session
+            .provider_model_selection(options.model.as_deref(), options.effort.as_deref(), true)
+            .unwrap(),
+        (Some("opaque-high".into()), None)
+    );
+    options.effort = Some("XHigh".into());
+    assert_eq!(
+        session
+            .provider_model_selection(options.model.as_deref(), options.effort.as_deref(), true)
+            .unwrap(),
+        (Some("opaque-extra".into()), None)
+    );
+    options.model = Some("Orchestrator".into());
+    for (qualifier, id) in [("Neon", "orchestrator"), ("Argon", "g1-pro")] {
+        options.effort = Some(qualifier.into());
+        assert_eq!(
+            session
+                .provider_model_selection(options.model.as_deref(), options.effort.as_deref(), true)
+                .unwrap(),
+            (Some(id.into()), None)
+        );
+    }
 }
 
 #[tokio::test]

@@ -3693,21 +3693,23 @@ impl TuiApp {
             return false;
         }
         let workflow_id = self.composer.workflow_id.clone();
-        let reset_fast = self.composer_workflow_step(step_id).is_some_and(|step| {
-            let mut profile = self.effective_workflow_step_profile(&workflow_id, &step);
-            profile.model = normalized_optional_value(Some(model));
-            self.workflow_node_override(&workflow_id, step_id)
-                .is_some_and(|override_config| {
-                    override_config.codex_service_tier == Some(CodexServiceTierOverride::Fast)
-                })
-                && self
-                    .model_catalog
-                    .codex_fast_capability(profile.model.as_deref())
-                    == CodexFastCapability::Unsupported
-        });
+        let Some(step) = self.composer_workflow_step(step_id) else {
+            return false;
+        };
+        let mut profile = self.workflow_step_picker_profile(&workflow_id, &step);
+        profile.select_model(&self.model_catalog, model);
+        let reset_fast = self
+            .model_catalog
+            .codex_fast_capability(profile.model.as_deref())
+            == CodexFastCapability::Unsupported;
         self.update_workflow_node_override(&workflow_id, step_id, |override_config| {
-            override_config.model = normalized_optional_value(Some(model));
-            if reset_fast {
+            override_config.model = profile.model;
+            if profile.harness.real_kind() == HarnessKind::Antigravity {
+                override_config.effort = profile.effort;
+            }
+            if reset_fast
+                && override_config.codex_service_tier == Some(CodexServiceTierOverride::Fast)
+            {
                 override_config.codex_service_tier = None;
             }
         })
@@ -3718,7 +3720,16 @@ impl TuiApp {
             return false;
         }
         let workflow_id = self.composer.workflow_id.clone();
+        let profile = self
+            .composer_workflow_step(step_id)
+            .map(|step| self.effective_workflow_step_profile(&workflow_id, &step));
         self.update_workflow_node_override(&workflow_id, step_id, |override_config| {
+            if override_config.model.is_some()
+                && let Some(profile) =
+                    profile.filter(|p| p.harness.real_kind() == HarnessKind::Antigravity)
+            {
+                override_config.model = profile.model;
+            }
             override_config.effort = normalized_optional_value(Some(effort));
         })
     }
@@ -4098,25 +4109,28 @@ impl TuiApp {
                     let model = selected_preset
                         .and_then(|index| entries.get(index).map(|entry| entry.value.clone()))
                         .unwrap_or(value);
-                    let model = normalized_optional_value(Some(&model));
-                    if self.composer.active_harness() == InteractiveHarness::Antigravity
-                        && let Some(tab) = self.focused_acp_session_mut()
-                    {
-                        let previous = tab
-                            .acp_edits
-                            .model
-                            .as_deref()
-                            .or_else(|| tab.acp_settings.as_ref()?.current_value("model"));
-                        let changed = previous != model.as_deref();
-                        if changed {
-                            tab.acp_edits.effort = None;
+                    if self.composer.active_harness() == InteractiveHarness::Antigravity {
+                        let current = self.composer_picker_config(
+                            InteractiveHarness::Antigravity,
+                            self.composer.interactive_preset,
+                        );
+                        let selected = self
+                            .composer_antigravity_catalog()
+                            .select_antigravity_model(
+                                current.model.as_deref(),
+                                current.effort.as_deref(),
+                                &model,
+                            );
+                        if let Some(tab) = self.focused_acp_session_mut() {
+                            tab.acp_edits.model.clone_from(&selected.0);
+                            tab.acp_edits.effort.clone_from(&selected.1);
                         }
-                        tab.acp_edits.model = model.clone();
-                        if changed {
-                            self.composer.active_target_config_mut().effort = None;
-                        }
+                        let target = self.composer.active_target_config_mut();
+                        (target.model, target.effort) = selected;
+                    } else {
+                        self.composer.active_target_config_mut().model =
+                            normalized_optional_value(Some(&model));
                     }
-                    self.composer.active_target_config_mut().model = model;
                     let active = self.composer.active_target_config();
                     if active.codex_service_tier == Some(CodexServiceTierOverride::Fast)
                         && self
@@ -4182,6 +4196,16 @@ impl TuiApp {
                         let effort = selected_entry
                             .and_then(|index| entries.get(index).map(|entry| entry.value.clone()))
                             .unwrap_or(value);
+                        if self.composer.active_harness() == InteractiveHarness::Antigravity {
+                            let catalog = self.composer_antigravity_catalog();
+                            let target = self.composer.active_target_config_mut();
+                            target.model = catalog
+                                .antigravity_selection(
+                                    target.model.as_deref(),
+                                    target.effort.as_deref(),
+                                )
+                                .0;
+                        }
                         self.composer.active_target_config_mut().effort =
                             normalized_optional_value(Some(&effort));
                         if self.composer.active_harness() == InteractiveHarness::Antigravity
@@ -4313,14 +4337,7 @@ impl TuiApp {
                         let model = selected_entry
                             .and_then(|index| entries.get(index).map(|entry| entry.value.clone()))
                             .unwrap_or(value);
-                        let workflow_id = self.composer.workflow_id.clone();
-                        self.update_workflow_node_override(
-                            &workflow_id,
-                            &step_id,
-                            |override_config| {
-                                override_config.model = normalized_optional_value(Some(&model));
-                            },
-                        );
+                        self.commit_composer_workflow_model_value(&step_id, &model);
                     }
                     _ => {
                         self.composer.popover = Some(ComposerPopover::WorkflowModel {
@@ -4389,14 +4406,7 @@ impl TuiApp {
                         let effort = selected_entry
                             .and_then(|index| entries.get(index).map(|entry| entry.value.clone()))
                             .unwrap_or(value);
-                        let workflow_id = self.composer.workflow_id.clone();
-                        self.update_workflow_node_override(
-                            &workflow_id,
-                            &step_id,
-                            |override_config| {
-                                override_config.effort = normalized_optional_value(Some(&effort));
-                            },
-                        );
+                        self.commit_composer_workflow_effort_value(&step_id, &effort);
                     }
                     _ => {
                         self.composer.popover = Some(ComposerPopover::WorkflowEffort {
@@ -6587,24 +6597,28 @@ impl TuiApp {
         }
     }
 
-    fn acp_picker_entries(&self, category: &str) -> Option<Vec<PickerEntry>> {
-        if self.composer.active_harness() != InteractiveHarness::Antigravity {
-            return None;
-        }
-        Some(
-            self.focused_acp_settings()?
-                .select_option_entries(category)?
-                .into_iter()
-                .map(|(label, value)| PickerEntry { label, value })
-                .collect(),
-        )
+    fn composer_antigravity_catalog(&self) -> crate::harness_catalog::HarnessCatalogEntry {
+        let discovered = self.model_catalog.harness(HarnessKind::Antigravity);
+        self.focused_acp_settings()
+            .and_then(|s| s.model_catalog(&discovered))
+            .unwrap_or(discovered)
     }
     fn composer_model_entries(&self) -> Vec<PickerEntry> {
-        if let Some(entries) = self.acp_picker_entries("model") {
-            return entries;
-        }
         let harness = self.composer.active_harness();
         let target_config = self.composer.active_target_config();
+        if harness == InteractiveHarness::Antigravity {
+            let catalog = self.composer_antigravity_catalog();
+            let mut entries =
+                picker_entries_for_models(harness.harness_kind(), catalog.models.clone());
+            if self.focused_acp_settings().is_none() {
+                for preset in target_config.model_presets {
+                    if let (Some(name), _) = catalog.antigravity_selection(Some(&preset), None) {
+                        push_composer_picker_entry(&mut entries, name);
+                    }
+                }
+            }
+            return entries;
+        }
         let mut entries = model_picker_entries(&self.model_catalog, harness.harness_kind());
         for preset in target_config.model_presets {
             push_composer_picker_entry(&mut entries, preset);
@@ -6617,31 +6631,13 @@ impl TuiApp {
         harness: InteractiveHarness,
         preset: InteractivePreset,
     ) -> ComposerTargetConfig {
+        if harness == InteractiveHarness::Antigravity && self.focused_acp_settings().is_some() {
+            return self.composer_picker_config(harness, preset);
+        }
         let mut config = self.composer_launch_target_config(harness, preset, &self.forgra_config);
         if harness == InteractiveHarness::Antigravity {
-            if let Some(tab) = self.focused_acp_session()
-                && let Some(session) = &tab.acp_settings
-            {
-                config = self.composer_picker_config(harness, preset);
-                if let Some(label) = config
-                    .model
-                    .as_deref()
-                    .and_then(|m| session.option_label("model", m))
-                {
-                    config.model = Some(label.to_owned());
-                }
-                if !session.changes_model(tab.acp_edits.model.as_deref())
-                    && let Some(label) = config
-                        .effort
-                        .as_deref()
-                        .and_then(|e| session.option_label("thought_level", e))
-                {
-                    config.effort = Some(label.to_owned());
-                }
-            } else {
-                self.model_catalog
-                    .preview_antigravity_selection(&mut config.model, &mut config.effort);
-            }
+            self.model_catalog
+                .preview_antigravity_selection(&mut config.model, &mut config.effort);
         }
         config
     }
@@ -6663,16 +6659,16 @@ impl TuiApp {
         if let Some(tab) = self.focused_acp_session()
             && let Some(session) = &tab.acp_settings
         {
-            config.model = tab
-                .acp_edits
-                .model
-                .clone()
-                .or_else(|| session.current_value("model").map(str::to_owned));
+            let (model, effort) = session.current_model_selection();
+            config.model = tab.acp_edits.model.clone().or(model);
             config.effort = tab.acp_edits.effort.clone();
             if config.effort.is_none() && !session.changes_model(tab.acp_edits.model.as_deref()) {
-                config.effort = session.current_value("thought_level").map(str::to_owned);
+                config.effort = effort;
             }
         }
+        (config.model, config.effort) = self
+            .composer_antigravity_catalog()
+            .antigravity_selection(config.model.as_deref(), config.effort.as_deref());
         config
     }
 
@@ -6693,12 +6689,20 @@ impl TuiApp {
             config.codex_service_tier = None;
         }
         if harness_kind == HarnessKind::Antigravity {
-            if let Some(profile) =
-                crate::harness_config::profile_for_role(profiles, interactive_preset_role(preset))
+            let catalog = self.model_catalog.harness(harness_kind);
+            (config.model, config.effort) =
+                catalog.antigravity_selection(config.model.as_deref(), config.effort.as_deref());
+            if config.model.is_none()
+                && let Some(profile) = crate::harness_config::profile_for_role(
+                    profiles,
+                    interactive_preset_role(preset),
+                )
                 && profile.harness.real_kind() == harness_kind
             {
-                config.model = config.model.or_else(|| profile.model.clone());
-                config.effort = config.effort.or_else(|| profile.effort.clone());
+                (config.model, config.effort) = catalog.antigravity_selection(
+                    profile.model.as_deref(),
+                    config.effort.as_deref().or(profile.effort.as_deref()),
+                );
             }
             return config;
         }
@@ -6749,17 +6753,22 @@ impl TuiApp {
     }
 
     fn composer_effort_entries(&self) -> Vec<PickerEntry> {
-        let switching_model = self.focused_acp_session().is_some_and(|tab| {
-            tab.acp_settings
-                .as_ref()
-                .is_some_and(|s| s.changes_model(tab.acp_edits.model.as_deref()))
-        });
-        if !switching_model && let Some(entries) = self.acp_picker_entries("thought_level") {
-            return entries;
-        }
         let harness = self.composer.active_harness();
         let target_config =
             self.effective_composer_target_config(harness, self.composer.interactive_preset);
+        if harness == InteractiveHarness::Antigravity {
+            let catalog = self.composer_antigravity_catalog();
+            let efforts = target_config
+                .model
+                .as_deref()
+                .and_then(|model| catalog.antigravity_model_efforts(model))
+                .unwrap_or_default();
+            return picker_entries_for_efforts(
+                harness.harness_kind(),
+                efforts,
+                target_config.effort.as_deref(),
+            );
+        }
         effort_picker_entries(
             &self.model_catalog,
             harness.harness_kind(),
@@ -7062,7 +7071,7 @@ fn composer_preset_entries() -> Vec<String> {
         .collect()
 }
 
-fn push_composer_picker_entry(entries: &mut Vec<PickerEntry>, value: String) {
+pub(super) fn push_composer_picker_entry(entries: &mut Vec<PickerEntry>, value: String) {
     let Some(value) = normalized_optional_value(Some(&value)) else {
         return;
     };

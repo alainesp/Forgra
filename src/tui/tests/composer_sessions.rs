@@ -8386,6 +8386,7 @@ fn interactive_composer_model_chip_uses_discovered_default_without_args() {
                     },
                 ],
                 fallback_efforts: vec![],
+                ..Default::default()
             },
         )]),
     };
@@ -9793,6 +9794,7 @@ fn interactive_codex_image_submit_blocks_known_text_only_model() {
                     default_effort: None,
                 }],
                 fallback_efforts: Vec::new(),
+                ..Default::default()
             },
         )]),
     };

@@ -82,21 +82,45 @@ pub struct HarnessProfile {
 }
 
 impl HarnessProfile {
-    pub(crate) fn apply_step_harness(&mut self, harness: HarnessKind) {
-        if harness.real_kind() == HarnessKind::Antigravity
-            && self.harness.real_kind() != HarnessKind::Antigravity
-        {
-            self.model = None;
-            self.effort = None;
-        }
-        self.harness = harness;
-    }
-
     pub(crate) fn for_display(mut self, catalog: &HarnessCatalog) -> Self {
         if self.harness.real_kind() == HarnessKind::Antigravity {
             catalog.preview_antigravity_selection(&mut self.model, &mut self.effort);
         }
         self
+    }
+
+    pub(crate) fn select_model(&mut self, catalog: &HarnessCatalog, selection: &str) {
+        if self.harness.real_kind() == HarnessKind::Antigravity {
+            (self.model, self.effort) = catalog.harness(self.harness).select_antigravity_model(
+                self.model.as_deref(),
+                self.effort.as_deref(),
+                selection,
+            );
+        } else {
+            self.model = normalized_optional_value(Some(selection));
+        }
+    }
+
+    pub(crate) fn apply_step_model_settings(
+        &mut self,
+        harness: Option<HarnessKind>,
+        model: &Option<String>,
+        effort: &Option<String>,
+    ) {
+        let next = harness.unwrap_or(self.harness);
+        let changed_to_agy = next.real_kind() == HarnessKind::Antigravity
+            && self.harness.real_kind() != next.real_kind();
+        if model.is_some() || changed_to_agy {
+            self.model.clone_from(model);
+        }
+        // An explicit AGY model with no effort uses the provider default.
+        if effort.is_some()
+            || changed_to_agy
+            || (next.real_kind() == HarnessKind::Antigravity && model.is_some())
+        {
+            self.effort.clone_from(effort);
+        }
+        self.harness = next;
     }
 
     pub fn harness_options(&self) -> HarnessOptions {
@@ -671,8 +695,9 @@ pub fn effective_profile_with_effort(
         profile.codex_service_tier = None;
     }
     if profile.harness.real_kind() == HarnessKind::Antigravity {
-        profile.model = normalized_optional_value(profile.model.as_deref());
-        profile.effort = normalized_optional_value(profile.effort.as_deref());
+        (profile.model, profile.effort) = catalog
+            .harness(profile.harness)
+            .antigravity_selection(profile.model.as_deref(), profile.effort.as_deref());
         return profile;
     }
     let explicit_effort = normalized_optional_value(profile.effort.as_deref());
@@ -1826,6 +1851,7 @@ mod tests {
                         codex_fast: crate::harness_catalog::CodexFastCapability::Unknown,
                     }],
                     fallback_efforts: vec!["low".to_owned(), "medium".to_owned()],
+                    ..Default::default()
                 },
             )]),
         };
@@ -1906,6 +1932,7 @@ mod tests {
                         "high".to_owned(),
                         "xhigh".to_owned(),
                     ],
+                    ..Default::default()
                 },
             )]),
         };
@@ -1947,6 +1974,7 @@ mod tests {
                         codex_fast: crate::harness_catalog::CodexFastCapability::Unknown,
                     }],
                     fallback_efforts: vec!["low".to_owned(), "medium".to_owned()],
+                    ..Default::default()
                 },
             )]),
         };
@@ -2020,6 +2048,7 @@ mod tests {
                         codex_fast: crate::harness_catalog::CodexFastCapability::Unknown,
                     }],
                     fallback_efforts: Vec::new(),
+                    ..Default::default()
                 },
             )]),
         };

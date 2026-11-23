@@ -13,7 +13,9 @@ use crate::artifacts::{StepUsageMetrics, TranscriptEvent, read_json, write_json}
 use crate::bounded_process::{AsyncProcessTree, ProcessTermination, configure_async_process_group};
 use crate::harness_adapters::{HarnessOptions, HarnessUserQuestion};
 use crate::harness_catalog::{
-    ANTIGRAVITY_DEFAULT_EFFORT, ANTIGRAVITY_DEFAULT_MODEL, is_antigravity_default_model,
+    ANTIGRAVITY_DEFAULT_EFFORT, ANTIGRAVITY_DEFAULT_MODEL, HarnessCatalogEntry,
+    antigravity::{effort_name, model_choice},
+    is_antigravity_default_model,
 };
 use crate::project_environment::ProjectCommandEnvironment;
 use crate::workflows::types::HarnessImageAttachment;
@@ -106,20 +108,12 @@ impl Session {
 
     pub(crate) fn changes_model(&self, model: Option<&str>) -> bool {
         let Some(model) = model else { return false };
-        let Some(current) = self.current_value("model") else {
+        let Some((id, label)) = self.current_choice("model") else {
             return true;
         };
-        !model.eq_ignore_ascii_case(current)
-            && !self
-                .option_label("model", current)
-                .is_some_and(|label| model.eq_ignore_ascii_case(label))
-    }
-
-    pub(crate) fn option_label(&self, category: &str, value: &str) -> Option<&str> {
-        let choice = select_options(self.config_option(category)?)
-            .into_iter()
-            .find(|choice| choice_matches(choice, |name| name.eq_ignore_ascii_case(value)))?;
-        choice["name"].as_str()
+        ![id, label, model_choice(id, label).0]
+            .iter()
+            .any(|value| model.eq_ignore_ascii_case(value))
     }
 
     pub(crate) fn select_option_entries(&self, category: &str) -> Option<Vec<(String, String)>> {
@@ -127,13 +121,138 @@ impl Session {
         let entries = select_options(option)
             .into_iter()
             .filter_map(|choice| {
+                let id = choice["value"].as_str()?;
                 Some((
-                    choice["name"].as_str()?.to_owned(),
-                    choice["value"].as_str()?.to_owned(),
+                    choice["name"].as_str().unwrap_or(id).to_owned(),
+                    id.to_owned(),
                 ))
             })
             .collect::<Vec<_>>();
         (!entries.is_empty()).then_some(entries)
+    }
+
+    fn current_choice(&self, category: &str) -> Option<(&str, &str)> {
+        let option = self.config_option(category)?;
+        let id = option["currentValue"].as_str()?;
+        let label = select_options(option)
+            .into_iter()
+            .find(|choice| choice["value"] == id)
+            .and_then(|choice| choice["name"].as_str())
+            .unwrap_or(id);
+        Some((id, label))
+    }
+
+    pub(crate) fn current_model_selection(&self) -> (Option<String>, Option<String>) {
+        let model = self
+            .current_choice("model")
+            .map(|(id, label)| model_choice(id, label));
+        let effort = model.and_then(|(_, effort)| effort).or_else(|| {
+            self.current_choice("thought_level")
+                .map(|(id, name)| effort_name(id, name))
+        });
+        (
+            model.map(|(name, _)| name.to_owned()),
+            effort.map(str::to_owned),
+        )
+    }
+
+    pub(crate) fn model_catalog(
+        &self,
+        discovered: &HarnessCatalogEntry,
+    ) -> Option<HarnessCatalogEntry> {
+        let mut catalog = HarnessCatalogEntry::default();
+        for (label, id) in self.select_option_entries("model")? {
+            catalog.add_antigravity_choice(&id, &label);
+        }
+        let (current, _) = self.current_model_selection();
+        for model in &mut catalog.models {
+            if !model.efforts.is_empty() {
+                continue;
+            }
+            if Some(&model.value) == current.as_ref() {
+                model.efforts = self
+                    .select_option_entries("thought_level")
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(name, id)| effort_name(&id, &name).to_owned())
+                    .collect();
+            } else {
+                // ACP reports separate thought levels only for its current model.
+                model.efforts = discovered
+                    .antigravity_model_efforts(&model.value)
+                    .unwrap_or_default();
+            }
+        }
+        for (id, label) in &discovered.antigravity_model_labels {
+            catalog
+                .antigravity_model_labels
+                .entry(id.clone())
+                .or_insert_with(|| label.clone());
+        }
+        Some(catalog)
+    }
+
+    fn provider_model_selection(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+        new_session: bool,
+    ) -> Result<(Option<String>, Option<String>)> {
+        let mut advertised = HarnessCatalogEntry::default();
+        let choices = self.select_option_entries("model").unwrap_or_default();
+        for (label, id) in &choices {
+            advertised.add_antigravity_choice(id, label);
+        }
+        let default_model = new_session
+            && choices.iter().any(|(label, id)| {
+                is_antigravity_default_model(model_choice(id, label).0)
+                    || is_antigravity_default_model(id)
+            });
+        let model = model.or(default_model.then_some(ANTIGRAVITY_DEFAULT_MODEL));
+        let (requested, effort) = advertised.antigravity_selection(model, effort);
+        let current = self.current_choice("model");
+        let name = requested.as_deref().or_else(|| {
+            effort.as_ref()?;
+            current.map(|(id, label)| model_choice(id, label).0)
+        });
+        let Some(name) = name else {
+            return Ok((requested, effort));
+        };
+        let matching: Vec<_> = choices
+            .iter()
+            .filter_map(|(label, id)| {
+                let (model, level) = model_choice(id, label);
+                (model.eq_ignore_ascii_case(name)
+                    || (is_antigravity_default_model(name) && is_antigravity_default_model(id)))
+                .then_some((id, level))
+            })
+            .collect();
+        let Some(&(first_id, _)) = matching.first() else {
+            return Ok((requested, effort));
+        };
+        let preferred_high = new_session && is_antigravity_default_model(name);
+        if let Some(effort) = effort
+            .as_deref()
+            .or(preferred_high.then_some(ANTIGRAVITY_DEFAULT_EFFORT))
+            && let Some(&(id, _)) = matching
+                .iter()
+                .find(|(_, level)| level.is_some_and(|e| e.eq_ignore_ascii_case(effort)))
+        {
+            return Ok((Some(id.clone()), None));
+        }
+        // For independent model and thought-level controls, the latter must be
+        // resolved against the choices returned *after* the model changes.
+        if let Some(&(id, _)) = matching.iter().find(|(_, level)| level.is_none()) {
+            return Ok((requested.map(|_| id.clone()), effort));
+        }
+        if let Some(effort) = effort {
+            bail!("ACP model '{name}' does not offer effort '{effort}'");
+        }
+        let id = matching
+            .into_iter()
+            .find(|(id, _)| current.is_some_and(|(active, _)| active == *id))
+            .map_or(first_id, |(id, _)| id);
+        Ok((Some(id.clone()), None))
     }
 
     pub(crate) fn available_commands(&self) -> Vec<(String, String)> {
@@ -384,19 +503,24 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         let saved_effort = prior
             .as_ref()
             .filter(|s| !s.changes_model(turn.options.model.as_deref()))
-            .and_then(|s| s.current_value("thought_level"));
+            .and_then(|s| {
+                s.current_choice("model")
+                    .and_then(|(id, name)| model_choice(id, name).1)
+                    .or_else(|| s.current_value("thought_level"))
+            });
         let mut config_changed = false;
         let mut prefer_neon_high = false;
+        let (model, effort) = session.provider_model_selection(
+            turn.options.model.as_deref().or(saved_model),
+            turn.options.effort.as_deref().or(saved_effort),
+            new_session,
+        )?;
         for (category, explicit) in [
-            ("model", turn.options.model.as_deref().or(saved_model)),
-            (
-                "thought_level",
-                turn.options.effort.as_deref().or(saved_effort),
-            ),
+            ("model", model.as_deref()),
+            ("thought_level", effort.as_deref()),
             ("mode", Some(if turn.plan { "plan" } else { "default" })),
         ] {
             let preference = match category {
-                "model" if new_session => Some(ANTIGRAVITY_DEFAULT_MODEL),
                 "thought_level" if prefer_neon_high => Some(ANTIGRAVITY_DEFAULT_EFFORT),
                 _ => None,
             };
@@ -405,13 +529,15 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             };
             if let Some(option) = find_config_option(&config["configOptions"], category) {
                 let choices = select_options(option);
-                let chosen = choices.iter().copied().find(|choice| {
-                    if category == "model" && is_antigravity_default_model(value) {
-                        choice_matches(choice, is_antigravity_default_model)
-                    } else {
-                        choice_matches(choice, |name| name.eq_ignore_ascii_case(value))
-                    }
-                });
+                let chosen = choices
+                    .iter()
+                    .copied()
+                    .find(|choice| choice["value"] == value)
+                    .or_else(|| {
+                        choices.iter().copied().find(|choice| {
+                            choice_matches(choice, |name| name.eq_ignore_ascii_case(value))
+                        })
+                    });
                 let chosen = chosen.or_else(|| {
                     if category != "mode" || turn.plan {
                         return None;
@@ -440,8 +566,11 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                     );
                 };
                 if category == "model" {
-                    prefer_neon_high =
-                        new_session && choice_matches(chosen, is_antigravity_default_model);
+                    let id = chosen["value"].as_str().unwrap_or_default();
+                    let (name, variant) = model_choice(id, chosen["name"].as_str().unwrap_or(id));
+                    prefer_neon_high = new_session
+                        && variant.is_none()
+                        && (is_antigravity_default_model(name) || is_antigravity_default_model(id));
                 }
                 if chosen["value"] != option["currentValue"] {
                     let selection = json!({"sessionId": session.session_id, "configId": option["id"], "value": chosen["value"]});

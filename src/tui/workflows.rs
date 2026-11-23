@@ -204,15 +204,11 @@ impl TuiApp {
             profile.approval_policy = None;
         }
         if let Some(override_config) = self.workflow_node_override(workflow_id, &step.id) {
-            if let Some(harness) = override_config.harness {
-                profile.apply_step_harness(harness);
-            }
-            if override_config.model.is_some() {
-                profile.model = override_config.model.clone();
-            }
-            if override_config.effort.is_some() {
-                profile.effort = override_config.effort.clone();
-            }
+            profile.apply_step_model_settings(
+                override_config.harness,
+                &override_config.model,
+                &override_config.effort,
+            );
             if let Some(service_tier) = override_config.codex_service_tier {
                 profile.codex_service_tier = service_tier.profile_tier();
             }
@@ -255,8 +251,13 @@ impl TuiApp {
         let mut profile = self.workflow_step_launch_profile(workflow_id, step);
         if profile.harness.real_kind() == HarnessKind::Antigravity {
             let local = self.workflow_node_override(workflow_id, &step.id);
-            profile.model = local.and_then(|settings| settings.model.clone());
-            profile.effort = local.and_then(|settings| settings.effort.clone());
+            (profile.model, profile.effort) = self
+                .model_catalog
+                .harness(profile.harness)
+                .antigravity_selection(
+                    local.and_then(|settings| settings.model.as_deref()),
+                    local.and_then(|settings| settings.effort.as_deref()),
+                );
         }
         profile
     }
@@ -533,7 +534,13 @@ impl TuiApp {
         step: &Step,
     ) -> Vec<PickerEntry> {
         let profile = self.effective_workflow_step_profile(workflow_id, step);
-        model_picker_entries(&self.model_catalog, profile.harness)
+        let mut entries = model_picker_entries(&self.model_catalog, profile.harness);
+        if profile.harness.real_kind() == HarnessKind::Antigravity
+            && let Some(saved) = profile.model
+        {
+            super::composer::push_composer_picker_entry(&mut entries, saved);
+        }
+        entries
     }
 
     pub(super) fn workflow_effort_entries_for_step(

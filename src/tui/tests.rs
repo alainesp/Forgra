@@ -1,3 +1,4 @@
+mod antigravity;
 mod banked_reset;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -6706,6 +6707,7 @@ fn settings_speed_picker_gates_fast_persists_standard_and_clears_for_non_codex()
                     codex_fast: CodexFastCapability::Unsupported,
                 }],
                 fallback_efforts: Vec::new(),
+                ..Default::default()
             },
         )]),
     };
@@ -29724,6 +29726,7 @@ async fn assert_onboarding_ai_requests(
                         codex_fast: CodexFastCapability::Unknown,
                     }],
                     fallback_efforts: Vec::new(),
+                    ..Default::default()
                 },
             ),
             (
@@ -29740,6 +29743,7 @@ async fn assert_onboarding_ai_requests(
                         codex_fast: CodexFastCapability::Unknown,
                     }],
                     fallback_efforts: Vec::new(),
+                    ..Default::default()
                 },
             ),
         ]),
@@ -35080,7 +35084,10 @@ fn settings_antigravity_switch_previews_neon_high_and_leaves_overrides_unset() {
             "Gemini 3.1 Pro",
             "Claude Sonnet 4.6",
             "Claude Opus 4.6",
-            "GPT-OSS 120B (Medium)",
+            "GPT-OSS 120B",
+            "Gemini 4 Argon",
+            "Orchestrator (Neon)",
+            "Orchestrator (Argon)",
         ]
     );
     assert!(
@@ -37055,6 +37062,7 @@ fn composer_workflow_image_submit_blocks_known_text_only_claude_model_before_per
                     codex_fast: CodexFastCapability::Unknown,
                 }],
                 fallback_efforts: Vec::new(),
+                ..Default::default()
             },
         )]),
     };
@@ -46325,6 +46333,7 @@ fn interactive_composer_model_chip_uses_discovered_default_without_args() {
                     },
                 ],
                 fallback_efforts: vec![],
+                ..Default::default()
             },
         )]),
     };
@@ -46547,7 +46556,7 @@ fn antigravity_chat_previews_role_overrides_and_resumes_with_the_session_selecti
     attach_codex_session_record_for_tab(&mut app, tab_id, "Another model");
     app.focus_pane = FocusPane::Composer;
     app.composer.focus = ComposerFocus::Prompt;
-    assert!(render_to_text(&mut app, 160, 30).contains("Another model / Extra"));
+    assert!(render_to_text(&mut app, 160, 30).contains("Another model / XHigh"));
     app.composer.set_prompt("continue".into());
     app.handle_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -46569,10 +46578,10 @@ fn antigravity_chat_previews_role_overrides_and_resumes_with_the_session_selecti
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     app.composer.popover = Some(ComposerPopover::Model {
         value: String::new(),
-        selected_preset: Some(1),
+        selected_preset: Some(2),
     });
     app.handle_composer_popover_key(enter);
-    assert!(render_to_text(&mut app, 160, 30).contains("Gemini 4 Argon / Auto"));
+    assert!(render_to_text(&mut app, 160, 30).contains("Gemini 4 Argon / Medium"));
     app.composer.focus = ComposerFocus::Effort;
     app.handle_key(enter, &app_tx, &log_tx).unwrap();
     let text = render_to_text(&mut app, 160, 30);
@@ -46593,8 +46602,8 @@ fn antigravity_chat_previews_role_overrides_and_resumes_with_the_session_selecti
         .unwrap()
         .options
         .harness_options;
-    assert_eq!(followup.model.as_deref(), Some("gemini-4-argon"));
-    assert!(followup.effort.is_none());
+    assert_eq!(followup.model.as_deref(), Some("Gemini 4 Argon"));
+    assert_eq!(followup.effort.as_deref(), Some("Medium"));
 }
 
 #[test]
@@ -47828,6 +47837,7 @@ fn interactive_composer_speed_chip_gates_and_resets_fast_on_user_edits() {
                     codex_fast: CodexFastCapability::Unsupported,
                 }],
                 fallback_efforts: Vec::new(),
+                ..Default::default()
             },
         )]),
     };

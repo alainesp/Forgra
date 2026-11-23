@@ -505,15 +505,7 @@ pub(crate) fn resolved_step_harness_options(
         profile.approval_policy = None;
     }
     if let Some(explicit) = run_options.harness_override_for_step(&step.id) {
-        if let Some(explicit_harness) = explicit.harness {
-            profile.apply_step_harness(explicit_harness);
-        }
-        if explicit.model.is_some() {
-            profile.model = explicit.model.clone();
-        }
-        if explicit.effort.is_some() {
-            profile.effort = explicit.effort.clone();
-        }
+        profile.apply_step_model_settings(explicit.harness, &explicit.model, &explicit.effort);
         if let Some(service_tier) = explicit.codex_service_tier {
             profile.codex_service_tier = service_tier.profile_tier();
         }

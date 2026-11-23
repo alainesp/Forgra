@@ -14515,11 +14515,7 @@ fn non_failed_run_finish_with_stale_step_error_does_not_show_step_failure_dialog
 
         assert!(app.pending_step_failure_dialog().is_none());
         assert!(!text.contains("Step failed"), "{text}");
-        assert_eq!(
-            text.contains("stale review failure"),
-            status == TaskStatus::Blocked,
-            "{text}"
-        );
+        assert!(!text.contains("stale review failure"), "{text}");
     }
 }
 
@@ -25624,37 +25620,32 @@ async fn scheduler_blocked_task_releases_single_slot_and_requires_explicit_recov
 }
 
 #[test]
-fn queued_blocked_card_shows_failed_step_and_recovery_errors() {
+fn queued_blocked_card_shows_only_the_status_for_each_blocker() {
     let (_temp, root) = temp_root();
-    let now = OffsetDateTime::now_utc();
-    let dependency = completed_readonly_recent_task(&root, "dependency", now);
-    let id = write_task_with_status(
-        &root,
-        "workflow",
-        TaskStatus::Blocked,
-        StepStatus::Failed,
-        now,
-    );
-    let store = ArtifactStore::open(&root, id).unwrap();
-    let mut task = store.read_metadata().unwrap();
-    task.depends_on.push(dependency.metadata.id);
-    task.steps[0].error = Some("Failed step reason".into());
-    store.replace_metadata(&task).unwrap();
+    let mut recovery = dashboard_recent_task(&root, "worktree recovery", TaskStatus::Blocked);
+    recovery.metadata.worktree_recovery_error = Some("Saved checkout is locked".into());
+    let mut failed = dashboard_recent_task(&root, "failed step", TaskStatus::Blocked);
+    failed.metadata.steps[0].status = StepStatus::Failed;
+    failed.metadata.steps[0].error = Some("Failed step reason".into());
+    let mut blocked = dashboard_recent_task(&root, "blocked step", TaskStatus::Blocked);
+    blocked.metadata.steps[0].status = StepStatus::Blocked;
+    blocked.metadata.steps[0].error = Some("Blocked step reason".into());
+    let mut dependency = dashboard_recent_task(&root, "dependency", TaskStatus::Blocked);
+    dependency.metadata.dependency_blocker = Some("Prerequisite failed".into());
+
     let mut app = test_app(root);
-    app.open_core_tab(MainView::Dashboard);
-    app.refresh_tasks();
-    assert!(text_position(&render_to_buffer(&mut app, 180, 42), "Failed step reason").is_some());
-    task.steps[0].status = StepStatus::Completed;
-    task.worktree_recovery_error = Some("Saved checkout is locked".into());
-    store.replace_metadata(&task).unwrap();
-    app.refresh_tasks();
-    assert!(
-        text_position(
-            &render_to_buffer(&mut app, 180, 42),
-            "Saved checkout is locked"
-        )
-        .is_some()
-    );
+    for mut run in [recovery, failed, blocked, dependency] {
+        for (serial, expected) in [(false, "BLOCKED"), (true, "SERIAL BLOCKED")] {
+            run.metadata.serial = serial;
+            app.recent_tasks = vec![run.clone()];
+            assert_eq!(
+                app.dashboard_cards()[0].status,
+                expected,
+                "{}",
+                run.metadata.workflow_id
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

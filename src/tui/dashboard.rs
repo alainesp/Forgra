@@ -22,7 +22,7 @@ pub(in crate::tui) struct DashboardCard {
     section: DashboardCardSection,
     name: String,
     subtask_badge: Option<String>,
-    status: String,
+    pub(in crate::tui) status: String,
     status_color: Option<Color>,
     labels: Vec<String>,
     favorite: bool,
@@ -1774,31 +1774,7 @@ impl TuiApp {
     }
 
     fn dashboard_status_text_for_task(&self, run: &RecentTask) -> String {
-        let mut status = self.task_status_label_for_task(run).to_uppercase();
-        if run.metadata.status == TaskStatus::Blocked
-            && let Some(reason) = run
-                .metadata
-                .worktree_recovery_error
-                .as_deref()
-                .or_else(|| {
-                    run.metadata
-                        .steps
-                        .iter()
-                        .filter(|s| {
-                            matches!(
-                                s.status,
-                                crate::artifacts::StepStatus::Blocked
-                                    | crate::artifacts::StepStatus::Failed
-                            )
-                        })
-                        .find_map(|s| s.error.as_deref())
-                })
-                .or(run.metadata.dependency_blocker.as_deref())
-                .and_then(|reason| reason.lines().next())
-        {
-            status.push_str("  ");
-            status.push_str(reason);
-        }
+        let status = self.task_status_label_for_task(run).to_uppercase();
         if run.metadata.serial && !matches!(run.metadata.status, TaskStatus::Completed) {
             format!("SERIAL {status}")
         } else {

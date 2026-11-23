@@ -927,7 +927,8 @@ mod tests {
 
     #[test]
     fn blocking_timeout_includes_partial_stdout_stderr() {
-        let timeout = Duration::from_millis(500);
+        // The deadline includes shell startup and both writes before the 30-second wait.
+        let timeout = Duration::from_secs(5);
         let error = run_blocking_command(
             blocking_shell_command(output_then_wait_script()),
             "blocking timeout test",

@@ -24,6 +24,7 @@ pub(super) struct CodexSessionTab {
     pub(super) harness: InteractiveHarness,
     pub(super) project_environment: crate::project_environment::ProjectCommandEnvironment,
     pub(super) acp_settings: Option<crate::acp::Session>,
+    pub(super) acp_edits: HarnessOptions,
     pub(super) steer: Option<mpsc::UnboundedSender<String>>,
     pub(super) session_id: Uuid,
     pub(super) title: String,
@@ -71,6 +72,7 @@ impl CodexSessionTab {
             harness,
             project_environment,
             acp_settings: None,
+            acp_edits: HarnessOptions::default(),
             steer: None,
             session_id,
             title,
@@ -373,7 +375,7 @@ impl TuiApp {
 
     pub(super) fn submit_focused_codex_session_turn(
         &mut self,
-        options: InteractiveLaunchOptions,
+        mut options: InteractiveLaunchOptions,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> bool {
         let Some(tab_id) = self.active_pane_tab_id() else {
@@ -392,6 +394,10 @@ impl TuiApp {
         let session_id = tab.session_id;
         let cwd = tab.cwd.clone();
         let is_running = tab.status.is_running();
+        if harness == InteractiveHarness::Antigravity && (tab.thread_id.is_some() || is_running) {
+            options.harness_options.model = tab.acp_edits.model.clone();
+            options.harness_options.effort = tab.acp_edits.effort.clone();
+        }
         let acp_launch = (harness == InteractiveHarness::Antigravity).then(|| options.clone());
         let session_title = interactive_session_title(harness, &options);
         let existing_snapshot = self
@@ -446,6 +452,7 @@ impl TuiApp {
             });
             return true;
         }
+        tab.acp_edits = HarnessOptions::default();
         if is_running {
             tab.queued_turns
                 .push_back_with_turn_index(options, turn_index);

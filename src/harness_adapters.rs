@@ -93,6 +93,8 @@ mod tests {
     use super::*;
 
     const TEST_PROMPT: &str = "test prompt";
+    // Allow for process startup on loaded Windows hosts, below the hanging shim's 30s sleep.
+    const SHIM_COMPLETION_TIMEOUT: Duration = Duration::from_secs(20);
 
     #[derive(Debug, Clone, Copy)]
     enum ShimMode {
@@ -1515,7 +1517,7 @@ mod tests {
             HarnessOptions::default(),
             StepMode::ReadOnly,
             PermissionPosture::ReadOnly,
-            Duration::from_secs(5),
+            SHIM_COMPLETION_TIMEOUT,
             None,
             StepArtifactFormat::Markdown,
         )
@@ -1539,7 +1541,7 @@ mod tests {
             HarnessOptions::default(),
             StepMode::ReadOnly,
             PermissionPosture::ReadOnly,
-            Duration::from_secs(5),
+            SHIM_COMPLETION_TIMEOUT,
             None,
             StepArtifactFormat::Markdown,
         )
@@ -2000,7 +2002,7 @@ mod tests {
             HarnessOptions::default(),
             StepMode::ReadOnly,
             PermissionPosture::ReadOnly,
-            Duration::from_secs(5),
+            SHIM_COMPLETION_TIMEOUT,
         )
         .await
         .unwrap();
@@ -2040,7 +2042,7 @@ mod tests {
             HarnessOptions::default(),
             StepMode::ReadOnly,
             PermissionPosture::ReadOnly,
-            Duration::from_secs(5),
+            SHIM_COMPLETION_TIMEOUT,
         )
         .await
         .unwrap();
@@ -3669,13 +3671,16 @@ mod tests {
             HarnessOptions::default(),
             StepMode::ReadOnly,
             PermissionPosture::ReadOnly,
-            Duration::from_secs(5),
+            SHIM_COMPLETION_TIMEOUT,
         )
         .await
         .unwrap_err();
 
         let message = format!("{error:#}");
-        assert!(message.contains("harness process exited with status"));
+        assert!(
+            message.contains("harness process exited with status"),
+            "{message}"
+        );
         assert!(message.contains("23"));
         assert!(!message.contains("harness stdout did not contain valid JSON"));
     }
@@ -3712,7 +3717,7 @@ mod tests {
         let open_code = OpenCodeAdapter;
 
         let error = tokio::time::timeout(
-            Duration::from_secs(5),
+            SHIM_COMPLETION_TIMEOUT,
             execute_adapter_with_role(
                 &open_code,
                 HarnessKind::OpenCode,

@@ -35039,13 +35039,13 @@ fn settings_approval_is_disabled_for_unsupported_harness_and_harness_change_clea
 }
 
 #[test]
-fn settings_antigravity_empty_profile_keeps_session_defaults() {
+fn settings_antigravity_switch_previews_neon_high_and_leaves_overrides_unset() {
     let (_temp, root) = temp_root();
     write_forgra_config(
         &root,
         r#"{
             "harness_profiles": {
-                "git": { "harness": "antigravity" }
+                "git": { "harness": "claude", "model": "sonnet", "effort": "max" }
             },
             "roles": { "git": "git" }
         }"#,
@@ -35053,21 +35053,6 @@ fn settings_antigravity_empty_profile_keeps_session_defaults() {
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
     app.open_core_tab(MainView::Settings);
     app.settings.selection = SettingsSelection::Role(0);
-
-    assert_eq!(
-        app.settings_model_entries(HarnessRole::Git)
-            .iter()
-            .map(|entry| entry.value.as_str())
-            .collect::<Vec<_>>(),
-        [
-            "Gemini 3.5 Flash",
-            "Gemini 3.1 Pro",
-            "Claude Sonnet 4.6",
-            "Claude Opus 4.6",
-            "GPT-OSS 120B",
-        ]
-    );
-    assert!(app.settings_effort_entries(HarnessRole::Git).is_empty());
 
     app.settings.selected_column = SettingsColumn::Harness;
     app.settings.popover = Some(SettingsPopover::Harness { selected: 2 });
@@ -35077,6 +35062,32 @@ fn settings_antigravity_empty_profile_keeps_session_defaults() {
         &log_tx,
     )
     .unwrap();
+    let text = render_to_text(&mut app, 160, 32);
+    let row = text
+        .lines()
+        .find(|line| line.contains("Antigravity") && line.contains("Gemini 4 Neon"))
+        .unwrap();
+    assert!(row.contains("High"), "{row}");
+    assert_eq!(
+        app.settings_model_entries(HarnessRole::Git)
+            .iter()
+            .map(|entry| entry.value.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "",
+            "Gemini 4 Neon",
+            "Gemini 3.5 Flash",
+            "Gemini 3.1 Pro",
+            "Claude Sonnet 4.6",
+            "Claude Opus 4.6",
+            "GPT-OSS 120B (Medium)",
+        ]
+    );
+    assert!(
+        app.settings_effort_entries(HarnessRole::Git)
+            .iter()
+            .any(|entry| entry.value == "High")
+    );
 
     let value: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(forgra_config_path(&root)).unwrap()).unwrap();
@@ -45247,6 +45258,13 @@ fn workflow_composer_step_fields_open_popovers_and_skip_persists() {
 #[test]
 fn workflow_composer_harness_selection_clears_stale_model_for_acp() {
     let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        r#"{
+        "harness_profiles":{"plan":{"harness":"claude","model":"opus","effort":"max"}},
+        "roles":{"plan":"plan"}
+    }"#,
+    );
     let mut app = test_app(root);
     let workflow_id = app.composer.workflow_id.clone();
     app.workflow_overrides
@@ -45275,6 +45293,16 @@ fn workflow_composer_harness_selection_clears_stale_model_for_acp() {
     assert!(override_config.model.is_none());
     assert!(override_config.effort.is_none());
 
+    let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+    let (harness, options) = crate::task_runner::resolved_step_harness_options(
+        graph.step("plan").unwrap(),
+        &app.workflow_options(&workflow_id),
+        &app.forgra_config,
+        &app.model_catalog,
+    );
+    assert_eq!(harness, HarnessKind::Antigravity);
+    assert_eq!((options.model, options.effort), (None, None));
+
     let buffer = render_to_buffer(&mut app, 220, 30);
     let harness = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Harness);
     let model = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Model);
@@ -45285,11 +45313,11 @@ fn workflow_composer_harness_selection_clears_stale_model_for_acp() {
     );
     assert_eq!(
         buffer_row_text(&buffer, model.area.y, model.area.x, model.area.width),
-        "Auto"
+        "Gemini 4 Neon"
     );
     assert_eq!(
         buffer_row_text(&buffer, effort.area.y, effort.area.x, effort.area.width),
-        "Auto"
+        "High"
     );
 }
 
@@ -45335,11 +45363,11 @@ fn workflow_composer_diagram_picker_mouse_clicks_commit_and_close() {
     );
     assert_eq!(
         buffer_row_text(&buffer, model.area.y, model.area.x, model.area.width),
-        "Auto"
+        "Gemini 4 Neon"
     );
     assert_eq!(
         buffer_row_text(&buffer, effort.area.y, effort.area.x, effort.area.width),
-        "Auto"
+        "High"
     );
 
     let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
@@ -46367,18 +46395,27 @@ fn interactive_composer_codex_presets_use_role_default_efforts() {
 }
 
 #[test]
-fn interactive_composer_antigravity_defers_unspecified_model_and_effort() {
+fn interactive_composer_switch_to_antigravity_previews_neon_high_without_pinning() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.composer.mode = ComposerMode::Interactive;
-    app.composer.interactive_harness = InteractiveHarness::Antigravity;
+    app.composer
+        .targets
+        .entry(InteractiveHarness::Codex)
+        .or_default()
+        .model = Some("custom-codex".into());
+    app.composer.popover = Some(ComposerPopover::Target { selected: 2 });
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
     let text = render_to_text(&mut app, 140, 20);
     let composer = app.layout.composer.unwrap();
     let lines = text.lines().collect::<Vec<_>>();
     let header_line = lines[composer.y as usize];
 
-    assert!(header_line.contains("Interactive: Antigravity / Default"));
+    assert!(
+        header_line.contains("Interactive: Antigravity / Default / Gemini 4 Neon / High"),
+        "{header_line}"
+    );
     let options = app
         .interactive_harness_options(InteractiveHarness::Antigravity, InteractivePreset::Default);
     assert!(options.model.is_none());
@@ -46396,6 +46433,168 @@ fn interactive_composer_antigravity_defers_unspecified_model_and_effort() {
         ),
         ["acp"]
     );
+}
+
+#[test]
+fn antigravity_automatic_pickers_preserve_inherited_chat_and_step_choices() {
+    let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        r#"{
+        "harness_profiles":{"shared":{"harness":"agy","model":"Gemini 3.5 Flash","effort":"Medium"}},
+        "roles":{"implement":"shared","plan":"shared"}
+    }"#,
+    );
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let workflow = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow).unwrap();
+    let step = graph.step("plan").unwrap();
+    for field in [ComposerWorkflowField::Model, ComposerWorkflowField::Effort] {
+        render_to_text(&mut app, 240, 30);
+        let hit = composer_workflow_field_hit(&app, "plan", field);
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            hit.area.x,
+            hit.area.y,
+        ));
+        assert!(matches!(
+            app.composer.popover,
+            Some(
+                ComposerPopover::WorkflowModel {
+                    selected_entry: Some(0),
+                    ..
+                } | ComposerPopover::WorkflowEffort {
+                    selected_entry: Some(0),
+                    ..
+                }
+            )
+        ));
+        app.handle_composer_popover_key(enter);
+    }
+    app.composer.mode = ComposerMode::Interactive;
+    app.composer.interactive_harness = InteractiveHarness::Antigravity;
+    app.focus_pane = FocusPane::Composer;
+    assert!(render_to_text(&mut app, 200, 30).contains("Gemini 3.5 Flash / Medium"));
+    for focus in [ComposerFocus::Model, ComposerFocus::Effort] {
+        app.composer.focus = focus;
+        app.handle_key(enter, &app_tx, &log_tx).unwrap();
+        assert!(matches!(
+            app.composer.popover,
+            Some(
+                ComposerPopover::Model {
+                    selected_preset: Some(0),
+                    ..
+                } | ComposerPopover::Effort {
+                    selected_entry: Some(0),
+                    ..
+                }
+            )
+        ));
+        app.handle_composer_popover_key(enter);
+    }
+    let mut profile = app.effective_role_profile(HarnessRole::WorkflowImplement);
+    profile.model = Some("Gemini 4 Neon".into());
+    profile.effort = Some("High".into());
+    app.set_role_profile(HarnessRole::WorkflowImplement, profile);
+    let options = app
+        .interactive_harness_options(InteractiveHarness::Antigravity, InteractivePreset::Default);
+    assert_eq!(options.model.as_deref(), Some("Gemini 4 Neon"));
+    assert_eq!(options.effort.as_deref(), Some("High"));
+    let profile = app.workflow_step_launch_profile(&workflow, step);
+    assert_eq!(profile.model, options.model);
+    assert_eq!(profile.effort, options.effort);
+}
+
+#[test]
+fn antigravity_chat_previews_role_overrides_and_resumes_with_the_session_selection() {
+    let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        r#"{
+        "harness_profiles":{"chat":{"harness":"agy","model":"Gemini 3.5 Flash","effort":"Medium"}},
+        "roles":{"implement":"chat"}
+    }"#,
+    );
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.composer.mode = ComposerMode::Interactive;
+    app.composer.interactive_harness = InteractiveHarness::Antigravity;
+    app.composer
+        .targets
+        .entry(InteractiveHarness::Antigravity)
+        .or_default()
+        .effort = Some("Low".into());
+    let options = app
+        .interactive_harness_options(InteractiveHarness::Antigravity, InteractivePreset::Default);
+    assert_eq!(options.model.as_deref(), Some("Gemini 3.5 Flash"));
+    assert_eq!(options.effort.as_deref(), Some("Low"));
+    assert!(render_to_text(&mut app, 160, 30).contains("Gemini 3.5 Flash / Low"));
+
+    let mut session = codex_session_stub("Reopened ACP chat");
+    session.harness = InteractiveHarness::Antigravity;
+    session.cwd = root.clone();
+    session.acp_settings = Some(crate::acp::Session {
+        session_id: "s".into(),
+        cwd: root,
+        commands: serde_json::Value::Null,
+        images: None,
+        config: json!([
+            {"id":"model","currentValue":"other","options":[{"value":"other","name":"Another model"},{"value":"gemini-4-argon","name":"Gemini 4 Argon"}]},
+            {"id":"thought_level","currentValue":"xhigh","options":[{"value":"xhigh","name":"Extra"}]}
+        ]),
+    });
+    let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(session)));
+    attach_codex_session_record_for_tab(&mut app, tab_id, "Another model");
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Prompt;
+    assert!(render_to_text(&mut app, 160, 30).contains("Another model / Extra"));
+    app.composer.set_prompt("continue".into());
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let tab = app.codex_session_tab_mut_by_id(tab_id).unwrap();
+    let followup = tab
+        .queued_turns
+        .pop_front()
+        .unwrap()
+        .options
+        .harness_options;
+    assert_eq!((followup.model, followup.effort), (None, None));
+
+    app.model_catalog.harnesses.insert(HarnessKind::Antigravity,
+        crate::harness_catalog::parse_antigravity_models("gemini-4-argon-medium\tGemini 4 Argon (Medium)\ngemini-4-argon-low\tGemini 4 Argon (Low)").unwrap());
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.composer.popover = Some(ComposerPopover::Model {
+        value: String::new(),
+        selected_preset: Some(1),
+    });
+    app.handle_composer_popover_key(enter);
+    assert!(render_to_text(&mut app, 160, 30).contains("Gemini 4 Argon / Auto"));
+    app.composer.focus = ComposerFocus::Effort;
+    app.handle_key(enter, &app_tx, &log_tx).unwrap();
+    let text = render_to_text(&mut app, 160, 30);
+    assert!(
+        text.contains("Automatic") && text.contains("Medium") && text.contains("Low"),
+        "{text}"
+    );
+    assert!(!text.contains("Extra"), "{text}");
+    app.handle_composer_popover_key(enter);
+    app.composer.focus = ComposerFocus::Prompt;
+    app.composer.set_prompt("use argon".into());
+    app.handle_key(enter, &app_tx, &log_tx).unwrap();
+    let followup = app
+        .codex_session_tab_mut_by_id(tab_id)
+        .unwrap()
+        .queued_turns
+        .pop_front()
+        .unwrap()
+        .options
+        .harness_options;
+    assert_eq!(followup.model.as_deref(), Some("gemini-4-argon"));
+    assert!(followup.effort.is_none());
 }
 
 #[test]
@@ -57873,6 +58072,7 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
         project_environment: Default::default(),
         steer: None,
         acp_settings: None,
+        acp_edits: HarnessOptions::default(),
         session_id: uuid::Uuid::new_v4(),
         title: title.to_owned(),
         cwd,

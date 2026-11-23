@@ -427,6 +427,207 @@ async fn idle_recovery_rpc_error_fails_turn_instead_of_declined_steer() {
 }
 
 #[tokio::test]
+async fn antigravity_selects_only_advertised_defaults_before_the_first_prompt() {
+    let model = |neon| {
+        let mut choices = vec![json!({"name":"Other", "value":"other"})];
+        if neon {
+            choices.push(json!({"name":"Gemini 4 Neon", "value":"gemini-4-neon"}));
+        }
+        json!({"id":"model","currentValue":"other","options":choices})
+    };
+    let effort = |high| {
+        let mut choices = vec![json!({"name":"Low", "value":"low"})];
+        if high {
+            choices.push(json!({"name":"High", "value":"high"}));
+        }
+        json!({"id":"thought_level","currentValue":"low","options":choices})
+    };
+    let neon = "gemini-4-neon";
+    for (has_neon, has_high, explicit_model, explicit_effort, resume, selections, error) in [
+        (true, true, None, None, false, vec![neon, "high"], None),
+        (true, false, None, None, false, vec![neon], None),
+        (false, false, None, None, false, vec![], None),
+        (true, true, Some("Other"), None, false, vec![], None),
+        (
+            true,
+            false,
+            Some("Other"),
+            Some("High"),
+            false,
+            vec!["high"],
+            None,
+        ),
+        (
+            true,
+            true,
+            Some(neon),
+            None,
+            false,
+            vec![neon, "high"],
+            None,
+        ),
+        (true, true, None, Some("Low"), false, vec![neon], None),
+        (
+            false,
+            true,
+            Some(neon),
+            None,
+            false,
+            vec![],
+            Some("ACP model selection"),
+        ),
+        (
+            true,
+            false,
+            None,
+            Some("High"),
+            false,
+            vec![neon],
+            Some("ACP thought_level selection"),
+        ),
+        (true, true, None, None, true, vec!["other", "low"], None),
+        (
+            true,
+            true,
+            Some("Other"),
+            None,
+            true,
+            vec!["other", "low"],
+            None,
+        ),
+        (true, true, None, Some("High"), true, vec!["other"], None),
+        (true, true, Some(neon), None, true, vec![], None),
+        (
+            true,
+            true,
+            None,
+            Some("missing"),
+            true,
+            vec!["other"],
+            Some("ACP thought_level selection"),
+        ),
+    ] {
+        let (a, b) = tokio::io::duplex(8192);
+        let (mut client, mut server) = (wire(a), wire(b));
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let path = root.join("acp.json");
+        if resume {
+            write_json(
+                &path,
+                &Session {
+                    session_id: "s".into(),
+                    cwd: root.clone(),
+                    commands: Value::Null,
+                    config: json!([model(true), effort(true)]),
+                    images: None,
+                },
+            )
+            .unwrap();
+        }
+        let mut host = TestHost {
+            idle_timeout: None,
+            opened: false,
+            events: vec![],
+            questions: mpsc::unbounded_channel().0,
+        };
+        let opts = HarnessOptions {
+            model: explicit_model.map(str::to_owned),
+            effort: explicit_effort.map(str::to_owned),
+            ..Default::default()
+        };
+        let env = ProjectCommandEnvironment::default();
+        let turn = Turn {
+            cwd: &root,
+            environment: &env,
+            options: &opts,
+            read_only: true,
+            plan: false,
+            prompt: "hello",
+            images: &[],
+            session_file: Some(&path),
+            resume,
+            cancellation: CancellationToken::new(),
+            steer: None,
+        };
+        let script = async move {
+            let init = server.read().await.unwrap();
+            server.send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}})).await.unwrap();
+            let open = server.read().await.unwrap();
+            assert_eq!(
+                open["method"],
+                if resume {
+                    "session/load"
+                } else {
+                    "session/new"
+                }
+            );
+            // The effort list belongs to the selected model and changes after switching.
+            let mut config = json!([model(has_neon), effort(!has_high)]);
+            if resume {
+                // A restarted agy process advertises its defaults on session/load.
+                config[0]["currentValue"] = json!(neon);
+                config[1] = effort(true);
+                config[1]["currentValue"] = json!("high");
+            }
+            server
+                .send(json!({"id":open["id"], "result":{"sessionId":"s","configOptions":config}}))
+                .await
+                .unwrap();
+            for value in selections {
+                let set = server.read().await.unwrap();
+                assert_eq!(set["method"], "session/set_config_option");
+                assert_eq!(set["params"]["value"], value);
+                if value == neon || value == "other" {
+                    assert_eq!(set["params"]["configId"], "model");
+                    config[0]["currentValue"] = json!(value);
+                    config[1] = effort(has_high);
+                    if resume {
+                        config[1]["currentValue"] = json!("high");
+                    }
+                } else {
+                    assert_eq!(set["params"]["configId"], "thought_level");
+                    config[1]["currentValue"] = json!(value);
+                }
+                server
+                    .send(json!({"id":set["id"],"result":{"configOptions":config}}))
+                    .await
+                    .unwrap();
+            }
+            if error.is_none() {
+                let prompt = server.read().await.unwrap();
+                assert_eq!(prompt["method"], "session/prompt");
+                server
+                    .send(json!({"id":prompt["id"],"result":{"stopReason":"end_turn"}}))
+                    .await
+                    .unwrap();
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                run_connected(&mut client, turn, &mut host, Duration::ZERO),
+                script
+            )
+        })
+        .await
+        .unwrap();
+        if let Some(expected) = error {
+            let message = result
+                .err()
+                .expect("explicit choice should fail")
+                .to_string();
+            assert!(message.contains(expected), "{message}");
+            if resume {
+                let saved = read_json::<Session>(&path).unwrap();
+                assert_eq!(saved.current_value("model"), Some("other"));
+                assert_eq!(saved.current_value("thought_level"), Some("low"));
+            }
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn open_supports_grouped_config_options_and_custom_non_plan_mode() {
     let (a, b) = tokio::io::duplex(8192);
     let (mut client, mut server) = (wire(a), wire(b));

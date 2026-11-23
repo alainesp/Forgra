@@ -568,6 +568,11 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
     }
 
     let (prompt, markdown_plan) = workflow_prompt(&request, prompt)?;
+    let mut options = request.options.clone();
+    if resume {
+        options.model = None;
+        options.effort = None;
+    }
     let mut host = WorkflowHost {
         request: &request,
         session: None,
@@ -577,7 +582,7 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
         acp::Turn {
             cwd: &request.cwd,
             environment: &request.execution.workspace.project_environment,
-            options: &request.options,
+            options: &options,
             read_only: request.permission == PermissionPosture::ReadOnly,
             plan: markdown_plan,
             prompt: &prompt,

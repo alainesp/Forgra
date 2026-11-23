@@ -185,6 +185,15 @@ impl TuiApp {
         workflow_id: &str,
         step: &Step,
     ) -> HarnessProfile {
+        self.workflow_step_launch_profile(workflow_id, step)
+            .for_display(&self.model_catalog)
+    }
+
+    pub(super) fn workflow_step_launch_profile(
+        &self,
+        workflow_id: &str,
+        step: &Step,
+    ) -> HarnessProfile {
         let (config, _warning) = load_forgra_config(&self.state_dir);
         let profile_role = step_harness_profile_role(step);
         let mut profile = profile_role
@@ -196,7 +205,7 @@ impl TuiApp {
         }
         if let Some(override_config) = self.workflow_node_override(workflow_id, &step.id) {
             if let Some(harness) = override_config.harness {
-                profile.harness = harness;
+                profile.apply_step_harness(harness);
             }
             if override_config.model.is_some() {
                 profile.model = override_config.model.clone();
@@ -224,7 +233,7 @@ impl TuiApp {
         step: &Step,
         harness: HarnessKind,
     ) -> HarnessProfile {
-        let mut profile = self.effective_workflow_step_profile(workflow_id, step);
+        let mut profile = self.workflow_step_picker_profile(workflow_id, step);
         if profile.harness != harness {
             profile.model = None;
             profile.effort = None;
@@ -236,6 +245,20 @@ impl TuiApp {
             profile,
             preferred_effort_for_step_harness(step, harness),
         )
+    }
+
+    pub(super) fn workflow_step_picker_profile(
+        &self,
+        workflow_id: &str,
+        step: &Step,
+    ) -> HarnessProfile {
+        let mut profile = self.workflow_step_launch_profile(workflow_id, step);
+        if profile.harness.real_kind() == HarnessKind::Antigravity {
+            let local = self.workflow_node_override(workflow_id, &step.id);
+            profile.model = local.and_then(|settings| settings.model.clone());
+            profile.effort = local.and_then(|settings| settings.effort.clone());
+        }
+        profile
     }
 
     pub(super) fn effective_workflow_step_automation(
@@ -510,14 +533,7 @@ impl TuiApp {
         step: &Step,
     ) -> Vec<PickerEntry> {
         let profile = self.effective_workflow_step_profile(workflow_id, step);
-        let mut entries = Vec::new();
-        entries.extend(
-            self.model_catalog
-                .selectable_models_for_harness(profile.harness)
-                .into_iter()
-                .map(model_picker_entry),
-        );
-        entries
+        model_picker_entries(&self.model_catalog, profile.harness)
     }
 
     pub(super) fn workflow_effort_entries_for_step(

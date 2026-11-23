@@ -506,7 +506,7 @@ pub(crate) fn resolved_step_harness_options(
     }
     if let Some(explicit) = run_options.harness_override_for_step(&step.id) {
         if let Some(explicit_harness) = explicit.harness {
-            profile.harness = explicit_harness;
+            profile.apply_step_harness(explicit_harness);
         }
         if explicit.model.is_some() {
             profile.model = explicit.model.clone();

@@ -227,6 +227,28 @@ pub(in crate::tui) fn model_picker_entry(model: HarnessModel) -> PickerEntry {
     }
 }
 
+fn automatic_acp_entry(harness: HarnessKind) -> Option<PickerEntry> {
+    (harness.real_kind() == HarnessKind::Antigravity).then(|| PickerEntry {
+        label: "Automatic".to_owned(),
+        value: String::new(),
+    })
+}
+
+pub(in crate::tui) fn model_picker_entries(
+    catalog: &HarnessCatalog,
+    harness: HarnessKind,
+) -> Vec<PickerEntry> {
+    automatic_acp_entry(harness)
+        .into_iter()
+        .chain(
+            catalog
+                .selectable_models_for_harness(harness)
+                .into_iter()
+                .map(model_picker_entry),
+        )
+        .collect()
+}
+
 pub(in crate::tui) fn effort_picker_entries(
     catalog: &HarnessCatalog,
     harness: HarnessKind,
@@ -244,12 +266,12 @@ pub(in crate::tui) fn effort_picker_entries(
     if let Some(saved) = saved_effort {
         push_picker_value(&mut values, saved.to_owned());
     }
-    values
+    automatic_acp_entry(harness)
         .into_iter()
-        .map(|value| PickerEntry {
+        .chain(values.into_iter().map(|value| PickerEntry {
             label: value.clone(),
             value,
-        })
+        }))
         .collect()
 }
 
@@ -427,8 +449,7 @@ pub(in crate::tui) fn settings_status_style(status: &str, palette: ThemePalette)
 }
 
 pub(in crate::tui) fn matching_picker_entry(value: &str, entries: &[PickerEntry]) -> Option<usize> {
-    let normalized = normalized_optional_value(Some(value))?;
-    entries.iter().position(|entry| entry.value == normalized)
+    entries.iter().position(|entry| entry.value == value.trim())
 }
 
 pub(in crate::tui) fn settings_approval_label(profile: &HarnessProfile) -> String {

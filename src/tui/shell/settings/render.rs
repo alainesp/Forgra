@@ -73,7 +73,14 @@ impl TuiApp {
             .iter()
             .enumerate()
             .map(|(index, info)| {
-                let profile = self.effective_role_profile(info.role);
+                let profile = self
+                    .effective_role_profile(info.role)
+                    .for_display(&self.model_catalog);
+                let unspecified = if profile.harness.real_kind() == HarnessKind::Antigravity {
+                    "Auto"
+                } else {
+                    ""
+                };
                 let selected =
                     pane_focused && self.settings.selection == SettingsSelection::Role(index);
                 Row::new(vec![
@@ -84,12 +91,12 @@ impl TuiApp {
                         self.palette,
                     ),
                     settings_cell(
-                        profile.model.as_deref().unwrap_or("").to_owned(),
+                        profile.model.as_deref().unwrap_or(unspecified).to_owned(),
                         selected && self.settings.selected_column == SettingsColumn::Model,
                         self.palette,
                     ),
                     settings_cell(
-                        profile.effort.as_deref().unwrap_or("").to_owned(),
+                        profile.effort.as_deref().unwrap_or(unspecified).to_owned(),
                         selected && self.settings.selected_column == SettingsColumn::Effort,
                         self.palette,
                     ),

@@ -12,6 +12,9 @@ use std::time::Duration;
 use crate::artifacts::{StepUsageMetrics, TranscriptEvent, read_json, write_json};
 use crate::bounded_process::{AsyncProcessTree, ProcessTermination, configure_async_process_group};
 use crate::harness_adapters::{HarnessOptions, HarnessUserQuestion};
+use crate::harness_catalog::{
+    ANTIGRAVITY_DEFAULT_EFFORT, ANTIGRAVITY_DEFAULT_MODEL, is_antigravity_default_model,
+};
 use crate::project_environment::ProjectCommandEnvironment;
 use crate::workflows::types::HarnessImageAttachment;
 use anyhow::{Context, Result, bail, ensure};
@@ -86,9 +89,37 @@ fn select_options(option: &Value) -> Vec<&Value> {
     choices
 }
 
+fn choice_matches(choice: &Value, matches: impl Fn(&str) -> bool) -> bool {
+    ["value", "name"]
+        .iter()
+        .any(|key| choice[key].as_str().is_some_and(&matches))
+}
+
 impl Session {
     pub(crate) fn config_option(&self, category: &str) -> Option<&Value> {
         find_config_option(&self.config, category)
+    }
+
+    pub(crate) fn current_value(&self, category: &str) -> Option<&str> {
+        self.config_option(category)?["currentValue"].as_str()
+    }
+
+    pub(crate) fn changes_model(&self, model: Option<&str>) -> bool {
+        let Some(model) = model else { return false };
+        let Some(current) = self.current_value("model") else {
+            return true;
+        };
+        !model.eq_ignore_ascii_case(current)
+            && !self
+                .option_label("model", current)
+                .is_some_and(|label| model.eq_ignore_ascii_case(label))
+    }
+
+    pub(crate) fn option_label(&self, category: &str, value: &str) -> Option<&str> {
+        let choice = select_options(self.config_option(category)?)
+            .into_iter()
+            .find(|choice| choice_matches(choice, |name| name.eq_ignore_ascii_case(value)))?;
+        choice["name"].as_str()
     }
 
     pub(crate) fn select_option_entries(&self, category: &str) -> Option<Vec<(String, String)>> {
@@ -294,7 +325,8 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             .filter(|_| turn.resume)
             .map(read_json::<Session>)
             .transpose()?;
-        let (id, mut config) = if let Some(prior) = prior {
+        let new_session = prior.is_none();
+        let (id, mut config) = if let Some(prior) = &prior {
             ensure!(
                 prior.cwd == turn.cwd,
                 "ACP session belongs to {}; retry explicitly in the restored workspace",
@@ -323,7 +355,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                     .is_none_or(|id| id == prior.session_id),
                 "agy reopened a different session"
             );
-            (prior.session_id, config)
+            (prior.session_id.clone(), config)
         } else {
             let config = self.call("session/new", params).await?;
             let id = config["sessionId"]
@@ -345,22 +377,40 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             .commands
             .remove(&session.session_id)
             .unwrap_or_default();
-        save_session(turn, host, &session)?;
+        if new_session {
+            save_session(turn, host, &session)?;
+        }
+        let saved_model = prior.as_ref().and_then(|s| s.current_value("model"));
+        let saved_effort = prior
+            .as_ref()
+            .filter(|s| !s.changes_model(turn.options.model.as_deref()))
+            .and_then(|s| s.current_value("thought_level"));
         let mut config_changed = false;
-        for (category, value) in [
-            ("model", turn.options.model.as_deref()),
-            ("thought_level", turn.options.effort.as_deref()),
+        let mut prefer_neon_high = false;
+        for (category, explicit) in [
+            ("model", turn.options.model.as_deref().or(saved_model)),
+            (
+                "thought_level",
+                turn.options.effort.as_deref().or(saved_effort),
+            ),
             ("mode", Some(if turn.plan { "plan" } else { "default" })),
         ] {
-            let Some(value) = value else { continue };
+            let preference = match category {
+                "model" if new_session => Some(ANTIGRAVITY_DEFAULT_MODEL),
+                "thought_level" if prefer_neon_high => Some(ANTIGRAVITY_DEFAULT_EFFORT),
+                _ => None,
+            };
+            let Some(value) = explicit.or(preference) else {
+                continue;
+            };
             if let Some(option) = find_config_option(&config["configOptions"], category) {
                 let choices = select_options(option);
                 let chosen = choices.iter().copied().find(|choice| {
-                    ["value", "name"].iter().any(|key| {
-                        choice[key]
-                            .as_str()
-                            .is_some_and(|name| name.eq_ignore_ascii_case(value))
-                    })
+                    if category == "model" && is_antigravity_default_model(value) {
+                        choice_matches(choice, is_antigravity_default_model)
+                    } else {
+                        choice_matches(choice, |name| name.eq_ignore_ascii_case(value))
+                    }
                 });
                 let chosen = chosen.or_else(|| {
                     if category != "mode" || turn.plan {
@@ -381,11 +431,18 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                         .or_else(|| choices.iter().copied().find(normal))
                 });
                 let Some(chosen) = chosen else {
+                    if explicit.is_none() {
+                        continue;
+                    }
                     bail!(
                         "ACP {category} selection '{value}' is unavailable. Offered choices: {}",
                         option["options"]
                     );
                 };
+                if category == "model" {
+                    prefer_neon_high =
+                        new_session && choice_matches(chosen, is_antigravity_default_model);
+                }
                 if chosen["value"] != option["currentValue"] {
                     let selection = json!({"sessionId": session.session_id, "configId": option["id"], "value": chosen["value"]});
                     let updated = self.call("session/set_config_option", selection).await?;
@@ -422,11 +479,11 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                     )
                     .await?;
                 }
-            } else if category != "mode" || turn.plan {
+            } else if explicit.is_some() && (category != "mode" || turn.plan) {
                 bail!("ACP session does not offer {category} '{value}'");
             }
         }
-        if config_changed {
+        if config_changed || !new_session {
             session.config = config["configOptions"].clone();
             save_session(turn, host, &session)?;
         }

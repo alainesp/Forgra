@@ -147,6 +147,10 @@ impl TuiApp {
         let s = self.focused_acp_session()?;
         s.acp_settings.as_ref()
     }
+    pub(in crate::tui) fn focused_acp_session_mut(&mut self) -> Option<&mut CodexSessionTab> {
+        self.codex_session_tab_mut_by_id(self.active_pane_tab_id()?)
+            .filter(|tab| tab.harness == InteractiveHarness::Antigravity)
+    }
     pub(in crate::tui) fn steer_focused_acp_turn(&mut self) -> bool {
         let Some(sender) = self
             .focused_acp_session()

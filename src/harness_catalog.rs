@@ -39,6 +39,13 @@ const MODEL_DEFAULT_EFFORT_KEYS: &[&str] = &[
 const OPEN_CODE_CATALOG_ARGS: &[&str] = &["models", "--verbose"];
 const ANTIGRAVITY_CATALOG_ARGS: &[&str] = &["models"];
 pub const CODEX_FALLBACK_MODEL: &str = "gpt-6.2-astra";
+pub(crate) const ANTIGRAVITY_DEFAULT_MODEL: &str = "Gemini 4 Neon";
+pub(crate) const ANTIGRAVITY_DEFAULT_EFFORT: &str = "High";
+
+pub(crate) fn is_antigravity_default_model(value: &str) -> bool {
+    value.eq_ignore_ascii_case(ANTIGRAVITY_DEFAULT_MODEL)
+        || value.eq_ignore_ascii_case("gemini-4-neon")
+}
 pub const DEFAULT_REASONING_EFFORT: &str = "medium";
 pub const GIT_CONFLICT_REASONING_EFFORT: &str = "xhigh";
 const CLAUDE_FALLBACK_MODELS: &[FallbackHarnessModelInfo] = &[
@@ -61,12 +68,17 @@ const CLAUDE_FALLBACK_MODELS: &[FallbackHarnessModelInfo] = &[
         default_effort: None,
     },
 ];
-// Static fallback mirrors Google's Antigravity CLI codelab `agy models` sample.
 const ANTIGRAVITY_FALLBACK_MODELS: &[FallbackHarnessModelInfo] = &[
+    FallbackHarnessModelInfo {
+        value: ANTIGRAVITY_DEFAULT_MODEL,
+        efforts: &[ANTIGRAVITY_DEFAULT_EFFORT, "XHigh", "Medium", "Low"],
+        is_default: true,
+        default_effort: Some(ANTIGRAVITY_DEFAULT_EFFORT),
+    },
     FallbackHarnessModelInfo {
         value: "Gemini 3.5 Flash",
         efforts: &["Medium", "High", "Low"],
-        is_default: true,
+        is_default: false,
         default_effort: Some("Medium"),
     },
     FallbackHarnessModelInfo {
@@ -88,8 +100,8 @@ const ANTIGRAVITY_FALLBACK_MODELS: &[FallbackHarnessModelInfo] = &[
         default_effort: None,
     },
     FallbackHarnessModelInfo {
-        value: "GPT-OSS 120B",
-        efforts: &["Medium"],
+        value: "GPT-OSS 120B (Medium)",
+        efforts: &[],
         is_default: false,
         default_effort: None,
     },
@@ -180,6 +192,28 @@ pub struct HarnessCatalog {
 }
 
 impl HarnessCatalog {
+    /// Preview the preferences ACP will negotiate, leaving stored overrides untouched.
+    pub(crate) fn preview_antigravity_selection(
+        &self,
+        model: &mut Option<String>,
+        effort: &mut Option<String>,
+    ) {
+        if model
+            .as_deref()
+            .is_some_and(|value| !is_antigravity_default_model(value))
+        {
+            return;
+        }
+        if let Some(neon) =
+            self.model_for_harness(HarnessKind::Antigravity, ANTIGRAVITY_DEFAULT_MODEL)
+        {
+            *model = Some(neon.value);
+            if effort.is_none() {
+                *effort = neon.default_effort;
+            }
+        }
+    }
+
     pub fn with_static_fallbacks() -> Self {
         let mut catalog = Self::default();
         catalog.ensure_static_fallbacks();
@@ -187,6 +221,9 @@ impl HarnessCatalog {
     }
 
     pub fn ensure_static_fallbacks(&mut self) {
+        if let Some(entry) = self.harnesses.get_mut(&HarnessKind::Antigravity) {
+            normalize_antigravity_models(&mut entry.models);
+        }
         for harness in HarnessKind::REAL_HARNESSES {
             self.harnesses
                 .entry(*harness)
@@ -554,13 +591,22 @@ pub fn parse_open_code_verbose_models(text: &str) -> Result<HarnessCatalogEntry>
 }
 
 pub fn parse_antigravity_models(text: &str) -> Result<HarnessCatalogEntry> {
-    let mut models = Vec::<HarnessModel>::new();
-    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let Some((model, effort)) = split_antigravity_model_effort(line) else {
-            continue;
-        };
-        push_antigravity_model(&mut models, model, effort);
-    }
+    let mut models = text
+        .lines()
+        .filter_map(|line| {
+            let label = antigravity_model_label(line);
+            if line.contains('\t') {
+                return (!label.is_empty()).then(|| HarnessModel::plain(line.trim()));
+            }
+            if let Some((base, effort)) = split_antigravity_model_effort(label) {
+                let mut model = HarnessModel::plain(base);
+                model.efforts.push(effort);
+                return Some(model);
+            }
+            label.ends_with(')').then(|| HarnessModel::plain(label))
+        })
+        .collect();
+    normalize_antigravity_models(&mut models);
     Ok(HarnessCatalogEntry {
         models,
         fallback_efforts: fallback_harness_catalog_info(HarnessKind::Antigravity).efforts(),
@@ -827,22 +873,102 @@ fn collect_open_code_model(object: &Map<String, Value>, models: &mut Vec<Harness
 }
 
 pub fn split_antigravity_model_effort(value: &str) -> Option<(String, String)> {
-    let value = value.trim();
+    let value = antigravity_model_label(value);
     let without_close = value.strip_suffix(')')?;
     let (model, effort) = without_close.rsplit_once(" (")?;
     let model = normalized_string(model)?;
     let effort = normalized_string(effort)?;
-    Some((model, effort))
+    is_antigravity_effort(&effort).then_some((model, effort))
 }
 
-fn push_antigravity_model(models: &mut Vec<HarnessModel>, model: String, effort: String) {
-    if let Some(existing) = models.iter_mut().find(|entry| entry.value == model) {
-        push_unique(&mut existing.efforts, &effort);
-        return;
+fn is_antigravity_effort(value: &str) -> bool {
+    ["low", "medium", "high", "xhigh", "max", "thinking"]
+        .iter()
+        .any(|effort| value.eq_ignore_ascii_case(effort))
+}
+
+fn antigravity_model_label(value: &str) -> &str {
+    value
+        .split_once('\t')
+        .map_or(value, |(_, label)| label)
+        .trim()
+}
+
+fn normalize_antigravity_models(models: &mut Vec<HarnessModel>) {
+    // Discovery never marked Flash as default. An exact match here is the old built-in cache.
+    let old_fallback = models
+        .first()
+        .is_some_and(|first| first.value == "Gemini 3.5 Flash" && first.is_default);
+    let mut cli_models = BTreeSet::new();
+    for mut model in std::mem::take(models) {
+        let tabbed = model.value.contains('\t');
+        let label = antigravity_model_label(&model.value);
+        if tabbed
+            && model.efforts.is_empty()
+            && let Some((base, effort)) = split_antigravity_model_effort(label)
+        {
+            model.value = base;
+            model.efforts.push(effort);
+        } else {
+            model.value = label.to_owned();
+        }
+        if tabbed {
+            cli_models.insert(model.value.clone());
+        }
+        // Earlier caches split names such as Orchestrator (Neon) into a model and effort.
+        for suffix in model
+            .efforts
+            .iter()
+            .filter(|value| !is_antigravity_effort(value))
+        {
+            let full = format!("{} ({suffix})", model.value);
+            if !models.iter().any(|entry| entry.value == full) {
+                models.push(HarnessModel::plain(full));
+            }
+        }
+        if !model.efforts.is_empty() {
+            model.efforts.retain(|value| is_antigravity_effort(value));
+            if model.efforts.is_empty() {
+                continue;
+            }
+        }
+        if let Some(existing) = models.iter_mut().find(|entry| entry.value == model.value) {
+            for effort in model.efforts {
+                push_unique(&mut existing.efforts, &effort);
+            }
+        } else {
+            models.push(model);
+        }
     }
-    let mut entry = HarnessModel::plain(model);
-    entry.efforts = vec![effort];
-    models.push(entry);
+    for model in models.iter_mut() {
+        model.is_default = is_antigravity_default_model(&model.value);
+        if model.is_default {
+            model.default_effort = model
+                .efforts
+                .iter()
+                .find(|effort| effort.eq_ignore_ascii_case(ANTIGRAVITY_DEFAULT_EFFORT))
+                .cloned();
+        } else if let [suffix] = model.efforts.as_slice() {
+            // The tab-separated CLI exposes a singleton under its full label.
+            // Legacy label-only catalogs can also describe models with one effort.
+            let full = format!("{} ({suffix})", model.value);
+            if cli_models.contains(&model.value)
+                || ANTIGRAVITY_FALLBACK_MODELS
+                    .iter()
+                    .any(|entry| entry.value == full)
+            {
+                model.value = full;
+                model.efforts.clear();
+                model.default_effort = None;
+            }
+        }
+    }
+    if old_fallback {
+        let fallback = fallback_harness_catalog(HarnessKind::Antigravity);
+        if models.as_slice() == &fallback.models[1..] {
+            *models = fallback.models;
+        }
+    }
 }
 
 fn collect_model_values(
@@ -1259,7 +1385,7 @@ mod tests {
         let antigravity = discover_harness_catalog(&root, HarnessKind::Antigravity)
             .await
             .unwrap();
-        assert_eq!(antigravity.models[0].value, "Gemini 3.5 Flash");
+        assert_eq!(antigravity.models[0].value, "Gemini 4 Neon");
     }
 
     #[cfg(windows)]
@@ -1323,21 +1449,27 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 (
+                    "Gemini 4 Neon",
+                    vec!["High", "XHigh", "Medium", "Low"],
+                    true,
+                    Some("High")
+                ),
+                (
                     "Gemini 3.5 Flash",
                     vec!["Medium", "High", "Low"],
-                    true,
+                    false,
                     Some("Medium")
                 ),
                 ("Gemini 3.1 Pro", vec!["Low", "High"], false, None),
                 ("Claude Sonnet 4.6", vec!["Thinking"], false, None),
                 ("Claude Opus 4.6", vec!["Thinking"], false, None),
-                ("GPT-OSS 120B", vec!["Medium"], false, None),
+                ("GPT-OSS 120B (Medium)", vec![], false, None),
             ]
         );
         let catalog = HarnessCatalog::with_static_fallbacks();
         assert_eq!(
             catalog.default_model_for_harness(HarnessKind::Antigravity),
-            Some("Gemini 3.5 Flash".to_owned())
+            Some("Gemini 4 Neon".to_owned())
         );
     }
 
@@ -1810,6 +1942,85 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_discovery_groups_cli_variants_and_prefers_high_in_any_order() {
+        for rows in [
+            "gemini-4-neon-low\tGemini 4 Neon (Low)\ngemini-4-neon-high\tGemini 4 Neon (High)",
+            "Gemini 4 Neon (High)\nGemini 4 Neon (Low)",
+        ] {
+            let entry = parse_antigravity_models(&format!(
+                "gemini-other\tGemini Other\n{rows}\nGemini 4 Neon (High)\ngemini-pro-orchestrator-neon\tOrchestrator (Neon)\ngemini-pro-orchestrator-g1-pro\tOrchestrator (Argon)\ngpt-oss-120b-medium\tGPT-OSS 120B (Medium)"
+            ))
+            .unwrap();
+            assert_eq!(entry.models.len(), 5);
+            assert_eq!(entry.models[0].value, "Gemini Other");
+            assert!(entry.models[0].efforts.is_empty());
+            let neon = &entry.models[1];
+            assert_eq!(neon.value, "Gemini 4 Neon");
+            assert_eq!(neon.efforts.len(), 2);
+            assert!(neon.is_default);
+            assert_eq!(neon.default_effort.as_deref(), Some("High"));
+            for (model, name) in entry.models[2..].iter().zip([
+                "Orchestrator (Neon)",
+                "Orchestrator (Argon)",
+                "GPT-OSS 120B (Medium)",
+            ]) {
+                assert_eq!(model.value, name);
+                assert!(model.efforts.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn cached_antigravity_variant_ids_are_merged_on_load() {
+        let (_temp, root) = temp_utf8_dir();
+        write_json(
+            tui_model_catalog_path(&root),
+            &serde_json::json!({"harnesses":{"antigravity":{"models":[
+                {"value":"gpt-oss-120b-medium\tGPT-OSS 120B","efforts":["Medium"]},
+                {"value":"gemini-4-neon-low\tGemini 4 Neon","efforts":["Low"]},
+                {"value":"gemini-4-neon-high\tGemini 4 Neon","efforts":["High"]},
+                {"value":"Gemini 4 Neon","efforts":["High"]},
+                {"value":"Orchestrator","efforts":["Neon", "Argon"]}
+            ]}}}),
+        )
+        .unwrap();
+        let (catalog, warning) = load_tui_model_catalog(&root);
+        assert!(warning.is_none());
+        let harness = HarnessKind::Antigravity;
+        let models = catalog.selectable_models_for_harness(harness);
+        assert_eq!(models.len(), 4);
+        assert_eq!(models[0].value, "GPT-OSS 120B (Medium)");
+        assert_eq!(models[2].value, "Orchestrator (Neon)");
+        assert_eq!(models[3].value, "Orchestrator (Argon)");
+        assert_eq!(
+            catalog.default_model_for_harness(harness).as_deref(),
+            Some("Gemini 4 Neon")
+        );
+        assert_eq!(models[1].efforts, ["Low", "High"]);
+        assert_eq!(models[1].default_effort.as_deref(), Some("High"));
+    }
+
+    #[test]
+    fn cached_antigravity_static_fallback_is_upgraded() {
+        let mut catalog = HarnessCatalog::with_static_fallbacks();
+        let prior = &mut catalog
+            .harnesses
+            .get_mut(&HarnessKind::Antigravity)
+            .unwrap()
+            .models;
+        prior.remove(0);
+        prior[0].is_default = true;
+        let gpt = prior.last_mut().unwrap();
+        gpt.value = "GPT-OSS 120B".into();
+        gpt.efforts = vec!["Medium".into()];
+        catalog.ensure_static_fallbacks();
+        assert_eq!(
+            catalog.models_for_harness(HarnessKind::Antigravity),
+            fallback_harness_catalog(HarnessKind::Antigravity).models
+        );
+    }
+
+    #[test]
     fn claude_fallback_uses_local_aliases_and_efforts() {
         let catalog = claude_fallback_catalog();
         assert_eq!(
@@ -1996,7 +2207,7 @@ mod tests {
         assert!(loaded.models_for_harness(HarnessKind::Codex).is_empty());
         assert_eq!(
             loaded.models_for_harness(HarnessKind::Antigravity)[0].value,
-            "Gemini 3.5 Flash"
+            "Gemini 4 Neon"
         );
         assert!(loaded.models_for_harness(HarnessKind::OpenCode).is_empty());
     }

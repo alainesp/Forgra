@@ -9,3 +9,12 @@ success-output = "never"
 filter = 'test(=tui::tests::workspace_restore_expanded_task_tab_with_large_transcript_keeps_input_responsive)'
 threads-required = "num-test-threads"
 priority = 100
+
+# Limit concurrent harness tests so fake CLI startup stays within the Windows timeout.
+[test-groups.windows-harness-adapters]
+max-threads = 2
+
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = 'test(/^harness_adapters::tests::/)'
+test-group = 'windows-harness-adapters'

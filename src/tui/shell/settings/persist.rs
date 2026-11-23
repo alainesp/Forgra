@@ -71,15 +71,13 @@ impl TuiApp {
 
     pub(in crate::tui) fn settings_model_entries(&self, role: HarnessRole) -> Vec<PickerEntry> {
         let profile = self.effective_role_profile(role);
-        self.model_catalog
-            .selectable_models_for_harness(profile.harness)
-            .into_iter()
-            .map(model_picker_entry)
-            .collect::<Vec<_>>()
+        model_picker_entries(&self.model_catalog, profile.harness)
     }
 
     pub(in crate::tui) fn settings_effort_entries(&self, role: HarnessRole) -> Vec<PickerEntry> {
-        let profile = self.effective_role_profile(role);
+        let profile = self
+            .effective_role_profile(role)
+            .for_display(&self.model_catalog);
         effort_picker_entries(
             &self.model_catalog,
             profile.harness,

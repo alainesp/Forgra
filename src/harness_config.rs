@@ -82,6 +82,23 @@ pub struct HarnessProfile {
 }
 
 impl HarnessProfile {
+    pub(crate) fn apply_step_harness(&mut self, harness: HarnessKind) {
+        if harness.real_kind() == HarnessKind::Antigravity
+            && self.harness.real_kind() != HarnessKind::Antigravity
+        {
+            self.model = None;
+            self.effort = None;
+        }
+        self.harness = harness;
+    }
+
+    pub(crate) fn for_display(mut self, catalog: &HarnessCatalog) -> Self {
+        if self.harness.real_kind() == HarnessKind::Antigravity {
+            catalog.preview_antigravity_selection(&mut self.model, &mut self.effort);
+        }
+        self
+    }
+
     pub fn harness_options(&self) -> HarnessOptions {
         HarnessOptions {
             model: normalized_optional_value(self.model.as_deref()),

@@ -177,7 +177,7 @@ pub(super) fn harness_limits_footer_spans_at(
 
 pub(super) enum HarnessLimitsDetailRow {
     Text(String),
-    ResetCredits(Option<u64>),
+    ResetCredits,
 }
 
 impl HarnessLimitsDetailRow {
@@ -186,18 +186,11 @@ impl HarnessLimitsDetailRow {
             .fg(palette.accent)
             .add_modifier(Modifier::BOLD);
         match self {
-            Self::ResetCredits(count) => {
-                let mut spans = vec![Span::styled("Reset Credits", heading)];
-                if let Some(count) = count {
-                    spans.push(Span::styled(
-                        format!("  {count} available"),
-                        palette.text_style(),
-                    ));
-                }
-                spans.push(Span::raw("  "));
-                spans.push(Span::styled(BANKED_RESET_BUTTON, button_style));
-                Line::from(spans)
-            }
+            Self::ResetCredits => Line::from(vec![
+                Span::styled("Reset Credits", heading),
+                Span::raw("  "),
+                Span::styled(BANKED_RESET_BUTTON, button_style),
+            ]),
             Self::Text(text) => {
                 let style = if text.is_empty() {
                     Style::default()
@@ -273,7 +266,7 @@ fn harness_limits_detail_rows_at(
         .iter()
         .any(|entry| entry.harness == HarnessKind::Codex)
     {
-        lines.push(HarnessLimitsDetailRow::ResetCredits(None));
+        lines.push(HarnessLimitsDetailRow::ResetCredits);
     }
     lines
 }
@@ -307,8 +300,8 @@ fn harness_limit_detail_rows_for_entry(
         }
     }
     if entry.harness == HarnessKind::Codex {
+        lines.push(ResetCredits);
         if let HarnessLimitStatus::CodexUsage(limits) = &entry.status {
-            lines.push(ResetCredits(limits.reset_credits.available_count()));
             for expiry in limits.reset_credits.expiries_at_epoch_secs() {
                 lines.push(Text(format!(
                     "  expires {} ({})",
@@ -316,8 +309,6 @@ fn harness_limit_detail_rows_for_entry(
                     relative_epoch_text(expiry, now_epoch_secs)
                 )));
             }
-        } else {
-            lines.push(ResetCredits(None));
         }
     }
     lines

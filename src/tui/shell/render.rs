@@ -1560,7 +1560,7 @@ impl TuiApp {
         );
         let button_index = detail
             .iter()
-            .position(|line| matches!(line, HarnessLimitsDetailRow::ResetCredits(_)));
+            .position(|line| matches!(line, HarnessLimitsDetailRow::ResetCredits));
         let enabled = self.banked_reset_choice().is_ok();
         let button_style = if enabled {
             self.palette.selection_style()

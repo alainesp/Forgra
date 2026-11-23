@@ -39,24 +39,30 @@ async fn harness_limits_banked_reset_confirms_rechecks_and_refreshes() {
     };
     seed(&mut app);
     app.harness_limits_warning = Some("wrapped warning ".repeat(15));
-    open_harness_limits_overlay_for_test(&mut app, 38, 10);
+    open_harness_limits_overlay_for_test(&mut app, 32, 10);
     assert!(app.layout.banked_reset_hits.is_empty());
     key(&mut app, KeyCode::End);
-    let buffer = render_to_buffer(&mut app, 38, 10);
+    let buffer = render_to_buffer(&mut app, 32, 10);
     let hits = app.layout.banked_reset_hits.clone();
     assert_eq!(hits.len(), 2);
+    assert_eq!(hits[1].y, hits[0].y + 1);
     let fragments: Vec<_> = hits
         .iter()
         .map(|hit| buffer_area_text(&buffer, *hit))
         .collect();
     assert_eq!(fragments.join(" "), BANKED_RESET_BUTTON);
-    for label in ["Reset Credits", "2 available"] {
+    for label in ["Reset Credits", "expires "] {
         let (x, y) = buffer_fragment_position(&buffer, label, label);
         click(&mut app, x, y);
         assert!(!app.confirming_banked_reset());
     }
+    click(&mut app, hits[0].x - 1, hits[0].y);
+    assert!(!app.confirming_banked_reset());
     click(&mut app, hits[1].right(), hits[1].y);
     assert!(!app.confirming_banked_reset());
+    click(&mut app, hits[0].x, hits[0].y);
+    assert!(app.confirming_banked_reset());
+    key(&mut app, KeyCode::Esc);
     click(&mut app, hits[1].x, hits[1].y);
     let text = render_to_text(&mut app, 100, 20);
     assert!(text.contains("5.00%") && text.contains("2100-01-01"));
@@ -241,8 +247,7 @@ async fn harness_limits_banked_reset_confirms_rechecks_and_refreshes() {
         assert_eq!(app.banked_reset_choice().is_ok(), outcome == "rejected");
         if outcome == "reset" {
             let buffer = render_to_buffer(&mut app, 100, 30);
-            let row = row_containing(&buffer, "Reset Credits  1 available  [ Use banked reset ]")
-                .unwrap();
+            let row = row_containing(&buffer, "Reset Credits  [ Use banked reset ]").unwrap();
             assert!(row_containing(&buffer, expected).unwrap() > row);
         }
     }
@@ -300,7 +305,7 @@ fn harness_limits_banked_reset_styles_eligibility_and_reviews_non_expiring_credi
         status: HarnessLimitStatus::CodexUsage(parse_codex_rate_limit_payload(payload).unwrap()),
     };
     app.harness_limits = vec![entry(&payload)];
-    let row = "Reset Credits  1 available  [ Use banked reset ]";
+    let row = "Reset Credits  [ Use banked reset ]";
     let buffer = render_to_buffer(&mut app, 100, 20);
     assert_eq!(
         buffer_fragment_style(&buffer, row, BANKED_RESET_BUTTON),

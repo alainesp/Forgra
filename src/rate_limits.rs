@@ -418,6 +418,7 @@ impl CodexResetCredits {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn available_count(&self) -> Option<u64> {
         self.reported_available.or_else(|| {
             self.credits

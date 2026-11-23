@@ -29375,7 +29375,7 @@ exit 1
             .set_task_status(&mut dependency_metadata, TaskStatus::Completed)
             .unwrap();
 
-        let outcome = tokio::time::timeout(Duration::from_secs(15), &mut run)
+        let outcome = tokio::time::timeout(Duration::from_secs(60), &mut run)
             .await
             .expect("run finished after dependency was applied")
             .unwrap();

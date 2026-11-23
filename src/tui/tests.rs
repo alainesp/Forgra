@@ -29646,25 +29646,55 @@ async fn onboarding_from_git_subdirectory_uses_launch_dir_for_detection_and_veri
 
 #[tokio::test]
 async fn onboarding_ai_requests_use_configured_plan_profile_and_launch_directory() {
+    let plan_model = "antigravity-configured-plan";
+    let plan_effort = "low";
+    assert_onboarding_ai_requests(
+        HarnessProfile {
+            harness: HarnessKind::Antigravity,
+            model: Some(plan_model.to_owned()),
+            effort: Some(plan_effort.to_owned()),
+            codex_service_tier: None,
+            codex_sandbox: None,
+            approval_policy: Some(ApprovalPolicy::Auto),
+        },
+        plan_model,
+        plan_effort,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn onboarding_ai_requests_override_codex_plan_model_and_effort() {
+    assert_onboarding_ai_requests(
+        HarnessProfile {
+            harness: HarnessKind::Codex,
+            model: Some("gpt-6.2-astra".to_owned()),
+            effort: Some("medium".to_owned()),
+            codex_service_tier: Some(crate::harness_adapters::CodexServiceTier::Fast),
+            codex_sandbox: Some(CodexSandboxMode::ReadOnly),
+            approval_policy: Some(ApprovalPolicy::AskUser),
+        },
+        "gpt-6.2-sol",
+        "high",
+    )
+    .await;
+}
+
+async fn assert_onboarding_ai_requests(
+    plan_profile: HarnessProfile,
+    expected_model: &str,
+    expected_effort: &str,
+) {
     let (_temp, root) = temp_root();
     init_git_repo(&root);
     let launch_dir = root.join("nested");
     fs::create_dir_all(&launch_dir).unwrap();
     fs::write(root.join("README.md"), "root\n").unwrap();
     commit_all(&root, "initial");
-    let plan_model = "antigravity-configured-plan";
-    let plan_effort = "high";
     write_forgra_config(
         &root,
         &serde_json::to_string_pretty(&json!({
-            "harness_profiles": {
-                "configured_plan": {
-                    "harness": "antigravity",
-                    "model": plan_model,
-                    "effort": plan_effort,
-                    "approval_policy": "auto"
-                }
-            },
+            "harness_profiles": { "configured_plan": plan_profile },
             "roles": { "plan": "configured_plan" }
         }))
         .unwrap(),
@@ -29689,19 +29719,17 @@ async fn onboarding_ai_requests_use_configured_plan_profile_and_launch_directory
             }))],
         ),
     ]));
-    let mut detection_adapters = HarnessAdapterMap::new();
-    detection_adapters.insert(HarnessKind::Antigravity, fake.clone());
-    let mut repair_adapters = HarnessAdapterMap::new();
-    repair_adapters.insert(HarnessKind::Antigravity, fake.clone());
+    let mut adapters = HarnessAdapterMap::new();
+    adapters.insert(plan_profile.harness, fake.clone());
 
     let mut app = TuiApp::new(launch_dir.clone()).unwrap();
     app.model_catalog = HarnessCatalog {
         harnesses: BTreeMap::from([
             (
-                HarnessKind::Antigravity,
+                plan_profile.harness,
                 HarnessCatalogEntry {
                     models: vec![HarnessModel {
-                        value: "antigravity-catalog-default".to_owned(),
+                        value: "plan-catalog-default".to_owned(),
                         display: None,
                         is_default: true,
                         context_window_tokens: None,
@@ -29742,45 +29770,44 @@ async fn onboarding_ai_requests_use_configured_plan_profile_and_launch_directory
     );
     app.onboarding.as_mut().unwrap().step = OnboardingStep::Checks;
 
-    app.start_onboarding_detection_if_needed_with_adapters(&app_tx, detection_adapters);
+    app.start_onboarding_detection_if_needed_with_adapters(&app_tx, adapters.clone());
     let message = receive_tui_message(&mut app_rx).await;
     app.handle_tui_message(message);
 
-    let requests = fake.requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].step_id, "onboarding_project_detection");
-    assert_eq!(requests[0].harness, HarnessKind::Antigravity);
-    assert_eq!(requests[0].harness_role, Some(HarnessRole::WorkflowPlan));
-    assert_eq!(requests[0].options.model.as_deref(), Some(plan_model));
-    assert_eq!(requests[0].options.effort.as_deref(), Some(plan_effort));
-    assert_eq!(requests[0].options.codex_sandbox, None);
+    let (config, warning) = crate::harness_config::load_forgra_config(&root);
+    assert!(warning.is_none());
     assert_eq!(
-        requests[0].options.approval_policy,
-        Some(ApprovalPolicy::Auto)
+        crate::harness_config::effective_profile_for_role(
+            &config,
+            &app.model_catalog,
+            HarnessRole::WorkflowPlan
+        ),
+        plan_profile
     );
-    assert_same_path(&requests[0].cwd, &launch_dir);
     assert_eq!(
         app.onboarding.as_ref().unwrap().check_commands,
         vec![failing.clone()]
     );
 
-    app.apply_onboarding_with_adapters(&app_tx, repair_adapters);
+    app.apply_onboarding_with_adapters(&app_tx, adapters);
     receive_and_handle_onboarding_verification_finished(&mut app, &mut app_rx).await;
 
     assert!(app.onboarding.is_none());
     let requests = fake.requests();
     assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].step_id, "onboarding_project_detection");
     assert_eq!(requests[1].step_id, "onboarding_check_command_repair");
-    assert_eq!(requests[1].harness, HarnessKind::Antigravity);
-    assert_eq!(requests[1].harness_role, Some(HarnessRole::WorkflowPlan));
-    assert_eq!(requests[1].options.model.as_deref(), Some(plan_model));
-    assert_eq!(requests[1].options.effort.as_deref(), Some(plan_effort));
-    assert_eq!(requests[1].options.codex_sandbox, None);
-    assert_eq!(
-        requests[1].options.approval_policy,
-        Some(ApprovalPolicy::Auto)
-    );
-    assert_same_path(&requests[1].cwd, &launch_dir);
+    let expected_options = HarnessOptions {
+        model: Some(expected_model.to_owned()),
+        effort: Some(expected_effort.to_owned()),
+        ..plan_profile.harness_options()
+    };
+    for request in requests {
+        assert_eq!(request.harness, plan_profile.harness);
+        assert_eq!(request.harness_role, Some(HarnessRole::WorkflowPlan));
+        assert_eq!(request.options, expected_options);
+        assert_same_path(&request.cwd, &launch_dir);
+    }
     let forgra_config: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(crate::harness_config::config_path(&root)).unwrap(),
     )

@@ -2168,7 +2168,12 @@ fn is_onboarding_stop_key(key: KeyEvent) -> bool {
 
 fn onboarding_plan_profile(base: &Utf8Path, model_catalog: &HarnessCatalog) -> HarnessProfile {
     let (config, _warning) = load_forgra_config(base);
-    effective_profile_for_role(&config, model_catalog, HarnessRole::WorkflowPlan)
+    let mut profile = effective_profile_for_role(&config, model_catalog, HarnessRole::WorkflowPlan);
+    if profile.harness == HarnessKind::Codex {
+        profile.model = Some("gpt-6.2-sol".to_owned());
+        profile.effort = Some("high".to_owned());
+    }
+    profile
 }
 
 pub(super) async fn detect_project_with_harness(

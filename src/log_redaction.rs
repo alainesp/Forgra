@@ -20,6 +20,7 @@ pub(crate) fn initialize_redaction_patterns() {
     let _ = authorization_header_regex();
     let _ = bearer_basic_regex();
     let _ = secret_option_value_regex();
+    let _ = command_secret_option_prefix_regex();
     let _ = secret_key_quoted_value_regex();
     let _ = secret_key_unquoted_value_regex();
     let _ = provider_token_regex();
@@ -45,13 +46,20 @@ pub(crate) fn redact_command_args(args: &[String]) -> Vec<String> {
             continue;
         }
 
-        if is_auth_scheme(arg) || is_authorization_key(arg) || is_secret_option_name(arg) {
+        if is_auth_scheme(arg) || is_authorization_key(arg) {
             redacted.push(arg.clone());
             redact_next = true;
             continue;
         }
 
-        redacted.push(redact_secrets(arg));
+        redact_next = is_secret_option_name(arg);
+        let mut display = redact_secrets(arg);
+        if let Some(prefix) = command_secret_option_prefix_regex().find(&display) {
+            // A value can contain spaces or embedded shell syntax, so redact
+            // through the end of this argument before quoting it for display.
+            display.replace_range(prefix.end().., REDACTED);
+        }
+        redacted.push(display);
     }
 
     redacted
@@ -216,6 +224,17 @@ fn secret_option_value_regex() -> &'static Regex {
     REGEX.get_or_init(|| {
         Regex::new(&format!(
             r#"(?i)(^|[\s,;])(-{{1,2}}[A-Za-z0-9_.-]*{})([:=])([^"'\s,;]+)"#,
+            SENSITIVE_KEY_PATTERN
+        ))
+        .expect("valid regex")
+    })
+}
+
+fn command_secret_option_prefix_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(&format!(
+            r#"(?i)(?:^|[^A-Za-z0-9_.-])-{{1,2}}[A-Za-z0-9_.-]*{}["']?(?:[:=]|\s+)"#,
             SENSITIVE_KEY_PATTERN
         ))
         .expect("valid regex")

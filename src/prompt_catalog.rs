@@ -50,6 +50,7 @@ pub const COMMON_VARIABLES: &[&str] = &[
     "implementation_result",
     "changed_files",
     "patch",
+    "check_commands",
     "checks_result",
     "review_result",
     "review_findings",
@@ -1640,7 +1641,12 @@ Return a non-empty Markdown answer."#,
         "Workflows",
         r#"{{plan}}
 
-## Output Contract
+{{#if check_commands}}## Checks
+Run focused tests for the changes you make. Forgra will run the following commands in the Checks step. Leave exact duplicates to that step.
+
+{{check_commands}}
+
+{{/if}}## Output Contract
 Return exactly one JSON object with no Markdown fences or surrounding prose: {"summary":"...","validation_summary":"...","changed_files":["path/from/repository/root"],"file_line_stats":null,"patch_artifact":null}. `summary` and `validation_summary` are non-empty strings; `changed_files` contains unique repository-relative paths (or is empty); `file_line_stats` and `patch_artifact` stay null for Forgra to replace from the worktree diff."#,
         PromptRiskLevel::Elevated,
         &["plan"],
@@ -2155,6 +2161,7 @@ fn sample_value(name: &str) -> String {
         "url" => "https://example.invalid/issues/123".to_owned(),
         "item" => "src/queue.rs".to_owned(),
         "failure_summary" => "cargo test exited with status 1".to_owned(),
+        "check_commands" => "- cargo fmt --check\n- cargo nextest run".to_owned(),
         "commit_context" => "Scope: sample changes\nEvidence: src/queue.rs".to_owned(),
         "repair_instruction" => "Reply again with the required artifact.".to_owned(),
         _ => format!("sample {name}"),
@@ -2639,8 +2646,8 @@ mod tests {
     fn compiled_prompt_default_size_records_the_simplification() {
         const BASELINE_CHARACTERS: usize = 28_091;
         const BASELINE_WORDS: usize = 3_684;
-        const SIMPLIFIED_CHARACTERS: usize = 17_847;
-        const SIMPLIFIED_WORDS: usize = 2_245;
+        const SIMPLIFIED_CHARACTERS: usize = 18_047;
+        const SIMPLIFIED_WORDS: usize = 2_273;
 
         let definitions = compiled_definitions().unwrap();
         let characters = definitions
@@ -3914,10 +3921,19 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. `su
         let implement = catalog.definition(implement_id).unwrap();
         assert_eq!(
             implement.supported_variable_names(),
-            ["plan"].into_iter().map(str::to_owned).collect()
+            ["plan", "check_commands"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
         );
         assert_eq!(
-            implement.default_template,
+            catalog
+                .render(
+                    implement_id,
+                    None,
+                    &PromptValues::new().with("plan", "{{plan}}")
+                )
+                .unwrap(),
             r#"{{plan}}
 
 ## Output Contract

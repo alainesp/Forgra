@@ -78,7 +78,7 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 
 ## Validation
 
-Match validation to the change risk.
+Match validation to the change risk. During workflow implementation, run focused tests for the changed behavior. Leave exact duplicates of the commands listed in the implementation prompt to the Checks step. Run any other required checks during implementation and report which commands you ran.
 
 | Change | Required checks |
 | --- | --- |

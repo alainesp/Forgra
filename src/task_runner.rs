@@ -9982,6 +9982,25 @@ fn catalog_step_prompt(
         }
     }
     values.insert("required_artifacts", required_artifacts.clone());
+    if id == "workflow.plan_implement_review.implement"
+        && let Some(ToolSpec::RunChecks { commands }) =
+            graph.step("checks").and_then(Step::tool_spec)
+        && should_run_step(&metadata, "checks", None)
+    {
+        let commands = metadata
+            .runtime_options
+            .as_ref()
+            .and_then(|options| options.run_check_commands_for_step("checks"))
+            .unwrap_or(commands);
+        values.insert(
+            "check_commands",
+            commands
+                .iter()
+                .map(|command| format!("- {}", shell_words::join(redact_command_args(command))))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
     if id == "workflow.plan_implement_review.git" {
         values.insert(
             "commit_context",
@@ -21302,12 +21321,7 @@ exit 1
             .unwrap();
 
         let base_prompt = render_prompt(&implement, &graph, &store).unwrap();
-        let catalog = PromptCatalog::load_for_target(&target).unwrap();
-        let template = &catalog
-            .definition(&implement.prompt_catalog_id)
-            .unwrap()
-            .default_template;
-        assert_eq!(base_prompt, template.replace("{{plan}}", ACCEPTED_PLAN));
+        assert!(base_prompt.starts_with(&format!("{ACCEPTED_PLAN}\n\n## Output Contract\n")));
 
         store
             .append_step_user_answer(
@@ -21326,6 +21340,94 @@ exit 1
         assert_eq!(prompt.matches(ACCEPTED_PLAN).count(), 1);
         assert!(!prompt.contains(ORIGINAL_GOAL_SENTINEL));
         assert!(!prompt.contains(AGGREGATE_ARTIFACT_SENTINEL));
+    }
+
+    #[test]
+    fn implementation_prompt_lists_only_scheduled_redacted_checks() {
+        let (_temp, target) = temp_git_repo();
+        let runner = fake_builtin_runner(Arc::new(FakeHarnessAdapter::new()));
+        let configured = TaskOptions::with_run_check_commands([(
+            "checks".into(),
+            vec![
+                vec!["cargo".into(), "nextest".into(), "run".into()],
+                vec![
+                    "verify".into(),
+                    "two words".into(),
+                    "--token".into(),
+                    "secret-value".into(),
+                    "--password=first-fragment trailing-fragment".into(),
+                ],
+                vec![
+                    "powershell".into(),
+                    "-Command".into(),
+                    "verify --token 'embedded-fragment with spaces'".into(),
+                ],
+            ],
+        )]);
+        for (options, scheduled) in [
+            (configured.clone(), true),
+            (
+                TaskOptions::with_run_check_commands([("checks".into(), vec![])]),
+                false,
+            ),
+            (configured.with_bypass_steps(["checks".to_owned()]), false),
+        ] {
+            let prepared = runner
+                .prepare_start_with_options(
+                    "plan_implement_review",
+                    workflow_input(&target, "task"),
+                    1,
+                    options,
+                )
+                .unwrap();
+            let store = ArtifactStore::open(&target, prepared.task_id).unwrap();
+            store
+                .write_markdown_artifact("plan", "Approved plan")
+                .unwrap();
+            let mut metadata = store.read_metadata().unwrap();
+            let graph = metadata.graph.as_ref().unwrap();
+            let implement = graph.step("implement").unwrap();
+            let prompt = render_prompt(implement, graph, &store).unwrap();
+            assert_eq!(prompt.contains("## Checks\n"), scheduled);
+            assert_eq!(
+                prompt.contains(concat!(
+                    "- cargo nextest run\n",
+                    "- verify 'two words' --token '[REDACTED]' '--password=[REDACTED]'\n",
+                    "- powershell -Command 'verify --token [REDACTED]'"
+                )),
+                scheduled
+            );
+            for secret in [
+                "secret-value",
+                "first-fragment",
+                "trailing-fragment",
+                "embedded-fragment",
+                "with spaces",
+            ] {
+                assert!(!prompt.contains(secret));
+            }
+
+            if scheduled {
+                let mut completed = store.read_metadata().unwrap();
+                completed.step_mut("checks").unwrap().status = StepStatus::Completed;
+                store.replace_metadata(&completed).unwrap();
+                let retry_prompt = render_prompt(implement, graph, &store).unwrap();
+                assert!(!retry_prompt.contains("## Checks\n"));
+                assert!(!retry_prompt.contains("cargo nextest run"));
+
+                let snapshot = metadata.prompt_snapshot.as_mut().unwrap();
+                snapshot
+                    .templates
+                    .get_mut(&implement.prompt_catalog_id)
+                    .unwrap()
+                    .template = "{{plan}}\n\nOriginal output contract".into();
+                store.replace_metadata(&metadata).unwrap();
+                assert_eq!(
+                    render_prompt(implement, graph, &store).unwrap(),
+                    "Approved plan\n\nOriginal output contract"
+                );
+            }
+        }
     }
 
     #[test]

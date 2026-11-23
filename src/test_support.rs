@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write;
 use std::sync::{Mutex as StdMutex, OnceLock};
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -9,15 +10,19 @@ use crate::git::run_git_status_at;
 pub(crate) static ENV_LOCK: StdMutex<()> = StdMutex::new(());
 
 static DEFAULT_GIT_REPO_TEMPLATE: OnceLock<TempDir> = OnceLock::new();
-const TEST_GIT_CONFIG: [(&str, &str); 7] = [
-    ("core.autocrlf", "false"),
-    ("core.logAllRefUpdates", "false"),
-    ("core.fsyncObjectFiles", "false"),
-    ("gc.auto", "0"),
-    ("advice.detachedHead", "false"),
-    ("user.email", "test@example.com"),
-    ("user.name", "Test User"),
-];
+const TEST_GIT_CONFIG: &str = "
+[core]
+    autocrlf = false
+    logAllRefUpdates = false
+    fsyncObjectFiles = false
+[gc]
+    auto = 0
+[advice]
+    detachedHead = false
+[user]
+    email = test@example.com
+    name = Test User
+";
 
 pub(crate) fn temp_utf8_dir() -> (TempDir, Utf8PathBuf) {
     let temp = tempdir().unwrap();
@@ -54,10 +59,14 @@ pub(crate) fn copy_git_template(template_root: &Utf8Path) -> (TempDir, Utf8PathB
 }
 
 pub(crate) fn init_git_repo(root: &Utf8Path) {
-    run_git_status_at(root, ["init"]).unwrap();
-    for (key, value) in TEST_GIT_CONFIG {
-        run_git_status_at(root, ["config", key, value]).unwrap();
-    }
+    // Suppress init's default logAllRefUpdates entry before appending the fixture settings.
+    run_git_status_at(root, ["-c", "core.logAllRefUpdates=false", "init"]).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(root.join(".git/config"))
+        .unwrap()
+        .write_all(TEST_GIT_CONFIG.as_bytes())
+        .unwrap();
     trim_git_template(root);
 }
 

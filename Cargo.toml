@@ -29,6 +29,11 @@ name = "profiler_tool"
 path = "src/bin/profiler_tool.rs"
 
 [[test]]
+name = "acp"
+path = "tests/acp.rs"
+required-features = ["cli-integration-tests"]
+
+[[test]]
 name = "cli"
 path = "tests/cli.rs"
 required-features = ["cli-integration-tests"]

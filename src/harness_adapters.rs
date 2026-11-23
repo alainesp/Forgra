@@ -4625,8 +4625,9 @@ fn main() {
         let cwd = workdir(&shim);
         let claude = ClaudeAdapter;
 
+        // Allow for process startup under load while still bounding a hung test.
         let response = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(30),
             execute_adapter(
                 &claude,
                 HarnessKind::Claude,

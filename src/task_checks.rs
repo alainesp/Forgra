@@ -209,12 +209,13 @@ fn apply_check_rework(
     let checks = checks
         .map(Ok)
         .unwrap_or_else(|| store.read_artifact(&prepared.check_step))?;
-    let mut feedback = checks_rework_feedback(&checks)?;
-    if let Some(user_feedback) = user_feedback
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        feedback = format!("{user_feedback}\n\n{feedback}");
+    let mut feedback = user_feedback.unwrap_or_default().trim().to_owned();
+    if !metadata.compact_implementation_rework() {
+        let report = legacy_checks_rework_feedback(&checks)?;
+        if !feedback.is_empty() {
+            feedback.push_str("\n\n");
+        }
+        feedback.push_str(&report);
     }
     store.append_check_rework_from_value(
         &prepared.check_step,
@@ -238,7 +239,38 @@ fn check_rework_implement_step(graph: &WorkflowGraph, check_step: &Step) -> Resu
     )
 }
 
-fn checks_rework_feedback(checks: &Value) -> Result<String> {
+pub(crate) fn checks_rework_feedback(rework: &crate::artifacts::CheckRework) -> Result<String> {
+    let checks =
+        RunChecksResult::deserialize(&rework.checks).context("reading recorded check rework")?;
+    let mut parts = Vec::new();
+    for text in [rework.feedback.trim(), checks.summary.trim()] {
+        if !text.is_empty() {
+            parts.push(text.to_owned());
+        }
+    }
+    for command in checks
+        .commands
+        .into_iter()
+        .filter(|command| !command.success)
+    {
+        let status = command
+            .status_code
+            .map_or_else(|| "no exit code".to_owned(), |code| format!("exit {code}"));
+        let mut report = format!("{} ({status})", shell_words::join(&command.command));
+        for (label, output) in [("stdout", command.stdout), ("stderr", command.stderr)] {
+            if !output.trim().is_empty() {
+                report.push_str(&format!(
+                    "\n{label}:\n{}",
+                    output.trim_end_matches(['\r', '\n'])
+                ));
+            }
+        }
+        parts.push(report);
+    }
+    Ok(parts.join("\n\n"))
+}
+
+fn legacy_checks_rework_feedback(checks: &Value) -> Result<String> {
     let summary = checks
         .get("summary")
         .and_then(Value::as_str)

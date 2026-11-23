@@ -658,6 +658,7 @@ mod tests {
         metadata.graph = Some(graph);
         metadata.prompt_snapshot = Some(Box::new(PromptSnapshot {
             version: PROMPT_SNAPSHOT_VERSION,
+            compact_implementation_rework: true,
             captured_at: OffsetDateTime::now_utc(),
             templates: [
                 (

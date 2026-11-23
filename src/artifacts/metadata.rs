@@ -259,6 +259,10 @@ fn fill_missing<T>(target: &mut Option<T>, source: Option<T>) {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepRetryState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implementation_retry_execution: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_at: Option<OffsetDateTime>,
     #[serde(default)]
     pub process_retries_used: u32,
     #[serde(default)]
@@ -452,6 +456,14 @@ impl StepTaskMetadata {
     }
 
     pub fn reset_for_retry(&mut self) {
+        if self.status == StepStatus::Completed {
+            self.retry_state.last_success_at = self.completed_at;
+        }
+        self.retry_state.implementation_retry_execution = None;
+        self.reset_for_resume();
+    }
+
+    pub fn reset_for_resume(&mut self) {
         self.roll_latest_attempt_elapsed(OffsetDateTime::now_utc());
         self.status = StepStatus::Pending;
         self.error = None;
@@ -490,6 +502,7 @@ impl StepTaskMetadata {
     }
 
     pub fn mark_completed(&mut self, artifact: String) {
+        self.retry_state.implementation_retry_execution = None;
         self.artifact = Some(artifact);
         self.pending_question = None;
         self.finish_attempt(StepStatus::Completed, None);
@@ -826,6 +839,12 @@ pub struct TaskMetadata {
 }
 
 impl TaskMetadata {
+    pub(crate) fn compact_implementation_rework(&self) -> bool {
+        self.prompt_snapshot
+            .as_deref()
+            .is_none_or(|snapshot| snapshot.compact_implementation_rework)
+    }
+
     pub fn new(
         workflow_id: impl Into<String>,
         target: Utf8PathBuf,

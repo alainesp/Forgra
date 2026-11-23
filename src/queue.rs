@@ -11812,11 +11812,7 @@ mod tests {
             vec!["git", "diff", "--cached", "--exit-code", "--", "README.md"]
         );
         assert!(checks.commands[0].stdout.contains("queue check change"));
-        assert!(
-            check_rework
-                .feedback
-                .contains("Complete failed checks artifact")
-        );
+        assert!(check_rework.feedback.is_empty());
     }
 
     #[tokio::test]

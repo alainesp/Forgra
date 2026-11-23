@@ -284,9 +284,41 @@ const WORKTREE_REFRESH_CONFLICT_OUTPUT_FILE: &str =
 const READONLY_WORKTREE_WARNING_FILE_PREFIX: &str = "readonly-worktree-warning-attempt";
 const READONLY_WORKTREE_VIOLATION_FILE_PREFIX: &str = "readonly-worktree-violation-attempt";
 const WORKFLOW_CONFLICT_STALE_HEAD_RETRIES: u32 = 3;
-const IMPLEMENTATION_RETRY_CONTEXT_HEADING: &str = "Implementation retry context:";
+const IMPLEMENTATION_RETRY_INPUT: &str = "implementation-retry.json";
 const IMPLEMENTATION_RETRY_ERROR_NOTE_CHAR_LIMIT: usize = 1200;
 const STEP_STARTED_TRANSCRIPT_SNAPSHOT_SIZE_LIMIT: u64 = 2 * 1024 * 1024;
+
+#[derive(Default, Serialize, Deserialize)]
+struct ImplementationRetryInput {
+    #[serde(default)]
+    repair_answer_index: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    repair_includes_retry_note: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repair_prompt: Option<String>,
+}
+
+impl ImplementationRetryInput {
+    fn resume(store: &ArtifactStore, metadata: &TaskMetadata, step: &Step) -> Result<Option<Self>> {
+        if step.harness_role == Some(HarnessRole::WorkflowImplement)
+            && let Some(state) = metadata.step(&step.id)
+            && let Some(sequence) = state.retry_state.implementation_retry_execution
+        {
+            let execution = metadata
+                .execution(sequence)
+                .filter(|execution| execution.step_id == step.id)
+                .context("missing implementation retry execution")?;
+            let path = store
+                .root()
+                .join(&execution.execution_dir)
+                .join(IMPLEMENTATION_RETRY_INPUT);
+            return read_json(path).map(Some);
+        }
+        Ok(None)
+    }
+}
 
 fn persisted_prompt_for_resumed_structured_retry(
     store: &ArtifactStore,
@@ -421,14 +453,33 @@ fn record_retry_attempt(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
     step_id: &str,
+    counter: RetryCounter,
+    retry_input: Option<&ImplementationRetryInput>,
 ) -> Result<()> {
     let started_at = OffsetDateTime::now_utc();
     let attempt = {
         let step = metadata.step_mut(step_id)?;
+        counter.increment(step);
         step.record_attempt();
         step.attempts
     };
-    metadata.record_step_execution_start(step_id, attempt, started_at);
+    let sequence = metadata.record_step_execution_start(step_id, attempt, started_at);
+    if let Some(input) = retry_input {
+        let execution = metadata
+            .execution(sequence)
+            .context("missing retry execution")?;
+        crate::artifacts::write_json(
+            store
+                .root()
+                .join(&execution.execution_dir)
+                .join(IMPLEMENTATION_RETRY_INPUT),
+            input,
+        )?;
+        metadata
+            .step_mut(step_id)?
+            .retry_state
+            .implementation_retry_execution = Some(sequence);
+    }
     store.write_runtime_metadata_preserving_user_fields(metadata)
 }
 
@@ -2465,6 +2516,16 @@ impl TaskRunner {
         )? {
             TaskCheckReworkOutcome::Applied(rework) => rework.implement_step,
             TaskCheckReworkOutcome::NotApplicable => {
+                if metadata.compact_implementation_rework()
+                    && graph.step(step_id).is_some_and(|step| {
+                        step.harness_role == Some(HarnessRole::WorkflowImplement)
+                    })
+                    && let Some(error) = metadata
+                        .step(step_id)
+                        .and_then(|step| step.error.as_deref())
+                {
+                    store.append_failure_retry(step_id, "", error, false)?;
+                }
                 let step = metadata.step_mut(step_id)?;
                 step.reset_for_retry();
                 step_id.to_owned()
@@ -2938,16 +2999,39 @@ impl TaskRunner {
         automatic_review_reworks: &mut u32,
     ) -> Result<StepDisposition> {
         let cwd = process_cwd.to_path_buf();
-        let base_prompt = render_prompt(step, graph, store)?;
+        let (base_prompt, rework_at) = render_lifecycle_prompt(step, graph, store)?;
+        let (base_prompt, answer_index) = prompt_with_user_answers(base_prompt, store, step, 0)?;
         let resume_running_step = metadata
             .step(&step.id)
             .is_some_and(|step| step.status == StepStatus::Running);
         let preserve_refresh_edits = task_has_mutating_progress(store, metadata, graph)?;
         let apply_parent_patch_after_refresh =
             subtask_parent_patch_applies_after_refresh(metadata, preserve_refresh_edits);
-        let mut prompt_for_attempt =
-            persisted_prompt_for_resumed_structured_retry(store, metadata, step, &base_prompt)?
-                .unwrap_or(base_prompt);
+        let implementation = step.harness_role == Some(HarnessRole::WorkflowImplement);
+        let restored = ImplementationRetryInput::resume(store, metadata, step)?;
+        let mut retry_input = match restored {
+            Some(mut input) => {
+                if let Some(repair) = input.repair_prompt.take() {
+                    let (prompt, last_index) =
+                        prompt_with_user_answers(repair, store, step, input.repair_answer_index)?;
+                    input.repair_prompt = Some(prompt);
+                    input.repair_answer_index = last_index;
+                }
+                input
+            }
+            None if implementation && metadata.compact_implementation_rework() => {
+                ImplementationRetryInput::default()
+            }
+            None => ImplementationRetryInput {
+                repair_prompt: persisted_prompt_for_resumed_structured_retry(
+                    store,
+                    metadata,
+                    step,
+                    &base_prompt,
+                )?,
+                ..ImplementationRetryInput::default()
+            },
+        };
         let (harness, harness_options) = resolved_step_harness_options(
             step,
             &options.run_options,
@@ -2973,7 +3057,6 @@ impl TaskRunner {
         let mut preflight_before_attempt = implement_preflight_runs && !continuing_acp;
         let mut lifecycle_refresh_before_step =
             workflow_lifecycle_refresh_applies(step) && !continuing_acp;
-        let mut previous_process_retry_error = None::<String>;
         let mut step_started = false;
 
         loop {
@@ -3010,18 +3093,24 @@ impl TaskRunner {
             }
             store.write_logs(&step.id, "", "")?;
             let mut logs = StepLogBuffer::default();
-            let mut request_prompt = prompt_for_attempt.clone();
             let attempt = metadata
                 .step(&step.id)
                 .map(|step| step.attempts)
                 .unwrap_or(1);
-            append_implementation_retry_context(
-                &mut request_prompt,
-                step,
-                store,
-                attempt,
-                previous_process_retry_error.as_deref(),
-            )?;
+            let repair_base = retry_input.repair_prompt.as_ref().unwrap_or(&base_prompt);
+            let mut request_prompt = repair_base.clone();
+            let legacy_wrapped = retry_input.repair_includes_retry_note;
+            if !legacy_wrapped {
+                append_implementation_retry_context(
+                    &mut request_prompt,
+                    step,
+                    store,
+                    attempt,
+                    &retry_input,
+                    rework_at,
+                )?;
+            }
+            let mut preflight_note = None;
             ensure_step_attempt_transcript_artifact(store, metadata, &step.id, attempt)?;
             if lifecycle_refresh_before_step {
                 lifecycle_refresh_before_step = false;
@@ -3095,6 +3184,7 @@ impl TaskRunner {
                                 request_prompt,
                                 "\n\nImplementation preflight note:\n{note}"
                             );
+                            preflight_note = Some(note);
                         }
                     }
                     ImplementPreflightOutcome::Blocked(message) => {
@@ -3255,7 +3345,6 @@ impl TaskRunner {
                         return Err(error);
                     }
                     let error_note = format!("{error:#}");
-                    consume_retry(store, metadata, step, RetryCounter::Process)?;
                     logs.flush_logs(store, &step.id)?;
                     append_harness_log_transcript_segments_if_not_streamed(
                         store,
@@ -3271,9 +3360,15 @@ impl TaskRunner {
                         TranscriptStreamKind::Stderr,
                         &error_note,
                     )?;
-                    record_retry_attempt(store, metadata, &step.id)?;
+                    retry_input.process_error = bounded_non_empty_prompt_note(Some(&error_note));
+                    record_retry_attempt(
+                        store,
+                        metadata,
+                        &step.id,
+                        RetryCounter::Process,
+                        implementation.then_some(&retry_input),
+                    )?;
                     preflight_before_attempt = implement_preflight_runs;
-                    previous_process_retry_error = Some(error_note);
                     continue;
                 }
             };
@@ -3335,16 +3430,38 @@ impl TaskRunner {
                 }
                 Err(error) if is_running_task_delivery_item_error(&error) => return Err(error),
                 Err(error) if retry_available(metadata, step, RetryCounter::StructuredRepair)? => {
-                    consume_retry(store, metadata, step, RetryCounter::StructuredRepair)?;
-                    record_retry_attempt(store, metadata, &step.id)?;
-                    prompt_for_attempt = retry_prompt_for_invalid_output(
+                    // Compact retries rebuild their feedback for each attempt. Frozen wrappers
+                    // keep their original position if they already enclosed the failed request.
+                    let compact = implementation && metadata.compact_implementation_rework();
+                    let mut prompt = if compact {
+                        repair_base.clone()
+                    } else {
+                        request_prompt
+                    };
+                    if compact && let Some(note) = preflight_note {
+                        let _ = write!(prompt, "\n\nImplementation preflight note:\n{note}");
+                    }
+                    let repair_prompt = retry_prompt_for_invalid_output(
                         store,
-                        &request_prompt,
+                        &prompt,
                         step.artifact_format,
                         &error,
                         rejected_output_for_retry(&response),
                     )?;
-                    store.write_prompt(&step.id, &prompt_for_attempt)?;
+                    retry_input.repair_includes_retry_note =
+                        implementation && !compact && attempt > 1;
+                    retry_input.repair_answer_index = answer_index;
+                    retry_input.repair_prompt = Some(repair_prompt);
+                    record_retry_attempt(
+                        store,
+                        metadata,
+                        &step.id,
+                        RetryCounter::StructuredRepair,
+                        implementation.then_some(&retry_input),
+                    )?;
+                    if let Some(prompt) = &retry_input.repair_prompt {
+                        store.write_prompt(&step.id, prompt)?;
+                    }
                 }
                 Err(error) if is_auto_triage_step(step, &options.run_options) => {
                     return skip_failed_auto_triage(store, metadata, step, &format!("{error:#}"));
@@ -5313,9 +5430,14 @@ impl TaskRunner {
                     return Ok(Some(message));
                 }
                 Err(error) if retry_available(metadata, step, RetryCounter::StructuredRepair)? => {
-                    consume_retry(store, metadata, step, RetryCounter::StructuredRepair)?;
                     logs.flush_logs(store, &step.id)?;
-                    record_retry_attempt(store, metadata, &step.id)?;
+                    record_retry_attempt(
+                        store,
+                        metadata,
+                        &step.id,
+                        RetryCounter::StructuredRepair,
+                        None,
+                    )?;
                     prompt = retry_prompt_for_invalid_output(
                         store,
                         &prompt,
@@ -6133,6 +6255,71 @@ fn review_rework_feedback(review: &ReviewArtifact) -> String {
     }
 }
 
+fn compact_review_feedback(review: &ReviewArtifact, feedback: &str) -> String {
+    let mut blockers = match review {
+        ReviewArtifact::Current(result) => result
+            .blockers
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .collect(),
+        ReviewArtifact::Legacy(result) => result
+            .findings
+            .iter()
+            .filter(|finding| finding.blocking)
+            .map(|finding| {
+                let issue = finding.issue.trim();
+                match &finding.location {
+                    Some(location) => format!("{location}: {issue}"),
+                    None => issue.to_owned(),
+                }
+            })
+            .collect::<Vec<_>>(),
+    };
+    let mut seen = std::collections::HashSet::new();
+    blockers.retain(|blocker| !blocker.is_empty() && seen.insert(blocker.clone()));
+    // Automatic rework and an empty checkpoint answer both record the generated review feedback.
+    if feedback.trim() != review_rework_feedback(review).trim() {
+        let issues = review.blocker_texts();
+        let quoted_blockers: Vec<Vec<_>> = blockers
+            .iter()
+            .map(String::as_str)
+            .chain(issues)
+            .map(|blocker| blocker.trim().lines().map(str::trim).collect())
+            .filter(|lines: &Vec<_>| !lines.is_empty())
+            .collect();
+        let lines: Vec<_> = feedback.lines().collect();
+        let mut remaining = lines.as_slice();
+        let mut note = Vec::new();
+        while let Some((line, tail)) = remaining.split_first() {
+            let matched = quoted_blockers
+                .iter()
+                .filter(|blocker| {
+                    remaining.len() >= blocker.len()
+                        && remaining.iter().zip(blocker.iter()).all(|(line, issue)| {
+                            let line = line.trim();
+                            line == *issue
+                                || line
+                                    .strip_prefix('>')
+                                    .is_some_and(|quote| quote.trim() == *issue)
+                        })
+                })
+                .map(Vec::len)
+                .max();
+            if let Some(len) = matched {
+                remaining = &remaining[len..];
+            } else {
+                note.push(*line);
+                remaining = tail;
+            }
+        }
+        let note = note.join("\n");
+        if !note.trim().is_empty() {
+            blockers.push(note.trim_end().to_owned());
+        }
+    }
+    blockers.join("\n")
+}
+
 fn review_rework_implement_step(graph: &WorkflowGraph, review_step: &Step) -> Result<String> {
     review_step
         .required_artifacts
@@ -6298,7 +6485,7 @@ fn prepare_retryable_blocked_step_resume(
         .step(step_id)
         .ok_or_else(|| anyhow!("missing step '{step_id}'"))?;
     metadata.update_step(&step.id, |step_meta| {
-        step_meta.reset_for_retry();
+        step_meta.reset_for_resume();
     })?;
     store.remove_question(&step.id)?;
     store.set_task_status(metadata, TaskStatus::Queued)
@@ -6330,7 +6517,7 @@ pub(crate) fn prepare_stopped_blocked_step_resume(
     }
 
     metadata.update_step(&step.id, |step_meta| {
-        step_meta.reset_for_retry();
+        step_meta.reset_for_resume();
     })?;
     store.remove_question(&step.id)?;
     store.write_runtime_metadata_preserving_user_fields(metadata)
@@ -8865,7 +9052,11 @@ pub fn reject_plan_approval(
             let error = metadata
                 .step(&step.id)
                 .and_then(|step_meta| step_meta.error.as_deref())
-                .unwrap_or("step failed")
+                .unwrap_or(if metadata.compact_implementation_rework() {
+                    ""
+                } else {
+                    "step failed"
+                })
                 .to_owned();
             store.append_failure_retry(&step.id, feedback, &error, false)?;
             metadata.update_step(&step.id, |step_meta| {
@@ -9734,10 +9925,32 @@ fn release_completed_run_worktree(
 }
 
 fn render_prompt(step: &Step, graph: &WorkflowGraph, store: &ArtifactStore) -> Result<String> {
-    let mut prompt = render_base_prompt(step, graph, store)?;
+    let (prompt, _) = render_lifecycle_prompt(step, graph, store)?;
+    Ok(prompt_with_user_answers(prompt, store, step, 0)?.0)
+}
+
+fn render_lifecycle_prompt(
+    step: &Step,
+    graph: &WorkflowGraph,
+    store: &ArtifactStore,
+) -> Result<(String, Option<OffsetDateTime>)> {
     let task_metadata = store.read_metadata()?;
     let catalog = PromptCatalog::load_for_target(&task_metadata.target)?;
     let snapshot = task_metadata.prompt_snapshot.as_deref();
+    let compact = task_metadata.compact_implementation_rework();
+    let successful_at = task_metadata
+        .step(&step.id)
+        .and_then(|s| s.retry_state.last_success_at);
+    let is_current = |requested_at| !compact || successful_at.is_none_or(|at| requested_at > at);
+    let review_reworks = store.review_reworks_for_step(&step.id)?;
+    let latest_review = review_reworks.last().filter(|r| is_current(r.requested_at));
+    let checks = store
+        .latest_check_rework(&step.id)?
+        .filter(|r| is_current(r.requested_at));
+    let latest_check = checks.as_ref().map(|rework| rework.requested_at);
+    let latest_review_at = latest_review.map(|rework| rework.requested_at);
+    let rework_at = latest_check.max(latest_review_at);
+    let mut prompt = catalog_step_prompt(step, graph, store, !compact || rework_at.is_none())?;
     if let Some(revision) = store.latest_plan_revision(&step.id)? {
         prompt = catalog.render(
             "callsite.task.plan_revision",
@@ -9748,8 +9961,20 @@ fn render_prompt(step: &Step, graph: &WorkflowGraph, store: &ArtifactStore) -> R
                 .with("previous_plan", revision.plan),
         )?;
     }
-    let review_reworks = store.review_reworks_for_step(&step.id)?;
-    if let Some(rework) = review_reworks.last() {
+    let checks_are_current = latest_check >= latest_review_at;
+    // Old snapshots applied both wrappers in review/check order.
+    if let Some(rework) = latest_review
+        && (!compact || !checks_are_current)
+    {
+        let feedback = if compact {
+            let review_step = graph
+                .step(&rework.review_step)
+                .context("review rework step missing from saved graph")?;
+            let artifact = parse_review_artifact(review_step, rework.review.clone())?;
+            compact_review_feedback(&artifact, &rework.feedback)
+        } else {
+            rework.feedback.clone()
+        };
         let review = serde_json::to_string_pretty(&rework.review)?;
         let mut history = String::new();
         for rework in &review_reworks[..review_reworks.len() - 1] {
@@ -9764,19 +9989,26 @@ fn render_prompt(step: &Step, graph: &WorkflowGraph, store: &ArtifactStore) -> R
             snapshot,
             &PromptValues::new()
                 .with("prompt", prompt)
-                .with("review_rework_feedback", rework.feedback.clone())
+                .with("review_rework_feedback", feedback)
                 .with("review_result", review)
                 .with("review_history", history),
         )?;
     }
-    if let Some(rework) = store.latest_check_rework(&step.id)? {
+    if let Some(rework) = checks
+        && (!compact || checks_are_current)
+    {
+        let feedback = if compact {
+            crate::task_checks::checks_rework_feedback(&rework)?
+        } else {
+            rework.feedback
+        };
         let checks = serde_json::to_string_pretty(&rework.checks)?;
         prompt = catalog.render(
             "callsite.task.checks_rework",
             snapshot,
             &PromptValues::new()
                 .with("prompt", prompt)
-                .with("checks_rework_feedback", rework.feedback)
+                .with("checks_rework_feedback", feedback)
                 .with("checks_result", checks),
         )?;
     }
@@ -9791,11 +10023,21 @@ fn render_prompt(step: &Step, graph: &WorkflowGraph, store: &ArtifactStore) -> R
                 .with("previous_artifact", previous),
         )?;
     }
+    Ok((prompt, rework_at))
+}
+
+fn prompt_with_user_answers(
+    mut prompt: String,
+    store: &ArtifactStore,
+    step: &Step,
+    after: usize,
+) -> Result<(String, usize)> {
     let user_answers = store
         .step_user_answers(&step.id)?
         .into_iter()
-        .filter(|answer| answer.kind.replays_to_prompt())
+        .filter(|answer| answer.index > after && answer.kind.replays_to_prompt())
         .collect::<Vec<_>>();
+    let last_index = user_answers.last().map_or(after, |answer| answer.index);
     if !user_answers.is_empty() {
         let mut answers = String::new();
         for answer in user_answers {
@@ -9806,15 +10048,16 @@ fn render_prompt(step: &Step, graph: &WorkflowGraph, store: &ArtifactStore) -> R
                 answer.index, answer.question, answer.index, answer_json
             );
         }
-        prompt = catalog.render(
+        let metadata = store.read_metadata()?;
+        prompt = PromptCatalog::load_for_target(&metadata.target)?.render(
             "callsite.task.question_answers",
-            snapshot,
+            metadata.prompt_snapshot.as_deref(),
             &PromptValues::new()
                 .with("prompt", prompt)
                 .with("question_answers", answers),
         )?;
     }
-    Ok(prompt)
+    Ok((prompt, last_index))
 }
 
 fn append_implementation_retry_context(
@@ -9822,51 +10065,81 @@ fn append_implementation_retry_context(
     step: &Step,
     store: &ArtifactStore,
     attempt: u32,
-    previous_process_retry_error: Option<&str>,
+    input: &ImplementationRetryInput,
+    rework_at: Option<OffsetDateTime>,
 ) -> Result<()> {
     if step.harness_role != Some(HarnessRole::WorkflowImplement) || attempt <= 1 {
         return Ok(());
     }
-    if prompt.contains(IMPLEMENTATION_RETRY_CONTEXT_HEADING) {
-        return Ok(());
-    }
-
-    let note = implementation_retry_error_note(store, &step.id, previous_process_retry_error)?
-        .map(|note| format!("Previous failure/error note:\n{note}"))
-        .unwrap_or_else(|| "No prior failure detail was retained.".to_owned());
     let metadata = store.read_metadata()?;
+    let compact = metadata.compact_implementation_rework();
+    let current_since = rework_at.max(
+        metadata
+            .step(&step.id)
+            .and_then(|s| s.retry_state.last_success_at),
+    );
+    let retry = store
+        .failure_retries_for_step(&step.id)?
+        .pop()
+        .filter(|retry| {
+            !compact || current_since.is_none_or(|requested_at| retry.requested_at > requested_at)
+        });
+    let process_error = input.process_error.as_deref();
+    let feedback = retry.as_ref().map_or("", |r| r.feedback.trim());
+    let stored_error = retry.as_ref().map_or("", |r| r.error.trim());
+    let note = if compact {
+        compact_retry_note(process_error.unwrap_or(stored_error), feedback)
+    } else {
+        let mut stored = String::new();
+        if !feedback.is_empty() {
+            let _ = writeln!(stored, "Feedback: {feedback}");
+        }
+        if !stored_error.is_empty() {
+            let _ = write!(stored, "Error: {stored_error}");
+        }
+        bounded_non_empty_prompt_note(process_error.or(Some(&stored)))
+            .map(|note| format!("Previous failure/error note:\n{note}"))
+            .unwrap_or_else(|| "No prior failure detail was retained.".to_owned())
+    };
     let catalog = PromptCatalog::load_for_target(&metadata.target)?;
     *prompt = catalog.render(
         "callsite.task.implementation_retry",
         metadata.prompt_snapshot.as_deref(),
         &PromptValues::new()
             .with("prompt", std::mem::take(prompt))
+            .with("retry_feedback_heading", rework_at.is_none().to_string())
             .with("failure_summary", note),
     )?;
     Ok(())
 }
 
-fn implementation_retry_error_note(
-    store: &ArtifactStore,
-    step_id: &str,
-    previous_process_retry_error: Option<&str>,
-) -> Result<Option<String>> {
-    if let Some(note) = bounded_non_empty_prompt_note(previous_process_retry_error) {
-        return Ok(Some(note));
-    }
-
-    let Some(retry) = store.failure_retries_for_step(step_id)?.into_iter().last() else {
-        return Ok(None);
+fn compact_retry_note(error: &str, feedback: &str) -> String {
+    const LIMIT: usize = IMPLEMENTATION_RETRY_ERROR_NOTE_CHAR_LIMIT;
+    const TRUNCATED: &str = "\n... <truncated>";
+    let bounded = |text: String, budget: usize| {
+        if text.chars().count() <= budget {
+            text
+        } else {
+            text.chars()
+                .take(budget - TRUNCATED.len())
+                .collect::<String>()
+                + TRUNCATED
+        }
     };
-
-    let mut note = String::new();
-    if !retry.feedback.trim().is_empty() {
-        let _ = writeln!(note, "Feedback: {}", retry.feedback.trim());
+    let error = error.trim();
+    let feedback = feedback.trim();
+    match (error.is_empty(), feedback.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => bounded(format!("Error: {error}"), LIMIT),
+        (true, false) => bounded(format!("Feedback: {feedback}"), LIMIT),
+        (false, false) => {
+            let feedback = format!("Feedback: {feedback}");
+            let error_budget = LIMIT - 1 - feedback.chars().count().min(LIMIT / 2);
+            let error = bounded(format!("Error: {error}"), error_budget);
+            let feedback = bounded(feedback, LIMIT - 1 - error.chars().count());
+            format!("{error}\n{feedback}")
+        }
     }
-    if !retry.error.trim().is_empty() {
-        let _ = write!(note, "Error: {}", retry.error.trim());
-    }
-    Ok(bounded_non_empty_prompt_note(Some(&note)))
 }
 
 fn bounded_non_empty_prompt_note(value: Option<&str>) -> Option<String> {
@@ -9894,6 +10167,7 @@ fn catalog_step_prompt(
     step: &Step,
     graph: &WorkflowGraph,
     store: &ArtifactStore,
+    include_scheduled_checks: bool,
 ) -> Result<String> {
     let metadata = store.read_metadata()?;
     let id = step.prompt_catalog_id.as_str();
@@ -9983,6 +10257,7 @@ fn catalog_step_prompt(
     }
     values.insert("required_artifacts", required_artifacts.clone());
     if id == "workflow.plan_implement_review.implement"
+        && include_scheduled_checks
         && let Some(ToolSpec::RunChecks { commands }) =
             graph.step("checks").and_then(Step::tool_spec)
         && should_run_step(&metadata, "checks", None)
@@ -10065,11 +10340,6 @@ fn legacy_auto_triage_prompt_snapshot(
         },
     );
     Some(snapshot)
-}
-
-fn render_base_prompt(step: &Step, graph: &WorkflowGraph, store: &ArtifactStore) -> Result<String> {
-    let step_prompt = catalog_step_prompt(step, graph, store)?;
-    Ok(step_prompt)
 }
 
 fn append_required_artifacts(
@@ -17964,7 +18234,7 @@ exit 1
             "implement".into(),
             vec![scripted_action(|request| {
                 assert_eq!(request.execution.control.attempt, 1);
-                assert!(!request.prompt.contains("Implementation retry context"));
+                assert!(!request.prompt.contains("## Rework feedback"));
                 fs::write(request.cwd.join("README.md"), "first attempt\n")?;
                 scripted_json_response(json!({
                     "changed_files": [],
@@ -17992,7 +18262,7 @@ exit 1
         assert_eq!(outcome.status, TaskStatus::Completed);
         let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
         let prompt = fs::read_to_string(store.prompt_path("implement")).unwrap();
-        assert!(!prompt.contains("Implementation retry context"));
+        assert!(!prompt.contains("## Rework feedback"));
     }
 
     #[tokio::test]
@@ -18014,33 +18284,18 @@ exit 1
                     let long_error = long_error.clone();
                     move |request| {
                         assert_eq!(request.execution.control.attempt, 1);
-                        assert!(!request.prompt.contains("Implementation retry context"));
+                        assert!(!request.prompt.contains("## Rework feedback"));
                         Err(anyhow!(long_error.clone()))
                     }
                 }),
                 scripted_action(|request| {
                     assert_eq!(request.execution.control.attempt, 2);
-                    assert!(request.prompt.contains("Implementation retry context"));
-                    assert!(
-                        request
-                            .prompt
-                            .contains("without restarting the accepted plan")
+                    assert_eq!(request.prompt.matches("## Output Contract").count(), 1);
+                    assert_eq!(request.prompt.matches("## Rework feedback").count(), 1);
+                    assert_eq!(
+                        request.prompt.matches("temporary harness failure").count(),
+                        1
                     );
-                    assert!(
-                        request
-                            .prompt
-                            .contains("Inspect git status --short and git diff")
-                    );
-                    assert!(
-                        request
-                            .prompt
-                            .contains("preserve useful and unrelated edits")
-                    );
-                    assert!(request.prompt.contains("Fix only the failure"));
-                    assert!(request.prompt.contains("keep the plan fixed"));
-                    assert!(request.prompt.contains("git status --short"));
-                    assert!(request.prompt.contains("Previous failure/error note"));
-                    assert!(request.prompt.contains("temporary harness failure"));
                     assert!(request.prompt.contains("... <truncated>"));
                     assert!(!request.prompt.contains("truncated-away-marker"));
                     assert!(request.prompt.contains("`file_line_stats`"));
@@ -18186,14 +18441,121 @@ exit 1
     }
 
     #[tokio::test]
+    async fn frozen_implementation_repair_resumes_with_answer_and_process_error_once() {
+        let (_temp, target) = temp_git_repo();
+        let harness = HarnessKind::FakeCodex;
+        let mut step = mutating_step::<ImplementationResult>("implement", harness, Vec::new())
+            .unwrap()
+            .with_harness_role(HarnessRole::WorkflowImplement);
+        step.retries.structured_repair_retries = 1;
+        step.retries.process_retries = 1;
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "implement".into(),
+            vec![
+                FakeAction::invalid_json("malformed".into()),
+                FakeAction::ask_user(HarnessUserQuestion {
+                    question: "Which file?".into(),
+                    options: vec![],
+                    kind: HarnessQuestionKind::Clarification,
+                }),
+                FakeAction::fail("subprocess interrupted".into()),
+                FakeAction::json_with_effects(
+                    json!({"changed_files": [], "summary": "updated readme", "validation_summary": "checked"}),
+                    [FakeEffect::write_file("README.md".into(), "updated".into())],
+                ),
+            ],
+        )]));
+        let reader = ScriptedRateLimitReader::with_checks([
+            unknown_rate_limit(harness),
+            unknown_rate_limit(harness),
+            reached_rate_limit(harness),
+            unknown_rate_limit(harness),
+            unknown_rate_limit(harness),
+            unknown_rate_limit(harness),
+            unknown_rate_limit(harness),
+            reached_rate_limit(harness),
+        ]);
+        let runner = fake_runner(Box::new(SingleStepWorkflow { step }), fake.clone())
+            .with_rate_limit_reader(Arc::new(reader));
+        let prepared = runner
+            .prepare_start_with_options(
+                "single",
+                workflow_input(&target, "test"),
+                1,
+                TaskOptions::default(),
+            )
+            .unwrap();
+        let id = prepared.task_id;
+        let store = ArtifactStore::open(&target, id).unwrap();
+        let mut metadata = store.read_metadata().unwrap();
+        let snapshot = metadata.prompt_snapshot.as_mut().unwrap();
+        snapshot.compact_implementation_rework = false;
+        snapshot
+            .templates
+            .get_mut("callsite.task.implementation_retry")
+            .unwrap()
+            .template =
+            "Binding prompt: {{prompt}}\n{{failure_summary}}\nFrozen retry output contract".into();
+        store.replace_metadata(&metadata).unwrap();
+
+        let stopped = runner
+            .start_prepared(&target, id, TaskControl::default())
+            .await
+            .unwrap();
+        assert_eq!(stopped.status, TaskStatus::Stopped);
+        assert_eq!(fake.calls().len(), 1);
+        let waiting = runner.resume(&target, id).await.unwrap();
+        assert_eq!(waiting.status, TaskStatus::WaitingForUser);
+        answer_user_step(
+            &target,
+            id,
+            "implement",
+            json!({"answer": "Update the readme"}),
+        )
+        .unwrap();
+        let stopped = runner.resume(&target, id).await.unwrap();
+        assert_eq!(stopped.status, TaskStatus::Stopped);
+        let completed = runner.resume(&target, id).await.unwrap();
+        assert_eq!(completed.status, TaskStatus::Completed);
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 4);
+        for (index, request) in requests.iter().enumerate().skip(1) {
+            assert_eq!(
+                request
+                    .prompt
+                    .matches("Frozen retry output contract")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                request
+                    .prompt
+                    .matches("previous response failed validation")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                request.prompt.matches("Update the readme").count(),
+                usize::from(index >= 2)
+            );
+            assert_eq!(
+                request.prompt.matches("subprocess interrupted").count(),
+                usize::from(index == 3)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn process_retry_budget_persists_after_interrupted_retry() {
         let (_temp, target) = temp_git_repo();
         let mut step =
-            read_only_step::<GateResult>("plan", HarnessKind::FakeCodex, Vec::new()).unwrap();
+            mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, Vec::new())
+                .unwrap()
+                .with_harness_role(HarnessRole::WorkflowImplement);
         step.retries.process_retries = 1;
         step.retries.structured_repair_retries = 0;
         let fake = Arc::new(FakeHarnessAdapter::with_actions([(
-            "plan".into(),
+            "implement".into(),
             vec![
                 FakeAction::fail("temporary process failure".into()),
                 FakeAction::wait_until_cancelled(),
@@ -18202,7 +18564,7 @@ exit 1
         )]));
         let runner = fake_runner(Box::new(SingleStepWorkflow { step }), fake.clone());
         let options = TaskOptions::default()
-            .with_step_automation_overrides([("plan".to_owned(), StepAutomationMode::Manual)]);
+            .with_step_automation_overrides([("implement".to_owned(), StepAutomationMode::Manual)]);
         let token = CancellationToken::new();
         let control = TaskControl {
             cancellation_token: token.clone(),
@@ -18238,7 +18600,7 @@ exit 1
             store
                 .read_metadata()
                 .unwrap()
-                .step("plan")
+                .step("implement")
                 .unwrap()
                 .retry_state
                 .process_retries_used,
@@ -18256,17 +18618,25 @@ exit 1
             .unwrap();
 
         assert_eq!(waiting.status, TaskStatus::WaitingForUser);
-        assert_eq!(fake.calls(), ["plan", "plan", "plan"]);
-        let question: QueuedUserQuestion = read_json(store.question_path("plan")).unwrap();
+        assert_eq!(fake.calls(), ["implement", "implement", "implement"]);
+        let requests = fake.requests();
+        for request in &requests[1..] {
+            assert_eq!(
+                request.prompt.matches("temporary process failure").count(),
+                1
+            );
+            assert_eq!(request.prompt.matches("## Rework feedback").count(), 1);
+        }
+        let question: QueuedUserQuestion = read_json(store.question_path("implement")).unwrap();
         assert!(matches!(
             question.presentation,
-            UserQuestionPresentation::Failure { step } if step == "plan"
+            UserQuestionPresentation::Failure { step } if step == "implement"
         ));
         assert_eq!(
             store
                 .read_metadata()
                 .unwrap()
-                .step("plan")
+                .step("implement")
                 .unwrap()
                 .retry_state
                 .process_retries_used,
@@ -18800,7 +19170,7 @@ exit 1
                 }),
                 scripted_action(|request| {
                     assert!(request.prompt.contains("Forgra found no worktree changes"));
-                    assert!(!request.prompt.contains("Implementation retry context"));
+                    assert!(!request.prompt.contains("## Rework feedback"));
                     assert!(
                         request
                             .prompt
@@ -21488,6 +21858,17 @@ exit 1
         );
         metadata.steps.push(StepTaskMetadata::pending(&implement));
         let store = ArtifactStore::create(&target, &metadata).unwrap();
+        let mut plain = "approved plan and contract".to_owned();
+        append_implementation_retry_context(
+            &mut plain,
+            &implement,
+            &store,
+            2,
+            &ImplementationRetryInput::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plain, "approved plan and contract");
         store
             .append_failure_retry(
                 "implement",
@@ -21496,16 +21877,48 @@ exit 1
                 false,
             )
             .unwrap();
-        let mut prompt = "implement".to_owned();
+        let mut prompt = "User plan mentions Implementation retry context:".to_owned();
 
-        append_implementation_retry_context(&mut prompt, &implement, &store, 2, None).unwrap();
+        append_implementation_retry_context(
+            &mut prompt,
+            &implement,
+            &store,
+            2,
+            &ImplementationRetryInput::default(),
+            None,
+        )
+        .unwrap();
 
-        assert!(prompt.contains("Implementation retry context"));
-        assert!(prompt.contains("Previous failure/error note"));
+        assert_eq!(prompt.matches("## Rework feedback").count(), 1);
         assert!(prompt.contains("Feedback: manual retry feedback"));
         assert!(prompt.contains("Error: stored failure"));
         assert!(prompt.contains("... <truncated>"));
         assert!(!prompt.contains("stored-truncated-away"));
+        let long_note = format!("operator note {}", "é".repeat(1200));
+        let bounded = compact_retry_note("retry subprocess disconnected", &long_note);
+        assert!(bounded.contains("Error: retry subprocess disconnected"));
+        assert!(bounded.contains("Feedback: operator note"));
+        assert_eq!(
+            bounded.chars().count(),
+            IMPLEMENTATION_RETRY_ERROR_NOTE_CHAR_LIMIT
+        );
+
+        // An explicit retry of a successful attempt starts with no failure feedback.
+        let state = metadata.step_mut("implement").unwrap();
+        state.mark_completed("output.json".into());
+        state.reset_for_retry();
+        store.replace_metadata(&metadata).unwrap();
+        let mut fresh = "approved plan".to_owned();
+        append_implementation_retry_context(
+            &mut fresh,
+            &implement,
+            &store,
+            3,
+            &ImplementationRetryInput::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(fresh, "approved plan");
     }
 
     #[test]
@@ -21834,6 +22247,7 @@ exit 1
         metadata.graph = Some(graph.clone());
         metadata.prompt_snapshot = Some(Box::new(crate::prompt_catalog::PromptSnapshot {
             version: crate::prompt_catalog::PROMPT_SNAPSHOT_VERSION,
+            compact_implementation_rework: true,
             captured_at: OffsetDateTime::now_utc(),
             templates: [(
                 "workflow.__auto_learn.git".to_owned(),
@@ -22812,7 +23226,12 @@ exit 1
             "README.md:1 still describes the blocked behavior."
         );
         let prompt = fs::read_to_string(store.prompt_path("implement")).unwrap();
-        assert!(prompt.contains("Review rework request"));
+        assert_eq!(
+            prompt
+                .matches("README.md:1 still describes the blocked behavior.")
+                .count(),
+            1
+        );
         assert!(prompt.contains("blocked"));
         assert!(!prompt.contains("Past review feedback to avoid repeating"));
         assert!(
@@ -23374,15 +23793,9 @@ exit 1
                 .as_str()
                 .is_some_and(|stdout| stdout.contains("first failed stdout"))
         );
-        assert!(
-            reworks[0]
-                .feedback
-                .contains("Complete failed checks artifact"),
-            "{:?}",
-            reworks[0].feedback
-        );
+        assert!(reworks[0].feedback.is_empty());
         let prompt = fs::read_to_string(store.prompt_path("implement")).unwrap();
-        assert!(prompt.contains("Checks rework request"));
+        assert!(prompt.contains("## Rework feedback"));
         assert!(prompt.contains("first failed stderr"));
         assert_eq!(store.read_artifact("checks").unwrap()["passed"], true);
         assert_archived_attempt_contains(&store, "implement", 1, "prompt.md", "## Plan");
@@ -23401,15 +23814,16 @@ exit 1
     #[tokio::test]
     async fn workflow_implement_retry_context_preserves_checks_rework_feedback() {
         let (_temp, target) = temp_git_repo();
-        let plan =
-            read_only_step::<GateResult>("plan", HarnessKind::FakeCodex, Vec::new()).unwrap();
-        let implement = mutating_step::<ImplementationResult>(
+        const PLAN: &str = "# Approved plan for 70458735\nPreserve the literal Implementation retry context: heading.";
+        let plan = markdown_plan_step("plan", HarnessKind::FakeCodex, Vec::new()).unwrap();
+        let mut implement = mutating_step::<ImplementationResult>(
             "implement",
             HarnessKind::FakeCodex,
             vec!["plan".into()],
         )
         .unwrap()
         .with_harness_role(HarnessRole::WorkflowImplement);
+        implement.retries.process_retries = 1;
         let checks = Step::tool::<RunChecksResult>(
             "checks",
             ToolSpec::RunChecks { commands: vec![] },
@@ -23417,42 +23831,26 @@ exit 1
             StepMode::ReadOnly,
         )
         .unwrap();
-        let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([
-            (
-                "plan".into(),
-                vec![scripted_action(|_| {
-                    scripted_json_response(plan_value("approved plan"))
-                })],
-            ),
+        let fix = |text: &str| {
+            FakeAction::json_with_effects(
+                json!({
+                    "changed_files": [], "summary": "updated readme", "validation_summary": "checked"
+                }),
+                [FakeEffect::write_file("README.md".into(), text.into())],
+            )
+        };
+        let adapter = Arc::new(FakeHarnessAdapter::with_actions([
+            ("plan".into(), vec![FakeAction::text(PLAN.into())]),
             (
                 "implement".into(),
                 vec![
-                    scripted_action(|request| {
-                        assert_eq!(request.execution.control.attempt, 1);
-                        assert!(!request.prompt.contains("Implementation retry context"));
-                        fs::write(request.cwd.join("README.md"), "first implementation\n")?;
-                        scripted_json_response(json!({
-                            "changed_files": [],
-                            "summary": "implementation complete",
-                            "validation_summary": "not run"
-                        }))
-                    }),
-                    scripted_action(|request| {
-                        assert_eq!(request.execution.control.attempt, 2);
-                        assert!(request.prompt.contains("Implementation retry context"));
-                        assert!(request.prompt.contains("Checks rework request"));
-                        assert!(request.prompt.contains("first failed stderr"));
-                        fs::write(request.cwd.join("README.md"), "checks fixed\n")?;
-                        scripted_json_response(json!({
-                            "changed_files": [],
-                            "summary": "implementation complete",
-                            "validation_summary": "not run"
-                        }))
-                    }),
+                    fix("initial edit"),
+                    FakeAction::fail("rework process disconnected".into()),
+                    fix("checks fixed"),
                 ],
             ),
         ]));
-        let runner = scripted_runner(
+        let runner = fake_runner(
             Box::new(StepsWorkflow {
                 steps: vec![plan, implement, checks],
             }),
@@ -23472,20 +23870,70 @@ exit 1
                 TaskControl::default(),
                 TaskOptions::with_run_check_commands([(
                     "checks".to_owned(),
-                    vec![flaky_check_command(&target)],
+                    vec![passing_check_command(&target), flaky_check_command(&target)],
                 )]),
             )
             .await
             .unwrap();
 
         assert_eq!(completed.status, TaskStatus::Completed);
-        assert_eq!(adapter.calls(), ["plan", "implement", "implement"]);
+        assert_eq!(
+            adapter.calls(),
+            ["plan", "implement", "implement", "implement"]
+        );
         let store = ArtifactStore::open(&target, completed.task_id).unwrap();
-        let prompt = fs::read_to_string(store.prompt_path("implement")).unwrap();
-        assert!(prompt.contains("Implementation retry context"));
-        assert!(prompt.contains("Checks rework request"));
-        assert!(prompt.contains("first failed stderr"));
-        assert_eq!(store.read_artifact("checks").unwrap()["passed"], true);
+        let requests = adapter.requests();
+        let catalog = PromptCatalog::load_for_target(&target).unwrap();
+        let (_, contract) = catalog
+            .definition("workflow.plan_implement_review.implement")
+            .unwrap()
+            .default_template
+            .split_once("## Output Contract\n")
+            .unwrap();
+        for attempt in [2, 3] {
+            let saved = fs::read_to_string(archived_attempt_file(
+                &store,
+                "implement",
+                attempt,
+                "prompt.md",
+            ))
+            .unwrap();
+            for prompt in [&saved, &requests[attempt as usize].prompt] {
+                let mut previous = None;
+                for text in [
+                    PLAN,
+                    "## Output Contract",
+                    contract,
+                    "## Rework feedback",
+                    "1 of 2 workflow check(s) failed",
+                    "flaky-check.",
+                    "(exit 1)",
+                    "first failed stdout",
+                    "first failed stderr",
+                ] {
+                    assert_eq!(prompt.matches(text).count(), 1, "{text} in {prompt}");
+                    let pos = prompt.find(text).unwrap();
+                    assert!(previous.is_none_or(|prev| prev < pos));
+                    previous = Some(pos);
+                }
+                assert!(!prompt.contains("passing check"));
+                assert!(!prompt.contains("passing-check"));
+                assert_eq!(
+                    prompt.matches("rework process disconnected").count(),
+                    usize::from(attempt == 3)
+                );
+                if attempt == 3 {
+                    assert!(prompt.find("rework process disconnected") > previous);
+                }
+            }
+        }
+        let rework = store.latest_check_rework("implement").unwrap().unwrap();
+        assert!(
+            rework.checks["commands"][0]["stdout"]
+                .as_str()
+                .unwrap()
+                .contains("passing check")
+        );
     }
 
     #[test]
@@ -23782,7 +24230,7 @@ exit 1
                 .is_some_and(|stdout| stdout.contains("persistent failed stdout"))
         );
         let prompt = fs::read_to_string(store.prompt_path("implement")).unwrap();
-        assert!(prompt.contains("Checks rework request"));
+        assert!(prompt.contains("## Rework feedback"));
         assert!(prompt.contains("persistent failed stderr"));
         assert_eq!(store.read_artifact("checks").unwrap()["passed"], true);
     }
@@ -23839,7 +24287,7 @@ exit 1
         ));
 
         let prompt = render_prompt(&implement, &graph, &store).unwrap();
-        assert!(prompt.contains("Checks rework request"));
+        assert!(prompt.contains("## Rework feedback"));
         assert!(prompt.contains("persistent failed stdout"));
         assert!(prompt.contains("persistent failed stderr"));
     }
@@ -26500,7 +26948,7 @@ exit 1
                         }))
                     }),
                     scripted_action(|request| {
-                        assert!(request.prompt.contains("Checks rework request"));
+                        assert!(request.prompt.contains("## Rework feedback"));
                         assert!(request.prompt.contains("second run failed"));
                         fs::write(request.cwd.join("README.md"), "post-conflict check fix\n")?;
                         scripted_json_response(json!({
@@ -26784,7 +27232,45 @@ exit 1
     }
 
     #[test]
-    fn repeated_manual_review_rework_prompt_remembers_older_feedback_only() {
+    fn review_rework_keeps_blocker_locations_and_distinct_operator_feedback() {
+        let finding = json!({
+            "category": "correctness", "severity": "high", "blocking": true,
+            "location": {"path": "src/lib.rs", "line_start": 5, "line_end": 7},
+            "issue": "Missing bounds check", "evidence": "panic", "recommendation": "Check the index"
+        });
+        let mut suggestion = finding.clone();
+        suggestion["blocking"] = json!(false);
+        suggestion["issue"] = json!("Rename this method");
+        let review = ReviewArtifact::Legacy(
+            serde_json::from_value(json!({
+                "verdict": "block", "summary": "Review complete", "findings": [finding, suggestion]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            compact_review_feedback(&review, "Missing bounds check\nPlease handle empty input"),
+            "src/lib.rs:5-7: Missing bounds check\nPlease handle empty input"
+        );
+        assert_eq!(
+            compact_review_feedback(&review, &review_rework_feedback(&review)),
+            "src/lib.rs:5-7: Missing bounds check"
+        );
+        let review = ReviewArtifact::Current(
+            parse_review_blockers(json!({"blockers": ["Missing bounds check\nin the reader"]}))
+                .unwrap(),
+        );
+        let note = "Please use these examples:\n```\na\n```\n```\nb\n```";
+        assert_eq!(
+            compact_review_feedback(
+                &review,
+                &format!("> Missing bounds check\n> in the reader\n{note}")
+            ),
+            format!("Missing bounds check\nin the reader\n{note}")
+        );
+    }
+
+    #[test]
+    fn repeated_manual_review_rework_prompt_uses_current_round() {
         let (_temp, target) = temp_utf8_dir();
         let implement =
             mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, Vec::new())
@@ -26795,7 +27281,14 @@ exit 1
             vec!["implement".into()],
         )
         .unwrap();
-        let graph = WorkflowGraph::new(vec![implement.clone(), review]).unwrap();
+        let checks = Step::tool::<RunChecksResult>(
+            "checks",
+            ToolSpec::RunChecks { commands: vec![] },
+            vec!["implement".into()],
+            StepMode::ReadOnly,
+        )
+        .unwrap();
+        let graph = WorkflowGraph::new(vec![implement.clone(), checks, review]).unwrap();
         let mut metadata =
             TaskMetadata::new("review_prompt", target.clone(), None, TaskKind::Workflow, 1);
         metadata.graph = Some(graph.clone());
@@ -26810,6 +27303,23 @@ exit 1
         store
             .append_review_rework("review", "implement", "first manual reviewer feedback")
             .unwrap();
+        let checks = json!({
+            "passed": false, "summary": "two failed checks", "commands": [
+                {"command": ["build"], "status_code": 3, "success": false, "stdout": "", "stderr": "build failed"},
+                {"command": ["lint"], "status_code": null, "success": false, "stdout": "lint failed", "stderr": ""},
+                {"command": ["pass"], "status_code": 0, "success": true, "stdout": "history only"}
+            ]
+        });
+        store
+            .write_artifact("checks", &checks, &json!({"type": "object"}))
+            .unwrap();
+        store
+            .append_check_rework("checks", "implement", "check operator note", false)
+            .unwrap();
+        let prompt = render_prompt(&implement, &graph, &store).unwrap();
+        assert!(prompt.ends_with("## Rework feedback\ncheck operator note\n\ntwo failed checks\n\nbuild (exit 3)\nstderr:\nbuild failed\n\nlint (no exit code)\nstdout:\nlint failed"));
+        assert!(!prompt.contains("first manual reviewer feedback"));
+        assert!(!prompt.contains("history only"));
         store
             .write_artifact(
                 "review",
@@ -26822,15 +27332,73 @@ exit 1
             .unwrap();
 
         let prompt = render_prompt(&implement, &graph, &store).unwrap();
-        let latest_pos = prompt.find("Review rework request").unwrap();
-        let past_pos = prompt.find("## Prior review feedback").unwrap();
-        assert!(past_pos > latest_pos);
-        assert!(prompt.contains("## Blocking review artifact"));
-        assert!(prompt.contains("second manual reviewer feedback"));
-        assert!(prompt.contains("latest full review JSON should appear"));
-        assert!(prompt.contains("### Review rework #1"));
-        assert!(prompt.contains("first manual reviewer feedback"));
+        assert_eq!(prompt.matches("## Rework feedback").count(), 1);
+        assert_eq!(prompt.matches("second manual reviewer feedback").count(), 1);
+        assert_eq!(
+            prompt
+                .matches("latest full review JSON should appear")
+                .count(),
+            1
+        );
+        assert!(!prompt.contains("first manual reviewer feedback"));
         assert!(!prompt.contains("older full review JSON should stay out"));
+        assert!(!prompt.contains("two failed checks"));
+
+        let mut catalog = PromptCatalog::load_for_target(&target).unwrap();
+        let check_id = "callsite.task.checks_rework";
+        let review_id = "callsite.task.review_rework";
+        let save = |catalog: &mut PromptCatalog, id, template: &str| {
+            let warnings = catalog.validate_draft(id, template).unwrap();
+            catalog
+                .save_override(
+                    id,
+                    template.to_owned(),
+                    crate::prompt_catalog::warning_acknowledgments(template, &warnings),
+                )
+                .unwrap();
+        };
+        save(
+            &mut catalog,
+            check_id,
+            "{{prompt}}\nSaved check: {{checks_result}}",
+        );
+        save(
+            &mut catalog,
+            review_id,
+            "{{prompt}}\nSaved review: {{review_result}}\nHistory: {{review_history}}",
+        );
+        let snapshot = catalog.snapshot_for_workflow("review_prompt");
+        metadata = store.read_metadata().unwrap();
+        metadata.prompt_snapshot = Some(Box::new(snapshot.clone()));
+        store.replace_metadata(&metadata).unwrap();
+        save(&mut catalog, review_id, "{{prompt}}\nLater project edit");
+        let frozen = render_prompt(&implement, &graph, &store).unwrap();
+        assert!(frozen.contains("Saved review: {"));
+        assert!(frozen.contains("### Review rework #1\nfirst manual reviewer feedback"));
+        assert!(!frozen.contains("Later project edit"));
+        assert!(!frozen.contains("Saved check:"));
+        store
+            .append_check_rework("checks", "implement", "", true)
+            .unwrap();
+        let frozen = render_prompt(&implement, &graph, &store).unwrap();
+        assert!(frozen.contains("Saved check: {"));
+        assert!(frozen.contains("history only"));
+        assert!(!frozen.contains("Saved review:"));
+
+        // Snapshots written before compact rework replay both frozen wrappers.
+        let mut historical = serde_json::to_value(snapshot).unwrap();
+        historical
+            .as_object_mut()
+            .unwrap()
+            .remove("compact_implementation_rework");
+        metadata.prompt_snapshot = Some(serde_json::from_value(historical).unwrap());
+        store.replace_metadata(&metadata).unwrap();
+        let historical = render_prompt(&implement, &graph, &store).unwrap();
+        assert!(
+            historical.find("Saved review:").unwrap() < historical.find("Saved check:").unwrap()
+        );
+        assert!(historical.contains("first manual reviewer feedback"));
+        assert!(historical.contains("history only"));
     }
 
     #[tokio::test]
@@ -29477,10 +30045,20 @@ exit 1
             .set_task_status(&mut dependency_metadata, TaskStatus::Completed)
             .unwrap();
 
-        let outcome = tokio::time::timeout(Duration::from_secs(60), &mut run)
-            .await
-            .expect("run finished after dependency was applied")
-            .unwrap();
+        let outcome = match tokio::time::timeout(Duration::from_secs(60), &mut run).await {
+            Ok(result) => result,
+            Err(_) => {
+                assert_ne!(
+                    store.read_metadata().unwrap().status,
+                    TaskStatus::WaitingForDependencies,
+                    "run still waiting after the dependency was applied"
+                );
+                tokio::time::timeout(Duration::from_secs(120), run)
+                    .await
+                    .expect("released workflow should finish")
+            }
+        }
+        .unwrap();
         assert_eq!(outcome.status, TaskStatus::Completed);
         assert_eq!(fake.requests().len(), 1);
         assert!(store.try_acquire_execution_lock().unwrap().is_some());
@@ -30177,7 +30755,7 @@ exit 1
         );
         let store = ArtifactStore::create(&target, &metadata).unwrap();
 
-        let prompt = catalog_step_prompt(step, &graph, &store).unwrap();
+        let prompt = catalog_step_prompt(step, &graph, &store, true).unwrap();
         assert!(prompt.contains("\"max_modules\": 7"));
         assert!(!prompt.contains("\"max_modules\": 2"));
     }

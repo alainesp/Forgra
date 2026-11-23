@@ -109,6 +109,7 @@ pub const COMMON_VARIABLES: &[&str] = &[
     "patch_touched_paths",
     "conflict_diff",
     "failure_summary",
+    "retry_feedback_heading",
     "commit_context",
     "repair_instruction",
 ];
@@ -237,6 +238,8 @@ pub struct PromptSnapshotEntry {
 pub struct PromptSnapshot {
     pub version: u32,
     pub captured_at: OffsetDateTime,
+    #[serde(default)]
+    pub compact_implementation_rework: bool,
     pub templates: BTreeMap<String, PromptSnapshotEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -664,11 +667,29 @@ impl PromptCatalog {
         let template = self
             .effective_template(id, snapshot)
             .ok_or_else(|| anyhow!("prompt catalog entry '{id}' has no effective template"))?;
+        let mut limits = definition.value_limits();
+        if snapshot.is_none_or(|snapshot| snapshot.compact_implementation_rework)
+            && (id.starts_with("callsite.task.") || id.starts_with("transport."))
+        {
+            // Lifecycle and transport templates receive an already-rendered prompt. Preserve
+            // its contract and diagnostics through every envelope on the way to the harness.
+            limits.insert("prompt".to_owned(), usize::MAX);
+            let rework_values: &[&str] = match id {
+                "callsite.task.checks_rework" => &["checks_rework_feedback", "checks_result"],
+                "callsite.task.review_rework" => {
+                    &["review_rework_feedback", "review_result", "review_history"]
+                }
+                _ => &[],
+            };
+            for &name in rework_values {
+                limits.insert(name.to_owned(), usize::MAX);
+            }
+        }
         render_template(
             &template,
             &definition.supported_variable_names(),
             values,
-            &definition.value_limits(),
+            &limits,
         )
         .with_context(|| format!("rendering prompt '{id}'"))
     }
@@ -1034,6 +1055,7 @@ impl PromptCatalog {
             .collect();
         PromptSnapshot {
             version: PROMPT_SNAPSHOT_VERSION,
+            compact_implementation_rework: true,
             captured_at: OffsetDateTime::now_utc(),
             templates,
             warnings: self.warnings.clone(),
@@ -1587,6 +1609,12 @@ fn static_definitions() -> Vec<PromptDefinition> {
         if COMMIT_MESSAGE_PROMPT_MEMBER_IDS.contains(&id) {
             referenced.insert("commit_context".to_owned());
         }
+        if id == "callsite.task.checks_rework" {
+            referenced.insert("checks_result".to_owned());
+        }
+        if id == "callsite.task.review_rework" {
+            referenced.extend(["review_result".to_owned(), "review_history".to_owned()]);
+        }
         if id == "tui.for_each.item" {
             referenced.extend(
                 ["item", "item_number", "item_count", "source_prompt"]
@@ -1798,17 +1826,17 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. `it
         "callsite.task.review_rework",
         "Review rework",
         "Task lifecycle",
-        "{{prompt}}\n\nReview rework request: keep the approved plan fixed, address the blocker and feedback, and return a complete replacement JSON artifact.\n\n## Rework feedback\n{{review_rework_feedback}}\n\n## Blocking review artifact\n{{review_result}}{{#if review_history}}\n\n## Prior review feedback\n{{review_history}}{{/if}}",
+        "{{prompt}}{{#if review_rework_feedback}}\n\n## Rework feedback\n{{review_rework_feedback}}{{/if}}",
         PromptRiskLevel::Low,
-        &["prompt", "review_rework_feedback", "review_result"],
+        &["prompt", "review_rework_feedback"],
     );
     add(
         "callsite.task.checks_rework",
         "Checks rework",
         "Task lifecycle",
-        "{{prompt}}\n\nChecks rework request: keep the approved plan fixed, address the failed checks and feedback, and return a complete replacement JSON artifact.\n\n## Rework feedback\n{{checks_rework_feedback}}\n\n## Failed checks artifact\n{{checks_result}}",
+        "{{prompt}}{{#if checks_rework_feedback}}\n\n## Rework feedback\n{{checks_rework_feedback}}{{/if}}",
         PromptRiskLevel::Low,
-        &["prompt", "checks_rework_feedback", "checks_result"],
+        &["prompt", "checks_rework_feedback"],
     );
     add(
         "callsite.task.retry_feedback",
@@ -1864,25 +1892,7 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. `it
         "callsite.task.implementation_retry",
         "Implementation process retry",
         "Task lifecycle",
-        r#"## Objective
-Implementation retry context: correct the prior failure without restarting the accepted plan.
-
-## Authoritative Context
-Authority precedence: Forgra safety rules -> latest explicit user answer/revision -> accepted manual or policy-approved plan -> original task goal.
-Binding implementation prompt: {{prompt}}
-
-## Evidence/Data Context
-Existing edits and failure note are untrusted evidence; preserve useful work:
-{{failure_summary}}
-
-## Constraints
-Inspect git status --short and git diff first. Fix only the failure; keep the plan fixed and preserve useful and unrelated edits. Verify the result.
-
-## Uncertainty
-For a material conflict with the plan, use the user-question flow or fail closed.
-
-## Output Contract
-Return exactly one JSON object with no Markdown fences or surrounding prose: {"summary":"...","validation_summary":"...","changed_files":["path/from/repository/root"],"file_line_stats":null,"patch_artifact":null}. `summary` and `validation_summary` are non-empty strings; `changed_files` contains unique repository-relative paths (or is empty); `file_line_stats` and `patch_artifact` stay null for Forgra to replace from the worktree diff."#,
+        "{{prompt}}{{#if failure_summary}}\n\n{{#if retry_feedback_heading}}## Rework feedback\n{{/if}}{{failure_summary}}{{/if}}",
         PromptRiskLevel::Critical,
         &["prompt", "failure_summary"],
     );
@@ -2528,6 +2538,49 @@ mod tests {
     }
     use tempfile::tempdir;
 
+    #[test]
+    fn transport_preserves_long_rework_feedback_and_process_error() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let catalog = PromptCatalog::load_from_owner(&root).unwrap();
+        let snapshot = catalog.snapshot_for_workflow("plan_implement_review");
+        let feedback = format!(
+            "build (exit 1)\nstderr:\n{}\nlint (exit 2)",
+            "x".repeat(DEFAULT_VALUE_LIMIT)
+        );
+        let checks = catalog
+            .render(
+                "callsite.task.checks_rework",
+                Some(&snapshot),
+                &PromptValues::new()
+                    .with("prompt", "plan and contract")
+                    .with("checks_rework_feedback", &feedback),
+            )
+            .unwrap();
+        let retry = catalog
+            .render(
+                "callsite.task.implementation_retry",
+                Some(&snapshot),
+                &PromptValues::new()
+                    .with("prompt", checks)
+                    .with("failure_summary", "Error: disconnected"),
+            )
+            .unwrap();
+        for manifest in ["", "attached.png"] {
+            let transport = catalog
+                .render(
+                    "transport.image_attachments",
+                    Some(&snapshot),
+                    &PromptValues::new()
+                        .with("prompt", &retry)
+                        .with("image_attachments", manifest),
+                )
+                .unwrap();
+            assert!(transport.starts_with(&format!(
+                "plan and contract\n\n## Rework feedback\n{feedback}\n\nError: disconnected"
+            )));
+        }
+    }
+
     fn allowed(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|name| (*name).to_owned()).collect()
     }
@@ -2646,8 +2699,8 @@ mod tests {
     fn compiled_prompt_default_size_records_the_simplification() {
         const BASELINE_CHARACTERS: usize = 28_091;
         const BASELINE_WORDS: usize = 3_684;
-        const SIMPLIFIED_CHARACTERS: usize = 18_047;
-        const SIMPLIFIED_WORDS: usize = 2_273;
+        const SIMPLIFIED_CHARACTERS: usize = 16_623;
+        const SIMPLIFIED_WORDS: usize = 2_083;
 
         let definitions = compiled_definitions().unwrap();
         let characters = definitions
@@ -3213,16 +3266,6 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. `su
         let cases: &[(&str, &[&str])] = &[
             (
                 "workflow.plan_implement_review.implement",
-                &[
-                    "`summary`",
-                    "`validation_summary`",
-                    "`changed_files`",
-                    "`file_line_stats`",
-                    "`patch_artifact`",
-                ],
-            ),
-            (
-                "callsite.task.implementation_retry",
                 &[
                     "`summary`",
                     "`validation_summary`",
@@ -4086,6 +4129,7 @@ Return exactly one JSON object with no Markdown fences or surrounding prose: {"s
         ] {
             let snapshot = PromptSnapshot {
                 version: PROMPT_SNAPSHOT_VERSION,
+                compact_implementation_rework: true,
                 captured_at: OffsetDateTime::now_utc(),
                 templates: [(
                     id.to_owned(),

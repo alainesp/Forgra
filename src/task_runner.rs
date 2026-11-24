@@ -6201,6 +6201,7 @@ fn answer_kind_for_harness_question(kind: HarnessQuestionKind) -> StepUserAnswer
     match kind {
         HarnessQuestionKind::Clarification
         | HarnessQuestionKind::AcpForm
+        | HarnessQuestionKind::AcpQuestion { .. }
         | HarnessQuestionKind::CodexAppServerUserInput => StepUserAnswerKind::Clarification,
         HarnessQuestionKind::CodexUpdate
         | HarnessQuestionKind::CodexAppServerApproval

@@ -1090,7 +1090,13 @@ mod tests {
         configure_async_command(&mut command, termination);
         let child = command.spawn().expect("spawn lock parent");
         let tree = AsyncProcessTree::attach(&child, label, termination);
-        wait_for_path(&ready_path);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !ready_path.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("descendant should acquire lock");
 
         let token = CancellationToken::new();
         let timeout = if cancel {

@@ -672,6 +672,29 @@ fn run_fake_codex_app_server(mode: &str) {
     }
 }
 
+fn replay_acp_questions(record_path: &Path) {
+    let mut lines = std::io::stdin().lock().lines().map(Result::unwrap);
+    let mut replies = std::fs::File::create(record_path.with_extension("replies")).unwrap();
+    while let Some(request) = lines.next() {
+        let id = json_id(&request);
+        let result = match json_string_field(&request, "method").as_deref() {
+            Some("initialize") => r#"{"protocolVersion":1,"agentCapabilities":{}}"#,
+            Some("session/new") => r#"{"sessionId":"plan","modes":{"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}}"#,
+            Some("session/set_mode") => "{}",
+            Some("session/prompt") => {
+                for form in include_str!("antigravity-plan-questions.jsonl").lines() {
+                    println!("{form}");
+                    writeln!(replies, "{}", lines.next().expect("ACP form reply")).unwrap();
+                }
+                println!(r#"{{"method":"session/update","params":{{"sessionId":"plan","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Questions answered."}}}}}}}}"#);
+                r#"{"stopReason":"end_turn"}"#
+            }
+            _ => panic!("unexpected ACP message: {request}"),
+        };
+        println!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#);
+    }
+}
+
 fn main() {
     let harness = harness_name();
     let record_path =
@@ -724,6 +747,10 @@ fn main() {
 
     if is_codex_app_server {
         run_fake_codex_app_server(&mode);
+        return;
+    }
+    if harness == "agy" && args.first().is_some_and(|arg| arg == "acp") && mode == "acp-questions" {
+        replay_acp_questions(Path::new(&record_path));
         return;
     }
 

@@ -298,6 +298,188 @@ async fn failed_session_binding_or_missing_provider_session_never_sends_a_prompt
     }
 }
 
+fn plan_question_dialog(edit_schema: impl FnOnce(&mut Value)) -> AcpDialog {
+    let mut request: Value = serde_json::from_str(
+        include_str!("../../tests/fixtures/antigravity-plan-questions.jsonl")
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    edit_schema(&mut request["params"]["requestedSchema"]);
+    AcpDialog::new(
+        &request,
+        &HarnessOptions::default(),
+        false,
+        Utf8Path::new("."),
+    )
+    .unwrap()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn acp_question_actions_and_combined_schema_validation() {
+    let dialog = plan_question_dialog(|schema| schema["minProperties"] = json!(1));
+    for (actions, expected) in [
+        (
+            vec!["Skip", "Other"],
+            json!({"action":"accept","content":{"q1_other":"custom"}}),
+        ),
+        (vec!["Cancel form"], json!({"action":"cancel"})),
+        (vec!["Decline"], json!({"action":"decline"})),
+    ] {
+        let mut actions = actions.into_iter().enumerate();
+        let result = dialog
+            .interact(|q| {
+                let (attempt, action) = actions.next().expect("unexpected follow-up dialog");
+                assert_eq!(q.question.contains("Form validation failed"), attempt > 0);
+                let selected_index = q.options.iter().position(|o| o.label == action).unwrap();
+                std::future::ready(Ok(HarnessLiveAnswer {
+                    selected_index,
+                    answer: Value::Null,
+                    notes: Some("custom".into()),
+                }))
+            })
+            .await
+            .unwrap();
+        assert!(actions.next().is_none());
+        assert!(matches!(result, DialogAnswer::Reply(v) if v == expected));
+    }
+}
+
+#[tokio::test]
+async fn acp_question_pair_requiring_both_values_uses_the_field_and_review_flow() {
+    let dialog = plan_question_dialog(|schema| schema["minProperties"] = json!(2));
+    let mut actions = ["(q1,", "(q1_other,", "Submit"].into_iter();
+    let result = dialog
+        .interact(|q| {
+            assert_eq!(
+                q.kind,
+                crate::harness_adapters::HarnessQuestionKind::AcpForm
+            );
+            let expected = actions.next().expect("unexpected follow-up dialog");
+            if expected == "Submit" {
+                assert_eq!(q.options[0].label, expected);
+            } else {
+                assert!(q.question.contains(expected));
+            }
+            std::future::ready(Ok(HarnessLiveAnswer {
+                selected_index: 0,
+                notes: Some("details".into()),
+                answer: Value::Null,
+            }))
+        })
+        .await
+        .unwrap();
+    assert!(actions.next().is_none());
+    assert!(matches!(result, DialogAnswer::Reply(v) if v ==
+        json!({"action":"accept","content":{"q1":"1","q1_other":"details"}})));
+}
+
+#[tokio::test]
+async fn acp_question_batch_reopens_only_the_invalid_answer() {
+    let dialog = plan_question_dialog(|schema| {
+        for n in 1..=3 {
+            schema["properties"][format!("q{n}")] =
+                json!({"title":format!("Question {n}"),"enum":["listed"]});
+            schema["properties"][format!("q{n}_other")] = json!({"type":"string","maxLength":3});
+        }
+    });
+    let mut answers = [
+        (1, "listed", None),
+        (2, "Other", Some("too long")),
+        (3, "Other", Some("yes")),
+        (2, "listed", None),
+    ]
+    .into_iter();
+    let result = dialog
+        .interact(|q| {
+            let (n, label, notes) = answers.next().expect("unexpected follow-up dialog");
+            assert_eq!(
+                q.question.lines().next(),
+                Some(format!("Question {n}").as_str())
+            );
+            assert_eq!(
+                q.question.contains("Form validation failed"),
+                n == 2 && label == "listed"
+            );
+            std::future::ready(Ok(HarnessLiveAnswer {
+                selected_index: q.options.iter().position(|o| o.label == label).unwrap(),
+                notes: notes.map(str::to_owned),
+                answer: Value::Null,
+            }))
+        })
+        .await
+        .unwrap();
+    assert!(answers.next().is_none());
+    assert!(matches!(result, DialogAnswer::Reply(v) if v ==
+        json!({"action":"accept","content":{"q1":"listed","q2":"listed","q3_other":"yes"}})));
+}
+
+#[tokio::test]
+async fn acp_unrelated_field_keeps_whole_form_in_field_and_review_flow() {
+    let dialog = plan_question_dialog(|schema| {
+        schema["properties"]["project"] = json!({"type":"string"});
+    });
+    let mut actions = vec![];
+    let result = dialog
+        .interact(|q| {
+            assert_eq!(
+                q.kind,
+                crate::harness_adapters::HarnessQuestionKind::AcpForm
+            );
+            let action = if q.question.contains("(project,") {
+                "Enter value"
+            } else if q.options.iter().any(|o| o.label == "Skip") {
+                "Skip"
+            } else {
+                "Submit"
+            };
+            actions.push(action);
+            std::future::ready(Ok(HarnessLiveAnswer {
+                selected_index: q.options.iter().position(|o| o.label == action).unwrap(),
+                notes: Some("Forgra".into()),
+                answer: Value::Null,
+            }))
+        })
+        .await
+        .unwrap();
+    assert_eq!(actions.len(), 4);
+    assert_eq!(actions.last(), Some(&"Submit"));
+    assert!(
+        matches!(result, DialogAnswer::Reply(v) if v == json!({"action":"accept","content":{"project":"Forgra"}}))
+    );
+}
+
+#[tokio::test]
+async fn acp_question_batch_skips_optional_pairs_in_numbered_order() {
+    let dialog = plan_question_dialog(|schema| {
+        let fields = &mut schema["properties"];
+        for n in 1..=10 {
+            fields[format!("q{n}")] = json!({"title":format!("Question {n}"),"enum":["yes","no"]});
+            fields[format!("q{n}_other")] = json!({"type":"string"});
+        }
+    });
+    let mut count = 0;
+    let result = dialog
+        .interact(|q| {
+            count += 1;
+            assert_eq!(q.question, format!("Question {count}"));
+            let selected_index = q.options.iter().position(|o| o.label == "Skip").unwrap();
+            std::future::ready(Ok(HarnessLiveAnswer {
+                selected_index,
+                notes: None,
+                answer: Value::Null,
+            }))
+        })
+        .await
+        .unwrap();
+    assert_eq!(count, 10);
+    assert!(
+        matches!(result, DialogAnswer::Reply(v) if v == json!({"action":"accept","content":{}}))
+    );
+}
+
 #[tokio::test]
 async fn form_preserves_ids_choice_values_types_and_optional_omissions() {
     let d=AcpDialog::new(&json!({"id":4,"method":"elicitation/create","params":{"sessionId":"s","message":"Configure","requestedSchema":{"type":"object","properties":{"enabled":{"type":"boolean"},"mode":{"type":"string","oneOf":[{"const":"a","title":"Choice A"}]},"optional":{"type":"string"}},"required":["enabled","mode"]}}}),&HarnessOptions::default(),false,Utf8Path::new(".")).unwrap().unwrap();

@@ -127,6 +127,9 @@ impl AcpDialog {
             ));
         }
         let schema = &self.params["requestedSchema"];
+        if let Some(questions) = ask_question_fields(schema) {
+            return answer_ask_questions(schema, questions, ask).await;
+        }
         let properties = schema["properties"]
             .as_object()
             .context("Missing ACP form properties")?;
@@ -242,6 +245,178 @@ impl AcpDialog {
             .and_then(|v| v["optionId"].as_str())
             .context("unavailable ACP permission selection")?;
         Ok(selected(id))
+    }
+}
+
+struct AskQuestionField<'a> {
+    id: String,
+    other_id: String,
+    prompt: &'a str,
+    choices: Vec<(String, Value)>,
+}
+
+// Antigravity represents each single-select question as two alternative properties.
+// Either may be omitted so a custom answer can stand on its own.
+fn ask_question_fields(schema: &Value) -> Option<Vec<AskQuestionField<'_>>> {
+    let properties = schema["properties"].as_object()?;
+    let pair_count = properties.len() / 2;
+    let min = schema.get("minProperties").map_or(Some(0), Value::as_u64)?;
+    let max = schema
+        .get("maxProperties")
+        .map_or(Some(u64::MAX), Value::as_u64)?;
+    if schema["type"] != "object"
+        || pair_count == 0
+        || !properties.len().is_multiple_of(2)
+        || min > pair_count as u64
+        || min > max
+        || schema.get("required").is_some_and(|v| v != &json!([]))
+        // Other object constraints can couple fields or require both halves of a pair.
+        || !schema.as_object()?.keys().all(|key| matches!(key.as_str(),
+            "type" | "properties" | "required" | "additionalProperties" |
+            "minProperties" | "maxProperties" | "title" | "description" | "$schema" | "$id" |
+            "$defs" | "definitions" | "$comment"
+        ))
+    {
+        return None;
+    }
+    // The map can be sorted lexically (q10 before q2). The provider numbers
+    // questions in presentation order.
+    (1..=pair_count)
+        .map(|number| {
+            let id = format!("q{number}");
+            let other_id = format!("{id}_other");
+            let field = properties.get(&id)?;
+            let other = properties.get(&other_id)?;
+            let prompt = field["title"].as_str()?.trim();
+            if prompt.is_empty()
+                || other["type"] != "string"
+                || other.get("title").is_some_and(|title| title != "Other")
+                || !other.as_object()?.keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "type"
+                            | "title"
+                            | "description"
+                            | "default"
+                            | "minLength"
+                            | "maxLength"
+                            | "pattern"
+                    )
+                })
+            {
+                return None;
+            }
+            let advertised = match (field.get("enum"), field.get("oneOf")) {
+                (Some(values), None) | (None, Some(values)) => values.as_array()?,
+                _ => return None,
+            };
+            let choices = form_choices(field);
+            if choices.is_empty()
+                || choices.len() != advertised.len()
+                || field.get("enumNames").is_some_and(|names| {
+                    names.as_array().is_none_or(|names| {
+                        names.len() != choices.len() || names.iter().any(|name| !name.is_string())
+                    })
+                })
+                || choices.iter().any(|(label, value)| {
+                    label.trim().is_empty() || value.is_array() || value.is_object()
+                })
+            {
+                return None;
+            }
+            Some(AskQuestionField {
+                id,
+                other_id,
+                prompt,
+                choices,
+            })
+        })
+        .collect()
+}
+
+async fn answer_ask_questions<F, Fut>(
+    schema: &Value,
+    fields: Vec<AskQuestionField<'_>>,
+    mut ask: F,
+) -> Result<DialogAnswer>
+where
+    F: FnMut(HarnessUserQuestion) -> Fut,
+    Fut: Future<Output = Result<HarnessLiveAnswer>>,
+{
+    let validator = jsonschema::validator_for(schema)?;
+    let mut content = json!({});
+    let mut remaining = fields.iter();
+    loop {
+        let (field, validation_error) = if let Some(field) = remaining.next() {
+            (field, None)
+        } else {
+            let Err(error) = validator.validate(&content) else {
+                return Ok(DialogAnswer::Reply(
+                    json!({"action":"accept","content":content}),
+                ));
+            };
+            use jsonschema::error::ValidationErrorKind;
+            let property = error.instance_path.as_str().strip_prefix('/');
+            let field = fields
+                .iter()
+                .find(|field| {
+                    let answered =
+                        content.get(&field.id).is_some() || content.get(&field.other_id).is_some();
+                    match error.kind {
+                        ValidationErrorKind::MinProperties { .. } => !answered,
+                        ValidationErrorKind::MaxProperties { .. } => answered,
+                        _ => property.is_some_and(|id| id == field.id || id == field.other_id),
+                    }
+                })
+                .with_context(|| format!("Invalid Antigravity question form: {error}"))?;
+            (field, Some(error.to_string()))
+        };
+        let values = content.as_object_mut().expect("form content is an object");
+        values.remove(&field.id);
+        values.remove(&field.other_id);
+        let mut options: Vec<_> = field
+            .choices
+            .iter()
+            .map(|(label, _)| option(label, ""))
+            .collect();
+        let other_index = options.len();
+        options.extend([
+            option("Other", "Write your own answer"),
+            option("Skip", "Leave this question unanswered"),
+            option("Cancel form", "Dismiss this request"),
+            option("Decline", "Decline this request"),
+        ]);
+        let mut question = HarnessUserQuestion {
+            kind: HarnessQuestionKind::AcpQuestion { other_index },
+            question: field.prompt.to_owned(),
+            options,
+        };
+        if let Some(error) = validation_error {
+            question
+                .question
+                .push_str(&format!("\nForm validation failed: {error}"));
+        }
+        loop {
+            let answer = ask(question.clone()).await?;
+            if let Some((_, value)) = field.choices.get(answer.selected_index) {
+                values.insert(field.id.clone(), value.clone());
+                break;
+            }
+            match answer.selected_index - other_index {
+                0 => {
+                    let notes = answer.notes.as_deref().unwrap_or_default().trim();
+                    if notes.is_empty() {
+                        continue;
+                    }
+                    values.insert(field.other_id.clone(), json!(notes));
+                }
+                1 => {}
+                2 => return Ok(DialogAnswer::Reply(json!({"action":"cancel"}))),
+                3 => return Ok(DialogAnswer::Reply(json!({"action":"decline"}))),
+                _ => bail!("Unavailable ACP question selection"),
+            }
+            break;
+        }
     }
 }
 

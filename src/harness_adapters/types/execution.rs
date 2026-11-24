@@ -63,11 +63,15 @@ pub enum HarnessQuestionKind {
     AntigravityWorkspaceTrust,
     AcpPermission,
     AcpForm,
+    AcpQuestion { other_index: usize },
 }
 
 impl HarnessQuestionKind {
     pub fn is_acp(self) -> bool {
-        matches!(self, Self::AcpPermission | Self::AcpForm)
+        matches!(
+            self,
+            Self::AcpPermission | Self::AcpForm | Self::AcpQuestion { .. }
+        )
     }
 }
 

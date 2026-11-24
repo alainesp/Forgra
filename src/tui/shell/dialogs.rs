@@ -2960,20 +2960,46 @@ pub(in crate::tui) fn render_user_question_dialog(
             .map(|state| state.selected_option)
             .unwrap_or(0)
             .min(question.options.len().saturating_sub(1));
-        for (index, option) in question.options.iter().take(9).enumerate() {
+        let acp_question = matches!(
+            question.question_kind,
+            Some(HarnessQuestionKind::AcpQuestion { .. })
+        );
+        let custom_answer = acp_question && state.as_deref().is_some_and(|s| s.editing_notes);
+        let options_bottom = if custom_answer {
+            content_bottom.saturating_sub(2 + DIALOG_TEXT_BOX_ROWS)
+        } else {
+            content_bottom
+        };
+        let mut first_visible = 0;
+        if acp_question {
+            // Keep arrow-key selection and the inline editor visible in short dialogs.
+            let mut remaining = options_bottom.saturating_sub(y);
+            first_visible = selected;
+            for i in (0..=selected).rev().take(9) {
+                let rows = question_option_line_count(i, &question.options[i], option_layout);
+                let Some(space) = remaining.checked_sub(rows) else {
+                    break;
+                };
+                remaining = space;
+                first_visible = i;
+            }
+        }
+        for (index, option) in question
+            .options
+            .iter()
+            .enumerate()
+            .skip(first_visible)
+            .take(9)
+        {
             let selected_row = index == selected;
-            let row_lines = question_option_lines(
-                index,
-                option,
-                selected_row,
-                palette,
-                inner.width,
-                option_layout,
-            );
-            let row_height = row_lines.len() as u16;
-            if y.saturating_add(row_height) > content_bottom {
+            let row_lines =
+                question_option_lines(index, option, selected_row, palette, option_layout);
+            let available = options_bottom.saturating_sub(y);
+            let row_height = u16::try_from(row_lines.len()).unwrap_or(u16::MAX);
+            if available == 0 || (row_height > available && index != first_visible) {
                 break;
             }
+            let row_height = row_height.min(available);
             let row_area = Rect {
                 x: inner.x,
                 y,
@@ -2981,9 +3007,7 @@ pub(in crate::tui) fn render_user_question_dialog(
                 height: row_height,
             };
             frame.render_widget(
-                Paragraph::new(row_lines)
-                    .style(palette.text_style())
-                    .wrap(Wrap { trim: false }),
+                Paragraph::new(row_lines).style(palette.text_style()),
                 row_area,
             );
             option_hits.push(UserQuestionOptionHit {
@@ -3004,7 +3028,11 @@ pub(in crate::tui) fn render_user_question_dialog(
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled(
-                        "Details (optional)",
+                        if custom_answer {
+                            "Your answer"
+                        } else {
+                            "Details (optional)"
+                        },
                         Style::default()
                             .fg(palette.accent)
                             .add_modifier(Modifier::BOLD),
@@ -3028,7 +3056,11 @@ pub(in crate::tui) fn render_user_question_dialog(
                     height: DIALOG_TEXT_BOX_ROWS,
                 },
                 &state.notes,
-                Some("Add details or press Enter to submit without them."),
+                Some(if custom_answer {
+                    "Type an answer and press Enter to submit."
+                } else {
+                    "Add details or press Enter to submit without them."
+                }),
                 palette,
             );
         }
@@ -3074,10 +3106,8 @@ fn ordinary_question_popup_rect(
         .iter()
         .take(9)
         .enumerate()
-        .map(|(index, option)| {
-            question_option_line_count(index, option, content_width, option_layout)
-        })
-        .sum::<u16>();
+        .map(|(i, option)| question_option_line_count(i, option, option_layout))
+        .fold(0u16, u16::saturating_add);
     let notes_height = if state.is_some_and(|state| state.editing_notes) {
         2 + DIALOG_TEXT_BOX_ROWS
     } else {
@@ -3210,6 +3240,7 @@ fn question_option_marker(index: usize) -> String {
 
 #[derive(Debug, Clone, Copy)]
 struct QuestionOptionLayout {
+    width: usize,
     description_column: usize,
     description_width: usize,
     recommended_marker: Option<&'static str>,
@@ -3251,6 +3282,7 @@ fn question_option_layout(
     let minimum_description_width = width.saturating_div(3).clamp(8, 24).min(width);
     let description_column = widest_prefix.min(width.saturating_sub(minimum_description_width));
     QuestionOptionLayout {
+        width,
         description_column,
         description_width: width.saturating_sub(description_column),
         recommended_marker,
@@ -3259,17 +3291,27 @@ fn question_option_layout(
 }
 
 fn question_option_line_count(
-    _index: usize,
+    index: usize,
     option: &UserQuestionOption,
-    _width: u16,
     layout: QuestionOptionLayout,
 ) -> u16 {
     let description = sanitized_user_question_description(&option.description);
-    if description.is_empty() {
-        1
+    let count = if description.is_empty() {
+        let label = sanitized_user_question_label(&option.label);
+        question_option_label_lines(index, &label, layout).len()
     } else {
-        question_option_description_lines(&description, layout).len() as u16
-    }
+        question_option_description_lines(&description, layout).len()
+    };
+    u16::try_from(count).unwrap_or(u16::MAX)
+}
+
+fn question_option_label_lines(
+    index: usize,
+    label: &str,
+    layout: QuestionOptionLayout,
+) -> Vec<String> {
+    let prefix = question_option_marker_prefix_width(index, layout.recommended_marker_prefix_width);
+    dialog_wrap_plain_lines(label, layout.width.saturating_sub(prefix))
 }
 
 fn question_option_lines(
@@ -3277,7 +3319,6 @@ fn question_option_lines(
     option: &UserQuestionOption,
     selected: bool,
     palette: ThemePalette,
-    _width: u16,
     layout: QuestionOptionLayout,
 ) -> Vec<Line<'static>> {
     let selected_style = question_option_selected_style(palette);
@@ -3324,9 +3365,15 @@ fn question_option_lines(
         }
         spans.push(Span::styled(" ", label_style));
     }
-    if !description.is_empty() {
-        let marker_width =
-            question_option_marker_prefix_width(index, layout.recommended_marker_prefix_width);
+    let marker_width =
+        question_option_marker_prefix_width(index, layout.recommended_marker_prefix_width);
+    let (body_lines, indent, style) = if description.is_empty() {
+        (
+            question_option_label_lines(index, &label, layout),
+            marker_width,
+            label_style,
+        )
+    } else {
         let label_width = layout
             .description_column
             .saturating_sub(marker_width)
@@ -3341,22 +3388,24 @@ fn question_option_lines(
                 label_style,
             ));
         }
-        let description_lines = question_option_description_lines(&description, layout);
-        if let Some(first) = description_lines.first() {
-            spans.push(Span::styled(first.clone(), description_style));
-        }
-        let mut lines = vec![Line::from(spans)];
-        for line in description_lines.iter().skip(1) {
-            lines.push(Line::from(vec![
-                Span::styled(" ".repeat(layout.description_column), description_style),
-                Span::styled(line.clone(), description_style),
-            ]));
-        }
-        lines
-    } else {
-        spans.push(Span::styled(label, label_style));
-        vec![Line::from(spans)]
+        (
+            question_option_description_lines(&description, layout),
+            layout.description_column,
+            description_style,
+        )
+    };
+    let mut body_lines = body_lines.into_iter();
+    if let Some(first) = body_lines.next() {
+        spans.push(Span::styled(first, style));
     }
+    let mut lines = vec![Line::from(spans)];
+    lines.extend(body_lines.map(|line| {
+        Line::from(vec![
+            Span::styled(" ".repeat(indent), style),
+            Span::styled(line, style),
+        ])
+    }));
+    lines
 }
 
 fn question_option_selected_style(palette: ThemePalette) -> Style {
@@ -3823,6 +3872,9 @@ fn option_opens_notes(
     index: usize,
     option: &UserQuestionOption,
 ) -> bool {
+    if let Some(HarnessQuestionKind::AcpQuestion { other_index }) = question.question_kind {
+        return index == other_index;
+    }
     is_none_of_the_above(option)
         || (question.question_kind == Some(HarnessQuestionKind::AcpForm)
             && index == 0
@@ -3841,6 +3893,12 @@ pub(in crate::tui) fn codex_question_title_and_body(
     kind: Option<HarnessQuestionKind>,
     question: &str,
 ) -> Option<(&str, &str)> {
+    if matches!(kind, Some(HarnessQuestionKind::AcpQuestion { .. })) {
+        return Some((
+            "Question",
+            crate::acp::strip_question_request_token(question),
+        ));
+    }
     if !matches!(
         kind,
         Some(
@@ -8615,6 +8673,11 @@ impl TuiApp {
         let notes = notes
             .map(|notes| notes.trim().to_owned())
             .filter(|notes| !notes.is_empty());
+        if matches!(question.question_kind, Some(HarnessQuestionKind::AcpQuestion { other_index }) if index == other_index)
+            && notes.is_none()
+        {
+            return Ok(());
+        }
         let key_id = user_question_key(question);
         let mut answer_payload = user_question_answer_payload(index, option, notes.as_deref());
         if self.layout.displayed_acp_request.as_deref() != question.acp_request_token() {

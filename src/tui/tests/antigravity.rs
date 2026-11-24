@@ -4,6 +4,148 @@ use crate::harness_catalog::{antigravity::OBSERVED_MODELS, parse_antigravity_mod
 const NEON: &str = "Gemini 4 Neon";
 const ARGON: &str = "Gemini 4 Argon";
 
+fn open_question_chat(app: &mut TuiApp, root: &Utf8Path) -> u64 {
+    clear_startup_tab(app);
+    let mut tab = codex_session_stub("Antigravity chat");
+    tab.harness = InteractiveHarness::Antigravity;
+    tab.cwd = root.to_owned();
+    tab.state_dir = root.to_owned();
+    tab.markdown_log_path = root.join("chat.md");
+    tab.jsonl_log_path = root.join("chat.jsonl");
+    app.push_tab(MainTabKind::CodexSession(Box::new(tab)))
+}
+
+fn show_chat_question(
+    app: &mut TuiApp,
+    tab_id: u64,
+    mut q: HarnessUserQuestion,
+) -> (String, mpsc::UnboundedReceiver<HarnessLiveAnswer>) {
+    let token = crate::acp::tag_question_request(&mut q.question);
+    let (sender, receiver) = mpsc::unbounded_channel();
+    app.handle_codex_session_event(
+        tab_id,
+        CodexSessionEvent::UserQuestion {
+            question: q.question,
+            options: q.options,
+            kind: q.kind,
+            answer_sender: sender,
+        },
+    );
+    (token, receiver)
+}
+
+#[tokio::test]
+async fn acp_question_shows_each_recorded_label_in_full_before_selection() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    let tab_id = open_question_chat(&mut app, &root);
+    let request = serde_json::from_str(
+        include_str!("../../../tests/fixtures/antigravity-plan-questions.jsonl")
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let dialog = crate::acp::AcpDialog::new(&request, &HarnessOptions::default(), false, &root)
+        .unwrap()
+        .unwrap();
+    let choices = request["params"]["requestedSchema"]["properties"]["q1"]["oneOf"]
+        .as_array()
+        .unwrap();
+    let result = dialog
+        .interact(|q| {
+            let (_, mut receiver) = show_chat_question(&mut app, tab_id, q);
+            for width in [80, 135] {
+                let buffer = render_to_buffer(&mut app, width, 32);
+                for (i, choice) in choices.iter().enumerate() {
+                    let hit = &app.layout.user_question_option_hits[i];
+                    assert_eq!(hit.option_index, i);
+                    assert!(hit.area.height > 1);
+                    let rendered = buffer_area_text(&buffer, hit.area);
+                    let label = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+                    assert!(
+                        label.ends_with(choice["title"].as_str().unwrap()),
+                        "{label}"
+                    );
+                }
+            }
+            let row = app.layout.user_question_option_hits[1].area;
+            app.handle_mouse_event_with_channels(
+                mouse(
+                    MouseEventKind::Down(MouseButton::Left),
+                    row.x,
+                    row.bottom() - 1,
+                ),
+                &app_tx,
+                &log_tx,
+            )
+            .unwrap();
+            std::future::ready(Ok(receiver.try_recv().unwrap()))
+        })
+        .await
+        .unwrap();
+    assert!(matches!(result, crate::acp::DialogAnswer::Reply(reply)
+        if reply == json!({"action":"accept","content":{"q1":"2"}})));
+}
+
+#[tokio::test]
+async fn acp_question_batch_keeps_blank_other_in_the_same_dialog() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    let tab_id = open_question_chat(&mut app, &root);
+    let dialog = crate::acp::AcpDialog::new(
+        &json!({"id": 1, "method":"elicitation/create", "params":{"requestedSchema":{
+            "type":"object", "properties":{
+                "q1":{"title":"Which preset?", "type":"integer","enum":[27],"enumNames":["Other"]},
+                "q1_other":{"title":"Other","type":"string"},
+                "q2":{"title":"Which name?", "type":"string","enum":["default"]},
+                "q2_other":{"title":"Other","type":"string"}
+            }
+        }}}),
+        &HarnessOptions::default(),
+        false,
+        &root,
+    )
+    .unwrap()
+    .unwrap();
+    let key = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+    };
+    let mut prompts = Vec::new();
+    let result = dialog
+        .interact(|q| {
+            prompts.push(q.question.clone());
+            let (token, mut receiver) = show_chat_question(&mut app, tab_id, q);
+            let rendered = render_to_text(&mut app, 100, 24);
+            assert!(rendered.contains(prompts.last().unwrap()));
+            assert!(!rendered.contains(&token));
+            key(&mut app, KeyCode::Char('2'));
+            key(&mut app, KeyCode::Char(' '));
+            key(&mut app, KeyCode::Enter);
+            assert!(receiver.try_recv().is_err());
+            assert_eq!(
+                app.pending_user_question_dialog()
+                    .unwrap()
+                    .acp_request_token(),
+                Some(token.as_str())
+            );
+            assert!(render_to_text(&mut app, 100, 24).contains("Your answer"));
+            match prompts.len() {
+                1 => key(&mut app, KeyCode::Up), // Switch back to the provider's listed “Other”.
+                2 => app.handle_user_question_paste("new name"),
+                _ => panic!("unexpected follow-up dialog"),
+            }
+            key(&mut app, KeyCode::Enter);
+            std::future::ready(Ok(receiver.try_recv().unwrap()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(prompts, ["Which preset?", "Which name?"]);
+    assert!(matches!(result, crate::acp::DialogAnswer::Reply(reply)
+        if reply == json!({"action":"accept","content":{"q1":27,"q2_other":"new name"}})));
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Picker {
     Role,

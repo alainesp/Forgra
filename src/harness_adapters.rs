@@ -100,6 +100,7 @@ mod tests {
     #[derive(Debug, Clone, Copy)]
     enum ShimMode {
         SuccessJson,
+        AcpQuestions,
         SuccessText,
         #[cfg(not(windows))]
         HeadlessJson,
@@ -143,6 +144,7 @@ mod tests {
         fn as_str(self) -> &'static str {
             match self {
                 Self::SuccessJson => "success-json",
+                Self::AcpQuestions => "acp-questions",
                 Self::SuccessText => "success-text",
                 #[cfg(not(windows))]
                 Self::HeadlessJson => "headless-json",
@@ -346,6 +348,112 @@ mod tests {
             permissions.set_mode(0o755);
             fs::set_permissions(&shim, permissions).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn acp_plan_questions_save_two_answers_and_reply_once_to_each_request() -> Result<()> {
+        use crate::artifacts::{ArtifactStore, TaskStatus, read_json};
+        use crate::task_runner::{
+            StepHarnessOverride, TaskControl, TaskEvent, TaskOptions, TaskRunner,
+        };
+        use crate::user_questions::{QueuedUserQuestion, user_question_answer_payload};
+        use crate::workflows::types::WorkflowInput;
+
+        let shim = HarnessCliShim::new(ShimMode::AcpQuestions);
+        let (_temp, target) = crate::test_support::temp_git_repo();
+        let runner = TaskRunner::new(
+            crate::workflows::built_in_registry()?,
+            HarnessAdapterMap::real(),
+        );
+        let (events, mut dialogs) = mpsc::unbounded_channel();
+        let (answers, receiver) = mpsc::unbounded_channel();
+        let run = runner.start_controlled_with_options(
+            "ask",
+            WorkflowInput {
+                user_prompt: "Replay Plan questions".into(),
+                target: target.clone(),
+                input: None,
+                image_attachments: vec![],
+            },
+            1,
+            TaskControl {
+                event_sender: Some(events),
+                live_answer_receiver: Some(Arc::new(tokio::sync::Mutex::new(receiver))),
+                ..Default::default()
+            },
+            TaskOptions::with_step_harness_overrides([(
+                "ask".into(),
+                StepHarnessOverride {
+                    harness: Some(HarnessKind::Antigravity),
+                    ..Default::default()
+                },
+            )]),
+        );
+        let requests: Vec<Value> =
+            include_str!("../tests/fixtures/antigravity-plan-questions.jsonl")
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<serde_json::Result<_>>()?;
+        let select = async {
+            let mut seen = vec![];
+            while let Some(event) = dialogs.recv().await {
+                if let TaskEvent::Harness(HarnessStreamEvent::UserQuestion {
+                    user_question: q,
+                    ..
+                }) = event
+                {
+                    let index = seen.len();
+                    let field = &requests[index]["params"]["requestedSchema"]["properties"]["q1"];
+                    assert_eq!(
+                        crate::acp::strip_question_request_token(&q.question),
+                        field["title"]
+                    );
+                    assert_eq!(q.options[index].label, field["oneOf"][index]["title"]);
+                    let mut answer = user_question_answer_payload(index, &q.options[index], None);
+                    answer["acpRequest"] =
+                        json!(crate::acp::question_request_token(&q.question).unwrap());
+                    answers
+                        .send(HarnessLiveAnswer {
+                            selected_index: index,
+                            answer: answer.clone(),
+                            notes: None,
+                        })
+                        .unwrap();
+                    seen.push((q.question, answer));
+                }
+            }
+            seen
+        };
+        // This deadline includes Git worktree setup and cleanup as well as the ACP exchange.
+        let (outcome, seen) =
+            tokio::time::timeout(Duration::from_secs(90), async { tokio::join!(run, select) })
+                .await?;
+        let outcome = outcome?;
+        assert_eq!(outcome.status, TaskStatus::Completed, "{outcome:?}");
+        assert_eq!(seen.len(), 2);
+        let store = ArtifactStore::open(&target, outcome.task_id)?;
+        let directory = store.latest_execution("ask")?.root();
+        let saved = store.step_user_answers("ask")?;
+        assert_eq!(saved.len(), 2);
+        for (i, (question, answer)) in seen.iter().enumerate() {
+            let path = directory.join(format!("question-{:04}.json", i + 1));
+            assert_eq!(read_json::<QueuedUserQuestion>(path)?.question, *question);
+            assert_eq!((&saved[i].question, &saved[i].answer), (question, answer));
+        }
+        assert!(!directory.join("question-0003.json").exists());
+        let replies = fs::read_to_string(shim.record_path.with_extension("replies"))?;
+        let replies: Vec<Value> = replies
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<serde_json::Result<_>>()?;
+        assert_eq!(
+            replies,
+            [
+                json!({"jsonrpc":"2.0","id":11,"result":{"action":"accept","content":{"q1":"1"}}}),
+                json!({"jsonrpc":"2.0","id":14,"result":{"action":"accept","content":{"q1":"2"}}}),
+            ]
+        );
+        Ok(())
     }
 
     #[test]

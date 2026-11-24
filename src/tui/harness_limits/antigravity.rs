@@ -242,7 +242,11 @@ impl AntigravityLimits {
         groups
             .into_iter()
             .map(|group| {
-                let mut text = format!("agy {}", group_label(group));
+                let mut text = if group == "gemini" {
+                    "agy".to_owned()
+                } else {
+                    format!("agy {}", group_label(group))
+                };
                 for (window, bucket) in &sample.groups[group] {
                     let label = if window == "weekly" { "wk" } else { window };
                     text.push_str(&format!(" {label} {}", bucket.balance(now)));
@@ -280,16 +284,10 @@ impl AntigravityLimits {
             for (group, windows) in &sample.groups {
                 lines.push(group_label(group).to_owned());
                 for (window, bucket) in windows {
-                    let reset = bucket.resets_at;
-                    let timestamp = reset
-                        .and_then(|at| OffsetDateTime::from_unix_timestamp(at).ok())
-                        .and_then(|at| {
-                            at.format(&time::format_description::well_known::Rfc3339)
-                                .ok()
-                        });
                     let balance = bucket.balance(now);
-                    let when = timestamp
-                        .map(|at| format!("{at} ({})", reset_detail_text(reset, now)))
+                    let when = bucket
+                        .resets_at
+                        .map(|at| format!("({})", reset_detail_text(Some(at), now)))
                         .unwrap_or_else(|| "reset unavailable".into());
                     lines.push(format!("  {window}  {balance}  {when}"));
                 }

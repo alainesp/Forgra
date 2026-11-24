@@ -45,11 +45,8 @@ fn antigravity_limits_use_reported_default_and_recognize_orchestrator_ids_and_la
         (None, "agy Argon wk 93%"),
         (Some("gemini-pro-orchestrator-g1-pro"), "agy Argon wk 93%"),
         (Some("Orchestrator (Argon)"), "agy Argon wk 93%"),
-        (Some("Orchestrator (Neon)"), "agy Gemini 5h 82% wk 64%"),
-        (
-            Some("gemini-pro-orchestrator-neon"),
-            "agy Gemini 5h 82% wk 64%",
-        ),
+        (Some("Orchestrator (Neon)"), "agy 5h 82% wk 64%"),
+        (Some("gemini-pro-orchestrator-neon"), "agy 5h 82% wk 64%"),
     ] {
         select_chat(&mut app, model);
         assert_eq!(models_footer(&mut app, 100), [expected], "{model:?}");
@@ -237,7 +234,7 @@ fn antigravity_limits_track_composer_detached_mixed_run_and_active_chat() {
     assert_eq!(
         models_footer(&mut app, 100),
         [
-            "agy Gemini 5h 82% wk 64%",
+            "agy 5h 82% wk 64%",
             "agy Argon wk 93%",
             "agy 3P 5h 15% wk 39%"
         ]
@@ -264,7 +261,7 @@ fn antigravity_limits_track_composer_detached_mixed_run_and_active_chat() {
         .status = TaskStatus::Completed;
     assert_eq!(
         models_footer(&mut app, 100),
-        ["agy Gemini 5h 82% wk 64%", "agy 3P 5h 15% wk 39%"]
+        ["agy 5h 82% wk 64%", "agy 3P 5h 15% wk 39%"]
     );
     app.composer.interactive_harness = InteractiveHarness::Codex;
     assert_eq!(models_footer(&mut app, 100), ["agy 3P 5h 15% wk 39%"]);
@@ -278,7 +275,7 @@ fn antigravity_limits_track_composer_detached_mixed_run_and_active_chat() {
     );
     assert!(models_footer(&mut app, 100).is_empty());
     select_chat(&mut app, None);
-    assert_eq!(models_footer(&mut app, 100), ["agy Gemini 5h 82% wk 64%"]);
+    assert_eq!(models_footer(&mut app, 100), ["agy 5h 82% wk 64%"]);
     let (tx, _rx) = mpsc::unbounded_channel();
     assert!(!app.service_antigravity_limits(&tx, Instant::now(), &CancellationToken::new()));
 }
@@ -327,8 +324,8 @@ fn antigravity_limits_unknown_model_stale_failure_and_reset() {
     app.agy_limits.finish(Ok(snapshot()), 100);
     assert_eq!(models_footer(&mut app, 100).len(), 3);
     app.agy_limits.finish(Err("please sign in".into()), 210);
-    assert!(models_footer(&mut app, 279).contains(&"agy Gemini 5h 82% wk 64% stale".into()));
-    assert!(models_footer(&mut app, 280).contains(&"agy Gemini 5h reset wk 64% stale".into()));
+    assert!(models_footer(&mut app, 279).contains(&"agy 5h 82% wk 64% stale".into()));
+    assert!(models_footer(&mut app, 280).contains(&"agy 5h reset wk 64% stale".into()));
     let lines = app
         .agy_limits
         .detail_rows(280)
@@ -343,12 +340,23 @@ fn antigravity_limits_unknown_model_stale_failure_and_reset() {
         "Mystery Model",
         "Stale balances: 3m ago",
         "please sign in",
-        "2099-12-31T16:00:00Z",
-        "Argon",
+        "\n3P\n",
+        "\nGemini\n",
+        "\nArgon\n",
+        "  5h  reset  (resets now)",
+        "  weekly  64%  (resets in ",
+        "  weekly  93%  reset unavailable",
     ] {
         assert!(lines.contains(expected), "missing {expected} in {lines}");
     }
     assert!(!lines.contains("82%"));
+    assert!(!lines.contains("2099-12-31T16:00:00Z"));
+    assert!(!lines.contains("1970-01-01T"));
+
+    let four_days_before_reset = time::macros::datetime!(2099-12-27 16:00 UTC).unix_timestamp();
+    assert!(app.agy_limits.detail_rows(four_days_before_reset).iter().any(
+        |row| matches!(row, HarnessLimitsDetailRow::Text(s) if s == "  weekly  64%  (resets in 4d)")
+    ));
 }
 
 #[test]
@@ -372,7 +380,7 @@ fn antigravity_limits_click_targets_overflow_and_keyboard_palette() {
             assert!(footer.contains("agy +3"), "{footer}");
         }
         if width == 150 {
-            assert!(footer.contains("agy Gemini 5h 82% wk 64%"));
+            assert!(footer.contains("agy 5h 82% wk 64%"));
         }
         let hits = app.layout.footer_field_hits.clone();
         for hit in hits {

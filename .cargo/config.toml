@@ -1,9 +1,8 @@
 [alias]
-check-slot = "run --quiet --profile check-slot --package forgra-check-slot --"
 test-all = "test-full"
-test-full = "check-slot cargo nextest run --show-progress none --workspace --features full-test-suite --all-targets"
-test-tui = "check-slot cargo nextest run --show-progress none --features tui-harness-tests --lib tui::"
+test-full = "nextest run --show-progress none --features full-test-suite --all-targets"
+test-tui = "nextest run --show-progress none --features tui-harness-tests --lib tui::"
 test-cli = "nextest run --show-progress none --features cli-integration-tests --test cli --test acp"
 test-probe = "nextest run --show-progress none --bin tui_status_probe"
-clippy-full = "check-slot cargo clippy --workspace --all-targets --features full-test-suite -- -D warnings"
+clippy-full = "clippy --all-targets --features full-test-suite -- -D warnings"
 coverage = "llvm-cov --all-targets --features full-test-suite --show-missing-lines --fail-under-lines 80 --ignore-filename-regex '(^|[\\\\/])(src[\\\\/]bin[\\\\/]tui_status_probe\\.rs|src[\\\\/]test_support\\.rs|tests[\\\\/])'"

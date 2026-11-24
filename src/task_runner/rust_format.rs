@@ -170,7 +170,7 @@ async fn prepare_formatting(
         let mut cmd = check.cargo_command(&root, &cwd, &copy)?;
         let run = |args: &[String]| {
             run_async_command(
-                super::project_command(&copy_cwd, args, environment),
+                crate::task_checks::project_tokio_command(&copy_cwd, args, environment),
                 "cargo fmt",
                 options,
                 Some(cancel),

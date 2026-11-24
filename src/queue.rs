@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -10,6 +9,7 @@ use schemars::schema_for;
 use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration as TimeDuration, OffsetDateTime};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::artifacts::{
@@ -17,9 +17,6 @@ use crate::artifacts::{
     TaskKind, TaskMetadata, TaskPullRequest, TaskStatus, forgra_root, quarantine_corrupt_json,
     read_execution_task_metadata_or_quarantine, read_json, remove_file_if_exists,
     task_metadata_path, tasks_root, utf8_path_buf, write_atomic_text, write_json,
-};
-use crate::bounded_process::{
-    BoundedProcessTimeout, ProcessOptions, ProcessTermination, run_blocking_command,
 };
 use crate::codex_process_pool::CodexProcessPool;
 use crate::codex_trust::{
@@ -53,7 +50,9 @@ use crate::harness_config::{
 use crate::log_redaction::{redact_command_args, redact_secrets};
 use crate::project_environment::{ProjectCommandEnvironment, resolve_project_environment};
 use crate::prompt_catalog::{PromptCatalog, PromptSnapshot, PromptValues};
-use crate::task_checks::prepare_queue_check_rework;
+use crate::task_checks::{
+    CheckCommandProgress, CheckRunOptions, prepare_queue_check_rework, run_check_commands,
+};
 use crate::task_delivery::{
     DeliveryChannel, TaskDeliveryState, classify_task_delivery_for_metadata,
     delivery_queue_item_matches, final_patch_path_is_real, task_delivery_status_ready,
@@ -5062,7 +5061,7 @@ impl QueueExecutor {
         self.set_phase(item, QueuePhase::Staging)?;
         rehearsal_repo.stage_all()?;
         let checks = self
-            .run_queue_checks_collect(item, repo, &rehearsal_process_cwd, config)
+            .run_queue_checks_collect(item, &rehearsal_process_cwd, config)
             .await?;
         if !checks.passed {
             self.ensure_clean_for_queue(item, repo)?;
@@ -5788,7 +5787,7 @@ impl QueueExecutor {
         config: &ForgraConfig,
     ) -> Result<()> {
         let checks = self
-            .run_queue_checks_collect(item, repo, &repo.root, config)
+            .run_queue_checks_collect(item, &repo.root, config)
             .await?;
         if checks.passed {
             return Ok(());
@@ -5816,7 +5815,6 @@ impl QueueExecutor {
     async fn run_queue_checks_collect(
         &self,
         item: &mut QueueItem,
-        repo: &GitRepo,
         cwd: &Utf8Path,
         config: &ForgraConfig,
     ) -> Result<RunChecksResult> {
@@ -5828,7 +5826,6 @@ impl QueueExecutor {
             });
         }
         self.set_phase(item, QueuePhase::Checks)?;
-        let slot = crate::check_slot::acquire(repo).await?;
         let resolution = resolve_project_environment(cwd, &config.project_environment);
         if let Some(warning) = resolution.warning {
             self.store.append_log(item.id, &warning)?;
@@ -5844,115 +5841,37 @@ impl QueueExecutor {
                 }],
             });
         }
-        let project_environment = resolution.environment;
         let timeout = Duration::from_secs(config.queue.check_timeout_seconds);
-        let deadline = Instant::now() + timeout;
-        let mut results = Vec::new();
-        for command in &config.queue.checks {
-            if command.is_empty() {
+        let cancel = CancellationToken::new();
+        match run_check_commands(
+            cwd,
+            &config.queue.checks,
+            &cancel,
+            &resolution.environment,
+            CheckRunOptions::queue(timeout),
+            |progress| match progress {
+                CheckCommandProgress::Started { command, .. } => self.store.append_log(
+                    item.id,
+                    format!("running check: {}", shell_words::join(&command)),
+                ),
+                CheckCommandProgress::Finished { result, .. } => {
+                    self.store.append_log(item.id, &result.stdout)?;
+                    self.store.append_log(item.id, &result.stderr)
+                }
+                CheckCommandProgress::Errored { error, .. } => {
+                    self.store.append_log(item.id, error)
+                }
+            },
+        )
+        .await
+        {
+            Ok(checks) => Ok(checks),
+            Err(error) => {
                 item.status = QueueItemStatus::Blocked;
-                item.error = Some("queue check command cannot be empty".to_owned());
-                bail!("queue check command cannot be empty");
-            }
-            let command_display = redacted_command_line(command);
-            self.store
-                .append_log(item.id, format!("running check: {command_display}"))?;
-            if Instant::now() >= deadline {
-                let timeout_message =
-                    format!("queue checks timed out after {} seconds", timeout.as_secs());
-                self.store.append_log(item.id, &timeout_message)?;
-                results.push(CheckCommandResult {
-                    command: redact_command_args(command),
-                    status_code: None,
-                    success: false,
-                    stdout: String::new(),
-                    stderr: timeout_message,
-                });
-                break;
-            }
-            let mut command_builder = Command::new(&command[0]);
-            command_builder
-                .args(&command[1..])
-                .current_dir(cwd.as_std_path())
-                .env("GIT_TERMINAL_PROMPT", "0");
-            project_environment.apply_to_std_command(&mut command_builder);
-            command_builder.env(crate::check_slot::HELD_SLOT_ENV, slot.owner.to_string());
-            let output = match run_blocking_command(
-                command_builder,
-                format!("queue check '{command_display}'"),
-                ProcessOptions {
-                    deadline,
-                    timeout,
-                    termination: ProcessTermination::ProcessTree,
-                },
-            ) {
-                Ok(output) => output,
-                Err(error) if error.downcast_ref::<BoundedProcessTimeout>().is_some() => {
-                    let timeout = error
-                        .downcast_ref::<BoundedProcessTimeout>()
-                        .expect("timeout checked above");
-                    let timeout_message = format!(
-                        "queue checks timed out after {} seconds",
-                        timeout.timeout.as_secs()
-                    );
-                    self.store.append_log(item.id, &timeout_message)?;
-                    let mut stderr = redact_secrets(&String::from_utf8_lossy(&timeout.stderr));
-                    if !stderr.trim().is_empty() {
-                        stderr.push('\n');
-                    }
-                    stderr.push_str(&timeout_message);
-                    results.push(CheckCommandResult {
-                        command: redact_command_args(command),
-                        status_code: None,
-                        success: false,
-                        stdout: redact_secrets(&String::from_utf8_lossy(&timeout.stdout)),
-                        stderr,
-                    });
-                    break;
-                }
-                Err(error) => {
-                    let message = redact_secrets(&format!(
-                        "failed to launch queue check '{command_display}': {error:#}"
-                    ));
-                    self.store.append_log(item.id, &message)?;
-                    results.push(CheckCommandResult {
-                        command: redact_command_args(command),
-                        status_code: None,
-                        success: false,
-                        stdout: String::new(),
-                        stderr: message,
-                    });
-                    break;
-                }
-            };
-            self.store
-                .append_log(item.id, String::from_utf8_lossy(&output.stdout))?;
-            self.store
-                .append_log(item.id, String::from_utf8_lossy(&output.stderr))?;
-            let success = output.status.success();
-            results.push(CheckCommandResult {
-                command: redact_command_args(command),
-                status_code: output.status.code(),
-                success,
-                stdout: redact_secrets(&String::from_utf8_lossy(&output.stdout)),
-                stderr: redact_secrets(&String::from_utf8_lossy(&output.stderr)),
-            });
-            if !output.status.success() {
-                break;
+                item.error = Some(format!("{error:#}"));
+                Err(error)
             }
         }
-        let passed = results.iter().all(|result| result.success);
-        let summary = if passed {
-            format!("{} queue check(s) passed", results.len())
-        } else {
-            let failed = results.iter().filter(|result| !result.success).count();
-            format!("{failed} of {} queue check(s) failed", results.len())
-        };
-        Ok(RunChecksResult {
-            passed,
-            summary,
-            commands: results,
-        })
     }
 
     fn project_environment_for_config(
@@ -12294,17 +12213,10 @@ mod tests {
             },
         );
 
-        let repo = GitRepo::require(&root).unwrap();
-        let held = crate::check_slot::acquire(&repo).await.unwrap();
-        let result = executor.run_queue_checks_collect(&mut item, &repo, &root, &config);
-        tokio::pin!(result);
-        tokio::select! {
-            biased;
-            checks = &mut result => panic!("queue checks bypassed the repository slot: {checks:?}"),
-            () = std::future::ready(()) => {}
-        }
-        drop(held);
-        let checks = result.await.unwrap();
+        let checks = executor
+            .run_queue_checks_collect(&mut item, &root, &config)
+            .await
+            .unwrap();
 
         assert!(!checks.passed);
         assert_eq!(checks.commands.len(), 1);
@@ -12346,7 +12258,7 @@ mod tests {
         );
 
         let checks = executor
-            .run_queue_checks_collect(&mut item, &GitRepo::require(&root).unwrap(), &root, &config)
+            .run_queue_checks_collect(&mut item, &root, &config)
             .await
             .unwrap();
 

@@ -12,9 +12,6 @@ use tokio::process::{Child as TokioChild, Command as TokioCommand};
 use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
 
-#[cfg(windows)]
-mod windows_job;
-
 pub(crate) const DOCTOR_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const VSWHERE_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const VSDEVCMD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -173,8 +170,23 @@ async fn wait_for_async_output(
             // locked until the process handle has observed termination.
             let _ = child.wait().await;
             let _ = process_tree.root_exited();
-            readers.abort();
-            return Err(error);
+            match error.downcast::<BoundedProcessTimeout>() {
+                Ok(timeout) => {
+                    let (stdout, stderr) =
+                        readers.collect_after_termination(options.termination).await;
+                    return Err(BoundedProcessTimeout::new(
+                        timeout.label,
+                        timeout.timeout,
+                        stdout,
+                        stderr,
+                    )
+                    .into());
+                }
+                Err(error) => {
+                    readers.abort();
+                    return Err(error);
+                }
+            }
         }
     };
     if let Err(error) = process_tree.root_exited() {
@@ -424,9 +436,38 @@ impl AsyncOutputReaders {
         Ok((stdout, stderr))
     }
 
+    async fn collect_after_termination(
+        &mut self,
+        termination: ProcessTermination,
+    ) -> (Vec<u8>, Vec<u8>) {
+        if termination.should_wait_for_output_after_termination() {
+            (
+                collect_killed_async_stream(&mut self.stdout).await,
+                collect_killed_async_stream(&mut self.stderr).await,
+            )
+        } else {
+            self.abort();
+            (Vec::new(), Vec::new())
+        }
+    }
+
     fn abort(&mut self) {
         abort_async_stream(&mut self.stdout);
         abort_async_stream(&mut self.stderr);
+    }
+}
+
+async fn collect_killed_async_stream(task: &mut Option<AsyncReaderTask>) -> Vec<u8> {
+    let Some(mut handle) = task.take() else {
+        return Vec::new();
+    };
+    match tokio::time::timeout(KILLED_BLOCKING_OUTPUT_DRAIN_TIMEOUT, &mut handle).await {
+        Ok(Ok(Ok(output))) => output,
+        Ok(_) => Vec::new(),
+        Err(_) => {
+            handle.abort();
+            Vec::new()
+        }
     }
 }
 
@@ -836,9 +877,39 @@ struct WindowsProcessJob {
 #[cfg(windows)]
 impl WindowsProcessJob {
     fn create_kill_on_close() -> io::Result<Self> {
-        Ok(Self {
-            handle: Some(windows_job::create_kill_on_close()?),
-        })
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        let raw_handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if raw_handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut job = Self {
+            handle: Some(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(raw_handle) }),
+        };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+        let set_result = unsafe {
+            SetInformationJobObject(
+                job.raw_handle(),
+                JobObjectExtendedLimitInformation,
+                std::ptr::addr_of!(limits).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if set_result == 0 {
+            let error = io::Error::last_os_error();
+            job.close();
+            return Err(error);
+        }
+
+        Ok(job)
     }
 
     fn assign_std(&self, child: &StdChild) -> io::Result<()> {
@@ -857,16 +928,19 @@ impl WindowsProcessJob {
     }
 
     fn assign_raw_handle(&self, handle: std::os::windows::io::RawHandle) -> io::Result<()> {
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+
         if handle.is_null() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "process handle is null",
             ));
         }
-        windows_job::assign(
-            self.handle.as_ref().expect("Windows job handle is closed"),
-            handle,
-        )
+        let assign_result = unsafe { AssignProcessToJobObject(self.raw_handle(), handle) };
+        if assign_result == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     fn terminate(&self) -> io::Result<()> {

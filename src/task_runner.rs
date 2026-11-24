@@ -6,7 +6,6 @@ use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::Path;
 use std::pin::Pin;
-use std::process::Output;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,6 +17,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
+#[cfg(test)]
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -34,9 +34,6 @@ use crate::artifacts::{
     transcript_stdout_for_harness_response, utf8_path_buf, validate_json,
 };
 
-use crate::bounded_process::{
-    BoundedProcessTimeout, ProcessOptions, ProcessTermination, run_async_command,
-};
 use crate::codex_process_pool::{CodexProcessOwner, CodexProcessPool};
 use crate::codex_trust::{CodexTrustEvaluation, gate_repo_codex_config};
 use crate::conflict_resolution_prompt::{
@@ -74,8 +71,9 @@ use crate::rate_limits::{
 use crate::registry::WorkflowRegistry;
 use crate::skills::{PinnedSkillSource, SkillRegistry, validate_skill_name};
 use crate::task_checks::{
-    TaskCheckReworkOutcome, TaskCheckReworkRequest, prepare_task_check_rework,
-    recover_pending_delivery_rework,
+    CheckCommandProgress, CheckRunOptions, DEFAULT_CHECK_TIMEOUT, TaskCheckReworkOutcome,
+    TaskCheckReworkRequest, classify_failed_check, prepare_task_check_rework,
+    recover_pending_delivery_rework, run_check_commands,
 };
 use crate::task_dependencies::{
     DEPENDENCY_POLL_INTERVAL, evaluate_task_dependencies, validate_task_dependencies,
@@ -85,9 +83,11 @@ use crate::task_titles::{first_compact_title, plan_title_from_markdown};
 use crate::user_questions::{
     QueuedUserQuestion, read_queued_user_question, reconcile_queued_user_question,
 };
+#[cfg(test)]
+use crate::workflows::types::CheckCommandResult;
 use crate::workflows::types::{
     AuditCodebaseModulesResult, AuditCodebasePromptResult, AuditCodebaseSummaryResult,
-    AuditConfidence, CheckCommandResult, CollectPatchResult, CommitMessage, ConflictBlockerKind,
+    AuditConfidence, CollectPatchResult, CommitMessage, ConflictBlockerKind,
     ConflictResolutionResult, FeatureSuggestionsResult, FinalWorkflowResult, ForEachItemsResult,
     GateResult, GitConflictResolutionCheckpoint, HarnessImageAttachment, HarnessKind, HarnessRole,
     ImplementationFileLineStats, LegacyReviewResult, PermissionPosture, ResearchEvidenceKind,
@@ -273,7 +273,6 @@ pub(crate) enum ActionableBlockedTaskRecovery {
 
 const HARNESS_STREAM_BATCH_WINDOW: Duration = Duration::from_millis(50);
 const HARNESS_STREAM_BATCH_BYTE_CAP: usize = 16 * 1024;
-const DEFAULT_RUN_CHECKS_TIMEOUT: Duration = Duration::from_secs(60 * 30);
 const TASK_WORKTREE_STEP_ID: &str = "run";
 const RETRY_PREFLIGHT_PATCH: &str = "retry-preflight.patch";
 const GIT_CONFLICT_RESULT_FILE: &str = "conflict_resolution_result.json";
@@ -1095,9 +1094,9 @@ impl StepLogBuffer {
     fn push_checks(&mut self, checks: &RunChecksResult) {
         self.push_stdout(&format!("{}\n", checks.summary));
         for result in &checks.commands {
-            self.push_stdout(&format!("check: {}\n", result.command.join(" ")));
-            self.push_stdout(&result.stdout);
-            self.push_stderr(&result.stderr);
+            self.append_stdout_log(&format!("check: {}\n", result.command.join(" ")));
+            self.append_stdout_log(&result.stdout);
+            self.append_stderr_log(&result.stderr);
         }
     }
 
@@ -4242,14 +4241,13 @@ impl TaskRunner {
                         .run_check_commands_for_step(&step.id)
                         .unwrap_or(commands);
                     let read_only_snapshot = read_only_worktree_snapshot(step, run_worktree)?;
-                    let result = run_static_checks(
-                        Some(repo),
+                    let result = run_check_commands(
                         &cwd,
                         commands,
-                        step_timeout_or_default(step),
                         &control.cancellation_token,
                         &options.project_environment,
-                        |event| record_check_progress(store, metadata, &step.id, attempt, event),
+                        CheckRunOptions::workflow(step_timeout_or_default(step)),
+                        check_progress_recorder(store, control, &step.id, attempt)?,
                     )
                     .await;
                     let attempt = metadata
@@ -4657,14 +4655,14 @@ impl TaskRunner {
             }
 
             if resolved_conflicts {
-                let checks = run_static_checks(
-                    Some(repo),
+                logs.flush_attempt_transcript(store, &step.id, attempt)?;
+                let checks = run_check_commands(
                     process_cwd,
                     check_commands,
-                    step_timeout_or_default(step),
                     &control.cancellation_token,
                     &options.project_environment,
-                    |event| record_check_progress(store, metadata, &step.id, attempt, event),
+                    CheckRunOptions::workflow(step_timeout_or_default(step)),
+                    check_progress_recorder(store, control, &step.id, attempt)?,
                 )
                 .await?;
                 logs.push_checks(&checks);
@@ -4692,7 +4690,6 @@ impl TaskRunner {
                 if !checks.passed {
                     store.write_logs(&step.id, &logs.stdout, &logs.stderr)?;
                     return handle_post_conflict_failed_checks(
-                        step,
                         graph,
                         store,
                         metadata,
@@ -6421,32 +6418,29 @@ fn handle_failed_checks_step(
     metadata: &mut TaskMetadata,
     automatic: bool,
 ) -> Result<StepDisposition> {
-    let request = if automatic {
-        TaskCheckReworkRequest::AutomaticFailure {
-            check_step: &step.id,
-        }
-    } else {
-        TaskCheckReworkRequest::CheckpointClassification {
-            check_step: &step.id,
-        }
-    };
-    match prepare_task_check_rework(store, metadata, graph, request)? {
-        TaskCheckReworkOutcome::Applied(rework) => {
-            Ok(StepDisposition::ReworkFrom(rework.implement_step))
-        }
-        TaskCheckReworkOutcome::Applicable(_)
-        | TaskCheckReworkOutcome::AutomaticBudgetExhausted(_) => {
-            reset_descendant_steps_after_checkpoint(store, metadata, graph, &step.id)?;
-            queue_checkpoint(
-                store,
-                metadata,
-                step,
-                "Workflow checks failed. Continue to accept the failed checks artifact, retry/rework, or stop the task.",
-                checkpoint_presentation(step),
-            )
-        }
-        TaskCheckReworkOutcome::NotApplicable => {
-            if automatic {
+    if automatic {
+        match prepare_task_check_rework(
+            store,
+            metadata,
+            graph,
+            TaskCheckReworkRequest::AutomaticFailure {
+                check_step: &step.id,
+            },
+        )? {
+            TaskCheckReworkOutcome::Applied(rework) => {
+                return Ok(StepDisposition::ReworkFrom(rework.implement_step));
+            }
+            TaskCheckReworkOutcome::AutomaticBudgetExhausted(_) => {
+                reset_descendant_steps_after_checkpoint(store, metadata, graph, &step.id)?;
+                return queue_checkpoint(
+                    store,
+                    metadata,
+                    step,
+                    "Workflow checks failed. Continue to accept the failed checks artifact, retry/rework, or stop the task.",
+                    checkpoint_presentation(step),
+                );
+            }
+            TaskCheckReworkOutcome::NotApplicable => {
                 let prior_automatic_retries = store
                     .failure_retries_for_step(&step.id)?
                     .into_iter()
@@ -6462,20 +6456,18 @@ fn handle_failed_checks_step(
                     return Ok(StepDisposition::ReworkFrom(step.id.clone()));
                 }
             }
-            reset_descendant_steps_after_checkpoint(store, metadata, graph, &step.id)?;
-            queue_checkpoint(
-                store,
-                metadata,
-                step,
-                "Workflow checks failed. Continue to accept the failed checks artifact, retry checks, or stop the task.",
-                checkpoint_presentation(step),
-            )
         }
     }
+    let prompt = if classify_failed_check(store, graph, &step.id)?.is_some() {
+        "Workflow checks failed. Continue to accept the failed checks artifact, retry/rework, or stop the task."
+    } else {
+        "Workflow checks failed. Continue to accept the failed checks artifact, retry checks, or stop the task."
+    };
+    reset_descendant_steps_after_checkpoint(store, metadata, graph, &step.id)?;
+    queue_checkpoint(store, metadata, step, prompt, checkpoint_presentation(step))
 }
 
 fn handle_post_conflict_failed_checks(
-    git_step: &Step,
     graph: &WorkflowGraph,
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
@@ -6494,17 +6486,7 @@ fn handle_post_conflict_failed_checks(
         &HarnessOutput::Json(checks_value),
     )?;
 
-    if matches!(
-        prepare_task_check_rework(
-            store,
-            metadata,
-            graph,
-            TaskCheckReworkRequest::CheckpointClassification {
-                check_step: &check_step.id,
-            },
-        )?,
-        TaskCheckReworkOutcome::NotApplicable
-    ) {
+    if classify_failed_check(store, graph, &check_step.id)?.is_none() {
         reset_descendant_steps_after_checkpoint(store, metadata, graph, &check_step.id)?;
         return queue_checkpoint(
             store,
@@ -6517,16 +6499,7 @@ fn handle_post_conflict_failed_checks(
 
     let automatic =
         run_options.resolved_step_automation(check_step) == StepAutomationMode::Automatic;
-    match handle_failed_checks_step(check_step, graph, store, metadata, automatic)? {
-        StepDisposition::Blocked(message) => handle_failed_executable_step(
-            git_step,
-            store,
-            metadata,
-            run_options,
-            format!("post-conflict workflow checks failed\n{message}"),
-        ),
-        disposition => Ok(disposition),
-    }
+    handle_failed_checks_step(check_step, graph, store, metadata, automatic)
 }
 
 pub(crate) fn prepare_blocked_resume_rework(
@@ -7254,7 +7227,14 @@ fn scheduled_checks<'a>(
     graph: &'a WorkflowGraph,
     metadata: &'a TaskMetadata,
 ) -> Option<(&'a Step, &'a [Vec<String>])> {
-    let checks = graph.step("checks")?;
+    let checks = graph.step("checks").or_else(|| {
+        let mut steps = graph
+            .steps()
+            .iter()
+            .filter(|step| matches!(step.tool_spec(), Some(ToolSpec::RunChecks { .. })));
+        let step = steps.next()?;
+        steps.next().is_none().then_some(step)
+    })?;
     let ToolSpec::RunChecks { commands } = checks.tool_spec()? else {
         return None;
     };
@@ -8620,303 +8600,88 @@ fn flush_harness_event_formatter(
 fn step_timeout_or_default(step: &Step) -> Duration {
     let timeout = step.timeout();
     if timeout.is_zero() {
-        DEFAULT_RUN_CHECKS_TIMEOUT
+        DEFAULT_CHECK_TIMEOUT
     } else {
         timeout
     }
 }
 
-#[allow(dead_code)]
-pub(crate) async fn run_workflow_check_commands(
-    cwd: &Utf8Path,
-    commands: &[Vec<String>],
-    cancellation_token: &CancellationToken,
-    project_environment: &ProjectCommandEnvironment,
-) -> Result<RunChecksResult> {
-    run_workflow_check_commands_with_progress(
-        cwd,
-        commands,
-        cancellation_token,
-        project_environment,
-        |_| {},
-    )
-    .await
-}
-
-#[derive(Debug, Clone)]
-pub(crate) enum WorkflowCheckCommandProgress {
-    WaitingForSlot,
-    SlotWaitEnded(Duration),
-    BatchFinished(Duration),
-    Started {
-        index: usize,
-        command: Vec<String>,
-    },
-    Finished {
-        index: usize,
-        result: CheckCommandResult,
-        duration: Duration,
-    },
-    Errored {
-        index: usize,
-        command: Vec<String>,
-        error: String,
-        duration: Duration,
-    },
-}
-
-fn record_check_progress(
+fn check_progress_recorder<'a>(
     store: &ArtifactStore,
-    metadata: &mut TaskMetadata,
+    control: &'a TaskControl,
     step_id: &str,
     attempt: u32,
-    event: WorkflowCheckCommandProgress,
-) -> Result<()> {
-    let execution = metadata
-        .step_executions
-        .iter_mut()
-        .rev()
-        .find(|record| record.step_id == step_id && record.attempt == attempt)
-        .context("missing execution for check timing")?;
-    if matches!(event, WorkflowCheckCommandProgress::WaitingForSlot) {
-        execution.check_batches.push(Default::default());
-    }
-    let batch = execution
-        .check_batches
-        .last_mut()
-        .context("missing check batch")?;
-    match event {
-        WorkflowCheckCommandProgress::WaitingForSlot => {}
-        WorkflowCheckCommandProgress::SlotWaitEnded(duration) => {
-            batch.slot_wait_ms = Some(duration.as_millis() as u64);
-        }
-        WorkflowCheckCommandProgress::BatchFinished(duration) => {
-            batch.execution_ms = Some(duration.as_millis() as u64);
-        }
-        WorkflowCheckCommandProgress::Started { command, .. } => {
-            batch.commands.push(crate::artifacts::CheckCommandTiming {
-                command,
-                started_at: OffsetDateTime::now_utc(),
-                duration_ms: None,
-            });
-        }
-        WorkflowCheckCommandProgress::Finished {
-            index, duration, ..
-        }
-        | WorkflowCheckCommandProgress::Errored {
-            index, duration, ..
-        } => {
-            batch
-                .commands
-                .get_mut(index)
-                .context("missing check command")?
-                .duration_ms = Some(duration.as_millis() as u64);
-        }
-    }
-    metadata.touch();
-    store.write_runtime_metadata_preserving_user_fields(metadata)
-}
-
-pub(crate) async fn run_workflow_check_commands_with_progress<F>(
-    cwd: &Utf8Path,
-    commands: &[Vec<String>],
-    cancellation_token: &CancellationToken,
-    project_environment: &ProjectCommandEnvironment,
-    mut on_progress: F,
-) -> Result<RunChecksResult>
-where
-    F: FnMut(WorkflowCheckCommandProgress),
-{
-    run_static_checks(
-        None,
-        cwd,
-        commands,
-        DEFAULT_RUN_CHECKS_TIMEOUT,
-        cancellation_token,
-        project_environment,
-        |event| {
-            on_progress(event);
-            Ok(())
-        },
-    )
-    .await
-}
-
-async fn run_static_checks<F>(
-    repo: Option<&GitRepo>,
-    cwd: &Utf8Path,
-    commands: &[Vec<String>],
-    timeout: Duration,
-    cancellation_token: &CancellationToken,
-    project_environment: &ProjectCommandEnvironment,
-    mut on_progress: F,
-) -> Result<RunChecksResult>
-where
-    F: FnMut(WorkflowCheckCommandProgress) -> Result<()>,
-{
-    if commands.is_empty() {
-        return Ok(RunChecksResult {
-            passed: true,
-            summary: "no workflow checks configured".into(),
-            commands: Vec::new(),
-        });
-    }
-
-    on_progress(WorkflowCheckCommandProgress::WaitingForSlot)?;
-    let waiting = Instant::now();
-    let acquired = tokio::select! {
-        biased;
-        _ = cancellation_token.cancelled() => Err(anyhow!("aborted by user")),
-        slot = crate::check_slot::acquire_for_commands(repo, cwd) => slot,
-    };
-    let acquired_at = Instant::now();
-    on_progress(WorkflowCheckCommandProgress::SlotWaitEnded(
-        acquired_at - waiting,
-    ))?;
-    let slot = acquired?;
-    let process_options = ProcessOptions {
-        deadline: acquired_at + timeout,
-        timeout,
-        termination: ProcessTermination::ProcessTree,
-    };
-    let result = run_locked_check_commands(
-        cwd,
-        commands,
-        cancellation_token,
-        process_options,
-        project_environment,
-        slot.as_ref(),
-        &mut on_progress,
-    )
-    .await;
-    on_progress(WorkflowCheckCommandProgress::BatchFinished(
-        acquired_at.elapsed(),
-    ))?;
-    result
-}
-
-async fn run_locked_check_commands(
-    cwd: &Utf8Path,
-    commands: &[Vec<String>],
-    cancellation_token: &CancellationToken,
-    process_options: ProcessOptions<Instant>,
-    project_environment: &ProjectCommandEnvironment,
-    slot: Option<&crate::check_slot::SlotFile>,
-    on_progress: &mut impl FnMut(WorkflowCheckCommandProgress) -> Result<()>,
-) -> Result<RunChecksResult> {
-    let mut results = Vec::new();
-    for (index, command) in commands.iter().enumerate() {
-        if command.is_empty() {
-            bail!("workflow check command cannot be empty");
-        }
-        if command.iter().any(|part| part.trim().is_empty()) {
-            bail!("workflow check command arguments cannot be empty");
-        }
-        if cancellation_token.is_cancelled() {
-            bail!("aborted by user");
-        }
-        if Instant::now() >= process_options.deadline {
-            bail!(
-                "workflow checks timed out after {} seconds",
-                process_options.timeout.as_secs()
-            );
-        }
-        let redacted_command = redact_command_args(command);
-        on_progress(WorkflowCheckCommandProgress::Started {
-            index,
-            command: redacted_command.clone(),
-        })?;
-        let started = Instant::now();
-        let output = match run_static_check_command(
-            cwd,
-            command,
-            cancellation_token,
-            process_options,
-            project_environment,
-            slot,
-        )
-        .await
-        {
-            Ok(output) => output,
-            Err(error) => {
-                let message = format!("{error:#}");
-                on_progress(WorkflowCheckCommandProgress::Errored {
-                    index,
-                    command: redacted_command,
-                    error: message,
-                    duration: started.elapsed(),
-                })?;
-                return Err(error);
-            }
-        };
-        let result = CheckCommandResult {
-            command: redacted_command,
-            status_code: output.status.code(),
-            success: output.status.success(),
-            stdout: redact_secrets(&String::from_utf8_lossy(&output.stdout)),
-            stderr: redact_secrets(&String::from_utf8_lossy(&output.stderr)),
-        };
-        on_progress(WorkflowCheckCommandProgress::Finished {
-            index,
-            result: result.clone(),
-            duration: started.elapsed(),
-        })?;
-        results.push(result);
-    }
-    let passed = results.iter().all(|result| result.success);
-    let summary = if passed {
-        format!("{} workflow check(s) passed", results.len())
-    } else {
-        let failed = results.iter().filter(|result| !result.success).count();
-        format!("{failed} of {} workflow check(s) failed", results.len())
-    };
-    Ok(RunChecksResult {
-        passed,
-        summary,
-        commands: results,
+) -> Result<impl FnMut(CheckCommandProgress) -> Result<()> + 'a> {
+    let execution = store.acquire_execution_for_write(step_id, Some(attempt))?;
+    let batch_id = Uuid::new_v4();
+    Ok(move |progress| {
+        let event = check_command_transcript_event(batch_id, progress);
+        execution.append_complete_transcript_event(&event)?;
+        forward_harness_event(
+            control,
+            HarnessStreamEvent::SemanticTranscript {
+                step_id: execution.record().step_id.clone(),
+                event,
+            },
+        );
+        Ok(())
     })
 }
 
-async fn run_static_check_command(
-    cwd: &Utf8Path,
-    command: &[String],
-    cancellation_token: &CancellationToken,
-    process_options: ProcessOptions<Instant>,
-    project_environment: &ProjectCommandEnvironment,
-    slot: Option<&crate::check_slot::SlotFile>,
-) -> Result<Output> {
-    let mut command_builder = project_command(cwd, command, project_environment);
-    if let Some(slot) = slot {
-        command_builder.env(crate::check_slot::HELD_SLOT_ENV, slot.owner.to_string());
+fn check_command_transcript_event(batch_id: Uuid, event: CheckCommandProgress) -> TranscriptEvent {
+    match event {
+        CheckCommandProgress::Started { index, command } => {
+            let command_line = shell_words::join(&command);
+            TranscriptEvent::tool_call(
+                "forgra/check-command",
+                Some("command".to_owned()),
+                serde_json::json!({ "command": command }),
+                String::new(),
+            )
+            .with_item_id(Some(format!("check:{batch_id}:{index}")))
+            .with_command(Some(command_line))
+            .with_status(Some("running".to_owned()))
+        }
+        CheckCommandProgress::Finished { index, result } => {
+            let status = if result.success {
+                "completed".to_owned()
+            } else if let Some(code) = result.status_code {
+                format!("exit {code}")
+            } else {
+                "failed".to_owned()
+            };
+            let mut body = String::new();
+            if !result.stdout.is_empty() {
+                body.push_str(&result.stdout);
+            }
+            if !result.stderr.is_empty() {
+                if !body.is_empty() && !body.ends_with('\n') {
+                    body.push('\n');
+                }
+                body.push_str(&result.stderr);
+            }
+            TranscriptEvent::tool_output(
+                Some("forgra/check-command".to_owned()),
+                Some("command".to_owned()),
+                body,
+            )
+            .with_item_id(Some(format!("check:{batch_id}:{index}")))
+            .with_command(Some(shell_words::join(&result.command)))
+            .with_status(Some(status))
+        }
+        CheckCommandProgress::Errored {
+            index,
+            command,
+            error,
+        } => TranscriptEvent::tool_output(
+            Some("forgra/check-command".to_owned()),
+            Some("command".to_owned()),
+            error,
+        )
+        .with_item_id(Some(format!("check:{batch_id}:{index}")))
+        .with_command(Some(shell_words::join(&command)))
+        .with_status(Some("failed".to_owned())),
     }
-    let command_display = redact_command_args(command).join(" ");
-    let label = format!("workflow check '{command_display}'");
-    match run_async_command(
-        command_builder,
-        label,
-        process_options,
-        Some(cancellation_token),
-    )
-    .await
-    {
-        Ok(output) => Ok(output),
-        Err(error) if error.downcast_ref::<BoundedProcessTimeout>().is_some() => Err(anyhow!(
-            "workflow checks timed out after {} seconds",
-            process_options.timeout.as_secs()
-        )),
-        Err(error) => Err(error),
-    }
-}
-
-fn project_command(
-    cwd: &Utf8Path,
-    command: &[String],
-    environment: &ProjectCommandEnvironment,
-) -> tokio::process::Command {
-    let mut builder = tokio::process::Command::new(&command[0]);
-    builder.args(&command[1..]).current_dir(cwd);
-    environment.apply_to_tokio_command(&mut builder);
-    builder
 }
 
 fn gate_artifact_passed(source: Option<&Step>, value: Value) -> Result<bool> {
@@ -9391,7 +9156,7 @@ fn load_waiting_approval_step(
     WaitingCheckpointStep,
     ApprovalStepState,
 )> {
-    let (store, mut metadata, graph, step, state) = load_approval_step(base, task_id, step_id)?;
+    let (store, metadata, graph, step, state) = load_approval_step(base, task_id, step_id)?;
     if state == ApprovalStepState::Blocked {
         let approval = blocked_checkpoint_step(&store, &metadata, &graph, &step)?
             .or_else(|| {
@@ -9477,26 +9242,16 @@ fn load_waiting_approval_step(
                 state,
             ))
         }
-        None if let TaskCheckReworkOutcome::Applicable(rework) = prepare_task_check_rework(
-            &store,
-            &mut metadata,
-            &graph,
-            TaskCheckReworkRequest::CheckpointClassification {
-                check_step: &step.id,
+        None if let Some(rework) = classify_failed_check(&store, &graph, &step.id)? => Ok((
+            store,
+            metadata,
+            graph,
+            WaitingCheckpointStep::Checks {
+                step,
+                implement_step: rework.implement_step,
             },
-        )? =>
-        {
-            Ok((
-                store,
-                metadata,
-                graph,
-                WaitingCheckpointStep::Checks {
-                    step,
-                    implement_step: rework.implement_step,
-                },
-                state,
-            ))
-        }
+            state,
+        )),
         None if !matches!(step.kind, StepKind::AskUser { .. }) => Ok((
             store,
             metadata,
@@ -9571,15 +9326,7 @@ fn blocked_checkpoint_step(
         }
         None => {}
     }
-    let mut classification_metadata = metadata.clone();
-    if let TaskCheckReworkOutcome::Applicable(rework) = prepare_task_check_rework(
-        store,
-        &mut classification_metadata,
-        graph,
-        TaskCheckReworkRequest::CheckpointClassification {
-            check_step: &step.id,
-        },
-    )? {
+    if let Some(rework) = classify_failed_check(store, graph, &step.id)? {
         return Ok(Some(WaitingCheckpointStep::Checks {
             step: step.clone(),
             implement_step: rework.implement_step,
@@ -11699,156 +11446,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workflow_checks_wait_for_the_repository_slot_and_can_cancel_before_launch() {
-        let (_temp, root) = temp_git_repo();
-        let repo = GitRepo::require(&root).unwrap();
-        let linked = repo.create_worktree(Uuid::new_v4(), "checks").unwrap();
-        let linked_repo = GitRepo::require(&linked).unwrap();
-        let held = crate::check_slot::acquire(&repo).await.unwrap();
-        let token = CancellationToken::new();
-        let commands = [pwd_command()];
-        let environment = ProjectCommandEnvironment::default();
-        let mut transitions = Vec::new();
-        {
-            let checks = run_static_checks(
-                Some(&linked_repo),
-                &linked,
-                &commands,
-                Duration::from_secs(10),
-                &token,
-                &environment,
-                |event| {
-                    transitions.push(event);
-                    Ok(())
-                },
-            );
-            tokio::pin!(checks);
-            tokio::select! {
-                biased;
-                result = &mut checks => panic!("checks bypassed the held slot: {result:?}"),
-                () = std::future::ready(()) => {}
-            }
-            token.cancel();
-            assert!(
-                checks
-                    .await
-                    .unwrap_err()
-                    .to_string()
-                    .contains("aborted by user")
-            );
-        }
-        assert!(matches!(
-            transitions.as_slice(),
-            [
-                WorkflowCheckCommandProgress::WaitingForSlot,
-                WorkflowCheckCommandProgress::SlotWaitEnded(_)
-            ]
-        ));
-
-        let (_other_temp, other) = temp_git_repo();
-        let other_repo = GitRepo::require(&other).unwrap();
-        let _other = tokio::time::timeout(
-            Duration::from_secs(10),
-            crate::check_slot::acquire(&other_repo),
-        )
-        .await
-        .expect("independent repositories can run checks concurrently")
-        .unwrap();
-        drop(held);
-        let result = run_static_checks(
-            Some(&linked_repo),
-            &linked,
-            &commands,
-            Duration::from_secs(10),
-            &CancellationToken::new(),
-            &environment,
-            |_| Ok(()),
-        )
-        .await
-        .unwrap();
-        assert!(result.passed);
-    }
-
-    #[tokio::test]
-    async fn onboarding_checks_share_the_slot_through_a_linked_git_directory() {
-        let (_temp, root) = temp_git_repo();
-        fs::rename(root.join(".git"), root.join("repository-data")).unwrap();
-        #[cfg(windows)]
-        assert!(
-            std::process::Command::new("cmd")
-                .args(["/d", "/c", "mklink", "/J", ".git", "repository-data"])
-                .current_dir(&root)
-                .status()
-                .unwrap()
-                .success()
-        );
-        #[cfg(unix)]
-        std::os::unix::fs::symlink("repository-data", root.join(".git")).unwrap();
-
-        let repo = GitRepo::require(&root).unwrap();
-        let linked = repo.create_worktree(Uuid::new_v4(), "onboarding").unwrap();
-        let nested = linked.join("src");
-        fs::create_dir(&nested).unwrap();
-        let held = crate::check_slot::acquire(&repo).await.unwrap();
-        let token = CancellationToken::new();
-        let commands = [pwd_command()];
-        let environment = ProjectCommandEnvironment::default();
-        let started = std::cell::Cell::new(false);
-        let checks = run_workflow_check_commands_with_progress(
-            &nested,
-            &commands,
-            &token,
-            &environment,
-            |event| {
-                if matches!(event, WorkflowCheckCommandProgress::Started { .. }) {
-                    started.set(true);
-                }
-            },
-        );
-        tokio::pin!(checks);
-        tokio::select! {
-            biased;
-            result = &mut checks => panic!("onboarding bypassed the held slot: {result:?}"),
-            () = std::future::ready(()) => {}
-        }
-        assert!(!started.get());
-        drop(held);
-        assert!(checks.await.unwrap().passed);
-    }
-
-    #[tokio::test]
-    async fn onboarding_checks_report_broken_git_metadata_before_launch() {
-        let (_temp, root) = temp_utf8_dir();
-        fs::write(root.join(".git"), "gitdir: missing-git-directory\n").unwrap();
-        let error = run_workflow_check_commands_with_progress(
-            &root,
-            &[pwd_command()],
-            &CancellationToken::new(),
-            &ProjectCommandEnvironment::default(),
-            |event| {
-                assert!(!matches!(
-                    event,
-                    WorkflowCheckCommandProgress::Started { .. }
-                ))
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("locating Git common directory"));
-    }
-
-    #[tokio::test]
     async fn workflow_check_commands_apply_project_environment() {
         let (_temp, root) = temp_utf8_dir();
         let environment =
             crate::project_environment::ProjectCommandEnvironment::for_test_fingerprint(
                 "runner-env",
             );
-        let result = run_workflow_check_commands(
+        let result = run_check_commands(
             &root,
             &[environment_assert_command("runner-env")],
             &CancellationToken::new(),
             &environment,
+            CheckRunOptions::workflow(DEFAULT_CHECK_TIMEOUT),
+            |_| Ok(()),
         )
         .await
         .unwrap();
@@ -11911,7 +11521,47 @@ mod tests {
     }
 
     #[test]
-    fn step_log_buffer_records_check_summary_in_ordered_segments() {
+    fn repeated_check_batches_in_one_attempt_keep_distinct_items_and_raw_output() {
+        let (_temp, root) = temp_utf8_dir();
+        let metadata = TaskMetadata::new("test", root.clone(), None, TaskKind::Workflow, 1);
+        let store = ArtifactStore::create(&root, &metadata).unwrap();
+        let control = TaskControl::default();
+        let command = vec!["example".to_owned()];
+        let output = "\x1b[32mgreen\x1b[0m\rprogress";
+        for _ in 0..2 {
+            let mut record = check_progress_recorder(&store, &control, "checks", 1).unwrap();
+            record(CheckCommandProgress::Started {
+                index: 0,
+                command: command.clone(),
+            })
+            .unwrap();
+            record(CheckCommandProgress::Finished {
+                index: 0,
+                result: CheckCommandResult {
+                    command: command.clone(),
+                    status_code: Some(0),
+                    success: true,
+                    stdout: output.to_owned(),
+                    stderr: String::new(),
+                },
+            })
+            .unwrap();
+        }
+        let source =
+            fs::read_to_string(store.attempt_transcript_artifact_path("checks", 1)).unwrap();
+        let events = crate::artifacts::decode_transcript_events(&source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(events.len(), 4);
+        assert_ne!(events[0].item_id(), events[2].item_id());
+        for pair in events.chunks_exact(2) {
+            assert_eq!(pair[0].item_id(), pair[1].item_id());
+            assert_eq!(pair[1].body(), output);
+        }
+    }
+
+    #[test]
+    fn step_log_buffer_keeps_command_logs_and_adds_only_the_summary_to_transcript_segments() {
         let mut logs = StepLogBuffer::default();
 
         logs.push_checks(&RunChecksResult {
@@ -11931,15 +11581,9 @@ mod tests {
             "checks failed\ncheck: cargo test\nstdout chunk\n"
         );
         assert_eq!(logs.stderr, "stderr chunk\n");
-        assert_eq!(logs.segments.len(), 4);
+        assert_eq!(logs.segments.len(), 1);
         assert_eq!(logs.segments[0].kind, TranscriptStreamKind::Stdout);
         assert_eq!(logs.segments[0].text, "checks failed\n");
-        assert_eq!(logs.segments[1].kind, TranscriptStreamKind::Stdout);
-        assert_eq!(logs.segments[1].text, "check: cargo test\n");
-        assert_eq!(logs.segments[2].kind, TranscriptStreamKind::Stdout);
-        assert_eq!(logs.segments[2].text, "stdout chunk\n");
-        assert_eq!(logs.segments[3].kind, TranscriptStreamKind::Stderr);
-        assert_eq!(logs.segments[3].text, "stderr chunk\n");
     }
 
     #[test]
@@ -26073,6 +25717,54 @@ exit 1
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
+    async fn resumed_git_checks_keep_saved_commands_and_partial_batch_transcript() {
+        let fixture = start_manual_git_conflict_checkpoint(false).await;
+        let task_id = fixture.waiting.task_id;
+        let store = ArtifactStore::open(&fixture.target, task_id).unwrap();
+        let mut saved: Value = read_json(store.metadata_path()).unwrap();
+        let git = saved["graph"]["steps"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|step| step["id"] == "git")
+            .unwrap();
+        git["kind"]["tool"]["commands"] = json!([
+            passing_check_command(&fixture.target),
+            ["forgra-missing-post-conflict-command"]
+        ]);
+        saved["runtime_options"]["run_check_commands"] = json!({});
+        crate::artifacts::write_json(store.metadata_path(), &saved).unwrap();
+
+        accept_plan_approval(&fixture.target, task_id, "git").unwrap();
+        fixture
+            .runner
+            .resume(&fixture.target, task_id)
+            .await
+            .unwrap();
+        let transcript =
+            fs::read_to_string(store.attempt_transcript_artifact_path("git", 1)).unwrap();
+        let events = crate::artifacts::decode_transcript_events(&transcript)
+            .unwrap()
+            .unwrap();
+        let checks: Vec<_> = events
+            .iter()
+            .filter(|event| event.metadata().method.as_deref() == Some("forgra/check-command"))
+            .collect();
+        assert!(checks.len() >= 4, "{checks:?}");
+        assert_eq!(checks[0].status(), Some("running"));
+        assert_eq!(checks[1].status(), Some("completed"));
+        assert!(checks[1].body().contains("passing check"));
+        assert_eq!(
+            checks[2].command(),
+            Some("forgra-missing-post-conflict-command")
+        );
+        assert_eq!(checks[2].status(), Some("running"));
+        assert_eq!(checks[3].item_id(), checks[2].item_id());
+        assert_eq!(checks[3].status(), Some("failed"));
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
     async fn accepting_manual_git_conflict_resolution_continues_without_rerunning_resolver() {
         let fixture = start_manual_git_conflict_checkpoint(false).await;
         let task_id = fixture.waiting.task_id;
@@ -31397,13 +31089,12 @@ exit 1
 
         let error = tokio::time::timeout(
             Duration::from_secs(3),
-            run_static_checks(
-                None,
+            run_check_commands(
                 &target,
                 &commands,
-                Duration::from_secs(1),
                 &cancellation_token,
                 &ProjectCommandEnvironment::default(),
+                CheckRunOptions::workflow(Duration::from_secs(1)),
                 |_| Ok(()),
             ),
         )
@@ -31433,13 +31124,12 @@ exit 1
 
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            run_static_checks(
-                None,
+            run_check_commands(
                 &target,
                 &commands,
-                Duration::from_secs(10),
                 &cancellation_token,
                 &ProjectCommandEnvironment::default(),
+                CheckRunOptions::workflow(Duration::from_secs(10)),
                 |_| Ok(()),
             ),
         )
@@ -31522,24 +31212,19 @@ exit 1
 
         assert_eq!(outcome.status, TaskStatus::Stopped);
         assert_eq!(fs::read_to_string(marker).unwrap().trim(), "started");
-        let metadata = ArtifactStore::open(&target, outcome.task_id)
-            .unwrap()
-            .read_metadata()
-            .unwrap();
+        let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
+        let metadata = store.read_metadata().unwrap();
         let step = metadata.step("run_checks").unwrap();
-        let batch = &metadata
-            .latest_step_execution("run_checks")
+        let transcript =
+            fs::read_to_string(store.attempt_transcript_artifact_path("run_checks", 1))
+                .expect("checks step wrote semantic transcript");
+        let events = crate::artifacts::decode_transcript_events(&transcript)
             .unwrap()
-            .check_batches[0];
-        assert!(batch.slot_wait_ms.is_some());
-        assert!(batch.commands[0].duration_ms.is_some());
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            crate::check_slot::acquire(&GitRepo::require(&target).unwrap()),
-        )
-        .await
-        .expect("cancelling an active command releases the slot")
-        .unwrap();
+            .expect("semantic transcript events");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].status(), Some("running"));
+        assert_eq!(events[1].status(), Some("failed"));
+        assert!(events[1].body().contains("aborted by user"));
         assert_eq!(step.status, StepStatus::Failed);
         assert!(
             step.error

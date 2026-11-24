@@ -409,9 +409,9 @@ For every Rust slice, run:
 3. The focused oracles named in that slice
 4. `cargo nextest run`
 
-Slice 2 also requires `cargo check-slot cargo run --bin tui_status_probe -- --timeout 180`. Slices 3 through 5 touch the
+Slice 2 also requires `cargo run --bin tui_status_probe -- --timeout 180`. Slices 3 through 5 touch the
 queue/recovery safety path and additionally require `cargo clippy-full`, `cargo test-full`, and
-`cargo check-slot cargo run --bin tui_status_probe -- --all --timeout 300`.
+`cargo run --bin tui_status_probe -- --all --timeout 300`.
 
 After each delivered slice, update and fully re-index the retained detached clone, call
 `detect_changes` with `since=<previous-delivered-sha>`, and rerun the affected complete boundary

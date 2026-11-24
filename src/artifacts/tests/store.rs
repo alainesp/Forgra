@@ -66,6 +66,32 @@ fn artifact_store_treats_unmarked_task_directory_as_unknown_without_modifying_it
 }
 
 #[test]
+fn metadata_edits_preserve_historical_check_batches() {
+    let (_temp, target) = temp_target();
+    let mut metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    let started_at = OffsetDateTime::now_utc();
+    metadata.record_step_execution_start("checks", 1, started_at);
+    metadata.record_step_execution_start("checks", 2, started_at);
+    let store = ArtifactStore::create(&target, &metadata).unwrap();
+    let mut saved: Value = read_json(store.metadata_path()).unwrap();
+    let batches = json!([{
+        "slot_wait_ms": 42, "execution_ms": 108,
+        "commands": [{"command": ["cargo", "test"], "started_at": started_at, "duration_ms": 96}]
+    }]);
+    saved["step_executions"][0]["check_batches"] = batches.clone();
+    write_json(store.metadata_path(), &saved).unwrap();
+
+    store.set_favorite(true).unwrap();
+    let rewritten: Value = read_json(store.metadata_path()).unwrap();
+    assert_eq!(rewritten["step_executions"][0]["check_batches"], batches);
+    assert!(
+        rewritten["step_executions"][1]
+            .get("check_batches")
+            .is_none()
+    );
+}
+
+#[test]
 fn artifact_store_writes_metadata_and_artifacts() {
     let (_temp, target) = temp_target();
     let metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);

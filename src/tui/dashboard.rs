@@ -1774,8 +1774,7 @@ impl TuiApp {
     }
 
     fn dashboard_status_text_for_task(&self, run: &RecentTask) -> String {
-        let status = super::tasks::running_check_status(run, OffsetDateTime::now_utc())
-            .unwrap_or_else(|| self.task_status_label_for_task(run).to_uppercase());
+        let status = self.task_status_label_for_task(run).to_uppercase();
         if run.metadata.serial && !matches!(run.metadata.status, TaskStatus::Completed) {
             format!("SERIAL {status}")
         } else {
@@ -3943,7 +3942,8 @@ fn dashboard_active_task_idle_metadata(
     if !matches!(
         run.metadata.status,
         TaskStatus::Running | TaskStatus::WaitingForDependencies | TaskStatus::WaitingForUser
-    ) {
+    ) || dashboard_running_step_is_run_checks(run)
+    {
         return None;
     }
     let last_activity_at = active.last_activity_at?;
@@ -3959,6 +3959,19 @@ fn dashboard_active_task_idle_metadata(
         format!("idle {}", compact_duration(elapsed)),
         dashboard_idle_metadata_tone(elapsed),
     ))
+}
+
+fn dashboard_running_step_is_run_checks(run: &RecentTask) -> bool {
+    let Some(graph) = &run.metadata.graph else {
+        return false;
+    };
+    run.metadata.steps.iter().any(|step| {
+        step.status == crate::artifacts::StepStatus::Running
+            && matches!(
+                graph.step(&step.id).and_then(Step::tool_spec),
+                Some(ToolSpec::RunChecks { .. })
+            )
+    })
 }
 
 fn dashboard_idle_metadata_tone(elapsed_secs: u64) -> DashboardAggregateMetadataTone {
@@ -5949,11 +5962,9 @@ mod tests {
     }
 
     #[test]
-    fn checks_card_shows_slot_wait_then_command_elapsed_time() {
-        use crate::artifacts::{
-            CheckBatchTiming, CheckCommandTiming, StepStatus, StepTaskMetadata,
-        };
-        use crate::workflows::types::{RunChecksResult, Step, ToolSpec};
+    fn checks_card_keeps_running_status_and_suppresses_idle_during_run_checks() {
+        use crate::artifacts::{StepStatus, StepTaskMetadata};
+        use crate::workflows::types::{RunChecksResult, Step, ToolSpec, WorkflowGraph};
 
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let mut run = dashboard_test_task(&root, "Checks", TaskStatus::Running);
@@ -5967,47 +5978,29 @@ mod tests {
         let mut state = StepTaskMetadata::pending(&step);
         state.status = StepStatus::Running;
         state.attempts = 1;
+        state.started_at = Some(OffsetDateTime::UNIX_EPOCH);
+        run.metadata.graph = Some(WorkflowGraph::new(vec![step]).unwrap());
         run.metadata.steps.push(state);
-        let start = OffsetDateTime::UNIX_EPOCH;
-        run.metadata.record_step_execution_start("checks", 1, start);
-        run.metadata.step_executions[0]
-            .check_batches
-            .push(CheckBatchTiming::default());
+        run.metadata
+            .record_step_execution_start("checks", 1, OffsetDateTime::UNIX_EPOCH);
+
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::minutes(4);
+        let active = dashboard_idle_test_active(Some(OffsetDateTime::UNIX_EPOCH));
         assert_eq!(
-            running_check_status(&run, start).as_deref(),
-            Some("Waiting for check slot")
+            dashboard_active_task_idle_metadata(&active, &run, now),
+            None
         );
+
         let store = ArtifactStore::create(&root, &run.metadata).unwrap();
         let _runner = store.acquire_execution_lock().unwrap();
         let mut app = TuiApp::new(root).unwrap();
         app.onboarding = None;
-        assert_eq!(store.read_metadata().unwrap().status, TaskStatus::Running);
-        app.refresh_tasks();
-        let buffer = render_dashboard_test_buffer(&mut app, 220, 44);
-        assert!(dashboard_buffer_text(&buffer).contains("Waiting for check slot"));
-        let batch = &mut run.metadata.step_executions[0].check_batches[0];
-        batch.slot_wait_ms = Some(5000);
-        batch.commands.push(CheckCommandTiming {
-            command: vec!["cargo".into(), "nextest".into(), "run".into()],
-            started_at: start + time::Duration::seconds(5),
-            duration_ms: None,
-        });
-        assert_eq!(
-            running_check_status(&run, start + time::Duration::seconds(11)).as_deref(),
-            Some("6s · cargo nextest run")
-        );
-        let command = &mut run.metadata.step_executions[0].check_batches[0].commands[0];
-        command.command.push("long-argument".repeat(30));
-        command.started_at = OffsetDateTime::now_utc() - time::Duration::minutes(2);
-        run.metadata.touch();
-        store
-            .write_runtime_metadata_preserving_user_fields(&mut run.metadata)
-            .unwrap();
         app.refresh_tasks();
         let buffer = render_dashboard_test_buffer(&mut app, 120, 40);
-        assert!(dashboard_buffer_text(&buffer).contains("s · cargo nextest"));
-        run.metadata.step_executions[0].check_batches[0].commands[0].duration_ms = Some(6000);
-        assert_eq!(running_check_status(&run, start), None);
+        let rendered = dashboard_buffer_text(&buffer);
+        assert!(rendered.contains("RUNNING"), "{rendered}");
+        assert!(!rendered.contains("Waiting for check slot"), "{rendered}");
+        assert!(!rendered.contains("idle "), "{rendered}");
     }
 
     fn dashboard_idle_test_run(status: TaskStatus) -> RecentTask {

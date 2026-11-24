@@ -696,6 +696,7 @@ pub struct CheckBatchTiming {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepExecutionRecord {
+    /// Timing history from tasks created before checks were recorded in the transcript.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_batches: Vec<CheckBatchTiming>,
     pub sequence: u32,

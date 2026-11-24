@@ -43,6 +43,7 @@ pub struct ArtifactStore {
 pub struct ExecutionArtifactStore {
     task_root: Utf8PathBuf,
     record: StepExecutionRecord,
+    transcript_format: TaskTranscriptFormat,
 }
 
 impl ExecutionArtifactStore {
@@ -72,6 +73,12 @@ impl ExecutionArtifactStore {
 
     pub fn transcript_path(&self) -> Utf8PathBuf {
         self.file_path("transcript.md")
+    }
+
+    /// Append a complete event without reading or coalescing earlier stream chunks.
+    pub(crate) fn append_complete_transcript_event(&self, event: &TranscriptEvent) -> Result<()> {
+        let encoded = encode_transcript_event_for_format(event, self.transcript_format)?;
+        append_text_file(&self.transcript_path(), &encoded)
     }
 
     pub fn harness_invocations_path(&self) -> Utf8PathBuf {
@@ -118,6 +125,7 @@ impl ArtifactStore {
         ExecutionArtifactStore {
             task_root: self.root.clone(),
             record,
+            transcript_format: self.transcript_format,
         }
     }
 

@@ -1,7 +1,9 @@
 use super::*;
 
 use crate::harness_config::ForgraConfig;
-use crate::task_runner::{WorkflowCheckCommandProgress, run_workflow_check_commands_with_progress};
+use crate::task_checks::{
+    CheckCommandProgress, CheckRunOptions, DEFAULT_CHECK_TIMEOUT, run_check_commands,
+};
 use crate::workflows::types::CheckCommandResult;
 use time::format_description::well_known::Rfc3339;
 
@@ -2520,15 +2522,17 @@ async fn run_onboarding_check_commands(
     on_progress: &mut impl FnMut(OnboardingVerificationProgress),
 ) -> Result<RunChecksResult> {
     let project_environment = project_environment_for_setup(base, environment_setup);
-    run_workflow_check_commands_with_progress(
+    run_check_commands(
         base,
         commands,
         cancellation_token,
         &project_environment,
+        CheckRunOptions::workflow(DEFAULT_CHECK_TIMEOUT),
         |progress| {
-            if let Some(progress) = onboarding_verification_progress_from_runner(phase, progress) {
-                on_progress(progress);
-            }
+            on_progress(onboarding_verification_progress_from_runner(
+                phase, progress,
+            ));
+            Ok(())
         },
     )
     .await
@@ -2536,38 +2540,34 @@ async fn run_onboarding_check_commands(
 
 fn onboarding_verification_progress_from_runner(
     phase: OnboardingVerificationPhase,
-    progress: WorkflowCheckCommandProgress,
-) -> Option<OnboardingVerificationProgress> {
-    Some(match progress {
-        WorkflowCheckCommandProgress::WaitingForSlot
-        | WorkflowCheckCommandProgress::SlotWaitEnded(_)
-        | WorkflowCheckCommandProgress::BatchFinished(_) => return None,
-        WorkflowCheckCommandProgress::Started { index, command } => {
+    progress: CheckCommandProgress,
+) -> OnboardingVerificationProgress {
+    match progress {
+        CheckCommandProgress::Started { index, command } => {
             OnboardingVerificationProgress::CommandStarted {
                 phase,
                 index,
                 command,
             }
         }
-        WorkflowCheckCommandProgress::Finished { index, result, .. } => {
+        CheckCommandProgress::Finished { index, result } => {
             OnboardingVerificationProgress::CommandFinished {
                 phase,
                 index,
                 result,
             }
         }
-        WorkflowCheckCommandProgress::Errored {
+        CheckCommandProgress::Errored {
             index,
             command,
             error,
-            ..
         } => OnboardingVerificationProgress::CommandErrored {
             phase,
             index,
             command,
             error,
         },
-    })
+    }
 }
 
 async fn repair_onboarding_check_commands(

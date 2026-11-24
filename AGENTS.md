@@ -80,9 +80,9 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 
 Match validation to the change risk. During workflow implementation, run focused tests for the changed behavior. Leave each scheduled check to the Checks step, including formatting, Clippy, and the default test suite. Changing reporting, retry flags, worker counts, or the test runner still duplicates an unfiltered scheduled suite. Run any other required checks during implementation and report which commands you ran.
 
-`cargo nextest run` is the default Checks suite. The warm target for the entire batch, from slot acquisition through formatting, Clippy, and tests, is three minutes. The configured failure timeout is separate. Run `cargo test-all` (also available as `cargo test-full`) for the complete suite, including the longer workflow and delivery scenarios. To run one of those scenarios on its own, use `cargo nextest run --features full-test-suite <test_name>`.
+`cargo nextest run` is the default Checks suite. The warm target for the entire batch, from formatting through Clippy and tests, is three minutes. The configured failure timeout is separate. Run `cargo test-all` (also available as `cargo test-full`) for the complete suite, including the longer workflow and delivery scenarios. To run one of those scenarios on its own, use `cargo nextest run --features full-test-suite <test_name>`.
 
-Use this repository’s Cargo aliases for broad implementation runs. The full and TUI suite aliases and full Clippy acquire the shared Git check slot. Wrap other unfiltered suites and broad probes in `cargo check-slot <program> [args...]`. Focused tests can run directly. These aliases are local to the Forgra source repository.
+Use this repository’s Cargo aliases for broad implementation runs. Focused tests can run directly. These aliases are local to the Forgra source repository.
 
 | Change | Required checks |
 | --- | --- |
@@ -90,8 +90,8 @@ Use this repository’s Cargo aliases for broad implementation runs. The full an
 | Focused Rust behavior | `cargo fmt --check`; `cargo clippy --all-targets -- -D warnings`; focused tests, then `cargo nextest run` |
 | Broad Rust behavior | Focused gate above, then `cargo clippy-full` and `cargo test-full` |
 | Command or registry surface | Add `cargo run --bin forgra -- workflow list --json` and `cargo run --bin forgra -- doctor --json` |
-| TUI behavior | Add `cargo check-slot cargo run --bin tui_status_probe -- --timeout 180` |
-| Broad scheduler, PTY, process, or live-session behavior | Use `cargo check-slot cargo run --bin tui_status_probe -- --all --timeout 300` |
+| TUI behavior | Add `cargo run --bin tui_status_probe -- --timeout 180` |
+| Broad scheduler, PTY, process, or live-session behavior | Use `cargo run --bin tui_status_probe -- --all --timeout 300` |
 
 Run the full TUI library suite separately with `cargo test-tui`. The timed probe lists the TUI tests and exercises the terminal scenarios.
 

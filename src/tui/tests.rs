@@ -17749,6 +17749,28 @@ fn task_output_v2_transcript_renders_context_compaction_notice_inline() {
 }
 
 #[test]
+fn live_check_output_strips_color_and_normalizes_progress_lines() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let (task_key, _) = seed_active_task_tab(&mut app, "test");
+    app.handle_task_event(
+        task_key,
+        TaskEvent::Harness(
+            crate::harness_adapters::HarnessStreamEvent::SemanticTranscript {
+                step_id: "checks".to_owned(),
+                event: TranscriptEvent::tool_output(
+                    Some("forgra/check-command".to_owned()),
+                    Some("command".to_owned()),
+                    "\x1b[32mgreen\x1b[0m\rprogress",
+                ),
+            },
+        ),
+    );
+    let events = app.active_tasks[&task_key].semantic_transcript.events();
+    assert_eq!(events.last().unwrap().body(), "green\nprogress");
+}
+
+#[test]
 fn active_task_v2_transcript_renders_agent_events_on_fresh_lines() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);

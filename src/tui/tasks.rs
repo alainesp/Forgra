@@ -2381,10 +2381,14 @@ impl TuiApp {
                 return;
             }
             TaskEvent::Harness(
-                crate::harness_adapters::HarnessStreamEvent::SemanticTranscript { step_id, event },
+                crate::harness_adapters::HarnessStreamEvent::SemanticTranscript {
+                    step_id,
+                    mut event,
+                },
             ) => {
                 if let Some(active) = self.active_tasks.get_mut(&task_key) {
                     active.last_activity_at = Some(OffsetDateTime::now_utc());
+                    *event.body_mut() = sanitize_plain_text(event.body());
                     active.append_semantic_transcript_event(&step_id, event);
                 }
                 return;
@@ -3315,43 +3319,11 @@ fn detail_tab_state(kind: &MainTabKind) -> Option<(Option<Uuid>, usize, DetailFo
     }
 }
 
-pub(super) fn running_check_status(task: &RecentTask, now: OffsetDateTime) -> Option<String> {
-    if task.metadata.status != TaskStatus::Running {
-        return None;
-    }
-    let step = task
-        .metadata
-        .steps
-        .iter()
-        .find(|step| step.status == crate::artifacts::StepStatus::Running)?;
-    let batch = task
-        .metadata
-        .step_execution(&step.id, step.attempts)?
-        .check_batches
-        .last()?;
-    if batch.slot_wait_ms.is_none() {
-        return Some("Waiting for check slot".to_owned());
-    }
-    let command = batch
-        .commands
-        .last()
-        .filter(|command| command.duration_ms.is_none())?;
-    let seconds = (now - command.started_at).whole_seconds().max(0);
-    Some(format!(
-        "{} · {}",
-        super::dashboard::compact_duration(seconds as u64),
-        sanitize_plain_text(&command_line(&command.command))
-    ))
-}
-
 fn task_output_notice(area: Rect, task: Option<&RecentTask>) -> (Rect, Option<(String, Rect)>) {
     let Some(task) = task else {
         return (area, None);
     };
     let mut lines = Vec::new();
-    if let Some(status) = running_check_status(task, OffsetDateTime::now_utc()) {
-        lines.push(status);
-    }
     if let Some(saved) = &task.metadata.worktree_recovery {
         lines.push(format!("Recovery folder: {}", saved.folder));
     }

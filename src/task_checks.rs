@@ -1,23 +1,273 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::artifacts::{
     ArtifactStore, StepStatus, TaskKind, TaskMetadata, TaskStatus, reset_rework_descendants,
     task_metadata_path, tasks_root,
 };
+use crate::bounded_process::{
+    BoundedProcessTimeout, ProcessOptions, ProcessTermination, run_async_command,
+};
 use crate::harness_config::load_validated_forgra_config;
 use crate::launch_manifest::{resume_tui_launch_manifest, write_tui_launch_manifest};
+use crate::log_redaction::{redact_command_args, redact_secrets};
+use crate::project_environment::ProjectCommandEnvironment;
 use crate::task_options::restore_task_options;
 use crate::tui::tui_workspace_lock_is_held;
-use crate::workflows::types::{RunChecksResult, Step, StepKind, ToolSpec, WorkflowGraph};
+use crate::workflows::types::{
+    CheckCommandResult, RunChecksResult, Step, StepKind, ToolSpec, WorkflowGraph,
+};
 
 const HISTORY_KIND: &str = "task_checks_migration";
+pub(crate) const DEFAULT_CHECK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Debug, Clone)]
+pub(crate) enum CheckCommandProgress {
+    Started {
+        index: usize,
+        command: Vec<String>,
+    },
+    Finished {
+        index: usize,
+        result: CheckCommandResult,
+    },
+    Errored {
+        index: usize,
+        command: Vec<String>,
+        error: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckFailurePolicy {
+    PropagateError,
+    RecordFailedCommand,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CheckRunOptions<'a> {
+    pub label_prefix: &'a str,
+    pub timeout: Duration,
+    pub fail_fast: bool,
+    pub git_non_interactive: bool,
+    pub failure_policy: CheckFailurePolicy,
+}
+
+impl CheckRunOptions<'static> {
+    pub(crate) fn workflow(timeout: Duration) -> Self {
+        Self {
+            label_prefix: "workflow",
+            timeout,
+            fail_fast: false,
+            git_non_interactive: false,
+            failure_policy: CheckFailurePolicy::PropagateError,
+        }
+    }
+
+    pub(crate) fn queue(timeout: Duration) -> Self {
+        Self {
+            label_prefix: "queue",
+            timeout,
+            fail_fast: true,
+            git_non_interactive: true,
+            failure_policy: CheckFailurePolicy::RecordFailedCommand,
+        }
+    }
+}
+
+pub(crate) fn project_tokio_command(
+    cwd: &Utf8Path,
+    command: &[String],
+    environment: &ProjectCommandEnvironment,
+) -> tokio::process::Command {
+    let mut builder = tokio::process::Command::new(&command[0]);
+    builder.args(&command[1..]).current_dir(cwd);
+    environment.apply_to_tokio_command(&mut builder);
+    builder
+}
+
+pub(crate) async fn run_check_commands<F>(
+    cwd: &Utf8Path,
+    commands: &[Vec<String>],
+    cancellation_token: &CancellationToken,
+    project_environment: &ProjectCommandEnvironment,
+    options: CheckRunOptions<'_>,
+    mut on_progress: F,
+) -> Result<RunChecksResult>
+where
+    F: FnMut(CheckCommandProgress) -> Result<()>,
+{
+    let prefix = options.label_prefix;
+    if commands.is_empty() {
+        return Ok(RunChecksResult {
+            passed: true,
+            summary: format!("no {prefix} checks configured"),
+            commands: Vec::new(),
+        });
+    }
+
+    let deadline = Instant::now() + options.timeout;
+    let process_options = ProcessOptions {
+        deadline,
+        timeout: options.timeout,
+        termination: ProcessTermination::ProcessTree,
+    };
+    let mut results = Vec::new();
+    for (index, command) in commands.iter().enumerate() {
+        if command.is_empty() {
+            bail!("{prefix} check command cannot be empty");
+        }
+        if command.iter().any(|part| part.trim().is_empty()) {
+            bail!("{prefix} check command arguments cannot be empty");
+        }
+        if cancellation_token.is_cancelled() {
+            bail!("aborted by user");
+        }
+        let redacted_command = redact_command_args(command);
+        let command_display = redacted_command.join(" ");
+        on_progress(CheckCommandProgress::Started {
+            index,
+            command: redacted_command.clone(),
+        })?;
+        if Instant::now() >= deadline {
+            let timeout_message = format!(
+                "{prefix} checks timed out after {} seconds",
+                options.timeout.as_secs()
+            );
+            on_progress(CheckCommandProgress::Errored {
+                index,
+                command: redacted_command.clone(),
+                error: timeout_message.clone(),
+            })?;
+            match options.failure_policy {
+                CheckFailurePolicy::PropagateError => bail!("{timeout_message}"),
+                CheckFailurePolicy::RecordFailedCommand => {
+                    results.push(CheckCommandResult {
+                        command: redacted_command,
+                        status_code: None,
+                        success: false,
+                        stdout: String::new(),
+                        stderr: timeout_message,
+                    });
+                    break;
+                }
+            }
+        }
+        let mut command_builder = project_tokio_command(cwd, command, project_environment);
+        if options.git_non_interactive {
+            command_builder.env("GIT_TERMINAL_PROMPT", "0");
+        }
+        let label = format!("{prefix} check '{command_display}'");
+        let output = match run_async_command(
+            command_builder,
+            label,
+            process_options,
+            Some(cancellation_token),
+        )
+        .await
+        {
+            Ok(output) => output,
+            Err(error) if error.downcast_ref::<BoundedProcessTimeout>().is_some() => {
+                let timeout = error
+                    .downcast_ref::<BoundedProcessTimeout>()
+                    .expect("timeout checked above");
+                let timeout_message = format!(
+                    "{prefix} checks timed out after {} seconds",
+                    timeout.timeout.as_secs()
+                );
+                on_progress(CheckCommandProgress::Errored {
+                    index,
+                    command: redacted_command.clone(),
+                    error: timeout_message.clone(),
+                })?;
+                match options.failure_policy {
+                    CheckFailurePolicy::PropagateError => return Err(anyhow!("{timeout_message}")),
+                    CheckFailurePolicy::RecordFailedCommand => {
+                        let mut stderr = redact_secrets(&String::from_utf8_lossy(&timeout.stderr));
+                        if !stderr.trim().is_empty() {
+                            stderr.push('\n');
+                        }
+                        stderr.push_str(&timeout_message);
+                        results.push(CheckCommandResult {
+                            command: redacted_command,
+                            status_code: None,
+                            success: false,
+                            stdout: redact_secrets(&String::from_utf8_lossy(&timeout.stdout)),
+                            stderr,
+                        });
+                        break;
+                    }
+                }
+            }
+            Err(error) => match options.failure_policy {
+                CheckFailurePolicy::PropagateError => {
+                    let message = format!("{error:#}");
+                    on_progress(CheckCommandProgress::Errored {
+                        index,
+                        command: redacted_command,
+                        error: message,
+                    })?;
+                    return Err(error);
+                }
+                CheckFailurePolicy::RecordFailedCommand => {
+                    let message = redact_secrets(&format!(
+                        "failed to launch {prefix} check '{command_display}': {error:#}"
+                    ));
+                    on_progress(CheckCommandProgress::Errored {
+                        index,
+                        command: redacted_command.clone(),
+                        error: message.clone(),
+                    })?;
+                    results.push(CheckCommandResult {
+                        command: redacted_command,
+                        status_code: None,
+                        success: false,
+                        stdout: String::new(),
+                        stderr: message,
+                    });
+                    break;
+                }
+            },
+        };
+        let success = output.status.success();
+        let result = CheckCommandResult {
+            command: redacted_command,
+            status_code: output.status.code(),
+            success,
+            stdout: redact_secrets(&String::from_utf8_lossy(&output.stdout)),
+            stderr: redact_secrets(&String::from_utf8_lossy(&output.stderr)),
+        };
+        on_progress(CheckCommandProgress::Finished {
+            index,
+            result: result.clone(),
+        })?;
+        results.push(result);
+        if options.fail_fast && !success {
+            break;
+        }
+    }
+    let passed = results.iter().all(|result| result.success);
+    let summary = if passed {
+        format!("{} {prefix} check(s) passed", results.len())
+    } else {
+        let failed = results.iter().filter(|result| !result.success).count();
+        format!("{failed} of {} {prefix} check(s) failed", results.len())
+    };
+    Ok(RunChecksResult {
+        passed,
+        summary,
+        commands: results,
+    })
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TaskCheckReworkRequest<'a> {
@@ -31,9 +281,6 @@ pub(crate) enum TaskCheckReworkRequest<'a> {
         check_step: &'a str,
         feedback: &'a str,
     },
-    CheckpointClassification {
-        check_step: &'a str,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +292,6 @@ pub(crate) struct PreparedCheckRework {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaskCheckReworkOutcome {
     Applied(PreparedCheckRework),
-    Applicable(PreparedCheckRework),
     NotApplicable,
     AutomaticBudgetExhausted(PreparedCheckRework),
 }
@@ -108,12 +354,6 @@ pub(crate) fn prepare_task_check_rework(
                 None,
             )?;
             Ok(TaskCheckReworkOutcome::Applied(prepared))
-        }
-        TaskCheckReworkRequest::CheckpointClassification { check_step } => {
-            Ok(match classify_failed_check(store, graph, check_step)? {
-                Some(prepared) => TaskCheckReworkOutcome::Applicable(prepared),
-                None => TaskCheckReworkOutcome::NotApplicable,
-            })
         }
     }
 }
@@ -234,7 +474,7 @@ pub(crate) fn recover_pending_delivery_rework(
     Ok(())
 }
 
-fn classify_failed_check(
+pub(crate) fn classify_failed_check(
     store: &ArtifactStore,
     graph: &WorkflowGraph,
     check_step: &str,
@@ -1013,6 +1253,147 @@ mod tests {
         assert_eq!(
             parent_store.read_metadata().unwrap().status,
             TaskStatus::Queued
+        );
+    }
+
+    #[tokio::test]
+    async fn run_check_commands_respects_fail_fast_and_failure_policy() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let environment = ProjectCommandEnvironment::default();
+        let cancel = CancellationToken::new();
+        let fail_cmd = if cfg!(windows) {
+            vec![
+                "cmd.exe".to_owned(),
+                "/C".to_owned(),
+                "exit /b 1".to_owned(),
+            ]
+        } else {
+            vec!["sh".to_owned(), "-c".to_owned(), "exit 1".to_owned()]
+        };
+        let pass_cmd = if cfg!(windows) {
+            vec![
+                "cmd.exe".to_owned(),
+                "/C".to_owned(),
+                "exit /b 0".to_owned(),
+            ]
+        } else {
+            vec!["sh".to_owned(), "-c".to_owned(), "exit 0".to_owned()]
+        };
+        let commands = vec![fail_cmd, pass_cmd];
+
+        let workflow = run_check_commands(
+            &root,
+            &commands,
+            &cancel,
+            &environment,
+            CheckRunOptions::workflow(Duration::from_secs(10)),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        assert!(!workflow.passed);
+        assert_eq!(workflow.commands.len(), 2);
+        assert_eq!(workflow.summary, "1 of 2 workflow check(s) failed");
+
+        let queue = run_check_commands(
+            &root,
+            &commands,
+            &cancel,
+            &environment,
+            CheckRunOptions::queue(Duration::from_secs(10)),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        assert!(!queue.passed);
+        assert_eq!(queue.commands.len(), 1);
+        assert_eq!(queue.summary, "1 of 1 queue check(s) failed");
+
+        let missing = vec![vec!["forgra-definitely-missing-binary".to_owned()]];
+        assert!(
+            run_check_commands(
+                &root,
+                &missing,
+                &cancel,
+                &environment,
+                CheckRunOptions::workflow(Duration::from_secs(10)),
+                |_| Ok(()),
+            )
+            .await
+            .is_err()
+        );
+        let recorded = run_check_commands(
+            &root,
+            &missing,
+            &cancel,
+            &environment,
+            CheckRunOptions::queue(Duration::from_secs(10)),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        assert!(!recorded.passed);
+        assert_eq!(recorded.commands.len(), 1);
+        assert!(recorded.commands[0].stderr.contains("failed to launch"));
+    }
+
+    #[test]
+    fn classify_failed_check_distinguishes_failed_from_passed_without_mutation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let implement = Step::tool::<CollectPatchResult>(
+            "implement",
+            ToolSpec::CollectPatch,
+            Vec::new(),
+            StepMode::Mutating,
+        )
+        .unwrap();
+        let checks = Step::tool::<RunChecksResult>(
+            "checks",
+            ToolSpec::RunChecks { commands: vec![] },
+            vec!["implement".to_owned()],
+            StepMode::ReadOnly,
+        )
+        .unwrap();
+        let graph = WorkflowGraph::new(vec![implement, checks]).unwrap();
+        let mut metadata = TaskMetadata::new("workflow", root.clone(), None, TaskKind::Workflow, 1);
+        metadata.graph = Some(graph.clone());
+        let store = ArtifactStore::create(&root, &metadata).unwrap();
+
+        store
+            .write_artifact(
+                "checks",
+                &serde_json::json!({
+                    "passed": true,
+                    "summary": "1 workflow check(s) passed",
+                    "commands": []
+                }),
+                &serde_json::json!({"type": "object"}),
+            )
+            .unwrap();
+        assert_eq!(
+            classify_failed_check(&store, &graph, "checks").unwrap(),
+            None
+        );
+
+        store
+            .write_artifact(
+                "checks",
+                &serde_json::json!({
+                    "passed": false,
+                    "summary": "1 of 1 workflow check(s) failed",
+                    "commands": []
+                }),
+                &serde_json::json!({"type": "object"}),
+            )
+            .unwrap();
+        assert_eq!(
+            classify_failed_check(&store, &graph, "checks").unwrap(),
+            Some(PreparedCheckRework {
+                check_step: "checks".to_owned(),
+                implement_step: "implement".to_owned(),
+            })
         );
     }
 }

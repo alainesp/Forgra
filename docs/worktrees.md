@@ -89,9 +89,9 @@ Queue checks come from `.forgra/config.json`:
 }
 ```
 
-Workflow, queue, and onboarding checks share one slot per Git repository, including its linked worktrees. For each non-empty batch, Forgra holds an OS lock on `.forgra/checks.lock` inside Git's common directory (usually `.git`). Nested Cargo helpers join the current batch using its ID and hold the slot until their commands finish. Onboarding outside a Git repository runs without a slot. Workflow Checks show “Waiting for check slot” on the dashboard and task tab, followed by the current command and its elapsed time. Each step execution in `task.json` retains its check batches with slot wait, execution time after acquisition, and individual command durations in milliseconds. Waiting workflows can be interrupted. Planning, implementation, and review can continue while a suite runs.
+Workflow, queue, and onboarding checks run directly without cross-process slot locking. Workflow Checks stream each command's start and result into the step's semantic transcript, and waiting or running checks can be interrupted.
 
-The batch timeout covers command execution after the slot is acquired. The queue default is `1800` seconds and must be positive. A timeout is a failed check. Task delivery follows the normal check rework path. Direct queued git work blocks with its retained output.
+The batch timeout covers command execution. The queue default is `1800` seconds and must be positive. A timeout is a failed check. Task delivery follows the normal check rework path. Direct queued git work blocks with its retained output.
 
 The queue snapshots `final.patch` before rehearsal. When delivery checks send a task back to Implement, the Checks execution saves that same snapshot as `delivery-rework.patch`. If another task attempt is active or has superseded the checked attempt, the queue blocks the stale rework request.
 

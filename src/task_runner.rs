@@ -232,6 +232,7 @@ Read-only. Never ask follow-up questions. Separate facts from assumptions. Never
 Return TriageClassificationResult V2."#;
 
 pub(crate) mod blocked_worktree;
+mod rust_format;
 mod types;
 pub(crate) use self::types::SubtaskGroupExecutionMode;
 pub use self::types::{PreparedSubtaskGroup, SubtaskSpec, TaskControl, TaskEvent, TaskOutcome};
@@ -3421,7 +3422,34 @@ impl TaskRunner {
                 task_worktree: Some(run_worktree),
                 input: validation_input.as_ref(),
             };
-            match validate_response(step, &response, &validation_context).and_then(|mut output| {
+            let validated = validate_response(step, &response, &validation_context);
+            if validated.is_ok()
+                && step.mode == StepMode::Mutating
+                && step.format_edited_rust_files
+                && let Some((checks, commands)) = scheduled_checks(graph, metadata)
+            {
+                rust_format::format_edited_files(
+                    run_worktree,
+                    process_cwd,
+                    commands,
+                    step_timeout_or_default(checks),
+                    &options.project_environment,
+                    &control.cancellation_token,
+                    |note| {
+                        store.append_attempt_transcript_event(
+                            &step.id,
+                            attempt,
+                            &TranscriptEvent::tool_output(
+                                Some("forgra/rust-format".into()),
+                                Some("cargo fmt".into()),
+                                note,
+                            ),
+                        )
+                    },
+                )
+                .await?;
+            }
+            match validated.and_then(|mut output| {
                 if step.mode == StepMode::Mutating {
                     let value = output.as_json()?.clone();
                     let mut value = value;
@@ -7202,6 +7230,24 @@ fn should_run_step(metadata: &TaskMetadata, step_id: &str, retry_step: Option<&s
     }
 }
 
+fn scheduled_checks<'a>(
+    graph: &'a WorkflowGraph,
+    metadata: &'a TaskMetadata,
+) -> Option<(&'a Step, &'a [Vec<String>])> {
+    let checks = graph.step("checks")?;
+    let ToolSpec::RunChecks { commands } = checks.tool_spec()? else {
+        return None;
+    };
+    should_run_step(metadata, &checks.id, None).then(|| {
+        let commands = metadata
+            .runtime_options
+            .as_ref()
+            .and_then(|options| options.run_check_commands_for_step(&checks.id))
+            .unwrap_or(commands);
+        (checks, commands)
+    })
+}
+
 fn is_terminal_step_status(status: StepStatus) -> bool {
     matches!(status, StepStatus::Completed | StepStatus::Skipped)
 }
@@ -8819,11 +8865,7 @@ async fn run_static_check_command(
     project_environment: &ProjectCommandEnvironment,
     slot: Option<&crate::check_slot::SlotFile>,
 ) -> Result<Output> {
-    let mut command_builder = tokio::process::Command::new(&command[0]);
-    command_builder
-        .args(&command[1..])
-        .current_dir(cwd.as_std_path());
-    project_environment.apply_to_tokio_command(&mut command_builder);
+    let mut command_builder = project_command(cwd, command, project_environment);
     if let Some(slot) = slot {
         command_builder.env(crate::check_slot::HELD_SLOT_ENV, slot.owner.to_string());
     }
@@ -8844,6 +8886,17 @@ async fn run_static_check_command(
         )),
         Err(error) => Err(error),
     }
+}
+
+fn project_command(
+    cwd: &Utf8Path,
+    command: &[String],
+    environment: &ProjectCommandEnvironment,
+) -> tokio::process::Command {
+    let mut builder = tokio::process::Command::new(&command[0]);
+    builder.args(&command[1..]).current_dir(cwd);
+    environment.apply_to_tokio_command(&mut builder);
+    builder
 }
 
 fn gate_artifact_passed(source: Option<&Step>, value: Value) -> Result<bool> {
@@ -10356,15 +10409,8 @@ fn catalog_step_prompt(
     values.insert("required_artifacts", required_artifacts.clone());
     if id == "workflow.plan_implement_review.implement"
         && include_scheduled_checks
-        && let Some(ToolSpec::RunChecks { commands }) =
-            graph.step("checks").and_then(Step::tool_spec)
-        && should_run_step(&metadata, "checks", None)
+        && let Some((_, commands)) = scheduled_checks(graph, &metadata)
     {
-        let commands = metadata
-            .runtime_options
-            .as_ref()
-            .and_then(|options| options.run_check_commands_for_step("checks"))
-            .unwrap_or(commands);
         values.insert(
             "check_commands",
             commands
@@ -11499,6 +11545,8 @@ fn next_diff_name_status_field(fields: &[&[u8]], index: &mut usize, label: &str)
 
 #[cfg(test)]
 mod tests {
+    mod rust_format;
+
     use std::collections::{BTreeMap, VecDeque};
     use std::fs;
     use std::io::Write as _;

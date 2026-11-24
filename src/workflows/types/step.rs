@@ -175,6 +175,8 @@ pub struct Step {
     pub allow_no_changes: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_read_only_mutations: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub format_edited_rust_files: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_changed_paths: Vec<String>,
     #[serde(
@@ -344,6 +346,11 @@ impl Step {
         self
     }
 
+    pub fn with_format_edited_rust_files(mut self) -> Self {
+        self.format_edited_rust_files = true;
+        self
+    }
+
     pub fn with_allowed_changed_paths(
         mut self,
         patterns: impl IntoIterator<Item = String>,
@@ -428,6 +435,7 @@ impl Step {
             bypass_policy: StepBypassPolicy::Cascade,
             allow_no_changes: false,
             allow_read_only_mutations: false,
+            format_edited_rust_files: false,
             allowed_changed_paths: Vec::new(),
             checkpoint_enabled: true,
         }

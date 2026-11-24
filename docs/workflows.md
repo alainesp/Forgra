@@ -38,6 +38,12 @@ For newly prepared `plan_implement_review` tasks, disabling Plan starts the work
 
 Disabling Implement skips it and all its descendants, including when Plan is also disabled. Steps in older saved graphs use the original cascading bypass policy. Prepared and completed tasks retain the behavior of their stored graph.
 
+New `plan_implement_review` graphs save `format_edited_rust_files` on Implement. After a valid Implement response, including during rework, the runner looks for `cargo fmt --check` or `cargo fmt -- --check` in the enabled Checks step. It honors `--all`, `-p` or `--package`, and worktree-contained `--manifest-path` selectors. Saved graphs without the setting default to `false`.
+
+When the Git diff includes added or edited regular Rust files, the runner creates a private source copy beside the task worktree. This preserves ancestor rustfmt configuration. The copy includes Git-ignored Rust modules and preserves links to sources inside the worktree. From the mirrored task directory, Cargo uses the project environment and emits formatted source to stdout. Forgra applies the result only to edited files in Cargo’s selected scope, then records the patch and line statistics.
+
+The Implement transcript records how many files changed or why formatting was skipped. A formatter error, timeout, or source outside the isolated copy leaves the original edits available to Checks. Cancellation stops the task. Scheduled Checks still run the saved commands and can report existing formatting issues in untouched files.
+
 Newly prepared Ask tasks use the built-in `workflow.ask.ask` template unless a project override in `.forgra/prompts.json` takes precedence. The template places the user's text verbatim under `## User Prompt`, followed by `## Constraints` (read only, no repository edits) and `## Output Contract` (a non-empty Markdown answer). Resumed and retried tasks use the template frozen at preparation.
 
 Hidden workflows are registered support mechanisms, not public launch choices:

@@ -74,6 +74,25 @@ impl GitRepo {
         Ok(parse_git_name_status_z_paths(&output).into_iter().collect())
     }
 
+    pub(crate) fn added_or_modified_files(worktree: &Utf8Path) -> Result<Vec<String>> {
+        let untracked = untracked_paths(worktree)?;
+        enforce_untracked_path_capture_budget(&untracked)?;
+        let mut paths = run_git_nul_path_list(
+            worktree,
+            [
+                "diff",
+                "--no-renames",
+                "--diff-filter=AMT",
+                "--name-only",
+                "-z",
+                "HEAD",
+                "--",
+            ],
+        )?;
+        paths.extend(untracked);
+        Ok(paths)
+    }
+
     pub(crate) fn reset_worktree_to(worktree: &Utf8Path, commit: &str) -> Result<()> {
         run_git_status_at(worktree, ["reset", "--hard", commit])?;
         run_git_status_at(worktree, ["clean", "-ffd"])?;

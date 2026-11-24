@@ -71,6 +71,7 @@ fn implement_step() -> Step {
     ))
     .with_description("Apply the approved plan in an isolated worktree")
     .with_harness_role(HarnessRole::WorkflowImplement)
+    .with_format_edited_rust_files()
     .with_automation(StepAutomationMode::Manual)
 }
 
@@ -199,6 +200,7 @@ mod tests {
         assert_eq!(step.kind, StepKind::Harness);
         assert_eq!(step.harness, HarnessKind::Codex);
         assert_eq!(step.harness_role, Some(HarnessRole::WorkflowImplement));
+        assert!(step.format_edited_rust_files);
         assert_eq!(step.required_artifacts, ["plan"].map(str::to_owned));
         assert_eq!(step.artifact_format, StepArtifactFormat::Json);
         assert_eq!(step.mode, StepMode::Mutating);

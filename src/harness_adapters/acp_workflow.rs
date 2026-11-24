@@ -219,6 +219,12 @@ struct WorkflowHost<'a> {
     prior: Option<Pause>,
 }
 
+// Bind the response to the entire elicitation, including provider tool context.
+// The JSON-RPC request ID is outside params and can change on resume.
+fn form_identity(dialog: &AcpDialog) -> String {
+    format!("{:x}", Sha256::digest(dialog.params.to_string()))
+}
+
 fn fingerprint(dialog: &AcpDialog, request: &HarnessRequest) -> Option<String> {
     let action = &dialog.params["toolCall"];
     let raw = &action["rawInput"];
@@ -380,20 +386,13 @@ impl Host for WorkflowHost<'_> {
         }
         Ok(())
     }
-    fn question(&mut self, dialog: &AcpDialog) -> Result<PendingAnswer> {
+    fn immediate_answer(&mut self, dialog: &AcpDialog) -> Result<Option<Value>> {
         let session = self
             .session
             .as_ref()
             .context("ACP session has not opened")?;
         let recovery = self.request.execution.workspace.acp_recovery.as_ref();
         let permission = dialog.question.kind == HarnessQuestionKind::AcpPermission;
-        let fingerprint = permission
-            .then(|| fingerprint(dialog, self.request))
-            .flatten();
-        // Bind the response to the entire elicitation, including provider tool context.
-        // The JSON-RPC request ID is outside params and can change on resume.
-        let form_identity =
-            (!permission).then(|| format!("{:x}", Sha256::digest(dialog.params.to_string())));
         if let Some(recovery) = recovery
             && let Some(prior) = self.prior.as_mut()
             && !prior.consumed
@@ -403,15 +402,17 @@ impl Host for WorkflowHost<'_> {
             && question == &prior.question
         {
             let replay = if permission
-                && fingerprint.is_some()
-                && fingerprint == prior.fingerprint
+                && prior.fingerprint.is_some()
+                && fingerprint(dialog, self.request) == prior.fingerprint
                 && let Some(selection) = permission_selection(&dialog.params["options"], answer)
             {
                 Some(dialog.reply_permission(selection)?)
             } else if !permission
                 && !prior.live_form_field
-                && prior.form_identity.is_some()
-                && prior.form_identity == form_identity
+                && prior
+                    .form_identity
+                    .as_ref()
+                    .is_some_and(|id| id == &form_identity(dialog))
                 && prior.form.as_ref() == Some(&dialog.params["requestedSchema"])
                 && matches!(
                     answer["action"].as_str(),
@@ -425,17 +426,29 @@ impl Host for WorkflowHost<'_> {
             if let Some(value) = replay {
                 prior.consumed = true;
                 write_json(&recovery.path, &prior)?;
-                return Ok(Box::pin(async move { Ok(DialogAnswer::Reply(value)) }));
+                return Ok(Some(value));
             }
         }
+        Ok(dialog.automatic.clone())
+    }
+
+    fn question(&mut self, dialog: &AcpDialog) -> Result<PendingAnswer> {
+        let session = self
+            .session
+            .as_ref()
+            .context("ACP session has not opened")?;
+        let recovery = self.request.execution.workspace.acp_recovery.as_ref();
+        let permission = dialog.question.kind == HarnessQuestionKind::AcpPermission;
         let mut pause = Pause {
             session: session.session_id.clone(),
             step: self.request.step_id.clone(),
             workspace: session.cwd.clone(),
             question: String::new(),
-            fingerprint,
+            fingerprint: permission
+                .then(|| fingerprint(dialog, self.request))
+                .flatten(),
             form: (!permission).then(|| dialog.params["requestedSchema"].clone()),
-            form_identity,
+            form_identity: (!permission).then(|| form_identity(dialog)),
             permission_options: permission.then(|| dialog.params["options"].clone()),
             live_form_field: false,
             consumed: false,
@@ -797,6 +810,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn acp_full_access_replays_a_saved_read_denial_before_granting_new_requests() {
+        let (_repo, cwd) = crate::test_support::temp_git_repo();
+        let (_state, state_dir) = crate::test_support::temp_utf8_dir();
+        let pause_path = state_dir.join("step-acp.json");
+        let mut request = extraction_request(cwd.clone());
+        request.options.approval_policy = Some(ApprovalPolicy::FullAccess);
+        request.execution.workspace.workspace_writable_root = Some(cwd.clone());
+        request.execution.workspace.acp_recovery = Some(AcpRecovery {
+            path: pause_path.clone(),
+            answer: None,
+            fresh: false,
+        });
+        let session = Session {
+            session_id: "s".into(),
+            cwd: cwd.clone(),
+            config: Value::Null,
+            commands: Value::Null,
+            images: None,
+        };
+        let read = |path| {
+            AcpDialog::new(
+                &json!({"id":1,"method":"session/request_permission","params":{
+                    "sessionId":"s","toolCall":{"kind":"read","rawInput":{"path":path}},
+                    "options":[{"name":"Allow","optionId":"once","kind":"allow_once"},
+                               {"name":"Deny","optionId":"deny","kind":"reject_once"}]
+                }}),
+                &request.options,
+                true,
+                &cwd,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let original = read("README.md");
+        let other = read("Cargo.toml");
+
+        // Earlier versions sent this Full Access read to the workflow question handler.
+        let paused = WorkflowHost {
+            request: &request,
+            session: Some(session.clone()),
+            prior: None,
+        }
+        .question(&original)
+        .unwrap()
+        .await
+        .unwrap();
+        let DialogAnswer::Pause(question) = paused else {
+            panic!("expected a replayable permission request");
+        };
+        let prior: Pause = read_json(&pause_path).unwrap();
+        let answer = prior.validate_answer(json!({"optionId":"deny"})).unwrap();
+        request
+            .execution
+            .workspace
+            .acp_recovery
+            .as_mut()
+            .unwrap()
+            .answer = Some((question.question, answer));
+        let mut resumed = WorkflowHost {
+            request: &request,
+            session: Some(session),
+            prior: Some(prior),
+        };
+        let selected = |id| Some(json!({"outcome":{"outcome":"selected","optionId":id}}));
+        assert_eq!(resumed.immediate_answer(&other).unwrap(), selected("once"));
+        assert!(!read_json::<Pause>(&pause_path).unwrap().consumed);
+        assert_eq!(
+            resumed.immediate_answer(&original).unwrap(),
+            selected("deny")
+        );
+        assert!(read_json::<Pause>(&pause_path).unwrap().consumed);
+        assert_eq!(
+            resumed.immediate_answer(&original).unwrap(),
+            selected("once")
+        );
+    }
+
+    #[tokio::test]
     async fn acp_unattended_form_replays_saved_answer_once() {
         let (_temp, cwd) = crate::test_support::temp_utf8_dir();
         let pause_path = cwd.join("step-acp.json");
@@ -856,17 +947,12 @@ mod tests {
         .unwrap();
         let mut changed = dialog.clone();
         changed.params["message"] = json!("Different question");
-        let saved = host.prior.clone();
-        assert!(matches!(
-            host.question(&changed).unwrap().await.unwrap(),
-            DialogAnswer::Pause(_)
-        ));
-        host.prior = saved;
-        let first = host.question(&dialog).unwrap().await.unwrap();
-        assert!(matches!(
-            first,
-            DialogAnswer::Reply(v) if v == json!({"action":"accept","content":{"name":"forgra"}})
-        ));
+        assert_eq!(host.immediate_answer(&changed).unwrap(), None);
+        assert_eq!(
+            host.immediate_answer(&dialog).unwrap(),
+            Some(json!({"action":"accept","content":{"name":"forgra"}}))
+        );
+        assert_eq!(host.immediate_answer(&dialog).unwrap(), None);
         let second = host.question(&dialog).unwrap().await.unwrap();
         assert!(matches!(second, DialogAnswer::Pause(_)));
     }

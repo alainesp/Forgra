@@ -680,7 +680,7 @@ mod tests {
             cwd,
             output_schema: json!({}),
             output_format,
-            timeout: Duration::from_secs(5),
+            timeout: SHIM_COMPLETION_TIMEOUT,
             mode: StepMode::ReadOnly,
             permission,
             options,
@@ -1334,7 +1334,7 @@ mod tests {
             },
             StepMode::Mutating,
             PermissionPosture::WorkspaceWrite,
-            Duration::from_secs(5),
+            SHIM_COMPLETION_TIMEOUT,
         )
         .await
         .unwrap();
@@ -1354,7 +1354,7 @@ mod tests {
             },
             StepMode::ReadOnly,
             PermissionPosture::ReadOnly,
-            Duration::from_secs(5),
+            SHIM_COMPLETION_TIMEOUT,
         )
         .await
         .unwrap();
@@ -2405,59 +2405,8 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn codex_app_server_timeout_pauses_while_waiting_for_live_answer() {
-        let shim = HarnessCliShim::new(ShimMode::RequestUserInput);
-        let cwd = workdir(&shim);
-        let codex = CodexAdapter;
-        let (event_sender, mut events) = mpsc::unbounded_channel();
-        let (answer_sender, answer_receiver) = std::sync::mpsc::channel();
-        let answer_task = tokio::spawn(async move {
-            loop {
-                let event = tokio::time::timeout(SHIM_COMPLETION_TIMEOUT, events.recv())
-                    .await
-                    .expect("timed out waiting for a user question")
-                    .expect("event channel closed before the user question");
-                if matches!(event, HarnessStreamEvent::UserQuestion { .. }) {
-                    break;
-                }
-            }
-            // Advance only the time spent waiting for the answer. Shim startup uses real time.
-            tokio::time::pause();
-            tokio::time::advance(SHIM_COMPLETION_TIMEOUT + Duration::from_secs(1)).await;
-            tokio::time::resume();
-            answer_sender
-                .send(HarnessLiveAnswer {
-                    selected_index: 1,
-                    answer: json!({"answer": "Second"}),
-                    notes: None,
-                })
-                .unwrap();
-        });
-
-        let response = codex
-            .execute(HarnessRequest {
-                harness: HarnessKind::Codex,
-                harness_role: Some(HarnessRole::WorkflowReview),
-                step_id: "review".into(),
-                skill: None,
-                skill_source: None,
-                prompt: TEST_PROMPT.into(),
-                image_attachments: Vec::new(),
-                cwd: cwd.clone(),
-                output_schema: json!({}),
-                output_format: StepArtifactFormat::Json,
-                timeout: SHIM_COMPLETION_TIMEOUT,
-                mode: StepMode::ReadOnly,
-                permission: PermissionPosture::ReadOnly,
-                options: HarnessOptions::default(),
-                execution: execution_with_event_sender_and_live_answer_receiver(
-                    event_sender,
-                    answer_receiver,
-                ),
-            })
-            .await
-            .unwrap();
-        answer_task.await.unwrap();
-
+        let response =
+            codex_turn_with_delayed_answer(HarnessExecutionIdleRecovery::default()).await;
         assert_eq!(
             response.output,
             Some(HarnessOutput::Json(json!({"harness": "codex", "ok": true})))
@@ -2967,7 +2916,8 @@ mod tests {
                 cwd: cwd.clone(),
                 output_schema: json!({}),
                 output_format: StepArtifactFormat::Json,
-                timeout: SHIM_COMPLETION_TIMEOUT,
+                // A successful recovery starts two processes under the same turn deadline.
+                timeout: SHIM_COMPLETION_TIMEOUT * 2,
                 mode: StepMode::ReadOnly,
                 permission: PermissionPosture::ReadOnly,
                 options: HarnessOptions::default(),
@@ -2998,47 +2948,52 @@ mod tests {
         assert_eq!(idle_notes.snapshot().len(), 1);
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn codex_app_server_live_question_pauses_idle_recovery() {
+    async fn codex_turn_with_delayed_answer(
+        idle_recovery: HarnessExecutionIdleRecovery,
+    ) -> HarnessResponse {
         let shim = HarnessCliShim::new(ShimMode::RequestUserInput);
-        let cwd = workdir(&shim);
-        let codex = CodexAdapter;
-        let (answer_sender, answer_receiver) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(350));
-            answer_sender
+        let (events, mut receiver) = mpsc::unbounded_channel();
+        let (answers, answers_rx) = std::sync::mpsc::channel();
+        let mut request =
+            codex_question_request(&shim, HarnessRole::WorkflowReview, events, answers_rx);
+        request.timeout = SHIM_COMPLETION_TIMEOUT;
+        request.execution.idle_recovery = idle_recovery;
+
+        let answer_question = async move {
+            loop {
+                let event = tokio::time::timeout(SHIM_COMPLETION_TIMEOUT, receiver.recv())
+                    .await
+                    .expect("timed out waiting for a user question")
+                    .expect("event channel closed before the user question");
+                if matches!(event, HarnessStreamEvent::UserQuestion { .. }) {
+                    break;
+                }
+            }
+            // Advance only the time spent waiting for the answer. Shim startup uses real time.
+            tokio::time::pause();
+            tokio::time::advance(SHIM_COMPLETION_TIMEOUT + Duration::from_secs(1)).await;
+            tokio::time::resume();
+            answers
                 .send(HarnessLiveAnswer {
                     selected_index: 1,
                     answer: json!({"answer": "Second"}),
                     notes: None,
                 })
                 .unwrap();
-        });
-        let mut execution = short_idle_execution();
-        let idle_notes = execution.idle_recovery_notes_handle();
-        execution.control.live_answer_receiver = Some(Arc::new(Mutex::new(answer_receiver)));
+        };
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(CodexAdapter.execute(request), answer_question)
+        })
+        .await
+        .expect("the turn should complete after its answer");
+        response.unwrap()
+    }
 
-        let response = codex
-            .execute(HarnessRequest {
-                harness: HarnessKind::Codex,
-                harness_role: Some(HarnessRole::WorkflowReview),
-                step_id: "review".into(),
-                skill: None,
-                skill_source: None,
-                prompt: TEST_PROMPT.into(),
-                image_attachments: Vec::new(),
-                cwd: cwd.clone(),
-                output_schema: json!({}),
-                output_format: StepArtifactFormat::Json,
-                timeout: Duration::from_secs(2),
-                mode: StepMode::ReadOnly,
-                permission: PermissionPosture::ReadOnly,
-                options: HarnessOptions::default(),
-                execution,
-            })
-            .await
-            .unwrap();
-
+    #[tokio::test(flavor = "current_thread")]
+    async fn codex_app_server_live_question_pauses_idle_recovery() {
+        let idle_recovery = short_idle_execution().idle_recovery;
+        let idle_notes = idle_recovery.notes_handle();
+        let response = codex_turn_with_delayed_answer(idle_recovery).await;
         assert_eq!(
             response.output,
             Some(HarnessOutput::Json(json!({"harness": "codex", "ok": true})))
@@ -3180,7 +3135,7 @@ mod tests {
                 cwd: cwd.clone(),
                 output_schema: json!({}),
                 output_format: StepArtifactFormat::Json,
-                timeout: Duration::from_secs(5),
+                timeout: SHIM_COMPLETION_TIMEOUT,
                 mode: StepMode::ReadOnly,
                 permission: PermissionPosture::ReadOnly,
                 options: HarnessOptions::default(),
@@ -3342,7 +3297,7 @@ mod tests {
             HarnessOptions::default(),
             StepMode::ReadOnly,
             PermissionPosture::ReadOnly,
-            Duration::from_secs(5),
+            SHIM_COMPLETION_TIMEOUT,
         )
         .await
         .unwrap_err();

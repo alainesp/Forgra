@@ -7,6 +7,7 @@ pub(super) fn run_fake_acp() -> Result<()> {
     let mut pending = Value::Null;
     let mut held = false;
     let mut resumed = false;
+    let mut plan_mode = false;
     let mut partial_edit = false;
     let mut resolving_conflict = false;
     let mut commit_message_permission = false;
@@ -16,7 +17,8 @@ pub(super) fn run_fake_acp() -> Result<()> {
             json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"probe-acp","update":u}})
         )
     };
-    for line in std::io::stdin().lock().lines() {
+    let mut lines = std::io::stdin().lock().lines();
+    while let Some(line) = lines.next() {
         let message: Value = serde_json::from_str(&line?)?;
         let id = &message["id"];
         let result = match message["method"].as_str() {
@@ -41,7 +43,11 @@ pub(super) fn run_fake_acp() -> Result<()> {
                 }
                 settings.clone()
             }
-            Some("session/set_config_option" | "session/set_mode") => settings.clone(),
+            Some("session/set_config_option") => settings.clone(),
+            Some("session/set_mode") => {
+                plan_mode = message["params"]["modeId"] == "plan";
+                settings.clone()
+            }
             Some("session/prompt") => {
                 let prompt = message
                     .pointer("/params/prompt/0/text")
@@ -60,6 +66,23 @@ pub(super) fn run_fake_acp() -> Result<()> {
                 let schema = prompt
                     .rsplit_once("\n\nRespond with JSON matching this schema:\n")
                     .and_then(|(_, schema)| schema_title_from_json_text(schema));
+                if prompt.contains("FORGRA_ACP_PLANNING_QUESTION") && schema.is_none() {
+                    anyhow::ensure!(
+                        plan_mode && prompt.contains("Leave all workspace files unchanged."),
+                        "expected Plan mode and a read-only planning prompt"
+                    );
+                    request_planning_commands(&mut lines)?;
+                    println!(
+                        "{}",
+                        json!({
+                            "jsonrpc":"2.0", "id":"plan-question", "method":"elicitation/create",
+                            "params":{"sessionId":"probe-acp", "message":"Which file should the plan cover?",
+                                "requestedSchema":{"type":"object","properties":{"file":{"type":"string"}},"required":["file"]}}
+                        })
+                    );
+                    pending = id.clone();
+                    continue;
+                }
                 partial_edit = schema.as_deref() == Some("ImplementationResult")
                     && env::var_os("FORGRA_FAKE_ACP_PARTIAL").is_some();
                 resolving_conflict = schema.as_deref() == Some("ConflictResolutionResult");
@@ -164,10 +187,56 @@ pub(super) fn run_fake_acp() -> Result<()> {
                 );
                 continue;
             }
+            None if id == "plan-question" => {
+                anyhow::ensure!(
+                    resumed
+                        && message["result"]
+                            == json!({"action":"accept","content":{"file":"README.md"}}),
+                    "expected the saved planning answer on resume"
+                );
+                update(
+                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Plan for README.md"}}),
+                );
+                println!(
+                    "{}",
+                    json!({"jsonrpc":"2.0","id":pending,"result":{"stopReason":"end_turn"}})
+                );
+                continue;
+            }
             _ => continue,
         };
         println!("{}", json!({"jsonrpc":"2.0","id":id,"result":result}));
         std::io::stdout().flush()?;
+    }
+    Ok(())
+}
+
+fn request_planning_commands(
+    lines: &mut impl Iterator<Item = std::io::Result<String>>,
+) -> Result<()> {
+    for n in 1..=10 {
+        let id = format!("command-{n}");
+        let mut options =
+            vec![json!({"optionId":"remember","kind":"allow_always","name":"Always allow"})];
+        if n < 10 {
+            options.push(json!({"optionId":"once","kind":"allow_once","name":"Allow once"}));
+        }
+        println!(
+            "{}",
+            json!({
+                "jsonrpc":"2.0", "id":id, "method":"session/request_permission",
+                "params":{"sessionId":"probe-acp", "toolCall":{"toolCallId":id,"kind":"execute",
+                    "rawInput":{"CommandLine":format!("cargo check -p crate-{n}")}}, "options":options}
+            })
+        );
+        std::io::stdout().flush()?;
+        let reply: Value = serde_json::from_str(&lines.next().context("missing command reply")??)?;
+        let expected = if n < 10 { "once" } else { "remember" };
+        anyhow::ensure!(
+            reply["id"] == id
+                && reply["result"]["outcome"] == json!({"outcome":"selected","optionId":expected}),
+            "unexpected reply to {id}: {reply}"
+        );
     }
     Ok(())
 }

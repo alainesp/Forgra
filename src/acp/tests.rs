@@ -1,5 +1,5 @@
 use super::*;
-use crate::harness_adapters::HarnessLiveAnswer;
+use crate::harness_adapters::{ApprovalPolicy, HarnessLiveAnswer};
 use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 use tokio::sync::oneshot;
 
@@ -1067,6 +1067,103 @@ async fn form_review_validation_failure_returns_to_edit_instead_of_aborting() {
         result,
         DialogAnswer::Reply(v) if v == json!({"action":"accept","content":{"note":"provided"}})
     ));
+}
+
+#[test]
+fn launch_flags_follow_approval_policy_and_read_only_intent() {
+    for policy in [
+        None,
+        Some(ApprovalPolicy::AskUser),
+        Some(ApprovalPolicy::Auto),
+        Some(ApprovalPolicy::FullAccess),
+    ] {
+        let options = HarnessOptions {
+            approval_policy: policy,
+            ..Default::default()
+        };
+        if policy == Some(ApprovalPolicy::FullAccess) {
+            for read_only in [false, true] {
+                assert_eq!(
+                    command_args(read_only, &options),
+                    ["acp", "--dangerously-skip-permissions"]
+                );
+            }
+        } else {
+            assert_eq!(command_args(true, &options), ["acp", "--sandbox"]);
+            assert_eq!(command_args(false, &options), ["acp"]);
+        }
+    }
+}
+
+#[test]
+fn permission_replies_use_only_the_grants_allowed_by_the_effective_policy() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let tool = json!({"kind":"execute", "rawInput":{"command":"git status --short"}});
+    let build = json!({"kind":"execute", "rawInput":{"CommandLine":"cargo check -p crate-1"}});
+    let edit = json!({"kind":"edit", "rawInput":{"path":"README.md"}});
+    let once = json!({"kind":"allow_once","optionId":"one","name":"Allow once"});
+    let always = json!({"kind":"allow_always","optionId":"remember","name":"Always allow"});
+    let reject = json!({"kind":"reject_once","optionId":"deny","name":"Reject once"});
+    let reject_always = json!({"kind":"reject_always","optionId":"never","name":"Always reject"});
+    let reply = |policy, read_only, tool: &Value, choices: &[Value]| {
+        let options = HarnessOptions {
+            approval_policy: Some(policy),
+            ..Default::default()
+        };
+        let request = json!({
+            "method": "session/request_permission",
+            "params": {"toolCall": tool, "options": choices}
+        });
+        AcpDialog::new(&request, &options, read_only, &root)
+            .unwrap()
+            .unwrap()
+            .automatic
+    };
+    let selected = |id| Some(json!({"outcome":{"outcome":"selected","optionId":id}}));
+    let both = [always.clone(), once];
+    for read_only in [false, true] {
+        assert_eq!(
+            reply(ApprovalPolicy::FullAccess, read_only, &edit, &both),
+            selected("one")
+        );
+        assert_eq!(
+            reply(ApprovalPolicy::AskUser, read_only, &tool, &both),
+            None
+        );
+        assert_eq!(
+            reply(ApprovalPolicy::Auto, read_only, &tool, &both),
+            selected("one")
+        );
+        assert_eq!(reply(ApprovalPolicy::Auto, read_only, &build, &both), None);
+        assert_eq!(
+            reply(
+                ApprovalPolicy::Auto,
+                read_only,
+                &tool,
+                std::slice::from_ref(&always)
+            ),
+            None
+        );
+    }
+    for policy in [
+        ApprovalPolicy::AskUser,
+        ApprovalPolicy::Auto,
+        ApprovalPolicy::FullAccess,
+    ] {
+        assert_eq!(
+            reply(
+                policy,
+                true,
+                &edit,
+                &[reject_always.clone(), reject.clone()]
+            ),
+            selected("deny")
+        );
+    }
+    assert_eq!(
+        reply(ApprovalPolicy::FullAccess, true, &tool, &[reject_always]),
+        Some(json!({"outcome":{"outcome":"cancelled"}}))
+    );
 }
 
 #[test]

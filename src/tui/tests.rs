@@ -46546,7 +46546,7 @@ fn antigravity_chat_previews_role_overrides_and_resumes_with_the_session_selecti
     write_forgra_config(
         &root,
         r#"{
-        "harness_profiles":{"chat":{"harness":"agy","model":"Gemini 3.5 Flash","effort":"Medium"}},
+        "harness_profiles":{"chat":{"harness":"agy","model":"Gemini 3.5 Flash","effort":"Medium","approval_policy":"full_access"}},
         "roles":{"implement":"chat"}
     }"#,
     );
@@ -46596,6 +46596,7 @@ fn antigravity_chat_previews_role_overrides_and_resumes_with_the_session_selecti
         .unwrap()
         .options
         .harness_options;
+    assert_eq!(followup.approval_policy, Some(ApprovalPolicy::FullAccess));
     assert_eq!((followup.model, followup.effort), (None, None));
 
     app.model_catalog.harnesses.insert(HarnessKind::Antigravity,
@@ -48540,23 +48541,11 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     let antigravity_plan = interactive_command_launch(InteractiveHarness::Antigravity, &plan);
     assert_eq!(antigravity_plan.args, ["acp", "--sandbox"]);
 
-    let (full_access_plan, _) = catalog_interactive_launch_options(
-        &root,
-        InteractiveLaunchOptions {
-            prompt: String::new(),
-            skill: None,
-            preset: InteractivePreset::Plan,
-            harness_options: HarnessOptions {
-                approval_policy: Some(ApprovalPolicy::FullAccess),
-                ..HarnessOptions::default()
-            },
-            image_attachments: Vec::new(),
-        },
-    )
-    .unwrap();
-    let antigravity_full_access =
-        interactive_command_launch(InteractiveHarness::Antigravity, &full_access_plan);
-    assert_eq!(antigravity_full_access.args, ["acp", "--sandbox"]);
+    for mut options in [plan.clone(), review.clone()] {
+        options.harness_options.approval_policy = Some(ApprovalPolicy::FullAccess);
+        let launch = interactive_command_launch(InteractiveHarness::Antigravity, &options);
+        assert_eq!(launch.args, ["acp", "--dangerously-skip-permissions"]);
+    }
 
     let codex_review = interactive_command_args(InteractiveHarness::Codex, &review);
     assert!(codex_review.is_empty());

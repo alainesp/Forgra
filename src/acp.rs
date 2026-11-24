@@ -292,6 +292,9 @@ pub(crate) trait Host {
     }
     fn session(&mut self, session: &Session) -> Result<()>;
     fn event(&mut self, event: TranscriptEvent) -> Result<()>;
+    fn immediate_answer(&mut self, dialog: &AcpDialog) -> Result<Option<Value>> {
+        Ok(dialog.automatic.clone())
+    }
     fn question(&mut self, request: &AcpDialog) -> Result<PendingAnswer>;
 }
 
@@ -338,10 +341,10 @@ impl Drop for OwnedProcess {
 
 pub(crate) fn command_args(read_only: bool, options: &HarnessOptions) -> Vec<&'static str> {
     let mut args = vec!["acp"];
-    if read_only {
-        args.push("--sandbox");
-    } else if options.full_access_requested() {
+    if options.full_access_requested() {
         args.push("--dangerously-skip-permissions");
+    } else if read_only {
+        args.push("--sandbox");
     }
     args
 }
@@ -874,7 +877,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     if let Some(dialog) =
                         AcpDialog::new(&msg, turn.options, turn.read_only, turn.cwd)?
                     {
-                        if let Some(value) = dialog.automatic.clone() {
+                        if let Some(value) = host.immediate_answer(&dialog)? {
                             client.send(json!({"id":dialog.id,"result":value})).await?;
                         } else {
                             dialogs.push_back(dialog);

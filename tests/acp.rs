@@ -14,6 +14,10 @@ struct Workspace {
 
 impl Workspace {
     fn new() -> Self {
+        Self::with_approval_policy("ask_user")
+    }
+
+    fn with_approval_policy(policy: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("workspace");
         let bin = temp.path().join("bin");
@@ -29,7 +33,7 @@ impl Workspace {
         )
         .unwrap();
         let records = temp.path().join("calls.jsonl");
-        fs::write(root.join(".forgra/config.json"),json!({"harnesses":{"enabled":["agy"]},"harness_profiles":{"gemini":{"harness":"agy","approval_policy":"ask_user","model":"Gemini Probe"}},"roles":{"ask":"gemini","plan":"gemini","implement":"gemini","review":"gemini","git":"gemini","git_conflict_resolution":"gemini"}}).to_string()).unwrap();
+        fs::write(root.join(".forgra/config.json"),json!({"harnesses":{"enabled":["agy"]},"harness_profiles":{"gemini":{"harness":"agy","approval_policy":policy,"model":"Gemini Probe"}},"roles":{"ask":"gemini","plan":"gemini","implement":"gemini","review":"gemini","git":"gemini","git_conflict_resolution":"gemini"}}).to_string()).unwrap();
         for args in [
             &["init", "-q"][..],
             &["config", "user.name", "Test"],
@@ -76,6 +80,79 @@ impl Workspace {
             .unwrap_or_default();
         self.run_with_env(args, &extra)
     }
+}
+
+#[test]
+fn acp_full_access_plan_grants_ten_commands_and_pauses_only_for_the_planning_question() {
+    let ws = Workspace::with_approval_policy("full_access");
+    let first = ws.run(
+        &[
+            "task",
+            "run",
+            "plan_implement_review",
+            "--target",
+            ".",
+            "--user-prompt",
+            "FORGRA_ACP_PLANNING_QUESTION",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(first["status"], "waiting_for_user", "{first}");
+    let id = first["task_id"].as_str().unwrap();
+    let dir = Path::new(first["task_dir"].as_str().unwrap());
+    let metadata =
+        || serde_json::from_slice::<Value>(&fs::read(dir.join("task.json")).unwrap()).unwrap();
+    let before = metadata();
+    let step = &before["steps"][0];
+    assert_eq!(step["id"], "plan");
+    let pending: Value = serde_json::from_slice(
+        &fs::read(dir.join(step["pending_question"].as_str().unwrap())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pending["question_kind"], "acp_form");
+    assert!(
+        pending["question"]
+            .as_str()
+            .unwrap()
+            .contains("Which file should the plan cover?")
+    );
+    ws.run(
+        &[
+            "task",
+            "answer",
+            id,
+            "plan",
+            "--answer-json",
+            r#"{"file":"README.md"}"#,
+            "--json",
+        ],
+        None,
+    );
+    ws.run(&["task", "resume", id, "--json"], None);
+    let after = metadata();
+    let plan = &after["steps"][0];
+    assert_eq!(
+        plan["latest_harness_invocation"]["status"], "completed",
+        "{plan}"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join(plan["artifact"].as_str().unwrap()))
+            .unwrap()
+            .trim(),
+        "Plan for README.md"
+    );
+
+    let records = fs::read_to_string(ws.records).unwrap();
+    let launches: Vec<_> = records
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["args"].take())
+        .filter(|args| args[0] == "acp")
+        .collect();
+    assert_eq!(
+        launches,
+        vec![json!(["acp", "--dangerously-skip-permissions"]); 2]
+    );
 }
 
 #[test]

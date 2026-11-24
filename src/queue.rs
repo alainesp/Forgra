@@ -1018,6 +1018,10 @@ impl QueueStore {
 
     pub fn write_item(&self, item: &QueueItem) -> Result<()> {
         self.ensure()?;
+        self.persist_item(item)
+    }
+
+    fn persist_item(&self, item: &QueueItem) -> Result<()> {
         let mut item = redacted_queue_item_for_persistence(item);
         if item.prompt_snapshot.is_none() {
             let catalog = PromptCatalog::load_from_owner(&self.base)?;
@@ -1106,7 +1110,11 @@ impl QueueStore {
 
     pub fn append_log(&self, id: Uuid, text: impl AsRef<str>) -> Result<()> {
         self.ensure()?;
-        let text = redact_secrets(text.as_ref());
+        self.append_log_entry(id, text.as_ref())
+    }
+
+    fn append_log_entry(&self, id: Uuid, text: &str) -> Result<()> {
+        let text = redact_secrets(text);
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -2288,6 +2296,9 @@ fn task_delivery_step_warnings(base: &Utf8Path, task_id: Uuid) -> Result<Vec<Str
         .into_iter()
         .flat_map(|step| step.warnings)
         .collect::<Vec<_>>();
+    if warnings.is_empty() {
+        return Ok(warnings);
+    }
     Ok(
         match load_validated_forgra_config(base)
             .and_then(|config| evaluate_codex_trust(base, &config))
@@ -2392,9 +2403,10 @@ fn enqueue_remote_sync(
 }
 
 fn write_queued_item(store: &QueueStore, item: QueueItem, log: &str) -> Result<Uuid> {
+    // Enqueue entry points initialize the store before taking the delivery lock.
     let id = item.id;
-    store.write_item(&item)?;
-    store.append_log(id, log)?;
+    store.persist_item(&item)?;
+    store.append_log_entry(id, log)?;
     Ok(id)
 }
 
@@ -7043,33 +7055,29 @@ mod tests {
         );
         let item_id = item.id;
         store.write_item(&item).unwrap();
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
-        let release_rx = Arc::new(Mutex::new(release_rx));
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(release_rx);
         let first_root = root.clone();
-        let first = {
-            let entered_tx = entered_tx.clone();
-            let release_rx = release_rx.clone();
-            tokio::spawn(async move {
-                QueueExecutor::new(first_root, HarnessAdapterMap::new())
-                    .with_before_execute_item(move |_| {
-                        if let Some(tx) = entered_tx.lock().expect("entered lock").take() {
-                            tx.send(()).unwrap();
-                        }
-                        release_rx
-                            .lock()
-                            .expect("release lock")
-                            .recv_timeout(Duration::from_secs(5))
-                            .unwrap();
-                    })
-                    .drain()
-                    .await
-                    .unwrap()
-            })
-        };
+        let first = tokio::spawn(async move {
+            QueueExecutor::new(first_root, HarnessAdapterMap::new())
+                .with_before_execute_item(move |_| {
+                    if let Some(tx) = entered_tx.lock().expect("entered lock").take() {
+                        tx.send(()).unwrap();
+                    }
+                    release_rx
+                        .lock()
+                        .expect("release lock")
+                        .recv_timeout(Duration::from_secs(60))
+                        .expect("second drain should return while the first is running");
+                })
+                .drain()
+                .await
+                .unwrap()
+        });
         entered_rx
-            .recv_timeout(Duration::from_secs(5))
+            .await
             .expect("first drain entered execution hook");
 
         let busy = QueueExecutor::new(root.clone(), HarnessAdapterMap::new())
@@ -10641,6 +10649,7 @@ mod tests {
         configure_remote_with_conflicting_update(&root);
         commit_readme(&root, "local side\n", "local side");
         let store = QueueStore::new(root.clone());
+        store.ensure().unwrap();
         enqueue_remote_sync(
             &store,
             "test remote sync".to_owned(),

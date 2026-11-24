@@ -66,21 +66,13 @@ impl AcpDialog {
                     kind: HarnessQuestionKind::AcpPermission,
                     options,
                 };
-                let decision =
-                    permission_decision(opts.codex_approval_policy(), tool, read_only, cwd);
-                let automatic = decision.and_then(|allow| {
-                    let kind = if allow { "allow_once" } else { "reject_once" };
-                    let response = choices
-                        .iter()
-                        .find(|v| v["kind"] == kind)
-                        .and_then(|v| v["optionId"].as_str())
-                        .map(selected);
-                    if allow {
-                        response
-                    } else {
-                        Some(response.unwrap_or_else(cancelled))
-                    }
-                });
+                let automatic = permission_response(
+                    opts.codex_approval_policy(),
+                    choices,
+                    tool,
+                    read_only,
+                    cwd,
+                );
                 (question, automatic)
             }
             Some("elicitation/create" | "session/elicitation" | "session/request_input")
@@ -492,18 +484,45 @@ fn same_path_in_cwd(cwd: &Utf8Path, left: &str, right: &str) -> bool {
     cwd.join(left).components().eq(cwd.join(right).components())
 }
 
-// Use the provider's action inputs. Display titles and summaries do not authorize an action.
-fn permission_decision(
+fn permission_response(
     policy: ApprovalPolicy,
+    choices: &[Value],
     tool: &Value,
     read_only: bool,
     cwd: &Utf8Path,
-) -> Option<bool> {
+) -> Option<Value> {
+    let select = |kind: &str| {
+        choices
+            .iter()
+            .find(|v| v["kind"] == kind)
+            .and_then(|v| v["optionId"].as_str())
+            .map(selected)
+    };
+    let decline = || select("reject_once").unwrap_or_else(cancelled);
+    if policy == ApprovalPolicy::FullAccess {
+        return Some(
+            select("allow_once")
+                .or_else(|| select("allow_always"))
+                .unwrap_or_else(decline),
+        );
+    }
+    if read_only && matches!(tool["kind"].as_str(), Some("edit" | "delete" | "move")) {
+        return Some(decline());
+    }
+    if policy == ApprovalPolicy::AskUser {
+        return None;
+    }
+    if auto_permission_decision(tool, cwd)? {
+        select("allow_once")
+    } else {
+        Some(decline())
+    }
+}
+
+// Use the provider's action inputs. Display titles and summaries do not authorize an action.
+fn auto_permission_decision(tool: &Value, cwd: &Utf8Path) -> Option<bool> {
     let raw = &tool["rawInput"];
     match tool["kind"].as_str() {
-        Some("edit" | "delete" | "move") if read_only => Some(false),
-        _ if policy == ApprovalPolicy::AskUser => None,
-        _ if policy == ApprovalPolicy::FullAccess && !read_only => Some(true),
         Some("execute") => {
             let command = raw
                 .get("CommandLine")
@@ -541,7 +560,7 @@ fn permission_decision(
                 return None;
             }
             codex_approval_decision(
-                policy,
+                ApprovalPolicy::Auto,
                 "item/fileChange/requestApproval",
                 &json!({"path":path}),
                 cwd,

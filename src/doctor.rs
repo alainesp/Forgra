@@ -249,9 +249,9 @@ fn harness_adapter_detail(harness: HarnessKind) -> Option<&'static str> {
             "codex app-server --stdio; sandbox read-only/workspace-write/danger-full-access; reasoning effort medium/high/xhigh",
         ),
         HarnessKind::Claude => Some("claude -p --output-format json"),
-        HarnessKind::Antigravity => {
-            Some("agy acp (ACP v1), --sandbox for read-only roles, sign in with agy acp --login")
-        }
+        HarnessKind::Antigravity => Some(
+            "agy acp (ACP v1), --sandbox for read-only roles unless Full Access is selected, sign in with agy acp --login",
+        ),
         HarnessKind::FakeCodex | HarnessKind::FakeClaude | HarnessKind::FakeAntigravity => None,
     }
 }
@@ -430,7 +430,7 @@ mod tests {
                 (
                     HarnessKind::Antigravity,
                     "antigravity",
-                    "agy acp (ACP v1), --sandbox for read-only roles, sign in with agy acp --login",
+                    "agy acp (ACP v1), --sandbox for read-only roles unless Full Access is selected, sign in with agy acp --login",
                 ),
             ]
         );

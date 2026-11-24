@@ -385,15 +385,15 @@ impl CodexProcessPool {
         }
     }
 
-    fn shutdown_owner_worker(&self, key: &str) -> Result<()> {
+    fn shutdown_owner_worker(&self, key: &str) -> Result<CodexAppServerStderrTail> {
         let shutdown = {
             let mut entries = self.inner.lock().expect("codex process pool lock");
             entries.get_mut(key).and_then(|entry| entry.worker.take())
         };
-        if let Some(worker) = shutdown {
-            worker.shutdown_blocking()?;
+        match shutdown {
+            Some(worker) => worker.shutdown_blocking(),
+            None => Ok(CodexAppServerStderrTail::default()),
         }
-        Ok(())
     }
 
     fn retain_entry(
@@ -474,7 +474,7 @@ impl CodexProcessOwner {
     }
 
     pub(crate) fn shutdown_worker(&self) -> Result<()> {
-        self.pool()?.shutdown_owner_worker(&self.key)
+        self.pool()?.shutdown_owner_worker(&self.key).map(drop)
     }
 }
 
@@ -762,7 +762,7 @@ impl CodexWorkerHandle {
         let _ = self.sender.send(CodexWorkerCommand::Shutdown { reply });
     }
 
-    fn shutdown_blocking(&self) -> Result<()> {
+    fn shutdown_blocking(&self) -> Result<CodexAppServerStderrTail> {
         let (reply, receiver) = std_mpsc::channel();
         if self
             .sender
@@ -773,10 +773,7 @@ impl CodexWorkerHandle {
         }
         receiver
             .recv_timeout(CODEX_APP_SERVER_SHUTDOWN_TIMEOUT + CODEX_WORKER_SHUTDOWN_REPLY_GRACE)
-            .map_err(|error| {
-                anyhow!("Codex app-server worker shutdown did not finish: {error}")
-            })??;
-        Ok(())
+            .map_err(|error| anyhow!("Codex app-server worker shutdown did not finish: {error}"))?
     }
 }
 
@@ -1260,7 +1257,6 @@ fn main() {
                         .repeat(LARGE_DIAGNOSTIC_SIZE / "pooled-stderr".len() + 1);
                     eprint!("{}", &noise[..LARGE_DIAGNOSTIC_SIZE]);
                     eprintln!("useful stderr tail");
-                    thread::sleep(Duration::from_millis(50));
                 }
                 write_response(
                     &mut stdout,
@@ -1812,13 +1808,19 @@ fn json_id(line: &str) -> Option<String> {
 
         let mut client = pool.checkout_owned(owner.clone()).await.unwrap();
         client.initialize().await.unwrap();
-        let stderr = client.take_stderr().await.unwrap().to_log_text();
+        assert_eq!(pool.stats().live_workers, 1);
+        drop(client);
+        // Shutdown joins the stderr reader. The initialize reply only synchronizes stdout.
+        let stderr = pool
+            .shutdown_owner_worker(&owner.key)
+            .unwrap()
+            .to_log_text();
 
         assert!(stderr.contains("Codex app-server stderr truncated/dropped"));
         assert!(stderr.contains("showing last 1048576 bytes"));
         assert!(stderr.contains("useful stderr tail"));
         assert!(stderr.len() <= HARNESS_OUTPUT_TAIL_CAP + 256);
-        assert_eq!(pool.stats().live_workers, 1);
+        assert_eq!(pool.stats().live_workers, 0);
         assert_eq!(shim.wait_for_process_records(1).len(), 1);
     }
 

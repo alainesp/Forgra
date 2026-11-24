@@ -91,6 +91,10 @@ impl ExecutionArtifactStore {
         self.file_path("patch.patch")
     }
 
+    pub(crate) fn delivery_rework_patch_path(&self) -> Utf8PathBuf {
+        self.file_path("delivery-rework.patch")
+    }
+
     pub fn auxiliary_path(&self, file_name: &str) -> Result<Utf8PathBuf> {
         if file_name.contains('/') || file_name.contains('\\') {
             bail!("artifact file name cannot contain path separators: {file_name}");

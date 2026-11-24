@@ -93,6 +93,10 @@ Workflow, queue, and onboarding checks share one slot per Git repository, includ
 
 The batch timeout covers command execution after the slot is acquired. The queue default is `1800` seconds and must be positive. A timeout is a failed check. Task delivery follows the normal check rework path. Direct queued git work blocks with its retained output.
 
+The queue snapshots `final.patch` before rehearsal. When delivery checks send a task back to Implement, the Checks execution saves that same snapshot as `delivery-rework.patch`. If another task attempt is active or has superseded the checked attempt, the queue blocks the stale rework request.
+
+Implement replays the snapshot onto the current target `HEAD` in its isolated worktree, using its usual conflict resolver if needed. A handoff queued by an older version recovers the original Git execution's patch if Implement has yet to start rework. Once replay succeeds, retries preserve the worktree's latest edits, including across an interruption between reset and apply. The original Git execution keeps its patch.
+
 After a successful current-branch rehearsal, the queue verifies that the target is still clean and still at the rehearsed `HEAD`, applies the rehearsed patch, stages it, and runs `git commit` with normal hooks. Queue checks are not rerun in the target checkout. If the target head changes, Forgra rehearses once more against the new head; a second race blocks for retry or cancellation.
 
 Task-branch and pull-request delivery do not replay onto the target checkout. They detach the resolver worktree, commit there, update a generated branch, and push with `--force-with-lease` when publication is required. Pull-request delivery always pushes its branch and then creates or updates the GitHub PR. Provider configuration, branch naming, API repository selection, and PR body rules are canonical in [Connectors](connectors.md).

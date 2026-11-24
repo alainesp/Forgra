@@ -259,6 +259,9 @@ fn fill_missing<T>(target: &mut Option<T>, source: Option<T>) {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepRetryState {
+    /// Checks execution holding the submitted patch until implementation preflight succeeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_rework_execution: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub implementation_retry_execution: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

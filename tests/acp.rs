@@ -207,9 +207,7 @@ fn acp_permission_survives_restart_and_changed_action_needs_a_fresh_answer() {
     assert!(fs::read_to_string(ws.records).unwrap().contains("acp"));
 }
 
-#[test]
-fn acp_implementation_releases_the_runner_and_preserves_partial_edits_across_resume() {
-    let ws = Workspace::new();
+fn pause_implementation(ws: &Workspace) -> Value {
     let plan = ws.run(
         &[
             "task",
@@ -227,6 +225,94 @@ fn acp_implementation_releases_the_runner_and_preserves_partial_edits_across_res
     ws.run(&["task", "answer", id, "plan", "--accept", "--json"], None);
     let paused = ws.run(&["task", "resume", id, "--json"], None);
     assert_eq!(paused["status"], "waiting_for_user", "{paused}");
+    paused
+}
+
+fn answer_implementation_permission(ws: &Workspace, id: &str) {
+    ws.run(
+        &[
+            "task",
+            "answer",
+            id,
+            "implement",
+            "--answer-json",
+            r#"{"optionId":"this-one"}"#,
+            "--json",
+        ],
+        None,
+    );
+}
+
+#[test]
+fn acp_resume_finishes_interrupted_implementation_replay_at_current_head() {
+    fn git(cwd: &Path, args: &[&str]) -> Vec<u8> {
+        let output = Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    let ws = Workspace::new();
+    let paused = pause_implementation(&ws);
+    let id = paused["task_id"].as_str().unwrap();
+    let dir = Path::new(paused["task_dir"].as_str().unwrap());
+    let task: Value = serde_json::from_slice(&fs::read(dir.join("task.json")).unwrap()).unwrap();
+    let implement = task["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "implement")
+        .unwrap();
+    let worktree = Path::new(implement["worktree"].as_str().unwrap());
+    let execution = task["step_executions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|s| s["step_id"] == "implement")
+        .unwrap();
+    answer_implementation_permission(&ws, id);
+
+    fs::write(worktree.join("repair.txt"), "newer repair\n").unwrap();
+    git(
+        &ws.root,
+        &["commit", "--allow-empty", "-qm", "advance before resume"],
+    );
+    let head = String::from_utf8(git(&ws.root, &["rev-parse", "HEAD"])).unwrap();
+    // Recreate a stop immediately after preflight saved the dirty diff and reset the worktree.
+    let retry_patch = dir
+        .join(execution["execution_dir"].as_str().unwrap())
+        .join("retry-preflight.patch");
+    git(worktree, &["add", "-N", "."]);
+    fs::write(
+        &retry_patch,
+        git(worktree, &["diff", "--binary", "HEAD", "--"]),
+    )
+    .unwrap();
+    git(worktree, &["reset", "--hard", head.trim()]);
+    assert!(!worktree.join("repair.txt").exists());
+
+    ws.run(&["task", "resume", id, "--json"], None);
+    assert_eq!(
+        fs::read_to_string(worktree.join("repair.txt")).unwrap(),
+        "newer repair\n"
+    );
+    assert!(!retry_patch.exists());
+    assert!(!ws.root.join("repair.txt").exists());
+}
+
+#[test]
+fn acp_implementation_releases_the_runner_and_preserves_partial_edits_across_resume() {
+    let ws = Workspace::new();
+    let paused = pause_implementation(&ws);
+    let id = paused["task_id"].as_str().unwrap();
     let dir = Path::new(paused["task_dir"].as_str().unwrap());
     let metadata =
         || serde_json::from_slice::<Value>(&fs::read(dir.join("task.json")).unwrap()).unwrap();
@@ -250,18 +336,7 @@ fn acp_implementation_releases_the_runner_and_preserves_partial_edits_across_res
     let partial_file = String::from_utf8(files.stdout).unwrap();
     let name = partial_file.trim();
     assert!(!name.is_empty() && !ws.root.join(name).exists());
-    ws.run(
-        &[
-            "task",
-            "answer",
-            id,
-            "implement",
-            "--answer-json",
-            r#"{"optionId":"this-one"}"#,
-            "--json",
-        ],
-        None,
-    );
+    answer_implementation_permission(&ws, id);
     ws.run(&["task", "resume", id, "--json"], None);
     let m = metadata();
     let step = m["steps"]

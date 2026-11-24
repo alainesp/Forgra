@@ -121,8 +121,10 @@ pub(crate) fn prepare_task_check_rework(
 pub(crate) fn prepare_queue_check_rework(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
+    submitted_patch: &Utf8Path,
     checks: &RunChecksResult,
 ) -> Result<QueueCheckRework> {
+    let _execution_lock = store.acquire_execution_lock()?;
     if !matches!(metadata.kind, TaskKind::Workflow) {
         bail!("queue-check rework is only supported for workflow tasks");
     }
@@ -135,6 +137,23 @@ pub(crate) fn prepare_queue_check_rework(
         check_step: check_step.id.clone(),
         implement_step: check_rework_implement_step(&graph, check_step)?,
     };
+    let current = store.read_metadata()?;
+    anyhow::ensure!(
+        current.step_executions == metadata.step_executions && current.status == metadata.status,
+        "task changed during delivery checks; retry delivery to check its latest patch"
+    );
+    *metadata = current;
+    save_delivery_rework_patch(
+        store,
+        metadata,
+        &prepared.check_step,
+        &prepared.implement_step,
+        submitted_patch,
+    )?;
+    let manifest = resume_tui_launch_manifest(store.root(), restore_task_options(metadata))?;
+    write_tui_launch_manifest(store.root(), &manifest)?;
+    // Publish Queued together with the replay source and the reset step pointers.
+    metadata.set_status(TaskStatus::Queued);
     apply_check_rework(
         store,
         metadata,
@@ -144,13 +163,75 @@ pub(crate) fn prepare_queue_check_rework(
         None,
         Some(serde_json::to_value(checks)?),
     )?;
-    let manifest = resume_tui_launch_manifest(store.root(), restore_task_options(metadata))?;
-    write_tui_launch_manifest(store.root(), &manifest)?;
-    store.set_task_status(metadata, TaskStatus::Queued)?;
     Ok(QueueCheckRework {
         check_step: prepared.check_step,
         implement_step: prepared.implement_step,
     })
+}
+
+fn save_delivery_rework_patch(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    checks: &str,
+    implement: &str,
+    patch_path: &Utf8Path,
+) -> Result<()> {
+    let execution = store.acquire_execution_for_write(checks, None)?;
+    let bytes =
+        crate::artifacts::copy_file_atomic(patch_path, execution.delivery_rework_patch_path())?;
+    anyhow::ensure!(bytes > 0, "submitted delivery patch is empty");
+    metadata
+        .step_mut(implement)?
+        .retry_state
+        .delivery_rework_execution = Some(execution.record().sequence);
+    Ok(())
+}
+
+/// Older queues recorded the failed checks after Git completed, without pinning its patch.
+pub(crate) fn recover_pending_delivery_rework(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    graph: &WorkflowGraph,
+    step: &Step,
+) -> Result<()> {
+    let implement = metadata.step(&step.id).context("missing step metadata")?;
+    if step.mode != crate::workflows::types::StepMode::Mutating
+        || implement.status != StepStatus::Pending
+        || implement.retry_state.delivery_rework_execution.is_some()
+    {
+        return Ok(());
+    }
+    let Some(previous) = metadata.latest_step_execution(&step.id) else {
+        return Ok(());
+    };
+    // After a newer Implement starts, its worktree (even an empty diff) is authoritative.
+    let Some((git, checks)) = metadata
+        .step_executions
+        .iter()
+        .rev()
+        .take_while(|execution| execution.sequence > previous.sequence)
+        .find_map(|execution| match &graph.step(&execution.step_id)?.kind {
+            StepKind::Tool {
+                tool: ToolSpec::Git { checks_step, .. },
+            } => Some((execution, checks_step)),
+            _ => None,
+        })
+    else {
+        return Ok(());
+    };
+    if let Some(completed) = git.completed_at
+        && metadata
+            .latest_step_execution(checks)
+            .is_some_and(|check| check.sequence < git.sequence)
+        && let Some(rework) = store.latest_check_rework(&step.id)?
+        && rework.check_step == *checks
+        && rework.requested_at >= completed
+    {
+        let patch = store.execution(git.sequence)?.patch_path();
+        save_delivery_rework_patch(store, metadata, checks, &step.id, &patch)?;
+        store.write_runtime_metadata_preserving_user_fields(metadata)?;
+    }
+    Ok(())
 }
 
 fn classify_failed_check(

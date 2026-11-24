@@ -75,6 +75,7 @@ use crate::registry::WorkflowRegistry;
 use crate::skills::{PinnedSkillSource, SkillRegistry, validate_skill_name};
 use crate::task_checks::{
     TaskCheckReworkOutcome, TaskCheckReworkRequest, prepare_task_check_rework,
+    recover_pending_delivery_rework,
 };
 use crate::task_dependencies::{
     DEPENDENCY_POLL_INTERVAL, evaluate_task_dependencies, validate_task_dependencies,
@@ -273,6 +274,7 @@ const HARNESS_STREAM_BATCH_WINDOW: Duration = Duration::from_millis(50);
 const HARNESS_STREAM_BATCH_BYTE_CAP: usize = 16 * 1024;
 const DEFAULT_RUN_CHECKS_TIMEOUT: Duration = Duration::from_secs(60 * 30);
 const TASK_WORKTREE_STEP_ID: &str = "run";
+const RETRY_PREFLIGHT_PATCH: &str = "retry-preflight.patch";
 const GIT_CONFLICT_RESULT_FILE: &str = "conflict_resolution_result.json";
 const GIT_CONFLICT_CONTINUATION_FILE: &str = "conflict_resolution_continuation.json";
 const GIT_POST_CONFLICT_CHECKS_FILE: &str = "post_conflict_checks.json";
@@ -2693,8 +2695,14 @@ impl TaskRunner {
                     .step(&step_id)
                     .ok_or_else(|| anyhow!("missing step '{step_id}'"))?;
 
+                recover_pending_delivery_rework(&store, &mut metadata, &graph, step)?;
                 if restore_after_strict_read_only
                     && !strict_read_only_step(step)
+                    && metadata
+                        .step_mut(&step.id)?
+                        .retry_state
+                        .delivery_rework_execution
+                        .is_none()
                     && let Err(error) =
                         restore_durable_task_patch(&store, &run_worktree, &process_cwd, &options)
                 {
@@ -2996,9 +3004,11 @@ impl TaskRunner {
         let cwd = process_cwd.to_path_buf();
         let (base_prompt, rework_at) = render_lifecycle_prompt(step, graph, store)?;
         let (base_prompt, answer_index) = prompt_with_user_answers(base_prompt, store, step, 0)?;
-        let resume_running_step = metadata
+        let step_meta = metadata
             .step(&step.id)
-            .is_some_and(|step| step.status == StepStatus::Running);
+            .context("missing harness step metadata")?;
+        let resume_running_step = step_meta.status == StepStatus::Running;
+        let mut delivery_rework = step_meta.retry_state.delivery_rework_execution;
         let preserve_refresh_edits = task_has_mutating_progress(store, metadata, graph)?;
         let apply_parent_patch_after_refresh =
             subtask_parent_patch_applies_after_refresh(metadata, preserve_refresh_edits);
@@ -3044,14 +3054,17 @@ impl TaskRunner {
         // Replaying an up-to-date retained worktree through git apply changes its index.
         // Preserve the exact state against which a paused ACP action was reviewed.
         let continuing_acp = resume_running_step
+            && delivery_rework.is_none()
             && harness.real_kind() == HarnessKind::Antigravity
             && crate::harness_adapters::AcpRecovery::continues_in_workspace(store, &step.id, &cwd)?
+            // An interrupted reset can already be at target HEAD while apply is still pending.
+            && !store.latest_execution(&step.id)?.root().join(RETRY_PREFLIGHT_PATCH).try_exists()?
             && GitRepo::head_sha_at(run_worktree)? == repo.head_sha()?;
         let plan_preflight_runs = workflow_plan_preflight_applies(step) && !continuing_acp;
-        let implement_preflight_runs = workflow_implement_preflight_applies(step);
+        let implement_preflight_runs =
+            workflow_implement_preflight_applies(step) || delivery_rework.is_some();
         let mut preflight_before_attempt = implement_preflight_runs && !continuing_acp;
-        let mut lifecycle_refresh_before_step =
-            workflow_lifecycle_refresh_applies(step) && !continuing_acp;
+        let mut lifecycle_refresh_before_step = !implement_preflight_runs && !continuing_acp;
         let mut step_started = false;
 
         loop {
@@ -3153,6 +3166,7 @@ impl TaskRunner {
                         graph,
                         store,
                         metadata,
+                        delivery_rework,
                         repo,
                         run_worktree,
                         process_cwd,
@@ -3172,8 +3186,15 @@ impl TaskRunner {
                             store
                                 .root()
                                 .join(&execution.execution_dir)
-                                .join("retry-preflight.patch"),
+                                .join(RETRY_PREFLIGHT_PATCH),
                         )?;
+                        if delivery_rework.take().is_some() {
+                            metadata
+                                .step_mut(&step.id)?
+                                .retry_state
+                                .delivery_rework_execution = None;
+                            store.write_runtime_metadata_preserving_user_fields(metadata)?;
+                        }
                         if let Some(note) = prompt_note {
                             let _ = write!(
                                 request_prompt,
@@ -3723,6 +3744,7 @@ impl TaskRunner {
         graph: &WorkflowGraph,
         store: &ArtifactStore,
         metadata: &mut TaskMetadata,
+        delivery_rework: Option<u32>,
         repo: &GitRepo,
         cwd: &Utf8Path,
         process_cwd: &Utf8Path,
@@ -3731,23 +3753,32 @@ impl TaskRunner {
         logs: &mut StepLogBuffer,
     ) -> Result<ImplementPreflightOutcome> {
         let mut replay = PatchReplay::load(store, metadata, step, cwd)?;
-        let patch = match &mut replay.pending {
-            Some(saved) => saved
+        let retry_patch = replay.phase_file.with_file_name(RETRY_PREFLIGHT_PATCH);
+        let patch = if let Some(saved) = &mut replay.pending {
+            saved
                 .original_patch
                 .take()
-                .context("missing paused preflight patch")?,
-            None => match read_optional_preflight_patch(
-                replay.phase_file.with_file_name("retry-preflight.patch"),
-            )? {
-                Some(patch) => patch,
-                None => {
-                    anyhow::ensure!(
-                        GitRepo::conflicted_paths_at(cwd)?.is_empty(),
-                        "Cannot capture implementation edits from an unresolved index without the original preflight patch"
-                    );
-                    GitRepo::diff_binary(cwd)?
-                }
-            },
+                .context("missing paused preflight patch")?
+        } else if let Some(sequence) = delivery_rework {
+            let path = store.execution(sequence)?.delivery_rework_patch_path();
+            logs.push_stdout(&format!(
+                "workflow implement preflight: restoring submitted delivery patch {path}"
+            ));
+            fs::read_to_string(&path)
+                .with_context(|| format!("reading submitted delivery patch {path}"))?
+        } else if let Some(patch) = read_optional_preflight_patch(&retry_patch)? {
+            patch
+        } else {
+            anyhow::ensure!(
+                GitRepo::conflicted_paths_at(cwd)?.is_empty(),
+                "Cannot capture implementation edits from an unresolved index without the original preflight patch"
+            );
+            let patch = GitRepo::diff_binary(cwd)?;
+            // A stop between reset and apply must also preserve edits made after handoff.
+            if !patch.is_empty() {
+                crate::artifacts::write_atomic_text(&retry_patch, &patch)?;
+            }
+            patch
         };
         let touched_paths = GitRepo::patch_touched_paths_from_text(&patch);
 
@@ -7222,8 +7253,8 @@ fn fail_step(
     stop_run(store, metadata)
 }
 
-fn read_optional_preflight_patch(path: Utf8PathBuf) -> Result<Option<String>> {
-    match fs::read_to_string(&path) {
+fn read_optional_preflight_patch(path: &Utf8Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
         Ok(patch) => Ok(Some(patch)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => {
@@ -7261,7 +7292,7 @@ fn mark_step_running(
                     .context("missing original implementation preflight patch")?,
             )
         } else {
-            read_optional_preflight_patch(dir.join("retry-preflight.patch"))?
+            read_optional_preflight_patch(&dir.join(RETRY_PREFLIGHT_PATCH))?
         }
     } else {
         None
@@ -7275,7 +7306,7 @@ fn mark_step_running(
             store
                 .root()
                 .join(&execution.execution_dir)
-                .join("retry-preflight.patch"),
+                .join(RETRY_PREFLIGHT_PATCH),
             &patch,
         )?;
     }
@@ -24478,6 +24509,175 @@ exit 1
         assert!(prompt.contains("## Rework feedback"));
         assert!(prompt.contains("persistent failed stdout"));
         assert!(prompt.contains("persistent failed stderr"));
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn delivery_check_rework_replays_submitted_patch_and_preserves_interrupted_edits()
+    -> Result<()> {
+        exercise_delivery_check_rework(false).await
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn legacy_delivery_check_rework_recovers_git_patch_only_before_first_attempt()
+    -> Result<()> {
+        exercise_delivery_check_rework(true).await
+    }
+
+    async fn exercise_delivery_check_rework(legacy: bool) -> Result<()> {
+        let (_temp, target) = temp_git_repo();
+        fs::create_dir_all(config_path(&target).parent().unwrap())?;
+        fs::write(
+            config_path(&target),
+            r#"{"queue":{"checks":[["git","grep","--quiet","repaired","--","repair.txt"]]}}"#,
+        )?;
+        let implemented = || {
+            scripted_json_response(json!({
+                "summary": "Implemented", "validation_summary": "Ready for checks", "changed_files": []
+            }))
+        };
+        let review = || scripted_action(|_| scripted_json_response(json!({"blockers": []})));
+        let git = || {
+            scripted_action(|_| {
+                scripted_json_response(commit_message_value("Deliver implementation"))
+            })
+        };
+        let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([
+            (
+                "plan".into(),
+                vec![scripted_action(|_| {
+                    Ok(scripted_markdown_response("Implement the change."))
+                })],
+            ),
+            (
+                "implement".into(),
+                vec![
+                    scripted_action(move |request| {
+                        fs::write(request.cwd.join("submitted.txt"), "reviewed\n")?;
+                        implemented()
+                    }),
+                    scripted_action(|request| {
+                        assert_eq!(
+                            fs::read_to_string(request.cwd.join("upstream.txt"))?,
+                            "advanced\n"
+                        );
+                        assert_eq!(
+                            fs::read_to_string(request.cwd.join("submitted.txt"))?,
+                            "reviewed\n"
+                        );
+                        fs::write(request.cwd.join("repair.txt"), "repaired\n")?;
+                        bail!(USER_ABORT_ERROR)
+                    }),
+                    scripted_action(move |request| {
+                        assert_eq!(
+                            fs::read_to_string(request.cwd.join("submitted.txt"))?,
+                            "reviewed\n"
+                        );
+                        assert_eq!(
+                            fs::read_to_string(request.cwd.join("repair.txt"))?,
+                            "repaired\n"
+                        );
+                        implemented()
+                    }),
+                ],
+            ),
+            ("review".into(), vec![review(), review()]),
+            ("git".into(), vec![git(), git()]),
+        ]));
+        let mut adapters = HarnessAdapterMap::new();
+        adapters.insert(HarnessKind::Codex, adapter);
+        let runner = TaskRunner::new(crate::workflows::built_in_registry()?, adapters);
+        let options = TaskOptions::with_runtime_overrides(
+            [(
+                "plan".into(),
+                StepHarnessOverride {
+                    skill: Some(StepSkillOverride::None),
+                    ..Default::default()
+                },
+            )],
+            [(
+                "checks".into(),
+                vec![
+                    vec!["git", "grep", "--quiet", "reviewed", "--", "submitted.txt"]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                ],
+            )],
+            [],
+        )
+        .with_automation(TaskAutomationMode::Automatic);
+        let run = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "Implement the change"),
+                1,
+                TaskControl::default(),
+                options,
+            )
+            .await?;
+        assert_eq!(run.status, TaskStatus::Completed);
+        let store = ArtifactStore::open(&target, run.task_id)?;
+        assert_eq!(store.read_artifact("checks")?["passed"], true);
+        let git_patch = store.patch_path("git");
+        let submitted = fs::read(&git_patch)?;
+        assert_eq!(fs::read(store.final_patch_path())?, submitted);
+        assert!(
+            store
+                .read_metadata()?
+                .steps
+                .iter()
+                .all(|step| step.worktree.is_none())
+        );
+
+        let repo = GitRepo::require(&target)?;
+        let initial_head = repo.head_sha()?;
+        let queue = QueueExecutor::new(target.clone(), HarnessAdapterMap::new());
+        let failed = queue.drain().await?;
+        assert_eq!(failed.reworked_task_ids, [run.task_id]);
+        if legacy {
+            let mut queued = store.read_metadata()?;
+            queued
+                .step_mut("implement")?
+                .retry_state
+                .delivery_rework_execution = None;
+            store.replace_metadata(&queued)?;
+            fs::remove_file(
+                store
+                    .latest_execution("checks")?
+                    .delivery_rework_patch_path(),
+            )?;
+            // Only the original Git execution identifies what this older queue submitted.
+            fs::write(store.final_patch_path(), "")?;
+        }
+        assert!(repo.is_clean()?);
+        assert_eq!(repo.head_sha()?, initial_head);
+        advance_target(&target, "upstream.txt", "advanced\n", "Advance target")?;
+        let advanced_head = repo.head_sha()?;
+
+        let stopped = runner.resume(&target, run.task_id).await?;
+        assert_eq!(stopped.status, TaskStatus::Stopped);
+        let repaired = runner.retry_step(&target, run.task_id, "implement").await?;
+        assert_eq!(repaired.status, TaskStatus::Completed);
+        let patch = fs::read_to_string(store.final_patch_path())?;
+        assert!(patch.contains("+reviewed") && patch.contains("+repaired"));
+        assert!(!patch.contains("upstream.txt"));
+        assert_eq!(fs::read(&git_patch)?, submitted);
+        assert_ne!(store.patch_path("git"), git_patch);
+        assert!(repo.is_clean()?);
+        assert_eq!(repo.head_sha()?, advanced_head);
+        assert!(!target.join("submitted.txt").exists() && !target.join("repair.txt").exists());
+
+        let delivered = queue.drain().await?;
+        assert!(delivered.blocked.is_none(), "{:?}", delivered.blocked);
+        assert_eq!(
+            fs::read_to_string(target.join("submitted.txt"))?,
+            "reviewed\n"
+        );
+        assert_eq!(fs::read_to_string(target.join("repair.txt"))?, "repaired\n");
+        assert!(repo.is_clean()?);
+        Ok(())
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]

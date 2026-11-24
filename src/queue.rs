@@ -56,7 +56,7 @@ use crate::prompt_catalog::{PromptCatalog, PromptSnapshot, PromptValues};
 use crate::task_checks::prepare_queue_check_rework;
 use crate::task_delivery::{
     DeliveryChannel, TaskDeliveryState, classify_task_delivery_for_metadata,
-    delivery_queue_item_matches, final_patch_is_real, task_delivery_status_ready,
+    delivery_queue_item_matches, final_patch_path_is_real, task_delivery_status_ready,
 };
 use crate::workflows::types::{
     CheckCommandResult, CommitMessage, ConflictBlockerKind, ConflictResolutionResult,
@@ -2209,9 +2209,9 @@ fn validate_task_delivery_enqueue_request(
     }
 }
 
-fn validate_task_delivery_metadata(store: &ArtifactStore, metadata: &TaskMetadata) -> Result<()> {
+fn validate_task_delivery_metadata(patch: &Utf8Path, metadata: &TaskMetadata) -> Result<()> {
     validate_task_delivery_metadata_basics(metadata)?;
-    if !final_patch_is_real(store) {
+    if !final_patch_path_is_real(patch) {
         if matches!(metadata.kind, TaskKind::SubtaskGroup { .. }) {
             bail!("subtask group tasks cannot be applied before a parent final patch exists");
         }
@@ -2221,13 +2221,6 @@ fn validate_task_delivery_metadata(store: &ArtifactStore, metadata: &TaskMetadat
         );
     }
     Ok(())
-}
-
-fn task_delivery_final_patch_path(store: &ArtifactStore) -> Result<Utf8PathBuf> {
-    if !final_patch_is_real(store) {
-        bail!("task delivery requires a non-empty final.patch");
-    }
-    Ok(store.final_patch_path())
 }
 
 fn validate_task_delivery_metadata_basics(metadata: &TaskMetadata) -> Result<()> {
@@ -3454,8 +3447,27 @@ impl QueueExecutor {
         item: &mut QueueItem,
         context: TaskDeliveryContext,
     ) -> Result<TaskDeliveryRehearsalContext> {
-        self.validate_task_delivery_item(item, &context.store, &context.metadata)?;
-        let patch_path = task_delivery_final_patch_path(&context.store)?;
+        let patch_path = self
+            .store
+            .resolved_patches_dir()
+            .join(format!("{}.submitted.patch", item.id));
+        // A retained conflict worktree belongs to the original submission, even across restarts.
+        let retained_conflict = item
+            .conflict_resolution
+            .as_ref()
+            .is_some_and(|conflict| conflict.pooled_worktree_path.is_some());
+        let reuse_submission = retained_conflict && patch_path.try_exists()?;
+        let final_patch = context.store.final_patch_path();
+        let source_patch = if reuse_submission {
+            &patch_path
+        } else {
+            &final_patch
+        };
+        self.validate_task_delivery_item(item, source_patch, &context.metadata)?;
+        if !reuse_submission {
+            let bytes = crate::artifacts::copy_file_atomic(source_patch, &patch_path)?;
+            anyhow::ensure!(bytes > 0, "task delivery requires a non-empty final.patch");
+        }
         let touched_paths = GitRepo::patch_touched_paths(&patch_path)?;
         let config = load_validated_forgra_config(&context.repo.root)?;
         let source = task_delivery_source(&context.metadata);
@@ -3504,6 +3516,7 @@ impl QueueExecutor {
                         item,
                         &context.store,
                         &mut context.metadata,
+                        &context.patch_path,
                         &checks,
                     )?;
                     return Ok(());
@@ -4631,10 +4644,10 @@ impl QueueExecutor {
     fn validate_task_delivery_item(
         &self,
         item: &mut QueueItem,
-        store: &ArtifactStore,
+        patch: &Utf8Path,
         metadata: &TaskMetadata,
     ) -> Result<()> {
-        if let Err(error) = validate_task_delivery_metadata(store, metadata) {
+        if let Err(error) = validate_task_delivery_metadata(patch, metadata) {
             let message = format!("{error:#}");
             item.status = QueueItemStatus::Blocked;
             item.error = Some(message);
@@ -5499,6 +5512,7 @@ impl QueueExecutor {
         item: &mut QueueItem,
         store: &ArtifactStore,
         metadata: &mut TaskMetadata,
+        submitted_patch: &Utf8Path,
         checks: &RunChecksResult,
     ) -> Result<()> {
         self.store.append_log(
@@ -5518,7 +5532,7 @@ impl QueueExecutor {
             bail!("{message}");
         }
 
-        match prepare_queue_check_rework(store, metadata, checks) {
+        match prepare_queue_check_rework(store, metadata, submitted_patch, checks) {
             Ok(rework) => {
                 item.status = QueueItemStatus::Reworked;
                 item.error = Some(format!(
@@ -11758,6 +11772,7 @@ mod tests {
         let initial_head = GitRepo::require(&root).unwrap().head_sha().unwrap();
         let initial_readme = fs::read_to_string(root.join("README.md")).unwrap();
         let (store, mut metadata) = completed_workflow_apply_fixture(&root, "queue check change\n");
+        let submitted = fs::read(store.final_patch_path()).unwrap();
         let runtime_options = crate::task_options::TaskOptions::default()
             .with_labels(["preserved-runtime-option".to_owned()])
             .with_automation(crate::workflows::types::TaskAutomationMode::Automatic);
@@ -11783,14 +11798,10 @@ mod tests {
             root.join(".forgra").join("config.json"),
             serde_json::to_string_pretty(&json!({
                 "queue": {
-                    "checks": [[
-                        "git",
-                        "diff",
-                        "--cached",
-                        "--exit-code",
-                        "--",
-                        "README.md"
-                    ]]
+                    "checks": [
+                        ["git", "diff", format!("--output={}", store.final_patch_path()), "--", "absent.txt"],
+                        ["git", "diff", "--cached", "--exit-code", "--", "README.md"]
+                    ]
                 }
             }))
             .unwrap(),
@@ -11849,6 +11860,23 @@ mod tests {
         assert_eq!(git_item.status, QueueItemStatus::Succeeded);
 
         let reworked = store.read_metadata().unwrap();
+        assert!(fs::read(store.final_patch_path()).unwrap().is_empty());
+        let source = reworked
+            .step("implement")
+            .unwrap()
+            .retry_state
+            .delivery_rework_execution
+            .unwrap();
+        assert_eq!(
+            fs::read(
+                store
+                    .execution(source)
+                    .unwrap()
+                    .delivery_rework_patch_path()
+            )
+            .unwrap(),
+            submitted
+        );
         assert_eq!(reworked.status, TaskStatus::Queued);
         let launch_manifest =
             crate::launch_manifest::read_tui_launch_manifest(store.root()).unwrap();
@@ -11875,10 +11903,10 @@ mod tests {
         let checks: RunChecksResult = serde_json::from_value(check_rework.checks.clone()).unwrap();
         assert!(!checks.passed);
         assert_eq!(
-            checks.commands[0].command,
+            checks.commands[1].command,
             vec!["git", "diff", "--cached", "--exit-code", "--", "README.md"]
         );
-        assert!(checks.commands[0].stdout.contains("queue check change"));
+        assert!(checks.commands[1].stdout.contains("queue check change"));
         assert!(check_rework.feedback.is_empty());
     }
 

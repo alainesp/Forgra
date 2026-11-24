@@ -555,6 +555,7 @@ mod tests {
         assert_eq!(queue.processed, 0);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn automation_queue_rework_leaves_task_durably_launchable() {
         let (_temp, root) = crate::test_support::temp_git_repo();

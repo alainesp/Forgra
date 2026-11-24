@@ -185,6 +185,7 @@ mod tests {
             super::super::worktrees::tests::pooled_worktree_acquire_prefers_newest_idle_slot_and_preserves_ignored_files();
         }
 
+        #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
         #[test]
         fn pooled_worktree_creates_new_slots_for_leases_and_retains_idle_slots() {
             super::super::worktrees::tests::pooled_worktree_creates_new_slots_for_leases_and_retains_idle_slots();
@@ -206,11 +207,13 @@ mod tests {
             super::super::worktrees::tests::worktree_inventory_quarantines_bad_lease_and_reports_idle_metadata_slot();
         }
 
+        #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
         #[test]
         fn worktree_inventory_classifies_pooled_slots_and_sizes_idle_slots() {
             super::super::worktrees::tests::worktree_inventory_classifies_pooled_slots_and_sizes_idle_slots();
         }
 
+        #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
         #[test]
         fn prune_idle_pooled_worktrees_removes_only_idle_slots() {
             super::super::worktrees::tests::prune_idle_pooled_worktrees_removes_only_idle_slots();

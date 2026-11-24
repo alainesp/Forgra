@@ -4202,7 +4202,7 @@ impl TaskRunner {
                         step_timeout_or_default(step),
                         &control.cancellation_token,
                         &options.project_environment,
-                        |_| {},
+                        |event| record_check_progress(store, metadata, &step.id, attempt, event),
                     )
                     .await;
                     let attempt = metadata
@@ -4617,7 +4617,7 @@ impl TaskRunner {
                     step_timeout_or_default(step),
                     &control.cancellation_token,
                     &options.project_environment,
-                    |_| {},
+                    |event| record_check_progress(store, metadata, &step.id, attempt, event),
                 )
                 .await?;
                 logs.push_checks(&checks);
@@ -8577,6 +8577,9 @@ pub(crate) async fn run_workflow_check_commands(
 
 #[derive(Debug, Clone)]
 pub(crate) enum WorkflowCheckCommandProgress {
+    WaitingForSlot,
+    SlotWaitEnded(Duration),
+    BatchFinished(Duration),
     Started {
         index: usize,
         command: Vec<String>,
@@ -8584,12 +8587,66 @@ pub(crate) enum WorkflowCheckCommandProgress {
     Finished {
         index: usize,
         result: CheckCommandResult,
+        duration: Duration,
     },
     Errored {
         index: usize,
         command: Vec<String>,
         error: String,
+        duration: Duration,
     },
+}
+
+fn record_check_progress(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    step_id: &str,
+    attempt: u32,
+    event: WorkflowCheckCommandProgress,
+) -> Result<()> {
+    let execution = metadata
+        .step_executions
+        .iter_mut()
+        .rev()
+        .find(|record| record.step_id == step_id && record.attempt == attempt)
+        .context("missing execution for check timing")?;
+    if matches!(event, WorkflowCheckCommandProgress::WaitingForSlot) {
+        execution.check_batches.push(Default::default());
+    }
+    let batch = execution
+        .check_batches
+        .last_mut()
+        .context("missing check batch")?;
+    match event {
+        WorkflowCheckCommandProgress::WaitingForSlot => {}
+        WorkflowCheckCommandProgress::SlotWaitEnded(duration) => {
+            batch.slot_wait_ms = Some(duration.as_millis() as u64);
+        }
+        WorkflowCheckCommandProgress::BatchFinished(duration) => {
+            batch.execution_ms = Some(duration.as_millis() as u64);
+        }
+        WorkflowCheckCommandProgress::Started { command, .. } => {
+            batch.commands.push(crate::artifacts::CheckCommandTiming {
+                command,
+                started_at: OffsetDateTime::now_utc(),
+                duration_ms: None,
+            });
+        }
+        WorkflowCheckCommandProgress::Finished {
+            index, duration, ..
+        }
+        | WorkflowCheckCommandProgress::Errored {
+            index, duration, ..
+        } => {
+            batch
+                .commands
+                .get_mut(index)
+                .context("missing check command")?
+                .duration_ms = Some(duration.as_millis() as u64);
+        }
+    }
+    metadata.touch();
+    store.write_runtime_metadata_preserving_user_fields(metadata)
 }
 
 pub(crate) async fn run_workflow_check_commands_with_progress<F>(
@@ -8597,7 +8654,7 @@ pub(crate) async fn run_workflow_check_commands_with_progress<F>(
     commands: &[Vec<String>],
     cancellation_token: &CancellationToken,
     project_environment: &ProjectCommandEnvironment,
-    on_progress: F,
+    mut on_progress: F,
 ) -> Result<RunChecksResult>
 where
     F: FnMut(WorkflowCheckCommandProgress),
@@ -8609,7 +8666,10 @@ where
         DEFAULT_RUN_CHECKS_TIMEOUT,
         cancellation_token,
         project_environment,
-        on_progress,
+        |event| {
+            on_progress(event);
+            Ok(())
+        },
     )
     .await
 }
@@ -8621,44 +8681,61 @@ async fn run_static_checks<F>(
     timeout: Duration,
     cancellation_token: &CancellationToken,
     project_environment: &ProjectCommandEnvironment,
-    on_progress: F,
-) -> Result<RunChecksResult>
-where
-    F: FnMut(WorkflowCheckCommandProgress),
-{
-    let _slot = if commands.is_empty() {
-        None
-    } else {
-        tokio::select! {
-            biased;
-            _ = cancellation_token.cancelled() => bail!("aborted by user"),
-            slot = crate::check_slot::acquire_for_commands(repo, cwd) => slot?,
-        }
-    };
-    run_static_checks_inner(
-        cwd,
-        commands,
-        cancellation_token,
-        Instant::now() + timeout,
-        timeout,
-        project_environment,
-        on_progress,
-    )
-    .await
-}
-
-async fn run_static_checks_inner<F>(
-    cwd: &Utf8Path,
-    commands: &[Vec<String>],
-    cancellation_token: &CancellationToken,
-    deadline: Instant,
-    timeout: Duration,
-    project_environment: &ProjectCommandEnvironment,
     mut on_progress: F,
 ) -> Result<RunChecksResult>
 where
-    F: FnMut(WorkflowCheckCommandProgress),
+    F: FnMut(WorkflowCheckCommandProgress) -> Result<()>,
 {
+    if commands.is_empty() {
+        return Ok(RunChecksResult {
+            passed: true,
+            summary: "no workflow checks configured".into(),
+            commands: Vec::new(),
+        });
+    }
+
+    on_progress(WorkflowCheckCommandProgress::WaitingForSlot)?;
+    let waiting = Instant::now();
+    let acquired = tokio::select! {
+        biased;
+        _ = cancellation_token.cancelled() => Err(anyhow!("aborted by user")),
+        slot = crate::check_slot::acquire_for_commands(repo, cwd) => slot,
+    };
+    let acquired_at = Instant::now();
+    on_progress(WorkflowCheckCommandProgress::SlotWaitEnded(
+        acquired_at - waiting,
+    ))?;
+    let slot = acquired?;
+    let process_options = ProcessOptions {
+        deadline: acquired_at + timeout,
+        timeout,
+        termination: ProcessTermination::ProcessTree,
+    };
+    let result = run_locked_check_commands(
+        cwd,
+        commands,
+        cancellation_token,
+        process_options,
+        project_environment,
+        slot.as_ref(),
+        &mut on_progress,
+    )
+    .await;
+    on_progress(WorkflowCheckCommandProgress::BatchFinished(
+        acquired_at.elapsed(),
+    ))?;
+    result
+}
+
+async fn run_locked_check_commands(
+    cwd: &Utf8Path,
+    commands: &[Vec<String>],
+    cancellation_token: &CancellationToken,
+    process_options: ProcessOptions<Instant>,
+    project_environment: &ProjectCommandEnvironment,
+    slot: Option<&crate::check_slot::SlotFile>,
+    on_progress: &mut impl FnMut(WorkflowCheckCommandProgress) -> Result<()>,
+) -> Result<RunChecksResult> {
     let mut results = Vec::new();
     for (index, command) in commands.iter().enumerate() {
         if command.is_empty() {
@@ -8670,24 +8747,25 @@ where
         if cancellation_token.is_cancelled() {
             bail!("aborted by user");
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= process_options.deadline {
             bail!(
                 "workflow checks timed out after {} seconds",
-                timeout.as_secs()
+                process_options.timeout.as_secs()
             );
         }
         let redacted_command = redact_command_args(command);
         on_progress(WorkflowCheckCommandProgress::Started {
             index,
             command: redacted_command.clone(),
-        });
+        })?;
+        let started = Instant::now();
         let output = match run_static_check_command(
             cwd,
             command,
             cancellation_token,
-            deadline,
-            timeout,
+            process_options,
             project_environment,
+            slot,
         )
         .await
         {
@@ -8698,7 +8776,8 @@ where
                     index,
                     command: redacted_command,
                     error: message,
-                });
+                    duration: started.elapsed(),
+                })?;
                 return Err(error);
             }
         };
@@ -8712,13 +8791,12 @@ where
         on_progress(WorkflowCheckCommandProgress::Finished {
             index,
             result: result.clone(),
-        });
+            duration: started.elapsed(),
+        })?;
         results.push(result);
     }
     let passed = results.iter().all(|result| result.success);
-    let summary = if commands.is_empty() {
-        "no workflow checks configured".to_owned()
-    } else if passed {
+    let summary = if passed {
         format!("{} workflow check(s) passed", results.len())
     } else {
         let failed = results.iter().filter(|result| !result.success).count();
@@ -8735,25 +8813,24 @@ async fn run_static_check_command(
     cwd: &Utf8Path,
     command: &[String],
     cancellation_token: &CancellationToken,
-    deadline: Instant,
-    timeout: Duration,
+    process_options: ProcessOptions<Instant>,
     project_environment: &ProjectCommandEnvironment,
+    slot: Option<&crate::check_slot::SlotFile>,
 ) -> Result<Output> {
     let mut command_builder = tokio::process::Command::new(&command[0]);
     command_builder
         .args(&command[1..])
         .current_dir(cwd.as_std_path());
     project_environment.apply_to_tokio_command(&mut command_builder);
+    if let Some(slot) = slot {
+        command_builder.env(crate::check_slot::HELD_SLOT_ENV, slot.owner.to_string());
+    }
     let command_display = redact_command_args(command).join(" ");
     let label = format!("workflow check '{command_display}'");
     match run_async_command(
         command_builder,
         label,
-        ProcessOptions {
-            deadline,
-            timeout,
-            termination: ProcessTermination::ProcessTree,
-        },
+        process_options,
         Some(cancellation_token),
     )
     .await
@@ -8761,7 +8838,7 @@ async fn run_static_check_command(
         Ok(output) => Ok(output),
         Err(error) if error.downcast_ref::<BoundedProcessTimeout>().is_some() => Err(anyhow!(
             "workflow checks timed out after {} seconds",
-            timeout.as_secs()
+            process_options.timeout.as_secs()
         )),
         Err(error) => Err(error),
     }
@@ -11561,7 +11638,7 @@ mod tests {
         let token = CancellationToken::new();
         let commands = [pwd_command()];
         let environment = ProjectCommandEnvironment::default();
-        let mut started = false;
+        let mut transitions = Vec::new();
         {
             let checks = run_static_checks(
                 Some(&linked_repo),
@@ -11570,7 +11647,10 @@ mod tests {
                 Duration::from_secs(10),
                 &token,
                 &environment,
-                |_| started = true,
+                |event| {
+                    transitions.push(event);
+                    Ok(())
+                },
             );
             tokio::pin!(checks);
             tokio::select! {
@@ -11587,7 +11667,13 @@ mod tests {
                     .contains("aborted by user")
             );
         }
-        assert!(!started);
+        assert!(matches!(
+            transitions.as_slice(),
+            [
+                WorkflowCheckCommandProgress::WaitingForSlot,
+                WorkflowCheckCommandProgress::SlotWaitEnded(_)
+            ]
+        ));
 
         let (_other_temp, other) = temp_git_repo();
         let other_repo = GitRepo::require(&other).unwrap();
@@ -11606,7 +11692,7 @@ mod tests {
             Duration::from_secs(10),
             &CancellationToken::new(),
             &environment,
-            |_| {},
+            |_| Ok(()),
         )
         .await
         .unwrap();
@@ -11643,7 +11729,11 @@ mod tests {
             &commands,
             &token,
             &environment,
-            |_| started.set(true),
+            |event| {
+                if matches!(event, WorkflowCheckCommandProgress::Started { .. }) {
+                    started.set(true);
+                }
+            },
         );
         tokio::pin!(checks);
         tokio::select! {
@@ -11665,7 +11755,12 @@ mod tests {
             &[pwd_command()],
             &CancellationToken::new(),
             &ProjectCommandEnvironment::default(),
-            |_| panic!("onboarding launched a command without a repository slot"),
+            |event| {
+                assert!(!matches!(
+                    event,
+                    WorkflowCheckCommandProgress::Started { .. }
+                ))
+            },
         )
         .await
         .unwrap_err();
@@ -13537,6 +13632,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[test]
     fn blocked_worktree_partial_dedicated_removal_uses_a_new_registration() {
         let (_temp, target) = temp_git_repo();
@@ -17515,6 +17611,79 @@ exit 1
         assert!(store.failure_retries_for_step("plan").unwrap().is_empty());
     }
 
+    #[test]
+    fn repair_validation_rejects_empty_items_and_duplicate_features() {
+        let context = WorkflowOutputSemanticContext::empty();
+        for (items, message) in [(json!([]), "no items"), (json!([" "]), "blank text")] {
+            let error =
+                validate_for_each_items_semantics(&json!({"items": items}), &context).unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+        let mut suggestions = feature_suggestions_value(10);
+        suggestions["features"][1]["title"] = json!("  Feature   0  ");
+        assert!(
+            validate_feature_suggestions_semantics(&suggestions)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate feature title")
+        );
+    }
+
+    #[test]
+    fn audit_module_validation_rejects_missing_and_duplicate_paths_and_names() {
+        let (_temp, target) = temp_git_repo();
+        let context = WorkflowOutputSemanticContext {
+            task_worktree: Some(&target),
+            input: None,
+        };
+        for (modules, reason) in [
+            (
+                vec![audit_codebase_module_value("core", vec!["absent"])],
+                "untracked path",
+            ),
+            (
+                vec![audit_codebase_module_value(
+                    "core",
+                    vec!["README.md", "README.md"],
+                )],
+                "duplicate path",
+            ),
+            (
+                vec![
+                    audit_codebase_module_value("Core", vec!["README.md"]),
+                    audit_codebase_module_value(" core ", vec!["README.md"]),
+                ],
+                "duplicate module name",
+            ),
+        ] {
+            let error = validate_audit_codebase_modules_semantics(
+                &audit_codebase_modules_value(modules),
+                &context,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn audit_summary_validation_rejects_blank_finding_fields() {
+        for field in ["title", "evidence", "fix_prompt"] {
+            let mut finding =
+                audit_codebase_finding_value("Repair queue", "high", "Queue", "Repair the queue.");
+            finding[field] = json!("  ");
+            let error = validate_audit_codebase_summary_semantics(
+                &audit_codebase_summary_value(vec![finding]),
+                &WorkflowOutputSemanticContext::empty(),
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("blank {field}")),
+                "{error}"
+            );
+        }
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn schema_invalid_feature_suggestions_get_repair_retry_before_persistence() {
         let (_temp, target) = temp_git_repo();
@@ -17563,6 +17732,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn duplicate_feature_suggestion_titles_get_repair_retry_before_persistence() {
         let (_temp, target) = temp_git_repo();
@@ -17613,6 +17783,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn empty_for_each_items_get_repair_retry_before_persistence() {
         let (_temp, target) = temp_git_repo();
@@ -17663,6 +17834,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn blank_for_each_items_get_repair_retry_before_persistence() {
         let (_temp, target) = temp_git_repo();
@@ -17713,6 +17885,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn audit_codebase_missing_tracked_path_gets_repair_retry_before_persistence() {
         let (_temp, target) = temp_git_repo();
@@ -17771,6 +17944,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn audit_codebase_duplicate_module_names_get_repair_retry_before_persistence() {
         let (_temp, target) = temp_git_repo();
@@ -17830,6 +18004,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn audit_codebase_duplicate_module_paths_get_repair_retry_before_persistence() {
         let (_temp, target) = temp_git_repo();
@@ -17888,6 +18063,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn audit_codebase_summary_blank_finding_gets_repair_retry_before_persistence() {
         let (_temp, target) = temp_git_repo();
@@ -17952,6 +18128,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn audit_codebase_summary_whitespace_finding_field_gets_semantic_repair_retry() {
         let (_temp, target) = temp_git_repo();
@@ -18020,6 +18197,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn audit_codebase_summary_missing_fix_prompt_gets_repair_retry_before_persistence() {
         let (_temp, target) = temp_git_repo();
@@ -18318,6 +18496,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn manual_retry_archives_previous_attempt_before_rerun() {
         let (_temp, target) = temp_git_repo();
@@ -18441,6 +18620,7 @@ exit 1
         assert!(!prompt.contains("## Rework feedback"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn workflow_implement_process_retry_prompt_includes_context_and_previous_error() {
         let (_temp, target) = temp_git_repo();
@@ -19903,6 +20083,7 @@ exit 1
         assert!(!attempt_3.exists());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn mutating_step_transcript_strips_prefixed_structured_stdout() {
         let output = json!({
@@ -20730,6 +20911,7 @@ exit 1
         assert_eq!(forwarded_quote_events.len(), 1);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn workflow_plan_preflight_syncs_retained_worktree_to_latest_target_head() {
         let (_temp, target) = temp_git_repo();
@@ -20805,6 +20987,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn workflow_plan_preflight_cleans_dirty_retained_worktree_before_planning() {
         let (_temp, target) = temp_git_repo();
@@ -22911,6 +23094,7 @@ exit 1
         assert_eq!(blocked.status, TaskStatus::Blocked);
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn manual_tool_checkpoint_records_retry_feedback_and_continues() {
         let (_temp, target) = temp_git_repo();
@@ -23923,6 +24107,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn failed_checks_automatically_rework_implementation_once() {
         let (_temp, target) = temp_git_repo();
@@ -27818,6 +28003,7 @@ exit 1
         assert!(historical.contains("history only"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn mutating_run_creates_patch_and_apply_is_explicit() {
         let (_temp, target) = temp_git_repo();
@@ -28489,6 +28675,7 @@ exit 1
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn readonly_review_mutation_stops_before_git_patch_or_queue() {
         let (_temp, target) = temp_git_repo();
@@ -29471,6 +29658,7 @@ exit 1
         assert!(fake.requests().is_empty());
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn bypassed_steps_persist_across_manual_checkpoint_resume() {
         let (_temp, target) = temp_git_repo();
@@ -31133,7 +31321,7 @@ exit 1
                 Duration::from_secs(1),
                 &cancellation_token,
                 &ProjectCommandEnvironment::default(),
-                |_| {},
+                |_| Ok(()),
             ),
         )
         .await
@@ -31169,7 +31357,7 @@ exit 1
                 Duration::from_secs(10),
                 &cancellation_token,
                 &ProjectCommandEnvironment::default(),
-                |_| {},
+                |_| Ok(()),
             ),
         )
         .await
@@ -31256,6 +31444,19 @@ exit 1
             .read_metadata()
             .unwrap();
         let step = metadata.step("run_checks").unwrap();
+        let batch = &metadata
+            .latest_step_execution("run_checks")
+            .unwrap()
+            .check_batches[0];
+        assert!(batch.slot_wait_ms.is_some());
+        assert!(batch.commands[0].duration_ms.is_some());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::check_slot::acquire(&GitRepo::require(&target).unwrap()),
+        )
+        .await
+        .expect("cancelling an active command releases the slot")
+        .unwrap();
         assert_eq!(step.status, StepStatus::Failed);
         assert!(
             step.error

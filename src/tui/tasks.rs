@@ -522,7 +522,7 @@ impl TuiApp {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        let (area, notice) = task_recovery_notice(area, run);
+        let (area, notice) = task_output_notice(area, run);
         if let Some((text, notice_area)) = notice {
             frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), notice_area);
         }
@@ -2901,7 +2901,7 @@ impl TuiApp {
             MainTabKind::ActiveTask(tab) => tab.task_id,
             _ => None,
         };
-        let (content, _) = task_recovery_notice(content, id.and_then(|id| self.recent_task(id)));
+        let (content, _) = task_output_notice(content, id.and_then(|id| self.recent_task(id)));
         let area = match task_output_split_layout(content) {
             Some((_, content)) => content,
             None if focus == TaskOutputFocus::Content => content,
@@ -3302,11 +3302,43 @@ fn detail_tab_state(kind: &MainTabKind) -> Option<(Option<Uuid>, usize, DetailFo
     }
 }
 
-fn task_recovery_notice(area: Rect, task: Option<&RecentTask>) -> (Rect, Option<(String, Rect)>) {
+pub(super) fn running_check_status(task: &RecentTask, now: OffsetDateTime) -> Option<String> {
+    if task.metadata.status != TaskStatus::Running {
+        return None;
+    }
+    let step = task
+        .metadata
+        .steps
+        .iter()
+        .find(|step| step.status == crate::artifacts::StepStatus::Running)?;
+    let batch = task
+        .metadata
+        .step_execution(&step.id, step.attempts)?
+        .check_batches
+        .last()?;
+    if batch.slot_wait_ms.is_none() {
+        return Some("Waiting for check slot".to_owned());
+    }
+    let command = batch
+        .commands
+        .last()
+        .filter(|command| command.duration_ms.is_none())?;
+    let seconds = (now - command.started_at).whole_seconds().max(0);
+    Some(format!(
+        "{} · {}",
+        super::dashboard::compact_duration(seconds as u64),
+        sanitize_plain_text(&command_line(&command.command))
+    ))
+}
+
+fn task_output_notice(area: Rect, task: Option<&RecentTask>) -> (Rect, Option<(String, Rect)>) {
     let Some(task) = task else {
         return (area, None);
     };
     let mut lines = Vec::new();
+    if let Some(status) = running_check_status(task, OffsetDateTime::now_utc()) {
+        lines.push(status);
+    }
     if let Some(saved) = &task.metadata.worktree_recovery {
         lines.push(format!("Recovery folder: {}", saved.folder));
     }

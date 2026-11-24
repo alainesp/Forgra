@@ -3711,6 +3711,7 @@ fn completed_workflow_steps(
         .iter()
         .enumerate()
         .map(|(index, step_id)| StepExecutionRecord {
+            check_batches: Vec::new(),
             sequence: (index + 1) as u32,
             step_id: (*step_id).to_owned(),
             attempt: 1,

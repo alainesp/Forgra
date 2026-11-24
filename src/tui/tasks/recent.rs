@@ -135,13 +135,17 @@ fn recover_orphaned_running_tasks(
         if !metadata_path.exists() {
             continue;
         }
-        let Some(mut metadata) =
+        let Some(metadata) =
             read_execution_task_metadata_or_quarantine(&metadata_path, "task metadata")
         else {
             continue;
         };
         if metadata.status == TaskStatus::Running && !active_task_ids.contains(&metadata.id) {
             let store = ArtifactStore::open(base, metadata.id)?;
+            let Some(_owner) = store.try_acquire_execution_lock()? else {
+                continue;
+            };
+            let mut metadata = store.read_metadata()?;
             crate::user_questions::reconcile_queued_user_question(&store, &mut metadata)?;
             if metadata.status != TaskStatus::Running {
                 continue;

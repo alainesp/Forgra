@@ -5828,7 +5828,7 @@ impl QueueExecutor {
             });
         }
         self.set_phase(item, QueuePhase::Checks)?;
-        let _slot = crate::check_slot::acquire(repo).await?;
+        let slot = crate::check_slot::acquire(repo).await?;
         let resolution = resolve_project_environment(cwd, &config.project_environment);
         if let Some(warning) = resolution.warning {
             self.store.append_log(item.id, &warning)?;
@@ -5876,6 +5876,7 @@ impl QueueExecutor {
                 .current_dir(cwd.as_std_path())
                 .env("GIT_TERMINAL_PROMPT", "0");
             project_environment.apply_to_std_command(&mut command_builder);
+            command_builder.env(crate::check_slot::HELD_SLOT_ENV, slot.owner.to_string());
             let output = match run_blocking_command(
                 command_builder,
                 format!("queue check '{command_display}'"),
@@ -9252,6 +9253,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn remote_push_after_apply_pushes_to_configured_upstream() {
         let (_temp, root) = temp_git_repo();
@@ -9829,6 +9831,7 @@ mod tests {
         assert!(!status.contains(magic), "{status}");
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn selected_paths_commit_runs_and_commits() {
         let (_temp, root) = temp_git_repo();
@@ -10078,6 +10081,7 @@ mod tests {
         assert_eq!(subject.trim(), "Use recorded workflow message");
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_rehearses_checks_and_commit_message_in_pool_before_target_replay() {
         let (_temp, root) = temp_git_repo();
@@ -10550,6 +10554,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_recovery_dirty_diff_mismatch_preserves_untracked_index_state() {
         let (_temp, root) = temp_git_repo();
@@ -10815,6 +10820,7 @@ mod tests {
         assert!(!requests[0].prompt.contains("Task intent:"));
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn queued_git_does_not_continue_unrelated_manual_git_state_without_ai_attempt() {
         let (_temp, root) = temp_git_repo();
@@ -11706,8 +11712,16 @@ mod tests {
         fs::create_dir_all(root.join("dir/a b")).unwrap();
         fs::write(root.join(path), "after check mutation\n").unwrap();
         GitRepo::validate_changed_paths_in_scope(&root, &touched_paths).unwrap();
+        fs::write(root.join("outside.txt"), "outside patch").unwrap();
+        let error = GitRepo::validate_changed_paths_in_scope(&root, &touched_paths).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("outside original patch scope: outside.txt")
+        );
     }
 
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_out_of_scope_queue_check_mutation_blocks_before_target_apply() {
         let (_temp, root) = temp_git_repo();

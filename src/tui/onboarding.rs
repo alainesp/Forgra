@@ -2526,9 +2526,9 @@ async fn run_onboarding_check_commands(
         cancellation_token,
         &project_environment,
         |progress| {
-            on_progress(onboarding_verification_progress_from_runner(
-                phase, progress,
-            ))
+            if let Some(progress) = onboarding_verification_progress_from_runner(phase, progress) {
+                on_progress(progress);
+            }
         },
     )
     .await
@@ -2537,8 +2537,11 @@ async fn run_onboarding_check_commands(
 fn onboarding_verification_progress_from_runner(
     phase: OnboardingVerificationPhase,
     progress: WorkflowCheckCommandProgress,
-) -> OnboardingVerificationProgress {
-    match progress {
+) -> Option<OnboardingVerificationProgress> {
+    Some(match progress {
+        WorkflowCheckCommandProgress::WaitingForSlot
+        | WorkflowCheckCommandProgress::SlotWaitEnded(_)
+        | WorkflowCheckCommandProgress::BatchFinished(_) => return None,
         WorkflowCheckCommandProgress::Started { index, command } => {
             OnboardingVerificationProgress::CommandStarted {
                 phase,
@@ -2546,7 +2549,7 @@ fn onboarding_verification_progress_from_runner(
                 command,
             }
         }
-        WorkflowCheckCommandProgress::Finished { index, result } => {
+        WorkflowCheckCommandProgress::Finished { index, result, .. } => {
             OnboardingVerificationProgress::CommandFinished {
                 phase,
                 index,
@@ -2557,13 +2560,14 @@ fn onboarding_verification_progress_from_runner(
             index,
             command,
             error,
+            ..
         } => OnboardingVerificationProgress::CommandErrored {
             phase,
             index,
             command,
             error,
         },
-    }
+    })
 }
 
 async fn repair_onboarding_check_commands(

@@ -99,7 +99,7 @@ The probe fake models the observed app-server boundary, including:
 Run broad validation with:
 
 ```powershell
-cargo run --bin tui_status_probe -- --all --timeout 300
+cargo check-slot cargo run --bin tui_status_probe -- --all --timeout 300
 ```
 
 A passing report has `status: pass`, `required_failures: 0`, and no failed scenario in the exit summary. The smaller fake adapter remains preferred for task-runner unit tests.

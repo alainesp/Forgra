@@ -17,8 +17,8 @@ cargo run --bin profiler_tool --
 # Open WPA after capture.
 cargo run --bin profiler_tool -- --open-wpa
 
-# Profile the test suite instead.
-cargo run --bin profiler_tool -- --profile-tests
+# From an elevated shell, hold the check slot while profiling the full default suite.
+cargo check-slot cargo run --bin profiler_tool -- --profile-tests
 
 # Forward repeated nextest arguments.
 cargo run --bin profiler_tool -- --profile-tests --test-arg output_buffer --test-arg=--no-capture
@@ -86,4 +86,4 @@ If recording fails for ETW permission or missing-toolkit reasons, install or rep
 
 Consider `tokio-console` only after the external trace points to async scheduling/resource stalls and dev-only `tokio_unstable` instrumentation is acceptable. See [console-subscriber](https://docs.rs/console-subscriber/latest/console_subscriber/).
 
-After identifying a likely path, use `cargo run --bin tui_status_probe -- --all --timeout 300` as a repeatability check. The probe is not the first profiling target because it exercises deterministic fake workloads rather than the manually observed stall.
+After identifying a likely path, use `cargo check-slot cargo run --bin tui_status_probe -- --all --timeout 300` as a repeatability check. The probe is not the first profiling target because it exercises deterministic fake workloads rather than the manually observed stall.

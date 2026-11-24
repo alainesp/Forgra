@@ -1559,7 +1559,13 @@ Do not guess when intent is ambiguous or recovery fails technically.
 ## Output Contract
 Return exactly one JSON object with no Markdown fences or surrounding prose. Fields: `resolved` (boolean), `summary` (non-empty string), `remaining_paths` (unique paths from the original conflict set), and `blocker` (null, or an object with `kind` = `intent_ambiguity` or `technical`, non-empty `summary`, and `question`). Success requires true, no remaining paths, and null blocker. Failure requires false, at least one remaining path, and a blocker; ambiguity requires a non-empty question, while technical failure requires null."#;
 
-const PLAN_PROMPT_TEMPLATE: &str = "{{user_prompt}}";
+const PLAN_PROMPT_TEMPLATE: &str = "{{user_prompt}}
+
+Interview me relentlessly about every aspect of this plan until we reach a shared understanding. Walk down each branch of the design tree, resolving dependencies between decisions one-by-one. For each question, provide your recommended answer.
+
+Ask the questions one at a time.
+
+If a question can be answered by exploring the codebase, explore the codebase instead.";
 
 pub(crate) const COMMIT_MESSAGE_PROMPT_TEMPLATE: &str = r#"## Objective
 Write the commit message for the current changes.
@@ -2712,8 +2718,8 @@ mod tests {
     fn compiled_prompt_default_size_records_the_simplification() {
         const BASELINE_CHARACTERS: usize = 28_091;
         const BASELINE_WORDS: usize = 3_684;
-        const SIMPLIFIED_CHARACTERS: usize = 16_623;
-        const SIMPLIFIED_WORDS: usize = 2_083;
+        const SIMPLIFIED_CHARACTERS: usize = 17_357;
+        const SIMPLIFIED_WORDS: usize = 2_195;
 
         let definitions = compiled_definitions().unwrap();
         let characters = definitions
@@ -2793,7 +2799,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_members_use_exact_minimal_default_and_keep_override_context() {
+    fn plan_members_render_the_request_and_interview_instructions_and_keep_override_context() {
         let temp = tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let catalog = PromptCatalog::load_from_owner(&root).unwrap();
@@ -2803,14 +2809,22 @@ mod tests {
             .collect();
         for id in PLAN_PROMPT_MEMBER_IDS {
             let definition = catalog.definition(id).unwrap();
-            assert_eq!(definition.default_template, "{{user_prompt}}");
             assert_eq!(definition.supported_variable_names(), supported);
 
             let user_prompt = "Plan the requested change.";
             let values = PromptValues::new()
                 .with("user_prompt", user_prompt)
                 .with("input_json", r#"{"delivery":"local"}"#);
-            assert_eq!(catalog.render(id, None, &values).unwrap(), user_prompt);
+            let expected = [
+                user_prompt,
+                "Interview me relentlessly about every aspect of this plan until we reach a shared understanding. \
+                 Walk down each branch of the design tree, resolving dependencies between decisions one-by-one. \
+                 For each question, provide your recommended answer.",
+                "Ask the questions one at a time.",
+                "If a question can be answered by exploring the codebase, explore the codebase instead.",
+            ]
+            .join("\n\n");
+            assert_eq!(catalog.render(id, None, &values).unwrap(), expected, "{id}");
 
             let custom = "{{user_prompt}}\nRuntime: {{input_json}}";
             assert!(catalog.validate_draft(id, custom).is_ok());
@@ -2935,7 +2949,10 @@ mod tests {
                     .with("input_json", r#"{"delivery":"local"}"#),
             )
             .unwrap();
-        assert_eq!(plan, "task goal");
+        assert_eq!(
+            plan,
+            PLAN_PROMPT_TEMPLATE.replace("{{user_prompt}}", "task goal")
+        );
 
         assert!(
             catalog

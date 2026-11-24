@@ -112,8 +112,6 @@ pub struct TuiApp {
     pub(super) banked_reset_message: Option<String>,
     pub(super) harness_limits_overlay: Option<HarnessLimitsOverlay>,
     pub(super) cached_skill_names: Vec<String>,
-    #[cfg(test)]
-    pub(super) onboarding_skill_registry_override: Option<SkillRegistry>,
     pub(super) file_mention_candidates: Vec<FileMentionCandidate>,
     pub(super) file_mention_candidate_refresh_pending: Option<u64>,
     pub(super) file_mention_candidate_refresh_session: Option<FileMentionCandidateRefreshSession>,
@@ -434,8 +432,6 @@ impl TuiApp {
             banked_reset_message: None,
             harness_limits_overlay: None,
             cached_skill_names,
-            #[cfg(test)]
-            onboarding_skill_registry_override: None,
             file_mention_candidates: Vec::new(),
             file_mention_candidate_refresh_pending: None,
             file_mention_candidate_refresh_session: None,

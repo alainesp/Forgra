@@ -7,9 +7,7 @@ use time::format_description::well_known::Rfc3339;
 
 const PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID: &str = "plan_implement_review";
 const ASK_WORKFLOW_ID: &str = "ask";
-const PLAN_STEP_ID: &str = "plan";
 const CHECKS_STEP_ID: &str = "checks";
-const ONBOARDING_PLAN_SKILL: &str = "grill-me";
 const ONBOARDING_DETECTION_STEP_ID: &str = "onboarding_project_detection";
 const ONBOARDING_REPAIR_STEP_ID: &str = "onboarding_check_command_repair";
 const ONBOARDING_DETECTION_TIMEOUT: Duration = Duration::ZERO;
@@ -1317,19 +1315,9 @@ impl TuiApp {
                 .map_err(|error| format!("Codex trust update failed: {error:#}"))?;
         }
 
-        let skill_registry = self
-            .onboarding_skill_registry()
-            .map_err(|error| format!("TUI config save failed: {error:#}"))?;
         let mut overrides = self.workflow_overrides.clone();
-        apply_onboarding_workflow_overrides(
-            &mut overrides,
-            &self.base_dir,
-            primary_harness,
-            &skill_registry,
-            automation,
-            commands,
-        )
-        .map_err(|error| format!("TUI config save failed: {error:#}"))?;
+        apply_onboarding_workflow_overrides(&mut overrides, &self.base_dir, automation, commands)
+            .map_err(|error| format!("TUI config save failed: {error:#}"))?;
         let marker = OnboardingConfig {
             completed_version: Some(ONBOARDING_VERSION),
             completed_at: Some(onboarding_completed_at()),
@@ -1350,20 +1338,6 @@ impl TuiApp {
         self.onboarding = None;
         self.status_message = Some("onboarding applied".to_owned());
         Ok(())
-    }
-
-    fn onboarding_skill_registry(&self) -> Result<SkillRegistry> {
-        #[cfg(test)]
-        if let Some(registry) = &self.onboarding_skill_registry_override {
-            return Ok(registry.clone());
-        }
-
-        SkillRegistry::discover(&self.base_dir).with_context(|| {
-            format!(
-                "discovering skills for onboarding workflow overrides under {}",
-                self.base_dir
-            )
-        })
     }
 
     pub(super) fn render_onboarding(&mut self, frame: &mut Frame<'_>, area: Rect) {
@@ -3139,8 +3113,6 @@ fn onboarding_completed_at() -> String {
 fn apply_onboarding_workflow_overrides(
     overrides: &mut WorkflowOverrides,
     base_dir: &Utf8Path,
-    _primary_harness: HarnessKind,
-    skill_registry: &SkillRegistry,
     automation: OnboardingAutomationChoice,
     commands: &[Vec<String>],
 ) -> Result<()> {
@@ -3162,28 +3134,12 @@ fn apply_onboarding_workflow_overrides(
     update_workflow_override_node(
         overrides,
         PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID,
-        PLAN_STEP_ID,
-        |node| {
-            node.skill = Some(onboarding_plan_skill_override(skill_registry));
-        },
-    );
-    update_workflow_override_node(
-        overrides,
-        PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID,
         CHECKS_STEP_ID,
         |node| {
             node.commands = Some(commands.to_vec());
         },
     );
     Ok(())
-}
-
-fn onboarding_plan_skill_override(skill_registry: &SkillRegistry) -> StepSkillOverride {
-    if skill_registry.contains(ONBOARDING_PLAN_SKILL) {
-        StepSkillOverride::Skill(ONBOARDING_PLAN_SKILL.to_owned())
-    } else {
-        StepSkillOverride::None
-    }
 }
 
 fn trust_onboarding_codex_profiles(base: &Utf8Path, config: &ForgraConfig) -> Result<()> {
@@ -3612,7 +3568,6 @@ mod tests {
     #[test]
     fn onboarding_workflow_overrides_apply_visible_workflows_only() {
         let (_temp, root) = temp_utf8_dir();
-        let skill_registry = onboarding_test_skill_registry(&root);
         let mut overrides = WorkflowOverrides::default();
         update_workflow_override_node(
             &mut overrides,
@@ -3626,8 +3581,6 @@ mod tests {
         apply_onboarding_workflow_overrides(
             &mut overrides,
             &root,
-            HarnessKind::Codex,
-            &skill_registry,
             OnboardingAutomationChoice::Auto,
             &[command(["cargo", "test"])],
         )
@@ -3642,8 +3595,8 @@ mod tests {
             Some(vec![command(["cargo", "test"])])
         );
         assert_eq!(
-            overrides[PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID][PLAN_STEP_ID].skill,
-            Some(StepSkillOverride::None)
+            overrides[PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID]["plan"].skill,
+            None
         );
         assert_eq!(
             overrides[FOR_EACH_EXTRACTOR_WORKFLOW_ID][FOR_EACH_EXTRACTOR_STEP_ID].automation,
@@ -3653,65 +3606,33 @@ mod tests {
     }
 
     #[test]
-    fn onboarding_workflow_overrides_uses_grill_me_skill_when_discoverable() {
+    fn onboarding_workflow_overrides_preserve_existing_plan_skill_choices() {
         let (_temp, root) = temp_utf8_dir();
-        write_test_skill(&root, ONBOARDING_PLAN_SKILL);
-        let skill_registry = onboarding_test_skill_registry(&root);
-        let mut overrides = WorkflowOverrides::default();
-
-        apply_onboarding_workflow_overrides(
-            &mut overrides,
-            &root,
-            HarnessKind::Codex,
-            &skill_registry,
-            OnboardingAutomationChoice::SemiAuto,
-            &[],
-        )
-        .unwrap();
-
-        assert_eq!(
-            overrides[PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID][PLAN_STEP_ID].skill,
-            Some(StepSkillOverride::Skill(ONBOARDING_PLAN_SKILL.to_owned()))
-        );
-    }
-
-    #[test]
-    fn onboarding_workflow_overrides_overwrites_existing_plan_skill() {
-        let (_temp, root) = temp_utf8_dir();
-        let skill_registry = onboarding_test_skill_registry(&root);
-        let mut overrides = WorkflowOverrides::default();
-        update_workflow_override_node(
-            &mut overrides,
-            PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID,
-            PLAN_STEP_ID,
-            |node| {
-                node.skill = Some(StepSkillOverride::Skill("custom-plan".to_owned()));
-            },
-        );
-
-        apply_onboarding_workflow_overrides(
-            &mut overrides,
-            &root,
-            HarnessKind::Codex,
-            &skill_registry,
-            OnboardingAutomationChoice::SemiAuto,
-            &[],
-        )
-        .unwrap();
-
-        assert_eq!(
-            overrides[PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID][PLAN_STEP_ID].skill,
-            Some(StepSkillOverride::None)
-        );
-    }
-
-    fn onboarding_test_skill_registry(root: &Utf8Path) -> SkillRegistry {
-        SkillRegistry::discover_with_home(root, None).unwrap()
-    }
-
-    fn write_test_skill(root: &Utf8Path, name: &str) {
-        let skill_dir = root.join(".agents/skills").join(name);
-        fs::create_dir_all(&skill_dir).unwrap();
-        fs::write(skill_dir.join("SKILL.md"), "test skill\n").unwrap();
+        for selection in [
+            StepSkillOverride::Skill("grill-me".to_owned()),
+            StepSkillOverride::Skill("custom-plan".to_owned()),
+            StepSkillOverride::None,
+        ] {
+            let mut overrides = WorkflowOverrides::default();
+            update_workflow_override_node(
+                &mut overrides,
+                PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID,
+                "plan",
+                |node| {
+                    node.skill = Some(selection.clone());
+                },
+            );
+            apply_onboarding_workflow_overrides(
+                &mut overrides,
+                &root,
+                OnboardingAutomationChoice::SemiAuto,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(
+                overrides[PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID]["plan"].skill,
+                Some(selection)
+            );
+        }
     }
 }

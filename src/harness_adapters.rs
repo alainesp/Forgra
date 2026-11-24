@@ -2300,9 +2300,22 @@ mod tests {
         let shim = HarnessCliShim::new(ShimMode::RequestUserInput);
         let cwd = workdir(&shim);
         let codex = CodexAdapter;
+        let (event_sender, mut events) = mpsc::unbounded_channel();
         let (answer_sender, answer_receiver) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(1200));
+        let answer_task = tokio::spawn(async move {
+            loop {
+                let event = tokio::time::timeout(SHIM_COMPLETION_TIMEOUT, events.recv())
+                    .await
+                    .expect("timed out waiting for a user question")
+                    .expect("event channel closed before the user question");
+                if matches!(event, HarnessStreamEvent::UserQuestion { .. }) {
+                    break;
+                }
+            }
+            // Advance only the time spent waiting for the answer. Shim startup uses real time.
+            tokio::time::pause();
+            tokio::time::advance(SHIM_COMPLETION_TIMEOUT + Duration::from_secs(1)).await;
+            tokio::time::resume();
             answer_sender
                 .send(HarnessLiveAnswer {
                     selected_index: 1,
@@ -2324,14 +2337,18 @@ mod tests {
                 cwd: cwd.clone(),
                 output_schema: json!({}),
                 output_format: StepArtifactFormat::Json,
-                timeout: Duration::from_secs(1),
+                timeout: SHIM_COMPLETION_TIMEOUT,
                 mode: StepMode::ReadOnly,
                 permission: PermissionPosture::ReadOnly,
                 options: HarnessOptions::default(),
-                execution: execution_with_live_answer_receiver(answer_receiver),
+                execution: execution_with_event_sender_and_live_answer_receiver(
+                    event_sender,
+                    answer_receiver,
+                ),
             })
             .await
             .unwrap();
+        answer_task.await.unwrap();
 
         assert_eq!(
             response.output,
@@ -2842,7 +2859,7 @@ mod tests {
                 cwd: cwd.clone(),
                 output_schema: json!({}),
                 output_format: StepArtifactFormat::Json,
-                timeout: Duration::from_secs(5),
+                timeout: SHIM_COMPLETION_TIMEOUT,
                 mode: StepMode::ReadOnly,
                 permission: PermissionPosture::ReadOnly,
                 options: HarnessOptions::default(),

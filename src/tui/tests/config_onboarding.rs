@@ -3168,7 +3168,6 @@ fn onboarding_primary_change_resets_detection_and_ignores_stale_result() {
 async fn onboarding_apply_writes_roles_harnesses_checks_and_overrides_after_verification() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root.clone()).unwrap();
-    set_onboarding_skill_registry_for_project(&mut app, &root);
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     let check = passing_onboarding_check_command(&root, "onboarding-pass");
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
@@ -3231,18 +3230,18 @@ async fn onboarding_apply_writes_roles_harnesses_checks_and_overrides_after_veri
         tui_config["workflow_overrides"]["plan_implement_review"]["checks"]["commands"],
         forgra_config["queue"]["checks"]
     );
-    assert_eq!(
-        tui_config["workflow_overrides"]["plan_implement_review"]["plan"]["skill"],
-        json!(null)
+    assert!(
+        tui_config["workflow_overrides"]["plan_implement_review"]["plan"]
+            .get("skill")
+            .is_none()
     );
 }
 
 #[tokio::test]
-async fn onboarding_apply_persists_grill_me_plan_skill_when_discovered() {
+async fn onboarding_apply_leaves_installed_grill_me_unselected() {
     let (_temp, root) = temp_root();
     write_test_skill(&root, "grill-me");
     let mut app = TuiApp::new(root.clone()).unwrap();
-    set_onboarding_skill_registry_for_project(&mut app, &root);
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     let check = passing_onboarding_check_command(&root, "onboarding-grill-me-skill");
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
@@ -3257,9 +3256,10 @@ async fn onboarding_apply_persists_grill_me_plan_skill_when_discovered() {
     assert!(app.onboarding.is_none());
     let tui_config: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
-    assert_eq!(
-        tui_config["workflow_overrides"]["plan_implement_review"]["plan"]["skill"],
-        "grill-me"
+    assert!(
+        tui_config["workflow_overrides"]["plan_implement_review"]["plan"]
+            .get("skill")
+            .is_none()
     );
 }
 

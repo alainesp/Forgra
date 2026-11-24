@@ -56,7 +56,6 @@ fn plan_step() -> Step {
     .with_description("Create the implementation plan for approval")
     .with_harness_role(HarnessRole::WorkflowPlan)
     .with_bypass_policy(StepBypassPolicy::UseTaskPrompt)
-    .with_skill("grill-me")
     .with_automation(StepAutomationMode::Manual)
 }
 
@@ -175,7 +174,7 @@ mod tests {
         assert_eq!(step.kind, StepKind::Harness);
         assert_eq!(step.harness, HarnessKind::Codex);
         assert_eq!(step.harness_role, Some(HarnessRole::WorkflowPlan));
-        assert_eq!(step.skill.as_deref(), Some("grill-me"));
+        assert_eq!(step.skill, None);
         assert_eq!(
             step.prompt_catalog_id,
             "workflow.plan_implement_review.plan"

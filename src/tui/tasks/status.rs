@@ -331,6 +331,38 @@ fn pooled_worktree_lease_owner_for_path(worktree: &Utf8Path) -> Option<Uuid> {
         .map(|owner| owner.task_id)
 }
 
+pub(in crate::tui::tasks) fn step_cost_details(
+    step: &crate::artifacts::StepTaskMetadata,
+) -> Option<String> {
+    let cost = estimate_step_cost_result(step)?;
+    let mut lines = vec![format!(
+        "Step cost: {}",
+        cost.text().unwrap_or_else(|| "$--".into())
+    )];
+    lines.extend(cost.price_sources().into_iter().map(str::to_owned));
+    let reasons: Vec<_> = cost
+        .incomplete_reasons
+        .iter()
+        .filter(|reason| {
+            !matches!(
+                reason.as_str(),
+                "google_api_equivalent" | "anthropic_api_equivalent" | "requested_model_assumed"
+            )
+        })
+        .cloned()
+        .collect();
+    if !reasons.is_empty() {
+        lines.push(format!("cost estimate incomplete: {}", reasons.join(", ")));
+    }
+    if !cost.unpriced_usage.is_empty() {
+        lines.push(format!(
+            "unpriced usage: {}",
+            usage_summary_label(cost.unpriced_usage)
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
 fn step_harness_invocation_summary_text(step: &crate::artifacts::StepTaskMetadata) -> String {
     let Some(summary) = &step.latest_harness_invocation else {
         return "harness invocation:\naudit unavailable".to_owned();
@@ -346,23 +378,8 @@ fn step_harness_invocation_summary_text(step: &crate::artifacts::StepTaskMetadat
         ),
     ];
     lines.push(format!("usage: {}", usage_summary_label(summary.usage)));
-    if let Some(cost) = estimate_step_cost_result(step) {
-        lines.push(format!(
-            "cost: {}",
-            cost.text().unwrap_or_else(|| "$--".to_owned())
-        ));
-        if !cost.incomplete_reasons.is_empty() {
-            lines.push(format!(
-                "cost estimate incomplete: {}",
-                cost.incomplete_reasons.join(", ")
-            ));
-        }
-        if !cost.unpriced_usage.is_empty() {
-            lines.push(format!(
-                "unpriced usage: {}",
-                usage_summary_label(cost.unpriced_usage)
-            ));
-        }
+    if let Some(details) = step_cost_details(step) {
+        lines.push(details);
     }
     let mut requested = vec![format!("harness {}", summary.harness.harness_id())];
     if let Some(role) = summary.role {

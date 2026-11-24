@@ -223,6 +223,7 @@ pub(super) enum CodexSessionEvent {
     UsageUpdated {
         usage: StepUsageMetrics,
         request_usage: Vec<RequestUsageRecord>,
+        persisted: Option<tokio::sync::oneshot::Sender<Result<()>>>,
     },
     Output {
         chunk: String,
@@ -398,6 +399,16 @@ impl TuiApp {
         let session_id = tab.session_id;
         let cwd = tab.cwd.clone();
         let is_running = tab.status.is_running();
+        if harness == InteractiveHarness::Antigravity
+            && tab.cancellation_token.is_cancelled()
+            && tab.active_turn_generation.is_some()
+        {
+            self.error_message = Some(
+                "Antigravity is finishing the cancellation. Your prompt is still in the composer."
+                    .into(),
+            );
+            return true;
+        }
         if harness == InteractiveHarness::Antigravity && (tab.thread_id.is_some() || is_running) {
             options.harness_options.model = tab.acp_edits.model.clone();
             options.harness_options.effort = tab.acp_edits.effort.clone();
@@ -519,6 +530,19 @@ impl TuiApp {
         if tab.active_turn_generation != Some(turn_generation) {
             return;
         }
+        let event = if tab.harness == InteractiveHarness::Antigravity
+            && tab.cancellation_token.is_cancelled()
+        {
+            match event {
+                CodexSessionEvent::Finished { .. } | CodexSessionEvent::Failed { .. } => {
+                    CodexSessionEvent::Stopped
+                }
+                CodexSessionEvent::UserQuestion { .. } => return,
+                event => event,
+            }
+        } else {
+            event
+        };
         let mut clear_transcript_selection = false;
         let harness = tab.harness.label();
         match event {
@@ -563,15 +587,19 @@ impl TuiApp {
             CodexSessionEvent::UsageUpdated {
                 usage,
                 request_usage,
+                persisted,
             } => {
                 let session_id = tab.session_id;
                 let turn_index = tab.active_turn_index;
-                self.mark_interactive_session_turn_usage(
+                let saved = self.mark_interactive_session_turn_usage(
                     session_id,
                     turn_index,
                     usage,
                     request_usage,
                 );
+                if let Some(persisted) = persisted {
+                    let _ = persisted.send(saved);
+                }
             }
             CodexSessionEvent::Output { chunk } => {
                 let before = codex_session_retention_marker(tab);
@@ -1496,13 +1524,28 @@ impl TuiApp {
         let session_id = tab.session_id;
         let harness = tab.harness.label();
         tab.cancellation_token.cancel();
-        stop_active_codex_session_turn(tab);
+        if tab.harness == InteractiveHarness::Antigravity {
+            // Keep this generation attached until agy finishes the cancellation exchange.
+            // Its last usage snapshot must reach this turn before a follow-up can resume.
+            tab.steer = None;
+            tab.pending_question = None;
+            tab.queued_turns.clear();
+        } else {
+            stop_active_codex_session_turn(tab);
+        }
         tab.follow_tail = true;
-        self.mark_interactive_session_killed(session_id);
+        let stopping = tab.harness == InteractiveHarness::Antigravity;
+        if !stopping {
+            self.mark_interactive_session_killed(session_id);
+        }
         if let Some(key) = key {
             self.clear_codex_session_question_dialog_state(&key);
         }
-        self.status_message = Some(format!("{harness} turn stopped"));
+        self.status_message = Some(if stopping {
+            format!("Stopping {harness} turn")
+        } else {
+            format!("{harness} turn stopped")
+        });
     }
 }
 
@@ -2006,6 +2049,7 @@ async fn wait_for_codex_session_turn(
                         CodexSessionEvent::UsageUpdated {
                             usage,
                             request_usage: usage_tracker.request_usage(),
+                            persisted: None,
                         },
                     ));
                 }

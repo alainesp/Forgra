@@ -185,6 +185,12 @@ pub struct RequestUsageWatermark {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestUsageRecord {
+    /// Full USD amount for this Forgra turn, carried once across its ACP prompt reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_turn_usd: Option<serde_json::Number>,
+    /// Provider selection ID when it differs from the confirmed model display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

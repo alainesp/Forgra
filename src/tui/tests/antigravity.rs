@@ -1,5 +1,7 @@
 use super::*;
+use crate::artifacts::RequestUsageRecord;
 use crate::harness_catalog::{antigravity::OBSERVED_MODELS, parse_antigravity_models};
+use crate::tui::task_cost::{PricingPeriod, estimate_interactive_turn_cost};
 
 const NEON: &str = "Gemini 4 Neon";
 const ARGON: &str = "Gemini 4 Argon";
@@ -392,6 +394,7 @@ fn antigravity_open_chat_switches_using_the_pending_models_efforts() {
     let mut chat = codex_session_stub("AGY");
     chat.harness = InteractiveHarness::Antigravity;
     chat.acp_settings = Some(crate::acp::Session {
+        last_session_usd: None,
         cwd: root,
         session_id: "s".into(),
         config: json!([
@@ -429,4 +432,62 @@ fn antigravity_open_chat_switches_using_the_pending_models_efforts() {
     );
     Picker::Composer.choose(&mut app, true, 3);
     assert_eq!(app.focused_acp_session().unwrap().acp_edits.effort, None);
+}
+
+#[test]
+fn acp_stop_persists_final_usage_before_releasing_the_turn() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let tab_id = open_question_chat(&mut app, &root);
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::Antigravity,
+        "Cost on cancellation".into(),
+        root.clone(),
+        None,
+        vec![],
+        vec![],
+        tab_id,
+    );
+    record.acp = Some(true);
+    let index = record.push_running_turn(None, None);
+    let tab = app.codex_session_tab_mut_by_id(tab_id).unwrap();
+    tab.session_id = record.id;
+    tab.active_turn_index = Some(index);
+    app.interactive_sessions = vec![record];
+    app.stop_codex_session_turn(tab_id);
+    app.close_tab_by_id(tab_id);
+    assert!(app.pane_tree.pane_for_tab(tab_id).is_none());
+    app.handle_codex_session_event(
+        tab_id,
+        CodexSessionEvent::UsageUpdated {
+            persisted: None,
+            usage: Default::default(),
+            request_usage: vec![RequestUsageRecord {
+                provider: Some("antigravity".into()),
+                model: Some("GPT-OSS 120B".into()),
+                reported_turn_usd: serde_json::Number::from_f64(0.20),
+                ..Default::default()
+            }],
+        },
+    );
+    app.handle_codex_session_event(tab_id, CodexSessionEvent::Stopped);
+    assert!(
+        app.codex_session_tab_mut_by_id(tab_id)
+            .unwrap()
+            .active_turn_generation
+            .is_none()
+    );
+    let sessions = load_interactive_sessions(&root).unwrap();
+    assert_eq!(sessions[0].status, InteractiveSessionStatus::Killed);
+    assert_eq!(
+        estimate_interactive_turn_cost(
+            &sessions[0],
+            &sessions[0].turns[0],
+            PricingPeriod::Verified
+        )
+        .unwrap()
+        .text()
+        .as_deref(),
+        Some("$0.20")
+    );
 }

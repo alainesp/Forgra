@@ -87,6 +87,8 @@ pub(in crate::tui) struct UsageCostResult {
     pub(in crate::tui) incomplete_reasons: Vec<String>,
     pub(in crate::tui) unpriced_usage: StepUsageMetrics,
     priced_requests: usize,
+    missing_token_counts: bool,
+    pub(in crate::tui) reported_usd: bool,
 }
 
 impl UsageCostResult {
@@ -100,6 +102,8 @@ impl UsageCostResult {
 
     fn merge(&mut self, other: Self) {
         self.amount_usd += other.amount_usd;
+        self.reported_usd |= other.reported_usd;
+        self.missing_token_counts |= other.missing_token_counts;
         self.priced_requests = self.priced_requests.saturating_add(other.priced_requests);
         self.unpriced_usage
             .saturating_add_assign(other.unpriced_usage);
@@ -117,7 +121,23 @@ impl UsageCostResult {
     }
 
     pub(in crate::tui) fn is_partial(&self) -> bool {
-        !self.unpriced_usage.is_empty()
+        self.missing_token_counts || !self.unpriced_usage.is_empty()
+    }
+
+    pub(in crate::tui) fn price_sources(&self) -> Vec<&'static str> {
+        let mut sources = Vec::new();
+        if self.reported_usd {
+            sources.push("USD reported by agy");
+        }
+        for reason in &self.incomplete_reasons {
+            match reason.as_str() {
+                "google_api_equivalent" => sources.push("Google API rates"),
+                "anthropic_api_equivalent" => sources.push("Anthropic API rates"),
+                "requested_model_assumed" => sources.push("Assumed the requested model"),
+                _ => {}
+            }
+        }
+        sources
     }
 
     pub(in crate::tui) fn text(&self) -> Option<String> {
@@ -151,15 +171,25 @@ pub(in crate::tui) fn estimate_step_cost_result_at(
     step: &StepTaskMetadata,
     period: PricingPeriod,
 ) -> Option<UsageCostResult> {
-    let usage = step_token_usage(step)?;
-    if let Some(lookup) = CostLookup::from_step(step) {
-        lookup.estimate(period)
-    } else {
-        Some(UsageCostResult {
-            unpriced_usage: usage,
-            ..UsageCostResult::default()
-        })
+    let lookup = CostLookup::from_step(step)?;
+    // Without the audits, only the latest invocation's model survives. Earlier
+    // aggregate tokens cannot inherit that model when the step was retried.
+    if lookup.provider == Provider::Antigravity
+        && let Some(latest) = &step.latest_harness_invocation
+        && (latest.invocation_index > 1 || step.attempts > 1)
+        && lookup.request_usage.is_empty()
+    {
+        let mut cost = CostLookup {
+            usage: latest.usage,
+            ..lookup
+        }
+        .estimate(period)
+        .unwrap_or_default();
+        cost.unpriced_usage
+            .saturating_add_assign(token_usage_residual(lookup.usage, latest.usage));
+        return Some(cost);
     }
+    lookup.estimate(period)
 }
 
 pub(in crate::tui) fn estimate_interactive_turn_cost(
@@ -167,22 +197,21 @@ pub(in crate::tui) fn estimate_interactive_turn_cost(
     turn: &super::InteractiveSessionTurnRecord,
     period: PricingPeriod,
 ) -> Option<UsageCostResult> {
-    if record.acp == Some(true) && turn.request_usage.is_empty() {
-        return token_usage_present(turn.usage).then_some(UsageCostResult {
-            unpriced_usage: turn.usage,
-            ..Default::default()
-        });
-    }
-    estimate_cost_result(
-        turn.usage,
-        &turn.request_usage,
-        provider_from_harness(record.harness.harness_kind())?,
-        turn.requested_model.as_deref(),
-        turn.effective_service_tier
+    CostLookup {
+        usage: turn.usage,
+        request_usage: &turn.request_usage,
+        provider: provider_from_harness(record.harness.harness_kind())?,
+        model: turn
+            .requested_model
+            .as_deref()
+            .or_else(|| turn.acp_launch.as_ref()?.harness_options.model.as_deref()),
+        model_requested: true,
+        service_tier: turn
+            .effective_service_tier
             .as_deref()
             .or(turn.requested_service_tier.as_deref()),
-        period,
-    )
+    }
+    .estimate(period)
 }
 
 #[cfg(test)]
@@ -214,9 +243,7 @@ pub(in crate::tui) fn estimate_harness_invocations_cost_result(
             continue;
         }
         has_token_usage = true;
-        if let Some(result) = CostLookup::from_harness_invocation(invocation)
-            .and_then(|lookup| lookup.estimate(period))
-        {
+        if let Some(result) = CostLookup::from_harness_invocation(invocation).estimate(period) {
             total.merge(result);
         } else {
             let usage = if token_usage_present(invocation.usage) {
@@ -294,6 +321,7 @@ fn provider_from_id(provider: &str) -> Option<Provider> {
         "google" | "google-ai-studio" | "gemini" => Some(Provider::Google),
         "openai" | "codex" => Some(Provider::OpenAi),
         "anthropic" | "claude" => Some(Provider::Anthropic),
+        "antigravity" | "agy" => Some(Provider::Antigravity),
         _ => None,
     }
 }
@@ -303,6 +331,7 @@ struct CostLookup<'a> {
     usage: StepUsageMetrics,
     provider: Provider,
     model: Option<&'a str>,
+    model_requested: bool,
     service_tier: Option<&'a str>,
     request_usage: &'a [RequestUsageRecord],
 }
@@ -310,12 +339,6 @@ struct CostLookup<'a> {
 impl<'a> CostLookup<'a> {
     fn from_step(step: &'a StepTaskMetadata) -> Option<Self> {
         let invocation = step.latest_harness_invocation.as_ref();
-        if invocation.is_some_and(|i| {
-            i.harness.real_kind() == HarnessKind::Antigravity && i.actual_thread_id.is_some()
-        }) && step.request_usage.is_empty()
-        {
-            return None;
-        }
         Some(Self {
             usage: step_token_usage(step)?,
             provider: lookup_provider(
@@ -324,6 +347,7 @@ impl<'a> CostLookup<'a> {
                 step.harness,
             )
             .unwrap_or(Provider::Unknown),
+            model_requested: invocation.is_some_and(|i| i.actual_model.is_none()),
             model: invocation
                 .and_then(|invocation| invocation.actual_model.as_deref())
                 .or_else(|| {
@@ -338,15 +362,10 @@ impl<'a> CostLookup<'a> {
         })
     }
 
-    fn from_harness_invocation(invocation: &'a HarnessInvocationAudit) -> Option<Self> {
+    fn from_harness_invocation(invocation: &'a HarnessInvocationAudit) -> Self {
         let actual = invocation.actual.as_ref();
-        if invocation.harness.real_kind() == HarnessKind::Antigravity
-            && actual.is_some_and(|a| a.thread_id.is_some())
-            && invocation.request_usage.is_empty()
-        {
-            return None;
-        }
-        Some(Self {
+        Self {
+            model_requested: actual.is_none_or(|a| a.model.is_none()),
             usage: if token_usage_present(invocation.usage) {
                 invocation.usage
             } else {
@@ -365,18 +384,26 @@ impl<'a> CostLookup<'a> {
                 .and_then(|actual| actual.service_tier.as_deref())
                 .or(invocation.requested_service_tier.as_deref()),
             request_usage: &invocation.request_usage,
-        })
+        }
     }
 
     fn estimate(self, period: PricingPeriod) -> Option<UsageCostResult> {
-        estimate_cost_result(
+        let mut result = estimate_cost_result(
             self.usage,
             self.request_usage,
             self.provider,
             self.model,
             self.service_tier,
             period,
-        )
+        )?;
+        if self.provider == Provider::Antigravity
+            && self.model_requested
+            && self.request_usage.is_empty()
+            && result.amount().is_some()
+        {
+            result.add_incomplete_reason("requested_model_assumed");
+        }
+        Some(result)
     }
 }
 
@@ -430,15 +457,39 @@ fn estimate_cost_result(
     if !request_usage.is_empty() {
         let mut total = UsageCostResult::default();
         let mut represented_usage = StepUsageMetrics::default();
-        for request in request_usage {
-            represented_usage.saturating_add_assign(request.usage());
-            total.merge(estimate_request_cost(
-                request,
-                provider,
-                model,
-                service_tier,
-                period,
-            ));
+        // Step metadata concatenates invocation snapshots. A reported ACP charge
+        // covers its own Forgra turn, including any steering or recovery prompts.
+        for turn in request_usage.chunk_by(|left, right| {
+            left.turn_id.is_some()
+                && left.turn_id == right.turn_id
+                && left.thread_id == right.thread_id
+        }) {
+            let mut subtotal = UsageCostResult::default();
+            for request in turn {
+                represented_usage.saturating_add_assign(request.usage());
+                subtotal.merge(estimate_request_cost(
+                    request,
+                    provider,
+                    model,
+                    service_tier,
+                    period,
+                ));
+            }
+            if (subtotal.amount().is_none() || subtotal.is_partial())
+                && let Some(usd) = turn
+                    .iter()
+                    .find_map(|r| r.reported_turn_usd.as_ref()?.as_f64())
+                && usd.is_finite()
+                && usd >= 0.0
+            {
+                subtotal = UsageCostResult {
+                    amount_usd: usd,
+                    priced_requests: 1,
+                    reported_usd: true,
+                    ..Default::default()
+                };
+            }
+            total.merge(subtotal);
         }
         if token_usage_present(usage) {
             if token_usage_exceeds(represented_usage, usage) {
@@ -491,6 +542,40 @@ fn aggregate_fallback_record(usage: StepUsageMetrics) -> RequestUsageRecord {
         incomplete_reasons,
         ..RequestUsageRecord::default()
     }
+}
+
+/// Recover the model and token boundaries of an older ACP invocation for the
+/// in-memory task projection used by Charts, forecasts and the output browser.
+pub(in crate::tui) fn historical_acp_aggregate(
+    invocation: &HarnessInvocationAudit,
+) -> Option<RequestUsageRecord> {
+    if invocation.harness.real_kind() != HarnessKind::Antigravity
+        || !invocation.request_usage.is_empty()
+        || !token_usage_present(invocation.usage)
+    {
+        return None;
+    }
+    let lookup = CostLookup::from_harness_invocation(invocation);
+    let mut record = aggregate_fallback_record(invocation.usage);
+    record.provider = Some(
+        invocation
+            .actual
+            .as_ref()
+            .and_then(|a| a.provider.clone())
+            .unwrap_or_else(|| "antigravity".into()),
+    );
+    record.model = lookup.model.map(str::to_owned);
+    record.service_tier = lookup.service_tier.map(str::to_owned);
+    if record.model.is_none() {
+        record
+            .incomplete_reasons
+            .push("observed_model_missing".into());
+    } else if lookup.model_requested {
+        record
+            .incomplete_reasons
+            .push("requested_model_assumed".into());
+    }
+    Some(record)
 }
 
 fn token_usage_exceeds(left: StepUsageMetrics, right: StepUsageMetrics) -> bool {
@@ -550,45 +635,47 @@ fn estimate_request_cost(
         .as_deref()
         .map(|id| provider_from_id(id).unwrap_or(Provider::Unknown))
         .unwrap_or(provider);
+    let agy = provider == Provider::Antigravity;
+    if agy {
+        result.missing_token_counts = request
+            .incomplete_reasons
+            .iter()
+            .any(|r| matches!(r.as_str(), "input_tokens_missing" | "output_tokens_missing"));
+        if usage.is_empty() && result.missing_token_counts {
+            return result;
+        }
+    }
     let tier = request.service_tier.as_deref().or(fallback_service_tier);
-    let rates = observed_model.and_then(|model| {
-        if provider == Provider::OpenAi {
-            return openai::rates_for_request(model, tier, request_input, period, &mut result);
-        }
-        let tier = match tier.unwrap_or("standard") {
-            "default" | "auto" => "standard",
-            value => value,
-        };
-        let model = normalize_model_id(if provider == Provider::Anthropic {
-            crate::session_usage::claude_api_model(model)
-        } else {
-            model
-        });
-        let input = request_input.unwrap_or_default();
-        match provider {
-            Provider::Anthropic => anthropic::rates(&model, tier, input, period),
-            Provider::Google | Provider::Antigravity => {
-                if provider == Provider::Antigravity && !model.starts_with("gemini-") {
-                    return None;
-                }
-                let model = ["-low", "-medium", "-high", "-xhigh", "-max"]
-                    .iter()
-                    .find_map(|effort| model.strip_suffix(effort))
-                    .unwrap_or(&model);
-                let rates = google::rates(model, tier, input, period)?;
-                if provider == Provider::Antigravity {
-                    result.add_incomplete_reason("google_api_equivalent");
-                }
-                Some(rates)
-            }
-            _ => None,
-        }
-    });
-    let Some(rates) = rates else {
+    let rates = if provider == Provider::OpenAi {
+        observed_model
+            .and_then(|model| {
+                openai::rates_for_request(model, tier, request_input, period, &mut result)
+            })
+            .map(|rates| (provider, rates))
+    } else {
+        let models = [request.model_id.as_deref().filter(|_| agy), observed_model];
+        models.into_iter().flatten().find_map(|model| {
+            text_model_rates(
+                provider,
+                model,
+                tier,
+                request_input.unwrap_or_default(),
+                period,
+            )
+        })
+    };
+    let Some((billing_provider, rates)) = rates else {
         result.unpriced_usage = usage;
         return result;
     };
-    let anthropic_retention = provider == Provider::Anthropic;
+    let anthropic_retention = billing_provider == Provider::Anthropic;
+    if agy {
+        result.add_incomplete_reason(if anthropic_retention {
+            "anthropic_api_equivalent"
+        } else {
+            "google_api_equivalent"
+        });
+    }
     let (short, long, other_short, other_long) = if anthropic_retention {
         (
             request.cache_write_5m_tokens,
@@ -650,10 +737,25 @@ fn estimate_request_cost(
             .cache_write_input_per_million
             .map(|rate| per_million_cost(cache_writes - long_writes, rate))
     };
-    let (Some(cached_cost), Some(cache_write_cost)) = (cached_cost, cache_write_cost) else {
-        result.unpriced_usage = usage;
-        return result;
-    };
+    if cached_cost.is_none() || cache_write_cost.is_none() {
+        if !agy {
+            result.unpriced_usage = usage;
+            return result;
+        }
+        if cached_cost.is_none() {
+            result.unpriced_usage.tokens_cached = request.cached_input_tokens;
+        }
+        if cache_write_cost.is_none() {
+            result.unpriced_usage.tokens_cache_written = cache_writes - long_writes;
+        }
+        result.unpriced_usage.tokens_read = result
+            .unpriced_usage
+            .tokens_cached
+            .saturating_add(result.unpriced_usage.tokens_cache_written);
+        if result.unpriced_usage == usage {
+            return result;
+        }
+    }
     let long_cost = if long_writes > 0 {
         let Some(rate) = rates.long_write_per_million else {
             result.unpriced_usage = usage;
@@ -665,11 +767,51 @@ fn estimate_request_cost(
     };
     result.amount_usd = long_cost
         + per_million_cost(ordinary_input, rates.input_per_million)
-        + cached_cost
-        + cache_write_cost
+        + cached_cost.unwrap_or_default()
+        + cache_write_cost.unwrap_or_default()
         + per_million_cost(request.output_tokens, rates.output_per_million);
     result.priced_requests = 1;
     result
+}
+
+fn text_model_rates(
+    provider: Provider,
+    model: &str,
+    tier: Option<&str>,
+    input: u64,
+    period: PricingPeriod,
+) -> Option<(Provider, TokenRates)> {
+    let tier = match tier.unwrap_or("standard") {
+        "default" | "auto" => "standard",
+        value => value,
+    };
+    if provider == Provider::Anthropic {
+        let model = normalize_model_id(crate::session_usage::claude_api_model(model));
+        return anthropic::rates(&model, tier, input, period).map(|rates| (provider, rates));
+    }
+    if !matches!(provider, Provider::Antigravity | Provider::Google) {
+        return None;
+    }
+    // Historical agy selections sometimes stored the CLI's entire ID and label column.
+    model.split('\t').find_map(|choice| {
+        let id = normalize_model_id(choice);
+        let base = crate::harness_catalog::antigravity::split_effort_suffix(&id)
+            .filter(|(_, effort)| provider == Provider::Antigravity || *effort != "Thinking")
+            .map_or(id.as_str(), |(base, _)| base);
+        if provider == Provider::Antigravity && base.starts_with("claude-") {
+            return anthropic::rates(base, tier, input, period)
+                .map(|rates| (Provider::Anthropic, rates));
+        }
+        if provider == Provider::Antigravity && !base.starts_with("gemini-") {
+            return None;
+        }
+        let id = if provider == Provider::Antigravity && base == "gemini-3.1-pro" {
+            "gemini-3.1-pro-preview"
+        } else {
+            base
+        };
+        google::rates(id, tier, input, period).map(|rates| (Provider::Google, rates))
+    })
 }
 
 fn normalize_model_id(value: &str) -> String {
@@ -920,6 +1062,104 @@ mod tests {
         assert_eq!(estimate(&r, Provider::Google).amount(), None);
         r.provider = Some("vertex".into());
         assert_eq!(estimate(&r, Provider::Antigravity).amount(), None);
+    }
+
+    #[test]
+    fn acp_catalog_prices_aggregates_and_saved_requested_models() {
+        let usage = StepUsageMetrics {
+            tokens_read: 300_000,
+            ..Default::default()
+        };
+        for (model, expected) in [
+            ("Gemini 3.1 Pro (High)", "~$0.60"),
+            ("gemini-3.1-pro-high", "~$0.60"),
+            ("Claude Sonnet 4.6 (Thinking)", "~$0.90"),
+            ("claude-sonnet-4-6-thinking", "~$0.90"),
+        ] {
+            let mut step = step(
+                Some(HarnessKind::Antigravity),
+                None,
+                None,
+                Some(model),
+                usage,
+            );
+            step.latest_harness_invocation
+                .as_mut()
+                .unwrap()
+                .actual_thread_id = Some("saved".into());
+            let cost = estimate_step_cost_result_at(&step, PricingPeriod::Verified).unwrap();
+            assert_eq!(cost.text().as_deref(), Some(expected), "{model}");
+            assert!(
+                cost.incomplete_reasons
+                    .iter()
+                    .any(|r| r == "requested_model_assumed")
+            );
+            step.latest_harness_invocation
+                .as_mut()
+                .unwrap()
+                .actual_model = Some("Orchestrator (Neon)".into());
+            assert_eq!(estimate_step_cost_text(&step), None);
+        }
+    }
+
+    #[test]
+    fn acp_full_reported_charge_replaces_only_its_own_partial_turn() {
+        let record = |model: &str, id: &str, input: u64| RequestUsageRecord {
+            provider: Some("antigravity".into()),
+            thread_id: Some("session".into()),
+            turn_id: Some(id.into()),
+            model: Some(model.into()),
+            input_tokens: input,
+            cache_write_input_tokens: Some(0),
+            incomplete_reasons: vec!["request_boundaries_unknown".into()],
+            ..Default::default()
+        };
+        let price = |records: &[RequestUsageRecord]| {
+            estimate_cost_result(
+                aggregate_request_usage(records),
+                records,
+                Provider::Antigravity,
+                None,
+                None,
+                PricingPeriod::Verified,
+            )
+            .unwrap()
+        };
+        let mut records = vec![
+            record("Gemini 4 Neon (High)", "a", 40_000),
+            record("gpt-oss-120b-medium", "a", 400),
+        ];
+        assert_eq!(price(&records).text().as_deref(), Some("~$0.12+"));
+        records[0].model_id = Some("gemini-4-neon-high".into());
+        records[0].model = Some("Neon".into());
+        assert_eq!(price(&records).text().as_deref(), Some("~$0.12+"));
+        records[0].reported_turn_usd = serde_json::Number::from_f64(0.20);
+        let reported = price(&records);
+        assert_eq!(reported.text().as_deref(), Some("$0.20"));
+        assert!(reported.reported_usd);
+        records.push(record("gemini-4-neon-high", "retry", 40_000));
+        assert_eq!(price(&records).text().as_deref(), Some("~$0.32"));
+        records[1].model = Some("gemini-4-neon-high".into());
+        assert_eq!(price(&records[..2]).text().as_deref(), Some("~$0.12"));
+        records[1].input_tokens = 0;
+        assert_eq!(price(&records[..2]).text().as_deref(), Some("~$0.12"));
+
+        let mut usd_only = record("Orchestrator (Carbon)", "b", 0);
+        usd_only
+            .incomplete_reasons
+            .push("input_tokens_missing".into());
+        usd_only
+            .incomplete_reasons
+            .push("output_tokens_missing".into());
+        assert_eq!(price(std::slice::from_ref(&usd_only)).text(), None);
+        usd_only.model = Some("gemini-4-neon".into());
+        usd_only.reported_turn_usd = serde_json::Number::from_f64(0.20);
+        assert_eq!(
+            price(std::slice::from_ref(&usd_only)).text().as_deref(),
+            Some("$0.20")
+        );
+        usd_only.reported_turn_usd = Some(0.into());
+        assert_eq!(price(&[usd_only]).text().as_deref(), Some("$0.00"));
     }
 
     #[test]

@@ -12,6 +12,7 @@ fn wire(stream: DuplexStream) -> Wire {
         process: None,
         next_id: 0,
         commands: Default::default(),
+        opening_balances: Default::default(),
     }
 }
 
@@ -19,6 +20,8 @@ type ReplySender = oneshot::Sender<Value>;
 struct TestHost {
     idle_timeout: Option<Duration>,
     opened: bool,
+    snapshots: Vec<Vec<RequestUsageRecord>>,
+    usage_receipts: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
     events: Vec<TranscriptEvent>,
     questions: mpsc::UnboundedSender<(Value, ReplySender)>,
 }
@@ -32,6 +35,15 @@ impl Host for TestHost {
     }
     fn session(&mut self, _: &Session) -> Result<()> {
         self.opened = true;
+        Ok(())
+    }
+    async fn usage(&mut self, _: StepUsageMetrics, records: &[RequestUsageRecord]) -> Result<()> {
+        if let Some(receipts) = &self.usage_receipts {
+            let (saved, receipt) = oneshot::channel();
+            receipts.send(saved).unwrap();
+            receipt.await?;
+        }
+        self.snapshots.push(records.to_vec());
         Ok(())
     }
     fn event(&mut self, e: TranscriptEvent) -> Result<()> {
@@ -79,6 +91,7 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
     write_json(
         &path,
         &Session {
+            last_session_usd: None,
             session_id: "s".into(),
             cwd: root.clone(),
             commands: Value::Null,
@@ -92,6 +105,8 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
     let mut host = TestHost {
         idle_timeout: None,
         opened: false,
+        snapshots: vec![],
+        usage_receipts: None,
         events: vec![],
         questions: qtx,
     };
@@ -136,6 +151,9 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
         second.send(json!({"choice":2})).unwrap();
         assert_eq!(server.read().await.unwrap()["id"], 102);
         let steering = server.read().await.unwrap();
+        let live = json!({"sessionUpdate":"usage_update","promptId":steering["id"],"usage":{"inputTokens":8,"outputTokens":3,"model":"Claude Sonnet 4.6 (Thinking)"}});
+        update(&mut server, live.clone()).await;
+        update(&mut server, live).await;
         assert_eq!(steering["params"]["prompt"][0]["text"], "steer me");
         server
             .send(json!({"id":original["id"],"result":{"stopReason":"end_turn"}}))
@@ -149,7 +167,7 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
         .await;
         steer.send("last steer".into()).unwrap();
         let late = server.read().await.unwrap();
-        server.send(json!({"id":steering["id"],"result":{"stopReason":"end_turn","usage":{"inputTokens":8,"outputTokens":3}}})).await.unwrap();
+        server.send(json!({"id":steering["id"],"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":3}}})).await.unwrap();
         server
             .send(json!({"id":late["id"],"error":{"code":-1,"message":"declined"}}))
             .await
@@ -168,6 +186,16 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
     assert_eq!(result.text, "done");
     assert_eq!(result.usage.tool_calls, 2);
     assert_eq!(result.usage.tokens_read, 8);
+    assert_eq!(result.request_usage.len(), 2);
+    assert_eq!(host.snapshots.last(), Some(&result.request_usage));
+    assert_eq!(
+        result.request_usage[1].model.as_deref(),
+        Some("Claude Sonnet 4.6 (Thinking)")
+    );
+    assert_eq!(
+        result.request_usage[0].turn_id,
+        result.request_usage[1].turn_id
+    );
     assert!(
         host.events
             .iter()
@@ -186,6 +214,8 @@ async fn cancel_with_pending_permission_discards_its_reply() {
     let mut host = TestHost {
         idle_timeout: None,
         opened: false,
+        snapshots: vec![],
+        usage_receipts: None,
         events: vec![],
         questions: q,
     };
@@ -208,6 +238,9 @@ async fn cancel_with_pending_permission_discards_its_reply() {
     let script = async {
         boot(&mut s, "session/new").await;
         let msg = s.read().await.unwrap();
+        let cost = json!({"sessionUpdate":"usage_update","size":1000,"used":50,"cost":{"currency":"USD","amount":0.20}});
+        update(&mut s, cost.clone()).await;
+        update(&mut s, cost).await;
         permission(&mut s, 7).await;
         let (_, answer) = questions.recv().await.unwrap();
         token.cancel();
@@ -225,6 +258,13 @@ async fn cancel_with_pending_permission_discards_its_reply() {
     );
     assert!(result.is_err());
     assert!(late.send(json!(true)).is_err());
+    assert_eq!(host.snapshots.len(), 1);
+    let report = &host.snapshots[0][0];
+    assert_eq!(
+        report.reported_turn_usd.as_ref().unwrap().as_f64(),
+        Some(0.20)
+    );
+    assert!(report.usage().is_empty());
 }
 
 #[tokio::test]
@@ -245,6 +285,7 @@ async fn failed_session_binding_or_missing_provider_session_never_sends_a_prompt
             write_json(
                 &path,
                 &Session {
+                    last_session_usd: None,
                     session_id: "missing".into(),
                     cwd: root.clone(),
                     config: Value::Null,
@@ -258,6 +299,8 @@ async fn failed_session_binding_or_missing_provider_session_never_sends_a_prompt
         let mut host = TestHost {
             idle_timeout: None,
             opened: false,
+            snapshots: vec![],
+            usage_receipts: None,
             events: vec![],
             questions,
         };
@@ -513,6 +556,8 @@ async fn acp_idle_recovers_once_after_user_answer_then_reports_stall() {
     let mut host = TestHost {
         idle_timeout: Some(idle),
         opened: false,
+        snapshots: vec![],
+        usage_receipts: None,
         events: vec![],
         questions: tx,
     };
@@ -562,6 +607,8 @@ async fn idle_recovery_rpc_error_fails_turn_instead_of_declined_steer() {
     let mut host = TestHost {
         idle_timeout: Some(Duration::from_millis(40)),
         opened: false,
+        snapshots: vec![],
+        usage_receipts: None,
         events: vec![],
         questions: tx,
     };
@@ -697,6 +744,7 @@ async fn antigravity_selects_only_advertised_defaults_before_the_first_prompt() 
             write_json(
                 &path,
                 &Session {
+                    last_session_usd: None,
                     session_id: "s".into(),
                     cwd: root.clone(),
                     commands: Value::Null,
@@ -709,6 +757,8 @@ async fn antigravity_selects_only_advertised_defaults_before_the_first_prompt() 
         let mut host = TestHost {
             idle_timeout: None,
             opened: false,
+            snapshots: vec![],
+            usage_receipts: None,
             events: vec![],
             questions: mpsc::unbounded_channel().0,
         };
@@ -818,6 +868,8 @@ async fn antigravity_open_sets_advertised_model_then_effort_and_custom_non_plan_
     let mut host = TestHost {
         idle_timeout: None,
         opened: false,
+        snapshots: vec![],
+        usage_receipts: None,
         events: vec![],
         questions: tx,
     };
@@ -863,6 +915,7 @@ async fn antigravity_open_sets_advertised_model_then_effort_and_custom_non_plan_
         }
     ]);
     let session = Session {
+        last_session_usd: None,
         session_id: "s".into(),
         cwd: root.clone(),
         config: config_options.clone(),
@@ -949,11 +1002,17 @@ async fn antigravity_open_sets_advertised_model_then_effort_and_custom_non_plan_
     );
     assert_eq!(outcome.usage.tokens_read, 5);
     assert_eq!(outcome.usage.tokens_written, 2);
+    assert_eq!(
+        outcome.request_usage[0].model.as_deref(),
+        Some("Gemini Flash")
+    );
+    assert_eq!(host.snapshots.last(), Some(&outcome.request_usage));
 }
 
 #[test]
 fn antigravity_combined_acp_choices_resolve_to_the_advertised_variant() {
     let session = Session {
+        last_session_usd: None,
         session_id: "s".into(),
         cwd: ".".into(),
         images: None,
@@ -1198,4 +1257,255 @@ fn permission_decision_supports_absolute_path_and_normalized_locations() {
         dialog.automatic,
         Some(json!({"outcome":{"outcome":"selected","optionId":"ok"}}))
     );
+}
+
+#[tokio::test]
+async fn acp_steering_preserves_prompt_models_and_balance_coverage() {
+    for cancel in [false, true] {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let path = root.join("session.json");
+        let (a, b) = tokio::io::duplex(8192);
+        let (mut client, mut server) = (wire(a), wire(b));
+        let (questions, mut dialogs) = mpsc::unbounded_channel();
+        let (steer, steering) = mpsc::unbounded_channel();
+        let token = CancellationToken::new();
+        let mut host = TestHost {
+            idle_timeout: None,
+            opened: false,
+            events: vec![],
+            snapshots: vec![],
+            usage_receipts: None,
+            questions,
+        };
+        let env = ProjectCommandEnvironment::default();
+        let opts = HarnessOptions::default();
+        let turn = Turn {
+            cwd: &root,
+            environment: &env,
+            options: &opts,
+            read_only: true,
+            plan: false,
+            prompt: "primary",
+            images: &[],
+            resume: false,
+            session_file: Some(&path),
+            cancellation: token.clone(),
+            steer: Some(steering),
+        };
+        let script = async {
+            let config = |model: &str| {
+                json!([{"id":"model","currentValue":model,
+                "options":[{"value":"orch","name":"Orchestrator"},{"value":"gemini","name":"Gemini 3.1 Pro"}]}])
+            };
+            let init = server.read().await.unwrap();
+            server
+                .send(json!({"id":init["id"],"result":{"protocolVersion":1}}))
+                .await
+                .unwrap();
+            let new = server.read().await.unwrap();
+            server.send(json!({"id":new["id"],"result":{"sessionId":"s","configOptions":config("orch")}})).await.unwrap();
+            let primary = server.read().await.unwrap();
+            let balance =
+                json!({"sessionUpdate":"usage_update","cost":{"currency":"USD","amount":0.20}});
+            update(&mut server, balance.clone()).await;
+            update(
+                &mut server,
+                json!({"sessionUpdate":"config_option_update","configOptions":config("gemini")}),
+            )
+            .await;
+            permission(&mut server, 101).await;
+            let (_, answer) = dialogs.recv().await.unwrap();
+            assert_eq!(
+                read_json::<Session>(&path).unwrap().last_session_usd,
+                Some(0.20)
+            );
+            steer.send("steer".into()).unwrap();
+            answer.send(json!({})).unwrap();
+            assert_eq!(server.read().await.unwrap()["id"], 101);
+            let added = server.read().await.unwrap();
+            assert_eq!(read_json::<Session>(&path).unwrap().last_session_usd, None);
+            update(&mut server, balance).await;
+            if cancel {
+                token.cancel();
+                assert_eq!(server.read().await.unwrap()["method"], "session/cancel");
+                server
+                    .send(json!({"id":added["id"],"error":{"code":-1,"message":"declined"}}))
+                    .await
+                    .unwrap();
+            } else {
+                server.send(json!({"id":added["id"],"result":{"stopReason":"end_turn","usage":{"inputTokens":30,"outputTokens":4}}})).await.unwrap();
+            }
+            server.send(json!({"id":primary["id"],"result":{"stopReason":"end_turn","usage":{"inputTokens":10000,"outputTokens":0}}})).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script
+        );
+        assert_eq!(result.is_err(), cancel);
+        let records = host.snapshots.last().unwrap();
+        assert_eq!(records[0].model.as_deref(), Some("Orchestrator"));
+        assert_eq!(records[0].input_tokens, 10_000);
+        assert_eq!(
+            records[0]
+                .reported_turn_usd
+                .as_ref()
+                .and_then(|n| n.as_f64()),
+            cancel.then_some(0.20)
+        );
+        assert_eq!(
+            read_json::<Session>(&path).unwrap().last_session_usd,
+            cancel.then_some(0.20)
+        );
+        if cancel {
+            assert_eq!(records.len(), 1);
+        } else {
+            assert_eq!(records[1].model.as_deref(), Some("Gemini 3.1 Pro"));
+            assert_eq!(records[1].input_tokens, 30);
+        }
+    }
+}
+
+#[tokio::test]
+async fn acp_session_checkpoint_waits_for_durable_usage() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let path = root.join("session.json");
+    let (a, b) = tokio::io::duplex(8192);
+    let (mut client, mut server) = (wire(a), wire(b));
+    let (questions, _) = mpsc::unbounded_channel();
+    let (receipts, mut pending) = mpsc::unbounded_channel();
+    let mut host = TestHost {
+        idle_timeout: None,
+        opened: false,
+        events: vec![],
+        snapshots: vec![],
+        usage_receipts: Some(receipts),
+        questions,
+    };
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        cwd: &root,
+        environment: &env,
+        options: &opts,
+        read_only: true,
+        plan: false,
+        prompt: "cost",
+        images: &[],
+        resume: false,
+        session_file: Some(&path),
+        cancellation: CancellationToken::new(),
+        steer: None,
+    };
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let prompt = server.read().await.unwrap();
+        update(
+            &mut server,
+            json!({"sessionUpdate":"usage_update","cost":{"currency":"USD","amount":0.20}}),
+        )
+        .await;
+        let persist = pending.recv().await.unwrap();
+        assert_eq!(read_json::<Session>(&path).unwrap().last_session_usd, None);
+        persist.send(()).unwrap();
+        server
+            .send(json!({"id":prompt["id"],"result":{"stopReason":"end_turn"}}))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    assert_eq!(result.unwrap().request_usage, host.snapshots[0]);
+    assert_eq!(
+        read_json::<Session>(&path).unwrap().last_session_usd,
+        Some(0.20)
+    );
+}
+
+#[tokio::test]
+async fn acp_session_usd_survives_resume_and_excludes_unattributable_balances() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let path = root.join("acp.json");
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let mut resume = false;
+    for (currency, totals, expected, checkpoint) in [
+        ("USD", vec![0.0], Some(0.0), Some(0.0)),
+        ("USD", vec![0.12, 0.20, 0.20], Some(0.20), Some(0.20)),
+        ("USD", vec![0.20, 0.32], Some(0.12), Some(0.32)),
+        ("USD", vec![0.32, 0.32], None, Some(0.32)),
+        ("USD", vec![0.10, 0.13], None, Some(0.13)),
+        ("credits", vec![99.0], None, None),
+        ("USD", vec![1.50], None, Some(1.50)),
+        ("USD", vec![1.70], Some(0.20), Some(1.70)),
+    ] {
+        let (a, b) = tokio::io::duplex(8192);
+        let (mut client, mut server) = (wire(a), wire(b));
+        let (questions, _rx) = mpsc::unbounded_channel();
+        let mut host = TestHost {
+            idle_timeout: None,
+            opened: false,
+            events: vec![],
+            snapshots: vec![],
+            usage_receipts: None,
+            questions,
+        };
+        let turn = Turn {
+            cwd: &root,
+            environment: &env,
+            options: &opts,
+            read_only: true,
+            plan: false,
+            prompt: "cost",
+            images: &[],
+            session_file: Some(&path),
+            resume,
+            cancellation: CancellationToken::new(),
+            steer: None,
+        };
+        let script = async {
+            boot(
+                &mut server,
+                if resume {
+                    "session/load"
+                } else {
+                    "session/new"
+                },
+            )
+            .await;
+            let prompt = server.read().await.unwrap();
+            for total in totals {
+                update(
+                    &mut server,
+                    json!({"sessionUpdate":"usage_update","used":750,"size":1000,
+                    "cost":{"currency":currency,"amount":total}}),
+                )
+                .await;
+            }
+            server
+                .send(json!({"id":prompt["id"],"result":{"stopReason":"end_turn"}}))
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script
+        );
+        let result = result.unwrap();
+        assert!(result.usage.is_empty());
+        let usd = result.request_usage[0]
+            .reported_turn_usd
+            .as_ref()
+            .and_then(|n| n.as_f64());
+        assert_eq!(
+            usd.map(|n| (n * 100.0).round()),
+            expected.map(|n| n * 100.0)
+        );
+        assert_eq!(
+            read_json::<Session>(&path).unwrap().last_session_usd,
+            checkpoint
+        );
+        resume = true;
+    }
 }

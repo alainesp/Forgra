@@ -337,7 +337,12 @@ impl TuiApp {
                 usage,
                 request_usage,
             } => {
-                self.mark_interactive_session_turn_usage(session_id, Some(1), usage, request_usage)
+                let _ = self.mark_interactive_session_turn_usage(
+                    session_id,
+                    Some(1),
+                    usage,
+                    request_usage,
+                );
             }
             TuiMessage::InteractiveExited { tab_id, result } => {
                 self.handle_interactive_session_exited(tab_id, result);

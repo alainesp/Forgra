@@ -220,6 +220,7 @@ impl DashboardCostProjection {
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct DashboardStepProjection {
     pub(in crate::tui) cost: DashboardCostProjection,
+    historical_acp_aggregates: Vec<RequestUsageRecord>,
     pub(in crate::tui) context_window_compactions: u64,
 }
 
@@ -307,7 +308,7 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
     let interactive_sessions = load_interactive_sessions(base)?;
     let mut dashboard = BTreeMap::new();
     let mut seen = BTreeSet::new();
-    for task in &tasks {
+    for task in &mut tasks {
         seen.insert(task.metadata.id);
         let signature = dashboard_audit_signature(task);
         let projection = match audit_cache.entries.get(&task.metadata.id) {
@@ -324,6 +325,19 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
                 projection
             }
         };
+        for step in &mut task.metadata.steps {
+            if let Some(projected) = projection.steps.get(&step.id)
+                && !projected.historical_acp_aggregates.is_empty()
+            {
+                if step.request_usage.is_empty()
+                    && let Some(latest) = &step.latest_harness_invocation
+                {
+                    step.request_usage.clone_from(&latest.request_usage);
+                }
+                step.request_usage
+                    .extend_from_slice(&projected.historical_acp_aggregates);
+            }
+        }
         dashboard.insert(task.metadata.id, projection);
     }
     audit_cache
@@ -419,6 +433,9 @@ fn load_dashboard_task_projection(
             .entry(execution.step_id.clone())
             .or_default();
         for invocation in &invocations {
+            if let Some(record) = historical_acp_aggregate(invocation) {
+                step.historical_acp_aggregates.push(record);
+            }
             if invocation.harness.real_kind() == HarnessKind::Antigravity {
                 projection.antigravity_models.insert(
                     invocation
@@ -449,6 +466,7 @@ fn load_dashboard_task_projection(
                         if let Some(cost) = result.amount() {
                             step.cost.known_usd += cost;
                             step.cost.priceable_attempts = 1;
+                            step.cost.unpriceable_attempts = usize::from(result.is_partial());
                         } else {
                             step.cost.unpriceable_attempts = 1;
                         }

@@ -367,6 +367,32 @@ impl Host for WorkflowHost<'_> {
         self.session = Some(s.clone());
         Ok(())
     }
+    async fn usage(
+        &mut self,
+        usage: crate::artifacts::StepUsageMetrics,
+        records: &[crate::artifacts::RequestUsageRecord],
+    ) -> Result<()> {
+        if let Some(sender) = &self.request.execution.output.event_sender {
+            let mut persisted = self.request.execution.output.usage_persisted.clone();
+            if let Some(receiver) = &mut persisted {
+                receiver.borrow_and_update();
+            }
+            sender
+                .send(HarnessStreamEvent::Usage {
+                    step_id: self.request.step_id.clone(),
+                    usage,
+                    request_usage: records.to_vec(),
+                })
+                .context("workflow usage receiver closed")?;
+            if let Some(mut receiver) = persisted {
+                receiver
+                    .changed()
+                    .await
+                    .context("workflow usage was not saved")?;
+            }
+        }
+        Ok(())
+    }
     fn event(&mut self, event: TranscriptEvent) -> Result<()> {
         let out = &self.request.execution.output;
         if let TranscriptEvent::Agent { body } = &event
@@ -649,11 +675,12 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
         actual_invocation: host.session.as_ref().map(|s| {
             crate::artifacts::HarnessInvocationActual {
                 thread_id: Some(s.session_id.clone()),
+                model: s.model_label(None).map(str::to_owned),
                 ..Default::default()
             }
         }),
         usage: result.usage,
-        request_usage: Vec::new(),
+        request_usage: result.request_usage,
     })
 }
 
@@ -823,6 +850,7 @@ mod tests {
             fresh: false,
         });
         let session = Session {
+            last_session_usd: None,
             session_id: "s".into(),
             cwd: cwd.clone(),
             config: Value::Null,
@@ -925,6 +953,7 @@ mod tests {
         let mut host = WorkflowHost {
             request: &request,
             session: Some(Session {
+                last_session_usd: None,
                 session_id: "s-form".into(),
                 cwd: cwd.clone(),
                 config: Value::Null,

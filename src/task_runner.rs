@@ -16,7 +16,7 @@ use schemars::schema_for;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -1614,6 +1614,14 @@ fn update_harness_invocation_audit_usage(
     persist_harness_invocation_audit(store, metadata, parent_step_id, &invocations, &audit)
 }
 
+fn track_acp_usage_persistence(request: &mut HarnessRequest) -> Option<watch::Sender<()>> {
+    (request.harness.real_kind() == HarnessKind::Antigravity).then(|| {
+        let (sender, receiver) = watch::channel(());
+        request.execution.output.usage_persisted = Some(receiver);
+        sender
+    })
+}
+
 fn record_harness_usage_event_for_invocation(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
@@ -1621,6 +1629,7 @@ fn record_harness_usage_event_for_invocation(
     invocation_step_id: &str,
     invocation_index: u32,
     event: &HarnessStreamEvent,
+    usage_persisted: Option<&watch::Sender<()>>,
 ) -> Result<bool> {
     let HarnessStreamEvent::Usage {
         step_id,
@@ -1639,6 +1648,9 @@ fn record_harness_usage_event_for_invocation(
             *usage,
             request_usage.clone(),
         )?;
+        if let Some(sender) = usage_persisted {
+            sender.send_replace(());
+        }
     }
     Ok(true)
 }
@@ -1653,6 +1665,7 @@ fn record_harness_invocation_event(
     transcript_step_id: &str,
     transcript_attempt: u32,
     control: &TaskControl,
+    usage_persisted: Option<&watch::Sender<()>>,
     event: HarnessStreamEvent,
     stream_capture: &mut TranscriptStreamCapture,
     stream_formatter: &mut CodexJsonlDisplayFormatter,
@@ -1665,6 +1678,7 @@ fn record_harness_invocation_event(
         invocation_step_id,
         invocation_index,
         &event,
+        usage_persisted,
     )? {
         return Ok(());
     }
@@ -3959,7 +3973,7 @@ impl TaskRunner {
     #[allow(clippy::too_many_arguments)]
     async fn execute_harness_request_with_events(
         &self,
-        request: HarnessRequest,
+        mut request: HarnessRequest,
         mut event_receiver: mpsc::UnboundedReceiver<HarnessStreamEvent>,
         live_answer_sender: std::sync::mpsc::Sender<HarnessLiveAnswer>,
         store: &ArtifactStore,
@@ -3974,6 +3988,7 @@ impl TaskRunner {
         let invocation_index = begin_harness_invocation_audit(store, metadata, &step.id, &request)?;
         let idle_recovery_notes = request.execution.idle_recovery_notes_handle();
         let mut stream_formatter = CodexJsonlDisplayFormatter::for_harness(request.harness);
+        let usage_persisted = track_acp_usage_persistence(&mut request);
         let response = self.adapters.execute(request);
         tokio::pin!(response);
         let mut events_open = true;
@@ -4029,6 +4044,7 @@ impl TaskRunner {
                             &step.id,
                             attempt,
                             control,
+                            usage_persisted.as_ref(),
                             event,
                             stream_capture,
                             &mut stream_formatter,
@@ -4112,6 +4128,7 @@ impl TaskRunner {
                         &step.id,
                         invocation_index,
                         &event,
+                        usage_persisted.as_ref(),
                     )? {
                         continue;
                     }
@@ -4985,6 +5002,7 @@ impl TaskRunner {
             begin_harness_invocation_audit(store, metadata, parent_step_id, &request)?;
         let idle_recovery_notes = request.execution.idle_recovery_notes_handle();
         let mut stream_formatter = CodexJsonlDisplayFormatter::for_harness(request.harness);
+        let usage_persisted = track_acp_usage_persistence(&mut request);
         let response = self.adapters.execute(request);
         tokio::pin!(response);
         let mut events_open = true;
@@ -5040,6 +5058,7 @@ impl TaskRunner {
                             transcript_step_id,
                             transcript_attempt,
                             control,
+                            usage_persisted.as_ref(),
                             event,
                             stream_capture,
                             &mut stream_formatter,
@@ -5130,6 +5149,7 @@ impl TaskRunner {
                         transcript_step_id,
                         transcript_attempt,
                         control,
+                        usage_persisted.as_ref(),
                         event,
                         stream_capture,
                         &mut stream_formatter,

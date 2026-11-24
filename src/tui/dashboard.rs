@@ -4068,18 +4068,29 @@ fn interactive_session_step_summaries(
         .enumerate()
         .map(|(position, turn)| {
             let started = turn.started_at.is_some();
+            let cost = estimate_interactive_turn_cost(record, turn, PricingPeriod::current());
+            let mut label = if position == 0 {
+                record.harness.label().to_owned()
+            } else {
+                format!("turn {}", turn.index)
+            } + &interactive_session_turn_speed_detail(record, turn);
+            if let Some(cost) = &cost {
+                for source in cost.price_sources() {
+                    label.push_str(" · ");
+                    label.push_str(source);
+                }
+            }
             DashboardStepSummary {
-                label: if position == 0 {
-                    record.harness.label().to_owned()
-                } else {
-                    format!("turn {}", turn.index)
-                } + &interactive_session_turn_speed_detail(record, turn),
+                label,
                 timer: started.then(|| {
                     compact_duration(interactive_session_turn_elapsed_seconds_for(
                         record, turn, now,
                     ))
                 }),
-                cost: started.then(|| interactive_session_turn_cost_text(record, turn)),
+                cost: started.then(|| {
+                    cost.and_then(|result| result.text())
+                        .unwrap_or_else(|| "$--".into())
+                }),
                 synthetic_state: Some(interactive_session_turn_step_state(turn.status)),
             }
         })
@@ -4100,15 +4111,6 @@ fn interactive_session_turn_speed_detail(
         turn.requested_service_tier.as_deref().unwrap_or("unknown"),
         turn.effective_service_tier.as_deref().unwrap_or("unknown")
     )
-}
-
-fn interactive_session_turn_cost_text(
-    record: &InteractiveSessionRecord,
-    turn: &InteractiveSessionTurnRecord,
-) -> String {
-    estimate_interactive_turn_cost(record, turn, PricingPeriod::current())
-        .and_then(|result| result.text())
-        .unwrap_or_else(|| "$--".to_owned())
 }
 
 fn interactive_session_status_color(
@@ -4254,7 +4256,18 @@ fn dashboard_step_summaries_for_task_with_projection(
                         .and_then(|projection| projection.steps.get(&step.id))
                         .filter(|step| step.cost.priceable_attempts > 0)
                         .map(|step| DashboardCostSummary::from_projection(&step.cost).text())
-                        .or_else(|| estimate_step_cost_text(step)),
+                        .or_else(|| estimate_step_cost_text(step))
+                        .or_else(|| {
+                            let harness = step
+                                .latest_harness_invocation
+                                .as_ref()
+                                .map(|i| i.harness)
+                                .or(step.harness);
+                            (dashboard_step_has_attempted_harness(step)
+                                && harness
+                                    .is_some_and(|h| h.real_kind() == HarnessKind::Antigravity))
+                            .then(|| "$--".to_owned())
+                        }),
                     synthetic_state: None,
                 },
             )
@@ -5411,6 +5424,76 @@ mod tests {
         assert_eq!(archived_card.status, "COMPLETED");
         assert_eq!(archived_card.actions, vec![DashboardCardAction::Cleanup]);
         assert_eq!(archived_card.steps[0].label, "Claude");
+    }
+
+    #[test]
+    fn acp_chat_snapshots_replace_live_prices_and_survive_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+        let mut record = dashboard_test_interactive_session(
+            &root,
+            InteractiveHarness::Antigravity,
+            "Pricing",
+            InteractiveSessionStatus::Running,
+        );
+        record.acp = Some(true);
+        let index = record.push_running_turn(Some("Orchestrator (Neon)".into()), None);
+        let mut report = RequestUsageRecord {
+            provider: Some("antigravity".into()),
+            model: Some("gemini-4-neon-low".into()),
+            input_tokens: 40_000,
+            incomplete_reasons: vec![
+                "request_boundaries_unknown".into(),
+                "output_tokens_missing".into(),
+            ],
+            ..Default::default()
+        };
+        let check_snapshot =
+            |record: &mut InteractiveSessionRecord, report: &RequestUsageRecord, price: &str| {
+                record.update_turn_usage(Some(index), report.usage(), vec![report.clone()]);
+                assert_eq!(
+                    interactive_session_step_summaries(record, OffsetDateTime::now_utc())[0]
+                        .cost
+                        .as_deref(),
+                    Some(price)
+                );
+                assert_eq!(interactive_session_cost_summary(record).text(), price);
+            };
+        check_snapshot(&mut record, &report, "~$0.12+");
+        report.reported_turn_usd = serde_json::Number::from_f64(0.20);
+        check_snapshot(&mut record, &report, "$0.20");
+        report.output_tokens = 4_000;
+        report
+            .incomplete_reasons
+            .retain(|r| r != "output_tokens_missing");
+        check_snapshot(&mut record, &report, "~$0.18");
+        check_snapshot(&mut record, &report, "~$0.18");
+        record.mark_terminal(InteractiveSessionStatus::Killed);
+        save_interactive_session(&root, &record).unwrap();
+        let sessions = load_interactive_sessions(&root).unwrap();
+        assert_eq!(
+            interactive_session_step_summaries(&sessions[0], OffsetDateTime::now_utc())[0]
+                .cost
+                .as_deref(),
+            Some("~$0.18")
+        );
+        assert_eq!(
+            interactive_session_cost_summary(&sessions[0]).text(),
+            "~$0.18"
+        );
+
+        // Older sessions only stored the requested model and turn aggregate.
+        record.turns[0].request_usage.clear();
+        record.turns[0].requested_model = Some("Claude Sonnet 4.6 (Thinking)".into());
+        let cost =
+            estimate_interactive_turn_cost(&record, &record.turns[0], PricingPeriod::Verified)
+                .unwrap();
+        assert_eq!(cost.text().as_deref(), Some("~$0.18"));
+        assert!(
+            cost.incomplete_reasons
+                .iter()
+                .any(|r| r == "requested_model_assumed")
+        );
     }
 
     #[test]

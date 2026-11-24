@@ -176,6 +176,11 @@ fn acp_permission_survives_restart_and_changed_action_needs_a_fresh_answer() {
     let dir = Path::new(first["task_dir"].as_str().unwrap());
     let metadata: Value =
         serde_json::from_slice(&fs::read(dir.join("task.json")).unwrap()).unwrap();
+    let reports = metadata["steps"][0]["request_usage"].as_array().unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["reported_turn_usd"], 0.20);
+    assert_eq!(reports[0]["model"], "Gemini Probe");
+    assert!(metadata["steps"][0]["usage"].is_null());
     let step = metadata["steps"][0]["id"].as_str().unwrap();
     let answer = [
         "task",
@@ -192,6 +197,15 @@ fn acp_permission_survives_restart_and_changed_action_needs_a_fresh_answer() {
     assert_eq!(ws.run(&answer, None)["status"], "stopped");
     let finished = ws.run(&["task", "resume", id, "--json"], Some("Cargo.toml"));
     assert_eq!(finished["status"], "completed", "{finished}");
+    let metadata: Value =
+        serde_json::from_slice(&fs::read(dir.join("task.json")).unwrap()).unwrap();
+    let reports = metadata["steps"][0]["request_usage"].as_array().unwrap();
+    let reported_sum: f64 = reports
+        .iter()
+        .filter_map(|r| r["reported_turn_usd"].as_f64())
+        .sum();
+    assert!((reported_sum - 0.32).abs() < 1e-9, "{reports:?}");
+    assert_eq!(metadata["steps"][0]["usage"]["tokens_read"], 10);
     let pause = fs::read_dir(dir)
         .unwrap()
         .flatten()

@@ -53,6 +53,14 @@ pub(super) fn run_fake_acp() -> Result<()> {
                     .pointer("/params/prompt/0/text")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if prompt.contains("probe agy interactive session")
+                    || prompt.contains("FORGRA_ACP_PERMISSION")
+                {
+                    let total = if resumed { 0.32 } else { 0.20 };
+                    let cost = json!({"sessionUpdate":"usage_update","size":1000,"used":400,"cost":{"currency":"USD","amount":total}});
+                    update(cost.clone());
+                    update(cost);
+                }
                 if held {
                     held = false;
                     update(

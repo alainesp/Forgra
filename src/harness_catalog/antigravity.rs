@@ -21,6 +21,11 @@ fn effort_rank(value: &str) -> Option<usize> {
     EFFORTS.iter().position(|e| e.eq_ignore_ascii_case(value))
 }
 
+pub(crate) fn split_effort_suffix(id: &str) -> Option<(&str, &'static str)> {
+    let (base, suffix) = id.rsplit_once('-')?;
+    Some((base, EFFORTS[effort_rank(suffix)?]))
+}
+
 pub(crate) fn effort_name<'a>(id: &str, label: &'a str) -> &'a str {
     effort_rank(id)
         .or_else(|| effort_rank(label))
@@ -35,8 +40,7 @@ pub(crate) fn model_choice<'a>(id: &str, label: &'a str) -> (&'a str, Option<&'s
     {
         return (name.trim(), Some(EFFORTS[rank]));
     }
-    let effort = id.rsplit_once('-').and_then(|(_, s)| effort_rank(s));
-    (label, effort.map(|rank| EFFORTS[rank]))
+    (label, split_effort_suffix(id).map(|(_, effort)| effort))
 }
 
 impl HarnessCatalogEntry {

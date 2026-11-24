@@ -662,7 +662,20 @@ impl TuiApp {
         };
         match (entry, active_task_key) {
             (TaskOutputEntry::Folder { label, .. }, _) => {
-                let text = format!("Select a file under {}.", sanitize_plain_text(label));
+                let mut text = format!("Select a file under {}.", sanitize_plain_text(label));
+                if let Some(run) = run
+                    && let Some(execution) = run
+                        .metadata
+                        .step_executions
+                        .iter()
+                        .find(|e| e.execution_dir == *label)
+                    && let Some(details) = run
+                        .metadata
+                        .step(&execution.step_id)
+                        .and_then(step_cost_details)
+                {
+                    text = format!("{details}\n\n{text}");
+                }
                 frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
             }
             (TaskOutputEntry::LiveTranscript { .. }, Some(task_key)) => {

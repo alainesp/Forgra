@@ -594,6 +594,7 @@ impl ChartLocStats {
 pub(super) struct ChartsTotals {
     pub(super) known_cost_usd: f64,
     pub(super) cost_incomplete: bool,
+    cost_partial: bool,
     pub(super) unknown_price_usage: StepUsageMetrics,
     pub(super) elapsed_ms: u64,
     pub(super) usage: StepUsageMetrics,
@@ -644,6 +645,7 @@ pub(super) struct ChartsTaskRow {
     pub(super) created_at: OffsetDateTime,
     pub(super) known_cost_usd: f64,
     pub(super) cost_incomplete: bool,
+    cost_partial: bool,
     pub(super) unknown_price_usage: StepUsageMetrics,
     pub(super) elapsed_ms: u64,
     pub(super) usage: StepUsageMetrics,
@@ -672,6 +674,7 @@ pub(super) struct ChartsAggregation {
 struct StepContribution {
     known_cost_usd: Option<f64>,
     cost_incomplete: bool,
+    cost_partial: bool,
     unknown_price_usage: StepUsageMetrics,
     usage: StepUsageMetrics,
     elapsed_ms: u64,
@@ -721,6 +724,7 @@ pub(super) fn aggregate_charts(
         let loc = loc_stats.get(&chart_task.metadata.id).copied().flatten();
         let mut task_known_cost = 0.0;
         let mut task_cost_incomplete = false;
+        let mut task_cost_partial = false;
         let mut task_unknown_usage = StepUsageMetrics::default();
         let mut task_usage = StepUsageMetrics::default();
         let mut task_elapsed_ms = 0u64;
@@ -736,6 +740,7 @@ pub(super) fn aggregate_charts(
 
             task_known_cost += contribution.known_cost_usd.unwrap_or(0.0);
             task_cost_incomplete |= contribution.cost_incomplete;
+            task_cost_partial |= contribution.cost_partial;
             task_unknown_usage.saturating_add_assign(contribution.unknown_price_usage);
             task_usage.saturating_add_assign(contribution.usage);
             task_elapsed_ms = task_elapsed_ms.saturating_add(contribution.elapsed_ms);
@@ -761,6 +766,7 @@ pub(super) fn aggregate_charts(
 
         totals.known_cost_usd += task_known_cost;
         totals.cost_incomplete |= task_cost_incomplete;
+        totals.cost_partial |= task_cost_partial;
         totals
             .unknown_price_usage
             .saturating_add_assign(task_unknown_usage);
@@ -784,6 +790,7 @@ pub(super) fn aggregate_charts(
             created_at: chart_task.metadata.created_at,
             known_cost_usd: task_known_cost,
             cost_incomplete: task_cost_incomplete,
+            cost_partial: task_cost_partial,
             unknown_price_usage: task_unknown_usage,
             elapsed_ms: task_elapsed_ms,
             usage: task_usage,
@@ -1018,6 +1025,8 @@ fn step_contribution(
     StepContribution {
         known_cost_usd,
         cost_incomplete: result.as_ref().is_some_and(UsageCostResult::is_incomplete),
+        cost_partial: result.as_ref().is_some_and(UsageCostResult::is_partial)
+            || !unknown_price_usage.is_empty(),
         unknown_price_usage,
         usage,
         elapsed_ms: step_elapsed_ms(step, now),
@@ -1456,7 +1465,7 @@ impl TuiApp {
                         format_chart_cost(
                             totals.known_cost_usd,
                             totals.cost_incomplete,
-                            !totals.unknown_price_usage.is_empty(),
+                            totals.cost_partial,
                         ),
                     ),
                     (
@@ -1700,7 +1709,7 @@ impl TuiApp {
                     Cell::from(format_chart_cost(
                         task.known_cost_usd,
                         task.cost_incomplete,
-                        !task.unknown_price_usage.is_empty(),
+                        task.cost_partial,
                     )),
                     Cell::from(format_duration_ms(task.elapsed_ms)),
                     Cell::from(format_tokens(display_token_total(task.usage))),
@@ -3269,6 +3278,48 @@ diff --git a/a.txt b/a.txt
     }
 
     #[test]
+    fn acp_charts_preserve_partial_and_reported_turn_costs() {
+        let (_work, root) = crate::test_support::temp_utf8_dir();
+        let mut step = step(
+            "ask",
+            HarnessKind::Antigravity,
+            "Gemini 4 Neon",
+            Default::default(),
+            100,
+        );
+        step.request_usage.push(RequestUsageRecord {
+            input_tokens: 40_000,
+            incomplete_reasons: vec![
+                "output_tokens_missing".into(),
+                "request_boundaries_unknown".into(),
+            ],
+            ..Default::default()
+        });
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let mut task = recent_task(&root, "ask", TaskStatus::Completed, now, vec![step]);
+        let filters = ChartsFilterState {
+            time: ChartsTimeFilter::All,
+            ..Default::default()
+        };
+        for (reported, expected) in [
+            (None, "~$0.12+"),
+            (serde_json::Number::from_f64(0.2), "$0.20"),
+        ] {
+            task.metadata.steps[0].request_usage[0].reported_turn_usd = reported;
+            let chart = aggregate_charts_for_test(std::slice::from_ref(&task), &filters, now);
+            let totals = chart.totals;
+            assert_eq!(
+                format_chart_cost(
+                    totals.known_cost_usd,
+                    totals.cost_incomplete,
+                    totals.cost_partial
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn unknown_price_usage_is_separated_and_no_loc_cost_is_unattributed() {
         let temp = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
@@ -3371,6 +3422,7 @@ diff --git a/a.txt b/a.txt
             created_at: OffsetDateTime::UNIX_EPOCH,
             known_cost_usd,
             cost_incomplete: false,
+            cost_partial: false,
             unknown_price_usage: StepUsageMetrics::default(),
             elapsed_ms: 0,
             usage: StepUsageMetrics::default(),

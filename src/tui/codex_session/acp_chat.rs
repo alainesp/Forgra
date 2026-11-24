@@ -22,6 +22,25 @@ impl Host for ChatHost<'_> {
             .map_err(|_| anyhow!("Forgra session owner closed"))?;
         Ok(())
     }
+    async fn usage(
+        &mut self,
+        usage: StepUsageMetrics,
+        records: &[RequestUsageRecord],
+    ) -> Result<()> {
+        let (persisted, receipt) = tokio::sync::oneshot::channel();
+        self.context
+            .app_tx
+            .send(codex_session_event_message(
+                self.context.identity,
+                CodexSessionEvent::UsageUpdated {
+                    usage,
+                    request_usage: records.to_vec(),
+                    persisted: Some(persisted),
+                },
+            ))
+            .context("chat usage receiver closed")?;
+        receipt.await.context("chat usage was not saved")?
+    }
     fn event(&mut self, event: crate::artifacts::TranscriptEvent) -> Result<()> {
         self.writer.write_semantic_event(&event)?;
         self.writer.flush()?;
@@ -108,7 +127,7 @@ pub(super) async fn run_acp_chat(
         &host.context,
         &mut host.writer,
         outcome.usage,
-        vec![],
+        outcome.request_usage,
     )?;
     app_tx
         .send(codex_session_event_message(launch.identity, event))

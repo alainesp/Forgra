@@ -308,15 +308,17 @@ impl InteractiveSessionRecord {
         turn_index: Option<u32>,
         usage: StepUsageMetrics,
         request_usage: Vec<RequestUsageRecord>,
-    ) {
+    ) -> bool {
         if usage.is_empty() && request_usage.is_empty() {
-            return;
+            return false;
         }
         if let Some(turn) = self.turn_for_update(turn_index) {
             turn.usage = usage;
             turn.request_usage = request_usage;
             self.updated_at = OffsetDateTime::now_utc();
+            return true;
         }
+        false
     }
 
     pub(super) fn update_turn_service_tiers(
@@ -878,10 +880,15 @@ impl TuiApp {
         turn_index: Option<u32>,
         usage: StepUsageMetrics,
         request_usage: Vec<RequestUsageRecord>,
-    ) {
-        self.update_interactive_session(session_id, |record| {
-            record.update_turn_usage(turn_index, usage, request_usage);
-        });
+    ) -> Result<()> {
+        let update = self
+            .update_interactive_session(session_id, |record| {
+                record.update_turn_usage(turn_index, usage, request_usage)
+            })
+            .context("usage session is missing")?;
+        update.persistence?;
+        anyhow::ensure!(update.result, "no matching turn usage to save");
+        Ok(())
     }
 
     pub(super) fn detach_interactive_session_live_tab(&mut self, session_id: Uuid) {

@@ -1,5 +1,6 @@
 //! Bidirectional ACP v1 connection owned by one Forgra turn.
 mod dialog;
+mod usage;
 pub(crate) use dialog::{
     AcpDialog, DialogAnswer, dialog_selection, encode_dialog_selection, validate_form_answer,
 };
@@ -8,8 +9,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
+use usage::{TurnUsage, session_usd};
 
-use crate::artifacts::{StepUsageMetrics, TranscriptEvent, read_json, write_json};
+use crate::artifacts::{
+    RequestUsageRecord, StepUsageMetrics, TranscriptEvent, read_json, write_json,
+};
 use crate::bounded_process::{AsyncProcessTree, ProcessTermination, configure_async_process_group};
 use crate::harness_adapters::{HarnessOptions, HarnessUserQuestion};
 use crate::harness_catalog::{
@@ -32,6 +36,8 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Session {
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_session_usd: Option<f64>,
     pub cwd: Utf8PathBuf,
     #[serde(default)]
     pub config: Value,
@@ -291,6 +297,12 @@ pub(crate) trait Host {
         bail!("ACP idle recovery unavailable")
     }
     fn session(&mut self, session: &Session) -> Result<()>;
+    /// Resolves after the usage owner has persisted the snapshot.
+    async fn usage(
+        &mut self,
+        usage: StepUsageMetrics,
+        records: &[RequestUsageRecord],
+    ) -> Result<()>;
     fn event(&mut self, event: TranscriptEvent) -> Result<()>;
     fn immediate_answer(&mut self, dialog: &AcpDialog) -> Result<Option<Value>> {
         Ok(dialog.automatic.clone())
@@ -317,6 +329,7 @@ pub(crate) struct Turn<'a> {
 pub(crate) struct Outcome {
     pub text: String,
     pub usage: StepUsageMetrics,
+    pub request_usage: Vec<RequestUsageRecord>,
     pub question: Option<HarnessUserQuestion>,
 }
 
@@ -331,6 +344,7 @@ struct Connection<W = ChildStdin, R = ChildStdout> {
     lines: Lines<BufReader<R>>,
     next_id: u64,
     commands: BTreeMap<String, Value>,
+    opening_balances: BTreeMap<String, f64>,
 }
 
 impl Drop for OwnedProcess {
@@ -372,6 +386,7 @@ impl Connection {
             lines,
             next_id: 0,
             commands: BTreeMap::new(),
+            opening_balances: BTreeMap::new(),
         })
     }
 }
@@ -427,6 +442,12 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                         s.to_owned(),
                         msg["params"]["update"]["availableCommands"].clone(),
                     );
+                }
+                if msg["method"] == "session/update"
+                    && let Some(id) = msg["params"]["sessionId"].as_str()
+                    && let Some(total) = session_usd(&msg["params"]["update"])
+                {
+                    self.opening_balances.insert(id.to_owned(), total);
                 }
                 // session/load can replay the entire previous conversation here.
             }
@@ -496,6 +517,11 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         };
         let images = caps.pointer("/promptCapabilities/image") == Some(&Value::Bool(true));
         let mut session = Session {
+            last_session_usd: self
+                .opening_balances
+                .remove(&id)
+                .or_else(|| prior.as_ref().and_then(|s| s.last_session_usd))
+                .or_else(|| new_session.then_some(0.0)),
             session_id: id,
             cwd: turn.cwd.to_owned(),
             images: Some(images),
@@ -622,6 +648,10 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 bail!("ACP session does not offer {category} '{value}'");
             }
         }
+        if let Some(total) = self.opening_balances.remove(&session.session_id) {
+            session.last_session_usd = Some(total);
+            config_changed = true;
+        }
         if config_changed || !new_session {
             session.config = config["configOptions"].clone();
             save_session(turn, host, &session)?;
@@ -649,6 +679,14 @@ fn save_session(turn: &Turn<'_>, host: &mut impl Host, session: &Session) -> Res
         write_json(path, session)?;
     }
     host.session(session)
+}
+
+fn invalidate_balance(turn: &Turn<'_>, host: &mut impl Host, session: &mut Session) -> Result<()> {
+    // Once a prompt is sent, a later turn cannot attribute the gap from this balance.
+    if session.last_session_usd.take().is_some() {
+        save_session(turn, host, session)?;
+    }
+    Ok(())
 }
 pub(crate) async fn run(
     turn: Turn<'_>,
@@ -737,12 +775,15 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
         prompt
             .push(json!({"type":"image","mimeType":image.mime_type,"data":STANDARD.encode(bytes)}));
     }
+    let mut usage = TurnUsage::new(&session);
+    invalidate_balance(&turn, host, &mut session)?;
     let id = client
         .start(
             "session/prompt",
             json!({"sessionId":session.session_id,"prompt":prompt}),
         )
         .await?;
+    usage.start_prompt(id, &session, turn.options.model.as_deref());
     let mut result = Outcome::default();
     let mut dialogs = VecDeque::<AcpDialog>::new();
     let mut pending: Option<(AcpDialog, PendingAnswer)> = None;
@@ -777,25 +818,30 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 let continuation = host.recover_idle(idle_recoveries)?;
                 idle_recoveries += 1;
                 let params = json!({"sessionId":session.session_id, "prompt":[{"type":"text","text":continuation}]});
-                outstanding_prompts.insert(
-                    client.start("session/prompt", params).await?,
-                    PromptKind::Recovery,
-                );
+                invalidate_balance(&turn, host, &mut session)?;
+                let id = client.start("session/prompt", params).await?;
+                outstanding_prompts.insert(id, PromptKind::Recovery);
+                usage.start_prompt(id, &session, turn.options.model.as_deref());
+                usage
+                    .publish(&mut result, &turn, &mut session, host)
+                    .await?;
             }
             TurnEvent::Cancel => {
                 let _=tokio::time::timeout(Duration::from_secs(1),client.send(json!({"method":"session/cancel","params":{"sessionId":session.session_id}}))).await;
-                let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                    while !outstanding_prompts.is_empty()
-                        && let Ok(message) = client.read().await
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while !outstanding_prompts.is_empty()
+                    && let Ok(Ok(message)) = tokio::time::timeout_at(deadline, client.read()).await
+                {
+                    usage.observe_message(&message, &outstanding_prompts, &session);
+                    if message.get("method").is_none()
+                        && let Some(id) = message["id"].as_u64()
                     {
-                        if message.get("method").is_none()
-                            && let Some(reply_id) = message["id"].as_u64()
-                        {
-                            outstanding_prompts.remove(&reply_id);
-                        }
+                        outstanding_prompts.remove(&id);
                     }
-                })
-                .await;
+                    usage
+                        .publish(&mut result, &turn, &mut session, host)
+                        .await?;
+                }
                 bail!("aborted by user")
             }
             TurnEvent::Answer(answer) => {
@@ -818,19 +864,28 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                         crate::log_redaction::redact_secrets(&input),
                     ))?;
                     let params = json!({"sessionId":session.session_id, "prompt":[{"type":"text","text":input}]});
+                    invalidate_balance(&turn, host, &mut session)?;
                     let steer_id = client.start("session/prompt", params).await?;
                     outstanding_prompts.insert(steer_id, PromptKind::Steer);
+                    usage.start_prompt(steer_id, &session, turn.options.model.as_deref());
+                    usage
+                        .publish(&mut result, &turn, &mut session, host)
+                        .await?;
                 } else {
                     turn.steer = None
                 }
             }
             TurnEvent::Message(mut msg) => {
+                usage.observe_message(&msg, &outstanding_prompts, &session);
                 let Some(method) = msg["method"].as_str() else {
                     if let Some(reply_id) = msg["id"].as_u64()
                         && let Some(kind) = outstanding_prompts.remove(&reply_id)
                     {
                         let done = match response(&msg, "session/prompt") {
                             Err(error) if kind == PromptKind::Steer => {
+                                usage
+                                    .publish(&mut result, &turn, &mut session, host)
+                                    .await?;
                                 host.event(TranscriptEvent::tool_output(
                                     Some("acp/steer".into()),
                                     Some("Steer".into()),
@@ -840,20 +895,14 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                             }
                             reply => reply?,
                         };
+                        usage
+                            .publish(&mut result, &turn, &mut session, host)
+                            .await?;
                         ensure!(
                             done["stopReason"] == "end_turn",
                             "ACP prompt stopped: {}",
                             done["stopReason"]
                         );
-                        if let Some(u) = done.get("usage").filter(|v| v.is_object()) {
-                            result.usage.saturating_add_assign(StepUsageMetrics {
-                                tokens_read: u["inputTokens"].as_u64().unwrap_or(0),
-                                tokens_written: u["outputTokens"].as_u64().unwrap_or(0),
-                                tokens_cached: u["cachedReadTokens"].as_u64().unwrap_or(0),
-                                tokens_cache_written: u["cachedWriteTokens"].as_u64().unwrap_or(0),
-                                ..Default::default()
-                            });
-                        }
                     }
                     continue;
                 };
@@ -918,6 +967,11 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                             if let Some(event) = tool_event(&mut calls, u) {
                                 host.event(event)?;
                             }
+                        }
+                        Some("usage_update") => {
+                            usage
+                                .publish(&mut result, &turn, &mut session, host)
+                                .await?;
                         }
                         Some("available_commands_update") => {
                             session.commands = u["availableCommands"].clone();

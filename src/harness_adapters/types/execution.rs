@@ -160,6 +160,7 @@ impl Default for HarnessExecutionControl {
 #[derive(Debug, Clone, Default)]
 pub struct HarnessExecutionOutput {
     pub event_sender: Option<mpsc::UnboundedSender<HarnessStreamEvent>>,
+    pub(crate) usage_persisted: Option<watch::Receiver<()>>,
     pub stdout_log_path: Option<Utf8PathBuf>,
     pub stderr_log_path: Option<Utf8PathBuf>,
     pub transcript_log_path: Option<Utf8PathBuf>,
@@ -174,6 +175,7 @@ impl HarnessExecutionOutput {
     ) -> Self {
         Self {
             event_sender,
+            usage_persisted: None,
             stdout_log_path,
             stderr_log_path,
             transcript_log_path,

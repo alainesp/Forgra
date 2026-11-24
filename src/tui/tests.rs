@@ -477,6 +477,12 @@ fn acp_stop_confirmation_renders_on_chat_tab_without_dashboard_and_over_pending_
         &log_tx,
     )
     .unwrap();
+    assert!(
+        codex_session_tab_ref(&app, tab_id)
+            .cancellation_token
+            .is_cancelled()
+    );
+    app.handle_codex_session_event(tab_id, CodexSessionEvent::Stopped);
     assert!(!codex_session_tab_ref(&app, tab_id).status.is_running());
 }
 
@@ -503,6 +509,7 @@ fn acp_slash_completion_includes_fresh_prioritizes_builtins_and_reopen_surfaces_
     tab.harness = InteractiveHarness::Antigravity;
     tab.status = CodexSessionStatus::Idle;
     tab.acp_settings = Some(crate::acp::Session {
+        last_session_usd: None,
         session_id: "s-1".into(),
         cwd: root.clone(),
         config: serde_json::Value::Null,
@@ -3360,6 +3367,69 @@ fn dashboard_git_tool_step_uses_commit_message_audit_cost() {
 
     assert_eq!(cost.0, git.0 + 2);
     assert_eq!(cost.1, git.1 + 1);
+}
+
+#[test]
+fn acp_historical_retries_match_in_charts_forecasts_and_task_output() {
+    let (_temp, root) = temp_root();
+    let now = OffsetDateTime::now_utc();
+    let usage = StepUsageMetrics {
+        tokens_read: 40_000,
+        ..Default::default()
+    };
+    let audits = ["GPT-OSS 120B", "Gemini 4 Neon (High)"].map(|model| {
+        let mut audit = dashboard_harness_invocation_audit(
+            "ask",
+            1,
+            HarnessInvocationStatus::Completed,
+            model,
+            usage,
+        );
+        audit.harness = HarnessKind::Antigravity;
+        audit.actual = None;
+        audit
+    });
+    let [mut first, mut retry] = audits;
+    first.status = HarnessInvocationStatus::Failed;
+    retry.invocation_index = 2;
+    let mut step = dashboard_priced_step("ask", Some(HarnessKind::Antigravity), "", usage);
+    step.usage.saturating_add_assign(usage);
+    step.latest_harness_invocation = Some((&retry).into());
+    let mut metadata = TaskMetadata::new("ask workflow", root.clone(), None, TaskKind::Workflow, 1);
+    metadata.status = TaskStatus::Completed;
+    metadata.steps = vec![step];
+    record_test_step_executions(&mut metadata);
+    let store = ArtifactStore::create(&root, &metadata).unwrap();
+    store.write_prompt("ask", "historical prompt").unwrap();
+    store
+        .write_harness_invocations("ask", &[first, retry])
+        .unwrap();
+
+    let mut app = test_app(root);
+    app.refresh_tasks();
+    let totals = &app.charts.cached_aggregation().unwrap().totals;
+    assert_eq!(totals.known_cost_usd, 0.12);
+    let projected = &app.dashboard_task_projections[&metadata.id].cost;
+    assert_eq!(projected.known_usd, 0.12);
+    assert_eq!(projected.unpriced_usage.tokens_read, 40_000);
+    let history = vec![app.recent_task(metadata.id).unwrap().clone(); 5];
+    let bands =
+        estimate_candidate_task_cost_bands(&history, &metadata, CandidateRunCostMode::FullRun, now);
+    assert_eq!(bands[0].band.mean_usd, 0.12);
+    app.open_task_tab(metadata.id);
+    let id = app.active_pane_tab_id().unwrap();
+    let MainTabKind::Task(tab) = &mut app.tab_mut_by_id(id).unwrap().kind else {
+        panic!("task tab")
+    };
+    tab.output.selected = 0;
+    tab.output.selected_key = None;
+    let frame = render_to_text(&mut app, 150, 32);
+    assert!(
+        frame.contains("~$0.12+")
+            && frame.contains("Google API rates")
+            && frame.contains("Assumed the requested model"),
+        "{frame}"
+    );
 }
 
 #[test]
@@ -46732,6 +46802,7 @@ fn antigravity_chat_previews_role_overrides_and_resumes_with_the_session_selecti
     session.harness = InteractiveHarness::Antigravity;
     session.cwd = root.clone();
     session.acp_settings = Some(crate::acp::Session {
+        last_session_usd: None,
         session_id: "s".into(),
         cwd: root,
         commands: serde_json::Value::Null,
@@ -62601,6 +62672,13 @@ fn live_antigravity_native_chat_lifecycle() {
     let (_, action) = app.confirmation.take().unwrap();
     app.execute_confirmed(action, &tx, &mpsc::unbounded_channel().0)
         .unwrap();
+    while codex_session_tab_ref(&app, reopened).status.is_running() {
+        assert!(start.elapsed() < Duration::from_secs(90));
+        while let Ok(message) = rx.try_recv() {
+            app.handle_tui_message_with_sender(message, &tx);
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
     assert_eq!(
         interactive_session_status(&app, session_id),
         InteractiveSessionStatus::Killed

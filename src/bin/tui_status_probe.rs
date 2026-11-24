@@ -2888,7 +2888,7 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
         &mut scenario,
         &live_session,
         "persisted interactive session cards visible after restart",
-        &["Probe claude interactive", "Probe agy interactive", "$--"],
+        &["Probe claude interactive", "Probe agy interactive", "$0.20"],
         true,
         launch_timeout,
     )?;

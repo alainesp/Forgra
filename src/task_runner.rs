@@ -51,10 +51,10 @@ use crate::harness_adapters::{
     HarnessExecutionWorkspace, HarnessLiveAnswer, HarnessOptions, HarnessOutput,
     HarnessQuestionKind, HarnessRequest, HarnessResponse, HarnessStreamEvent, HarnessUserQuestion,
 };
-use crate::harness_catalog::{DEFAULT_REASONING_EFFORT, HarnessCatalog, load_tui_model_catalog};
+use crate::harness_catalog::{HarnessCatalog, load_tui_model_catalog};
 use crate::harness_config::{
     ForgraConfig, HarnessProfile, WorktreeConfig, effective_profile_from_base,
-    effective_profile_with_effort, load_validated_forgra_config, profile_for_role,
+    load_validated_forgra_config, profile_for_role,
 };
 use crate::launch_manifest::TUI_LAUNCH_MANIFEST;
 use crate::line_diff::line_diff_stats;
@@ -491,6 +491,16 @@ pub(crate) fn resolved_step_harness_options(
     config: &ForgraConfig,
     catalog: &HarnessCatalog,
 ) -> (HarnessKind, HarnessOptions) {
+    let profile = resolved_step_harness_profile(step, run_options, config, catalog);
+    (profile.harness, profile.harness_options())
+}
+
+pub(crate) fn resolved_step_harness_profile(
+    step: &Step,
+    run_options: &TaskOptions,
+    config: &ForgraConfig,
+    catalog: &HarnessCatalog,
+) -> HarnessProfile {
     let profile_role = step.harness_profile_role.or(step.harness_role);
     let mut profile = profile_role
         .map(|role| configured_role_profile(role, run_options, config))
@@ -518,15 +528,7 @@ pub(crate) fn resolved_step_harness_options(
             profile.approval_policy = explicit.approval_policy;
         }
     }
-    if profile.harness.real_kind() != HarnessKind::Codex {
-        profile.codex_service_tier = None;
-    }
-    let profile = profile_role
-        .map(|role| effective_profile_from_base(catalog, role, profile.clone()))
-        .unwrap_or_else(|| {
-            effective_profile_with_effort(catalog, profile, DEFAULT_REASONING_EFFORT)
-        });
-    (profile.harness, profile.harness_options())
+    effective_profile_from_base(catalog, profile_role, profile)
 }
 
 fn configured_role_profile(
@@ -549,7 +551,7 @@ fn resolved_role_profile(
 ) -> HarnessProfile {
     effective_profile_from_base(
         catalog,
-        role,
+        Some(role),
         configured_role_profile(role, run_options, config),
     )
 }
@@ -23643,7 +23645,8 @@ exit 1
         assert_eq!(git_audit.len(), 1);
         assert_eq!(git_audit[0].step_id, "git");
         assert_eq!(git_audit[0].role, Some(HarnessRole::Git));
-        assert_eq!(git_audit[0].requested_effort.as_deref(), Some("medium"));
+        assert_eq!(git_audit[0].requested_model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(git_audit[0].requested_effort.as_deref(), Some("high"));
         assert_eq!(git_audit[0].status, HarnessInvocationStatus::Completed);
     }
 
@@ -25882,6 +25885,18 @@ exit 1
         let store = ArtifactStore::open(&target, completed.task_id).unwrap();
         let metadata = store.read_metadata().unwrap();
         let git = metadata.step("git").unwrap();
+        let requests = fake.requests();
+        for (role, model, effort) in [
+            (HarnessRole::ConflictResolution, "gpt-6.2-astra", "xhigh"),
+            (HarnessRole::Git, "gpt-6.2-sol", "high"),
+        ] {
+            let request = requests
+                .iter()
+                .find(|request| request.harness_role == Some(role))
+                .unwrap();
+            assert_eq!(request.options.model.as_deref(), Some(model));
+            assert_eq!(request.options.effort.as_deref(), Some(effort));
+        }
         let aux_labels = git
             .auxiliary_artifacts
             .iter()

@@ -6066,7 +6066,7 @@ impl QueueExecutor {
         self.role_overrides
             .get(&role)
             .cloned()
-            .map(|profile| effective_profile_from_base(catalog, role, profile))
+            .map(|profile| effective_profile_from_base(catalog, Some(role), profile))
             .unwrap_or_else(|| effective_profile_for_role(config, catalog, role))
     }
 
@@ -9872,11 +9872,8 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].harness_role, Some(HarnessRole::Git));
         assert!(requests[0].timeout.is_zero());
-        assert_eq!(
-            requests[0].options.model.as_deref(),
-            Some(crate::harness_catalog::CODEX_FALLBACK_MODEL)
-        );
-        assert_eq!(requests[0].options.effort.as_deref(), Some("medium"));
+        assert_eq!(requests[0].options.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(requests[0].options.effort.as_deref(), Some("high"));
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]

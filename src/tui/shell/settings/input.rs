@@ -209,7 +209,7 @@ impl TuiApp {
                             return;
                         }
                         if let Some(harness) = entries.get(selected).copied() {
-                            let mut profile = self.effective_role_profile(role);
+                            let mut profile = self.settings_edit_profile(role);
                             let harness_changed = profile.harness != harness;
                             if harness_changed {
                                 profile.model = None;
@@ -227,9 +227,15 @@ impl TuiApp {
                                 profile.approval_policy = None;
                             }
                             profile.harness = harness;
-                            if harness_changed {
-                                profile =
-                                    effective_profile_from_base(&self.model_catalog, role, profile);
+                            if harness_changed
+                                && !(role == HarnessRole::Git
+                                    && harness.real_kind() == HarnessKind::Codex)
+                            {
+                                profile = effective_profile_from_base(
+                                    &self.model_catalog,
+                                    Some(role),
+                                    profile,
+                                );
                             }
                             self.set_role_profile(role, profile);
                         }
@@ -289,7 +295,7 @@ impl TuiApp {
                         let model = selected_entry
                             .and_then(|index| entries.get(index).map(|entry| entry.value.clone()))
                             .unwrap_or(value);
-                        let mut profile = self.effective_role_profile(role);
+                        let mut profile = self.settings_edit_profile(role);
                         profile.select_model(&self.model_catalog, &model);
                         if profile.codex_service_tier == Some(CodexServiceTier::Fast)
                             && self
@@ -361,7 +367,7 @@ impl TuiApp {
                         let effort = selected_entry
                             .and_then(|index| entries.get(index).map(|entry| entry.value.clone()))
                             .unwrap_or(value);
-                        let mut profile = self.effective_role_profile(role);
+                        let mut profile = self.settings_edit_profile(role);
                         profile.effort = normalized_optional_value(Some(&effort));
                         self.set_role_profile(role, profile);
                     }
@@ -392,7 +398,7 @@ impl TuiApp {
                             return;
                         }
                         if let Some((_, tier, true)) = entries.get(selected) {
-                            let mut profile = self.effective_role_profile(role);
+                            let mut profile = self.settings_edit_profile(role);
                             if profile.harness.real_kind() == HarnessKind::Codex {
                                 profile.codex_service_tier = *tier;
                                 self.set_role_profile(role, profile);
@@ -423,7 +429,7 @@ impl TuiApp {
                         }
                         if let Some(policy) = entries.get(selected).copied() {
                             let role = self.selected_settings_role();
-                            let mut profile = self.effective_role_profile(role);
+                            let mut profile = self.settings_edit_profile(role);
                             if harness_supports_approval_policy(profile.harness) {
                                 profile.approval_policy = Some(policy);
                                 self.set_role_profile(role, profile);

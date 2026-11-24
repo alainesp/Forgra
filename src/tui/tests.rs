@@ -35289,8 +35289,67 @@ fn settings_clicking_different_cell_switches_open_popover() {
     assert_eq!(app.settings.selected_column, SettingsColumn::Model);
     assert!(matches!(
         app.settings.popover,
-        Some(SettingsPopover::Model { .. })
+        Some(SettingsPopover::Model {
+            ref value,
+            selected_entry: Some(0),
+        }) if value == "gpt-6.2-sol"
     ));
+    assert_eq!(
+        app.settings_model_entries(HarnessRole::Git)
+            .iter()
+            .map(|entry| entry.value.as_str())
+            .collect::<Vec<_>>(),
+        ["gpt-6.2-sol", "gpt-6.2-astra"]
+    );
+}
+
+#[test]
+fn settings_git_model_and_effort_edits_preserve_the_other_default() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Role(0);
+    app.model_catalog = serde_json::from_value(json!({"harnesses": {"codex": {"models": [
+        {"value": "limited", "efforts": ["low", "medium"], "default_effort": "low"},
+        {"value": "gpt-6.2-sol", "efforts": ["high", "medium"]}
+    ]}}}))
+    .unwrap();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    for popover in [
+        SettingsPopover::Speed { selected: 1 },
+        SettingsPopover::Approval { selected: 1 },
+        SettingsPopover::Harness { selected: 0 },
+    ] {
+        app.settings.popover = Some(popover);
+        app.handle_settings_popover_key(enter);
+        let saved = &app.forgra_config.harness_profiles["git"];
+        assert_eq!((&saved.model, &saved.effort), (&None, &None));
+    }
+    app.settings.popover = Some(SettingsPopover::Model {
+        value: "limited".to_owned(),
+        selected_entry: Some(0),
+    });
+    app.handle_settings_popover_key(enter);
+    let profile = app.effective_role_profile(HarnessRole::Git);
+    assert_eq!(profile.model.as_deref(), Some("limited"));
+    assert_eq!(profile.effort.as_deref(), Some("low"));
+
+    app.settings.popover = Some(SettingsPopover::Model {
+        value: String::new(),
+        selected_entry: None,
+    });
+    app.handle_settings_popover_key(enter);
+    app.settings.popover = Some(SettingsPopover::Effort {
+        value: "medium".to_owned(),
+        selected_entry: None,
+    });
+    app.handle_settings_popover_key(enter);
+    let saved = &app.forgra_config.harness_profiles["git"];
+    assert!(saved.model.is_none());
+    assert_eq!(saved.effort.as_deref(), Some("medium"));
+    let profile = app.effective_role_profile(HarnessRole::Git);
+    assert_eq!(profile.model.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(profile.effort.as_deref(), Some("medium"));
 }
 
 #[test]
@@ -44120,7 +44179,7 @@ fn workflow_composer_renders_mermaid_preview_with_compact_labels() {
     assert!(layout.layout.source.contains("run checks"));
     assert!(layout.layout.source.contains("S4[\""));
     assert!(layout.layout.source.contains("GIT"));
-    assert_eq!(git_node.detail, "Codex / gpt-6.2-astra / medium");
+    assert_eq!(git_node.detail, "Codex / gpt-6.2-sol / high");
     assert_eq!(
         git_node
             .detail_segments
@@ -44885,7 +44944,7 @@ fn workflow_composer_checkbox_markers_follow_icon_mode_and_align_left() {
                 git_model.area.x,
                 git_model.area.width
             ),
-            "gpt-6.2-astra"
+            "gpt-6.2-sol"
         );
         assert_eq!(
             buffer_row_text(
@@ -44894,7 +44953,7 @@ fn workflow_composer_checkbox_markers_follow_icon_mode_and_align_left() {
                 git_effort.area.x,
                 git_effort.area.width
             ),
-            "medium"
+            "high"
         );
 
         app.workflow_overrides
@@ -45275,8 +45334,16 @@ fn workflow_composer_step_fields_open_popovers_and_skip_persists() {
             ref step_id,
             ref value,
             selected_entry: Some(0),
-        }) if step_id == "git" && value == "gpt-6.2-astra"
+        }) if step_id == "git" && value == "gpt-6.2-sol"
     ));
+    let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+    assert_eq!(
+        app.workflow_model_entries_for_step(&workflow_id, graph.step("git").unwrap())
+            .iter()
+            .map(|entry| entry.value.as_str())
+            .collect::<Vec<_>>(),
+        ["gpt-6.2-sol", "gpt-6.2-astra"]
+    );
 
     app.composer.popover = None;
     render_to_text(&mut app, 260, 30);
@@ -45291,9 +45358,98 @@ fn workflow_composer_step_fields_open_popovers_and_skip_persists() {
         Some(ComposerPopover::WorkflowEffort {
             ref step_id,
             ref value,
-            selected_entry: Some(1),
-        }) if step_id == "git" && value == "medium"
+            selected_entry: Some(2),
+        }) if step_id == "git" && value == "high"
     ));
+}
+
+#[test]
+fn workflow_composer_git_preview_matches_target_repo_launch_with_partial_overrides() {
+    let (_temp, root) = temp_git_root();
+    let nested = root.join("nested");
+    let subdir = nested.join("src");
+    fs::create_dir_all(&subdir).unwrap();
+    init_git_repo(&nested);
+    write_forgra_config(
+        &nested,
+        r#"{
+            "harness_profiles": {"commit": {"harness": "codex", "model": "gpt-6.2-astra"}},
+            "roles": {"git": "commit"}
+        }"#,
+    );
+    let catalog = serde_json::from_value(json!({"harnesses": {"codex": {"models": [
+        {"value": "gpt-6.2-sol", "efforts": ["high", "medium"]},
+        {"value": "gpt-6.2-astra", "efforts": ["high", "medium"]},
+        {"value": "limited", "efforts": ["medium"]}
+    ]}}}))
+    .unwrap();
+    crate::harness_catalog::save_tui_model_catalog(&nested, &catalog).unwrap();
+    let mut app = test_app(root);
+    app.explorer.replace_rows(vec![ExplorerRow {
+        name: "src".to_owned(),
+        path: subdir,
+        depth: 0,
+        is_dir: true,
+        expanded: false,
+    }]);
+    app.set_target_from_selected_explorer();
+    let workflow_id = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+    let step = graph.step("git").unwrap();
+    let entries = app.workflow_model_entries_for_step(&workflow_id, step);
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.value.as_str())
+            .collect::<Vec<_>>(),
+        ["gpt-6.2-sol", "gpt-6.2-astra", "limited"]
+    );
+    let target_config = crate::harness_config::load_validated_forgra_config(&nested).unwrap();
+    let model_picker = |selected_entry| ComposerPopover::WorkflowModel {
+        step_id: "git".to_owned(),
+        value: String::new(),
+        selected_entry,
+    };
+    for (edit, model, effort, expected_effort) in [
+        (
+            ComposerPopover::WorkflowHarness {
+                step_id: "git".to_owned(),
+                selected: 0,
+            },
+            None,
+            None,
+            "high",
+        ),
+        (model_picker(Some(2)), Some("limited"), None, "medium"),
+        (model_picker(None), None, None, "high"),
+        (
+            ComposerPopover::WorkflowEffort {
+                step_id: "git".to_owned(),
+                value: "medium".to_owned(),
+                selected_entry: None,
+            },
+            None,
+            Some("medium"),
+            "medium",
+        ),
+    ] {
+        app.composer.popover = Some(edit);
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let saved = app.workflow_node_override(&workflow_id, "git").unwrap();
+        assert_eq!(saved.harness, Some(HarnessKind::Codex));
+        assert_eq!(saved.model.as_deref(), model);
+        assert_eq!(saved.effort.as_deref(), effort);
+        let preview = app.effective_workflow_step_profile(&workflow_id, step);
+        let (_, launched) = crate::task_runner::resolved_step_harness_options(
+            step,
+            &app.workflow_options(&workflow_id),
+            &target_config,
+            &catalog,
+        );
+        assert_eq!(preview.harness_options(), launched);
+        assert_eq!(launched.model.as_deref(), model.or(Some("gpt-6.2-astra")));
+        assert_eq!(launched.effort.as_deref(), Some(expected_effort));
+    }
 }
 
 #[test]
@@ -45999,8 +46155,8 @@ fn workflow_composer_git_title_menu_toggles_delivery_options() {
     let entries = app.composer_workflow_title_menu_entries_for_step_id("git");
     let entries = format!("{entries:?}");
     assert!(entries.contains("Harness: Codex"), "{entries}");
-    assert!(entries.contains("Model: gpt-6.2-astra"), "{entries}");
-    assert!(entries.contains("Effort: medium"), "{entries}");
+    assert!(entries.contains("Model: gpt-6.2-sol"), "{entries}");
+    assert!(entries.contains("Effort: high"), "{entries}");
     assert!(entries.contains("Approval: Ask the User"), "{entries}");
     assert!(entries.contains("Commit to: current branch"), "{entries}");
     assert!(entries.contains("Push: on"), "{entries}");
@@ -46541,7 +46697,9 @@ fn antigravity_automatic_pickers_preserve_inherited_chat_and_step_choices() {
         .interactive_harness_options(InteractiveHarness::Antigravity, InteractivePreset::Default);
     assert_eq!(options.model.as_deref(), Some("Gemini 4 Neon"));
     assert_eq!(options.effort.as_deref(), Some("High"));
-    let profile = app.workflow_step_launch_profile(&workflow, step);
+    let profile = app
+        .workflow_preview_profiles(&workflow)
+        .launch_profile(step);
     assert_eq!(profile.model, options.model);
     assert_eq!(profile.effort, options.effort);
 }
@@ -47634,8 +47792,8 @@ async fn generated_commit_prefill_uses_stage_all_for_unstaged_and_untracked_scop
     assert_eq!(args, vec!["commit", "--stage-all", "-m", "Update files"]);
     let request = fake.requests().pop().unwrap();
     assert!(request.timeout.is_zero());
-    assert_eq!(request.options.model.as_deref(), Some("gpt-6.2-astra"));
-    assert_eq!(request.options.effort.as_deref(), Some("medium"));
+    assert_eq!(request.options.model.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(request.options.effort.as_deref(), Some("high"));
     assert!(
         request
             .prompt

@@ -17,7 +17,7 @@ use tokio::process::Command;
 use crate::artifacts::{forgra_root, write_json};
 use crate::codex_process_pool::CodexProcessPool;
 use crate::commands::resolve_command;
-use crate::workflows::types::HarnessKind;
+use crate::workflows::types::{HarnessKind, HarnessRole};
 
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -40,6 +40,7 @@ const MODEL_DEFAULT_EFFORT_KEYS: &[&str] = &[
 ];
 const ANTIGRAVITY_CATALOG_ARGS: &[&str] = &["models"];
 pub const CODEX_FALLBACK_MODEL: &str = "gpt-6.2-astra";
+const CODEX_GIT_FALLBACK_MODEL: &str = "gpt-6.2-sol";
 pub(crate) const ANTIGRAVITY_DEFAULT_MODEL: &str = "Gemini 4 Neon";
 pub(crate) const ANTIGRAVITY_DEFAULT_EFFORT: &str = "High";
 
@@ -259,26 +260,43 @@ impl HarnessCatalog {
         self.harness(harness).models
     }
 
-    pub fn selectable_models_for_harness(&self, harness: HarnessKind) -> Vec<HarnessModel> {
+    pub fn selectable_models_for_harness(
+        &self,
+        harness: HarnessKind,
+        role: Option<HarnessRole>,
+    ) -> Vec<HarnessModel> {
         let models = self.models_for_harness(harness);
         if !models.is_empty() || harness.real_kind() != HarnessKind::Codex {
             return models;
         }
-        vec![codex_selectable_fallback_model(
-            self.fallback_efforts_for_harness(harness),
-        )]
+        let efforts = self.fallback_efforts_for_harness(harness);
+        codex_fallback_models(role)
+            .iter()
+            .enumerate()
+            .map(|(index, &value)| HarnessModel {
+                is_default: index == 0,
+                efforts: efforts.clone(),
+                default_effort: Some(DEFAULT_REASONING_EFFORT.to_owned()),
+                ..HarnessModel::plain(value)
+            })
+            .collect()
     }
 
-    pub fn default_model_for_harness(&self, harness: HarnessKind) -> Option<String> {
+    pub fn default_model_for_harness(
+        &self,
+        harness: HarnessKind,
+        role: Option<HarnessRole>,
+    ) -> Option<String> {
         let harness = harness.real_kind();
         let models = self.models_for_harness(harness);
+        let preferred = codex_fallback_models(role)[0];
         models
             .iter()
-            .find(|model| harness == HarnessKind::Codex && model.value == CODEX_FALLBACK_MODEL)
+            .find(|model| harness == HarnessKind::Codex && model.value == preferred)
             .or_else(|| models.iter().find(|model| model.is_default))
             .or_else(|| models.first())
             .map(|model| model.value.clone())
-            .or_else(|| (harness == HarnessKind::Codex).then(|| CODEX_FALLBACK_MODEL.to_owned()))
+            .or_else(|| (harness == HarnessKind::Codex).then(|| preferred.to_owned()))
     }
 
     pub fn fallback_efforts_for_harness(&self, harness: HarnessKind) -> Vec<String> {
@@ -701,12 +719,11 @@ async fn discover_command_catalog(
     parse(&output).with_context(|| format!("parsing `{}`", catalog_command_label(harness, args)))
 }
 
-fn codex_selectable_fallback_model(fallback_efforts: Vec<String>) -> HarnessModel {
-    let mut model = HarnessModel::plain(CODEX_FALLBACK_MODEL);
-    model.is_default = true;
-    model.efforts = fallback_efforts;
-    model.default_effort = Some(DEFAULT_REASONING_EFFORT.to_owned());
-    model
+fn codex_fallback_models(role: Option<HarnessRole>) -> &'static [&'static str] {
+    match role {
+        Some(HarnessRole::Git) => &[CODEX_GIT_FALLBACK_MODEL, CODEX_FALLBACK_MODEL],
+        _ => &[CODEX_FALLBACK_MODEL],
+    }
 }
 
 async fn discover_codex_catalog(base: &Utf8Path) -> Result<HarnessCatalogEntry> {
@@ -1358,7 +1375,7 @@ mod tests {
         );
         let catalog = HarnessCatalog::with_static_fallbacks();
         assert_eq!(
-            catalog.default_model_for_harness(HarnessKind::Antigravity),
+            catalog.default_model_for_harness(HarnessKind::Antigravity, None),
             Some("Gemini 4 Neon".to_owned())
         );
     }
@@ -1367,7 +1384,7 @@ mod tests {
     fn codex_selectable_fallback_model_has_default_fields() {
         let catalog = HarnessCatalog::default();
 
-        let models = catalog.selectable_models_for_harness(HarnessKind::Codex);
+        let models = catalog.selectable_models_for_harness(HarnessKind::Codex, None);
 
         assert_eq!(models.len(), 1);
         let model = &models[0];
@@ -1432,23 +1449,32 @@ mod tests {
     }
 
     #[test]
-    fn codex_default_model_prefers_6_2_astra_over_advertised_6_astra() {
+    fn codex_default_model_prefers_the_role_model_over_the_advertised_default() {
         let mut advertised_default = HarnessModel::plain("gpt-6-astra");
         advertised_default.is_default = true;
         let catalog = HarnessCatalog {
             harnesses: BTreeMap::from([(
                 HarnessKind::Codex,
                 HarnessCatalogEntry {
-                    models: vec![advertised_default, HarnessModel::plain("gpt-6.2-astra")],
+                    models: vec![
+                        advertised_default,
+                        HarnessModel::plain("gpt-6.2-astra"),
+                        HarnessModel::plain("gpt-6.2-sol"),
+                    ],
                     fallback_efforts: Vec::new(),
                     ..Default::default()
                 },
             )]),
         };
 
+        let resolver = Some(HarnessRole::ConflictResolution);
         assert_eq!(
-            catalog.default_model_for_harness(HarnessKind::Codex),
+            catalog.default_model_for_harness(HarnessKind::Codex, resolver),
             Some("gpt-6.2-astra".to_owned())
+        );
+        assert_eq!(
+            catalog.default_model_for_harness(HarnessKind::Codex, Some(HarnessRole::Git)),
+            Some("gpt-6.2-sol".to_owned())
         );
     }
 
@@ -1461,7 +1487,11 @@ mod tests {
             harnesses: BTreeMap::from([(
                 HarnessKind::Codex,
                 HarnessCatalogEntry {
-                    models: vec![first, advertised_default],
+                    models: vec![
+                        first,
+                        advertised_default,
+                        HarnessModel::plain("gpt-6.2-astra"),
+                    ],
                     fallback_efforts: Vec::new(),
                     ..Default::default()
                 },
@@ -1469,7 +1499,7 @@ mod tests {
         };
 
         assert_eq!(
-            catalog.default_model_for_harness(HarnessKind::Codex),
+            catalog.default_model_for_harness(HarnessKind::Codex, Some(HarnessRole::Git)),
             Some("gpt-6-astra".to_owned())
         );
 
@@ -1480,16 +1510,21 @@ mod tests {
             .models[1]
             .is_default = false;
         assert_eq!(
-            catalog.default_model_for_harness(HarnessKind::Codex),
+            catalog.default_model_for_harness(HarnessKind::Codex, Some(HarnessRole::Git)),
             Some("gpt-first".to_owned())
         );
     }
 
     #[test]
-    fn codex_default_model_uses_shared_fallback_when_catalog_is_empty() {
+    fn codex_default_model_uses_role_fallback_when_catalog_is_empty() {
+        let catalog = HarnessCatalog::default();
         assert_eq!(
-            HarnessCatalog::default().default_model_for_harness(HarnessKind::Codex),
+            catalog.default_model_for_harness(HarnessKind::Codex, None),
             Some(CODEX_FALLBACK_MODEL.to_owned())
+        );
+        assert_eq!(
+            catalog.default_model_for_harness(HarnessKind::Codex, Some(HarnessRole::Git)),
+            Some("gpt-6.2-sol".to_owned())
         );
     }
 
@@ -1665,7 +1700,7 @@ mod tests {
         };
         assert_eq!(
             catalog
-                .default_model_for_harness(HarnessKind::Codex)
+                .default_model_for_harness(HarnessKind::Codex, None)
                 .as_deref(),
             Some("gpt-5.6-sol")
         );
@@ -1934,14 +1969,14 @@ mod tests {
         let (catalog, warning) = load_tui_model_catalog(&root);
         assert!(warning.is_none());
         let harness = HarnessKind::Antigravity;
-        let models = catalog.selectable_models_for_harness(harness);
+        let models = catalog.selectable_models_for_harness(harness, None);
         assert_eq!(models.len(), 4);
         assert_eq!(models[0].value, "GPT-OSS 120B");
         assert_eq!(models[0].efforts, ["Medium"]);
         assert_eq!(models[2].value, "Orchestrator (Neon)");
         assert_eq!(models[3].value, "Orchestrator (Argon)");
         assert_eq!(
-            catalog.default_model_for_harness(harness).as_deref(),
+            catalog.default_model_for_harness(harness, None).as_deref(),
             Some("Gemini 4 Neon")
         );
         assert_eq!(models[1].efforts, ["Low", "High"]);

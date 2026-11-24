@@ -977,7 +977,7 @@ mod tests {
             (HarnessRole::WorkflowImplement, "high"),
             (HarnessRole::WorkflowReview, "xhigh"),
             (HarnessRole::LegacyTriage, "medium"),
-            (HarnessRole::Git, "medium"),
+            (HarnessRole::Git, "high"),
             (HarnessRole::ConflictResolution, "xhigh"),
         ] {
             let request = harness_request_for_command_contract(

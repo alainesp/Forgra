@@ -70,15 +70,15 @@ mod deps {
         normalize_codex_jsonl_display_text,
     };
     pub(super) use crate::harness_catalog::{
-        CatalogRefresh, CodexFastCapability, DEFAULT_REASONING_EFFORT, HarnessCatalog,
-        HarnessModel, load_tui_model_catalog, refresh_tui_model_catalog, tui_model_catalog_path,
+        CatalogRefresh, CodexFastCapability, HarnessCatalog, HarnessModel, load_tui_model_catalog,
+        refresh_tui_model_catalog, tui_model_catalog_path,
     };
     pub(super) use crate::harness_config::{
         HARNESS_ROLE_INFOS, HarnessProfile, HarnessRoleInfo, ProjectEnvironmentConfig,
         ProjectEnvironmentSetup, default_effort_for_harness_role, default_profile_for_role,
-        effective_profile_for_role, effective_profile_from_base, effective_profile_with_effort,
-        harness_supports_approval_policy, load_forgra_config, load_validated_forgra_config,
-        normalized_optional_value, profile_for_role_or_default, profile_name_for_role_or_default,
+        effective_profile_for_role, effective_profile_from_base, harness_supports_approval_policy,
+        load_forgra_config, load_validated_forgra_config, normalized_optional_value,
+        profile_for_role_or_default, profile_name_for_role_or_default,
         update_onboarding_forgra_config, update_role_profile,
     };
     pub(super) use crate::labels::{

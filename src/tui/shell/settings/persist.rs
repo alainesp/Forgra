@@ -30,6 +30,14 @@ impl TuiApp {
         effective_profile_for_role(&self.forgra_config, &self.model_catalog, role)
     }
 
+    pub(super) fn settings_edit_profile(&self, role: HarnessRole) -> HarnessProfile {
+        let profile = profile_for_role_or_default(&self.forgra_config, role);
+        if role == HarnessRole::Git && profile.harness.real_kind() == HarnessKind::Codex {
+            return profile;
+        }
+        effective_profile_from_base(&self.model_catalog, Some(role), profile)
+    }
+
     pub(in crate::tui) fn set_role_profile(&mut self, role: HarnessRole, profile: HarnessProfile) {
         if !self.ensure_workspace_owner("update settings profile") {
             return;
@@ -71,7 +79,7 @@ impl TuiApp {
 
     pub(in crate::tui) fn settings_model_entries(&self, role: HarnessRole) -> Vec<PickerEntry> {
         let profile = self.effective_role_profile(role);
-        model_picker_entries(&self.model_catalog, profile.harness)
+        model_picker_entries(&self.model_catalog, profile.harness, Some(role))
     }
 
     pub(in crate::tui) fn settings_effort_entries(&self, role: HarnessRole) -> Vec<PickerEntry> {

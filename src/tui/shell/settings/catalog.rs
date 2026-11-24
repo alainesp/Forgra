@@ -237,8 +237,12 @@ fn automatic_acp_entry(harness: HarnessKind) -> Option<PickerEntry> {
 pub(in crate::tui) fn model_picker_entries(
     catalog: &HarnessCatalog,
     harness: HarnessKind,
+    role: Option<HarnessRole>,
 ) -> Vec<PickerEntry> {
-    picker_entries_for_models(harness, catalog.selectable_models_for_harness(harness))
+    picker_entries_for_models(
+        harness,
+        catalog.selectable_models_for_harness(harness, role),
+    )
 }
 
 pub(in crate::tui) fn picker_entries_for_models(

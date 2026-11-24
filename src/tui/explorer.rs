@@ -370,11 +370,12 @@ impl TuiApp {
         };
         if row.is_dir {
             self.target_input = row.path.to_string();
-            let repo = GitRepo::discover(&row.path).ok().flatten();
-            self.agy_limits.set_composer_repo(
-                &self.state_dir,
-                repo.as_ref().map(|repo| repo.root.as_path()),
-            );
+            self.workflow_target_git_root = GitRepo::discover(&row.path)
+                .ok()
+                .flatten()
+                .map(|repo| repo.root);
+            self.agy_limits
+                .set_composer_repo(&self.state_dir, self.workflow_target_git_root.as_deref());
             self.status_message = Some(format!("target set to {}", row.path));
         } else {
             self.error_message = Some("select a directory to set the task target".to_owned());

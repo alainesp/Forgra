@@ -207,7 +207,8 @@ impl Picker {
                 let graph = app.workflow_graph_for_id("ask").unwrap();
                 let step = graph.step("ask").unwrap();
                 let configured = app
-                    .workflow_step_launch_profile("ask", step)
+                    .workflow_preview_profiles("ask")
+                    .launch_profile(step)
                     .harness_options();
                 let (_, launched) = crate::task_runner::resolved_step_harness_options(
                     step,

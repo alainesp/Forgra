@@ -3670,11 +3670,25 @@ impl TuiApp {
         if let Some(harness) = entries.get(selected).copied() {
             let workflow_id = self.composer.workflow_id.clone();
             if let Some(step) = self.composer_workflow_step(step_id) {
-                let profile = self.workflow_harness_selection_profile(&workflow_id, &step, harness);
+                let profiles = self.workflow_preview_profiles(&workflow_id);
+                let mut profile = profiles.launch_profile(&step);
+                let changed = profile.harness != harness;
+                if changed {
+                    profile.harness = harness;
+                    profile.model = None;
+                    profile.effort = None;
+                    profile = effective_profile_from_base(
+                        &profiles.catalog,
+                        step.harness_profile_role.or(step.harness_role),
+                        profile,
+                    );
+                }
                 self.update_workflow_node_override(&workflow_id, step_id, |override_config| {
                     override_config.harness = Some(harness);
-                    override_config.model = profile.model;
-                    override_config.effort = profile.effort;
+                    if changed {
+                        override_config.model = profile.model;
+                        override_config.effort = profile.effort;
+                    }
                     if harness.real_kind() != HarnessKind::Codex {
                         override_config.codex_service_tier = None;
                     }
@@ -3695,10 +3709,11 @@ impl TuiApp {
         let Some(step) = self.composer_workflow_step(step_id) else {
             return false;
         };
-        let mut profile = self.workflow_step_picker_profile(&workflow_id, &step);
-        profile.select_model(&self.model_catalog, model);
-        let reset_fast = self
-            .model_catalog
+        let profiles = self.workflow_preview_profiles(&workflow_id);
+        let mut profile = profiles.picker_profile(&step);
+        profile.select_model(&profiles.catalog, model);
+        let reset_fast = profiles
+            .catalog
             .codex_fast_capability(profile.model.as_deref())
             == CodexFastCapability::Unsupported;
         self.update_workflow_node_override(&workflow_id, step_id, |override_config| {
@@ -5053,7 +5068,8 @@ impl TuiApp {
             }
             ComposerWorkflowField::Model => {
                 let value = self
-                    .workflow_step_picker_profile(&hit.workflow_id, &step)
+                    .workflow_preview_profiles(&hit.workflow_id)
+                    .picker_profile(&step)
                     .model
                     .unwrap_or_default();
                 let entries = self.workflow_model_entries_for_step(&hit.workflow_id, &step);
@@ -5066,7 +5082,8 @@ impl TuiApp {
             }
             ComposerWorkflowField::Effort => {
                 let value = self
-                    .workflow_step_picker_profile(&hit.workflow_id, &step)
+                    .workflow_preview_profiles(&hit.workflow_id)
+                    .picker_profile(&step)
                     .effort
                     .unwrap_or_default();
                 let entries = self.workflow_effort_entries_for_step(&hit.workflow_id, &step);
@@ -6622,7 +6639,11 @@ impl TuiApp {
             }
             return entries;
         }
-        let mut entries = model_picker_entries(&self.model_catalog, harness.harness_kind());
+        let mut entries = model_picker_entries(
+            &self.model_catalog,
+            harness.harness_kind(),
+            Some(interactive_preset_role(self.composer.interactive_preset)),
+        );
         for preset in target_config.model_presets {
             push_composer_picker_entry(&mut entries, preset);
         }
@@ -6709,20 +6730,23 @@ impl TuiApp {
             }
             return config;
         }
+        let role = interactive_preset_role(preset);
         if config.model.is_none() {
-            config.model = self.model_catalog.default_model_for_harness(harness_kind);
+            config.model = self
+                .model_catalog
+                .default_model_for_harness(harness_kind, Some(role));
         }
         if config.effort.is_none() {
             config.effort = if harness_kind == HarnessKind::Codex {
                 Some(self.model_catalog.codex_default_effort_for_model(
                     config.model.as_deref(),
-                    default_effort_for_harness_role(harness_kind, interactive_preset_role(preset)),
+                    default_effort_for_harness_role(harness_kind, role),
                 ))
             } else {
                 Some(self.model_catalog.default_effort_for_model(
                     harness_kind,
                     config.model.as_deref(),
-                    default_effort_for_harness_role(harness_kind, interactive_preset_role(preset)),
+                    default_effort_for_harness_role(harness_kind, role),
                 ))
             };
         }
@@ -6821,12 +6845,13 @@ impl TuiApp {
         workflow_id: &str,
         step: &Step,
     ) -> Vec<(String, Option<CodexServiceTierOverride>, bool)> {
-        let profile = self.effective_workflow_step_profile(workflow_id, step);
+        let profiles = self.workflow_preview_profiles(workflow_id);
+        let profile = profiles.launch_profile(step);
         if profile.harness.real_kind() != HarnessKind::Codex {
             return Vec::new();
         }
-        let fast_supported = self
-            .model_catalog
+        let fast_supported = profiles
+            .catalog
             .codex_fast_capability(profile.model.as_deref())
             != CodexFastCapability::Unsupported;
         vec![

@@ -23,7 +23,6 @@ pub struct HarnessRoleInfo {
 
 const DEFAULT_ROLE_HARNESS: HarnessKind = HarnessKind::Codex;
 const CODEX_WORKFLOW_DEEP_REASONING_EFFORT: &str = "xhigh";
-const CODEX_WORKFLOW_IMPLEMENT_REASONING_EFFORT: &str = "high";
 pub const DEFAULT_QUEUE_CHECK_TIMEOUT_SECONDS: u64 = 60 * 30;
 
 pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 6] = [
@@ -678,22 +677,14 @@ pub fn effective_profile_for_role(
     catalog: &HarnessCatalog,
     role: HarnessRole,
 ) -> HarnessProfile {
-    effective_profile_from_base(catalog, role, profile_for_role_or_default(config, role))
+    let profile = profile_for_role_or_default(config, role);
+    effective_profile_from_base(catalog, Some(role), profile)
 }
 
 pub fn effective_profile_from_base(
     catalog: &HarnessCatalog,
-    role: HarnessRole,
-    profile: HarnessProfile,
-) -> HarnessProfile {
-    let preferred_effort = default_effort_for_harness_role(profile.harness, role);
-    effective_profile_with_effort(catalog, profile, preferred_effort)
-}
-
-pub fn effective_profile_with_effort(
-    catalog: &HarnessCatalog,
+    role: Option<HarnessRole>,
     mut profile: HarnessProfile,
-    preferred_effort: &str,
 ) -> HarnessProfile {
     if profile.harness.real_kind() != HarnessKind::Codex {
         profile.codex_service_tier = None;
@@ -705,8 +696,11 @@ pub fn effective_profile_with_effort(
         return profile;
     }
     let explicit_effort = normalized_optional_value(profile.effort.as_deref());
+    let preferred_effort = role
+        .map(|role| default_effort_for_harness_role(profile.harness, role))
+        .unwrap_or(DEFAULT_REASONING_EFFORT);
     profile.model = normalized_optional_value(profile.model.as_deref())
-        .or_else(|| catalog.default_model_for_harness(profile.harness));
+        .or_else(|| catalog.default_model_for_harness(profile.harness, role));
     profile.effort = match profile.harness.real_kind() {
         HarnessKind::Codex => explicit_effort.or_else(|| {
             Some(catalog.codex_default_effort_for_model(profile.model.as_deref(), preferred_effort))
@@ -739,9 +733,9 @@ pub fn codex_default_effort_for_role(role: HarnessRole) -> &'static str {
         HarnessRole::WorkflowAsk | HarnessRole::WorkflowPlan | HarnessRole::WorkflowReview => {
             CODEX_WORKFLOW_DEEP_REASONING_EFFORT
         }
-        HarnessRole::WorkflowImplement => CODEX_WORKFLOW_IMPLEMENT_REASONING_EFFORT,
+        HarnessRole::WorkflowImplement | HarnessRole::Git => "high",
         HarnessRole::ConflictResolution => GIT_CONFLICT_REASONING_EFFORT,
-        HarnessRole::Git | HarnessRole::LegacyTriage => DEFAULT_REASONING_EFFORT,
+        HarnessRole::LegacyTriage => DEFAULT_REASONING_EFFORT,
     }
 }
 
@@ -1756,8 +1750,8 @@ mod tests {
             &config,
             &catalog,
             HarnessRole::Git,
-            Some("gpt-6.2-astra"),
-            Some("medium"),
+            Some("gpt-6.2-sol"),
+            Some("high"),
         );
         assert_effective_role(
             &config,
@@ -1825,7 +1819,7 @@ mod tests {
             codex_default_effort_for_role(HarnessRole::LegacyTriage),
             "medium"
         );
-        assert_eq!(codex_default_effort_for_role(HarnessRole::Git), "medium");
+        assert_eq!(codex_default_effort_for_role(HarnessRole::Git), "high");
         assert_eq!(
             codex_default_effort_for_role(HarnessRole::ConflictResolution),
             "xhigh"
@@ -1862,7 +1856,7 @@ mod tests {
         let profile = effective_profile_for_role(&config, &catalog, HarnessRole::Git);
 
         assert_eq!(profile.model.as_deref(), Some("gpt-probe"));
-        assert_eq!(profile.effort.as_deref(), Some("medium"));
+        assert_eq!(profile.effort.as_deref(), Some("low"));
     }
 
     #[test]

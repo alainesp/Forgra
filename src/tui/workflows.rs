@@ -1,6 +1,38 @@
 use super::*;
+use crate::harness_config::ForgraConfig;
+use crate::task_runner::resolved_step_harness_profile;
+use std::borrow::Cow;
 
 const WORKFLOW_PREVIEW_SAMPLE_PROMPT: &str = "Preview workflow task";
+
+pub(super) struct WorkflowPreviewProfiles<'a> {
+    config: ForgraConfig,
+    pub(super) catalog: Cow<'a, HarnessCatalog>,
+    options: TaskOptions,
+}
+
+impl WorkflowPreviewProfiles<'_> {
+    pub(super) fn launch_profile(&self, step: &Step) -> HarnessProfile {
+        resolved_step_harness_profile(step, &self.options, &self.config, &self.catalog)
+    }
+
+    fn display_profile(&self, step: &Step) -> HarnessProfile {
+        self.launch_profile(step).for_display(&self.catalog)
+    }
+
+    pub(super) fn picker_profile(&self, step: &Step) -> HarnessProfile {
+        let mut profile = self.launch_profile(step);
+        if profile.harness.real_kind() == HarnessKind::Antigravity {
+            let local = self.options.harness_override_for_step(&step.id);
+            (profile.model, profile.effort) =
+                self.catalog.harness(profile.harness).antigravity_selection(
+                    local.and_then(|settings| settings.model.as_deref()),
+                    local.and_then(|settings| settings.effort.as_deref()),
+                );
+        }
+        profile
+    }
+}
 
 pub(super) fn tui_workflow_list(mut workflows: Vec<WorkflowSummary>) -> Vec<WorkflowSummary> {
     if let Some(index) = workflows
@@ -148,6 +180,7 @@ impl TuiApp {
         graph: &WorkflowGraph,
         density: ComposerWorkflowLabelDensity,
     ) -> ComposerWorkflowGraphLayout {
+        let profiles = self.workflow_preview_profiles(workflow_id);
         let nodes = graph
             .steps()
             .iter()
@@ -155,7 +188,7 @@ impl TuiApp {
                 let bypassed = self.effective_workflow_step_bypass(workflow_id, step);
                 let automation = self.effective_workflow_step_automation(workflow_id, step);
                 let profile = composer_workflow_step_has_profile(step)
-                    .then(|| self.effective_workflow_step_profile(workflow_id, step));
+                    .then(|| profiles.display_profile(step));
                 composer_workflow_node_visual(
                     step,
                     bypassed,
@@ -185,81 +218,29 @@ impl TuiApp {
         workflow_id: &str,
         step: &Step,
     ) -> HarnessProfile {
-        self.workflow_step_launch_profile(workflow_id, step)
-            .for_display(&self.model_catalog)
+        self.workflow_preview_profiles(workflow_id)
+            .display_profile(step)
     }
 
-    pub(super) fn workflow_step_launch_profile(
+    pub(super) fn workflow_preview_profiles(
         &self,
         workflow_id: &str,
-        step: &Step,
-    ) -> HarnessProfile {
-        let (config, _warning) = load_forgra_config(&self.state_dir);
-        let profile_role = step_harness_profile_role(step);
-        let mut profile = profile_role
-            .map(|role| profile_for_role_or_default(&config, role))
-            .unwrap_or_else(|| fallback_profile_for_step(step));
-        if step.harness_profile_role.is_some() {
-            profile.codex_sandbox = None;
-            profile.approval_policy = None;
+    ) -> WorkflowPreviewProfiles<'_> {
+        let root = self
+            .workflow_target_git_root
+            .as_deref()
+            .unwrap_or(&self.state_dir);
+        let (config, _) = load_forgra_config(root);
+        let catalog = if root == self.state_dir {
+            Cow::Borrowed(&self.model_catalog)
+        } else {
+            Cow::Owned(load_tui_model_catalog(root).0)
+        };
+        WorkflowPreviewProfiles {
+            config,
+            catalog,
+            options: self.workflow_options(workflow_id),
         }
-        if let Some(override_config) = self.workflow_node_override(workflow_id, &step.id) {
-            profile.apply_step_model_settings(
-                override_config.harness,
-                &override_config.model,
-                &override_config.effort,
-            );
-            if let Some(service_tier) = override_config.codex_service_tier {
-                profile.codex_service_tier = service_tier.profile_tier();
-            }
-        }
-        if let Some(approval_policy) = self
-            .workflow_node_override(workflow_id, &step.id)
-            .and_then(|override_config| override_config.approval_policy)
-        {
-            profile.approval_policy = Some(approval_policy);
-        }
-        let preferred_effort = preferred_effort_for_step_harness(step, profile.harness);
-        effective_profile_with_effort(&self.model_catalog, profile, preferred_effort)
-    }
-
-    pub(super) fn workflow_harness_selection_profile(
-        &self,
-        workflow_id: &str,
-        step: &Step,
-        harness: HarnessKind,
-    ) -> HarnessProfile {
-        let mut profile = self.workflow_step_picker_profile(workflow_id, step);
-        if profile.harness != harness {
-            profile.model = None;
-            profile.effort = None;
-            profile.codex_service_tier = None;
-        }
-        profile.harness = harness;
-        effective_profile_with_effort(
-            &self.model_catalog,
-            profile,
-            preferred_effort_for_step_harness(step, harness),
-        )
-    }
-
-    pub(super) fn workflow_step_picker_profile(
-        &self,
-        workflow_id: &str,
-        step: &Step,
-    ) -> HarnessProfile {
-        let mut profile = self.workflow_step_launch_profile(workflow_id, step);
-        if profile.harness.real_kind() == HarnessKind::Antigravity {
-            let local = self.workflow_node_override(workflow_id, &step.id);
-            (profile.model, profile.effort) = self
-                .model_catalog
-                .harness(profile.harness)
-                .antigravity_selection(
-                    local.and_then(|settings| settings.model.as_deref()),
-                    local.and_then(|settings| settings.effort.as_deref()),
-                );
-        }
-        profile
     }
 
     pub(super) fn effective_workflow_step_automation(
@@ -533,8 +514,13 @@ impl TuiApp {
         workflow_id: &str,
         step: &Step,
     ) -> Vec<PickerEntry> {
-        let profile = self.effective_workflow_step_profile(workflow_id, step);
-        let mut entries = model_picker_entries(&self.model_catalog, profile.harness);
+        let profiles = self.workflow_preview_profiles(workflow_id);
+        let profile = profiles.display_profile(step);
+        let mut entries = model_picker_entries(
+            &profiles.catalog,
+            profile.harness,
+            step_harness_profile_role(step),
+        );
         if profile.harness.real_kind() == HarnessKind::Antigravity
             && let Some(saved) = profile.model
         {
@@ -548,9 +534,10 @@ impl TuiApp {
         workflow_id: &str,
         step: &Step,
     ) -> Vec<PickerEntry> {
-        let profile = self.effective_workflow_step_profile(workflow_id, step);
+        let profiles = self.workflow_preview_profiles(workflow_id);
+        let profile = profiles.display_profile(step);
         effort_picker_entries(
-            &self.model_catalog,
+            &profiles.catalog,
             profile.harness,
             profile.model.as_deref(),
             profile.effort.as_deref(),
@@ -560,12 +547,6 @@ impl TuiApp {
 
 fn step_harness_profile_role(step: &Step) -> Option<HarnessRole> {
     step.harness_profile_role.or(step.harness_role)
-}
-
-fn preferred_effort_for_step_harness(step: &Step, harness: HarnessKind) -> &'static str {
-    step_harness_profile_role(step)
-        .map(|role| default_effort_for_harness_role(harness, role))
-        .unwrap_or(DEFAULT_REASONING_EFFORT)
 }
 
 fn fallback_profile_for_step(step: &Step) -> HarnessProfile {

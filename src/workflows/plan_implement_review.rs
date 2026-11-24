@@ -4,8 +4,8 @@ use anyhow::Result;
 
 use super::types::{
     HarnessKind, HarnessRole, ImplementationResult, PermissionPosture, ReviewResult,
-    RunChecksResult, Step, StepAutomationMode, StepMode, ToolSpec, Workflow, WorkflowGraph,
-    WorkflowInput,
+    RunChecksResult, Step, StepAutomationMode, StepBypassPolicy, StepMode, ToolSpec, Workflow,
+    WorkflowGraph, WorkflowInput,
 };
 
 pub struct PlanImplementReviewWorkflow;
@@ -55,6 +55,7 @@ fn plan_step() -> Step {
     ))
     .with_description("Create the implementation plan for approval")
     .with_harness_role(HarnessRole::WorkflowPlan)
+    .with_bypass_policy(StepBypassPolicy::UseTaskPrompt)
     .with_skill("grill-me")
     .with_automation(StepAutomationMode::Manual)
 }

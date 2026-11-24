@@ -1,7 +1,7 @@
 mod deps {
     pub(super) use std::collections::{BTreeMap, VecDeque};
     pub(super) use std::fs;
-    pub(super) use std::io::{Read as _, Write as _};
+    pub(super) use std::io::Read as _;
     pub(super) use std::process::Stdio;
     pub(super) use std::sync::{Arc, Mutex};
     pub(super) use std::thread;
@@ -1154,18 +1154,12 @@ mod tests {
             ["codex", "claude"]
         );
         assert_codex_app_server_record(&records[0], &cwd);
+        assert_eq!(records[1].stdin.as_deref(), Some(TEST_PROMPT));
         assert_record(
             &records[1],
             "claude",
             &cwd,
-            arg_vec(&[
-                "-p",
-                TEST_PROMPT,
-                "--output-format",
-                "json",
-                "--json-schema",
-                "{}",
-            ]),
+            arg_vec(&["-p", "--output-format", "json", "--json-schema", "{}"]),
         );
     }
 
@@ -1209,7 +1203,7 @@ mod tests {
 
         let records = shim.records();
         assert_codex_app_server_record(&records[0], &cwd);
-        assert_eq!(records[1].args[1], "/grill-me test prompt");
+        assert_eq!(records[1].stdin.as_deref(), Some("/grill-me test prompt"));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1266,7 +1260,6 @@ mod tests {
             &cwd,
             arg_vec(&[
                 "-p",
-                TEST_PROMPT,
                 "--model",
                 "claude-model",
                 "--effort",
@@ -1320,7 +1313,6 @@ mod tests {
             &cwd,
             arg_vec(&[
                 "-p",
-                TEST_PROMPT,
                 "--permission-mode",
                 "plan",
                 "--output-format",
@@ -1368,7 +1360,7 @@ mod tests {
             &records[0],
             "claude",
             &cwd,
-            arg_vec(&["-p", TEST_PROMPT, "--permission-mode", "plan"]),
+            arg_vec(&["-p", "--permission-mode", "plan"]),
         );
     }
 
@@ -3494,22 +3486,23 @@ mod tests {
         let mut execution = short_idle_execution();
         execution.idle_recovery.policy.idle_timeout = Duration::from_secs(1);
         let idle_notes = execution.idle_recovery_notes_handle();
+        let prompt = format!("  {{literal}}\r\n\n{}  \n", "é".repeat(65_537));
 
         let response = claude
             .execute(HarnessRequest {
                 harness: HarnessKind::Claude,
-                harness_role: Some(HarnessRole::Git),
-                step_id: "claude".into(),
+                harness_role: Some(HarnessRole::WorkflowImplement),
+                step_id: "implement".into(),
                 skill: None,
                 skill_source: None,
-                prompt: TEST_PROMPT.into(),
+                prompt: prompt.clone(),
                 image_attachments: Vec::new(),
                 cwd: cwd.clone(),
                 output_schema: json!({}),
                 output_format: StepArtifactFormat::Json,
                 timeout: Duration::ZERO,
-                mode: StepMode::ReadOnly,
-                permission: PermissionPosture::ReadOnly,
+                mode: StepMode::Mutating,
+                permission: PermissionPosture::WorkspaceWrite,
                 options: HarnessOptions::default(),
                 execution,
             })
@@ -3532,12 +3525,10 @@ mod tests {
         assert_eq!(idle_notes.snapshot().len(), 1);
         let records = shim.records();
         assert_eq!(records.len(), 2);
-        let recovered_prompt = records[1]
-            .args
-            .iter()
-            .find(|arg| arg.contains("Continue from the interrupted or stalled work"))
-            .expect("recovery prompt argument");
-        assert!(recovered_prompt.contains(TEST_PROMPT));
+        assert_eq!(records[0].stdin.as_deref(), Some(prompt.as_str()));
+        let recovered_prompt = records[1].stdin.as_deref().unwrap();
+        assert!(recovered_prompt.contains("Continue from the interrupted or stalled work"));
+        assert!(recovered_prompt.contains(&prompt));
         assert!(
             records[1]
                 .args

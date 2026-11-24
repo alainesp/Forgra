@@ -37120,6 +37120,7 @@ fn composer_workflow_image_submit_blocks_known_text_only_claude_model_before_per
 
     app.error_message = None;
     app.composer.prompt = "/serial inspect this".to_owned();
+    app.update_workflow_node_override("plan_implement_review", "plan", |node| node.bypass = true);
     app.handle_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &app_tx,

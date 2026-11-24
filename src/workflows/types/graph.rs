@@ -8,7 +8,7 @@ use crate::id_validation::validate_step_id;
 use crate::structured_output::OUTPUT_CONTRACT_VERSION;
 
 use super::harness::StepMode;
-use super::step::{Step, StepKind, ToolSpec, UserQuestionPresentation};
+use super::step::{Step, StepBypassPolicy, StepKind, ToolSpec, UserQuestionPresentation};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepCheckpointKind {
@@ -106,6 +106,27 @@ impl WorkflowGraph {
 
     pub fn descendant_step_ids_inclusive(&self, root_step: &str) -> Result<Vec<String>> {
         GraphAnalysis::new(self)?.descendant_step_ids_inclusive(root_step)
+    }
+
+    pub(crate) fn bypassed_step_ids(
+        &self,
+        requested: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>> {
+        let mut bypassed = BTreeSet::new();
+        for step_id in requested {
+            let step = self.step(step_id).ok_or_else(|| {
+                anyhow!("bypass step '{step_id}' does not exist in workflow graph")
+            })?;
+            match step.bypass_policy {
+                StepBypassPolicy::Cascade => {
+                    bypassed.extend(self.descendant_step_ids_inclusive(step_id)?);
+                }
+                StepBypassPolicy::UseTaskPrompt => {
+                    bypassed.insert(step_id.clone());
+                }
+            }
+        }
+        Ok(bypassed)
     }
 
     pub fn mutating_ancestor_step_ids(&self, step_id: &str) -> Result<Vec<String>> {

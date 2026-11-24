@@ -695,6 +695,7 @@ fn main() {
         | "invalid-json"
         | "nonzero-stderr"
         | "native-nonzero-after-json"
+        | "native-idle-then-success"
         | "large-nonzero-stderr"
         | "large-json-noise"
         | "windows-sandbox-failure"

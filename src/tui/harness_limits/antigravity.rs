@@ -1,6 +1,6 @@
 use super::*;
 use crate::antigravity_limits::{Bucket, Model, Snapshot};
-use crate::task_runner::{graph_bypass_steps, resolved_step_harness_options};
+use crate::task_runner::resolved_step_harness_options;
 
 #[derive(Default)]
 pub(in crate::tui) struct AntigravityLimits {
@@ -306,7 +306,9 @@ fn workflow_models(
     config: &crate::harness_config::ForgraConfig,
     catalog: &HarnessCatalog,
 ) -> Vec<Option<String>> {
-    let bypassed = graph_bypass_steps(graph, options.bypass_steps()).unwrap_or_default();
+    let bypassed = graph
+        .bypassed_step_ids(options.bypass_steps())
+        .unwrap_or_default();
     graph
         .steps()
         .iter()

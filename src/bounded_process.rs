@@ -81,10 +81,19 @@ pub(crate) fn run_blocking_command(
 ) -> Result<Output> {
     let label = label.into();
     configure_blocking_command(&mut command, options.termination);
-    let mut child = command
+    let child = command
         .spawn()
         .with_context(|| format!("running {label}"))?;
-    let mut process_tree = BlockingProcessTree::attach(&child, &label, options.termination);
+    let process_tree = BlockingProcessTree::attach(&child, &label, options.termination);
+    wait_for_blocking_output(child, process_tree, label, options)
+}
+
+fn wait_for_blocking_output(
+    mut child: StdChild,
+    mut process_tree: BlockingProcessTree,
+    label: String,
+    options: ProcessOptions<StdInstant>,
+) -> Result<Output> {
     let mut readers = BlockingOutputReaders::spawn(child.stdout.take(), child.stderr.take());
 
     let status = loop {
@@ -128,10 +137,20 @@ pub(crate) async fn run_async_command(
 ) -> Result<Output> {
     let label = label.into();
     configure_async_command(&mut command, options.termination);
-    let mut child = command
+    let child = command
         .spawn()
         .with_context(|| format!("running {label}"))?;
-    let mut process_tree = AsyncProcessTree::attach(&child, &label, options.termination);
+    let process_tree = AsyncProcessTree::attach(&child, &label, options.termination);
+    wait_for_async_output(child, process_tree, label, options, cancellation_token).await
+}
+
+async fn wait_for_async_output(
+    mut child: TokioChild,
+    mut process_tree: AsyncProcessTree,
+    label: String,
+    options: ProcessOptions<TokioInstant>,
+    cancellation_token: Option<&CancellationToken>,
+) -> Result<Output> {
     let mut readers = AsyncOutputReaders::spawn(child.stdout.take(), child.stderr.take());
 
     let status_result = wait_for_async_status(
@@ -1066,37 +1085,40 @@ mod tests {
         ]);
         command.env("FORGRA_BOUNDED_LOCK_PATH", &lock_path);
         command.env("FORGRA_BOUNDED_LOCK_READY", &ready_path);
+        let label = "Windows async descendant lock test";
+        let termination = ProcessTermination::ProcessTree;
+        configure_async_command(&mut command, termination);
+        let child = command.spawn().expect("spawn lock parent");
+        let tree = AsyncProcessTree::attach(&child, label, termination);
+        wait_for_path(&ready_path);
+
         let token = CancellationToken::new();
-        let task_token = token.clone();
         let timeout = if cancel {
             Duration::from_secs(30)
         } else {
-            Duration::from_secs(2)
+            Duration::ZERO
         };
-        let task = tokio::spawn(async move {
-            run_async_command(
-                command,
-                "Windows async descendant lock test",
-                ProcessOptions {
-                    deadline: TokioInstant::now() + timeout,
-                    timeout,
-                    termination: ProcessTermination::ProcessTree,
-                },
-                Some(&task_token),
-            )
-            .await
-        });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !ready_path.exists() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("descendant should acquire lock");
         if cancel {
             token.cancel();
         }
-        task.await.unwrap().expect_err("command should terminate");
+        let error = wait_for_async_output(
+            child,
+            tree,
+            label.to_owned(),
+            ProcessOptions {
+                deadline: TokioInstant::now() + timeout,
+                timeout,
+                termination,
+            },
+            Some(&token),
+        )
+        .await
+        .expect_err("command should terminate");
+        if cancel {
+            assert!(error.to_string().contains("aborted by user"), "{error:#}");
+        } else {
+            assert!(error.is::<BoundedProcessTimeout>(), "{error:#}");
+        }
 
         std::fs::OpenOptions::new()
             .read(true)
@@ -1111,19 +1133,26 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp dir");
         let ready_path = temp.path().join("ready.txt");
         let marker_path = temp.path().join("descendant-alive.txt");
-        let timeout = Duration::from_secs(2);
         let mut command = test_binary_command("bounded_process::tests::process_tree_parent_helper");
         command.env("FORGRA_BOUNDED_PROCESS_READY", &ready_path);
         command.env("FORGRA_BOUNDED_PROCESS_MARKER", &marker_path);
-        command.env("FORGRA_BOUNDED_PROCESS_DELAY_MS", "4000");
+        let label = "blocking process tree test";
+        let termination = ProcessTermination::ProcessTree;
+        configure_blocking_command(&mut command, termination);
+        let mut child = command.spawn().expect("spawn parent helper");
+        let tree = BlockingProcessTree::attach(&child, label, termination);
+        // The descendant inherits stdout. Its write handle keeps the pipe open while it lives.
+        let stdout = spawn_blocking_reader(child.stdout.take().unwrap());
+        wait_for_path(&ready_path);
 
-        let error = run_blocking_command(
-            command,
-            "blocking process tree test",
+        let error = wait_for_blocking_output(
+            child,
+            tree,
+            label.to_owned(),
             ProcessOptions {
-                deadline: StdInstant::now() + timeout,
-                timeout,
-                termination: ProcessTermination::ProcessTree,
+                deadline: StdInstant::now(),
+                timeout: Duration::ZERO,
+                termination,
             },
         )
         .expect_err("parent helper should time out");
@@ -1131,15 +1160,10 @@ mod tests {
             .downcast::<BoundedProcessTimeout>()
             .expect("error should be a bounded process timeout");
 
-        assert!(
-            ready_path.exists(),
-            "parent helper did not start descendant before timeout"
-        );
-        thread::sleep(Duration::from_millis(2500));
-        assert!(
-            !marker_path.exists(),
-            "descendant survived process-tree termination"
-        );
+        stdout
+            .recv_timeout(Duration::from_secs(5))
+            .expect("descendant kept stdout open after process-tree termination")
+            .expect("read helper stdout");
     }
 
     #[tokio::test]
@@ -1437,9 +1461,8 @@ mod tests {
         command
     }
 
-    #[cfg(unix)]
     fn wait_for_path(path: &std::path::Path) {
-        let deadline = StdInstant::now() + Duration::from_secs(5);
+        let deadline = StdInstant::now() + Duration::from_secs(15);
         while !path.exists() {
             assert!(
                 StdInstant::now() < deadline,

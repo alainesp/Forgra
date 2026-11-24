@@ -14,7 +14,7 @@ pub(super) async fn run_claude_native(request: HarnessRequest) -> Result<Harness
         prompt_for_non_codex_harness_with_recovery,
         |request| {
             let mut command = harness_command(HarnessKind::Claude)?;
-            command.arg("-p").arg(&request.prompt);
+            command.arg("-p");
             optional_arg(&mut command, "--model", request.options.model.as_deref());
             optional_arg(&mut command, "--effort", request.options.effort.as_deref());
             if request.harness_role == Some(HarnessRole::WorkflowPlan) {
@@ -151,8 +151,8 @@ impl HeadlessPtyLoopState {
         self.idle_recoveries
     }
 
-    fn send_prompt<W: std::io::Write>(&mut self, writer: &mut W, typed_prompt: &str) -> Result<()> {
-        write_headless_prompt(writer, typed_prompt)?;
+    fn send_prompt<W: std::io::Write>(&mut self, writer: &mut W, prompt: &str) -> Result<()> {
+        write_headless_prompt(writer, prompt)?;
         self.prompt_sent = true;
         self.mark_activity();
         Ok(())
@@ -302,14 +302,12 @@ fn run_observed_pty(
 
     let semantic_request = request.clone();
     let base_prompt = prompt_for_non_codex_harness(&semantic_request)?;
-    let final_prompt = catalog_headless_prompt(&request, &base_prompt)?;
-    let typed_prompt = final_prompt.replace('\n', "\r\n");
-    request.prompt = final_prompt;
+    request.prompt = catalog_headless_prompt(&request, &base_prompt)?;
 
     let deadline = headless_wall_deadline(request.timeout);
     let policy = request.execution.idle_recovery.policy;
     let mut state = HeadlessPtyLoopState::new(&request);
-    if let Err(error) = state.send_prompt(&mut writer, &typed_prompt) {
+    if let Err(error) = state.send_prompt(&mut writer, &request.prompt) {
         return fail_headless_pty(
             &mut process_tree,
             killer.as_mut(),
@@ -397,11 +395,11 @@ fn run_observed_pty(
                     append_harness_stderr_note_blocking(&request, &note)?;
                     let recovery_prompt =
                         prompt_for_non_codex_harness_with_recovery(&semantic_request, true)
-                            .and_then(|prompt| catalog_headless_prompt(&semantic_request, &prompt))?
-                            .replace('\n', "\r\n");
-                    if let Err(error) = writer
-                        .write_all(recovery_prompt.as_bytes())
-                        .and_then(|_| writer.write_all(b"\r"))
+                            .and_then(|prompt| {
+                                catalog_headless_prompt(&semantic_request, &prompt)
+                            })?;
+                    if let Err(error) = state
+                        .send_prompt(&mut writer, &recovery_prompt)
                         .with_context(|| "writing headless idle recovery continuation")
                     {
                         return fail_headless_pty(
@@ -412,19 +410,6 @@ fn run_observed_pty(
                             error,
                         );
                     }
-                    if let Err(error) = writer
-                        .flush()
-                        .with_context(|| "flushing headless idle recovery continuation")
-                    {
-                        return fail_headless_pty(
-                            &mut process_tree,
-                            killer.as_mut(),
-                            child.as_mut(),
-                            &pty_label,
-                            error,
-                        );
-                    }
-                    state.mark_activity();
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -471,9 +456,12 @@ fn run_observed_pty(
     }
 }
 
-fn write_headless_prompt<W: std::io::Write>(writer: &mut W, typed_prompt: &str) -> Result<()> {
+fn write_headless_prompt<W: std::io::Write>(writer: &mut W, prompt: &str) -> Result<()> {
+    // Paste the exact prompt bytes, then press Enter separately to submit the multiline input.
     writer
-        .write_all(typed_prompt.as_bytes())
+        .write_all(b"\x1b[200~")
+        .and_then(|_| writer.write_all(prompt.as_bytes()))
+        .and_then(|_| writer.write_all(b"\x1b[201~\r"))
         .with_context(|| "typing headless workflow prompt")?;
     writer.flush().with_context(|| "flushing headless prompt")?;
     Ok(())
@@ -1145,7 +1133,7 @@ pub(super) async fn run_harness_command_with_builder(
         if let Some(observer) = &capture {
             command.args(&observer.args);
         }
-        let attempt = run_process_attempt(command, &request, None, deadline);
+        let attempt = run_process_attempt(command, &request, deadline);
         tokio::pin!(attempt);
         let mut ticker = tokio::time::interval(Duration::from_millis(500));
         let attempt = loop {
@@ -1264,7 +1252,6 @@ enum ProcessAttemptOutcome {
 async fn run_process_attempt(
     mut command: Command,
     request: &HarnessRequest,
-    stdin: Option<String>,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<ProcessAttemptOutcome> {
     command.current_dir(&request.cwd);
@@ -1274,12 +1261,10 @@ async fn run_process_attempt(
         .project_environment
         .apply_to_tokio_command(&mut command);
     command.kill_on_drop(true);
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    if stdin.is_some() {
-        command.stdin(Stdio::piped());
-    } else {
-        command.stdin(Stdio::null());
-    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     configure_async_process_group(&mut command, ProcessTermination::ProcessTree);
     let mut child = command
         .spawn()
@@ -1325,20 +1310,19 @@ async fn run_process_attempt(
         },
     ));
 
-    if let Some(stdin) = stdin {
-        let mut child_stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow!("harness stdin was not piped"))?;
+    let mut child_stdin = child.stdin.take().context("harness stdin was not piped")?;
+    let write_prompt = async move {
         child_stdin
-            .write_all(stdin.as_bytes())
+            .write_all(request.prompt.as_bytes())
             .await
             .with_context(|| "writing harness stdin")?;
         child_stdin
             .shutdown()
             .await
-            .with_context(|| "closing harness stdin")?;
-    }
+            .with_context(|| "closing harness stdin")
+    };
+    tokio::pin!(write_prompt);
+    let mut stdin_result = None;
 
     let policy = request.execution.idle_recovery.policy;
     let mut last_activity = tokio::time::Instant::now();
@@ -1365,6 +1349,9 @@ async fn run_process_attempt(
             .unwrap_or_else(|| now + Duration::from_millis(250));
 
         tokio::select! {
+            result = &mut write_prompt, if stdin_result.is_none() => {
+                stdin_result = Some(result);
+            }
             status = child.wait() => {
                 let status = status.with_context(|| "waiting for harness process")?;
                 process_tree
@@ -1373,6 +1360,12 @@ async fn run_process_attempt(
                 let (stdout, stderr) =
                     drain_process_streams(stdout_task, stderr_task, stdout_state, stderr_state)
                         .await?;
+                if status.success() {
+                    match stdin_result {
+                        Some(result) => result?,
+                        None => write_prompt.await?,
+                    }
+                }
                 let output = stdout.output.clone();
                 return Ok(ProcessAttemptOutcome::Exited {
                     status,
@@ -1739,6 +1732,13 @@ mod tests {
 
     use super::*;
     use crate::harness_output::HARNESS_OUTPUT_TAIL_CAP;
+
+    #[test]
+    fn headless_prompt_pastes_mixed_line_endings_verbatim_before_submit() {
+        let mut bytes = Vec::new();
+        write_headless_prompt(&mut bytes, "  {{plan}}\r\n\nend  \r\n").unwrap();
+        assert_eq!(bytes, b"\x1b[200~  {{plan}}\r\n\nend  \r\n\x1b[201~\r");
+    }
 
     #[test]
     fn headless_json_scanner_ignores_valid_json_before_marker() {

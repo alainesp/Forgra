@@ -210,6 +210,15 @@ fn antigravity_limits_track_composer_detached_mixed_run_and_active_chat() {
             },
         );
     }
+    overrides.insert(
+        "plan".into(),
+        WorkflowNodeOverride {
+            harness: Some(HarnessKind::Antigravity),
+            model: Some("Gemini 4 Neon".into()),
+            bypass: true,
+            ..Default::default()
+        },
+    );
     assert_eq!(
         models_footer(&mut app, 100),
         ["agy Argon wk 93%", "agy 3P 5h 15% wk 39%"]

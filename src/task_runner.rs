@@ -91,9 +91,9 @@ use crate::workflows::types::{
     GateResult, GitConflictResolutionCheckpoint, HarnessImageAttachment, HarnessKind, HarnessRole,
     ImplementationFileLineStats, LegacyReviewResult, PermissionPosture, ResearchEvidenceKind,
     ResearchStatus, ReviewArtifact, ReviewResult, ReviewVerdict, RunChecksResult, Step,
-    StepArtifactFormat, StepAutomationMode, StepCheckpointKind, StepKind, StepMode, ToolSpec,
-    UserQuestion, UserQuestionOption, UserQuestionPresentation, WorkflowGraph, WorkflowInput,
-    feature_suggestion_title_key, validate_conflict_resolution_contract,
+    StepArtifactFormat, StepAutomationMode, StepBypassPolicy, StepCheckpointKind, StepKind,
+    StepMode, ToolSpec, UserQuestion, UserQuestionOption, UserQuestionPresentation, WorkflowGraph,
+    WorkflowInput, feature_suggestion_title_key, validate_conflict_resolution_contract,
 };
 
 const USER_ABORT_ERROR: &str = "aborted by user";
@@ -713,7 +713,7 @@ pub(crate) fn validate_workflow_image_input(
     graph: &WorkflowGraph,
     options: &TaskOptions,
 ) -> Result<()> {
-    let bypassed = graph_bypass_steps(graph, options.bypass_steps())?;
+    let bypassed = graph.bypassed_step_ids(options.bypass_steps())?;
     let repo = GitRepo::require(target)?;
     let settings = load_graph_execution_settings(&repo.root, &repo.root)?;
     for step in graph
@@ -1878,7 +1878,7 @@ impl TaskRunner {
         let repo = prepare_target(&target)?;
         let repo_root = repo.root.clone();
         let settings = load_graph_execution_settings(&repo.root, &repo.root)?;
-        let bypassed_steps = graph_bypass_steps(&graph, options.bypass_steps())?;
+        let bypassed_steps = graph.bypassed_step_ids(options.bypass_steps())?;
 
         let mut metadata = TaskMetadata::new(
             workflow_id,
@@ -1964,7 +1964,7 @@ impl TaskRunner {
         let target = normalize_existing_dir(&input.target, "target")?;
         let repo = prepare_target(&target)?;
         let settings = load_graph_execution_settings(&repo.root, &repo.root)?;
-        let bypassed_steps = graph_bypass_steps(&graph, options.bypass_steps())?;
+        let bypassed_steps = graph.bypassed_step_ids(options.bypass_steps())?;
 
         let mut metadata = TaskMetadata::new(
             workflow_id,
@@ -2150,7 +2150,7 @@ impl TaskRunner {
             None => repo.root.clone(),
         };
         let settings = load_graph_execution_settings(&repo.root, &storage_base)?;
-        let bypassed_steps = graph_bypass_steps(&graph, options.bypass_steps())?;
+        let bypassed_steps = graph.bypassed_step_ids(options.bypass_steps())?;
 
         let mut metadata = TaskMetadata::new(
             workflow_id,
@@ -2211,7 +2211,7 @@ impl TaskRunner {
             Some(graph) => graph,
             None => effective_prepared_graph(workflow_id, workflow.graph(&input)?, &options)?,
         };
-        let bypassed_steps = graph_bypass_steps(&graph, options.bypass_steps())?;
+        let bypassed_steps = graph.bypassed_step_ids(options.bypass_steps())?;
 
         metadata.target = target;
         metadata.input = Some(input);
@@ -6628,7 +6628,7 @@ fn reset_descendant_steps_after_checkpoint(
     graph: &WorkflowGraph,
     checkpoint_step: &str,
 ) -> Result<()> {
-    let reset_ids = graph.descendant_step_ids_inclusive(checkpoint_step)?;
+    let reset_ids = metadata.enabled_descendants_inclusive(graph, checkpoint_step)?;
     for step_id in reset_ids {
         if step_id == checkpoint_step {
             continue;
@@ -6639,20 +6639,6 @@ fn reset_descendant_steps_after_checkpoint(
         store.remove_question(&step_id)?;
     }
     store.write_runtime_metadata_preserving_user_fields(metadata)
-}
-
-pub(crate) fn graph_bypass_steps(
-    graph: &WorkflowGraph,
-    requested: &BTreeSet<String>,
-) -> Result<BTreeSet<String>> {
-    let mut bypassed = BTreeSet::new();
-    for step_id in requested {
-        if graph.step(step_id).is_none() {
-            bail!("bypass step '{step_id}' does not exist in workflow graph");
-        }
-        bypassed.extend(graph.descendant_step_ids_inclusive(step_id)?);
-    }
-    Ok(bypassed)
 }
 
 fn mark_bypassed_steps(metadata: &mut TaskMetadata, bypassed: &BTreeSet<String>) -> Result<()> {
@@ -10193,14 +10179,7 @@ fn catalog_step_prompt(
         bail!("unregistered production prompt catalog id '{id}'");
     }
     let mut values = PromptValues::new()
-        .with(
-            "user_prompt",
-            metadata
-                .input
-                .as_ref()
-                .map(|input| input.user_prompt.clone())
-                .unwrap_or_else(|| metadata.prompt.clone()),
-        )
+        .with("user_prompt", saved_user_prompt(&metadata))
         .with("target", metadata.target.to_string())
         .with("workflow_id", metadata.workflow_id.clone())
         .with("step_id", step.id.clone())
@@ -10225,7 +10204,7 @@ fn catalog_step_prompt(
         {
             continue;
         }
-        let rendered = render_required_artifact(store, required_step)?;
+        let rendered = render_required_artifact(store, &metadata, required_step)?;
         let _ = write!(
             required_artifacts,
             "\n## {}\n{}\n",
@@ -10307,12 +10286,16 @@ fn catalog_step_prompt(
                 .with_context(|| format!("reading task patch {patch_path}"))?,
         );
     }
-    catalog.render(
+    catalog.render_with_verbatim_variable(
         id,
         legacy_auto_triage_snapshot
             .as_ref()
             .or(metadata.prompt_snapshot.as_deref()),
         &values,
+        graph
+            .step("plan")
+            .filter(|plan| uses_bypassed_task_prompt(&metadata, plan))
+            .map(|plan| plan.id.as_str()),
     )
 }
 
@@ -10360,11 +10343,12 @@ fn append_required_artifacts(
         return Ok(());
     }
     prompt.push_str("\n\nRequired artifacts:\n");
+    let metadata = store.read_metadata()?;
     for artifact in artifacts {
         let required_step = graph
             .step(artifact)
             .ok_or_else(|| anyhow!("required artifact step '{artifact}' is missing"))?;
-        let rendered = render_required_artifact(store, required_step)
+        let rendered = render_required_artifact(store, &metadata, required_step)
             .with_context(|| format!("reading required artifact '{artifact}'"))?;
         let _ = write!(prompt, "\n## {artifact}\n{rendered}\n");
     }
@@ -10378,6 +10362,7 @@ fn append_review_context(
     artifacts: &[String],
 ) -> Result<()> {
     let mut wrote_header = false;
+    let metadata = store.read_metadata()?;
     for artifact in artifacts {
         let required_step = graph
             .step(artifact)
@@ -10397,7 +10382,7 @@ fn append_review_context(
             prompt.push_str("\n\nReview context:\n");
             wrote_header = true;
         }
-        let rendered = render_required_artifact(store, required_step)
+        let rendered = render_required_artifact(store, &metadata, required_step)
             .with_context(|| format!("reading required artifact '{artifact}'"))?;
         let _ = write!(
             prompt,
@@ -10418,9 +10403,33 @@ fn review_context_heading(step: &Step) -> &str {
     }
 }
 
-fn render_required_artifact(store: &ArtifactStore, step: &Step) -> Result<String> {
-    if store
-        .read_metadata()?
+fn saved_user_prompt(metadata: &TaskMetadata) -> &str {
+    metadata
+        .input
+        .as_ref()
+        .map_or(&metadata.prompt, |input| &input.user_prompt)
+}
+
+fn uses_bypassed_task_prompt(metadata: &TaskMetadata, step: &Step) -> bool {
+    step.bypass_policy == StepBypassPolicy::UseTaskPrompt
+        && metadata
+            .runtime_options
+            .as_ref()
+            .is_some_and(|options| options.bypass_steps().contains(&step.id))
+        && metadata
+            .step(&step.id)
+            .is_some_and(|s| s.status == StepStatus::Skipped)
+}
+
+fn render_required_artifact(
+    store: &ArtifactStore,
+    metadata: &TaskMetadata,
+    step: &Step,
+) -> Result<String> {
+    if uses_bypassed_task_prompt(metadata, step) {
+        return Ok(saved_user_prompt(metadata).to_owned());
+    }
+    if metadata
         .step(&step.id)
         .is_some_and(|step| step.status == StepStatus::Skipped)
     {
@@ -21799,7 +21808,9 @@ exit 1
         const AGGREGATE_ARTIFACT_SENTINEL: &str = "AGGREGATE_ARTIFACT_SENTINEL";
 
         let (_temp, target) = temp_git_repo();
-        let plan = markdown_plan_step("plan", HarnessKind::FakeCodex, Vec::new()).unwrap();
+        let plan = markdown_plan_step("plan", HarnessKind::FakeCodex, Vec::new())
+            .unwrap()
+            .with_bypass_policy(StepBypassPolicy::UseTaskPrompt);
         let context =
             read_only_step::<GateResult>("context", HarnessKind::FakeCodex, Vec::new()).unwrap();
         let implement = mutating_step::<ImplementationResult>(
@@ -21861,6 +21872,16 @@ exit 1
         assert_eq!(prompt.matches(ACCEPTED_PLAN).count(), 1);
         assert!(!prompt.contains(ORIGINAL_GOAL_SENTINEL));
         assert!(!prompt.contains(AGGREGATE_ARTIFACT_SENTINEL));
+
+        // Continuing past a failed Plan also marks it skipped, without an explicit bypass.
+        let mut metadata = store.read_metadata().unwrap();
+        metadata
+            .update_step("plan", StepTaskMetadata::mark_skipped)
+            .unwrap();
+        store.replace_metadata(&metadata).unwrap();
+        let prompt = render_prompt(&implement, &graph, &store).unwrap();
+        assert!(prompt.starts_with("Step skipped; no artifact produced."));
+        assert!(!prompt.contains(ORIGINAL_GOAL_SENTINEL));
     }
 
     #[test]
@@ -22495,13 +22516,13 @@ exit 1
             .unwrap();
         store.replace_metadata(&metadata).unwrap();
         assert_eq!(
-            render_required_artifact(&store, &required).unwrap(),
+            render_required_artifact(&store, &metadata, &required).unwrap(),
             "Step skipped; no artifact produced."
         );
 
         metadata.step_mut("review").unwrap().status = StepStatus::Completed;
         store.replace_metadata(&metadata).unwrap();
-        assert!(render_required_artifact(&store, &required).is_err());
+        assert!(render_required_artifact(&store, &metadata, &required).is_err());
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
@@ -28933,6 +28954,245 @@ exit 1
         assert_eq!(metadata.step("plan").unwrap().warnings.len(), 2);
         assert_read_only_warning_path(&store, &metadata, "plan", 1, "created", "retry-1.txt");
         assert_read_only_warning_path(&store, &metadata, "plan", 2, "created", "retry-2.txt");
+    }
+
+    #[test]
+    fn bypass_plan_preserves_prompt_beyond_the_template_variable_limit() {
+        let (_temp, target) = temp_git_repo();
+        let runner = fake_builtin_runner(Arc::new(FakeHarnessAdapter::new()));
+        let prompt = "é".repeat(65_537);
+        let prepared = runner
+            .prepare_start_with_options(
+                "plan_implement_review",
+                workflow_input(&target, &prompt),
+                1,
+                TaskOptions::default().with_bypass_steps(["plan".into()]),
+            )
+            .unwrap();
+        let store = ArtifactStore::open(&target, prepared.task_id).unwrap();
+        let graph = store.read_metadata().unwrap().graph.unwrap();
+        let rendered = render_prompt(graph.step("implement").unwrap(), &graph, &store).unwrap();
+        assert!(rendered.starts_with(&prompt));
+    }
+
+    fn update_readme_action(contents: &str) -> FakeAction {
+        FakeAction::json_with_effects(
+            json!({
+                "summary": "Updated README",
+                "validation_summary": "Checked README",
+                "changed_files": [],
+                "file_line_stats": null,
+                "patch_artifact": null
+            }),
+            [FakeEffect::write_file("README.md".into(), contents.into())],
+        )
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn bypass_plan_uses_saved_prompt_through_review_rework_and_delivery() {
+        let (_temp, target) = temp_git_repo();
+        let prompt = "  Use literal {{plan}}\r\n\n{{#if x}}tail{{/if}}  \n";
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            (
+                "implement".into(),
+                vec![
+                    update_readme_action("first edit\n"),
+                    update_readme_action("reviewed edit\n"),
+                ],
+            ),
+            (
+                "review".into(),
+                vec![
+                    FakeAction::json(json!({"blockers": ["Revise the README"]})),
+                    FakeAction::json(json!({"blockers": []})),
+                ],
+            ),
+            (
+                "git".into(),
+                vec![FakeAction::json(commit_message_value("Update README"))],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake.clone())
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let options = TaskOptions::with_run_check_commands([(
+            "checks".into(),
+            vec![vec![
+                "git".into(),
+                "rev-parse".into(),
+                "--is-inside-work-tree".into(),
+            ]],
+        )])
+        .with_bypass_steps(["plan".into()])
+        .with_step_automation_overrides([("implement".into(), StepAutomationMode::Automatic)]);
+        let prepared = runner
+            .prepare_start_with_options(
+                "plan_implement_review",
+                workflow_input(&target, prompt),
+                1,
+                options,
+            )
+            .unwrap();
+        let id = prepared.task_id;
+        let store = ArtifactStore::open(&target, id).unwrap();
+        let waiting = runner.resume(&target, id).await.unwrap();
+        assert_eq!(waiting.status, TaskStatus::WaitingForUser);
+        assert_eq!(fake.calls(), ["implement", "review"]);
+        assert!(store.question_path("review").exists());
+        let checks = store.read_artifact("checks").unwrap();
+        assert_eq!(checks["commands"][0]["status_code"], 0);
+        assert_eq!(
+            checks["commands"][0]["stdout"].as_str().unwrap().trim(),
+            "true"
+        );
+
+        reject_plan_approval(&target, id, "review", "Address the blocker").unwrap();
+        assert_eq!(
+            runner.resume(&target, id).await.unwrap().status,
+            TaskStatus::WaitingForUser
+        );
+        accept_plan_approval(&target, id, "review").unwrap();
+        assert_eq!(
+            runner.resume(&target, id).await.unwrap().status,
+            TaskStatus::Completed
+        );
+        assert_eq!(
+            fake.calls(),
+            ["implement", "review", "implement", "review", "git"]
+        );
+        let requests = fake.requests();
+        for request in &requests[..4] {
+            assert_eq!(
+                request.prompt.matches(prompt).count(),
+                1,
+                "{}",
+                request.step_id
+            );
+        }
+        assert!(requests[2].prompt.contains("Address the blocker"));
+        let metadata = store.read_metadata().unwrap();
+        let plan = metadata.step("plan").unwrap();
+        assert_eq!((plan.status, plan.attempts), (StepStatus::Skipped, 0));
+        assert!(plan.artifact.is_none() && plan.pending_question.is_none());
+        assert!(metadata.latest_step_execution("plan").is_none());
+        assert!(!store.root().join("01-plan").exists());
+        assert!(
+            fs::read_to_string(store.final_patch_path())
+                .unwrap()
+                .contains("reviewed edit")
+        );
+        let items = QueueStore::new(target).list_items().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(matches!(items[0].kind, QueueItemKind::RemoteSync { .. }));
+        assert!(
+            matches!(&items[1].kind, QueueItemKind::TaskDelivery { task_id, step, .. }
+            if *task_id == id && step == FINAL_PATCH_SELECTOR)
+        );
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn bypass_plan_and_review_survives_failed_checks_checkpoint_and_rework() {
+        let (_temp, target) = temp_git_repo();
+        let prompt = "  Update README\r\n{{checks_result}}  ";
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "implement".into(),
+            ["first\n", "automatic retry\n", "manual retry\n"]
+                .map(update_readme_action)
+                .to_vec(),
+        )]));
+        let runner = fake_builtin_runner(fake.clone())
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let options = TaskOptions::with_run_check_commands([(
+            "checks".into(),
+            vec![twice_failing_check_command(&target)],
+        )])
+        .with_bypass_steps(["plan".into(), "review".into()])
+        .with_step_automation_overrides([("implement".into(), StepAutomationMode::Automatic)]);
+        let waiting = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, prompt),
+                1,
+                TaskControl::default(),
+                options,
+            )
+            .await
+            .unwrap();
+        assert_eq!(waiting.status, TaskStatus::WaitingForUser);
+        let id = waiting.task_id;
+        let store = ArtifactStore::open(&target, id).unwrap();
+        let assert_bypassed = || {
+            let metadata = store.read_metadata().unwrap();
+            for step_id in ["plan", "review", "git"] {
+                let step = metadata.step(step_id).unwrap();
+                assert_eq!(
+                    (step.status, step.attempts),
+                    (StepStatus::Skipped, 0),
+                    "{step_id}"
+                );
+                assert!(!store.question_path(step_id).exists());
+            }
+        };
+        assert_bypassed();
+        assert_eq!(fake.calls(), ["implement"; 2]);
+        assert!(store.question_path("checks").exists());
+
+        reject_plan_approval(&target, id, "checks", "Fix the failing check").unwrap();
+        assert_eq!(
+            runner.resume(&target, id).await.unwrap().status,
+            TaskStatus::Completed
+        );
+        assert_bypassed();
+        assert_eq!(fake.calls(), ["implement"; 3]);
+        for request in fake.requests() {
+            assert_eq!(request.prompt.matches(prompt).count(), 1);
+        }
+        assert_eq!(store.read_artifact("checks").unwrap()["passed"], true);
+    }
+
+    #[tokio::test]
+    async fn bypass_plan_and_implement_skips_all_steps_as_does_legacy_plan_bypass() {
+        let (_temp, target) = temp_git_repo();
+        let fake = Arc::new(FakeHarnessAdapter::new());
+        let runner = fake_builtin_runner(fake.clone());
+        let both = TaskOptions::default().with_bypass_steps(["plan".into(), "implement".into()]);
+        let prepared = runner
+            .prepare_start_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "task"),
+                1,
+                both,
+            )
+            .unwrap();
+        let store = ArtifactStore::open(&target, prepared.task_id).unwrap();
+        let metadata = store.read_metadata().unwrap();
+        assert!(
+            metadata
+                .steps
+                .iter()
+                .all(|s| s.status == StepStatus::Skipped && s.attempts == 0)
+        );
+        assert_eq!(
+            runner
+                .resume(&target, prepared.task_id)
+                .await
+                .unwrap()
+                .status,
+            TaskStatus::Completed
+        );
+        assert!(fake.calls().is_empty());
+        assert!(QueueStore::new(target).list_items().unwrap().is_empty());
+
+        let mut saved_graph = serde_json::to_value(metadata.graph.unwrap()).unwrap();
+        for step in saved_graph["steps"].as_array_mut().unwrap() {
+            step.as_object_mut().unwrap().remove("bypass_policy");
+        }
+        let legacy: WorkflowGraph = serde_json::from_value(saved_graph).unwrap();
+        let disabled = legacy
+            .bypassed_step_ids(&BTreeSet::from(["plan".into()]))
+            .unwrap();
+        assert_eq!(disabled, legacy.topological_order().into_iter().collect());
     }
 
     #[tokio::test]

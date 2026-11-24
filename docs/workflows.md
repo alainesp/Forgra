@@ -19,6 +19,7 @@ A workflow builds a validated `WorkflowGraph` for `WorkflowInput`. The graph is 
 | Contract | Required `output_contract_version = 2`. Missing or different versions are rejected. |
 | Harness policy | Harness kind, role/profile lookup, permission posture, optional model/effort and skill selection. |
 | Runtime policy | Timeout, retries, checkpoint behavior, automation mode, change scope, and any explicit no-change allowance. |
+| Bypass policy | `bypass_policy` defaults to `cascade`, which skips the disabled step and its descendants. With `use_task_prompt`, only the disabled step is skipped and the saved user prompt supplies its output to downstream prompts. |
 
 `timeout_seconds = 0` removes the wall-clock deadline for a harness step. Check/tool timeouts remain separately bounded; a zero check timeout selects the task-runner default.
 
@@ -31,7 +32,11 @@ Graph construction rejects empty graphs, invalid or duplicate IDs, missing artif
 | ID | Shape and result |
 | --- | --- |
 | `ask` | One read-only Markdown step writing `output.md` in its execution directory. It uses the dedicated `ask` role, runs automatically, and has no checkpoint. |
-| `plan_implement_review` | `plan` -> `implement` -> `checks` -> `review` -> `git`. The plan writes execution `plan.md`; plan and review are manual checkpoints by default; implementation is mutating; checks and review inspect the same worktree; `git` replays onto current target `HEAD` and produces commit-message JSON as the final artifact. |
+| `plan_implement_review` | `plan` -> `implement` -> `checks` -> `review` -> `git`. Plan writes `plan.md`. Plan, Implement, and Review have manual checkpoints by default. Implement edits the worktree, then Checks and Review inspect it. Git replays the patch onto the current target `HEAD` and produces commit-message JSON. |
+
+For newly prepared `plan_implement_review` tasks, disabling Plan starts the workflow at Implement. Task history shows Plan as `Skipped` with zero attempts. Forgra creates neither a Plan approval question nor a `plan.md` artifact. Implement and Review receive the exact saved user prompt through `{{plan}}`, including line breaks and literal template syntax. Resume and rework use the same text. Checks, downstream checkpoints, and Git delivery follow the task's saved settings.
+
+Disabling Implement skips it and all its descendants, including when Plan is also disabled. Steps in older saved graphs use the original cascading bypass policy. Prepared and completed tasks retain the behavior of their stored graph.
 
 Newly prepared Ask tasks use the built-in `workflow.ask.ask` template unless a project override in `.forgra/prompts.json` takes precedence. The template places the user's text verbatim under `## User Prompt`, followed by `## Constraints` (read only, no repository edits) and `## Output Contract` (a non-empty Markdown answer). Resumed and retried tasks use the template frozen at preparation.
 
@@ -134,9 +139,9 @@ Labels are normalized once and stored without a leading `#`; matching and dedupl
 
 Task preparation snapshots the version-2 effective prompt dependency closure into `prompt_snapshot` metadata. The closure contains the selected workflow step prompts and the task lifecycle, context, transport, conflict, and queue templates that later attempts or delivery can consume. Resume and retry keep using that snapshot even if `.forgra/prompts.json` changes. Standalone queue items capture their queue/transport closure when first persisted. Immediate TUI utilities intentionally resolve the current catalog at dispatch. The exact final prompt for every attempt is stored as that execution's `prompt.md`.
 
-Every model-facing workflow step requires a registered catalog ID in its workflow namespace. Most built-in semantic prompts use non-empty sections ordered from Objective through Authoritative Context, Evidence/Data Context, Constraints, Uncertainty, and Output Contract. The built-in `workflow.plan_implement_review.implement` template starts with `{{plan}}`, which inserts the accepted Markdown plan once. When the task has an active Checks step with commands to run, `{{check_commands}}` lists those commands with sensitive arguments redacted. The Output Contract follows with JSON instructions.
+Every model-facing workflow step requires a registered catalog ID in its workflow namespace. Most built-in semantic prompts use non-empty sections ordered from Objective through Authoritative Context, Evidence/Data Context, Constraints, Uncertainty, and Output Contract. The built-in `workflow.plan_implement_review.implement` template starts with `{{plan}}`, which inserts the accepted Markdown plan or the saved user prompt when Plan is disabled. When the task has an active Checks step with commands to run, `{{check_commands}}` lists those commands with sensitive arguments redacted. The Output Contract follows with JSON instructions.
 
-For newly prepared tasks, the default implementation rework prompt keeps the approved plan and its existing output contract first. A single `## Rework feedback` section follows when there is feedback. The latest check or review request for that implementation step supplies its content.
+For newly prepared tasks, the default implementation rework prompt keeps the original plan text and its existing output contract first. A single `## Rework feedback` section follows when there is feedback. The latest check or review request for that implementation step supplies its content.
 
 - Failed checks include the operator's feedback, the check summary, and each failed command with its exit status and nonempty stdout and stderr. This feedback replaces the scheduled command list in the implementation prompt. The numbered check artifact retains every command and its captured output, including passing commands.
 - Blocked reviews include the current round's blockers, their recorded locations, and any distinct operator feedback. Earlier rounds stay in numbered review history.
@@ -144,7 +149,7 @@ For newly prepared tasks, the default implementation rework prompt keeps the app
 
 Project overrides can include `{{checks_result}}` in `callsite.task.checks_rework` and `{{review_result}}` and `{{review_history}}` in `callsite.task.review_rework`. Prepared tasks retain the templates and rework behavior frozen at preparation.
 
-The default review prompt uses `workflow.plan_implement_review.review_v2` and has three sections named Objective, Original Plan, and Output Contract. The reviewer receives the approved plan used for implementation. Its JSON output contains a single `blockers` array of up to 20 distinct, nonblank strings. An empty array passes review. Saved reviews use the prompt and output schema captured for their task.
+The default review prompt uses `workflow.plan_implement_review.review_v2` and has three sections named Objective, Original Plan, and Output Contract. The reviewer receives the same plan text as Implement. Its JSON output contains a single `blockers` array of up to 20 distinct, nonblank strings. An empty array passes review. Saved reviews use the prompt and output schema captured for their task.
 
 The workflow Git step, queue delivery, and TUI commit generator share a two-section default. Objective asks for a commit message for the current changes. Output Contract specifies the JSON `subject` and `body`. Project overrides and frozen snapshots can include `{{commit_context}}` to render the implementation artifact for the workflow Git step, staged delivery metadata, paths, and diff for the queue, or the selected scope, paths, and diff for the TUI.
 

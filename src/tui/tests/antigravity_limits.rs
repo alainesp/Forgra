@@ -42,11 +42,11 @@ fn antigravity_limits_use_reported_default_and_recognize_orchestrator_ids_and_la
     .unwrap();
     app.agy_limits.finish(Ok(sample), 100);
     for (model, expected) in [
-        (None, "agy Argon wk 93%"),
-        (Some("gemini-pro-orchestrator-g1-pro"), "agy Argon wk 93%"),
-        (Some("Orchestrator (Argon)"), "agy Argon wk 93%"),
-        (Some("Orchestrator (Neon)"), "agy 5h 82% wk 64%"),
-        (Some("gemini-pro-orchestrator-neon"), "agy 5h 82% wk 64%"),
+        (None, "Agy Argon wk 93%"),
+        (Some("gemini-pro-orchestrator-g1-pro"), "Agy Argon wk 93%"),
+        (Some("Orchestrator (Argon)"), "Agy Argon wk 93%"),
+        (Some("Orchestrator (Neon)"), "Agy 5h 82% wk 64%"),
+        (Some("gemini-pro-orchestrator-neon"), "Agy 5h 82% wk 64%"),
     ] {
         select_chat(&mut app, model);
         assert_eq!(models_footer(&mut app, 100), [expected], "{model:?}");
@@ -86,7 +86,7 @@ fn antigravity_limits_follow_acp_session_model_while_followup_runs() {
     app.interactive_sessions.push(record);
     app.composer.mode = ComposerMode::Interactive;
     app.composer.interactive_harness = InteractiveHarness::Codex;
-    assert_eq!(models_footer(&mut app, 100), ["agy Argon wk 93%"]);
+    assert_eq!(models_footer(&mut app, 100), ["Agy Argon wk 93%"]);
     app.interactive_sessions[0].turns[1].status = InteractiveSessionTurnStatus::Completed;
     assert!(models_footer(&mut app, 100).is_empty());
 }
@@ -107,7 +107,7 @@ fn antigravity_limits_use_selected_workflow_target_git_root() {
     app.composer.workflow_id = "ask".into();
     app.composer.mode = ComposerMode::Workflow;
     app.agy_limits.finish(Ok(snapshot()), 100);
-    for (path, expected) in [(subdir, vec!["agy Argon wk 93%"]), (root, vec![])] {
+    for (path, expected) in [(subdir, vec!["Agy Argon wk 93%"]), (root, vec![])] {
         app.explorer.replace_rows(vec![ExplorerRow {
             name: path.to_string(),
             path,
@@ -153,7 +153,7 @@ fn antigravity_limits_include_resolver_audits_throughout_a_detached_run() {
         .write_harness_invocations("implement", std::slice::from_ref(&resolver))
         .unwrap();
     app.refresh_tasks();
-    assert_eq!(models_footer(&mut app, 100), ["agy Argon wk 93%"]);
+    assert_eq!(models_footer(&mut app, 100), ["Agy Argon wk 93%"]);
     resolver.status = HarnessInvocationStatus::Completed;
     let implement = dashboard_harness_invocation_audit(
         "implement",
@@ -166,7 +166,7 @@ fn antigravity_limits_include_resolver_audits_throughout_a_detached_run() {
         .write_harness_invocations("implement", &[resolver, implement])
         .unwrap();
     app.refresh_tasks();
-    assert_eq!(models_footer(&mut app, 100), ["agy Argon wk 93%"]);
+    assert_eq!(models_footer(&mut app, 100), ["Agy Argon wk 93%"]);
     metadata.status = TaskStatus::Completed;
     store
         .write_runtime_metadata_preserving_user_fields(&mut metadata)
@@ -187,7 +187,7 @@ fn antigravity_limits_passive_window_never_starts_a_quota_probe() {
     let shutdown = CancellationToken::new();
     // No async runtime is present. A spawned probe would panic here.
     assert!(passive.service_antigravity_limits(&tx, Instant::now(), &shutdown));
-    assert_eq!(models_footer(&mut passive, 100), ["agy unavailable"]);
+    assert_eq!(models_footer(&mut passive, 100), ["Agy unavailable"]);
     assert!(!passive.service_antigravity_limits(&tx, Instant::now(), &shutdown));
 }
 
@@ -221,7 +221,7 @@ fn antigravity_limits_track_composer_detached_mixed_run_and_active_chat() {
     );
     assert_eq!(
         models_footer(&mut app, 100),
-        ["agy Argon wk 93%", "agy 3P 5h 15% wk 39%"]
+        ["Agy Argon wk 93%", "Agy 3P 5h 15% wk 39%"]
     );
     let saved_options = app.workflow_options(&id);
     let graph = app.workflow_graph_for_id(&id).unwrap();
@@ -231,7 +231,7 @@ fn antigravity_limits_track_composer_detached_mixed_run_and_active_chat() {
         .entry("checks".into())
         .or_default()
         .bypass = true;
-    assert_eq!(models_footer(&mut app, 100), ["agy Argon wk 93%"]);
+    assert_eq!(models_footer(&mut app, 100), ["Agy Argon wk 93%"]);
     let (key, task_id) = seed_detached_active_task(&mut app, &root, &id);
     let metadata_path = task_metadata_path(&task_root(&root, task_id));
     let mut metadata: TaskMetadata = read_json(&metadata_path).unwrap();
@@ -243,9 +243,9 @@ fn antigravity_limits_track_composer_detached_mixed_run_and_active_chat() {
     assert_eq!(
         models_footer(&mut app, 100),
         [
-            "agy 5h 82% wk 64%",
-            "agy Argon wk 93%",
-            "agy 3P 5h 15% wk 39%"
+            "Agy 5h 82% wk 64%",
+            "Agy Argon wk 93%",
+            "Agy 3P 5h 15% wk 39%"
         ]
     );
 
@@ -270,10 +270,10 @@ fn antigravity_limits_track_composer_detached_mixed_run_and_active_chat() {
         .status = TaskStatus::Completed;
     assert_eq!(
         models_footer(&mut app, 100),
-        ["agy 5h 82% wk 64%", "agy 3P 5h 15% wk 39%"]
+        ["Agy 5h 82% wk 64%", "Agy 3P 5h 15% wk 39%"]
     );
     app.composer.interactive_harness = InteractiveHarness::Codex;
-    assert_eq!(models_footer(&mut app, 100), ["agy 3P 5h 15% wk 39%"]);
+    assert_eq!(models_footer(&mut app, 100), ["Agy 3P 5h 15% wk 39%"]);
     app.interactive_sessions[0].turns[0].status = InteractiveSessionTurnStatus::Completed;
     app.set_role_profile(
         HarnessRole::WorkflowReview,
@@ -284,7 +284,7 @@ fn antigravity_limits_track_composer_detached_mixed_run_and_active_chat() {
     );
     assert!(models_footer(&mut app, 100).is_empty());
     select_chat(&mut app, None);
-    assert_eq!(models_footer(&mut app, 100), ["agy 5h 82% wk 64%"]);
+    assert_eq!(models_footer(&mut app, 100), ["Agy 5h 82% wk 64%"]);
     let (tx, _rx) = mpsc::unbounded_channel();
     assert!(!app.service_antigravity_limits(&tx, Instant::now(), &CancellationToken::new()));
 }
@@ -316,9 +316,9 @@ fn antigravity_limits_use_projected_settings_for_a_running_task_in_another_check
         profile.model = Some("Claude Opus".into());
     })
     .unwrap();
-    assert_eq!(models_footer(&mut app, 100), ["agy Argon wk 93%"]);
+    assert_eq!(models_footer(&mut app, 100), ["Agy Argon wk 93%"]);
     app.refresh_tasks();
-    assert_eq!(models_footer(&mut app, 100), ["agy Argon wk 93%"]);
+    assert_eq!(models_footer(&mut app, 100), ["Agy Argon wk 93%"]);
 }
 
 #[test]
@@ -326,15 +326,15 @@ fn antigravity_limits_unknown_model_stale_failure_and_reset() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     select_chat(&mut app, Some("Mystery Model"));
-    assert_eq!(models_footer(&mut app, 100), ["agy loading"]);
+    assert_eq!(models_footer(&mut app, 100), ["Agy loading"]);
     app.agy_limits
         .finish(Err("workspace trust required".into()), 100);
-    assert_eq!(models_footer(&mut app, 100), ["agy unavailable"]);
+    assert_eq!(models_footer(&mut app, 100), ["Agy unavailable"]);
     app.agy_limits.finish(Ok(snapshot()), 100);
     assert_eq!(models_footer(&mut app, 100).len(), 3);
     app.agy_limits.finish(Err("please sign in".into()), 210);
-    assert!(models_footer(&mut app, 279).contains(&"agy 5h 82% wk 64% stale".into()));
-    assert!(models_footer(&mut app, 280).contains(&"agy 5h reset wk 64% stale".into()));
+    assert!(models_footer(&mut app, 279).contains(&"Agy 5h 82% wk 64% stale".into()));
+    assert!(models_footer(&mut app, 280).contains(&"Agy 5h reset wk 64% stale".into()));
     let lines = app
         .agy_limits
         .detail_rows(280)
@@ -349,12 +349,12 @@ fn antigravity_limits_unknown_model_stale_failure_and_reset() {
         "Mystery Model",
         "Stale balances: 3m ago",
         "please sign in",
-        "\n3P\n",
+        "\n3rdParty\n",
         "\nGemini\n",
         "\nArgon\n",
-        "  5h  reset  (resets now)",
-        "  weekly  64%  (resets in ",
-        "  weekly  93%  reset unavailable",
+        "  5h      reset  (resets now)",
+        "  weekly    64%  (resets in ",
+        "  weekly    93%  reset unavailable",
     ] {
         assert!(lines.contains(expected), "missing {expected} in {lines}");
     }
@@ -364,8 +364,52 @@ fn antigravity_limits_unknown_model_stale_failure_and_reset() {
 
     let four_days_before_reset = time::macros::datetime!(2099-12-27 16:00 UTC).unix_timestamp();
     assert!(app.agy_limits.detail_rows(four_days_before_reset).iter().any(
-        |row| matches!(row, HarnessLimitsDetailRow::Text(s) if s == "  weekly  64%  (resets in 4d)")
+        |row| matches!(row, HarnessLimitsDetailRow::Text(s) if s == "  weekly    64%  (resets in 4d)")
     ));
+}
+
+#[test]
+fn antigravity_limits_align_detail_columns_across_groups_in_terminal_cells() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    select_chat(&mut app, Some("Claude Opus"));
+    let sample = serde_json::from_value(json!({"quota": {
+        "3p-5h": {"remaining_fraction": 0.30, "reset_in_seconds": 14400},
+        "3p-weekly": {"remaining_fraction": 0.68, "reset_in_seconds": 518400},
+        "gemini-5h": {"remaining_fraction": 0.05},
+        "gemini-weekly": {"remaining_fraction": 1.0},
+        "gemini-argon-wtu-5h": {"disabled": true, "reset_in_seconds": 14400},
+        "gemini-argon-wtu-weekly": {"remaining_amount": 12.5},
+        "gemini-argon-wtu-長時間枠": {}
+    }}))
+    .unwrap();
+    app.agy_limits.finish(Ok(sample), 100);
+    assert_eq!(models_footer(&mut app, 100), ["Agy 3P 5h 30% wk 68%"]);
+
+    let rows: Vec<_> = app
+        .agy_limits
+        .detail_rows(100)
+        .into_iter()
+        .filter_map(|row| match row {
+            HarnessLimitsDetailRow::Text(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        &rows[1..],
+        [
+            "3rdParty",
+            "  5h                30%  (resets in 4h)",
+            "  weekly            68%  (resets in 6d)",
+            "Gemini",
+            "  5h                 5%  reset unavailable",
+            "  weekly           100%  reset unavailable",
+            "Argon",
+            "  5h        disabled     (resets in 4h)",
+            "  weekly           12.5  reset unavailable",
+            "  長時間枠  unavailable  reset unavailable",
+        ]
+    );
 }
 
 #[test]
@@ -386,10 +430,10 @@ fn antigravity_limits_click_targets_overflow_and_keyboard_palette() {
         let text = render_to_text(&mut app, width, 14);
         let footer = text.lines().last().unwrap();
         if width == 33 {
-            assert!(footer.contains("agy +3"), "{footer}");
+            assert!(footer.contains("Agy +3"), "{footer}");
         }
         if width == 150 {
-            assert!(footer.contains("agy 5h 82% wk 64%"));
+            assert!(footer.contains("Agy 5h 82% wk 64%"));
         }
         let hits = app.layout.footer_field_hits.clone();
         for hit in hits {
@@ -417,7 +461,7 @@ fn antigravity_limits_click_targets_overflow_and_keyboard_palette() {
     app.footer_config.fields = vec![FooterField::HarnessLimits];
     app.footer_config.right_fields = vec![FooterField::WorkspacePath];
     let text = render_to_text(&mut app, 24, 14);
-    assert!(text.lines().last().unwrap().starts_with("agy +3"));
+    assert!(text.lines().last().unwrap().starts_with("Agy +3"));
     let hit = app
         .layout
         .footer_field_hits
@@ -425,6 +469,16 @@ fn antigravity_limits_click_targets_overflow_and_keyboard_palette() {
         .find(|h| h.view == LimitsView::Antigravity)
         .unwrap();
     assert_eq!(hit.area.width, 6);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    assert_eq!(
+        app.harness_limits_overlay.as_ref().unwrap().view,
+        LimitsView::Antigravity
+    );
+    key(&mut app, KeyCode::Esc);
     app.footer_config.fields.clear();
     app.footer_config.right_fields.clear();
     app.composer.interactive_harness = InteractiveHarness::Codex;
@@ -439,6 +493,7 @@ fn antigravity_limits_click_targets_overflow_and_keyboard_palette() {
         app.harness_limits_overlay.as_ref().unwrap().view,
         LimitsView::Antigravity
     );
+    assert!(render_to_text(&mut app, 120, 42).contains("3rdParty"));
     key(&mut app, KeyCode::Esc);
     select_chat(&mut app, None);
     app.command_palette = Some(CommandPalette {
@@ -447,5 +502,5 @@ fn antigravity_limits_click_targets_overflow_and_keyboard_palette() {
     });
     key(&mut app, KeyCode::Enter);
     let text = render_to_text(&mut app, 120, 42);
-    assert!(text.contains("Codex Usage") && text.contains("Argon"));
+    assert!(text.contains("Codex Usage") && text.contains("Argon") && text.contains("3rdParty"));
 }

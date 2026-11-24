@@ -31,13 +31,13 @@ fn fit_agy_entries(entries: &[String], available: u16, separator: u16) -> Vec<St
     let mut visible = Vec::new();
     for entry in entries {
         let width = entry.width() + gap;
-        if width + format!("agy +{}", hidden - 1).len() <= remaining {
+        if width + format!("Agy +{}", hidden - 1).len() <= remaining {
             remaining -= width;
             visible.push(entry.clone());
             hidden -= 1;
         }
     }
-    visible.push(format!("agy +{hidden}"));
+    visible.push(format!("Agy +{hidden}"));
     visible
 }
 

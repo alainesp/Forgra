@@ -28,21 +28,41 @@ struct QuotaSample {
 }
 
 struct QuotaWindow {
-    remaining: String,
+    remaining: QuotaBalance,
     resets_at: Option<i64>,
+}
+
+enum QuotaBalance {
+    Numeric(String),
+    Status(&'static str),
+}
+
+impl QuotaBalance {
+    fn text(&self) -> &str {
+        match self {
+            Self::Numeric(value) => value,
+            Self::Status(status) => status,
+        }
+    }
+
+    fn padded(&self, width: usize) -> String {
+        match self {
+            Self::Numeric(value) => format!("{value:>width$}"),
+            Self::Status(status) => pad_display_width(status, width),
+        }
+    }
 }
 
 impl QuotaWindow {
     fn new(bucket: Bucket, sampled_at: i64) -> Self {
         let remaining = if bucket.disabled {
-            "disabled".to_owned()
+            QuotaBalance::Status("disabled")
         } else if let Some(fraction) = bucket.remaining_fraction {
-            format!("{:.0}%", (fraction * 100.0).clamp(0.0, 100.0))
+            QuotaBalance::Numeric(format!("{:.0}%", (fraction * 100.0).clamp(0.0, 100.0)))
+        } else if let Some(amount) = bucket.remaining_amount {
+            QuotaBalance::Numeric(amount.to_string())
         } else {
-            bucket
-                .remaining_amount
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "unavailable".to_owned())
+            QuotaBalance::Status("unavailable")
         };
         Self {
             remaining,
@@ -50,9 +70,9 @@ impl QuotaWindow {
         }
     }
 
-    fn balance(&self, now: i64) -> &str {
+    fn balance(&self, now: i64) -> &QuotaBalance {
         if self.resets_at.is_some_and(|at| at <= now) {
-            "reset"
+            &QuotaBalance::Status("reset")
         } else {
             &self.remaining
         }
@@ -134,13 +154,23 @@ impl QuotaSample {
             .flat_map(|windows| windows.values())
             .filter_map(|window| window.resets_at)
     }
+
+    fn column_widths(&self, now: i64) -> (usize, usize) {
+        let mut window_width = 0;
+        let mut balance_width = 0;
+        for (window, bucket) in self.groups.values().flatten() {
+            window_width = window_width.max(display_width(window));
+            balance_width = balance_width.max(display_width(bucket.balance(now).text()));
+        }
+        (window_width, balance_width)
+    }
 }
 
-fn group_label(group: &str) -> &str {
+fn group_heading(group: &str) -> &str {
     match group {
         "gemini" => "Gemini",
         "gemini-argon-wtu" => "Argon",
-        "3p" => "3P",
+        "3p" => "3rdParty",
         other => other,
     }
 }
@@ -160,7 +190,7 @@ impl AntigravityLimits {
         match entries.first() {
             None => 0,
             Some(status) if self.sample.is_none() => status.len() as u16,
-            Some(_) => format!("agy +{}", entries.len()).len() as u16,
+            Some(_) => format!("Agy +{}", entries.len()).len() as u16,
         }
     }
 
@@ -231,9 +261,9 @@ impl AntigravityLimits {
         let Some(sample) = &self.sample else {
             return vec![
                 if self.error.is_some() {
-                    "agy unavailable"
+                    "Agy unavailable"
                 } else {
-                    "agy loading"
+                    "Agy loading"
                 }
                 .into(),
             ];
@@ -242,14 +272,14 @@ impl AntigravityLimits {
         groups
             .into_iter()
             .map(|group| {
-                let mut text = if group == "gemini" {
-                    "agy".to_owned()
-                } else {
-                    format!("agy {}", group_label(group))
+                let mut text = match group {
+                    "gemini" => "Agy".to_owned(),
+                    "3p" => "Agy 3P".to_owned(),
+                    _ => format!("Agy {}", group_heading(group)),
                 };
                 for (window, bucket) in &sample.groups[group] {
                     let label = if window == "weekly" { "wk" } else { window };
-                    text.push_str(&format!(" {label} {}", bucket.balance(now)));
+                    text.push_str(&format!(" {label} {}", bucket.balance(now).text()));
                 }
                 if self.error.is_some() {
                     text.push_str(" stale");
@@ -281,10 +311,12 @@ impl AntigravityLimits {
                     "Unmatched model: {model}. Showing all reported groups."
                 ));
             }
+            let (window_width, balance_width) = sample.column_widths(now);
             for (group, windows) in &sample.groups {
-                lines.push(group_label(group).to_owned());
+                lines.push(group_heading(group).to_owned());
                 for (window, bucket) in windows {
-                    let balance = bucket.balance(now);
+                    let window = pad_display_width(window, window_width);
+                    let balance = bucket.balance(now).padded(balance_width);
                     let when = bucket
                         .resets_at
                         .map(|at| format!("({})", reset_detail_text(Some(at), now)))

@@ -177,16 +177,32 @@ pub(in crate::tui) fn estimate_step_cost_result_at(
     if lookup.provider == Provider::Antigravity
         && let Some(latest) = &step.latest_harness_invocation
         && (latest.invocation_index > 1 || step.attempts > 1)
-        && lookup.request_usage.is_empty()
     {
+        if lookup.request_usage.is_empty() {
+            let mut cost = CostLookup {
+                usage: latest.usage,
+                ..lookup
+            }
+            .estimate(period)
+            .unwrap_or_default();
+            cost.unpriced_usage
+                .saturating_add_assign(token_usage_residual(lookup.usage, latest.usage));
+            return Some(cost);
+        }
+        let represented = aggregate_request_usage(lookup.request_usage);
         let mut cost = CostLookup {
-            usage: latest.usage,
+            usage: StepUsageMetrics::default(),
             ..lookup
         }
         .estimate(period)
         .unwrap_or_default();
-        cost.unpriced_usage
-            .saturating_add_assign(token_usage_residual(lookup.usage, latest.usage));
+        if token_usage_present(lookup.usage) {
+            if token_usage_exceeds(represented, lookup.usage) {
+                cost.add_incomplete_reason("request_usage_exceeds_aggregate");
+            }
+            cost.unpriced_usage
+                .saturating_add_assign(token_usage_residual(lookup.usage, represented));
+        }
         return Some(cost);
     }
     lookup.estimate(period)
@@ -606,7 +622,7 @@ fn token_usage_residual(
 
 fn estimate_request_cost(
     request: &RequestUsageRecord,
-    provider: Provider,
+    fallback_provider: Provider,
     fallback_model: Option<&str>,
     fallback_service_tier: Option<&str>,
     period: PricingPeriod,
@@ -621,6 +637,12 @@ fn estimate_request_cost(
         .iter()
         .any(|reason| reason == "request_boundaries_unknown"))
     .then_some(request.input_tokens);
+    let provider = request
+        .provider
+        .as_deref()
+        .map(|id| provider_from_id(id).unwrap_or(Provider::Unknown))
+        .unwrap_or(fallback_provider);
+    let same_provider = provider == fallback_provider;
     let observed_model = if request
         .incomplete_reasons
         .iter()
@@ -628,13 +650,11 @@ fn estimate_request_cost(
     {
         None
     } else {
-        request.model.as_deref().or(fallback_model)
+        request
+            .model
+            .as_deref()
+            .or_else(|| same_provider.then_some(fallback_model).flatten())
     };
-    let provider = request
-        .provider
-        .as_deref()
-        .map(|id| provider_from_id(id).unwrap_or(Provider::Unknown))
-        .unwrap_or(provider);
     let agy = provider == Provider::Antigravity;
     if agy {
         result.missing_token_counts = request
@@ -645,7 +665,10 @@ fn estimate_request_cost(
             return result;
         }
     }
-    let tier = request.service_tier.as_deref().or(fallback_service_tier);
+    let tier = request
+        .service_tier
+        .as_deref()
+        .or_else(|| same_provider.then_some(fallback_service_tier).flatten());
     let rates = if provider == Provider::OpenAi {
         observed_model
             .and_then(|model| {
@@ -795,22 +818,28 @@ fn text_model_rates(
     // Historical agy selections sometimes stored the CLI's entire ID and label column.
     model.split('\t').find_map(|choice| {
         let id = normalize_model_id(choice);
-        let base = crate::harness_catalog::antigravity::split_effort_suffix(&id)
+        let mut candidates = vec![id.as_str()];
+        if let Some((base, _)) = crate::harness_catalog::antigravity::split_effort_suffix(&id)
             .filter(|(_, effort)| provider == Provider::Antigravity || *effort != "Thinking")
-            .map_or(id.as_str(), |(base, _)| base);
-        if provider == Provider::Antigravity && base.starts_with("claude-") {
-            return anthropic::rates(base, tier, input, period)
-                .map(|rates| (Provider::Anthropic, rates));
+            && base != id.as_str()
+        {
+            candidates.push(base);
         }
-        if provider == Provider::Antigravity && !base.starts_with("gemini-") {
-            return None;
-        }
-        let id = if provider == Provider::Antigravity && base == "gemini-3.1-pro" {
-            "gemini-3.1-pro-preview"
-        } else {
-            base
-        };
-        google::rates(id, tier, input, period).map(|rates| (Provider::Google, rates))
+        candidates.into_iter().find_map(|candidate| {
+            if provider == Provider::Antigravity && candidate.starts_with("claude-") {
+                return anthropic::rates(candidate, tier, input, period)
+                    .map(|rates| (Provider::Anthropic, rates));
+            }
+            if provider == Provider::Antigravity && !candidate.starts_with("gemini-") {
+                return None;
+            }
+            let lookup_id = if provider == Provider::Antigravity && candidate == "gemini-3.1-pro" {
+                "gemini-3.1-pro-preview"
+            } else {
+                candidate
+            };
+            google::rates(lookup_id, tier, input, period).map(|rates| (Provider::Google, rates))
+        })
     })
 }
 
@@ -1908,5 +1937,83 @@ mod tests {
         assert_eq!(format_usd_estimate(0.017), "$0.02");
         assert_eq!(format_usd_estimate(12.345), "$12.35");
         assert_eq!(format_usd_estimate(1234.567), "$1234.57");
+    }
+
+    #[test]
+    fn partial_historical_retry_guard_keeps_unrecorded_aggregate_tokens_unpriced() {
+        let mut step = step(
+            Some(HarnessKind::Antigravity),
+            Some("antigravity"),
+            Some("Gemini 4 Neon"),
+            None,
+            StepUsageMetrics {
+                tokens_read: 80_000,
+                ..Default::default()
+            },
+        );
+        step.attempts = 2;
+        step.latest_harness_invocation
+            .as_mut()
+            .unwrap()
+            .invocation_index = 2;
+        step.request_usage = vec![RequestUsageRecord {
+            provider: Some("antigravity".into()),
+            model: Some("Gemini 4 Neon".into()),
+            input_tokens: 40_000,
+            output_tokens: 0,
+            incomplete_reasons: vec!["request_boundaries_unknown".into()],
+            ..Default::default()
+        }];
+        let result = estimate_step_cost_result_at(&step, PricingPeriod::Verified).unwrap();
+        assert_cost(result.amount(), 0.12);
+        assert_eq!(result.unpriced_usage.tokens_read, 40_000);
+        assert_eq!(result.text().as_deref(), Some("~$0.12+"));
+    }
+
+    #[test]
+    fn mixed_provider_step_does_not_inherit_codex_tier_for_antigravity_record() {
+        let mut step = step(
+            Some(HarnessKind::Codex),
+            Some("openai"),
+            Some("gpt-6.2-astra"),
+            Some("codex-default"),
+            StepUsageMetrics {
+                tokens_read: 40_000,
+                ..Default::default()
+            },
+        );
+        step.request_usage = vec![RequestUsageRecord {
+            provider: Some("antigravity".into()),
+            model: Some("Gemini 4 Neon".into()),
+            input_tokens: 40_000,
+            output_tokens: 0,
+            service_tier: None,
+            incomplete_reasons: vec!["request_boundaries_unknown".into()],
+            ..Default::default()
+        }];
+        let result = estimate_step_cost_result_at(&step, PricingPeriod::Verified).unwrap();
+        assert_cost(result.amount(), 0.12);
+        assert_eq!(result.text().as_deref(), Some("~$0.12"));
+    }
+
+    #[test]
+    fn google_catalog_exact_id_is_matched_before_effort_suffix_stripping() {
+        let record = RequestUsageRecord {
+            provider: Some("antigravity".into()),
+            model: Some("gemini-3.8-live-extended-thinking".into()),
+            input_tokens: 1_000_000,
+            output_tokens: 0,
+            incomplete_reasons: vec!["request_boundaries_unknown".into()],
+            ..Default::default()
+        };
+        let result = estimate_request_cost(
+            &record,
+            Provider::Antigravity,
+            None,
+            None,
+            PricingPeriod::Verified,
+        );
+        assert_cost(result.amount(), 0.75);
+        assert_eq!(result.text().as_deref(), Some("~$0.75"));
     }
 }

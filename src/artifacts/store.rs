@@ -399,6 +399,10 @@ impl ArtifactStore {
         task_final_patch_path(&self.root)
     }
 
+    pub(crate) fn inherited_patch_path(&self) -> Utf8PathBuf {
+        self.root.join("inherited.patch")
+    }
+
     pub fn patch_path_for_step(
         &self,
         metadata: &TaskMetadata,
@@ -981,6 +985,16 @@ impl ArtifactStore {
         })
     }
 
+    pub fn review_reworks_with_sequence_for_step(
+        &self,
+        implement_step: &str,
+    ) -> Result<Vec<(Option<u32>, ReviewRework)>> {
+        validate_step_id(implement_step)?;
+        self.matching_numbered_entries_with_sequence(|rework: &ReviewRework| {
+            rework.implement_step == implement_step
+        })
+    }
+
     pub fn append_check_rework(
         &self,
         check_step: &str,
@@ -1023,6 +1037,12 @@ impl ArtifactStore {
     pub fn check_reworks_for_step(&self, check_step: &str) -> Result<Vec<CheckRework>> {
         validate_step_id(check_step)?;
         self.matching_numbered_entries(|entry: &CheckRework| entry.check_step == check_step)
+    }
+
+    pub(crate) fn automatic_check_reworks_with_sequence(
+        &self,
+    ) -> Result<Vec<(Option<u32>, CheckRework)>> {
+        self.matching_numbered_entries_with_sequence(|entry: &CheckRework| entry.automatic)
     }
 
     pub fn append_failure_retry(
@@ -1375,12 +1395,39 @@ impl ArtifactStore {
         Ok(entries)
     }
 
+    fn matching_numbered_entries_with_sequence<T>(
+        &self,
+        mut matches: impl FnMut(&T) -> bool,
+    ) -> Result<Vec<(Option<u32>, T)>>
+    where
+        T: DeserializeOwned + NumberedJsonRecord,
+    {
+        let mut entries = self
+            .read_numbered_json_dir_with_sequence::<T>()?
+            .into_iter()
+            .filter(|(_, value)| matches(value))
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|(_, value)| value.index());
+        Ok(entries)
+    }
+
     fn read_numbered_json_dir<T>(&self) -> Result<Vec<T>>
     where
         T: DeserializeOwned + NumberedJsonRecord,
     {
+        Ok(self
+            .read_numbered_json_dir_with_sequence::<T>()?
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect())
+    }
+
+    fn read_numbered_json_dir_with_sequence<T>(&self) -> Result<Vec<(Option<u32>, T)>>
+    where
+        T: DeserializeOwned + NumberedJsonRecord,
+    {
         let mut values = Vec::new();
-        for dir in self.numbered_record_dirs()? {
+        for (sequence, dir) in self.numbered_record_dirs_with_sequence()? {
             if !dir.exists() {
                 continue;
             }
@@ -1399,7 +1446,7 @@ impl ArtifactStore {
                     continue;
                 }
                 if let Some(value) = read_json_or_quarantine(entry.path(), "numbered history") {
-                    values.push(value);
+                    values.push((sequence, value));
                 }
             }
         }
@@ -1424,13 +1471,26 @@ impl ArtifactStore {
     }
 
     fn numbered_record_dirs(&self) -> Result<Vec<Utf8PathBuf>> {
+        Ok(self
+            .numbered_record_dirs_with_sequence()?
+            .into_iter()
+            .map(|(_, dir)| dir)
+            .collect())
+    }
+
+    fn numbered_record_dirs_with_sequence(&self) -> Result<Vec<(Option<u32>, Utf8PathBuf)>> {
         let metadata = self.read_metadata()?;
         let mut dirs = metadata
             .step_executions
             .iter()
-            .map(|execution| task_execution_path(&self.root, &execution.execution_dir))
+            .map(|execution| {
+                (
+                    Some(execution.sequence),
+                    task_execution_path(&self.root, &execution.execution_dir),
+                )
+            })
             .collect::<Vec<_>>();
-        dirs.push(task_history_dir(&self.root));
+        dirs.push((None, task_history_dir(&self.root)));
         Ok(dirs)
     }
 

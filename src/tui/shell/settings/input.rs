@@ -227,16 +227,6 @@ impl TuiApp {
                                 profile.approval_policy = None;
                             }
                             profile.harness = harness;
-                            if harness_changed
-                                && !(role == HarnessRole::Git
-                                    && harness.real_kind() == HarnessKind::Codex)
-                            {
-                                profile = effective_profile_from_base(
-                                    &self.model_catalog,
-                                    Some(role),
-                                    profile,
-                                );
-                            }
                             self.set_role_profile(role, profile);
                         }
                     }

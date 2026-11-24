@@ -107,14 +107,13 @@ impl HarnessProfile {
         effort: &Option<String>,
     ) {
         let next = harness.unwrap_or(self.harness);
-        let changed_to_agy = next.real_kind() == HarnessKind::Antigravity
-            && self.harness.real_kind() != next.real_kind();
-        if model.is_some() || changed_to_agy {
+        let harness_changed = self.harness.real_kind() != next.real_kind();
+        if model.is_some() || harness_changed {
             self.model.clone_from(model);
         }
         // An explicit AGY model with no effort uses the provider default.
         if effort.is_some()
-            || changed_to_agy
+            || harness_changed
             || (next.real_kind() == HarnessKind::Antigravity && model.is_some())
         {
             self.effort.clone_from(effort);
@@ -2314,5 +2313,34 @@ mod tests {
                 .to_string()
                 .contains("empty arguments")
         );
+    }
+
+    #[test]
+    fn apply_step_model_settings_discards_inherited_model_and_effort_on_any_provider_switch() {
+        let mut profile = HarnessProfile {
+            harness: HarnessKind::Claude,
+            model: Some("sonnet".to_owned()),
+            effort: Some("max".to_owned()),
+            codex_service_tier: None,
+            codex_sandbox: None,
+            approval_policy: None,
+        };
+        profile.apply_step_model_settings(Some(HarnessKind::Codex), &None, &None);
+        assert_eq!(profile.harness, HarnessKind::Codex);
+        assert_eq!(profile.model, None);
+        assert_eq!(profile.effort, None);
+
+        let mut codex = HarnessProfile {
+            harness: HarnessKind::Codex,
+            model: Some("gpt-6.2-sol".to_owned()),
+            effort: Some("high".to_owned()),
+            codex_service_tier: None,
+            codex_sandbox: None,
+            approval_policy: None,
+        };
+        codex.apply_step_model_settings(Some(HarnessKind::Claude), &None, &None);
+        assert_eq!(codex.harness, HarnessKind::Claude);
+        assert_eq!(codex.model, None);
+        assert_eq!(codex.effort, None);
     }
 }

@@ -73,6 +73,7 @@ async fn run_formatter(worktree: &Utf8Path, cwd: &Utf8Path, args: &[&str]) -> St
     super::super::rust_format::format_edited_files(
         worktree,
         cwd,
+        None,
         &[command],
         Duration::from_secs(30),
         &ProjectCommandEnvironment::default(),
@@ -654,6 +655,7 @@ exec sleep 60
             let result = super::super::rust_format::format_edited_files(
                 &target,
                 &target,
+                None,
                 &commands,
                 timeout,
                 &env,
@@ -754,4 +756,367 @@ async fn cancelling_implement_formatting_stops_before_patch_capture() {
     assert!(implement.patch.is_none());
     assert_eq!(metadata.step("checks").unwrap().attempts, 0);
     assert!(transcript(&store).contains("Rust formatting cancelled"));
+}
+
+#[tokio::test]
+async fn all_rejects_external_path_dependency_before_invoking_rustfmt() {
+    let (_temp, root) = temp_git_repo();
+    let (_outside_temp, outside) = temp_utf8_dir();
+    let clean = "pub fn external() {}\n";
+    package(&outside, "outside", clean);
+    package(&root, "fixture", "pub fn initial() {}\n");
+    package(&root.join("middle"), "middle", "pub fn middle() {}\n");
+    write(
+        &root,
+        "Cargo.toml",
+        "[package]\nname = 'fixture'\nversion = '0.1.0'\nedition = '2024'\n[workspace]\nexclude = ['middle']\n[dependencies]\nmiddle = { path = 'middle' }\n",
+    );
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("middle/Cargo.toml"))
+            .unwrap(),
+        "[dependencies]\noutside = {{ path = {}, optional = true }}",
+        serde_json::to_string(outside.as_str()).unwrap()
+    )
+    .unwrap();
+    commit_all(&root, "Seed path dependency");
+    write(&root, "src/lib.rs", UNFORMATTED);
+
+    let (_shim_temp, shim_dir) = temp_utf8_dir();
+    #[cfg(windows)]
+    let (name, script) = (
+        "record_fmt.cmd",
+        r#"@echo off
+echo invoked> "%~dp0invoked"
+exit /b 1
+"#,
+    );
+    #[cfg(unix)]
+    let (name, script) = (
+        "record_fmt.sh",
+        r#"#!/bin/sh
+echo invoked > "$(dirname "$0")/invoked"
+exit 1
+"#,
+    );
+    write(&shim_dir, name, script);
+    let shim = shim_dir.join(name);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let env = ProjectCommandEnvironment::for_test_variable("RUSTFMT", shim.into_string().into());
+    let commands = [["cargo", "fmt", "--all", "--check"]
+        .map(str::to_owned)
+        .to_vec()];
+    let mut notes = Vec::new();
+    super::super::rust_format::format_edited_files(
+        &root,
+        &root,
+        None,
+        &commands,
+        Duration::from_secs(30),
+        &env,
+        &CancellationToken::new(),
+        |note| {
+            notes.push(note);
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        notes.last().unwrap().contains("outside the source copy"),
+        "{notes:?}"
+    );
+    assert!(
+        !shim_dir.join("invoked").exists(),
+        "RUSTFMT must not run when Cargo selects an external path dependency"
+    );
+    assert_eq!(
+        fs::read(outside.join("src/lib.rs")).unwrap(),
+        clean.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn subtask_formatting_excludes_unmodified_inherited_parent_rust_files() {
+    let (_temp, root) = temp_git_repo();
+    package(&root, "fixture", "mod inherited;\npub fn initial() {}\n");
+    write(&root, "src/inherited.rs", "pub fn inherited() {}\n");
+    commit_all(&root, "Seed crate");
+
+    // Simulate an earlier sibling modifying src/inherited.rs and adding src/sibling.rs (unformatted).
+    write(&root, "src/inherited.rs", UNFORMATTED);
+    write(&root, "src/sibling.rs", UNFORMATTED);
+    let parent_patch_text = GitRepo::diff_binary(&root).unwrap();
+    let (_patch_temp, patch_dir) = temp_utf8_dir();
+    let parent_patch = patch_dir.join("parent.patch");
+    fs::write(&parent_patch, &parent_patch_text).unwrap();
+
+    // Child edits only README.md -> inherited Rust files must remain untouched.
+    write(&root, "README.md", "child doc edit\n");
+    let commands = [["cargo", "fmt", "--check"].map(str::to_owned).to_vec()];
+    let mut notes = Vec::new();
+    super::super::rust_format::format_edited_files(
+        &root,
+        &root,
+        Some(&parent_patch),
+        &commands,
+        Duration::from_secs(30),
+        &ProjectCommandEnvironment::default(),
+        &CancellationToken::new(),
+        |note| {
+            notes.push(note);
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert!(notes.last().unwrap().contains("updated 0"), "{notes:?}");
+    assert_eq!(
+        fs::read(root.join("src/inherited.rs")).unwrap(),
+        UNFORMATTED.as_bytes()
+    );
+    assert_eq!(
+        fs::read(root.join("src/sibling.rs")).unwrap(),
+        UNFORMATTED.as_bytes()
+    );
+
+    // Child now edits src/lib.rs -> only src/lib.rs is formatted, inherited files stay untouched.
+    write(
+        &root,
+        "src/lib.rs",
+        "mod inherited;\npub fn child(   ){ }\n",
+    );
+    let mut notes = Vec::new();
+    super::super::rust_format::format_edited_files(
+        &root,
+        &root,
+        Some(&parent_patch),
+        &commands,
+        Duration::from_secs(30),
+        &ProjectCommandEnvironment::default(),
+        &CancellationToken::new(),
+        |note| {
+            notes.push(note);
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert!(notes.last().unwrap().contains("updated 1"), "{notes:?}");
+    assert_eq!(
+        fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+        "mod inherited;\npub fn child() {}\n"
+    );
+    assert_eq!(
+        fs::read(root.join("src/inherited.rs")).unwrap(),
+        UNFORMATTED.as_bytes()
+    );
+    assert_eq!(
+        fs::read(root.join("src/sibling.rs")).unwrap(),
+        UNFORMATTED.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn unrelated_dangling_and_external_symlinks_do_not_abort_formatting() {
+    let (_temp, root) = temp_git_repo();
+    let (_outside_temp, outside) = temp_utf8_dir();
+    write(&outside, "python", "#!/bin/sh\n");
+    package(&root, "fixture", "pub fn initial() {}\n");
+    write(&root, ".gitignore", ".venv/\n");
+    commit_all(&root, "Seed crate");
+    fs::create_dir_all(root.join(".venv/bin")).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("missing_target", root.join("dangling.link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("python"), root.join(".venv/bin/python")).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_file("missing_target", root.join("dangling.link")).is_err()
+        {
+            return; // Creating symlinks on Windows requires Developer Mode or SeCreateSymbolicLinkPrivilege.
+        }
+        std::os::windows::fs::symlink_file(outside.join("python"), root.join(".venv/bin/python"))
+            .unwrap();
+    }
+    write(&root, "src/lib.rs", UNFORMATTED);
+    let note = run_formatter(&root, &root, &["cargo", "fmt", "--check"]).await;
+    assert!(note.contains("updated 1"), "{note}");
+    assert_eq!(
+        fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+        "pub fn edited() {}\n"
+    );
+}
+
+#[tokio::test]
+async fn workspace_root_validates_non_default_member_targets() {
+    let (_temp, root) = temp_git_repo();
+    let (_outside_temp, outside) = temp_utf8_dir();
+    write(&outside, "external.rs", "pub fn example() {}\n");
+    for virtual_workspace in [false, true] {
+        let workspace = root.join(if virtual_workspace {
+            "virtual"
+        } else {
+            "package"
+        });
+        package(&workspace.join("default"), "default", UNFORMATTED);
+        package(&workspace.join("other"), "other", UNFORMATTED);
+        let workspace_table = "[workspace]\nmembers = ['default', 'other']\ndefault-members = ['default']\nresolver = '3'\n";
+        if virtual_workspace {
+            write(&workspace, "Cargo.toml", workspace_table);
+        } else {
+            package(&workspace, "root", UNFORMATTED);
+            writeln!(
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(workspace.join("Cargo.toml"))
+                    .unwrap(),
+                "{workspace_table}"
+            )
+            .unwrap();
+        }
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .open(workspace.join("other/Cargo.toml"))
+                .unwrap(),
+            "[[example]]\nname = 'extra'\npath = {}",
+            serde_json::to_string(outside.join("external.rs").as_str()).unwrap()
+        )
+        .unwrap();
+        let note = run_formatter(&root, &workspace, &["cargo", "fmt", "--check"]).await;
+        assert!(note.contains("outside the source copy"), "{note}");
+        assert_eq!(
+            fs::read_to_string(workspace.join("default/src/lib.rs")).unwrap(),
+            UNFORMATTED
+        );
+        let note = run_formatter(
+            &root,
+            &workspace,
+            &["cargo", "fmt", "-p", "default", "--check"],
+        )
+        .await;
+        assert!(note.contains("updated 1"), "{note}");
+    }
+}
+
+#[tokio::test]
+async fn external_rustfmt_config_skips_formatting() {
+    let (_temp, root) = temp_git_repo();
+    package(&root, "fixture", UNFORMATTED);
+    let (_outside_temp, outside) = temp_utf8_dir();
+    write(&outside, "shared.toml", "max_width = 60\n");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.join("shared.toml"), root.join("rustfmt.toml")).unwrap();
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_file(outside.join("shared.toml"), root.join("rustfmt.toml"))
+        .is_err()
+    {
+        return;
+    }
+    let note = run_formatter(&root, &root, &["cargo", "fmt", "--check"]).await;
+    assert!(
+        note.contains("cannot safely mirror formatter configuration"),
+        "{note}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+        UNFORMATTED
+    );
+}
+
+#[tokio::test]
+async fn cancellation_while_recording_installed_formatter_edits_stops_task() {
+    let (_temp, root) = temp_git_repo();
+    package(&root, "fixture", UNFORMATTED);
+    let cancel = CancellationToken::new();
+    let result = super::super::rust_format::format_edited_files(
+        &root,
+        &root,
+        None,
+        &[["cargo", "fmt", "--check"].map(str::to_owned).to_vec()],
+        Duration::from_secs(30),
+        &ProjectCommandEnvironment::default(),
+        &cancel,
+        |note| {
+            if note.contains("updated 1") {
+                cancel.cancel();
+            }
+            Ok(())
+        },
+    )
+    .await;
+    assert_eq!(result.unwrap_err().to_string(), USER_ABORT_ERROR);
+    assert_eq!(
+        fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+        "pub fn edited() {}\n"
+    );
+}
+
+#[tokio::test]
+async fn parallel_subtask_formats_against_its_replayed_parent_patch() {
+    for inherited in [false, true] {
+        let (_temp, target) = temp_git_repo();
+        package(&target, "fixture", "mod untouched;\n");
+        write(&target, "src/untouched.rs", UNFORMATTED);
+        commit_all(&target, "Seed untouched Rust file");
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            (
+                "plan".into(),
+                vec![FakeAction::json(plan_value("Plan for child"))],
+            ),
+            (
+                "implement".into(),
+                vec![edit(&[(
+                    "src/lib.rs",
+                    "mod untouched;\npub fn child(   ){ }\n",
+                )])],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake)
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let child = SubtaskSpec::new(
+            "child",
+            "plan_implement_review",
+            workflow_input(&target, "child edit"),
+        )
+        .with_options(TaskOptions::with_run_check_commands([(
+            "checks".into(),
+            vec![["cargo", "fmt", "--check"].map(str::to_owned).to_vec()],
+        )]));
+        let group = runner
+            .prepare_parallel_subtask_group("parent", target.clone(), vec![child.clone(), child])
+            .unwrap();
+        let parent = ArtifactStore::open(&target, group.parent.task_id).unwrap();
+        if inherited {
+            write(&target, "src/untouched.rs", "pub fn inherited(  ) { }\n");
+            parent
+                .write_final_patch(&GitRepo::diff_binary(&target).unwrap())
+                .unwrap();
+        }
+        write(&target, "src/untouched.rs", "pub fn later_sibling() {}\n");
+        let sibling_patch = GitRepo::diff_binary(&target).unwrap();
+        write(&target, "src/untouched.rs", UNFORMATTED);
+        let id = group.children[0].task_id;
+        let plan = runner.resume(&target, id).await.unwrap();
+        assert_eq!(plan.status, TaskStatus::WaitingForUser);
+        parent.write_final_patch(&sibling_patch).unwrap();
+        accept_plan_approval(&target, id, "plan").unwrap();
+        let implement = runner.resume(&target, id).await.unwrap();
+        assert_eq!(implement.status, TaskStatus::WaitingForUser);
+        let store = ArtifactStore::open(&target, id).unwrap();
+        let patch = fs::read_to_string(store.patch_path("implement")).unwrap();
+        assert!(patch.contains("+pub fn child() {}"), "{patch}");
+        if inherited {
+            assert!(patch.contains("+pub fn inherited(  ) { }"), "{patch}");
+        } else {
+            assert!(!patch.contains("untouched.rs"), "{patch}");
+        }
+    }
 }

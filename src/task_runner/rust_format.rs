@@ -48,19 +48,12 @@ impl FormatCheck {
         (check.check || !rustfmt.is_empty()).then_some(check)
     }
 
-    fn cargo_command(
+    fn mirrored_manifest(
         &self,
         root: &Utf8Path,
         cwd: &Utf8Path,
         copy: &Utf8Path,
-    ) -> Result<Vec<String>> {
-        let mut cmd = vec!["cargo".into(), "fmt".into()];
-        if self.all {
-            cmd.push("--all".into());
-        }
-        for package in &self.packages {
-            cmd.extend(["--package".into(), package.clone()]);
-        }
+    ) -> Result<Option<Utf8PathBuf>> {
         if let Some(path) = &self.manifest_path {
             ensure!(
                 path.file_name() == Some("Cargo.toml"),
@@ -75,7 +68,7 @@ impl FormatCheck {
                 mirrored.is_file(),
                 "manifest is missing from the source copy"
             );
-            cmd.extend(["--manifest-path".into(), mirrored.into_string()]);
+            Ok(Some(mirrored))
         } else {
             ensure!(
                 cwd.strip_prefix(root)?
@@ -83,15 +76,31 @@ impl FormatCheck {
                     .any(|dir| copy.join(dir).join("Cargo.toml").is_file()),
                 "no Cargo manifest in the isolated source copy"
             );
+            Ok(None)
+        }
+    }
+
+    fn cargo_command(&self, manifest: Option<&Utf8Path>) -> Vec<String> {
+        let mut cmd = vec!["cargo".into(), "fmt".into()];
+        if self.all {
+            cmd.push("--all".into());
+        }
+        for package in &self.packages {
+            cmd.extend(["--package".into(), package.clone()]);
+        }
+        if let Some(path) = manifest {
+            cmd.extend(["--manifest-path".into(), path.to_string()]);
         }
         cmd.push("--".into());
-        Ok(cmd)
+        cmd
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn format_edited_files(
     worktree: &Utf8Path,
     cwd: &Utf8Path,
+    inherited_patch: Option<&Utf8Path>,
     commands: &[Vec<String>],
     timeout: Duration,
     environment: &ProjectCommandEnvironment,
@@ -106,14 +115,31 @@ pub(super) async fn format_edited_files(
         return Ok(());
     }
     record("Preparing to format task-edited Rust files.".into())?;
-    let result = prepare_formatting(worktree, cwd, &checks, timeout, environment, cancel).await;
+    let result = prepare_formatting(
+        worktree,
+        cwd,
+        inherited_patch,
+        &checks,
+        timeout,
+        environment,
+        cancel,
+    )
+    .await;
+    let mut committed = false;
     let result = match result {
-        Ok(Some((_private_copy, replacements))) => install_replacements(replacements, cancel)?,
+        Ok(Some((_staging, replacements))) => {
+            let installed = install_replacements(replacements, cancel)?;
+            if installed.is_ok() {
+                committed = true;
+            }
+            installed
+        }
         Ok(None) => Ok(0),
         Err(error) => Err(error),
     };
+    let cancelled = !committed && cancel.is_cancelled();
     let note = match result {
-        _ if cancel.is_cancelled() => "Rust formatting cancelled.".into(),
+        _ if cancelled => "Rust formatting cancelled.".into(),
         Ok(count) => format!("Rust formatting updated {count} of the task-edited files."),
         Err(error) => format!(
             "Rust formatting skipped: {}. Continuing to Checks.",
@@ -128,6 +154,7 @@ pub(super) async fn format_edited_files(
 async fn prepare_formatting(
     worktree: &Utf8Path,
     cwd: &Utf8Path,
+    inherited_patch: Option<&Utf8Path>,
     checks: &[FormatCheck],
     timeout: Duration,
     environment: &ProjectCommandEnvironment,
@@ -136,7 +163,7 @@ async fn prepare_formatting(
     let root = worktree.canonicalize_utf8()?;
     let cwd = cwd.canonicalize_utf8()?;
     let mut originals = BTreeMap::new();
-    for changed in GitRepo::added_or_modified_files(&root)? {
+    for changed in GitRepo::added_or_modified_files_since_patch(&root, inherited_patch)? {
         let path = Utf8PathBuf::from(changed);
         if path.extension() == Some("rs") && regular_source_file(&root, &path)? {
             let bytes = fs::read(root.join(&path))?;
@@ -167,7 +194,20 @@ async fn prepare_formatting(
     .await??;
     let mut formatted = BTreeMap::new();
     for check in checks {
-        let mut cmd = check.cargo_command(&root, &cwd, &copy)?;
+        let manifest = check.mirrored_manifest(&root, &cwd, &copy)?;
+        let mut cmd = check.cargo_command(manifest.as_deref());
+        // Validate Cargo's selected targets before invoking RUSTFMT so an external
+        // path dependency is never handed to a configured formatter.
+        verify_cargo_format_targets_contained(
+            check,
+            manifest,
+            &copy,
+            &copy_cwd,
+            options,
+            environment,
+            cancel,
+        )
+        .await?;
         let run = |args: &[String]| {
             run_async_command(
                 crate::task_checks::project_tokio_command(&copy_cwd, args, environment),
@@ -195,8 +235,130 @@ async fn prepare_formatting(
         let plain = formatter_stdout(run(&cmd).await?)?;
         collect_formatted_files(&copy, &selected, &labeled, &plain, &mut formatted)?;
     }
-    let replacements = stage_replacements(&root, &copy, originals, formatted)?;
-    Ok(Some((temp, replacements)))
+    let staging = private_source_copy(&root)?;
+    let staging_path = Utf8Path::from_path(staging.path())
+        .context("non-UTF-8 staging directory")?
+        .canonicalize_utf8()?;
+    let replacements = stage_replacements(&root, &staging_path, originals, formatted)?;
+    // Remove the heavy source mirror before mutating the worktree so cancellation
+    // during mirror cleanup aborts cleanly without leaving installed formatter edits.
+    drop(temp);
+    ensure!(!cancel.is_cancelled(), "formatting cancelled");
+    if replacements.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((staging, replacements)))
+}
+
+#[derive(serde::Deserialize)]
+struct FormatMetadata {
+    workspace_root: Utf8PathBuf,
+    packages: Vec<FormatPackage>,
+}
+
+#[derive(serde::Deserialize)]
+struct FormatPackage {
+    name: String,
+    manifest_path: Utf8PathBuf,
+    targets: Vec<FormatTarget>,
+    dependencies: Vec<FormatDependency>,
+}
+
+#[derive(serde::Deserialize)]
+struct FormatTarget {
+    src_path: Utf8PathBuf,
+}
+
+#[derive(serde::Deserialize)]
+struct FormatDependency {
+    path: Option<Utf8PathBuf>,
+}
+
+fn contained_format_path(copy: &Utf8Path, path: &Utf8Path) -> Result<Utf8PathBuf> {
+    let resolved = path
+        .canonicalize_utf8()
+        .with_context(|| format!("resolving {path}"))?;
+    ensure!(
+        resolved.starts_with(copy),
+        "cargo fmt selected a path outside the source copy"
+    );
+    Ok(resolved)
+}
+
+async fn verify_cargo_format_targets_contained(
+    check: &FormatCheck,
+    manifest: Option<Utf8PathBuf>,
+    copy: &Utf8Path,
+    copy_cwd: &Utf8Path,
+    options: ProcessOptions<Instant>,
+    environment: &ProjectCommandEnvironment,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let mut pending = vec![manifest];
+    let mut visited = BTreeSet::new();
+    while let Some(manifest) = pending.pop() {
+        if manifest.as_ref().is_some_and(|path| visited.contains(path)) {
+            continue;
+        }
+        let mut args = ["cargo", "metadata", "--no-deps", "--format-version", "1"]
+            .map(str::to_owned)
+            .to_vec();
+        if let Some(path) = &manifest {
+            args.extend(["--manifest-path".into(), path.to_string()]);
+        }
+        let output = run_async_command(
+            crate::task_checks::project_tokio_command(copy_cwd, &args, environment),
+            "cargo metadata",
+            options,
+            Some(cancel),
+        )
+        .await?;
+        ensure!(
+            output.status.success(),
+            "cargo metadata failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let metadata: FormatMetadata =
+            serde_json::from_slice(&output.stdout).context("parsing cargo metadata JSON")?;
+        let selected_dir = manifest
+            .as_deref()
+            .and_then(Utf8Path::parent)
+            .unwrap_or(copy_cwd);
+        let workspace_scope = metadata.packages.len() == 1
+            || metadata.workspace_root.canonicalize_utf8()? == selected_dir;
+        for package in metadata.packages {
+            let package_manifest = package.manifest_path.canonicalize_utf8()?;
+            if !check.all {
+                let selected = if check.packages.is_empty() {
+                    workspace_scope || package_manifest.parent() == Some(selected_dir)
+                } else {
+                    check.packages.contains(&package.name)
+                };
+                if !selected {
+                    continue;
+                }
+            }
+            ensure!(
+                package_manifest.starts_with(copy),
+                "cargo fmt selected a path outside the source copy"
+            );
+            if !visited.insert(package_manifest) {
+                continue;
+            }
+            for target in package.targets {
+                contained_format_path(copy, &target.src_path)?;
+            }
+            if check.all {
+                // cargo-fmt follows declared local dependencies even when their feature is disabled.
+                for dir in package.dependencies.into_iter().filter_map(|dep| dep.path) {
+                    let path = dir.join("Cargo.toml");
+                    pending.push(Some(contained_format_path(copy, &path)?));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn private_source_copy(root: &Utf8Path) -> Result<TempDir> {
@@ -370,6 +532,7 @@ fn copy_sources(
         .filter(|p| !p.is_empty())
         .map(Utf8Path::new)
         .collect();
+    let mut config_links = Vec::new();
     let mut directories = vec![root.to_owned()];
     while let Some(dir) = directories.pop() {
         for entry in dir.read_dir_utf8()? {
@@ -386,13 +549,21 @@ fn copy_sources(
             let file_type = entry.file_type()?;
             let relative = source.strip_prefix(root)?;
             let dest = copy.join(relative);
-            let resolved = source.canonicalize_utf8()?;
-            let target = resolved
-                .strip_prefix(root)
-                .context("source points outside the worktree")?;
-            if source != resolved || file_type.is_symlink() {
-                mirror_link(&copy.join(target), &dest, resolved.is_dir())?;
-            } else if file_type.is_dir() {
+            if file_type.is_symlink() || file_type.is_dir() {
+                let resolved = source.canonicalize_utf8();
+                if file_type.is_symlink() || resolved.as_deref().ok() != Some(source) {
+                    if is_format_configuration(relative) {
+                        config_links.push(relative.to_owned());
+                    }
+                    if let Some(target) = resolved
+                        .as_ref()
+                        .ok()
+                        .and_then(|path| path.strip_prefix(root).ok())
+                    {
+                        mirror_link(&copy.join(target), &dest, source.is_dir())?;
+                    }
+                    continue;
+                }
                 fs::create_dir_all(dest)?;
                 directories.push(source.to_owned());
             } else if file_type.is_file()
@@ -402,7 +573,36 @@ fn copy_sources(
             }
         }
     }
+    // An internal link can also be dangling in the finished mirror, for example
+    // when it points into an excluded directory.
+    for relative in config_links {
+        ensure!(
+            copy.join(&relative).try_exists()?,
+            "cannot safely mirror formatter configuration {relative}"
+        );
+    }
     Ok(())
+}
+
+fn is_format_configuration(path: &Utf8Path) -> bool {
+    let matches = |name: Option<&str>, expected: &str| {
+        name.is_some_and(|name| {
+            name == expected || (cfg!(windows) && name.eq_ignore_ascii_case(expected))
+        })
+    };
+    let name = path.file_name();
+    [
+        "rustfmt.toml",
+        ".rustfmt.toml",
+        "rust-toolchain",
+        "rust-toolchain.toml",
+        "Cargo.toml",
+        ".cargo",
+    ]
+    .into_iter()
+    .any(|expected| matches(name, expected))
+        || (matches(path.parent().and_then(Utf8Path::file_name), ".cargo")
+            && (matches(name, "config.toml") || matches(name, "config")))
 }
 
 // Ignored modules (including custom #[path] names) and Cargo/rustfmt configuration are

@@ -1509,3 +1509,266 @@ async fn acp_session_usd_survives_resume_and_excludes_unattributable_balances() 
         resume = true;
     }
 }
+
+#[tokio::test]
+async fn acp_session_load_replay_balance_does_not_override_saved_checkpoint() {
+    assert_resumed_session_charge(Some(0.20), None).await;
+}
+
+#[tokio::test]
+async fn acp_resumed_session_uses_balance_observed_during_configuration() {
+    for saved in [None, Some(0.20)] {
+        assert_resumed_session_charge(saved, Some(0.25)).await;
+    }
+}
+
+async fn assert_resumed_session_charge(saved: Option<f64>, fresh: Option<f64>) {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let path = root.join("session.json");
+    crate::artifacts::write_json(
+        &path,
+        &Session {
+            session_id: "s".into(),
+            cwd: root.clone(),
+            images: Some(false),
+            commands: Value::Null,
+            config: json!([]),
+            last_session_usd: saved,
+        },
+    )
+    .unwrap();
+    let (a, b) = tokio::io::duplex(8192);
+    let (mut client, mut server) = (wire(a), wire(b));
+    let (questions, _rx) = mpsc::unbounded_channel();
+    let mut host = TestHost {
+        idle_timeout: None,
+        opened: false,
+        events: vec![],
+        snapshots: vec![],
+        usage_receipts: None,
+        questions,
+    };
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        cwd: &root,
+        environment: &env,
+        options: &opts,
+        read_only: true,
+        plan: false,
+        prompt: "resumed",
+        images: &[],
+        session_file: Some(&path),
+        resume: true,
+        cancellation: CancellationToken::new(),
+        steer: None,
+    };
+    let script = async {
+        let init = server.read().await.unwrap();
+        server
+            .send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}))
+            .await
+            .unwrap();
+        let load = server.read().await.unwrap();
+        assert_eq!(load["method"], "session/load");
+        // Replay an older historical balance before completing session/load.
+        update(
+            &mut server,
+            json!({"sessionUpdate":"usage_update","cost":{"currency":"USD","amount":0.10}}),
+        )
+        .await;
+        let config = if fresh.is_some() {
+            json!({"modes": {"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}})
+        } else {
+            json!({"configOptions":[]})
+        };
+        server
+            .send(json!({"id":load["id"],"result":config}))
+            .await
+            .unwrap();
+        if let Some(balance) = fresh {
+            let set_mode = server.read().await.unwrap();
+            assert_eq!(set_mode["method"], "session/set_mode");
+            update(
+                &mut server,
+                json!({"sessionUpdate":"usage_update","cost":{"currency":"USD","amount":balance}}),
+            )
+            .await;
+            server
+                .send(json!({"id":set_mode["id"],"result":{}}))
+                .await
+                .unwrap();
+        }
+        let prompt = server.read().await.unwrap();
+        update(
+            &mut server,
+            json!({"sessionUpdate":"usage_update","cost":{"currency":"USD","amount":0.30}}),
+        )
+        .await;
+        server
+            .send(json!({"id":prompt["id"],"result":{"stopReason":"end_turn"}}))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    let result = result.unwrap();
+    let usd = result.request_usage[0]
+        .reported_turn_usd
+        .as_ref()
+        .and_then(|n| n.as_f64())
+        .unwrap();
+    let expected = 0.30 - fresh.or(saved).unwrap();
+    assert!(
+        (usd - expected).abs() < 1e-6,
+        "expected {expected}, got {usd}"
+    );
+    assert_eq!(
+        read_json::<Session>(&path).unwrap().last_session_usd,
+        Some(0.30)
+    );
+}
+
+#[tokio::test]
+async fn acp_untagged_balance_during_steering_does_not_cover_later_steer_tokens() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let path = root.join("session.json");
+    let (a, b) = tokio::io::duplex(8192);
+    let (mut client, mut server) = (wire(a), wire(b));
+    let (questions, mut dialogs) = mpsc::unbounded_channel();
+    let (steer, steering) = mpsc::unbounded_channel();
+    let mut host = TestHost {
+        idle_timeout: None,
+        opened: false,
+        events: vec![],
+        snapshots: vec![],
+        usage_receipts: None,
+        questions,
+    };
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        cwd: &root,
+        environment: &env,
+        options: &opts,
+        read_only: true,
+        plan: false,
+        prompt: "primary",
+        images: &[],
+        resume: false,
+        session_file: Some(&path),
+        cancellation: CancellationToken::new(),
+        steer: Some(steering),
+    };
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let primary = server.read().await.unwrap();
+        permission(&mut server, 101).await;
+        let (_, answer) = dialogs.recv().await.unwrap();
+        steer.send("steer".into()).unwrap();
+        answer.send(json!({})).unwrap();
+        assert_eq!(server.read().await.unwrap()["id"], 101);
+        let added = server.read().await.unwrap();
+        // Untagged $0.25 arrives while primary and steer overlap; steer then consumes 10,000 tokens.
+        update(
+            &mut server,
+            json!({"sessionUpdate":"usage_update","cost":{"currency":"USD","amount":0.25}}),
+        )
+        .await;
+        server
+            .send(json!({"id":primary["id"],"result":{"stopReason":"end_turn","usage":{"inputTokens":500,"outputTokens":10}}}))
+            .await
+            .unwrap();
+        server
+            .send(json!({"id":added["id"],"result":{"stopReason":"end_turn","usage":{"inputTokens":10000,"outputTokens":0}}}))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    let result = result.unwrap();
+    assert!(result.request_usage[0].reported_turn_usd.is_none());
+    assert_eq!(read_json::<Session>(&path).unwrap().last_session_usd, None);
+    assert_eq!(result.usage.tokens_read, 10_500);
+}
+
+#[tokio::test]
+async fn acp_cumulative_model_switch_preserves_earlier_tokens_and_splits_delta() {
+    assert_model_switch_delta(false).await;
+}
+
+#[tokio::test]
+async fn acp_model_switch_at_zero_delta_applies_to_next_unlabeled_usage() {
+    assert_model_switch_delta(true).await;
+}
+
+async fn assert_model_switch_delta(report_switch_early: bool) {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let path = root.join("session.json");
+    let (a, b) = tokio::io::duplex(8192);
+    let (mut client, mut server) = (wire(a), wire(b));
+    let (questions, _rx) = mpsc::unbounded_channel();
+    let mut host = TestHost {
+        idle_timeout: None,
+        opened: false,
+        events: vec![],
+        snapshots: vec![],
+        usage_receipts: None,
+        questions,
+    };
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        cwd: &root,
+        environment: &env,
+        options: &opts,
+        read_only: true,
+        plan: false,
+        prompt: "switch",
+        images: &[],
+        resume: false,
+        session_file: Some(&path),
+        cancellation: CancellationToken::new(),
+        steer: None,
+    };
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let prompt = server.read().await.unwrap();
+        update(
+            &mut server,
+            json!({"sessionUpdate":"usage_update","usage":{"inputTokens":40000,"outputTokens":0,"model":"gemini-4-neon"}}),
+        )
+        .await;
+        let mut usage = json!({"inputTokens":41000,"outputTokens":0});
+        if report_switch_early {
+            update(&mut server, json!({"sessionUpdate":"usage_update","usage":{"inputTokens":40000,"outputTokens":0,"model":"gemini-4-argon"}})).await;
+        } else {
+            usage["model"] = json!("gemini-4-argon");
+        }
+        server
+            .send(json!({"id":prompt["id"],"result":{"stopReason":"end_turn","usage":usage}}))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    let result = result.unwrap();
+    assert_eq!(result.usage.tokens_read, 41_000);
+    assert_eq!(result.request_usage.len(), 2);
+    assert_eq!(
+        result.request_usage[0].model.as_deref(),
+        Some("gemini-4-neon")
+    );
+    assert_eq!(result.request_usage[0].input_tokens, 40_000);
+    assert_eq!(
+        result.request_usage[1].model.as_deref(),
+        Some("gemini-4-argon")
+    );
+    assert_eq!(result.request_usage[1].input_tokens, 1_000);
+}

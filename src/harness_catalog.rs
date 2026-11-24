@@ -556,9 +556,14 @@ pub async fn refresh_tui_model_catalog(
         results.push((harness, discover_harness_catalog(&base, harness).await));
     }
     let (catalog, mut warnings) = merge_catalog_results(cached, results);
-    if let Err(error) = save_tui_model_catalog(&base, &catalog) {
-        warnings.push(format!("TUI model catalog cache save failed: {error:#}"));
-    }
+    let catalog = match save_tui_model_catalog(&base, &catalog) {
+        Ok(()) => catalog,
+        Err(error) => {
+            warnings.push(format!("TUI model catalog cache save failed: {error:#}"));
+            // Keep the persisted catalog authoritative so preview, launch, resume, and queue agree.
+            load_tui_model_catalog(&base).0
+        }
+    };
     CatalogRefresh { catalog, warnings }
 }
 
@@ -2257,6 +2262,66 @@ mod tests {
             .to_string();
         assert!(error.contains("agy bad exited with status"), "{error}");
         assert!(error.contains("bad args bad"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn refresh_keeps_persisted_catalog_authoritative_when_save_fails() {
+        let (_temp, root) = temp_utf8_dir();
+        let shim_dir = root.join("bin").into_std_path_buf();
+        fs::create_dir_all(&shim_dir).unwrap();
+        write_catalog_shim(&shim_dir, "codex", true);
+        write_catalog_shim(&shim_dir, "agy", true);
+        let _env = PathEnvGuard::prepend(&shim_dir);
+
+        let persisted = HarnessCatalog {
+            harnesses: BTreeMap::from([(
+                HarnessKind::Codex,
+                HarnessCatalogEntry {
+                    models: vec![HarnessModel {
+                        value: "gpt-6.2-astra".to_owned(),
+                        display: Some("GPT-6.2 Astra".to_owned()),
+                        is_default: true,
+                        context_window_tokens: None,
+                        input_modalities: None,
+                        efforts: vec!["high".to_owned()],
+                        default_effort: Some("high".to_owned()),
+                        codex_fast: CodexFastCapability::Unknown,
+                    }],
+                    fallback_efforts: vec!["high".to_owned()],
+                    ..Default::default()
+                },
+            )]),
+        };
+        save_tui_model_catalog(&root, &persisted).unwrap();
+        let catalog_path = tui_model_catalog_path(&root);
+
+        let _fault = set_before_persist_fault_hook(move |path| {
+            anyhow::ensure!(
+                path != catalog_path.as_std_path(),
+                "injected catalog persist failure"
+            );
+            Ok(())
+        });
+
+        let refresh = refresh_tui_model_catalog(root.clone(), persisted.clone()).await;
+        assert!(
+            refresh
+                .warnings
+                .iter()
+                .any(|w| w.contains("TUI model catalog cache save failed")
+                    && w.contains("injected catalog persist failure")),
+            "{:?}",
+            refresh.warnings
+        );
+        assert_eq!(
+            refresh
+                .catalog
+                .models_for_harness(HarnessKind::Codex)
+                .iter()
+                .map(|m| m.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["gpt-6.2-astra"]
+        );
     }
 
     #[tokio::test]

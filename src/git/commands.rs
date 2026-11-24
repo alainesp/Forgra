@@ -157,9 +157,20 @@ where
         .map(|arg| arg.as_ref().to_os_string())
         .collect::<Vec<_>>();
     let mut command = git_command(cwd);
-    command.env("GIT_INDEX_FILE", index_path.as_std_path());
+    command.env("GIT_INDEX_FILE", git_env_path(index_path).as_ref());
     command.args(&args);
     ensure_output_success(run_git_command(command, &args)?)
+}
+
+fn git_env_path(path: &Utf8Path) -> std::borrow::Cow<'_, str> {
+    let raw = path.as_str();
+    #[cfg(windows)]
+    if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+        return std::borrow::Cow::Owned(format!(r"\\{stripped}"));
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        return std::borrow::Cow::Borrowed(stripped);
+    }
+    std::borrow::Cow::Borrowed(raw)
 }
 
 pub(super) fn git_output<const N: usize>(cwd: &Utf8Path, args: [&str; N]) -> Result<Output> {

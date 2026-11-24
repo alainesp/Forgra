@@ -220,6 +220,12 @@ pub(super) struct ProjectRefreshPending {
     pub(super) invalidated: bool,
 }
 
+pub(super) struct CachedWorkflowTargetSettings {
+    pub(super) root: Utf8PathBuf,
+    pub(super) config: crate::harness_config::ForgraConfig,
+    pub(super) catalog: crate::harness_catalog::HarnessCatalog,
+}
+
 pub(super) struct ProjectRefreshSnapshot {
     pub(super) explorer_rows: std::result::Result<Vec<ExplorerRow>, String>,
     pub(super) git_status: std::result::Result<GitStatusSnapshot, String>,
@@ -227,6 +233,11 @@ pub(super) struct ProjectRefreshSnapshot {
     pub(super) backlog_items: std::result::Result<Vec<BacklogItem>, String>,
     pub(super) skill_names: std::result::Result<Vec<String>, String>,
     pub(super) worktrees: std::result::Result<WorktreeSnapshot, String>,
+    pub(super) forgra_config: Option<(
+        crate::harness_config::ForgraConfig,
+        Option<crate::codex_trust::CodexTrustEvaluation>,
+    )>,
+    pub(super) workflow_target_settings: Option<CachedWorkflowTargetSettings>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

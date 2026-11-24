@@ -6,9 +6,21 @@ use std::borrow::Cow;
 const WORKFLOW_PREVIEW_SAMPLE_PROMPT: &str = "Preview workflow task";
 
 pub(super) struct WorkflowPreviewProfiles<'a> {
-    config: ForgraConfig,
+    config: Cow<'a, ForgraConfig>,
     pub(super) catalog: Cow<'a, HarnessCatalog>,
     options: TaskOptions,
+}
+
+pub(super) fn load_workflow_target_settings(
+    state_dir: &Utf8Path,
+    target_git_root: Option<&Utf8Path>,
+) -> Option<CachedWorkflowTargetSettings> {
+    let root = target_git_root.filter(|root| *root != state_dir)?;
+    Some(CachedWorkflowTargetSettings {
+        root: root.to_owned(),
+        config: load_forgra_config(root).0,
+        catalog: load_tui_model_catalog(root).0,
+    })
 }
 
 impl WorkflowPreviewProfiles<'_> {
@@ -226,15 +238,29 @@ impl TuiApp {
         &self,
         workflow_id: &str,
     ) -> WorkflowPreviewProfiles<'_> {
-        let root = self
+        let (config, catalog) = match self
             .workflow_target_git_root
             .as_deref()
-            .unwrap_or(&self.state_dir);
-        let (config, _) = load_forgra_config(root);
-        let catalog = if root == self.state_dir {
-            Cow::Borrowed(&self.model_catalog)
-        } else {
-            Cow::Owned(load_tui_model_catalog(root).0)
+            .filter(|root| *root != self.state_dir)
+        {
+            Some(root) => match self
+                .workflow_target_settings_cache
+                .as_ref()
+                .filter(|cached| cached.root == root)
+            {
+                Some(cached) => (
+                    Cow::Borrowed(&cached.config),
+                    Cow::Borrowed(&cached.catalog),
+                ),
+                None => (
+                    Cow::Owned(ForgraConfig::default()),
+                    Cow::Owned(HarnessCatalog::default()),
+                ),
+            },
+            None => (
+                Cow::Borrowed(&self.forgra_config),
+                Cow::Borrowed(&self.model_catalog),
+            ),
         };
         WorkflowPreviewProfiles {
             config,

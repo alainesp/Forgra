@@ -516,12 +516,13 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             (id, config)
         };
         let images = caps.pointer("/promptCapabilities/image") == Some(&Value::Bool(true));
+        let replayed_opening_balance = self.opening_balances.remove(&id);
         let mut session = Session {
-            last_session_usd: self
-                .opening_balances
-                .remove(&id)
-                .or_else(|| prior.as_ref().and_then(|s| s.last_session_usd))
-                .or_else(|| new_session.then_some(0.0)),
+            last_session_usd: if new_session {
+                replayed_opening_balance.or(Some(0.0))
+            } else {
+                prior.as_ref().and_then(|s| s.last_session_usd)
+            },
             session_id: id,
             cwd: turn.cwd.to_owned(),
             images: Some(images),
@@ -648,6 +649,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 bail!("ACP session does not offer {category} '{value}'");
             }
         }
+        // Load replay was drained above. A balance received during configuration is fresh.
         if let Some(total) = self.opening_balances.remove(&session.session_id) {
             session.last_session_usd = Some(total);
             config_changed = true;

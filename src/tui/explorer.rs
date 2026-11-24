@@ -374,6 +374,10 @@ impl TuiApp {
                 .ok()
                 .flatten()
                 .map(|repo| repo.root);
+            self.workflow_target_settings_cache = load_workflow_target_settings(
+                &self.state_dir,
+                self.workflow_target_git_root.as_deref(),
+            );
             self.agy_limits
                 .set_composer_repo(&self.state_dir, self.workflow_target_git_root.as_deref());
             self.status_message = Some(format!("target set to {}", row.path));

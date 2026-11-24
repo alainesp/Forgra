@@ -22,7 +22,7 @@ Refresh is patch replay, not `git rebase`:
 4. If needed, allow one configured conflict-resolution harness attempt, then require no unmerged files, the intended `HEAD`, and changes limited to the replayed paths.
 5. Rewrite root `final.patch` from the refreshed result. Historical execution `patch.patch` snapshots are not rewritten.
 
-Without prior mutating progress, dirty retained state is treated as accidental read-only dirt and discarded. Child subtasks without their own mutating progress start from target `HEAD` plus the parent aggregate patch; progressed children replay their cumulative child diff.
+Without prior mutating progress, dirty retained state is treated as accidental read-only dirt and discarded. A child subtask saves the parent aggregate it replays in `inherited.patch` under its task directory. An empty file records that it inherited no changes. The child uses this snapshot to restore its starting state after a read-only step and to identify its own edits for formatting, even if a sibling finishes in the meantime. Progressed children replay their cumulative child diff.
 
 Lifecycle artifacts use `worktree_refresh_` names in the owning execution so they do not overwrite implementation or final git replay records. If target `HEAD` moves during refresh or conflict resolution, Forgra retries against the new head up to three times, then blocks the next runnable step and retains the worktree. Resuming an actionable stale-head block starts a new replay attempt against the latest target.
 

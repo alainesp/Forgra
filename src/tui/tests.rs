@@ -8418,6 +8418,8 @@ fn async_project_refresh_discards_stale_results_and_gates_pending_worker() {
         backlog_items: Ok(Vec::new()),
         skill_names: Ok(vec!["stale".to_owned()]),
         worktrees: Ok(WorktreeSnapshot::default()),
+        forgra_config: None,
+        workflow_target_settings: None,
     };
 
     app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::Project {
@@ -8469,6 +8471,8 @@ fn synchronous_project_refresh_invalidates_pending_async_snapshot() {
         backlog_items: Ok(Vec::new()),
         skill_names: Ok(vec!["stale".to_owned()]),
         worktrees: Ok(WorktreeSnapshot::default()),
+        forgra_config: None,
+        workflow_target_settings: None,
     };
 
     app.refresh_project_state();
@@ -8538,6 +8542,8 @@ fn targeted_backlog_refresh_invalidates_pending_async_snapshot() {
             backlog_items: Ok(Vec::new()),
             skill_names: Ok(Vec::new()),
             worktrees: Ok(WorktreeSnapshot::default()),
+            forgra_config: None,
+            workflow_target_settings: None,
         })),
     }));
 
@@ -34667,6 +34673,7 @@ fn settings_table_renders_approval_labels_from_durable_profiles() {
 fn settings_table_marks_untrusted_codex_full_access_as_ignored() {
     let (_temp, root) = temp_root();
     init_git_repo(&root);
+    let mut app = test_app(root.clone());
     write_forgra_config(
         &root,
         r#"{
@@ -34686,7 +34693,7 @@ fn settings_table_marks_untrusted_codex_full_access_as_ignored() {
             }
         }"#,
     );
-    let mut app = test_app(root);
+    app.refresh_project_state();
     app.open_core_tab(MainView::Settings);
 
     let text = render_to_text(&mut app, 120, 44);
@@ -34750,6 +34757,28 @@ fn settings_reselecting_ignored_codex_full_access_trusts_profile() {
             .unwrap()
             .has_untrusted_dangerous_config()
     );
+}
+
+#[tokio::test]
+async fn stale_project_refresh_preserves_two_successive_profile_edits() {
+    let (_temp, root) = temp_root();
+    init_git_repo(&root);
+    let mut app = test_app(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    assert!(app.start_project_refresh_worker_if_needed(&tx, Instant::now()));
+    let stale = rx.recv().await.unwrap();
+    let role = HarnessRole::WorkflowAsk;
+    let mut first = app.effective_role_profile(role);
+    first.model = Some("first-edit".into());
+    app.set_role_profile(role, first);
+    app.handle_tui_message(stale);
+    let mut second = app.effective_role_profile(role);
+    second.effort = Some("high".into());
+    app.set_role_profile(role, second);
+    let (config, _) = crate::harness_config::load_forgra_config(&root);
+    let profile = &config.harness_profiles[&config.roles[&role]];
+    assert_eq!(profile.model.as_deref(), Some("first-edit"));
+    assert_eq!(profile.effort.as_deref(), Some("high"));
 }
 
 #[test]
@@ -45542,6 +45571,126 @@ fn workflow_composer_git_preview_matches_target_repo_launch_with_partial_overrid
         assert_eq!(launched.model.as_deref(), model.or(Some("gpt-6.2-astra")));
         assert_eq!(launched.effort.as_deref(), Some(expected_effort));
     }
+}
+
+#[test]
+fn workflow_composer_codex_switch_keeps_effort_inherited_and_caches_target_settings() {
+    let (_temp, root) = temp_git_root();
+    let nested = root.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    init_git_repo(&nested);
+    write_forgra_config(
+        &nested,
+        r#"{
+            "harness_profiles": {"git": {"harness": "claude", "model": "sonnet", "effort": "max"}},
+            "roles": {"git": "git"}
+        }"#,
+    );
+    let catalog = serde_json::from_value(json!({"harnesses": {"codex": {"models": [
+        {"value": "gpt-6.2-sol", "efforts": ["high", "medium"]},
+        {"value": "limited", "efforts": ["medium"]}
+    ]}}}))
+    .unwrap();
+    crate::harness_catalog::save_tui_model_catalog(&nested, &catalog).unwrap();
+
+    let mut app = test_app(root);
+    app.explorer.replace_rows(vec![ExplorerRow {
+        name: "nested".to_owned(),
+        path: nested.clone(),
+        depth: 0,
+        is_dir: true,
+        expanded: false,
+    }]);
+    app.set_target_from_selected_explorer();
+    let workflow_id = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+    let git_step = graph.step("git").unwrap();
+
+    // Remove .forgra inside the target repo after selection: preview redraws must use
+    // the cached target settings without reading disk during rendering.
+    fs::remove_dir_all(nested.join(".forgra")).unwrap();
+    let before_switch = app.effective_workflow_step_profile(&workflow_id, git_step);
+    assert_eq!(before_switch.harness, HarnessKind::Claude);
+    assert_eq!(before_switch.model.as_deref(), Some("sonnet"));
+
+    // Switch workflow Git step from Claude to Codex: model and effort stay inherited (None),
+    // and Claude's "sonnet" / "max" are discarded.
+    let codex_idx = settings_harness_entries()
+        .iter()
+        .position(|h| *h == HarnessKind::Codex)
+        .unwrap();
+    app.composer.popover = Some(ComposerPopover::WorkflowHarness {
+        step_id: "git".to_owned(),
+        selected: codex_idx,
+    });
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let saved = app.workflow_node_override(&workflow_id, "git").unwrap();
+    assert_eq!(saved.harness, Some(HarnessKind::Codex));
+    assert_eq!(saved.model, None);
+    assert_eq!(saved.effort, None);
+    let switched = app.effective_workflow_step_profile(&workflow_id, git_step);
+    assert_eq!(switched.harness, HarnessKind::Codex);
+    assert_eq!(switched.model.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(switched.effort.as_deref(), Some("high"));
+
+    // Now pick a model supporting only "medium": because effort remained inherited, it falls back to "medium".
+    app.composer.popover = Some(ComposerPopover::WorkflowModel {
+        step_id: "git".to_owned(),
+        value: "limited".to_owned(),
+        selected_entry: None,
+    });
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let limited = app.effective_workflow_step_profile(&workflow_id, git_step);
+    assert_eq!(limited.model.as_deref(), Some("limited"));
+    assert_eq!(limited.effort.as_deref(), Some("medium"));
+}
+
+#[test]
+fn settings_shared_codex_profile_keeps_git_defaults_when_editing_review_approval() {
+    let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        r#"{
+            "harness_profiles": {
+                "shared": { "harness": "codex" }
+            },
+            "roles": {
+                "git": "shared",
+                "review": "shared"
+            }
+        }"#,
+    );
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.open_core_tab(MainView::Settings);
+    let review_idx = settings_roles()
+        .iter()
+        .position(|info| info.role == HarnessRole::WorkflowReview)
+        .unwrap();
+    app.settings.selection = SettingsSelection::Role(review_idx);
+    app.settings.selected_column = SettingsColumn::Approval;
+    app.settings.popover = Some(SettingsPopover::Approval { selected: 2 });
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(forgra_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(
+        saved["harness_profiles"]["shared"]["approval_policy"],
+        "full_access"
+    );
+    assert!(saved["harness_profiles"]["shared"].get("model").is_none());
+    assert!(saved["harness_profiles"]["shared"].get("effort").is_none());
+
+    let git_effective = app.effective_role_profile(HarnessRole::Git);
+    assert_eq!(git_effective.model.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(git_effective.effort.as_deref(), Some("high"));
+    let review_effective = app.effective_role_profile(HarnessRole::WorkflowReview);
+    assert_eq!(review_effective.model.as_deref(), Some("gpt-6.2-astra"));
+    assert_eq!(review_effective.effort.as_deref(), Some("xhigh"));
 }
 
 #[test]

@@ -147,6 +147,7 @@ pub struct TuiApp {
     pub(super) selected_workflow: usize,
     pub(super) target_input: String,
     pub(super) workflow_target_git_root: Option<Utf8PathBuf>,
+    pub(super) workflow_target_settings_cache: Option<CachedWorkflowTargetSettings>,
     pub(super) doctor_report: Option<DoctorReport>,
     pub(super) doctor_pending: bool,
     pub(super) generated_commit_message_pending: bool,
@@ -317,6 +318,8 @@ impl TuiApp {
         let target_input = base_dir.to_string();
         let mut agy_limits = AntigravityLimits::default();
         agy_limits.set_composer_repo(&state_dir, git_dir.as_deref());
+        let workflow_target_settings_cache =
+            load_workflow_target_settings(&state_dir, git_dir.as_deref());
 
         let mut app = Self {
             workflows,
@@ -329,6 +332,7 @@ impl TuiApp {
             base_dir,
             state_dir,
             workflow_target_git_root: git_dir.clone(),
+            workflow_target_settings_cache,
             git_dir,
             git_warning,
             config_warning,

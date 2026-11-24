@@ -1310,6 +1310,7 @@ impl TuiApp {
             onboarding.detection_result.environment_setup.as_ref(),
         )
         .map_err(|error| format!("Forgra config save failed: {error:#}"))?;
+        self.invalidate_pending_project_refresh();
         let config = load_validated_forgra_config(&self.state_dir)
             .map_err(|error| format!("Forgra config reload failed: {error:#}"))?;
         if primary_harness == HarnessKind::Codex && approval_policy == ApprovalPolicy::FullAccess {

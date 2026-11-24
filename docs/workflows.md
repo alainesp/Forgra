@@ -42,7 +42,7 @@ New `plan_implement_review` graphs save `format_edited_rust_files` on Implement.
 
 When the Git diff includes added or edited regular Rust files, the runner creates a private source copy beside the task worktree. This preserves ancestor rustfmt configuration. The copy includes Git-ignored Rust modules and preserves links to sources inside the worktree. From the mirrored task directory, Cargo uses the project environment and emits formatted source to stdout. Forgra applies the result only to edited files in Cargo’s selected scope, then records the patch and line statistics.
 
-The Implement transcript records how many files changed or why formatting was skipped. A formatter error, timeout, or source outside the isolated copy leaves the original edits available to Checks. Cancellation stops the task. Scheduled Checks still run the saved commands and can report existing formatting issues in untouched files.
+The Implement transcript records how many files changed or why formatting was skipped. Before invoking rustfmt, Forgra checks every selected Cargo target, including declared local dependencies for `--all`. If a target is outside the copy or a formatter configuration link cannot be mirrored safely, formatting is skipped. A formatter error or timeout also leaves the original edits available to Checks. Cancellation stops the task. Scheduled Checks still run the saved commands and can report existing formatting issues in untouched files.
 
 Newly prepared Ask tasks use the built-in `workflow.ask.ask` template unless a project override in `.forgra/prompts.json` takes precedence. The template places the user's text verbatim under `## User Prompt`, followed by `## Constraints` (read only, no repository edits) and `## Output Contract` (a non-empty Markdown answer). Resumed and retried tasks use the template frozen at preparation.
 
@@ -164,7 +164,7 @@ Lifecycle revision, review/check rework, retry feedback, clarification answers, 
 
 ## Approvals, resume, and retry
 
-Manual checkpoints are attached to completed steps, after the artifact is durable. Plan, review, checks/failure, conflict-resolution, and generic checkpoints use distinct presentations but the same durable question mechanism.
+Manual checkpoints are attached to completed steps, after the artifact is durable. Plan, review, checks/failure, conflict-resolution, and generic checkpoints use distinct presentations but the same durable question mechanism. Automatic check rework allows one automatic rework per review-rework cycle (capped at three per task), and failed-checks checkpoints warn when configured delivery queue checks include the same failing command.
 
 - Accept records approval and resumes downstream work.
 - Reject or rework appends feedback beside the owning execution, freezes it, resets latest metadata pointers for the owning step range, and resumes in a later execution.

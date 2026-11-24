@@ -17,7 +17,8 @@ use crate::artifacts::{
 use crate::bounded_process::{
     BoundedProcessTimeout, ProcessOptions, ProcessTermination, run_async_command,
 };
-use crate::harness_config::load_validated_forgra_config;
+use crate::git::GitRepo;
+use crate::harness_config::{load_forgra_config, load_validated_forgra_config};
 use crate::launch_manifest::{resume_tui_launch_manifest, write_tui_launch_manifest};
 use crate::log_redaction::{redact_command_args, redact_secrets};
 use crate::project_environment::ProjectCommandEnvironment;
@@ -313,7 +314,11 @@ pub(crate) fn prepare_task_check_rework(
             let Some(prepared) = check_rework_candidate(graph, check_step)? else {
                 return Ok(TaskCheckReworkOutcome::NotApplicable);
             };
-            if !automatic_check_rework_budget_available(store, &prepared.check_step)? {
+            if !automatic_check_rework_budget_available(
+                store,
+                &prepared.check_step,
+                &prepared.implement_step,
+            )? {
                 return Ok(TaskCheckReworkOutcome::AutomaticBudgetExhausted(prepared));
             }
             apply_check_rework(store, metadata, graph, &prepared, true, None, None)?;
@@ -604,14 +609,101 @@ fn legacy_checks_rework_feedback(checks: &Value) -> Result<String> {
     ))
 }
 
+const MAX_AUTOMATIC_CHECK_REWORKS_PER_TASK: usize = 3;
+
 fn automatic_check_rework_budget_available(
     store: &ArtifactStore,
     check_step: &str,
+    implement_step: &str,
 ) -> Result<bool> {
-    Ok(store
-        .check_reworks_for_step(check_step)?
+    let auto_check_reworks = store.automatic_check_reworks_with_sequence()?;
+    if auto_check_reworks.len() >= MAX_AUTOMATIC_CHECK_REWORKS_PER_TASK {
+        return Ok(false);
+    }
+    let mut step_reworks = auto_check_reworks
         .into_iter()
-        .all(|rework| !rework.automatic))
+        .filter(|(_, rework)| rework.check_step == check_step);
+    let latest_review = store
+        .review_reworks_with_sequence_for_step(implement_step)?
+        .into_iter()
+        .max_by(|(left_seq, left), (right_seq, right)| {
+            left_seq
+                .cmp(right_seq)
+                .then_with(|| left.requested_at.cmp(&right.requested_at))
+                .then_with(|| left.index.cmp(&right.index))
+        });
+    let Some((latest_review_seq, latest_review)) = latest_review else {
+        return Ok(step_reworks.next().is_none());
+    };
+    let automatic_in_current_cycle = step_reworks.any(|(check_seq, rework)| {
+        let after_by_sequence = matches!(
+            (check_seq, latest_review_seq),
+            (Some(c_seq), Some(r_seq)) if c_seq > r_seq
+        );
+        after_by_sequence || rework.requested_at > latest_review.requested_at
+    });
+    Ok(!automatic_in_current_cycle)
+}
+
+pub(crate) fn failed_checks_delivery_queue_warning(
+    store: &ArtifactStore,
+    metadata: &TaskMetadata,
+    graph: &WorkflowGraph,
+    check_step: &str,
+) -> Option<String> {
+    let delivers_via_git = graph.steps().iter().any(|step| {
+        matches!(
+            step.kind,
+            StepKind::Tool {
+                tool: ToolSpec::Git { .. }
+            }
+        )
+    });
+    if !delivers_via_git {
+        return None;
+    }
+    let config_root = GitRepo::discover(&metadata.target)
+        .ok()
+        .flatten()
+        .map(|repo| repo.root)
+        .or_else(|| store.storage_base().ok())?;
+    let (config, _) = load_forgra_config(&config_root);
+    if config.queue.checks.is_empty() {
+        return None;
+    }
+    let artifact = store.read_artifact(check_step).ok()?;
+    let checks: RunChecksResult = serde_json::from_value(artifact).ok()?;
+    let ToolSpec::RunChecks { commands } = graph.step(check_step)?.tool_spec()? else {
+        return None;
+    };
+    let configured = metadata
+        .runtime_options
+        .as_ref()
+        .and_then(|options| options.run_check_commands_for_step(check_step))
+        .unwrap_or(commands);
+    let mut overlapping = Vec::new();
+    for (command, original) in checks.commands.iter().zip(configured) {
+        if !command.success
+            && config.queue.checks.contains(original)
+            && command.command == redact_command_args(original)
+        {
+            let rendered = shell_words::join(&command.command);
+            if !overlapping.contains(&rendered) {
+                overlapping.push(rendered);
+            }
+        }
+    }
+    if overlapping.is_empty() {
+        return None;
+    }
+    let listed = overlapping
+        .into_iter()
+        .map(|cmd| format!("`{cmd}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "Delivery will rerun {listed}. If a check fails again, the queue may block delivery or request implementation rework."
+    ))
 }
 
 fn queue_rework_check_step(graph: &WorkflowGraph) -> Result<&Step> {

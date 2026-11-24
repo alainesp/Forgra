@@ -16,13 +16,22 @@ pub(super) fn session_usd(update: &Value) -> Option<f64> {
         .filter(|total| total.is_finite() && *total >= 0.0)
 }
 
+struct PromptUsage {
+    segments: Vec<RequestUsageRecord>,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_input_tokens: u64,
+    cache_write_input_tokens: Option<u64>,
+}
+
 /// ACP prompt replies are aggregates. Steering and idle recovery can overlap, but all
 /// their replies and the cumulative session charge belong to one Forgra turn.
 pub(super) struct TurnUsage {
     turn_id: String,
-    prompts: BTreeMap<u64, RequestUsageRecord>,
+    prompts: BTreeMap<u64, PromptUsage>,
     opening_usd: Option<f64>,
-    // The most recent balance and the last prompt it can cover.
+    last_observed_usd: Option<f64>,
+    // The most recent balance with verified prompt coverage and the last prompt it can cover.
     balance: Option<(u64, f64)>,
 }
 
@@ -32,6 +41,7 @@ impl TurnUsage {
             turn_id: uuid::Uuid::new_v4().to_string(),
             prompts: BTreeMap::new(),
             opening_usd: session.last_session_usd,
+            last_observed_usd: None,
             balance: None,
         }
     }
@@ -56,26 +66,33 @@ impl TurnUsage {
         }
         self.prompts.insert(
             id,
-            RequestUsageRecord {
-                thread_id: Some(session.session_id.clone()),
-                turn_id: Some(self.turn_id.clone()),
-                provider: Some("antigravity".into()),
-                model: confirmed.or(requested).map(str::to_owned),
-                model_id: choice
-                    .filter(|(id, label)| id != label)
-                    .map(|(id, _)| id.to_owned()),
-                incomplete_reasons: reasons,
-                ..Default::default()
+            PromptUsage {
+                segments: vec![RequestUsageRecord {
+                    thread_id: Some(session.session_id.clone()),
+                    turn_id: Some(self.turn_id.clone()),
+                    provider: Some("antigravity".into()),
+                    model: confirmed.or(requested).map(str::to_owned),
+                    model_id: choice
+                        .filter(|(id, label)| id != label)
+                        .map(|(id, _)| id.to_owned()),
+                    incomplete_reasons: reasons,
+                    ..Default::default()
+                }],
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_input_tokens: 0,
+                cache_write_input_tokens: None,
             },
         );
     }
 
     fn discard_declined(&mut self, id: u64) {
-        if self
-            .prompts
-            .get(&id)
-            .is_some_and(|record| record.usage().is_empty())
-        {
+        if self.prompts.get(&id).is_some_and(|prompt| {
+            prompt
+                .segments
+                .iter()
+                .all(|record| record.usage().is_empty())
+        }) {
             self.prompts.remove(&id);
         }
     }
@@ -84,56 +101,132 @@ impl TurnUsage {
         if !usage.is_object() {
             return;
         }
-        let Some(record) = self.prompts.get_mut(&id) else {
+        let Some(prompt) = self.prompts.get_mut(&id) else {
             return;
         };
+        let active = prompt
+            .segments
+            .last_mut()
+            .expect("prompt always starts with an initial usage segment");
         // When the session confirms a model after the prompt starts, bind it to the
-        // first attributable usage. Later terminal replays retain that attribution.
-        let unconfirmed = record.incomplete_reasons.iter().any(|reason| {
+        // first attributable usage. Later reports naming another model split the
+        // incremental delta into a new segment instead of overwriting earlier tokens.
+        let unconfirmed = active.incomplete_reasons.iter().any(|reason| {
             matches!(
                 reason.as_str(),
                 "requested_model_assumed" | "observed_model_missing"
             )
         });
-        let selected = if let Some(model) = usage["model"].as_str() {
-            let already_confirmed = !unconfirmed
-                && [record.model.as_deref(), record.model_id.as_deref()].contains(&Some(model));
-            (!already_confirmed)
-                .then(|| (model, session.option_label("model", model).unwrap_or(model)))
+        let reported_model = usage["model"]
+            .as_str()
+            .map(|model| (model, session.option_label("model", model).unwrap_or(model)));
+        let matches_active = |model_id: &str, label: &str| {
+            [active.model.as_deref(), active.model_id.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|existing| existing == model_id || existing == label)
+        };
+        let switching_confirmed_model = !unconfirmed
+            && !active.usage().is_empty()
+            && reported_model.is_some_and(|(model_id, label)| !matches_active(model_id, label));
+
+        // Prompt counters are cumulative. A replayed or sparse terminal snapshot
+        // can fill missing categories without erasing counts already received.
+        let new_input = usage["inputTokens"].as_u64();
+        let new_output = usage["outputTokens"].as_u64();
+        let new_cached = usage["cachedReadTokens"].as_u64();
+        let new_writes = usage["cachedWriteTokens"].as_u64();
+
+        let delta_input = new_input
+            .map(|value| value.saturating_sub(prompt.input_tokens))
+            .unwrap_or(0);
+        let delta_output = new_output
+            .map(|value| value.saturating_sub(prompt.output_tokens))
+            .unwrap_or(0);
+        let delta_cached = new_cached
+            .map(|value| value.saturating_sub(prompt.cached_input_tokens))
+            .unwrap_or(0);
+        let delta_writes = new_writes
+            .map(|value| value.saturating_sub(prompt.cache_write_input_tokens.unwrap_or(0)))
+            .unwrap_or(0);
+
+        if let Some(value) = new_input {
+            prompt.input_tokens = prompt.input_tokens.max(value);
+        }
+        if let Some(value) = new_output {
+            prompt.output_tokens = prompt.output_tokens.max(value);
+        }
+        if let Some(value) = new_cached {
+            prompt.cached_input_tokens = prompt.cached_input_tokens.max(value);
+        }
+        if let Some(value) = new_writes {
+            prompt.cache_write_input_tokens =
+                Some(prompt.cache_write_input_tokens.unwrap_or(0).max(value));
+        }
+
+        if switching_confirmed_model {
+            let (model_id, label) = reported_model.expect("checked above");
+            let mut reasons = vec!["request_boundaries_unknown".into()];
+            if new_input.is_none() {
+                reasons.push("input_tokens_missing".into());
+            }
+            if new_output.is_none() {
+                reasons.push("output_tokens_missing".into());
+            }
+            let thread_id = active.thread_id.clone();
+            let turn_id = active.turn_id.clone();
+            let provider = active.provider.clone();
+            prompt.segments.push(RequestUsageRecord {
+                thread_id,
+                turn_id,
+                provider,
+                model: Some(label.to_owned()),
+                model_id: (model_id != label).then(|| model_id.to_owned()),
+                input_tokens: delta_input,
+                output_tokens: delta_output,
+                cached_input_tokens: delta_cached,
+                cache_write_input_tokens: new_writes.map(|_| delta_writes),
+                incomplete_reasons: reasons,
+                ..Default::default()
+            });
+            return;
+        }
+
+        let selected = if let Some((model_id, label)) = reported_model {
+            let already_confirmed = !unconfirmed && matches_active(model_id, label);
+            (!already_confirmed).then_some((model_id, label))
         } else if sole_prompt && unconfirmed {
             session.current_choice("model")
         } else {
             None
         };
-        // Prompt counters are cumulative. A replayed or sparse terminal snapshot
-        // can fill missing categories without erasing counts already received.
-        if let Some(input) = usage["inputTokens"].as_u64() {
-            record.input_tokens = record.input_tokens.max(input);
-            record
+        if new_input.is_some() {
+            active.input_tokens = active.input_tokens.saturating_add(delta_input);
+            active
                 .incomplete_reasons
                 .retain(|s| s != "input_tokens_missing");
         }
-        if let Some(output) = usage["outputTokens"].as_u64() {
-            record.output_tokens = record.output_tokens.max(output);
-            record
+        if new_output.is_some() {
+            active.output_tokens = active.output_tokens.saturating_add(delta_output);
+            active
                 .incomplete_reasons
                 .retain(|s| s != "output_tokens_missing");
         }
-        if let Some(cached) = usage["cachedReadTokens"].as_u64() {
-            record.cached_input_tokens = record.cached_input_tokens.max(cached);
+        if new_cached.is_some() {
+            active.cached_input_tokens = active.cached_input_tokens.saturating_add(delta_cached);
         }
-        if let Some(writes) = usage["cachedWriteTokens"].as_u64() {
-            record.cache_write_input_tokens = Some(
-                record
+        if new_writes.is_some() {
+            active.cache_write_input_tokens = Some(
+                active
                     .cache_write_input_tokens
                     .unwrap_or_default()
-                    .max(writes),
+                    .saturating_add(delta_writes),
             );
         }
-        if let Some((id, label)) = selected {
-            record.model = Some(label.to_owned());
-            record.model_id = (id != label).then(|| id.to_owned());
-            record
+        if let Some((model_id, label)) = selected {
+            active.model = Some(label.to_owned());
+            active.model_id = (model_id != label).then(|| model_id.to_owned());
+            active
                 .incomplete_reasons
                 .retain(|s| s != "requested_model_assumed" && s != "observed_model_missing");
         }
@@ -175,20 +268,23 @@ impl TurnUsage {
             self.observe_tokens(id, &update["usage"], session, sole_prompt);
         }
         if let Some(total) = session_usd(update) {
-            if self.balance.is_some_and(|(_, last)| total < last)
+            if self.last_observed_usd.is_some_and(|last| total < last)
                 || self.opening_usd.is_some_and(|baseline| total < baseline)
             {
                 // A reset breaks attribution for this turn. The new balance can seed the next.
                 self.opening_usd = None;
             }
             // A replay retains the coverage of the original report, even if
-            // another prompt has started since then.
-            if self.balance.is_none_or(|(_, last)| last != total) {
+            // another prompt has started since then. An untagged balance only
+            // covers the turn when a single prompt exists and is outstanding.
+            if self.last_observed_usd != Some(total) {
                 let through = match update["promptId"].as_u64() {
                     Some(id) => self.prompts.contains_key(&id).then_some(id),
-                    None => self.prompts.last_key_value().map(|(&id, _)| id),
+                    None if sole_prompt => self.prompts.last_key_value().map(|(&id, _)| id),
+                    None => None,
                 };
                 self.balance = through.map(|id| (id, total));
+                self.last_observed_usd = Some(total);
             }
         }
     }
@@ -200,7 +296,11 @@ impl TurnUsage {
         session: &mut Session,
         host: &mut impl Host,
     ) -> Result<()> {
-        let mut records: Vec<_> = self.prompts.values().cloned().collect();
+        let mut records: Vec<_> = self
+            .prompts
+            .values()
+            .flat_map(|prompt| prompt.segments.iter().cloned())
+            .collect();
         let balance = self.balance.and_then(|(through, total)| {
             let (&last, _) = self.prompts.last_key_value()?;
             (through >= last).then_some(total)

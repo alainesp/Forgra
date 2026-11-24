@@ -863,6 +863,8 @@ fn async_project_refresh_discards_stale_results_and_gates_pending_worker() {
         backlog_items: Ok(Vec::new()),
         skill_names: Ok(vec!["stale".to_owned()]),
         worktrees: Ok(WorktreeSnapshot::default()),
+        forgra_config: None,
+        workflow_target_settings: None,
     };
 
     app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::Project {
@@ -914,6 +916,8 @@ fn synchronous_project_refresh_invalidates_pending_async_snapshot() {
         backlog_items: Ok(Vec::new()),
         skill_names: Ok(vec!["stale".to_owned()]),
         worktrees: Ok(WorktreeSnapshot::default()),
+        forgra_config: None,
+        workflow_target_settings: None,
     };
 
     app.refresh_project_state();
@@ -983,6 +987,8 @@ fn targeted_backlog_refresh_invalidates_pending_async_snapshot() {
             backlog_items: Ok(Vec::new()),
             skill_names: Ok(Vec::new()),
             worktrees: Ok(WorktreeSnapshot::default()),
+            forgra_config: None,
+            workflow_target_settings: None,
         })),
     }));
 

@@ -31,11 +31,7 @@ impl TuiApp {
     }
 
     pub(super) fn settings_edit_profile(&self, role: HarnessRole) -> HarnessProfile {
-        let profile = profile_for_role_or_default(&self.forgra_config, role);
-        if role == HarnessRole::Git && profile.harness.real_kind() == HarnessKind::Codex {
-            return profile;
-        }
-        effective_profile_from_base(&self.model_catalog, Some(role), profile)
+        profile_for_role_or_default(&self.forgra_config, role)
     }
 
     pub(in crate::tui) fn set_role_profile(&mut self, role: HarnessRole, profile: HarnessProfile) {
@@ -46,13 +42,15 @@ impl TuiApp {
             *current = profile;
         }) {
             Ok(_profile) => {
+                self.invalidate_pending_project_refresh();
                 let (config, _warning) = load_forgra_config(&self.state_dir);
-                self.forgra_config = config.clone();
                 let profile_name = profile_name_for_role_or_default(&config, role);
-                match sync_codex_profile_trust(&self.state_dir, &config, &profile_name) {
+                let trust_result =
+                    sync_codex_profile_trust(&self.state_dir, &config, &profile_name);
+                self.codex_trust_evaluation = evaluate_codex_trust(&self.state_dir, &config).ok();
+                self.forgra_config = config;
+                match trust_result {
                     Ok(()) => {
-                        self.codex_trust_evaluation =
-                            evaluate_codex_trust(&self.state_dir, &config).ok();
                         let cleanup_warning = if self.owns_workspace() {
                             let queue_store = QueueStore::new(self.state_dir.clone());
                             self.scrub_obsolete_queue_codex_trust_warnings(&queue_store)

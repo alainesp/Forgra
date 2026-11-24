@@ -72,8 +72,8 @@ use crate::registry::WorkflowRegistry;
 use crate::skills::{PinnedSkillSource, SkillRegistry, validate_skill_name};
 use crate::task_checks::{
     CheckCommandProgress, CheckRunOptions, DEFAULT_CHECK_TIMEOUT, TaskCheckReworkOutcome,
-    TaskCheckReworkRequest, classify_failed_check, prepare_task_check_rework,
-    recover_pending_delivery_rework, run_check_commands,
+    TaskCheckReworkRequest, classify_failed_check, failed_checks_delivery_queue_warning,
+    prepare_task_check_rework, recover_pending_delivery_rework, run_check_commands,
 };
 use crate::task_dependencies::{
     DEPENDENCY_POLL_INTERVAL, evaluate_task_dependencies, validate_task_dependencies,
@@ -2123,6 +2123,7 @@ impl TaskRunner {
                 title: child.title.clone(),
                 previous_sibling_id: (!parallel).then_some(previous_sibling_id).flatten(),
             });
+            crate::artifacts::write_atomic_text(child_store.inherited_patch_path(), "")?;
             child_metadata.touch();
             child_store.write_runtime_metadata_preserving_user_fields(&mut child_metadata)?;
             child_refs.push(TaskSubtaskRef {
@@ -2719,8 +2720,14 @@ impl TaskRunner {
                         .retry_state
                         .delivery_rework_execution
                         .is_none()
-                    && let Err(error) =
-                        restore_durable_task_patch(&store, &run_worktree, &process_cwd, &options)
+                    && let Err(error) = restore_durable_task_patch(
+                        &store,
+                        &metadata,
+                        &graph,
+                        &run_worktree,
+                        &process_cwd,
+                        &options,
+                    )
                 {
                     let message = format!(
                         "strict read-only durable patch restoration failed before step '{}': {error:#}",
@@ -3441,9 +3448,14 @@ impl TaskRunner {
                 && step.format_edited_rust_files
                 && let Some((checks, commands)) = scheduled_checks(graph, metadata)
             {
+                let inherited_patch = metadata
+                    .parent_subtask
+                    .as_ref()
+                    .map(|_| store.inherited_patch_path());
                 rust_format::format_edited_files(
                     run_worktree,
                     process_cwd,
+                    inherited_patch.as_deref(),
                     commands,
                     step_timeout_or_default(checks),
                     &options.project_environment,
@@ -3990,12 +4002,18 @@ impl TaskRunner {
         let usage_persisted = track_acp_usage_persistence(&mut request);
         let response = self.adapters.execute(request);
         tokio::pin!(response);
+        let mut live_answer_sender = Some(live_answer_sender);
+        let mut pending_live_question: Option<PendingLiveHarnessQuestion> = None;
+        let mut cancelled_during_live_question = false;
         let mut events_open = true;
         let mut event_batcher = HarnessStreamBatcher::default();
 
         loop {
             if !events_open {
-                let result = response.await;
+                let result = normalize_live_question_cancellation(
+                    response.await,
+                    cancelled_during_live_question,
+                );
                 flush_harness_event_formatter(
                     store,
                     control,
@@ -4033,6 +4051,7 @@ impl TaskRunner {
 
             tokio::select! {
                 result = &mut response => {
+                    let result = normalize_live_question_cancellation(result, cancelled_during_live_question);
                     while let Ok(event) = event_receiver.try_recv() {
                         record_harness_invocation_event(
                             store,
@@ -4083,6 +4102,42 @@ impl TaskRunner {
                         worktree.as_deref(),
                         result,
                     );
+                }
+                _ = control.cancellation_token.cancelled(), if pending_live_question.is_some() => {
+                    if let Some(pending) = pending_live_question.take()
+                        && !pending.question.kind.is_acp()
+                    {
+                        live_answer_sender.take();
+                    }
+                    cancelled_during_live_question = true;
+                }
+                live_answer = receive_live_harness_answer(control), if pending_live_question.is_some() => {
+                    let answer = live_answer?;
+                    let matches = pending_live_question.as_ref().is_some_and(|pending| {
+                        !pending.question.kind.is_acp()
+                            || crate::acp::question_request_token(&pending.question.question)
+                                .is_some_and(|id| answer.answer["acpRequest"] == id)
+                    });
+                    if !matches {
+                        continue;
+                    }
+                    let pending = pending_live_question.take().expect("pending live question");
+                    let sender = live_answer_sender
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("live harness answer receiver closed"))?;
+                    complete_live_harness_question(
+                        store,
+                        metadata,
+                        &pending.step,
+                        control,
+                        pending.resolver_invocation.as_deref(),
+                        &step.id,
+                        attempt,
+                        &pending.question,
+                        answer,
+                        stream_capture,
+                        sender,
+                    )?;
                 }
                 _ = async {
                     if let Some(deadline) = event_batcher.flush_deadline() {
@@ -4149,7 +4204,20 @@ impl TaskRunner {
                             )?;
                             continue;
                         }
-                        answer_live_harness_question(store, metadata, step, control, None, &step.id, attempt, user_question, stream_capture, &mut stream_formatter, &mut event_batcher, &live_answer_sender).await?;
+                        let pending = start_live_harness_question(
+                            store,
+                            metadata,
+                            step,
+                            control,
+                            None,
+                            &step.id,
+                            attempt,
+                            user_question,
+                            stream_capture,
+                            &mut stream_formatter,
+                            &mut event_batcher,
+                        )?;
+                        pending_live_question = Some(pending);
                         continue;
                     }
                     record_and_forward_harness_event(
@@ -5002,12 +5070,18 @@ impl TaskRunner {
         let usage_persisted = track_acp_usage_persistence(&mut request);
         let response = self.adapters.execute(request);
         tokio::pin!(response);
+        let mut live_sender = Some(live_sender);
+        let mut pending_live_question: Option<PendingLiveHarnessQuestion> = None;
+        let mut cancelled_during_live_question = false;
         let mut events_open = true;
         let mut event_batcher = HarnessStreamBatcher::default();
 
         loop {
             if !events_open {
-                let result = response.await;
+                let result = normalize_live_question_cancellation(
+                    response.await,
+                    cancelled_during_live_question,
+                );
                 flush_harness_event_formatter(
                     store,
                     control,
@@ -5045,6 +5119,7 @@ impl TaskRunner {
 
             tokio::select! {
                 result = &mut response => {
+                    let result = normalize_live_question_cancellation(result, cancelled_during_live_question);
                     while let Ok(event) = event_receiver.try_recv() {
                         record_harness_invocation_event(
                             store,
@@ -5096,6 +5171,42 @@ impl TaskRunner {
                         result,
                     );
                 }
+                _ = control.cancellation_token.cancelled(), if pending_live_question.is_some() => {
+                    if let Some(pending) = pending_live_question.take()
+                        && !pending.question.kind.is_acp()
+                    {
+                        live_sender.take();
+                    }
+                    cancelled_during_live_question = true;
+                }
+                live_answer = receive_live_harness_answer(control), if pending_live_question.is_some() => {
+                    let answer = live_answer?;
+                    let matches = pending_live_question.as_ref().is_some_and(|pending| {
+                        !pending.question.kind.is_acp()
+                            || crate::acp::question_request_token(&pending.question.question)
+                                .is_some_and(|id| answer.answer["acpRequest"] == id)
+                    });
+                    if !matches {
+                        continue;
+                    }
+                    let pending = pending_live_question.take().expect("pending live question");
+                    let sender = live_sender
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("live harness answer receiver closed"))?;
+                    complete_live_harness_question(
+                        store,
+                        metadata,
+                        &pending.step,
+                        control,
+                        pending.resolver_invocation.as_deref(),
+                        transcript_step_id,
+                        transcript_attempt,
+                        &pending.question,
+                        answer,
+                        stream_capture,
+                        sender,
+                    )?;
+                }
                 _ = async {
                     if let Some(deadline) = event_batcher.flush_deadline() {
                         tokio::time::sleep_until(deadline).await;
@@ -5134,7 +5245,20 @@ impl TaskRunner {
                     };
                     if let HarnessStreamEvent::UserQuestion { user_question, .. } = &event && request_harness.real_kind() == HarnessKind::Antigravity {
                         let step = metadata.graph.as_ref().and_then(|graph| graph.step(parent_step_id)).context("Missing parent step for ACP question")?.clone();
-                        answer_live_harness_question(store, metadata, &step, control, (invocation_step_id != step.id).then_some(invocation_step_id.as_str()), transcript_step_id, transcript_attempt, user_question, stream_capture, &mut stream_formatter, &mut event_batcher, &live_sender).await?;
+                        let pending = start_live_harness_question(
+                            store,
+                            metadata,
+                            &step,
+                            control,
+                            (invocation_step_id != step.id).then_some(invocation_step_id.as_str()),
+                            transcript_step_id,
+                            transcript_attempt,
+                            user_question,
+                            stream_capture,
+                            &mut stream_formatter,
+                            &mut event_batcher,
+                        )?;
+                        pending_live_question = Some(pending);
                         continue;
                     }
                     record_harness_invocation_event(
@@ -5963,8 +6087,14 @@ fn queue_user_question(
     Ok(StepDisposition::WaitingForUser)
 }
 
+struct PendingLiveHarnessQuestion {
+    step: Step,
+    resolver_invocation: Option<String>,
+    question: HarnessUserQuestion,
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn answer_live_harness_question(
+fn start_live_harness_question(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
     step: &Step,
@@ -5976,8 +6106,10 @@ async fn answer_live_harness_question(
     capture: &mut TranscriptStreamCapture,
     formatter: &mut CodexJsonlDisplayFormatter,
     batcher: &mut HarnessStreamBatcher,
-    sender: &std::sync::mpsc::Sender<HarnessLiveAnswer>,
-) -> Result<()> {
+) -> Result<PendingLiveHarnessQuestion> {
+    if control.live_answer_receiver.is_none() {
+        bail!("harness requested live user input, but this task has no live answer channel");
+    }
     begin_live_harness_question(
         store,
         metadata,
@@ -6000,15 +6132,27 @@ async fn answer_live_harness_question(
         formatter,
         batcher,
     )?;
-    let answer = loop {
-        let answer = wait_for_live_harness_answer(control).await?;
-        if !question.kind.is_acp()
-            || crate::acp::question_request_token(&question.question)
-                .is_some_and(|id| answer.answer["acpRequest"] == id)
-        {
-            break answer;
-        }
-    };
+    Ok(PendingLiveHarnessQuestion {
+        step: step.clone(),
+        resolver_invocation: resolver_invocation.map(str::to_owned),
+        question: question.clone(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_live_harness_question(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    step: &Step,
+    control: &TaskControl,
+    resolver_invocation: Option<&str>,
+    transcript_step: &str,
+    attempt: u32,
+    question: &HarnessUserQuestion,
+    answer: HarnessLiveAnswer,
+    capture: &mut TranscriptStreamCapture,
+    sender: &std::sync::mpsc::Sender<HarnessLiveAnswer>,
+) -> Result<()> {
     append_live_harness_answer_transcript(
         store,
         control,
@@ -6262,17 +6406,15 @@ fn harness_answer_transcript_event(quote: String) -> TranscriptEvent {
     )
 }
 
-async fn wait_for_live_harness_answer(control: &TaskControl) -> Result<HarnessLiveAnswer> {
+async fn receive_live_harness_answer(control: &TaskControl) -> Result<HarnessLiveAnswer> {
     let Some(receiver) = &control.live_answer_receiver else {
         bail!("harness requested live user input, but this task has no live answer channel");
     };
     let mut receiver = receiver.lock().await;
-    tokio::select! {
-        _ = control.cancellation_token.cancelled() => bail!("aborted by user"),
-        answer = receiver.recv() => {
-            answer.ok_or_else(|| anyhow!("live harness answer channel closed"))
-        }
-    }
+    receiver
+        .recv()
+        .await
+        .ok_or_else(|| anyhow!("live harness answer channel closed"))
 }
 
 fn answer_kind_for_harness_question(kind: HarnessQuestionKind) -> StepUserAnswerKind {
@@ -6431,12 +6573,19 @@ fn handle_failed_checks_step(
                 return Ok(StepDisposition::ReworkFrom(rework.implement_step));
             }
             TaskCheckReworkOutcome::AutomaticBudgetExhausted(_) => {
+                let prompt = failed_checks_checkpoint_prompt(
+                    store,
+                    metadata,
+                    graph,
+                    &step.id,
+                    "Workflow checks failed. Continue to accept the failed checks artifact, retry/rework, or stop the task.",
+                );
                 reset_descendant_steps_after_checkpoint(store, metadata, graph, &step.id)?;
                 return queue_checkpoint(
                     store,
                     metadata,
                     step,
-                    "Workflow checks failed. Continue to accept the failed checks artifact, retry/rework, or stop the task.",
+                    &prompt,
                     checkpoint_presentation(step),
                 );
             }
@@ -6458,13 +6607,33 @@ fn handle_failed_checks_step(
             }
         }
     }
-    let prompt = if classify_failed_check(store, graph, &step.id)?.is_some() {
+    let base_prompt = if classify_failed_check(store, graph, &step.id)?.is_some() {
         "Workflow checks failed. Continue to accept the failed checks artifact, retry/rework, or stop the task."
     } else {
         "Workflow checks failed. Continue to accept the failed checks artifact, retry checks, or stop the task."
     };
+    let prompt = failed_checks_checkpoint_prompt(store, metadata, graph, &step.id, base_prompt);
     reset_descendant_steps_after_checkpoint(store, metadata, graph, &step.id)?;
-    queue_checkpoint(store, metadata, step, prompt, checkpoint_presentation(step))
+    queue_checkpoint(
+        store,
+        metadata,
+        step,
+        &prompt,
+        checkpoint_presentation(step),
+    )
+}
+
+fn failed_checks_checkpoint_prompt(
+    store: &ArtifactStore,
+    metadata: &TaskMetadata,
+    graph: &WorkflowGraph,
+    check_step: &str,
+    base_prompt: &str,
+) -> String {
+    match failed_checks_delivery_queue_warning(store, metadata, graph, check_step) {
+        Some(warning) => format!("{base_prompt} {warning}"),
+        None => base_prompt.to_owned(),
+    }
 }
 
 fn handle_post_conflict_failed_checks(
@@ -7123,6 +7292,29 @@ fn patch_capture_cleanup_recovery_step(
             .as_deref()
             .filter(|error| error.contains("patch capture rejected"))
             .map(|_| step_meta.id.clone())
+    })
+}
+
+fn normalize_live_question_cancellation(
+    result: Result<HarnessResponse>,
+    cancelled: bool,
+) -> Result<HarnessResponse> {
+    result.map_err(|error| {
+        if cancelled
+            && matches!(
+                error.root_cause().to_string().as_str(),
+                USER_ABORT_ERROR
+                    | "live harness answer channel closed"
+                    | "live answer channel closed"
+                    | "live harness answer receiver closed"
+                    | "live answer receiver closed"
+                    | "workflow answer channel closed"
+            )
+        {
+            anyhow!(USER_ABORT_ERROR)
+        } else {
+            error
+        }
     })
 }
 
@@ -9581,16 +9773,23 @@ fn apply_subtask_parent_patch_to_worktree(
     logs: &mut StepLogBuffer,
     context: &str,
 ) -> Result<()> {
-    let Some(patch_path) = subtask_parent_final_patch_path(store, metadata)? else {
+    let Some(parent) = &metadata.parent_subtask else {
         return Ok(());
     };
-    if !patch_path.exists() {
+    let parent_store = ArtifactStore::find_from(&store.storage_base()?, parent.parent_task_id)?;
+    let patch_path = parent_store.final_patch_path();
+    // Siblings may replace the aggregate as soon as it has been read. Keep the
+    // very same snapshot for replay and for formatting, including an empty baseline.
+    let patch = read_optional_preflight_patch(&patch_path)?.unwrap_or_default();
+    let inherited = store.inherited_patch_path();
+    crate::artifacts::write_atomic_text(&inherited, &patch)?;
+    if patch.is_empty() {
         return Ok(());
     }
     logs.push_stdout(&format!(
         "{context}: replaying parent subtask aggregate patch {patch_path}"
     ));
-    let apply = GitRepo::apply_patch_three_way_at(cwd, &patch_path)?;
+    let apply = GitRepo::apply_patch_three_way_at(cwd, &inherited)?;
     logs.push_git_output(&apply);
     if !apply.success {
         bail!(
@@ -9599,18 +9798,6 @@ fn apply_subtask_parent_patch_to_worktree(
         );
     }
     Ok(())
-}
-
-fn subtask_parent_final_patch_path(
-    store: &ArtifactStore,
-    metadata: &TaskMetadata,
-) -> Result<Option<Utf8PathBuf>> {
-    let Some(parent) = metadata.parent_subtask.as_ref() else {
-        return Ok(None);
-    };
-    let base = store.storage_base()?;
-    let parent_store = ArtifactStore::find_from(&base, parent.parent_task_id)?;
-    Ok(Some(parent_store.final_patch_path()))
 }
 
 fn apply_subtask_parent_patch_after_refresh(
@@ -9778,12 +9965,22 @@ fn read_durable_task_patch(store: &ArtifactStore) -> Result<String> {
 
 fn restore_durable_task_patch(
     store: &ArtifactStore,
+    metadata: &TaskMetadata,
+    graph: &WorkflowGraph,
     cwd: &Utf8Path,
     process_cwd: &Utf8Path,
     options: &GraphExecutionOptions,
 ) -> Result<()> {
     let worktree_head = GitRepo::head_sha_at(cwd)?;
-    let patch = read_durable_task_patch(store)?;
+    // Before a child's first mutation its durable baseline is the parent patch
+    // replayed at preflight. Plan approval can cross a process restart.
+    let patch = if metadata.parent_subtask.is_some()
+        && !task_has_mutating_progress(store, metadata, graph)?
+    {
+        read_optional_preflight_patch(&store.inherited_patch_path())?.unwrap_or_default()
+    } else {
+        read_durable_task_patch(store)?
+    };
     let touched_paths = GitRepo::patch_touched_paths_from_text(&patch);
     shutdown_codex_process_before_worktree_reset(options)?;
     GitRepo::reset_worktree_to(cwd, &worktree_head).with_context(|| {
@@ -24121,6 +24318,439 @@ exit 1
             .unwrap(),
             TaskCheckReworkOutcome::AutomaticBudgetExhausted(_)
         ));
+    }
+
+    #[test]
+    fn automatic_check_rework_budget_resets_after_review_rework_with_task_cap() {
+        let (_temp, target) = temp_utf8_dir();
+        let mut metadata = TaskMetadata::new(
+            "check_budget_cycle",
+            target.clone(),
+            None,
+            TaskKind::Workflow,
+            1,
+        );
+        let graph = WorkflowGraph::new(vec![
+            mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, Vec::new())
+                .unwrap(),
+            Step::tool::<RunChecksResult>(
+                "checks",
+                ToolSpec::RunChecks { commands: vec![] },
+                vec!["implement".into()],
+                StepMode::ReadOnly,
+            )
+            .unwrap(),
+            Step::tool::<RunChecksResult>(
+                "second_checks",
+                ToolSpec::RunChecks { commands: vec![] },
+                vec!["implement".into()],
+                StepMode::ReadOnly,
+            )
+            .unwrap(),
+            Step::harness::<ReviewResult>(
+                "review",
+                HarnessKind::FakeCodex,
+                "workflow.plan_implement_review.review_v2",
+                vec!["implement".into(), "checks".into()],
+                StepMode::ReadOnly,
+                Duration::from_secs(30),
+                PermissionPosture::ReadOnly,
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+        metadata.steps = graph
+            .steps()
+            .iter()
+            .map(StepTaskMetadata::pending)
+            .collect();
+        metadata.graph = Some(graph.clone());
+        let store = ArtifactStore::create(&target, &metadata).unwrap();
+        let start_step_attempt =
+            |store: &ArtifactStore, metadata: &mut TaskMetadata, step_id: &str| {
+                metadata
+                    .update_step(step_id, |step| {
+                        step.attempts += 1;
+                        step.status = StepStatus::Running;
+                    })
+                    .unwrap();
+                store
+                    .write_runtime_metadata_preserving_user_fields(metadata)
+                    .unwrap();
+            };
+        let write_failed_checks = |store: &ArtifactStore, metadata: &mut TaskMetadata| {
+            start_step_attempt(store, metadata, "checks");
+            store
+                .write_artifact(
+                    "checks",
+                    &json!({
+                        "passed": false,
+                        "summary": "checks failed",
+                        "commands": [{
+                            "command": ["cargo", "fmt", "--check"],
+                            "status_code": 1,
+                            "success": false,
+                            "stdout": "diff",
+                            "stderr": ""
+                        }]
+                    }),
+                    &json!({"type": "object"}),
+                )
+                .unwrap();
+        };
+        let record_review_rework =
+            |store: &ArtifactStore, metadata: &mut TaskMetadata, feedback: &str| {
+                start_step_attempt(store, metadata, "review");
+                store
+                    .write_artifact(
+                        "review",
+                        &json!({"blockers": [feedback]}),
+                        &json!({"type": "object"}),
+                    )
+                    .unwrap();
+                store
+                    .append_review_rework("review", "implement", feedback)
+                    .unwrap();
+            };
+
+        // Cycle 1: 1 automatic check rework allowed, second exhausted.
+        write_failed_checks(&store, &mut metadata);
+        assert!(matches!(
+            prepare_task_check_rework(
+                &store,
+                &mut metadata,
+                &graph,
+                TaskCheckReworkRequest::AutomaticFailure {
+                    check_step: "checks",
+                },
+            )
+            .unwrap(),
+            TaskCheckReworkOutcome::Applied(_)
+        ));
+        write_failed_checks(&store, &mut metadata);
+        assert!(matches!(
+            prepare_task_check_rework(
+                &store,
+                &mut metadata,
+                &graph,
+                TaskCheckReworkRequest::AutomaticFailure {
+                    check_step: "checks",
+                },
+            )
+            .unwrap(),
+            TaskCheckReworkOutcome::AutomaticBudgetExhausted(_)
+        ));
+
+        // Review rework #1 resets the per-cycle automatic check-rework budget.
+        record_review_rework(&store, &mut metadata, "fix");
+        write_failed_checks(&store, &mut metadata);
+        assert!(matches!(
+            prepare_task_check_rework(
+                &store,
+                &mut metadata,
+                &graph,
+                TaskCheckReworkRequest::AutomaticFailure {
+                    check_step: "checks",
+                },
+            )
+            .unwrap(),
+            TaskCheckReworkOutcome::Applied(_)
+        ));
+        write_failed_checks(&store, &mut metadata);
+        assert!(matches!(
+            prepare_task_check_rework(
+                &store,
+                &mut metadata,
+                &graph,
+                TaskCheckReworkRequest::AutomaticFailure {
+                    check_step: "checks",
+                },
+            )
+            .unwrap(),
+            TaskCheckReworkOutcome::AutomaticBudgetExhausted(_)
+        ));
+
+        // Review rework #2 grants the 3rd (final) automatic check rework.
+        record_review_rework(&store, &mut metadata, "fix 2");
+        write_failed_checks(&store, &mut metadata);
+        assert!(matches!(
+            prepare_task_check_rework(
+                &store,
+                &mut metadata,
+                &graph,
+                TaskCheckReworkRequest::AutomaticFailure {
+                    check_step: "checks",
+                },
+            )
+            .unwrap(),
+            TaskCheckReworkOutcome::Applied(_)
+        ));
+
+        // Review rework #3 hits the task-wide cap (3 automatic check reworks total).
+        record_review_rework(&store, &mut metadata, "fix 3");
+        write_failed_checks(&store, &mut metadata);
+        assert!(matches!(
+            prepare_task_check_rework(
+                &store,
+                &mut metadata,
+                &graph,
+                TaskCheckReworkRequest::AutomaticFailure {
+                    check_step: "second_checks",
+                },
+            )
+            .unwrap(),
+            TaskCheckReworkOutcome::AutomaticBudgetExhausted(_)
+        ));
+    }
+
+    #[test]
+    fn failed_checks_checkpoint_warns_when_delivery_queue_runs_same_command() {
+        let (_temp, target) = temp_git_repo();
+        let config_path = crate::harness_config::config_path(&target);
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        fs::write(
+            &config_path,
+            r#"{"queue":{"checks":[["cargo","fmt","--check"],["verify","--api-key","fixture-a"]]}}"#,
+        )
+        .unwrap();
+        let mut metadata = TaskMetadata::new(
+            "check_queue_warn",
+            target.clone(),
+            None,
+            TaskKind::Workflow,
+            1,
+        );
+        let graph = WorkflowGraph::new(vec![
+            mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, Vec::new())
+                .unwrap(),
+            Step::tool::<RunChecksResult>(
+                "checks",
+                ToolSpec::RunChecks {
+                    commands: vec![vec!["cargo".into(), "fmt".into(), "--check".into()]],
+                },
+                vec!["implement".into()],
+                StepMode::ReadOnly,
+            )
+            .unwrap(),
+            Step::git_tool(
+                "git",
+                "checks",
+                vec![vec!["cargo".into(), "fmt".into(), "--check".into()]],
+                "workflow.plan_implement_review.git",
+                vec!["implement".into(), "checks".into()],
+                Duration::from_secs(30),
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+        metadata.steps = graph
+            .steps()
+            .iter()
+            .map(StepTaskMetadata::pending)
+            .collect();
+        metadata.graph = Some(graph.clone());
+        let store = ArtifactStore::create(&target, &metadata).unwrap();
+        store
+            .write_artifact(
+                "checks",
+                &json!({
+                    "passed": false,
+                    "summary": "1 of 1 workflow check(s) failed",
+                    "commands": [{
+                        "command": ["cargo", "fmt", "--check"],
+                        "status_code": 1,
+                        "success": false,
+                        "stdout": "diff",
+                        "stderr": ""
+                    }]
+                }),
+                &json!({"type": "object"}),
+            )
+            .unwrap();
+        let warning =
+            failed_checks_delivery_queue_warning(&store, &metadata, &graph, "checks").unwrap();
+        assert!(warning.contains("`cargo fmt --check`"), "{warning}");
+        assert!(warning.contains("If a check fails again"), "{warning}");
+
+        let secret_command = ["verify", "--api-key", "fixture-a"]
+            .map(str::to_owned)
+            .to_vec();
+        metadata.runtime_options = Some(TaskOptions::with_run_check_commands([(
+            "checks".into(),
+            vec![secret_command.clone()],
+        )]));
+        let mut checks = store.read_artifact("checks").unwrap();
+        checks["commands"][0]["command"] =
+            json!(crate::log_redaction::redact_command_args(&secret_command));
+        store
+            .write_artifact("checks", &checks, &json!({"type":"object"}))
+            .unwrap();
+        let warning =
+            failed_checks_delivery_queue_warning(&store, &metadata, &graph, "checks").unwrap();
+        assert!(
+            warning.contains("[REDACTED]") && !warning.contains("fixture-a"),
+            "{warning}"
+        );
+        metadata.runtime_options = Some(TaskOptions::with_run_check_commands([(
+            "checks".into(),
+            vec![
+                ["verify", "--api-key", "fixture-b"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            ],
+        )]));
+        assert!(
+            failed_checks_delivery_queue_warning(&store, &metadata, &graph, "checks").is_none()
+        );
+        metadata.runtime_options = None;
+
+        // Non-overlapping failed command produces no delivery queue warning.
+        store
+            .write_artifact(
+                "checks",
+                &json!({
+                    "passed": false,
+                    "summary": "1 of 1 workflow check(s) failed",
+                    "commands": [{
+                        "command": ["cargo", "doc"],
+                        "status_code": 1,
+                        "success": false,
+                        "stdout": "",
+                        "stderr": "err"
+                    }]
+                }),
+                &json!({"type": "object"}),
+            )
+            .unwrap();
+        assert!(
+            failed_checks_delivery_queue_warning(&store, &metadata, &graph, "checks").is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_workflow_during_live_acp_permission_drains_final_usage() {
+        assert_cancelled_live_question_error(USER_ABORT_ERROR).await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_live_acp_question_preserves_checkpoint_failure() {
+        assert_cancelled_live_question_error("failed to persist final ACP checkpoint").await;
+    }
+
+    async fn assert_cancelled_live_question_error(final_error: &'static str) {
+        struct CancelDuringPermissionAcpAdapter {
+            asked: Arc<tokio::sync::Notify>,
+            final_error: &'static str,
+        }
+
+        #[async_trait::async_trait]
+        impl HarnessAdapter for CancelDuringPermissionAcpAdapter {
+            async fn execute(&self, mut request: HarnessRequest) -> Result<HarnessResponse> {
+                let sender = request
+                    .execution
+                    .output
+                    .event_sender
+                    .clone()
+                    .expect("event sender");
+                sender
+                    .send(HarnessStreamEvent::UserQuestion {
+                        step_id: request.step_id.clone(),
+                        user_question: HarnessUserQuestion {
+                            question: "[acp:1] Allow command?".to_owned(),
+                            options: vec![],
+                            kind: HarnessQuestionKind::AcpPermission,
+                        },
+                    })
+                    .expect("question receiver");
+                self.asked.notify_one();
+                request
+                    .execution
+                    .control
+                    .cancellation_token
+                    .cancelled()
+                    .await;
+                sender
+                    .send(HarnessStreamEvent::Usage {
+                        step_id: request.step_id.clone(),
+                        usage: StepUsageMetrics {
+                            tokens_read: 50_000,
+                            ..Default::default()
+                        },
+                        request_usage: vec![crate::artifacts::RequestUsageRecord {
+                            provider: Some("antigravity".into()),
+                            model: Some("Gemini 4 Neon".into()),
+                            input_tokens: 50_000,
+                            output_tokens: 0,
+                            incomplete_reasons: vec!["request_boundaries_unknown".into()],
+                            ..Default::default()
+                        }],
+                    })
+                    .expect("usage receiver");
+                if let Some(persisted) = request.execution.output.usage_persisted.as_mut() {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), persisted.changed()).await;
+                }
+                bail!(self.final_error)
+            }
+        }
+
+        let (_temp, target) = temp_git_repo();
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let mut adapters = HarnessAdapterMap::default();
+        adapters.insert(
+            HarnessKind::Antigravity,
+            Arc::new(CancelDuringPermissionAcpAdapter {
+                asked: asked.clone(),
+                final_error,
+            }),
+        );
+        let runner = TaskRunner::new(crate::workflows::built_in_registry().unwrap(), adapters);
+        let options = TaskOptions::with_step_harness_overrides([(
+            "ask".to_owned(),
+            crate::task_options::StepHarnessOverride {
+                harness: Some(HarnessKind::Antigravity),
+                ..Default::default()
+            },
+        )]);
+        let prepared = runner
+            .prepare_start_with_options("ask", workflow_input(&target, "hi"), 1, options)
+            .unwrap();
+        let store = ArtifactStore::open(&target, prepared.task_id).unwrap();
+        let cancel = CancellationToken::new();
+        let (_answer_tx, answer_rx) = mpsc::unbounded_channel();
+        let control = TaskControl {
+            cancellation_token: cancel.clone(),
+            live_answer_receiver: Some(Arc::new(TokioMutex::new(answer_rx))),
+            ..Default::default()
+        };
+        let run = runner.resume_controlled(&target, prepared.task_id, control);
+        let (outcome, ()) = tokio::join!(run, async {
+            asked.notified().await;
+            // Wait until the runner has recorded WaitingForUser for the live permission.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if store
+                        .read_metadata()
+                        .ok()
+                        .is_some_and(|m| m.status == TaskStatus::WaitingForUser)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("waiting for live permission");
+            cancel.cancel();
+        });
+        assert_eq!(outcome.unwrap().status, TaskStatus::Stopped);
+        let metadata = store.read_metadata().unwrap();
+        let ask = metadata.step("ask").unwrap();
+        assert_eq!(ask.error.as_deref(), Some(final_error));
+        let audit = store.read_harness_invocations("ask").unwrap();
+        assert_eq!(audit.last().unwrap().error.as_deref(), Some(final_error));
+        assert_eq!(ask.usage.tokens_read, 50_000);
+        assert_eq!(ask.request_usage.len(), 1);
+        assert_eq!(ask.request_usage[0].input_tokens, 50_000);
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]

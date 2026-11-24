@@ -555,6 +555,7 @@ impl TuiApp {
             self.git_base_dir(),
             &self.explorer.root,
             &self.explorer.expanded,
+            self.workflow_target_git_root.as_deref(),
         );
         self.apply_project_refresh_snapshot(snapshot);
     }
@@ -581,6 +582,7 @@ impl TuiApp {
         let git_base_dir = self.git_base_dir().to_path_buf();
         let explorer_root = self.explorer.root.clone();
         let explorer_expanded = self.explorer.expanded.clone();
+        let workflow_target_git_root = self.workflow_target_git_root.clone();
         let tx = app_tx.clone();
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
@@ -590,6 +592,7 @@ impl TuiApp {
                     &git_base_dir,
                     &explorer_root,
                     &explorer_expanded,
+                    workflow_target_git_root.as_deref(),
                 )
             })
             .await
@@ -690,6 +693,16 @@ impl TuiApp {
                 self.backlog_warning = Some(format!("Backlog load failed: {error}"));
                 warnings.push(format!("Backlog load failed: {error}"));
             }
+        }
+        if let Some((config, trust)) = snapshot.forgra_config {
+            self.forgra_config = config;
+            self.codex_trust_evaluation = trust;
+        }
+        if let Some(cached) = snapshot.workflow_target_settings
+            && self.workflow_target_git_root.as_deref() == Some(cached.root.as_path())
+            && cached.root != self.state_dir
+        {
+            self.workflow_target_settings_cache = Some(cached);
         }
         self.project_warning = if warnings.is_empty() {
             None
@@ -806,7 +819,10 @@ fn load_project_refresh_snapshot(
     git_base_dir: &Utf8Path,
     explorer_root: &Utf8Path,
     explorer_expanded: &BTreeSet<Utf8PathBuf>,
+    workflow_target_git_root: Option<&Utf8Path>,
 ) -> ProjectRefreshSnapshot {
+    let (config, _) = load_forgra_config(state_dir);
+    let trust = evaluate_codex_trust(state_dir, &config).ok();
     ProjectRefreshSnapshot {
         explorer_rows: load_explorer_rows(explorer_root, explorer_expanded)
             .map_err(|error| format!("{error:#}")),
@@ -818,5 +834,10 @@ fn load_project_refresh_snapshot(
         worktrees: crate::git::worktree_inventory(state_dir, true)
             .map(WorktreeSnapshot::from)
             .map_err(|error| format!("{error:#}")),
+        forgra_config: Some((config, trust)),
+        workflow_target_settings: load_workflow_target_settings(
+            state_dir,
+            workflow_target_git_root,
+        ),
     }
 }

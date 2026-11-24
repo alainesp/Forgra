@@ -3671,23 +3671,12 @@ impl TuiApp {
             let workflow_id = self.composer.workflow_id.clone();
             if let Some(step) = self.composer_workflow_step(step_id) {
                 let profiles = self.workflow_preview_profiles(&workflow_id);
-                let mut profile = profiles.launch_profile(&step);
-                let changed = profile.harness != harness;
-                if changed {
-                    profile.harness = harness;
-                    profile.model = None;
-                    profile.effort = None;
-                    profile = effective_profile_from_base(
-                        &profiles.catalog,
-                        step.harness_profile_role.or(step.harness_role),
-                        profile,
-                    );
-                }
+                let changed = profiles.launch_profile(&step).harness != harness;
                 self.update_workflow_node_override(&workflow_id, step_id, |override_config| {
                     override_config.harness = Some(harness);
                     if changed {
-                        override_config.model = profile.model;
-                        override_config.effort = profile.effort;
+                        override_config.model = None;
+                        override_config.effort = None;
                     }
                     if harness.real_kind() != HarnessKind::Codex {
                         override_config.codex_service_tier = None;

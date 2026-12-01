@@ -302,7 +302,6 @@ pub(crate) struct ValidatedWorkflowNodeOverride {
     pub(crate) skill: Option<StepSkillOverride>,
     pub(crate) commands: Option<Vec<Vec<String>>>,
     pub(crate) automation: Option<StepAutomationMode>,
-    pub(crate) bypass: bool,
 }
 
 impl ValidatedWorkflowNodeOverride {
@@ -315,7 +314,6 @@ impl ValidatedWorkflowNodeOverride {
             && self.skill.is_none()
             && self.commands.is_none()
             && self.automation.is_none()
-            && !self.bypass
     }
 }
 
@@ -517,7 +515,8 @@ struct RawWorkflowNodeOverride {
     skill: RawSkillOverride,
     commands: Option<Vec<Vec<String>>>,
     automation: Option<String>,
-    bypass: Option<bool>,
+    #[serde(default, rename = "bypass")]
+    _legacy_bypass: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -877,7 +876,6 @@ fn validate_workflow_overrides(
                 skill,
                 commands,
                 automation,
-                bypass: raw_override.bypass.unwrap_or(false),
             };
             if !node.is_empty() {
                 validated_steps.insert(step_id.to_owned(), node);
@@ -1260,6 +1258,34 @@ mod tests {
         ] {
             assert!(parse_and_validate_strict(&value.to_string()).is_err());
         }
+    }
+
+    #[test]
+    fn legacy_workflow_override_bypass_field_is_ignored_while_preserving_other_overrides() {
+        let parsed = parse_and_validate_strict(
+            &json!({
+                "workflow_overrides": {
+                    "plan_implement_review": {
+                        "plan": {
+                            "bypass": true,
+                            "model": "gpt-6.2-sol"
+                        },
+                        "review": {
+                            "bypass": true
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let steps = parsed
+            .workflow_overrides
+            .get("plan_implement_review")
+            .unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps["plan"].model.as_deref(), Some("gpt-6.2-sol"));
+        assert!(!steps.contains_key("review"));
     }
 
     #[test]

@@ -19,7 +19,6 @@ A workflow builds a validated `WorkflowGraph` for `WorkflowInput`. The graph is 
 | Contract | Required `output_contract_version = 2`. Missing or different versions are rejected. |
 | Harness policy | Harness kind, role/profile lookup, permission posture, optional model/effort and skill selection. |
 | Runtime policy | Timeout, retries, checkpoint behavior, automation mode, change scope, and any explicit no-change allowance. |
-| Bypass policy | `bypass_policy` defaults to `cascade`, which skips the disabled step and its descendants. With `use_task_prompt`, only the disabled step is skipped and the saved user prompt supplies its output to downstream prompts. |
 
 `timeout_seconds = 0` removes the wall-clock deadline for a harness step. Check/tool timeouts remain separately bounded; a zero check timeout selects the task-runner default.
 
@@ -34,11 +33,7 @@ Graph construction rejects empty graphs, invalid or duplicate IDs, missing artif
 | `ask` | One read-only Markdown step writing `output.md` in its execution directory. It uses the dedicated `ask` role, runs automatically, and has no checkpoint. |
 | `plan_implement_review` | `plan` -> `implement` -> `checks` -> `review` -> `git`. Plan writes `plan.md`. Plan, Implement, and Review have manual checkpoints by default. Implement edits the worktree, then Checks and Review inspect it. Git replays the patch onto the current target `HEAD` and produces commit-message JSON. |
 
-For newly prepared `plan_implement_review` tasks, disabling Plan starts the workflow at Implement. Task history shows Plan as `Skipped` with zero attempts. Forgra creates neither a Plan approval question nor a `plan.md` artifact. Implement and Review receive the exact saved user prompt through `{{plan}}`, including line breaks and literal template syntax. Resume and rework use the same text. Checks, downstream checkpoints, and Git delivery follow the task's saved settings.
-
-Disabling Implement skips it and all its descendants, including when Plan is also disabled. Steps in older saved graphs use the original cascading bypass policy. Prepared and completed tasks retain the behavior of their stored graph.
-
-New `plan_implement_review` graphs save `format_edited_rust_files` on Implement. After a valid Implement response, including during rework, the runner looks for `cargo fmt --check` or `cargo fmt -- --check` in the enabled Checks step. It honors `--all`, `-p` or `--package`, and worktree-contained `--manifest-path` selectors. Saved graphs without the setting default to `false`.
+New `plan_implement_review` graphs save `format_edited_rust_files` on Implement. After a valid Implement response, including during rework, the runner looks for `cargo fmt --check` or `cargo fmt -- --check` in the Checks step. It honors `--all`, `-p` or `--package`, and worktree-contained `--manifest-path` selectors. Saved graphs without the setting default to `false`.
 
 When the Git diff includes added or edited regular Rust files, the runner creates a private source copy beside the task worktree. This preserves ancestor rustfmt configuration. The copy includes Git-ignored Rust modules and preserves links to sources inside the worktree. From the mirrored task directory, Cargo uses the project environment and emits formatted source to stdout. Forgra applies the result only to edited files in Cargo’s selected scope, then records the patch and line statistics.
 
@@ -73,7 +68,7 @@ The public Ask workflow has a standalone `roles.ask` mapping. When that mapping 
 - Project environment setup is resolved before project-facing checks, harnesses, and Codex app-server processes. Internal git plumbing does not inherit it.
 - Skills are resolved from project and global skill roots, validated, and converted to a harness-specific prompt/command prefix.
 
-`TaskOptions` can override a single task's step harness, model, effort, Codex sandbox, automation mode, skill, checks, bypass state, and role profile. It also carries dependencies, labels, serial/subtask state, tracker source, images, and delivery settings. The durable options snapshot is restored for start, resume, retry, checkpoint answers, and harness-question answers. Effective invocation metadata records runtime overrides.
+`TaskOptions` can override a single task's step harness, model, effort, Codex sandbox, automation mode, skill, checks, and role profile. It also carries dependencies, labels, serial/subtask state, tracker source, images, and delivery settings. The durable options snapshot is restored for start, resume, retry, checkpoint answers, and harness-question answers. Effective invocation metadata records runtime overrides.
 
 Only newly compiled Ask graphs carry `harness_role: "ask"`. Existing task graphs that persisted the former Plan profile-selector retain their lookup-only behavior, including stripped inherited approval/sandbox policy; loading configuration or task state does not migrate or reinterpret them.
 
@@ -145,7 +140,7 @@ Labels are normalized once and stored without a leading `#`; matching and dedupl
 
 Task preparation snapshots the version-2 effective prompt dependency closure into `prompt_snapshot` metadata. The closure contains the selected workflow step prompts and the task lifecycle, context, transport, conflict, and queue templates that later attempts or delivery can consume. Resume and retry keep using that snapshot even if `.forgra/prompts.json` changes. Standalone queue items capture their queue/transport closure when first persisted. Immediate TUI utilities intentionally resolve the current catalog at dispatch. The exact final prompt for every attempt is stored as that execution's `prompt.md`.
 
-Every model-facing workflow step requires a registered catalog ID in its workflow namespace. Most built-in semantic prompts use non-empty sections ordered from Objective through Authoritative Context, Evidence/Data Context, Constraints, Uncertainty, and Output Contract. The built-in `workflow.plan_implement_review.implement` template starts with `{{plan}}`, which inserts the accepted Markdown plan or the saved user prompt when Plan is disabled. When the task has an active Checks step with commands to run, `{{check_commands}}` lists those commands with sensitive arguments redacted. The Output Contract follows with JSON instructions.
+Every model-facing workflow step requires a registered catalog ID in its workflow namespace. Most built-in semantic prompts use non-empty sections ordered from Objective through Authoritative Context, Evidence/Data Context, Constraints, Uncertainty, and Output Contract. The built-in `workflow.plan_implement_review.implement` template starts with `{{plan}}`, which inserts the accepted Markdown plan. When the task has a Checks step with commands to run, `{{check_commands}}` lists those commands with sensitive arguments redacted. The Output Contract follows with JSON instructions.
 
 For newly prepared tasks, the default implementation rework prompt keeps the original plan text and its existing output contract first. A single `## Rework feedback` section follows when there is feedback. The latest check or review request for that implementation step supplies its content.
 

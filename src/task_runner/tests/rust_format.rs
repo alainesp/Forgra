@@ -47,20 +47,45 @@ fn edit(files: &[(&str, &str)]) -> FakeAction {
 }
 
 fn runner(actions: Vec<FakeAction>) -> TaskRunner {
-    fake_builtin_runner(Arc::new(FakeHarnessAdapter::with_actions([(
-        "implement".into(),
-        actions,
-    )])))
+    fake_builtin_runner(Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan".into(),
+            vec![FakeAction::text("## Plan\n- Edit Rust".into())],
+        ),
+        ("implement".into(), actions),
+        (
+            "review".into(),
+            vec![FakeAction::json(json!({"blockers": []}))],
+        ),
+        (
+            "git".into(),
+            vec![FakeAction::json(commit_message_value("Edit Rust"))],
+        ),
+    ])))
     .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()))
 }
 
 fn options(commands: &[&[&str]]) -> TaskOptions {
+    options_with_automation(commands, [])
+}
+
+fn options_with_automation(
+    commands: &[&[&str]],
+    extra_automation: impl IntoIterator<Item = (&'static str, StepAutomationMode)>,
+) -> TaskOptions {
     let commands = commands
         .iter()
         .map(|args| args.iter().map(|arg| (*arg).to_owned()).collect())
         .collect();
+    let mut automation = BTreeMap::from([
+        ("plan".to_owned(), StepAutomationMode::Automatic),
+        ("review".to_owned(), StepAutomationMode::Automatic),
+    ]);
+    for (step, mode) in extra_automation {
+        automation.insert(step.to_owned(), mode);
+    }
     TaskOptions::with_run_check_commands([("checks".into(), commands)])
-        .with_bypass_steps(["plan".into(), "review".into()])
+        .with_step_automation_overrides(automation)
 }
 
 fn transcript(store: &ArtifactStore) -> String {
@@ -379,10 +404,10 @@ pub fn effective_profile_from_base(_: &Catalog, role: u8, profile: u8) -> u8 {
             workflow_input(&target, "edit calls"),
             1,
             TaskControl::default(),
-            options(&[&["cargo", "fmt", "--check"]]).with_step_automation_overrides([(
-                "implement".into(),
-                StepAutomationMode::Automatic,
-            )]),
+            options_with_automation(
+                &[&["cargo", "fmt", "--check"]],
+                [("implement", StepAutomationMode::Automatic)],
+            ),
         )
         .await
         .unwrap();
@@ -439,20 +464,22 @@ async fn nested_manifest_and_package_format_only_edited_files_in_scope() {
             workflow_input(&member, "edit both packages"),
             1,
             TaskControl::default(),
-            options(&[&[
-                "cargo",
-                "fmt",
-                "--manifest-path",
-                "../Cargo.toml",
-                "-p",
-                "app",
-                "--",
-                "--check",
-            ]])
-            .with_step_automation_overrides([
-                ("implement".into(), StepAutomationMode::Automatic),
-                ("checks".into(), StepAutomationMode::Manual),
-            ]),
+            options_with_automation(
+                &[&[
+                    "cargo",
+                    "fmt",
+                    "--manifest-path",
+                    "../Cargo.toml",
+                    "-p",
+                    "app",
+                    "--",
+                    "--check",
+                ]],
+                [
+                    ("implement", StepAutomationMode::Automatic),
+                    ("checks", StepAutomationMode::Manual),
+                ],
+            ),
         )
         .await
         .unwrap();
@@ -492,22 +519,20 @@ async fn nested_manifest_and_package_format_only_edited_files_in_scope() {
 }
 
 #[tokio::test]
-async fn disabled_unrecognized_and_legacy_saved_checks_preserve_original_edits() {
+async fn skipped_unrecognized_and_legacy_saved_checks_preserve_original_edits() {
     let (_temp, target) = temp_git_repo();
     package(&target, "fixture", "pub fn initial() {}\n");
     commit_all(&target, "Seed crate");
     let fmt = options(&[&["cargo", "fmt", "--check"]]);
-    for (legacy, opts) in [
+    for (skip_checks, legacy, opts) in [
+        (true, false, fmt.clone()),
+        (false, false, options(&[])),
         (
             false,
-            fmt.clone()
-                .with_bypass_steps(["plan".into(), "checks".into()]),
-        ),
-        (
             false,
             options(&[&["cargo", "fmt", "--", "--check", "--config", "max_width=50"]]),
         ),
-        (true, fmt),
+        (false, true, fmt),
     ] {
         let runner = runner(vec![edit(&[("src/lib.rs", UNFORMATTED)])]);
         let task = runner
@@ -519,6 +544,13 @@ async fn disabled_unrecognized_and_legacy_saved_checks_preserve_original_edits()
             )
             .unwrap();
         let store = ArtifactStore::open(&target, task.task_id).unwrap();
+        if skip_checks {
+            let mut metadata = store.read_metadata().unwrap();
+            metadata
+                .update_step("checks", StepTaskMetadata::mark_skipped)
+                .unwrap();
+            store.replace_metadata(&metadata).unwrap();
+        }
         if legacy {
             let mut metadata = store.read_metadata().unwrap();
             let mut graph = serde_json::to_value(metadata.graph.take().unwrap()).unwrap();
@@ -573,10 +605,13 @@ async fn partial_formatter_failure_preserves_patch_then_rework_formats_both_edit
             workflow_input(&target, "edit"),
             1,
             TaskControl::default(),
-            options(&[&["cargo", "fmt", "--all", "--check"]]).with_step_automation_overrides([
-                ("implement".into(), StepAutomationMode::Automatic),
-                ("checks".into(), StepAutomationMode::Manual),
-            ]),
+            options_with_automation(
+                &[&["cargo", "fmt", "--all", "--check"]],
+                [
+                    ("implement", StepAutomationMode::Automatic),
+                    ("checks", StepAutomationMode::Manual),
+                ],
+            ),
         )
         .await
         .unwrap();
@@ -733,7 +768,8 @@ async fn cancelling_implement_formatting_stops_before_patch_capture() {
     let (outcome, ()) = tokio::join!(run, async {
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                if let Ok(text) = fs::read_to_string(store.step_transcript_path("implement"))
+                if let Ok(execution) = store.latest_execution("implement")
+                    && let Ok(text) = fs::read_to_string(execution.transcript_path())
                     && decoded_transcript_text(&text).contains("Preparing to format")
                 {
                     break;

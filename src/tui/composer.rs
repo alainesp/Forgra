@@ -146,7 +146,6 @@ pub(super) struct ComposerControlHit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ComposerWorkflowField {
     Automation,
-    Bypass,
     Harness,
     Model,
     Effort,
@@ -1495,7 +1494,6 @@ impl TuiApp {
                 .scroll((0, scroll_x.min(u16::MAX as usize) as u16)),
             area,
         );
-        self.render_composer_workflow_checkbox_markers(frame, &preview, &composer_layout);
         self.render_composer_workflow_final_automation_icon(
             frame,
             &preview,
@@ -1536,16 +1534,7 @@ impl TuiApp {
             let Some(node_y) = node_layout.y.checked_sub(preview.scroll_y) else {
                 continue;
             };
-            let marker_x = composer_workflow_marker_slot_x(node_layout, node);
             let title_y = node_y.saturating_add(1);
-            self.push_visible_workflow_field_hit(
-                preview,
-                &node.step_id,
-                ComposerWorkflowField::Bypass,
-                marker_x,
-                marker_x.saturating_add(node.marker_width).saturating_sub(1),
-                title_y,
-            );
             if let Some((title_start, title_end)) = composer_workflow_title_text_range(&node.title)
             {
                 let title_x = workflow_graph_node_label_x(node_layout, display_width(&node.title));
@@ -1649,63 +1638,6 @@ impl TuiApp {
             icon.x.saturating_add(icon.width).saturating_sub(1),
             row_index,
         );
-    }
-
-    fn render_composer_workflow_checkbox_markers(
-        &self,
-        frame: &mut Frame<'_>,
-        preview: &ComposerWorkflowPreviewRender<'_>,
-        composer_layout: &ComposerWorkflowGraphLayout,
-    ) {
-        for node_layout in &composer_layout.layout.nodes {
-            let Some(node) = composer_layout.nodes.get(node_layout.step_index) else {
-                continue;
-            };
-            let Some(node_y) = node_layout.y.checked_sub(preview.scroll_y) else {
-                continue;
-            };
-            let row_index = node_y.saturating_add(1);
-            if row_index >= usize::from(preview.area.height) {
-                continue;
-            }
-
-            let marker_start = composer_workflow_marker_slot_x(node_layout, node);
-            let marker_end = marker_start.saturating_add(node.marker_width);
-            let visible_start = marker_start.max(preview.scroll_x);
-            let visible_end = marker_end.min(
-                preview
-                    .scroll_x
-                    .saturating_add(usize::from(preview.area.width)),
-            );
-            if visible_start >= visible_end {
-                continue;
-            }
-
-            let marker_text = display_width_range(
-                &node.marker_text,
-                visible_start.saturating_sub(marker_start),
-                visible_end.saturating_sub(marker_start),
-            );
-            if marker_text.is_empty() {
-                continue;
-            }
-            let marker_area = Rect {
-                x: preview
-                    .area
-                    .x
-                    .saturating_add(visible_start.saturating_sub(preview.scroll_x) as u16),
-                y: preview.area.y.saturating_add(row_index as u16),
-                width: visible_end.saturating_sub(visible_start) as u16,
-                height: 1,
-            };
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    marker_text,
-                    composer_workflow_checkbox_style(node.checked, self.palette),
-                )),
-                marker_area,
-            );
-        }
     }
 
     fn render_composer_workflow_final_automation_icon(
@@ -5015,16 +4947,6 @@ impl TuiApp {
                     &hit.step_id,
                     |override_config| {
                         override_config.automation = (next != step.automation).then_some(next);
-                    },
-                );
-            }
-            ComposerWorkflowField::Bypass => {
-                let next = !self.effective_workflow_step_bypass(&hit.workflow_id, &step);
-                self.update_workflow_node_override(
-                    &hit.workflow_id,
-                    &hit.step_id,
-                    |override_config| {
-                        override_config.bypass = next;
                     },
                 );
             }

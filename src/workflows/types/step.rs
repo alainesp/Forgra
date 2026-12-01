@@ -124,14 +124,6 @@ impl Default for RetryPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum StepBypassPolicy {
-    #[default]
-    Cascade,
-    UseTaskPrompt,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Step {
     pub id: String,
@@ -169,8 +161,6 @@ pub struct Step {
     pub permission: PermissionPosture,
     #[serde(default)]
     pub automation: StepAutomationMode,
-    #[serde(default)]
-    pub bypass_policy: StepBypassPolicy,
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_no_changes: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -331,11 +321,6 @@ impl Step {
         self
     }
 
-    pub fn with_bypass_policy(mut self, policy: StepBypassPolicy) -> Self {
-        self.bypass_policy = policy;
-        self
-    }
-
     pub fn with_allow_no_changes(mut self, allow: bool) -> Self {
         self.allow_no_changes = allow;
         self
@@ -432,7 +417,6 @@ impl Step {
             retries: RetryPolicy::none(),
             permission: PermissionPosture::ReadOnly,
             automation: StepAutomationMode::Automatic,
-            bypass_policy: StepBypassPolicy::Cascade,
             allow_no_changes: false,
             allow_read_only_mutations: false,
             format_edited_rust_files: false,
@@ -743,8 +727,15 @@ mod tests {
         let mut value = serde_json::to_value(&step).unwrap();
         value["agent"] = json!("fake_opencode");
         value["harness_strategy"] = json!("prompt");
+        value["bypass_policy"] = json!("use_task_prompt");
         let parsed: Step = serde_json::from_value(value).unwrap();
         assert_eq!(parsed.harness, HarnessKind::FakeAntigravity);
+        assert!(
+            serde_json::to_value(&parsed)
+                .unwrap()
+                .get("bypass_policy")
+                .is_none()
+        );
 
         let mut stale_only = serde_json::to_value(&step).unwrap();
         stale_only.as_object_mut().unwrap().remove("harness");

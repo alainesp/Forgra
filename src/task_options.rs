@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -46,7 +46,6 @@ pub struct TaskOptions {
     step_harness_overrides: BTreeMap<String, StepHarnessOverride>,
     step_automation_overrides: BTreeMap<String, StepAutomationMode>,
     run_check_commands: BTreeMap<String, Vec<Vec<String>>>,
-    bypass_steps: BTreeSet<String>,
     role_overrides: BTreeMap<HarnessRole, HarnessProfile>,
     automation: TaskAutomationMode,
     #[serde(
@@ -112,11 +111,6 @@ impl TaskOptions {
         overrides: impl IntoIterator<Item = (String, StepAutomationMode)>,
     ) -> Self {
         self.step_automation_overrides = overrides.into_iter().collect();
-        self
-    }
-
-    pub fn with_bypass_steps(mut self, steps: impl IntoIterator<Item = String>) -> Self {
-        self.bypass_steps = steps.into_iter().collect();
         self
     }
 
@@ -217,10 +211,6 @@ impl TaskOptions {
 
     pub fn step_automation_override(&self, step_id: &str) -> Option<StepAutomationMode> {
         self.step_automation_overrides.get(step_id).copied()
-    }
-
-    pub fn bypass_steps(&self) -> &BTreeSet<String> {
-        &self.bypass_steps
     }
 
     pub fn is_serial(&self) -> bool {
@@ -519,5 +509,22 @@ mod tests {
 
         let current = serde_json::to_value(TaskOptions::default()).unwrap();
         assert!(current.get("auto_triage").is_none());
+    }
+
+    #[test]
+    fn legacy_bypass_steps_field_is_ignored_on_deserialization() {
+        let mut legacy_value = serde_json::to_value(TaskOptions::default()).unwrap();
+        legacy_value.as_object_mut().unwrap().insert(
+            "bypass_steps".to_owned(),
+            serde_json::json!(["plan", "review"]),
+        );
+        let parsed: TaskOptions = serde_json::from_value(legacy_value).unwrap();
+        assert_eq!(parsed, TaskOptions::default());
+        assert!(
+            serde_json::to_value(&parsed)
+                .unwrap()
+                .get("bypass_steps")
+                .is_none()
+        );
     }
 }

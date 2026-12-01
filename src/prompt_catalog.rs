@@ -627,16 +627,6 @@ impl PromptCatalog {
         snapshot: Option<&PromptSnapshot>,
         values: &PromptValues,
     ) -> Result<String> {
-        self.render_with_verbatim_variable(id, snapshot, values, None)
-    }
-
-    pub(crate) fn render_with_verbatim_variable(
-        &self,
-        id: &str,
-        snapshot: Option<&PromptSnapshot>,
-        values: &PromptValues,
-        verbatim_variable: Option<&str>,
-    ) -> Result<String> {
         if let Some(snapshot) = snapshot
             && snapshot.version != PROMPT_SNAPSHOT_VERSION
         {
@@ -669,9 +659,6 @@ impl PromptCatalog {
             .effective_template(id, snapshot)
             .ok_or_else(|| anyhow!("prompt catalog entry '{id}' has no effective template"))?;
         let mut limits = definition.value_limits();
-        if let Some(name) = verbatim_variable {
-            limits.insert(name.to_owned(), usize::MAX);
-        }
         if snapshot.is_none_or(|snapshot| snapshot.compact_implementation_rework)
             && (id.starts_with("callsite.task.") || id.starts_with("transport."))
         {

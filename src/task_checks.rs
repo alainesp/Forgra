@@ -925,7 +925,7 @@ fn plan_task_migration(
 
     let mut reset_steps = BTreeSet::new();
     for check_step in &check_steps {
-        reset_steps.extend(metadata.enabled_descendants_inclusive(&graph, check_step)?);
+        reset_steps.extend(graph.descendant_step_ids_inclusive(check_step)?);
     }
     let reset_steps = reset_steps.into_iter().collect::<Vec<_>>();
     let reset = reset_steps.iter().any(|step_id| {

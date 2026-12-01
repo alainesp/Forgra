@@ -216,23 +216,27 @@ fn antigravity_limits_track_composer_detached_mixed_run_and_active_chat() {
         WorkflowNodeOverride {
             harness: Some(HarnessKind::Antigravity),
             model: Some("Gemini 4 Neon".into()),
-            bypass: true,
             ..Default::default()
         },
     );
     assert_eq!(
         models_footer(&mut app, 100),
-        ["Agy Argon wk 93%", "Agy 3P 5h 15% wk 39%"]
+        [
+            "Agy 5h 82% wk 64%",
+            "Agy Argon wk 93%",
+            "Agy 3P 5h 15% wk 39%"
+        ]
     );
     let saved_options = app.workflow_options(&id);
     let graph = app.workflow_graph_for_id(&id).unwrap();
     app.workflow_overrides
         .get_mut(&id)
         .unwrap()
-        .entry("checks".into())
-        .or_default()
-        .bypass = true;
-    assert_eq!(models_footer(&mut app, 100), ["Agy Argon wk 93%"]);
+        .remove("review");
+    assert_eq!(
+        models_footer(&mut app, 100),
+        ["Agy 5h 82% wk 64%", "Agy Argon wk 93%"]
+    );
     let (key, task_id) = seed_detached_active_task(&mut app, &root, &id);
     let metadata_path = task_metadata_path(&task_root(&root, task_id));
     let mut metadata: TaskMetadata = read_json(&metadata_path).unwrap();

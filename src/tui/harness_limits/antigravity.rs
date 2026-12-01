@@ -338,13 +338,10 @@ fn workflow_models(
     config: &crate::harness_config::ForgraConfig,
     catalog: &HarnessCatalog,
 ) -> Vec<Option<String>> {
-    let bypassed = graph
-        .bypassed_step_ids(options.bypass_steps())
-        .unwrap_or_default();
     graph
         .steps()
         .iter()
-        .filter(|step| composer_workflow_step_has_profile(step) && !bypassed.contains(&step.id))
+        .filter(|step| composer_workflow_step_has_profile(step))
         .filter_map(|step| {
             let (harness, options) = resolved_step_harness_options(step, options, config, catalog);
             (harness.real_kind() == HarnessKind::Antigravity).then_some(options.model)

@@ -262,7 +262,6 @@ pub(super) struct WorkflowNodeOverride {
     pub(super) skill: Option<StepSkillOverride>,
     pub(super) commands: Option<Vec<Vec<String>>>,
     pub(super) automation: Option<StepAutomationMode>,
-    pub(super) bypass: bool,
 }
 
 impl WorkflowNodeOverride {
@@ -276,10 +275,7 @@ impl WorkflowNodeOverride {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        !self.has_harness_override()
-            && self.commands.is_none()
-            && self.automation.is_none()
-            && !self.bypass
+        !self.has_harness_override() && self.commands.is_none() && self.automation.is_none()
     }
 }
 
@@ -862,7 +858,6 @@ fn tui_config_from_document(document: ValidatedTuiDocument) -> TuiConfig {
                                 skill: node.skill,
                                 commands: node.commands,
                                 automation: node.automation,
-                                bypass: node.bypass,
                             },
                         )
                     })
@@ -1245,9 +1240,6 @@ fn workflow_overrides_config_value(overrides: &WorkflowOverrides) -> serde_json:
             }
             if let Some(automation) = override_config.automation {
                 value.insert("automation".to_owned(), serde_json::json!(automation));
-            }
-            if override_config.bypass {
-                value.insert("bypass".to_owned(), serde_json::Value::Bool(true));
             }
             if !value.is_empty() {
                 step_values.insert(step_id.clone(), serde_json::Value::Object(value));

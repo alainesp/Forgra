@@ -9,7 +9,7 @@ pub(crate) fn reset_rework_descendants(
     graph: &WorkflowGraph,
     implement_step: &str,
 ) -> Result<()> {
-    let reset_ids = metadata.enabled_descendants_inclusive(graph, implement_step)?;
+    let reset_ids = graph.descendant_step_ids_inclusive(implement_step)?;
     for step_id in reset_ids {
         metadata.update_step(&step_id, |step_meta| {
             step_meta.reset_for_retry();

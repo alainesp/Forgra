@@ -8640,7 +8640,6 @@ fn startup_recovery_converts_start_manifest_to_resume_and_preserves_run_options(
         BTreeMap::new(),
     )
     .with_step_automation_overrides([("step".to_owned(), StepAutomationMode::Manual)])
-    .with_bypass_steps(["review".to_owned()])
     .with_automation(TaskAutomationMode::Automatic)
     .with_serial(true);
     let manifest =
@@ -28154,7 +28153,6 @@ fn workflow_overrides_config_parses_and_saves() {
         Some(StepSkillOverride::Skill("grill-me".to_owned()))
     );
     assert_eq!(plan.automation, Some(StepAutomationMode::Automatic));
-    assert!(plan.bypass);
     let review = config
         .workflow_overrides
         .get("plan_implement_review")
@@ -28205,9 +28203,10 @@ fn workflow_overrides_config_parses_and_saves() {
         value["workflow_overrides"]["plan_implement_review"]["run_checks"]["approval_policy"],
         "full_access"
     );
-    assert_eq!(
-        value["workflow_overrides"]["plan_implement_review"]["plan"]["bypass"],
-        true
+    assert!(
+        value["workflow_overrides"]["plan_implement_review"]["plan"]
+            .get("bypass")
+            .is_none()
     );
     assert_eq!(
         value["workflow_overrides"]["plan_implement_review"]["plan"]["skill"],
@@ -37045,7 +37044,7 @@ fn composer_image_only_workflow_submit_retains_attachment_in_task_metadata() {
 }
 
 #[test]
-fn composer_workflow_image_submit_with_saved_stale_bypass_keeps_draft_open() {
+fn composer_workflow_image_submit_ignores_legacy_saved_bypass_override() {
     let (_temp, root) = temp_git_root();
     write_tui_config(
         &root,
@@ -37062,16 +37061,10 @@ fn composer_workflow_image_submit_with_saved_stale_bypass_keeps_draft_open() {
 
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     assert!(!app.handle_key(enter, &app_tx, &log_tx).unwrap());
-    assert_eq!(
-        app.error_message.as_deref(),
-        Some("bypass step 'removed_step' does not exist in workflow graph")
-    );
-    assert_eq!(app.composer.prompt, "Inspect this screenshot");
-    assert_eq!(app.composer.image_attachments.len(), 1);
-    assert!(render_to_text(&mut app, 80, 24).contains("image-1.png"));
-    assert!(app.active_tasks.is_empty());
-    assert_eq!(task_metadata_count(&root), 0);
-    assert!(!forgra_root(&root).join("tmp/composer-attachments").exists());
+    assert!(app.error_message.is_none());
+    assert!(app.composer.image_attachments.is_empty());
+    assert_eq!(app.active_tasks.len(), 1);
+    assert_eq!(task_metadata_count(&root), 1);
 }
 
 #[test]
@@ -37185,45 +37178,6 @@ fn composer_workflow_image_submit_blocks_known_text_only_antigravity_model_befor
     assert!(app.active_tasks.is_empty());
     assert_eq!(task_metadata_count(&root), 0);
     assert!(!forgra_root(&root).join("tmp/composer-attachments").exists());
-
-    app.error_message = None;
-    app.composer.prompt = "/serial inspect this".to_owned();
-    app.update_workflow_node_override("plan_implement_review", "plan", |node| node.bypass = true);
-    app.handle_key(
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-
-    assert_eq!(
-        app.error_message.as_deref(),
-        Some(
-            "Antigravity model 'text-only' is advertised as text-only and cannot receive image attachments"
-        )
-    );
-    assert_eq!(app.composer.image_attachments.len(), 1);
-    assert!(app.active_tasks.is_empty());
-    assert_eq!(task_metadata_count(&root), 0);
-    assert!(!forgra_root(&root).join("tmp/composer-attachments").exists());
-
-    assert_eq!(app.composer.prompt, "/serial inspect this");
-    app.update_workflow_node_override("plan_implement_review", "checks", |node| node.bypass = true);
-    app.handle_key(
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    let active = app
-        .active_tasks
-        .values()
-        .next()
-        .expect("bypassing checks also skips its review descendant");
-    let metadata = read_active_task_metadata(active);
-    assert_eq!(metadata.step("review").unwrap().status, StepStatus::Skipped);
-    assert_eq!(metadata.input.unwrap().image_attachments.len(), 1);
-    assert!(app.composer.image_attachments.is_empty());
 }
 
 #[test]
@@ -44220,7 +44174,7 @@ fn workflow_composer_renders_mermaid_preview_with_compact_labels() {
     for step_title in ["PLAN", "IMPLEMENT", "CHECKS", "REVIEW", "GIT"] {
         assert!(strip_text.contains(step_title), "missing {step_title}");
     }
-    assert_eq!(strip_text.matches("✓").count(), graph.steps().len());
+    assert!(!strip_text.contains("✓"));
     assert!(!strip_text.contains("☑"));
     assert!(!strip_text.contains("☐"));
     assert!(!strip_text.contains("·"));
@@ -44841,67 +44795,52 @@ fn workflow_composer_connector_automation_click_toggles_and_clears_overrides() {
 }
 
 #[test]
-fn workflow_composer_checkbox_markers_follow_icon_mode_and_align_left() {
+fn workflow_composer_nodes_center_titles_without_checkbox_markers() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     let workflow_id = app.composer.workflow_id.clone();
 
-    for (icon_mode, checked_marker, empty_marker) in [
-        (IconMode::Ascii, "[x]", "[ ]"),
-        (IconMode::Unicode, "✓", "·"),
-        (IconMode::Nerd, "", ""),
+    for (icon_mode, forbidden_markers) in [
+        (IconMode::Ascii, ["[x]", "[ ]"]),
+        (IconMode::Unicode, ["✓", "·"]),
+        (IconMode::Nerd, ["", ""]),
     ] {
         app.icon_mode = icon_mode;
         app.workflow_overrides.clear();
         let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
         let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
-        let checked_steps = ["plan", "checks", "git"]
-            .into_iter()
-            .inspect(|&step_id| {
-                let node = layout
-                    .nodes
-                    .iter()
-                    .find(|node| node.step_id == step_id)
-                    .unwrap();
-                let step_index = graph
-                    .steps()
-                    .iter()
-                    .position(|step| step.id == step_id)
-                    .unwrap();
-                let node_layout = layout
-                    .layout
-                    .nodes
-                    .iter()
-                    .find(|node| node.step_index == step_index)
-                    .unwrap();
-                assert_composer_title_row_centered(node, checked_marker, step_id);
-                assert_eq!(
-                    composer_workflow_marker_slot_x(node_layout, node),
-                    node_layout.x.saturating_add(2)
-                );
-            })
-            .collect::<Vec<_>>();
-        assert!(!layout.layout.source.contains(checked_marker));
+        for step_id in ["plan", "checks", "git"] {
+            let node = layout
+                .nodes
+                .iter()
+                .find(|node| node.step_id == step_id)
+                .unwrap();
+            assert_eq!(node.title, step_id.to_ascii_uppercase());
+            assert!(
+                UnicodeWidthStr::width(node.title.as_str()) <= COMPOSER_WORKFLOW_NODE_ROW_MAX_WIDTH
+            );
+        }
         let buffer = render_to_buffer(&mut app, 260, 30);
         let preview = app.layout.composer_workflow_preview_area.unwrap();
         let preview_text = (preview.y..preview.y.saturating_add(preview.height))
             .map(|y| buffer_row_text(&buffer, y, preview.x, preview.width))
             .collect::<Vec<_>>()
             .join("\n");
-        assert_eq!(
-            preview_text.matches(checked_marker).count(),
-            graph.steps().len(),
-            "{preview_text:?}"
-        );
-        for step_id in checked_steps {
+        for marker in forbidden_markers {
+            assert!(
+                !preview_text.contains(marker),
+                "unexpected checkbox marker {marker:?} in {preview_text:?}"
+            );
+        }
+        for step_id in ["plan", "checks", "git"] {
             assert!(
                 preview_text.contains(&step_id.to_ascii_uppercase()),
-                "missing checked title {step_id:?} in {preview_text:?}"
+                "missing title {step_id:?} in {preview_text:?}"
             );
-            let hit = composer_workflow_field_hit(&app, step_id, ComposerWorkflowField::Bypass);
+            let title = composer_workflow_title_hit(&app, step_id);
             assert_eq!(
-                buffer_row_text(&buffer, hit.area.y, hit.area.x, hit.area.width),
-                checked_marker
+                buffer_row_text(&buffer, title.area.y, title.area.x, title.area.width),
+                step_id.to_ascii_uppercase()
             );
         }
         let harness = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Harness);
@@ -44949,86 +44888,7 @@ fn workflow_composer_checkbox_markers_follow_icon_mode_and_align_left() {
             ),
             "high"
         );
-
-        app.workflow_overrides
-            .entry(workflow_id.clone())
-            .or_default()
-            .entry("plan".to_owned())
-            .or_default()
-            .bypass = true;
-        let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
-        let plan = layout
-            .nodes
-            .iter()
-            .find(|node| node.step_id == "plan")
-            .unwrap();
-        let plan_layout = layout
-            .layout
-            .nodes
-            .iter()
-            .find(|node| node.step_index == 0)
-            .unwrap();
-        assert_composer_title_row_centered(plan, empty_marker, "plan");
-        assert_eq!(
-            composer_workflow_marker_slot_x(plan_layout, plan),
-            plan_layout.x.saturating_add(2)
-        );
-        assert!(!layout.layout.source.contains(empty_marker));
-        let buffer = render_to_buffer(&mut app, 260, 30);
-        let preview = app.layout.composer_workflow_preview_area.unwrap();
-        let preview_text = (preview.y..preview.y.saturating_add(preview.height))
-            .map(|y| buffer_row_text(&buffer, y, preview.x, preview.width))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert_eq!(
-            preview_text.matches(empty_marker).count(),
-            1,
-            "{preview_text:?}"
-        );
-        assert!(
-            preview_text.contains("PLAN"),
-            "missing unchecked title in {preview_text:?}"
-        );
-        let hit = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Bypass);
-        assert_eq!(
-            buffer_row_text(&buffer, hit.area.y, hit.area.x, hit.area.width),
-            empty_marker
-        );
     }
-}
-
-fn assert_composer_title_row_centered(
-    node: &ComposerWorkflowNodeVisual,
-    marker: &str,
-    step_id: &str,
-) {
-    let title_text = step_id.to_ascii_uppercase();
-    let title_start = node.title.find(&title_text).unwrap();
-    let title_column = UnicodeWidthStr::width(&node.title[..title_start]);
-    let marker_gap = &node.title[node.marker_width..title_start];
-    let row_width = UnicodeWidthStr::width(node.title.as_str());
-    let title_width = UnicodeWidthStr::width(title_text.as_str());
-    let centered_column = row_width.saturating_sub(title_width) / 2;
-
-    assert_eq!(node.step_id, step_id);
-    assert_eq!(node.marker_text, marker);
-    assert!(!node.title.contains(marker));
-    assert!(
-        node.title
-            .chars()
-            .take(node.marker_width)
-            .all(|ch| ch == ' ')
-    );
-    assert!(marker_gap.chars().all(|ch| ch == ' '));
-    assert!(UnicodeWidthStr::width(marker_gap) >= 2);
-    assert_eq!(node.marker_start, 0);
-    assert_eq!(node.marker_width, UnicodeWidthStr::width(marker).max(1));
-    assert_eq!(title_column, centered_column.max(node.marker_width + 2));
-    assert!(
-        node.title
-            .lines()
-            .all(|row| UnicodeWidthStr::width(row) <= COMPOSER_WORKFLOW_NODE_ROW_MAX_WIDTH)
-    );
 }
 
 #[test]
@@ -45078,92 +44938,6 @@ fn workflow_composer_preview_scroll_reveals_later_steps() {
 }
 
 #[test]
-fn workflow_composer_skipped_node_uses_empty_checkbox_affordance_and_muted_text() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root);
-    app.icon_mode = IconMode::Unicode;
-    app.palette.accent = Color::Rgb(10, 20, 30);
-    app.palette.success = Color::Rgb(40, 50, 60);
-    app.palette.skipped = Color::Rgb(90, 91, 92);
-
-    let active_buffer = render_to_buffer(&mut app, 160, 24);
-    let active_bypass_hit =
-        composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Bypass);
-    assert_eq!(
-        active_buffer[(active_bypass_hit.area.x, active_bypass_hit.area.y)].symbol(),
-        "✓"
-    );
-    assert_eq!(
-        active_buffer[(active_bypass_hit.area.x, active_bypass_hit.area.y)].fg,
-        app.palette.success
-    );
-
-    app.workflow_overrides
-        .entry(app.composer.workflow_id.clone())
-        .or_default()
-        .entry("plan".to_owned())
-        .or_default()
-        .bypass = true;
-
-    let workflow_id = app.composer.workflow_id.clone();
-    let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
-    let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
-    let plan = layout
-        .nodes
-        .iter()
-        .find(|node| node.step_id == "plan")
-        .unwrap();
-    assert_eq!(plan.marker_text, "·");
-    assert!(!plan.title.contains("·"));
-    assert!(
-        plan.title
-            .chars()
-            .take(plan.marker_width)
-            .all(|ch| ch == ' ')
-    );
-    assert!(!layout.layout.source.contains("✓"));
-    assert!(!layout.layout.source.contains("·"));
-    assert!(layout.layout.source.contains("class S0 composerSkipped"));
-    assert!(
-        layout
-            .layout
-            .source
-            .contains("classDef composerSkipped stroke:")
-    );
-    assert!(
-        !layout
-            .layout
-            .source
-            .contains("classDef composerSkipped fill:")
-    );
-
-    let buffer = render_to_buffer(&mut app, 160, 24);
-    let bypass_hit = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Bypass);
-    let model_hit = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Model);
-    let preview = app.layout.composer_workflow_preview_area.unwrap();
-
-    assert_eq!(buffer[(preview.x, preview.y)].fg, app.palette.skipped);
-    assert_eq!(buffer[(preview.x, preview.y)].bg, Color::Reset);
-    assert_eq!(buffer[(bypass_hit.area.x, bypass_hit.area.y)].symbol(), "·");
-    assert_eq!(
-        buffer[(bypass_hit.area.x, bypass_hit.area.y)].fg,
-        app.palette.accent
-    );
-    assert_eq!(
-        buffer[(bypass_hit.area.x, bypass_hit.area.y)].bg,
-        Color::Reset
-    );
-    assert_eq!(
-        buffer[(model_hit.area.x, model_hit.area.y)].fg,
-        app.palette.skipped
-    );
-    assert_eq!(
-        buffer[(model_hit.area.x, model_hit.area.y)].bg,
-        Color::Reset
-    );
-}
-
-#[test]
 fn workflow_composer_header_segments_open_mode_and_target_selectors() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
@@ -45194,66 +44968,12 @@ fn workflow_composer_header_segments_open_mode_and_target_selectors() {
 }
 
 #[test]
-fn workflow_composer_step_fields_open_popovers_and_skip_persists() {
+fn workflow_composer_step_fields_open_popovers() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     render_to_text(&mut app, 260, 24);
     let workflow_id = app.composer.workflow_id.clone();
 
-    let bypass = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Bypass);
-    app.handle_mouse_event(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        bypass
-            .area
-            .x
-            .saturating_add(bypass.area.width)
-            .saturating_add(1),
-        bypass.area.y,
-    ));
-    assert!(
-        !app.workflow_overrides
-            .get(&workflow_id)
-            .and_then(|steps| steps.get("plan"))
-            .is_some_and(|override_config| override_config.bypass)
-    );
-
-    app.handle_mouse_event(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        bypass.area.x,
-        bypass.area.y,
-    ));
-    assert!(
-        app.workflow_overrides
-            .get(&workflow_id)
-            .and_then(|steps| steps.get("plan"))
-            .is_some_and(|override_config| override_config.bypass)
-    );
-    assert!(
-        app.workflow_options(&workflow_id)
-            .bypass_steps()
-            .contains("plan")
-    );
-
-    render_to_text(&mut app, 260, 24);
-    let bypass = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Bypass);
-    app.handle_mouse_event(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        bypass.area.x,
-        bypass.area.y,
-    ));
-    assert!(
-        !app.workflow_overrides
-            .get(&workflow_id)
-            .and_then(|steps| steps.get("plan"))
-            .is_some_and(|override_config| override_config.bypass)
-    );
-    assert!(
-        !app.workflow_options(&workflow_id)
-            .bypass_steps()
-            .contains("plan")
-    );
-
-    render_to_text(&mut app, 260, 24);
     let harness = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Harness);
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
@@ -45768,14 +45488,10 @@ fn workflow_composer_step_title_hit_opens_menu_without_stealing_inline_fields() 
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     render_to_text(&mut app, 260, 24);
-    let workflow_id = app.composer.workflow_id.clone();
 
     let title = composer_workflow_title_hit(&app, "plan");
-    let bypass = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Bypass);
     let harness = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Harness);
 
-    assert_eq!(title.area.y, bypass.area.y);
-    assert!(title.area.x > bypass.area.x.saturating_add(bypass.area.width));
     assert_ne!(title.area.y, harness.area.y);
 
     app.handle_mouse_event(mouse(
@@ -45799,25 +45515,6 @@ fn workflow_composer_step_title_hit_opens_menu_without_stealing_inline_fields() 
     assert!(matches!(
         app.composer.popover,
         Some(ComposerPopover::WorkflowHarness { ref step_id, .. }) if step_id == "plan"
-    ));
-
-    app.composer.popover = None;
-    render_to_text(&mut app, 260, 24);
-    let bypass = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Bypass);
-    app.handle_mouse_event(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        bypass.area.x,
-        bypass.area.y,
-    ));
-    assert!(
-        app.workflow_overrides
-            .get(&workflow_id)
-            .and_then(|steps| steps.get("plan"))
-            .is_some_and(|override_config| override_config.bypass)
-    );
-    assert!(!matches!(
-        app.composer.popover,
-        Some(ComposerPopover::WorkflowTitleMenu { .. })
     ));
 }
 
@@ -46917,7 +46614,6 @@ fn workflow_composer_run_options_include_step_overrides_without_role_overrides()
                 skill: None,
                 commands: None,
                 automation: None,
-                bypass: true,
             },
         );
     let workflow_id = app.composer.workflow_id.clone();
@@ -46949,7 +46645,6 @@ fn workflow_composer_run_options_include_step_overrides_without_role_overrides()
                 && override_config.model.as_deref() == Some("git-commit-model")
                 && override_config.effort.as_deref() == Some("high"))
     );
-    assert!(options.bypass_steps().contains("plan"));
     assert_eq!(
         options.git_delivery().copied(),
         Some(TaskDeliveryOptions::task_branch(true))
@@ -47172,19 +46867,16 @@ fn workflow_graph_layout_centers_top_down_single_lane_nodes() {
         &[
             WorkflowNodeVisualState {
                 selected: false,
-                bypassed: false,
                 overridden: false,
                 automation: StepAutomationMode::Automatic,
             },
             WorkflowNodeVisualState {
                 selected: false,
-                bypassed: false,
                 overridden: false,
                 automation: StepAutomationMode::Automatic,
             },
             WorkflowNodeVisualState {
                 selected: false,
-                bypassed: false,
                 overridden: false,
                 automation: StepAutomationMode::Automatic,
             },
@@ -47230,25 +46922,21 @@ fn workflow_graph_layout_keeps_branch_layers_uncentered() {
         &[
             WorkflowNodeVisualState {
                 selected: false,
-                bypassed: false,
                 overridden: false,
                 automation: StepAutomationMode::Manual,
             },
             WorkflowNodeVisualState {
                 selected: false,
-                bypassed: false,
                 overridden: false,
                 automation: StepAutomationMode::Automatic,
             },
             WorkflowNodeVisualState {
                 selected: false,
-                bypassed: false,
                 overridden: false,
                 automation: StepAutomationMode::Automatic,
             },
             WorkflowNodeVisualState {
                 selected: false,
-                bypassed: false,
                 overridden: false,
                 automation: StepAutomationMode::Automatic,
             },
@@ -47288,19 +46976,16 @@ fn workflow_mermaid_class_defs_use_theme_palette_tokens() {
         &[
             WorkflowNodeVisualState {
                 selected: false,
-                bypassed: false,
                 overridden: false,
                 automation: StepAutomationMode::Manual,
             },
             WorkflowNodeVisualState {
                 selected: false,
-                bypassed: false,
                 overridden: false,
                 automation: StepAutomationMode::Automatic,
             },
             WorkflowNodeVisualState {
                 selected: false,
-                bypassed: false,
                 overridden: false,
                 automation: StepAutomationMode::Automatic,
             },
@@ -47344,11 +47029,6 @@ fn workflow_mermaid_class_defs_use_theme_palette_tokens() {
     assert!(
         layout
             .source
-            .contains("classDef bypassed fill:#101112,stroke:#131415,color:#161718")
-    );
-    assert!(
-        layout
-            .source
             .contains("classDef overridden fill:#0a0b0c,stroke:#191a1b,color:#070809")
     );
     assert!(
@@ -47366,19 +47046,16 @@ fn workflow_mermaid_graph_direction_and_ascii_badges_are_responsive() {
         &[
             WorkflowNodeVisualState {
                 selected: false,
-                bypassed: false,
                 overridden: false,
                 automation: StepAutomationMode::Manual,
             },
             WorkflowNodeVisualState {
                 selected: false,
-                bypassed: false,
                 overridden: false,
                 automation: StepAutomationMode::Automatic,
             },
             WorkflowNodeVisualState {
                 selected: false,
-                bypassed: false,
                 overridden: false,
                 automation: StepAutomationMode::Automatic,
             },
@@ -47429,26 +47106,23 @@ fn workflow_mermaid_graph_direction_and_ascii_badges_are_responsive() {
 }
 
 #[test]
-fn workflow_mermaid_graph_marks_selected_overridden_and_bypassed_nodes() {
+fn workflow_mermaid_graph_marks_selected_and_overridden_nodes() {
     let graph = workflow_render_test_graph();
     let visuals = workflow_test_visuals(
         &graph,
         &[
             WorkflowNodeVisualState {
                 selected: true,
-                bypassed: false,
                 overridden: false,
                 automation: StepAutomationMode::Manual,
             },
             WorkflowNodeVisualState {
                 selected: false,
-                bypassed: false,
                 overridden: true,
                 automation: StepAutomationMode::Automatic,
             },
             WorkflowNodeVisualState {
                 selected: false,
-                bypassed: true,
                 overridden: false,
                 automation: StepAutomationMode::Automatic,
             },
@@ -47465,7 +47139,7 @@ fn workflow_mermaid_graph_marks_selected_overridden_and_bypassed_nodes() {
 
     assert!(layout.source.contains("class S0 selected"));
     assert!(layout.source.contains("class S1 overridden"));
-    assert!(layout.source.contains("class S2 bypassed"));
+    assert!(layout.source.contains("class S2 readonly"));
     assert!(layout.source.contains("S0 -->|✋| S1"));
     assert!(layout.source.contains("S1 -->|⚡| S2"));
     assert!(
@@ -47473,11 +47147,7 @@ fn workflow_mermaid_graph_marks_selected_overridden_and_bypassed_nodes() {
             .source
             .contains("IMPLEMENT\nH auto ● ◆\nfake-codex /  / ")
     );
-    assert!(
-        layout
-            .source
-            .contains("REVIEW\nH auto ○ skip\nfake-codex /  / ")
-    );
+    assert!(layout.source.contains("REVIEW\nH auto ○\nfake-codex /  / "));
 }
 
 #[test]
@@ -47501,7 +47171,6 @@ fn workflow_node_visual_truncates_rows_and_uses_tool_description() {
         0,
         WorkflowNodeVisualState {
             selected: false,
-            bypassed: false,
             overridden: false,
             automation: StepAutomationMode::Manual,
         },

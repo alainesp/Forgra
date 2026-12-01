@@ -886,19 +886,6 @@ impl TaskDependencyMetadata {
 }
 
 impl TaskMetadata {
-    pub(crate) fn enabled_descendants_inclusive(
-        &self,
-        graph: &WorkflowGraph,
-        root_step: &str,
-    ) -> Result<Vec<String>> {
-        let mut steps = graph.descendant_step_ids_inclusive(root_step)?;
-        if let Some(options) = &self.runtime_options {
-            let bypassed = graph.bypassed_step_ids(options.bypass_steps())?;
-            steps.retain(|id| !bypassed.contains(id));
-        }
-        Ok(steps)
-    }
-
     pub(crate) fn compact_implementation_rework(&self) -> bool {
         self.prompt_snapshot
             .as_deref()

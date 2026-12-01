@@ -197,13 +197,11 @@ impl TuiApp {
             .steps()
             .iter()
             .map(|step| {
-                let bypassed = self.effective_workflow_step_bypass(workflow_id, step);
                 let automation = self.effective_workflow_step_automation(workflow_id, step);
                 let profile = composer_workflow_step_has_profile(step)
                     .then(|| profiles.display_profile(step));
                 composer_workflow_node_visual(
                     step,
-                    bypassed,
                     automation,
                     self.icon_mode,
                     profile.as_ref(),
@@ -279,11 +277,6 @@ impl TuiApp {
             .unwrap_or(step.automation)
     }
 
-    pub(super) fn effective_workflow_step_bypass(&self, workflow_id: &str, step: &Step) -> bool {
-        self.workflow_node_override(workflow_id, &step.id)
-            .is_some_and(|override_config| override_config.bypass)
-    }
-
     pub(super) fn workflow_step_skill_label(&self, workflow_id: &str, step: &Step) -> String {
         match self
             .workflow_node_override(workflow_id, &step.id)
@@ -335,7 +328,6 @@ impl TuiApp {
         let mut harness_overrides = Vec::new();
         let mut command_overrides = Vec::new();
         let mut automation_overrides = Vec::new();
-        let mut bypass_steps = Vec::new();
         if let Some(steps) = self.workflow_overrides.get(workflow_id) {
             for (step_id, override_config) in steps {
                 if override_config.has_harness_override() {
@@ -359,14 +351,10 @@ impl TuiApp {
                 if let Some(automation) = override_config.automation {
                     automation_overrides.push((step_id.clone(), automation));
                 }
-                if override_config.bypass {
-                    bypass_steps.push(step_id.clone());
-                }
             }
         }
         TaskOptions::with_runtime_overrides(harness_overrides, command_overrides, BTreeMap::new())
             .with_step_automation_overrides(automation_overrides)
-            .with_bypass_steps(bypass_steps)
             .with_git_delivery(self.effective_workflow_git_delivery(workflow_id))
     }
 
@@ -649,11 +637,7 @@ pub(super) struct ComposerWorkflowNodeVisual {
     pub(super) step_id: String,
     pub(super) title: String,
     pub(super) detail: String,
-    pub(super) marker_text: String,
-    pub(super) marker_start: usize,
-    pub(super) marker_width: usize,
     pub(super) detail_segments: Vec<ComposerWorkflowDetailSegment>,
-    pub(super) checked: bool,
     automation: StepAutomationMode,
     pub(super) connector_label: String,
     style: WorkflowNodeStyle,
@@ -786,7 +770,6 @@ pub(super) fn workflow_graph_layout(graph: &WorkflowGraph) -> WorkflowGraphLayou
                 index,
                 WorkflowNodeVisualState {
                     selected: false,
-                    bypassed: false,
                     overridden: false,
                     automation: step.automation,
                 },
@@ -1095,23 +1078,6 @@ pub(super) fn workflow_graph_node_label_x(
         .saturating_add(interior_width.saturating_sub(label_width) / 2)
 }
 
-pub(super) fn composer_workflow_marker_slot_x(
-    node_layout: &WorkflowGraphNodeLayout,
-    node: &ComposerWorkflowNodeVisual,
-) -> usize {
-    workflow_graph_node_label_x(node_layout, display_width(&node.title))
-        .saturating_add(node.marker_start)
-}
-
-pub(super) fn composer_workflow_checkbox_style(checked: bool, palette: ThemePalette) -> Style {
-    let color = if checked {
-        palette.success
-    } else {
-        palette.accent
-    };
-    Style::default().fg(color)
-}
-
 fn mermaid_label_escape(label: &str) -> String {
     label.replace('\\', "\\\\").replace('"', "'")
 }
@@ -1128,7 +1094,6 @@ fn workflow_mermaid_node_height(node: &mermaid_text::Node) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct WorkflowNodeVisualState {
     pub(super) selected: bool,
-    pub(super) bypassed: bool,
     pub(super) overridden: bool,
     pub(super) automation: StepAutomationMode,
 }
@@ -1144,23 +1109,19 @@ pub(super) struct WorkflowNodeVisual {
 #[cfg(test)]
 pub(super) const WORKFLOW_NODE_ROW_MAX_WIDTH: usize = 34;
 pub(super) const COMPOSER_WORKFLOW_NODE_ROW_MAX_WIDTH: usize = 44;
-const COMPOSER_WORKFLOW_CHECKBOX_GAP_WIDTH: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkflowNodeStyle {
     ReadOnly,
     Mutating,
-    Bypassed,
     Overridden,
     Selected,
-    ComposerSkipped,
 }
 
 impl WorkflowNodeStyle {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 4] = [
         Self::ReadOnly,
         Self::Mutating,
-        Self::Bypassed,
         Self::Overridden,
         Self::Selected,
     ];
@@ -1169,10 +1130,8 @@ impl WorkflowNodeStyle {
         match self {
             Self::ReadOnly => "readonly",
             Self::Mutating => "mutating",
-            Self::Bypassed => "bypassed",
             Self::Overridden => "overridden",
             Self::Selected => "selected",
-            Self::ComposerSkipped => "composerSkipped",
         }
     }
 }
@@ -1196,8 +1155,6 @@ fn workflow_node_visual_with_profile(
 ) -> WorkflowNodeVisual {
     let style = if state.selected {
         WorkflowNodeStyle::Selected
-    } else if state.bypassed {
-        WorkflowNodeStyle::Bypassed
     } else if state.overridden {
         WorkflowNodeStyle::Overridden
     } else if step.mode == StepMode::Mutating {
@@ -1223,21 +1180,14 @@ fn workflow_node_visual_with_profile(
 
 fn composer_workflow_node_visual(
     step: &Step,
-    bypassed: bool,
     automation: StepAutomationMode,
     icon_mode: IconMode,
     profile: Option<&HarnessProfile>,
     density: ComposerWorkflowLabelDensity,
 ) -> ComposerWorkflowNodeVisual {
-    let checked = !bypassed;
-    let marker_text = composer_workflow_marker_text(icon_mode, checked);
-    let marker_width = display_width(marker_text).max(1);
     let (detail, detail_segments) = composer_workflow_detail_row(step, profile, density);
-    let (title, marker_start) =
-        composer_workflow_title_row(&step.id, marker_width, display_width(&detail));
-    let style = if bypassed {
-        WorkflowNodeStyle::ComposerSkipped
-    } else if step.mode == StepMode::Mutating {
+    let title = composer_workflow_title_row(&step.id);
+    let style = if step.mode == StepMode::Mutating {
         WorkflowNodeStyle::Mutating
     } else {
         WorkflowNodeStyle::ReadOnly
@@ -1247,52 +1197,18 @@ fn composer_workflow_node_visual(
         step_id: step.id.clone(),
         title,
         detail,
-        marker_text: marker_text.to_owned(),
-        marker_start,
-        marker_width,
         detail_segments,
-        checked,
         automation,
         connector_label: workflow_connector_automation_icon(automation, icon_mode).to_owned(),
         style,
     }
 }
 
-fn composer_workflow_marker_text(icon_mode: IconMode, checked: bool) -> &'static str {
-    match (icon_mode, checked) {
-        (IconMode::Ascii, true) => "[x]",
-        (IconMode::Ascii, false) => "[ ]",
-        (IconMode::Unicode, true) => "✓",
-        (IconMode::Unicode, false) => "·",
-        (IconMode::Nerd, true) => "",
-        (IconMode::Nerd, false) => "",
-    }
-}
-
-fn composer_workflow_title_row(
-    step_id: &str,
-    marker_width: usize,
-    detail_width: usize,
-) -> (String, usize) {
-    let title_max_width = COMPOSER_WORKFLOW_NODE_ROW_MAX_WIDTH
-        .saturating_sub(marker_width + COMPOSER_WORKFLOW_CHECKBOX_GAP_WIDTH);
-    let title_label = step_id.to_ascii_uppercase();
-    let title_text = truncate_display_width_ascii(&title_label, title_max_width);
-    let title_text_width = display_width(&title_text);
-    let required_width = marker_width + COMPOSER_WORKFLOW_CHECKBOX_GAP_WIDTH + title_text_width;
-    let row_width = detail_width
-        .max(required_width)
-        .min(COMPOSER_WORKFLOW_NODE_ROW_MAX_WIDTH);
-    let title_start = row_width
-        .saturating_sub(title_text_width)
-        .saturating_div(2)
-        .max(marker_width + COMPOSER_WORKFLOW_CHECKBOX_GAP_WIDTH);
-
-    let mut title = " ".repeat(marker_width);
-    title.push_str(&" ".repeat(title_start.saturating_sub(marker_width)));
-    title.push_str(&title_text);
-    title.push_str(&" ".repeat(row_width.saturating_sub(display_width(&title))));
-    (title, 0)
+fn composer_workflow_title_row(step_id: &str) -> String {
+    truncate_display_width_ascii(
+        &step_id.to_ascii_uppercase(),
+        COMPOSER_WORKFLOW_NODE_ROW_MAX_WIDTH,
+    )
 }
 
 fn composer_workflow_detail_row(
@@ -1433,9 +1349,6 @@ fn workflow_node_badges(
         workflow_step_automation_badge(state.automation, icon_mode),
         workflow_step_mode_icon(step.mode, icon_mode),
     ];
-    if state.bypassed {
-        badges.push(workflow_bypass_badge());
-    }
     if state.overridden {
         badges.push(workflow_override_badge(icon_mode));
     }
@@ -1474,11 +1387,6 @@ fn workflow_connector_automation_icon(
 }
 
 #[cfg(test)]
-fn workflow_bypass_badge() -> &'static str {
-    "skip"
-}
-
-#[cfg(test)]
 fn workflow_override_badge(icon_mode: IconMode) -> &'static str {
     match icon_mode {
         IconMode::Ascii => "*",
@@ -1501,11 +1409,6 @@ fn workflow_mermaid_node_style(
             mermaid_rgb_from_color(palette.warning, mermaid_text::types::Rgb(230, 180, 0)),
             mermaid_rgb_from_color(palette.text, mermaid_text::types::Rgb(230, 230, 230)),
         ),
-        WorkflowNodeStyle::Bypassed => (
-            mermaid_rgb_from_color(palette.diff_delete_bg, mermaid_text::types::Rgb(88, 35, 35)),
-            mermaid_rgb_from_color(palette.skipped, mermaid_text::types::Rgb(120, 120, 120)),
-            mermaid_rgb_from_color(palette.muted, mermaid_text::types::Rgb(150, 150, 150)),
-        ),
         WorkflowNodeStyle::Overridden => (
             mermaid_rgb_from_color(palette.diff_modify_bg, mermaid_text::types::Rgb(84, 70, 22)),
             mermaid_rgb_from_color(palette.renamed, mermaid_text::types::Rgb(200, 80, 200)),
@@ -1516,14 +1419,9 @@ fn workflow_mermaid_node_style(
             mermaid_rgb_from_color(palette.accent, mermaid_text::types::Rgb(0, 180, 180)),
             mermaid_rgb_from_color(palette.selection_fg, mermaid_text::types::Rgb(0, 0, 0)),
         ),
-        WorkflowNodeStyle::ComposerSkipped => (
-            mermaid_text::types::Rgb(0, 0, 0),
-            mermaid_rgb_from_color(palette.skipped, mermaid_text::types::Rgb(120, 120, 120)),
-            mermaid_rgb_from_color(palette.skipped, mermaid_text::types::Rgb(120, 120, 120)),
-        ),
     };
     mermaid_text::types::NodeStyle {
-        fill: (style != WorkflowNodeStyle::ComposerSkipped).then_some(fill),
+        fill: Some(fill),
         stroke: Some(stroke),
         color: Some(color),
     }

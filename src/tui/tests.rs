@@ -36879,6 +36879,43 @@ fn composer_paste_shortcut_reports_unsupported_image_without_mutating_composer()
 }
 
 #[test]
+fn composer_clipboard_errors_surface_in_error_message_without_exiting() {
+    struct ResetClipboardError;
+    impl Drop for ResetClipboardError {
+        fn drop(&mut self) {
+            set_test_clipboard_error(None);
+        }
+    }
+    let _reset = ResetClipboardError;
+    set_test_clipboard_error(Some("display clipboard unavailable".to_owned()));
+
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.composer.set_prompt("draft".to_owned());
+    assert!(!app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap());
+
+    assert!(!app.handle_key(ctrl_key('c'), &app_tx, &log_tx).unwrap());
+    assert!(
+        app.error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("copy failed")
+                && message.contains("display clipboard unavailable")),
+        "unexpected copy error message: {:?}",
+        app.error_message
+    );
+
+    assert!(!app.handle_key(ctrl_key('v'), &app_tx, &log_tx).unwrap());
+    assert!(
+        app.error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("paste failed")
+                && message.contains("display clipboard unavailable")),
+        "unexpected paste error message: {:?}",
+        app.error_message
+    );
+}
+
+#[test]
 fn composer_paste_shortcut_inserts_text_when_clipboard_has_no_image() {
     set_test_clipboard_image(None);
     let (_temp, root) = temp_root();
@@ -53260,9 +53297,8 @@ fn process_success_exit_auto_closes_when_reader_finishes_first() {
     assert!(!app.tabs.iter().any(|tab| tab.id == tab_id));
 }
 
-#[cfg(windows)]
 #[test]
-fn windows_conpty_process_zero_exit_drains_and_closes_tab() {
+fn pty_process_zero_exit_drains_and_closes_tab() {
     let (_temp, root) = temp_root();
     let exe = build_fake_harness_executable(&root, "terminal-clean-exit", 0);
     let mut app = test_app(root);
@@ -56761,7 +56797,6 @@ std::process::exit({exit_code});
     exe.into_std_path_buf()
 }
 
-#[cfg(windows)]
 fn pump_tui_messages_until_tab_closes(
     app: &mut TuiApp,
     app_rx: &mut mpsc::UnboundedReceiver<TuiMessage>,

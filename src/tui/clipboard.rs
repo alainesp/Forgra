@@ -1,9 +1,13 @@
 use super::*;
 
+#[cfg(any(unix, test))]
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 #[cfg(test)]
 use std::cell::RefCell;
 #[cfg(any(test, windows))]
 use std::io::Cursor;
+#[cfg(all(unix, not(test)))]
+use std::io::IsTerminal;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct ClipboardImage {
@@ -19,8 +23,13 @@ pub(in crate::tui) enum ClipboardContent {
     UnsupportedImage(String),
 }
 
-#[cfg(all(windows, not(test)))]
 const UNSUPPORTED_CLIPBOARD_IMAGE_MESSAGE: &str = "unsupported clipboard image format";
+
+#[cfg(any(unix, test))]
+const OSC52_MAX_ENCODED_BYTES: usize = 100_000;
+
+#[cfg(all(target_os = "linux", not(test)))]
+static LINUX_CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
 
 #[cfg(test)]
 thread_local! {
@@ -28,6 +37,7 @@ thread_local! {
         text: None,
         image: None,
         unsupported_image: None,
+        error: None,
     }) };
 }
 
@@ -36,36 +46,113 @@ struct TestClipboardState {
     text: Option<String>,
     image: Option<ClipboardImage>,
     unsupported_image: Option<String>,
+    error: Option<String>,
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+fn with_system_clipboard<T>(
+    mut op: impl FnMut(&mut arboard::Clipboard) -> std::result::Result<T, arboard::Error>,
+) -> std::result::Result<T, arboard::Error> {
+    let mut slot = LINUX_CLIPBOARD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(clipboard) = slot.as_mut() {
+        match op(clipboard) {
+            Ok(value) => return Ok(value),
+            Err(
+                error @ (arboard::Error::ContentNotAvailable | arboard::Error::ConversionFailure),
+            ) => return Err(error),
+            Err(_) => {
+                *slot = None;
+            }
+        }
+    }
+    let mut clipboard = arboard::Clipboard::new()?;
+    let result = op(&mut clipboard);
+    if result.is_ok()
+        || matches!(
+            result,
+            Err(arboard::Error::ContentNotAvailable | arboard::Error::ConversionFailure)
+        )
+    {
+        *slot = Some(clipboard);
+    }
+    result
+}
+
+#[cfg(all(not(target_os = "linux"), not(test)))]
+fn with_system_clipboard<T>(
+    mut op: impl FnMut(&mut arboard::Clipboard) -> std::result::Result<T, arboard::Error>,
+) -> std::result::Result<T, arboard::Error> {
+    let mut clipboard = arboard::Clipboard::new()?;
+    op(&mut clipboard)
 }
 
 #[cfg(not(test))]
 pub(in crate::tui) fn set_clipboard_text(text: &str) -> Result<()> {
-    let mut clipboard = arboard::Clipboard::new().context("opening system clipboard")?;
-    clipboard
-        .set_text(text.to_owned())
-        .context("writing system clipboard")
+    let result = with_system_clipboard(|clipboard| clipboard.set_text(text.to_owned()));
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            #[cfg(unix)]
+            {
+                if io::stdout().is_terminal() {
+                    let sequence = osc52_copy_sequence(text).with_context(|| {
+                        format!("system clipboard unavailable ({error}) and OSC 52 fallback failed")
+                    })?;
+                    let mut stdout = io::stdout().lock();
+                    stdout
+                        .write_all(sequence.as_bytes())
+                        .and_then(|_| stdout.flush())
+                        .with_context(|| {
+                            format!(
+                                "system clipboard unavailable ({error}) and writing OSC 52 fallback failed"
+                            )
+                        })?;
+                    return Ok(());
+                }
+            }
+            Err(error).context("writing system clipboard")
+        }
+    }
 }
 
 #[cfg(not(test))]
 pub(in crate::tui) fn read_clipboard_content() -> Result<Option<ClipboardContent>> {
-    let mut clipboard = arboard::Clipboard::new().context("opening system clipboard")?;
-    if let Some(image) =
-        ignore_content_not_available(clipboard.get_image(), "reading system clipboard image")?
-    {
-        return Ok(Some(ClipboardContent::Image(ClipboardImage {
-            width: image.width,
-            height: image.height,
-            bytes: image.bytes.into_owned(),
-        })));
+    if let Some(content) = classify_arboard_image_result(
+        with_system_clipboard(|clipboard| clipboard.get_image()),
+        cfg!(windows),
+    )? {
+        return Ok(Some(content));
     }
     #[cfg(windows)]
     if let Some(content) = read_windows_bitmap_clipboard_content()? {
         return Ok(Some(content));
     }
-    Ok(
-        ignore_content_not_available(clipboard.get_text(), "reading system clipboard text")?
-            .map(ClipboardContent::Text),
-    )
+    Ok(ignore_content_not_available(
+        with_system_clipboard(|clipboard| clipboard.get_text()),
+        "reading system clipboard text",
+    )?
+    .map(ClipboardContent::Text))
+}
+
+fn classify_arboard_image_result(
+    result: std::result::Result<arboard::ImageData<'_>, arboard::Error>,
+    allow_windows_bitmap_fallback: bool,
+) -> Result<Option<ClipboardContent>> {
+    match result {
+        Ok(image) => Ok(Some(ClipboardContent::Image(ClipboardImage {
+            width: image.width,
+            height: image.height,
+            bytes: image.bytes.into_owned(),
+        }))),
+        Err(arboard::Error::ContentNotAvailable) => Ok(None),
+        Err(arboard::Error::ConversionFailure) if allow_windows_bitmap_fallback => Ok(None),
+        Err(arboard::Error::ConversionFailure) => Ok(Some(ClipboardContent::UnsupportedImage(
+            UNSUPPORTED_CLIPBOARD_IMAGE_MESSAGE.to_owned(),
+        ))),
+        Err(error) => Err(error).context("reading system clipboard image"),
+    }
 }
 
 #[cfg(not(test))]
@@ -80,19 +167,40 @@ fn ignore_content_not_available<T>(
     }
 }
 
+#[cfg(any(unix, test))]
+fn osc52_copy_sequence(text: &str) -> Result<String> {
+    let encoded_len = text.len().div_ceil(3).saturating_mul(4);
+    if encoded_len > OSC52_MAX_ENCODED_BYTES {
+        bail!(
+            "clipboard text ({} bytes, {} base64 bytes) exceeds OSC 52 fallback limit ({OSC52_MAX_ENCODED_BYTES} base64 bytes)",
+            text.len(),
+            encoded_len
+        );
+    }
+    let encoded = BASE64_STANDARD.encode(text.as_bytes());
+    Ok(format!("\x1b]52;c;{encoded}\x07"))
+}
+
 #[cfg(test)]
 pub(in crate::tui) fn set_clipboard_text(text: &str) -> Result<()> {
     TEST_CLIPBOARD.with(|clipboard| {
-        clipboard.borrow_mut().text = Some(text.to_owned());
-    });
-    Ok(())
+        let mut clipboard = clipboard.borrow_mut();
+        if let Some(error) = clipboard.error.as_deref() {
+            bail!("{error}");
+        }
+        clipboard.text = Some(text.to_owned());
+        Ok(())
+    })
 }
 
 #[cfg(test)]
 pub(in crate::tui) fn read_clipboard_content() -> Result<Option<ClipboardContent>> {
-    Ok(TEST_CLIPBOARD.with(|clipboard| {
+    TEST_CLIPBOARD.with(|clipboard| {
         let clipboard = clipboard.borrow();
-        clipboard
+        if let Some(error) = clipboard.error.as_deref() {
+            bail!("{error}");
+        }
+        Ok(clipboard
             .image
             .clone()
             .map(ClipboardContent::Image)
@@ -102,8 +210,15 @@ pub(in crate::tui) fn read_clipboard_content() -> Result<Option<ClipboardContent
                     .clone()
                     .map(ClipboardContent::UnsupportedImage)
             })
-            .or_else(|| clipboard.text.clone().map(ClipboardContent::Text))
-    }))
+            .or_else(|| clipboard.text.clone().map(ClipboardContent::Text)))
+    })
+}
+
+#[cfg(test)]
+pub(in crate::tui) fn set_test_clipboard_error(error: Option<String>) {
+    TEST_CLIPBOARD.with(|clipboard| {
+        clipboard.borrow_mut().error = error;
+    });
 }
 
 #[cfg(test)]
@@ -213,6 +328,43 @@ mod tests {
         assert_eq!(
             decode_bmp_clipboard_image(&tiny_bmp_bytes()).unwrap(),
             tiny_clipboard_image()
+        );
+    }
+
+    #[test]
+    fn osc52_copy_sequence_encodes_standard_sequence() {
+        assert_eq!(
+            osc52_copy_sequence("hello").unwrap(),
+            "\x1b]52;c;aGVsbG8=\x07"
+        );
+    }
+
+    #[test]
+    fn osc52_copy_sequence_enforces_encoded_payload_limit() {
+        let max_raw = (OSC52_MAX_ENCODED_BYTES / 4) * 3;
+        let max_payload = "x".repeat(max_raw);
+        assert!(osc52_copy_sequence(&max_payload).is_ok());
+
+        let oversized = "x".repeat(max_raw + 1);
+        let error = osc52_copy_sequence(&oversized).unwrap_err();
+        assert!(error.to_string().contains("OSC 52 fallback limit"));
+    }
+
+    #[test]
+    fn arboard_image_conversion_failure_maps_to_unsupported_image_on_non_windows() {
+        assert_eq!(
+            classify_arboard_image_result(Err(arboard::Error::ConversionFailure), false).unwrap(),
+            Some(ClipboardContent::UnsupportedImage(
+                UNSUPPORTED_CLIPBOARD_IMAGE_MESSAGE.to_owned()
+            ))
+        );
+        assert_eq!(
+            classify_arboard_image_result(Err(arboard::Error::ConversionFailure), true).unwrap(),
+            None
+        );
+        assert_eq!(
+            classify_arboard_image_result(Err(arboard::Error::ContentNotAvailable), false).unwrap(),
+            None
         );
     }
 

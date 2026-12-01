@@ -27,7 +27,7 @@ pub(crate) fn normalize_shell_command_display(command: &str) -> String {
     normalize_shell_command_display_with_depth(command, MAX_UNWRAP_DEPTH)
 }
 
-pub(crate) fn normalize_codex_powershell_wrapper_lines(text: &str) -> String {
+pub(crate) fn normalize_codex_shell_wrapper_lines(text: &str) -> String {
     let mut normalized = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
         let (body, line_ending) = if let Some(body) = line.strip_suffix("\r\n") {
@@ -37,13 +37,13 @@ pub(crate) fn normalize_codex_powershell_wrapper_lines(text: &str) -> String {
         } else {
             (line, "")
         };
-        normalized.push_str(&normalize_codex_powershell_wrapper_line(body));
+        normalized.push_str(&normalize_codex_shell_wrapper_line(body));
         normalized.push_str(line_ending);
     }
     normalized
 }
 
-fn normalize_codex_powershell_wrapper_line(line: &str) -> String {
+fn normalize_codex_shell_wrapper_line(line: &str) -> String {
     let leading_len = line.len() - line.trim_start_matches(char::is_whitespace).len();
     let trailing_start = line.trim_end_matches(char::is_whitespace).len();
     if leading_len >= trailing_start {
@@ -54,7 +54,7 @@ fn normalize_codex_powershell_wrapper_line(line: &str) -> String {
     let (marker, command) = trimmed
         .strip_prefix("$ ")
         .map_or(("", trimmed), |command| ("$ ", command));
-    if !is_powershell_command(command) {
+    if !is_codex_shell_wrapper_command(command) {
         return line.to_owned();
     }
     let command = normalize_shell_command_display(command);
@@ -69,9 +69,12 @@ fn normalize_codex_powershell_wrapper_line(line: &str) -> String {
     )
 }
 
-fn is_powershell_command(command: &str) -> bool {
+fn is_codex_shell_wrapper_command(command: &str) -> bool {
     lex_command_line_token(command, 0).is_some_and(|(executable, _)| {
-        known_shell_name(&executable.text) == Some(KnownShell::PowerShell)
+        matches!(
+            known_shell_name(&executable.text),
+            Some(KnownShell::PowerShell | KnownShell::Posix)
+        )
     })
 }
 
@@ -419,16 +422,26 @@ fn cmd_payload_index(tokens: &[Token]) -> Option<usize> {
 }
 
 fn posix_payload_index(tokens: &[Token]) -> Option<usize> {
-    for (index, token) in tokens.iter().enumerate().skip(1) {
+    let mut index = 1;
+    while let Some(token) = tokens.get(index) {
         let arg = token.text.as_str();
-        let has_command_flag = arg == "-c"
-            || arg
-                .strip_prefix('-')
-                .filter(|flags| !flags.starts_with('-'))
-                .is_some_and(|flags| flags.chars().any(|flag| flag == 'c'));
-        if has_command_flag {
-            return (index + 1 < tokens.len()).then_some(index + 1);
+        if arg == "--" {
+            return None;
         }
+        if matches!(arg, "--login" | "--noprofile" | "--norc") {
+            index += 1;
+            continue;
+        }
+        let flags = arg
+            .strip_prefix('-')
+            .filter(|flags| !flags.is_empty() && !flags.starts_with('-'))?;
+        if !flags.chars().all(|flag| matches!(flag, 'l' | 'c')) {
+            return None;
+        }
+        if flags.contains('c') {
+            return (index + 2 == tokens.len()).then_some(index + 1);
+        }
+        index += 1;
     }
     None
 }
@@ -895,8 +908,41 @@ mod tests {
         );
 
         assert_eq!(
-            normalize_codex_powershell_wrapper_lines(&text),
+            normalize_codex_shell_wrapper_lines(&text),
             "  Get-ChildItem src  \r\n\t$ Get-ChildItem src\nGet-ChildItem interactive\n$ Get-ChildItem profile\nembedded \"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -Command \"Get-ChildItem src\"\n  pwsh.exe  \n"
+        );
+    }
+
+    #[test]
+    fn normalizes_complete_posix_shell_wrapper_lines() {
+        let bash = "/bin/bash -lc 'git status --short'";
+        let bash_split_flags = "bash -l -c 'git status --short'";
+        let bash_login = "bash --login --noprofile --norc -c 'git status --short'";
+        let sh = r#"sh -c "cargo test""#;
+        let script = "bash build.sh -c release";
+        let trailing = "bash -lc 'cat $0' /etc/passwd";
+        let rcfile = "bash --rcfile evil.sh -ic 'pwd'";
+        let text = format!(
+            "  {bash}  \n$ {sh}\n{bash_split_flags}\n{bash_login}\nmentions {bash}\n  bash  \n{script}\n{trailing}\n{rcfile}\n"
+        );
+
+        assert_eq!(
+            normalize_codex_shell_wrapper_lines(&text),
+            format!(
+                "  git status --short  \n$ cargo test\ngit status --short\ngit status --short\nmentions {bash}\n  bash  \n{script}\n{trailing}\n{rcfile}\n"
+            )
+        );
+        assert_eq!(
+            command_display_from_value(&json!(["bash", "-lc", "cat $1", "_", "/etc/passwd"])),
+            Some("bash -lc 'cat $1' _ /etc/passwd".to_owned())
+        );
+        assert_eq!(
+            normalize_shell_command_display("sh /tmp/pwn.sh -c pwd"),
+            "sh /tmp/pwn.sh -c pwd"
+        );
+        assert_eq!(
+            normalize_shell_command_display("bash -- -c pwd"),
+            "bash -- -c pwd"
         );
     }
 

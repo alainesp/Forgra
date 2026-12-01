@@ -132,7 +132,7 @@ fn command_text(params: &Value) -> Option<String> {
 
 fn has_shell_control_tokens(command: &str) -> bool {
     [
-        "&&", "||", "|", ";", "&", "`", "$(", "<(", ">", "<", "\n", "\r",
+        "&&", "||", "|", ";", "&", "`", "$", "<(", ">", "<", "\n", "\r",
     ]
     .iter()
     .any(|token| command.contains(token))
@@ -189,6 +189,10 @@ fn allowlisted_command_decision(
         "get-content" | "get-childitem" | "get-location" => {
             powershell_read_command_decision(words, workspace)
         }
+        "pwd" => posix_pwd_command_decision(words),
+        "ls" => posix_ls_command_decision(words, workspace),
+        "cat" => posix_cat_command_decision(words, workspace),
+        "head" | "tail" => posix_head_tail_command_decision(words, workspace),
         "cargo" => cargo_fmt_command_decision(words, workspace),
         "npm" | "pnpm" | "yarn" => CommandAllowlistDecision::Ask {
             reason: "command is not on the safe allowlist".to_owned(),
@@ -308,6 +312,150 @@ fn powershell_read_command_decision(
         return command_shape_ask();
     }
     validate_content_read_path_operands(&operands, workspace)
+}
+
+fn posix_pwd_command_decision(words: &[String]) -> CommandAllowlistDecision {
+    if words.len() == 1 {
+        CommandAllowlistDecision::Allowed
+    } else {
+        command_shape_ask()
+    }
+}
+
+fn posix_ls_command_decision(words: &[String], workspace: &Utf8Path) -> CommandAllowlistDecision {
+    let mut operands = Vec::new();
+    let mut after_double_dash = false;
+    for word in words.iter().skip(1).map(String::as_str) {
+        if after_double_dash {
+            operands.push(word);
+        } else if word == "--" {
+            after_double_dash = true;
+        } else if word.starts_with('-') {
+            if !posix_ls_switch(word) {
+                return command_shape_ask();
+            }
+        } else {
+            operands.push(word);
+        }
+    }
+    if operands.is_empty() {
+        return command_shape_ask();
+    }
+    validate_content_read_path_operands(&operands, workspace)
+}
+
+fn posix_ls_switch(option: &str) -> bool {
+    match option {
+        "--all" | "--almost-all" | "--human-readable" | "--classify" | "--directory"
+        | "--reverse" => true,
+        _ => option
+            .strip_prefix('-')
+            .filter(|flags| !flags.is_empty() && !flags.starts_with('-'))
+            .is_some_and(|flags| {
+                flags.chars().all(|ch| {
+                    matches!(
+                        ch,
+                        '1' | 'a' | 'A' | 'l' | 'h' | 'F' | 'd' | 't' | 'r' | 'S'
+                    )
+                })
+            }),
+    }
+}
+
+fn posix_cat_command_decision(words: &[String], workspace: &Utf8Path) -> CommandAllowlistDecision {
+    let mut operands = Vec::new();
+    let mut after_double_dash = false;
+    for word in words.iter().skip(1).map(String::as_str) {
+        if after_double_dash {
+            operands.push(word);
+        } else if word == "--" {
+            after_double_dash = true;
+        } else if word.starts_with('-') {
+            if !posix_cat_switch(word) {
+                return command_shape_ask();
+            }
+        } else {
+            operands.push(word);
+        }
+    }
+    if operands.is_empty() || operands.contains(&"-") {
+        return command_shape_ask();
+    }
+    validate_content_read_path_operands(&operands, workspace)
+}
+
+fn posix_cat_switch(option: &str) -> bool {
+    match option {
+        "--number" | "--number-nonblank" | "--squeeze-blank" => true,
+        _ => option
+            .strip_prefix('-')
+            .filter(|flags| !flags.is_empty() && !flags.starts_with('-'))
+            .is_some_and(|flags| flags.chars().all(|ch| matches!(ch, 'n' | 'b' | 's'))),
+    }
+}
+
+fn posix_head_tail_command_decision(
+    words: &[String],
+    workspace: &Utf8Path,
+) -> CommandAllowlistDecision {
+    let mut operands = Vec::new();
+    let mut after_double_dash = false;
+    let mut index = 1;
+    while index < words.len() {
+        let word = words[index].as_str();
+        if after_double_dash {
+            operands.push(word);
+            index += 1;
+            continue;
+        }
+        if word == "--" {
+            after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        if matches!(word, "-q" | "--quiet" | "--silent" | "-v" | "--verbose") {
+            index += 1;
+            continue;
+        }
+        if matches!(word, "-n" | "--lines" | "-c" | "--bytes") {
+            let Some(count) = words.get(index + 1).map(String::as_str) else {
+                return command_shape_ask();
+            };
+            if !posix_positive_count(count) {
+                return command_shape_ask();
+            }
+            index += 2;
+            continue;
+        }
+        if let Some(count) = word
+            .strip_prefix("--lines=")
+            .or_else(|| word.strip_prefix("--bytes="))
+            .or_else(|| word.strip_prefix("-n").filter(|value| !value.is_empty()))
+            .or_else(|| word.strip_prefix("-c").filter(|value| !value.is_empty()))
+        {
+            if !posix_positive_count(count) {
+                return command_shape_ask();
+            }
+            index += 1;
+            continue;
+        }
+        if word.starts_with('-') {
+            return command_shape_ask();
+        }
+        operands.push(word);
+        index += 1;
+    }
+    if operands.is_empty() || operands.contains(&"-") {
+        return command_shape_ask();
+    }
+    validate_content_read_path_operands(&operands, workspace)
+}
+
+fn posix_positive_count(value: &str) -> bool {
+    let digits = value.strip_prefix('+').unwrap_or(value);
+    !digits.is_empty()
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+        && digits.bytes().any(|byte| byte != b'0')
 }
 
 fn rg_read_command_decision(words: &[String], workspace: &Utf8Path) -> CommandAllowlistDecision {
@@ -443,9 +591,10 @@ fn command_path_operand_uses_pattern_syntax(path: &str) -> bool {
     path.starts_with(":(")
         || path.starts_with(":!")
         || path.starts_with(":^")
+        || path.starts_with('~')
         || path
             .chars()
-            .any(|ch| matches!(ch, '*' | '?' | '[' | ']' | '{' | '}'))
+            .any(|ch| matches!(ch, '*' | '?' | '[' | ']' | '{' | '}' | '$'))
 }
 
 fn command_path_error_reason(path: &str, error: WorkspacePathError) -> String {
@@ -460,6 +609,7 @@ fn command_path_error_reason(path: &str, error: WorkspacePathError) -> String {
         WorkspacePathError::SymlinkAncestor => {
             format!("command path operand crosses an existing symlink: {path}")
         }
+        #[cfg(windows)]
         WorkspacePathError::InvalidWindowsPath => {
             format!("command path operand uses an unsafe Windows path form: {path}")
         }
@@ -602,6 +752,7 @@ enum WorkspacePathError {
     Escapes,
     Sensitive,
     SymlinkAncestor,
+    #[cfg(windows)]
     InvalidWindowsPath,
     Unreadable,
     RootUnavailable,
@@ -1077,6 +1228,7 @@ fn file_path_error_reason(path: &str, error: WorkspacePathError) -> String {
         WorkspacePathError::SymlinkAncestor => {
             format!("file path crosses an existing symlink: {path}")
         }
+        #[cfg(windows)]
         WorkspacePathError::InvalidWindowsPath => {
             format!("file path uses an unsafe Windows path form: {path}")
         }
@@ -1099,6 +1251,7 @@ fn write_path_error_reason(path: &str, error: WorkspacePathError) -> String {
         WorkspacePathError::SymlinkAncestor => {
             format!("write permission path crosses an existing symlink: {path}")
         }
+        #[cfg(windows)]
         WorkspacePathError::InvalidWindowsPath => {
             format!("write permission path uses an unsafe Windows path form: {path}")
         }
@@ -1599,6 +1752,96 @@ mod tests {
             &json!({ "command": "Get-ChildItem link/new.txt" }),
             &workspace,
         ));
+        assert_reject(codex_approval_decision(
+            ApprovalPolicy::Auto,
+            "item/commandExecution/requestApproval",
+            &json!({ "command": "bash -lc 'cat link/new.txt'" }),
+            &workspace,
+        ));
+    }
+
+    #[test]
+    fn auto_approval_supports_conservative_posix_read_commands() {
+        let temp = tempdir().unwrap();
+        let workspace = utf8_path(temp.path().join("repo"));
+        std::fs::create_dir_all(workspace.join("src").as_std_path()).unwrap();
+        std::fs::write(
+            workspace.join("src/lib.rs").as_std_path(),
+            "pub fn a() {}\n",
+        )
+        .unwrap();
+
+        for approved in [
+            json!({ "command": "bash -lc 'pwd'" }),
+            json!({ "command": "bash -lc 'ls -la src'" }),
+            json!({ "command": "sh -c 'cat -n src/lib.rs'" }),
+            json!({ "command": "bash -lc 'head -n 20 src/lib.rs'" }),
+            json!({ "command": "bash -lc 'tail -n +5 src/lib.rs'" }),
+            json!({ "command": ["bash", "-lc", "head --lines=10 -- src/lib.rs"] }),
+        ] {
+            assert!(
+                matches!(
+                    codex_approval_decision(
+                        ApprovalPolicy::Auto,
+                        "item/commandExecution/requestApproval",
+                        &approved,
+                        &workspace,
+                    ),
+                    CodexApprovalDecision::Approve { .. }
+                ),
+                "expected POSIX command to be auto-approved: {approved}"
+            );
+        }
+
+        for ask in [
+            json!({ "command": "bash -lc 'pwd -P'" }),
+            json!({ "command": "bash -lc 'ls'" }),
+            json!({ "command": "bash -lc 'ls .'" }),
+            json!({ "command": "bash -lc 'cat'" }),
+            json!({ "command": "bash -lc 'cat -'" }),
+            json!({ "command": "bash -lc 'cat -- -'" }),
+            json!({ "command": "bash -lc 'head -n 5 -- -'" }),
+            json!({ "command": "bash -lc 'tail -n 5 -- -'" }),
+            json!({ "command": "bash -lc 'tail -f src/lib.rs'" }),
+            json!({ "command": "bash -lc 'head -n 0 src/lib.rs'" }),
+            json!({ "command": "bash -lc 'cat src/lib.rs | head -n 5'" }),
+            json!({ "command": "sh /tmp/evil.sh -c pwd" }),
+            json!({ "command": "bash --rcfile evil.sh -ic 'cat src/lib.rs'" }),
+            json!({ "command": "bash -lc 'cat $0' /etc/passwd" }),
+            json!({ "command": ["bash", "-lc", "cat $1", "_", ".env"] }),
+            json!({ "command": "bash -lc 'cat $HOME/.bashrc'" }),
+            json!({ "command": "bash -lc 'rg $PAT src'" }),
+        ] {
+            assert!(
+                matches!(
+                    codex_approval_decision(
+                        ApprovalPolicy::Auto,
+                        "item/commandExecution/requestApproval",
+                        &ask,
+                        &workspace,
+                    ),
+                    CodexApprovalDecision::Ask { .. }
+                ),
+                "expected POSIX command to ask: {ask}"
+            );
+        }
+
+        for rejected in [
+            json!({ "command": "bash -lc 'cat ../secret.txt'" }),
+            json!({ "command": "bash -lc 'cat .git/config'" }),
+            json!({ "command": "bash -lc 'ls src/*.rs'" }),
+            json!({ "command": "bash -lc 'head -n 5 .env'" }),
+            json!({ "command": "bash -lc 'cat ~/.bashrc'" }),
+            json!({ "command": "bash -lc 'ls ~'" }),
+            json!({ "command": "bash -lc 'cat ~root/.profile'" }),
+        ] {
+            assert_reject(codex_approval_decision(
+                ApprovalPolicy::Auto,
+                "item/commandExecution/requestApproval",
+                &rejected,
+                &workspace,
+            ));
+        }
     }
 
     fn utf8_path(path: std::path::PathBuf) -> Utf8PathBuf {

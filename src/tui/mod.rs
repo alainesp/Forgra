@@ -49,7 +49,7 @@ mod deps {
         trust_codex_profile,
     };
     pub(super) use crate::command_display::{
-        normalize_codex_powershell_wrapper_lines, normalize_shell_command_display,
+        normalize_codex_shell_wrapper_lines, normalize_shell_command_display,
     };
     pub(super) use crate::doctor::{DoctorReport, run_doctor};
     pub(super) use crate::git::{GitRepo, WorktreePruneReport, discover_forgra_state_root};

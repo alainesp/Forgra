@@ -355,13 +355,39 @@ fn resolve_default_shell() -> (ShellKind, PathBuf) {
     (ShellKind::Cmd, PathBuf::from("cmd.exe"))
 }
 
+#[cfg(any(not(windows), test))]
+pub(super) fn shell_kind_for_unix_shell(path: &Path) -> ShellKind {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_ascii_lowercase);
+    match name.as_deref() {
+        Some("pwsh" | "pwsh.exe") => ShellKind::PowerShell,
+        _ => ShellKind::Sh,
+    }
+}
+
+#[cfg(any(not(windows), test))]
+fn resolve_unix_shell_from(
+    env_shell: Option<&std::ffi::OsStr>,
+    resolve_bin: impl Fn(&std::ffi::OsStr) -> Option<PathBuf>,
+) -> (ShellKind, PathBuf) {
+    if let Some(shell) = env_shell.filter(|value| !value.is_empty())
+        && let Some(resolved) = resolve_bin(shell)
+    {
+        return (shell_kind_for_unix_shell(&resolved), resolved);
+    }
+    if let Some(bash) = resolve_bin(std::ffi::OsStr::new("bash")) {
+        return (ShellKind::Sh, bash);
+    }
+    (ShellKind::Sh, PathBuf::from("sh"))
+}
+
 #[cfg(not(windows))]
 fn resolve_default_shell() -> (ShellKind, PathBuf) {
-    std::env::var_os("SHELL")
-        .map(PathBuf::from)
-        .filter(|path| !path.as_os_str().is_empty())
-        .map(|path| (ShellKind::Sh, path))
-        .unwrap_or_else(|| (ShellKind::Sh, PathBuf::from("sh")))
+    resolve_unix_shell_from(std::env::var_os("SHELL").as_deref(), |name| {
+        which::which(name).ok()
+    })
 }
 
 pub(super) fn spawn_process_tab(
@@ -448,4 +474,54 @@ fn shell_label(command: &Path) -> String {
 
 pub(super) fn truncate_title(value: &str, max_chars: usize) -> String {
     truncate_display_width_ascii(value, max_chars)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_shell_kind_distinguishes_pwsh_from_posix_shells() {
+        assert_eq!(
+            shell_kind_for_unix_shell(Path::new("/usr/bin/pwsh")),
+            ShellKind::PowerShell
+        );
+        assert_eq!(
+            shell_kind_for_unix_shell(Path::new("/bin/bash")),
+            ShellKind::Sh
+        );
+        assert_eq!(
+            shell_kind_for_unix_shell(Path::new("/usr/bin/zsh")),
+            ShellKind::Sh
+        );
+        assert_eq!(
+            shell_kind_for_unix_shell(Path::new("/usr/bin/fish")),
+            ShellKind::Sh
+        );
+        assert_eq!(
+            shell_kind_for_unix_shell(Path::new("/bin/sh")),
+            ShellKind::Sh
+        );
+    }
+
+    #[test]
+    fn unix_shell_resolution_requires_executable_lookup_and_falls_back_to_bash_then_sh() {
+        assert_eq!(
+            resolve_unix_shell_from(Some(std::ffi::OsStr::new("/usr/bin/pwsh")), |name| {
+                (name == std::ffi::OsStr::new("/usr/bin/pwsh"))
+                    .then(|| PathBuf::from("/usr/bin/pwsh"))
+            }),
+            (ShellKind::PowerShell, PathBuf::from("/usr/bin/pwsh"))
+        );
+        assert_eq!(
+            resolve_unix_shell_from(Some(std::ffi::OsStr::new("non-executable-file")), |name| {
+                (name == std::ffi::OsStr::new("bash")).then(|| PathBuf::from("/bin/bash"))
+            }),
+            (ShellKind::Sh, PathBuf::from("/bin/bash"))
+        );
+        assert_eq!(
+            resolve_unix_shell_from(None, |_| None),
+            (ShellKind::Sh, PathBuf::from("sh"))
+        );
+    }
 }

@@ -1773,3 +1773,147 @@ fn queue_item() -> QueueItem {
         confirmed: false,
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_tui_sigterm_restores_terminal_and_removes_owner_file() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+    let temp = tempdir().unwrap();
+    let root = utf8_path_buf(temp.path().to_path_buf(), "temp root").unwrap();
+    run_git_status_at(&root, ["init", "--initial-branch=main"]).unwrap();
+
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 30,
+            cols: 120,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_forgra"));
+    command.arg("tui");
+    command.cwd(root.as_str());
+    command.env("TERM", "xterm-256color");
+    command.env("COLORTERM", "truecolor");
+
+    let mut child = pair.slave.spawn_command(command).unwrap();
+    let pid = child.process_id().expect("Unix PTY child PID") as libc::pid_t;
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let mut writer = pair.master.take_writer().unwrap();
+    drop(pair.slave);
+
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let reader_captured = Arc::clone(&captured);
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = [0_u8; 4096];
+        let mut pending = Vec::new();
+        while let Ok(count) = reader.read(&mut buf) {
+            if count == 0 {
+                break;
+            }
+            let chunk = &buf[..count];
+            reader_captured.lock().unwrap().extend_from_slice(chunk);
+            pending.extend_from_slice(chunk);
+            while let Some(pos) = pending.windows(4).position(|window| window == b"\x1b[6n") {
+                let _ = writer.write_all(b"\x1b[1;1R");
+                let _ = writer.flush();
+                pending.drain(..pos + 4);
+            }
+            if pending.len() > 3 {
+                let keep = pending.len() - 3;
+                pending.drain(..keep);
+            }
+        }
+    });
+
+    let owner_path = root.join(".forgra").join("tui-owner.json");
+    let startup_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let saw_dashboard = {
+            let bytes = captured.lock().unwrap();
+            bytes
+                .windows(b"Dashboard".len())
+                .any(|window| window == b"Dashboard")
+        };
+        if owner_path.is_file() && saw_dashboard {
+            break;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!(
+                "TUI exited early during startup: code={} signal={:?}",
+                status.exit_code(),
+                status.signal()
+            );
+        }
+        assert!(
+            Instant::now() < startup_deadline,
+            "TUI did not initialize before timeout; owner_exists={}",
+            owner_path.is_file()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+
+    let exit_deadline = Instant::now() + Duration::from_secs(10);
+    let exit_status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < exit_deadline,
+            "TUI did not exit cleanly after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    drop(pair.master);
+    let _ = reader_handle.join();
+
+    assert!(
+        exit_status.success(),
+        "expected clean exit after SIGTERM, got code={} signal={:?}",
+        exit_status.exit_code(),
+        exit_status.signal()
+    );
+    assert!(
+        !owner_path.exists(),
+        "expected .forgra/tui-owner.json to be removed on SIGTERM"
+    );
+
+    let crashes_dir = root.join(".forgra").join("crashes");
+    if crashes_dir.exists() {
+        let crash_files: Vec<_> = std::fs::read_dir(&crashes_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            crash_files.is_empty(),
+            "unexpected crash reports written after SIGTERM: {crash_files:?}"
+        );
+    }
+
+    let bytes = captured.lock().unwrap();
+    assert!(
+        bytes
+            .windows(b"\x1b[?1049l".len())
+            .any(|window| window == b"\x1b[?1049l"),
+        "expected LeaveAlternateScreen restore sequence in PTY output"
+    );
+    assert!(
+        bytes
+            .windows(b"\x1b[?1006l".len())
+            .any(|window| window == b"\x1b[?1006l"),
+        "expected mouse capture disable sequence in PTY output"
+    );
+    assert!(
+        bytes
+            .windows(b"\x1b[?2004l".len())
+            .any(|window| window == b"\x1b[?2004l"),
+        "expected bracketed paste disable sequence in PTY output"
+    );
+}

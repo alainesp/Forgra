@@ -10,13 +10,19 @@ use termwiz::input::{
 const TERMINAL_MOUSE_CAPTURE_ENABLE_SEQUENCE: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 const TERMINAL_MOUSE_CAPTURE_DISABLE_SEQUENCE: &str =
     "\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
+#[cfg(any(windows, test))]
 const SGR_MOUSE_REPORT_PREFIX: &[u8] = b"\x1b[<";
+#[cfg(any(windows, test))]
 const MAX_SGR_MOUSE_REPORT_LEN: usize = 64;
+#[cfg(any(windows, test))]
 const FOCUS_LOST_REPORT: &[u8] = b"\x1b[O";
+#[cfg(any(windows, test))]
 const FOCUS_GAINED_REPORT: &[u8] = b"\x1b[I";
 #[cfg(any(windows, test))]
 const KEYPAD_ENTER_PREFIX: &[u8] = b"\x1b[57414";
+#[cfg(any(windows, test))]
 const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
+#[cfg(any(windows, test))]
 const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
 
 pub(super) type TuiTerminal = Terminal<CrosstermBackend<io::Stdout>>;
@@ -348,6 +354,7 @@ impl WindowsVtInputConverter {
         events
     }
 
+    #[cfg(windows)]
     fn clear_pending_utf16_surrogate(&mut self) {
         self.pending_utf16_surrogate = None;
     }
@@ -812,13 +819,31 @@ impl TerminalEventReader {
     }
 
     fn poll(&mut self, timeout: Duration) -> Result<bool> {
-        event::poll(timeout).context("poll terminal input")
+        match event::poll(timeout) {
+            Ok(ready) => Ok(ready),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(false),
+            Err(error) => Err(error).context("poll terminal input"),
+        }
     }
 
     fn read_available(&mut self) -> Result<Vec<Event>> {
-        let mut events = vec![event::read().context("read terminal input")?];
-        while event::poll(Duration::ZERO).context("poll terminal input")? {
-            events.push(event::read().context("read terminal input")?);
+        let first = match event::read() {
+            Ok(event) => event,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(Vec::new()),
+            Err(error) => return Err(error).context("read terminal input"),
+        };
+        let mut events = vec![first];
+        loop {
+            match event::poll(Duration::ZERO) {
+                Ok(true) => match event::read() {
+                    Ok(event) => events.push(event),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => break,
+                    Err(error) => return Err(error).context("read terminal input"),
+                },
+                Ok(false) => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => break,
+                Err(error) => return Err(error).context("poll terminal input"),
+            }
         }
         Ok(events)
     }

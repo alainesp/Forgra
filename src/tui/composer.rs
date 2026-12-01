@@ -2874,15 +2874,20 @@ impl TuiApp {
         }
 
         if self.composer.focus == ComposerFocus::Prompt && is_ctrl_char(key, 'c') {
-            if let Some(text) = self.composer.selected_text() {
-                set_clipboard_text(text)?;
+            if let Some(text) = self.composer.selected_text()
+                && let Err(error) = set_clipboard_text(text)
+            {
+                self.error_message = Some(format!("copy failed: {error:#}"));
             }
             return Ok(false);
         }
 
         if self.composer.focus == ComposerFocus::Prompt && composer_paste_shortcut(key) {
-            self.handle_composer_clipboard_paste()?;
-            self.request_file_mention_candidate_refresh_if_needed(app_tx);
+            if let Err(error) = self.handle_composer_clipboard_paste() {
+                self.error_message = Some(format!("paste failed: {error:#}"));
+            } else {
+                self.request_file_mention_candidate_refresh_if_needed(app_tx);
+            }
             return Ok(false);
         }
 

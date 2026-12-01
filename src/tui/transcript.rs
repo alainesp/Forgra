@@ -556,7 +556,7 @@ fn logical_line_count(body: &str) -> usize {
 }
 
 fn push_indented_body_lines(lines: &mut Vec<Line<'static>>, body: &str, style: Style) {
-    let body = normalize_codex_powershell_wrapper_lines(body);
+    let body = normalize_codex_shell_wrapper_lines(body);
     for line in body.lines() {
         lines.push(Line::from(vec![
             Span::styled("   ", style),
@@ -866,7 +866,7 @@ fn push_agent_body_lines_with_options(
     palette: ThemePalette,
     options: SemanticTranscriptRenderOptions,
 ) {
-    let body = normalize_codex_powershell_wrapper_lines(body);
+    let body = normalize_codex_shell_wrapper_lines(body);
     let Some(markdown_options) = options.agent_markdown else {
         push_agent_body_lines(lines, &body, style);
         return;
@@ -948,7 +948,7 @@ fn normalized_agent_body_lines(body: &str) -> Vec<String> {
     let mut prose = Vec::new();
     let mut in_fence = false;
     for line in body.lines() {
-        let display_line = normalize_codex_powershell_wrapper_lines(line);
+        let display_line = normalize_codex_shell_wrapper_lines(line);
         if in_fence {
             normalized.push(display_line);
             if is_fence_line(line) {

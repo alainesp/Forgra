@@ -9,8 +9,83 @@ const DEFAULT_PTY_SIZE: PtySize = PtySize {
 };
 
 pub(super) type PtyWriter = Arc<Mutex<Box<dyn Write + Send>>>;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 pub(super) type PtyKiller = Box<dyn portable_pty::ChildKiller + Send + Sync>;
+
+#[cfg(unix)]
+pub(super) struct PtyKiller {
+    process_group: Option<libc::pid_t>,
+    fallback: Box<dyn portable_pty::ChildKiller + Send + Sync>,
+}
+
+#[cfg(unix)]
+impl PtyKiller {
+    fn for_child(child: &dyn portable_pty::Child) -> Self {
+        let process_group = child
+            .process_id()
+            .and_then(|pid| libc::pid_t::try_from(pid).ok())
+            .filter(|pid| *pid > 0);
+        Self {
+            process_group,
+            fallback: child.clone_killer(),
+        }
+    }
+
+    fn kill(&mut self) -> std::io::Result<()> {
+        self.kill_with_foreground_group(None)
+    }
+
+    fn kill_with_foreground_group(
+        &mut self,
+        foreground_pgid: Option<libc::pid_t>,
+    ) -> std::io::Result<()> {
+        let mut first_error = None;
+        let self_pgid = unsafe { libc::getpgrp() };
+        if let Some(fg_pgid) = foreground_pgid
+            && fg_pgid > 0
+            && fg_pgid != self_pgid
+            && Some(fg_pgid) != self.process_group
+            && let Err(error) = kill_unix_process_group(fg_pgid)
+        {
+            first_error = Some(error);
+        }
+        if let Some(pgid) = self.process_group {
+            if let Err(error) = kill_unix_process_group(pgid)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+            return match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
+        }
+        match self.fallback.kill() {
+            Ok(()) => match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            },
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            },
+            Err(error) => Err(first_error.unwrap_or(error)),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_unix_process_group(pgid: libc::pid_t) -> std::io::Result<()> {
+    let result = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(());
+    }
+    Err(error)
+}
 
 #[cfg(windows)]
 pub(super) struct PtyKiller(std::os::windows::io::OwnedHandle);
@@ -163,7 +238,9 @@ pub(super) fn spawn_pty_tab(config: PtySpawnConfig) -> Result<SpawnedPtyTab> {
             return Err(error).with_context(|| config.spawn_context);
         }
     };
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    let mut killer = PtyKiller::for_child(child.as_ref());
+    #[cfg(not(any(windows, unix)))]
     let mut killer = child.clone_killer();
     #[cfg(windows)]
     let mut killer = match PtyKiller::for_child(child.as_ref()) {
@@ -324,7 +401,17 @@ pub(super) fn kill_pty_process_handles(
     status: &mut PtyStatus,
     drain_state: &mut PtyDrainState,
 ) -> std::result::Result<(), String> {
+    #[cfg(unix)]
+    let foreground_pgid = master
+        .as_deref()
+        .and_then(|master| master.process_group_leader())
+        .filter(|pgid| *pgid > 0);
     let result = match killer {
+        #[cfg(unix)]
+        Some(killer) => killer
+            .kill_with_foreground_group(foreground_pgid)
+            .map_err(|error| error.to_string()),
+        #[cfg(not(unix))]
         Some(killer) => killer.kill().map_err(|error| error.to_string()),
         None => Ok(()),
     };
@@ -444,5 +531,125 @@ mod tests {
         assert_eq!(apply_pty_scrollback_delta(10, 4, 100), 6);
         assert_eq!(apply_pty_scrollback_delta(3, 4, 100), 0);
         assert_eq!(apply_pty_scrollback_delta(10, -4, 12), 12);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_pty_killer_terminates_process_group_and_ignores_esrch() {
+        let pair = native_pty_system().openpty(DEFAULT_PTY_SIZE).unwrap();
+        let mut command = CommandBuilder::new("sh");
+        command.args(["-c", "sleep 30 & echo CHILD_PID=$!; wait"]);
+        let mut child = pair.slave.spawn_command(command).unwrap();
+        let mut killer = PtyKiller::for_child(child.as_ref());
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        drop(pair.slave);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut accumulated = String::new();
+            let mut buf = [0_u8; 256];
+            while let Ok(count) = reader.read(&mut buf) {
+                if count == 0 {
+                    break;
+                }
+                accumulated.push_str(&String::from_utf8_lossy(&buf[..count]));
+                if let Some(rest) = accumulated.split("CHILD_PID=").nth(1) {
+                    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if !digits.is_empty() && rest.len() > digits.len() {
+                        let _ = tx.send(digits);
+                        break;
+                    }
+                }
+            }
+        });
+
+        let descendant_pid: libc::pid_t = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("read descendant PID from PTY")
+            .parse()
+            .expect("valid descendant PID");
+
+        killer.kill().unwrap();
+        let _ = child.wait();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let alive = unsafe { libc::kill(descendant_pid, 0) } == 0
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+            if !alive {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "descendant PID {descendant_pid} survived PTY process-group kill"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Calling kill again after exit must ignore ESRCH cleanly.
+        killer.kill().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_pty_killer_terminates_foreground_job_control_process_group() {
+        let pair = native_pty_system().openpty(DEFAULT_PTY_SIZE).unwrap();
+        let mut command = CommandBuilder::new("sh");
+        command.args([
+            "-m",
+            "-c",
+            "sh -c 'trap \"\" HUP; echo FG_PID=$$; exec sleep 30'",
+        ]);
+        let mut child = pair.slave.spawn_command(command).unwrap();
+        let shell_pid = child.process_id().expect("shell PID") as libc::pid_t;
+        let mut killer = PtyKiller::for_child(child.as_ref());
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        drop(pair.slave);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut accumulated = String::new();
+            let mut buf = [0_u8; 256];
+            while let Ok(count) = reader.read(&mut buf) {
+                if count == 0 {
+                    break;
+                }
+                accumulated.push_str(&String::from_utf8_lossy(&buf[..count]));
+                if let Some(rest) = accumulated.split("FG_PID=").nth(1) {
+                    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if !digits.is_empty() && rest.len() > digits.len() {
+                        let _ = tx.send(digits);
+                        break;
+                    }
+                }
+            }
+        });
+
+        let fg_pid: libc::pid_t = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("read foreground job PID from PTY")
+            .parse()
+            .expect("valid foreground job PID");
+
+        let fg_pgid = pair.master.process_group_leader();
+        assert_ne!(fg_pid, shell_pid);
+        assert_eq!(fg_pgid, Some(fg_pid));
+
+        killer.kill_with_foreground_group(fg_pgid).unwrap();
+        let _ = child.wait();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let alive = unsafe { libc::kill(fg_pid, 0) } == 0
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+            if !alive {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "foreground job PID {fg_pid} survived PTY process-group kill"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }

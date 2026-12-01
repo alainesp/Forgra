@@ -1,11 +1,17 @@
-use std::{fs, thread, time::Duration};
+use std::fs;
+#[cfg(windows)]
+use std::{thread, time::Duration};
 
 use anyhow::bail;
 use camino::Utf8PathBuf;
-use serde_json::{Value, json};
+#[cfg(windows)]
+use serde_json::Value;
+use serde_json::json;
 use tempfile::tempdir;
 
-use crate::artifacts::{read_json, write_json};
+#[cfg(windows)]
+use crate::artifacts::read_json;
+use crate::artifacts::write_json;
 
 use super::*;
 

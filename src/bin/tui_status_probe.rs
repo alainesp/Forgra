@@ -549,14 +549,12 @@ fn main() -> Result<()> {
 
 fn run_probe(args: ProbeArgs) -> Result<i32> {
     let root = discover_repo_root(&env::current_dir()?)?;
-    let root_utf8 = utf8_path_buf(root.clone(), "repo root")?;
+    let _ = utf8_path_buf(root.clone(), "repo root")?;
     let out_dir = match args.out_dir.clone() {
         Some(path) => absolutize_from(&env::current_dir()?, &path),
-        None => root_utf8
-            .join("target")
+        None => default_target_dir(&root)
             .join("tui-probe")
-            .join(timestamp_for_path())
-            .into_std_path_buf(),
+            .join(timestamp_for_path()),
     };
     fs::create_dir_all(&out_dir)?;
     let command_dir = out_dir.join("commands");
@@ -982,29 +980,26 @@ fn run_smoke_tui_scenario(ctx: &ProbeContext, state: &mut Report) -> Result<()> 
         &["Dashboard"],
         true,
     )?;
-    #[cfg(windows)]
-    {
-        send_slow_and_capture(
-            ctx,
-            state,
-            &mut scenario,
-            &session,
-            "focus Dashboard for Ctrl+C",
-            b"\x10dashboard\r",
-            &["Seeded probe run"],
-            true,
-        )?;
-        send_and_capture(
-            ctx,
-            state,
-            &mut scenario,
-            &session,
-            "Dashboard Ctrl+C remains an input event",
-            b"\x03",
-            &["Dashboard", "select card text first"],
-            true,
-        )?;
-    }
+    send_slow_and_capture(
+        ctx,
+        state,
+        &mut scenario,
+        &session,
+        "focus Dashboard for Ctrl+C",
+        b"\x10dashboard\r",
+        &["Seeded probe run"],
+        true,
+    )?;
+    send_and_capture(
+        ctx,
+        state,
+        &mut scenario,
+        &session,
+        "Dashboard Ctrl+C remains an input event",
+        b"\x03",
+        &["Dashboard", "select card text first"],
+        true,
+    )?;
     send_and_capture(
         ctx,
         state,
@@ -2116,13 +2111,18 @@ fn run_settings_process_active_task_scenario(ctx: &ProbeContext, state: &mut Rep
         false,
         Duration::from_millis(2500),
     )?;
+    let process_command: &[u8] = if cfg!(windows) {
+        b"/terminal Write-Output probe-process; Start-Sleep -Seconds 2\r"
+    } else {
+        b"/terminal echo probe-process; sleep 2\r"
+    };
     send_slow_and_capture(
         ctx,
         state,
         &mut scenario,
         &process_session,
         "slash terminal command",
-        b"/terminal Write-Output probe-process; Start-Sleep -Seconds 2\r",
+        process_command,
         &["terminal", "probe-process"],
         false,
     )?;
@@ -2261,7 +2261,8 @@ fn run_high_volume_output_scenario(ctx: &ProbeContext, state: &mut Report) -> Re
             &[terminal_flood_line(0), terminal_last],
         ),
     );
-    let _ = terminal_session.send(b"\x17");
+    let close_terminal_keys: &[u8] = if cfg!(windows) { b"\x17" } else { b"\x17\r" };
+    let _ = terminal_session.send(close_terminal_keys);
     thread::sleep(Duration::from_millis(200));
     let _ = send_escape_then_quit(&terminal_session);
     wait_for_exit_step(
@@ -4163,7 +4164,7 @@ fn terminal_flood_command_text() -> String {
         )
     } else {
         format!(
-            "i=0; while [ $i -lt {TERMINAL_FLOOD_LINES} ]; do printf 'terminal flood line %04d %0220d\\n' \"$i\" 0; i=$((i+1)); done"
+            "i=0; while [ $i -lt {TERMINAL_FLOOD_LINES} ]; do printf 'terminal flood line %04d %0220d\\n' \"$i\" 0; i=$((i+1)); done; sleep 3"
         )
     }
 }
@@ -5032,6 +5033,8 @@ fn command_env(out_dir: &Path) -> Vec<(OsString, OsString)> {
         out_dir.as_os_str().to_os_string(),
     );
     set_env_value(&mut envs, "FORGRA_ALLOW_PROBE_MODEL_CATALOG", "1".into());
+    #[cfg(unix)]
+    set_env_value(&mut envs, "SHELL", "/bin/sh".into());
     envs
 }
 
@@ -5079,8 +5082,20 @@ fn discover_repo_root(start: &Path) -> Result<PathBuf> {
     bail!("could not find Cargo.toml from {}", start.display())
 }
 
+fn default_target_dir(root: &Path) -> PathBuf {
+    default_target_dir_with_env(root, env::var_os("CARGO_TARGET_DIR").as_deref())
+}
+
+fn default_target_dir_with_env(root: &Path, cargo_target_dir: Option<&OsStr>) -> PathBuf {
+    cargo_target_dir
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .map(|path| absolutize_from(root, &path))
+        .unwrap_or_else(|| root.join("target"))
+}
+
 fn default_forgra_bin(root: &Path) -> PathBuf {
-    root.join("target")
+    default_target_dir(root)
         .join("debug")
         .join(format!("forgra{}", env::consts::EXE_SUFFIX))
 }
@@ -5760,5 +5775,28 @@ mod tests {
         (metadata.steps, metadata.step_executions) =
             completed_workflow_steps(metadata.created_at, metadata.updated_at);
         metadata
+    }
+
+    #[test]
+    fn default_target_dir_honors_cargo_target_dir_env() {
+        let root = Path::new("/workspace/forgra");
+        assert_eq!(default_target_dir_with_env(root, None), root.join("target"));
+        assert_eq!(
+            default_target_dir_with_env(root, Some(OsStr::new(""))),
+            root.join("target")
+        );
+        assert_eq!(
+            default_target_dir_with_env(root, Some(OsStr::new("custom-target"))),
+            root.join("custom-target")
+        );
+        let absolute = if cfg!(windows) {
+            Path::new(r"C:\cache\forgra-target")
+        } else {
+            Path::new("/home/alice/.cache/forgra-linux-target")
+        };
+        assert_eq!(
+            default_target_dir_with_env(root, Some(absolute.as_os_str())),
+            absolute
+        );
     }
 }

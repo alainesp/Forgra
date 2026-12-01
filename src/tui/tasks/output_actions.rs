@@ -84,19 +84,152 @@ pub(in crate::tui::tasks) fn normalize_file_manager_path(path: PathBuf) -> PathB
     path
 }
 
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileManagerLaunchSpec {
+    program: PathBuf,
+    args: Vec<std::ffi::OsString>,
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(test)))]
+fn is_wsl_environment() -> bool {
+    std::env::var_os("WSL_DISTRO_NAME").is_some_and(|value| !value.is_empty())
+        || std::env::var_os("WSL_INTEROP").is_some_and(|value| !value.is_empty())
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(test)))]
+fn has_linux_desktop_session() -> bool {
+    std::env::var_os("XDG_CURRENT_DESKTOP").is_some_and(|value| !value.is_empty())
+        || std::env::var_os("DESKTOP_SESSION").is_some_and(|value| !value.is_empty())
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(test)))]
+fn resolve_wsl_windows_path(path: &Utf8Path) -> Result<String> {
+    let wslpath = which::which("wslpath").context("locating wslpath")?;
+    let output = Command::new(wslpath)
+        .arg("-w")
+        .arg(path.as_std_path())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .with_context(|| format!("converting WSL path {path}"))?;
+    if !output.status.success() {
+        bail!(
+            "wslpath failed for {path}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let converted = String::from_utf8(output.stdout)
+        .context("wslpath output was not valid UTF-8")?
+        .trim()
+        .to_owned();
+    if converted.is_empty() {
+        bail!("wslpath returned an empty path for {path}");
+    }
+    Ok(converted)
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn resolve_linux_file_manager_launch(
+    path: &Utf8Path,
+    is_wsl: bool,
+    has_linux_desktop: bool,
+    resolve_bin: impl Fn(&str) -> Option<PathBuf>,
+    to_wsl_windows_path: impl Fn(&Utf8Path) -> Result<String>,
+) -> Result<FileManagerLaunchSpec> {
+    let xdg_open_spec = || {
+        resolve_bin("xdg-open").map(|xdg_open| FileManagerLaunchSpec {
+            program: xdg_open,
+            args: vec![path.as_std_path().as_os_str().to_os_string()],
+        })
+    };
+    let wsl_spec = || -> Result<Option<FileManagerLaunchSpec>> {
+        if let Some(wslview) = resolve_bin("wslview") {
+            return Ok(Some(FileManagerLaunchSpec {
+                program: wslview,
+                args: vec![path.as_std_path().as_os_str().to_os_string()],
+            }));
+        }
+        if let Some(explorer) = resolve_bin("explorer.exe") {
+            let windows_path = to_wsl_windows_path(path)?;
+            return Ok(Some(FileManagerLaunchSpec {
+                program: explorer,
+                args: vec![windows_path.into()],
+            }));
+        }
+        Ok(None)
+    };
+
+    if is_wsl && !has_linux_desktop {
+        if let Some(spec) = wsl_spec()? {
+            return Ok(spec);
+        }
+        if let Some(spec) = xdg_open_spec() {
+            return Ok(spec);
+        }
+        bail!(
+            "opening folder {path}: neither a WSL file manager (wslview or wslpath + explorer.exe) nor xdg-open was found"
+        );
+    }
+
+    if let Some(spec) = xdg_open_spec() {
+        return Ok(spec);
+    }
+    if is_wsl {
+        if let Some(spec) = wsl_spec()? {
+            return Ok(spec);
+        }
+        bail!(
+            "opening folder {path}: neither xdg-open nor a WSL file manager fallback (wslview or wslpath + explorer.exe) was found"
+        );
+    }
+    bail!("opening folder {path}: xdg-open was not found on PATH")
+}
+
 #[cfg(not(test))]
 pub(in crate::tui::tasks) fn launch_file_manager(path: &Utf8Path) -> Result<()> {
-    let mut command = if cfg!(target_os = "windows") {
-        Command::new("explorer.exe")
-    } else if cfg!(target_os = "macos") {
-        Command::new("open")
-    } else {
-        Command::new("xdg-open")
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = Command::new("explorer.exe");
+        command.arg(path.as_std_path());
+        command
     };
-    command.arg(path.as_std_path());
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = Command::new("open");
+        command.arg(path.as_std_path());
+        command
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let spec = resolve_linux_file_manager_launch(
+            path,
+            is_wsl_environment(),
+            has_linux_desktop_session(),
+            |name| which::which(name).ok(),
+            resolve_wsl_windows_path,
+        )?;
+        let mut command = Command::new(spec.program);
+        command.args(spec.args);
+        command
+    };
+
     command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = command
         .spawn()
         .with_context(|| format!("opening folder {path}"))?;
+    #[cfg(unix)]
+    {
+        let _ = thread::Builder::new()
+            .name("forgra-open-folder-reaper".to_owned())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+    #[cfg(not(unix))]
+    let _ = &mut child;
     Ok(())
 }
 
@@ -111,4 +244,99 @@ pub(in crate::tui::tasks) fn launch_file_manager(path: &Utf8Path) -> Result<()> 
 #[cfg(test)]
 pub(in crate::tui) fn take_test_opened_artifacts_folder() -> Option<Utf8PathBuf> {
     TEST_OPENED_ARTIFACTS_FOLDER.with(|opened| opened.borrow_mut().take())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_file_manager_prefers_xdg_open_and_errors_clearly_when_missing() {
+        let path = Utf8Path::new("/home/alice/project/.forgra/tasks/123");
+        let spec = resolve_linux_file_manager_launch(
+            path,
+            false,
+            false,
+            |name| (name == "xdg-open").then(|| PathBuf::from("/usr/bin/xdg-open")),
+            |_| unreachable!("wslpath should not run outside WSL"),
+        )
+        .unwrap();
+        assert_eq!(spec.program, PathBuf::from("/usr/bin/xdg-open"));
+        assert_eq!(spec.args, vec![std::ffi::OsString::from(path.as_str())]);
+
+        let error =
+            resolve_linux_file_manager_launch(path, false, false, |_| None, |_| unreachable!())
+                .unwrap_err();
+        assert!(error.to_string().contains("xdg-open was not found"));
+    }
+
+    #[test]
+    fn wsl_file_manager_prefers_windows_launchers_without_linux_desktop_session() {
+        let path = Utf8Path::new("/mnt/c/Users/alice/repo");
+        let wslview = resolve_linux_file_manager_launch(
+            path,
+            true,
+            false,
+            |name| match name {
+                "xdg-open" => Some(PathBuf::from("/usr/bin/xdg-open")),
+                "wslview" => Some(PathBuf::from("/usr/bin/wslview")),
+                "explorer.exe" => Some(PathBuf::from("/mnt/c/Windows/explorer.exe")),
+                _ => None,
+            },
+            |_| unreachable!("wslpath should not run when wslview is available"),
+        )
+        .unwrap();
+        assert_eq!(wslview.program, PathBuf::from("/usr/bin/wslview"));
+        assert_eq!(wslview.args, vec![std::ffi::OsString::from(path.as_str())]);
+
+        let explorer = resolve_linux_file_manager_launch(
+            path,
+            true,
+            false,
+            |name| match name {
+                "xdg-open" => Some(PathBuf::from("/usr/bin/xdg-open")),
+                "explorer.exe" => Some(PathBuf::from("/mnt/c/Windows/explorer.exe")),
+                _ => None,
+            },
+            |_| Ok(r"C:\Users\alice\repo".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(
+            explorer.program,
+            PathBuf::from("/mnt/c/Windows/explorer.exe")
+        );
+        assert_eq!(
+            explorer.args,
+            vec![std::ffi::OsString::from(r"C:\Users\alice\repo")]
+        );
+
+        let xdg_fallback = resolve_linux_file_manager_launch(
+            path,
+            true,
+            false,
+            |name| (name == "xdg-open").then(|| PathBuf::from("/usr/bin/xdg-open")),
+            |_| unreachable!("wslpath should not run when explorer.exe is missing"),
+        )
+        .unwrap();
+        assert_eq!(xdg_fallback.program, PathBuf::from("/usr/bin/xdg-open"));
+
+        let linux_desktop = resolve_linux_file_manager_launch(
+            path,
+            true,
+            true,
+            |name| match name {
+                "xdg-open" => Some(PathBuf::from("/usr/bin/xdg-open")),
+                "wslview" => Some(PathBuf::from("/usr/bin/wslview")),
+                _ => None,
+            },
+            |_| unreachable!("wslpath should not run when xdg-open handles desktop session"),
+        )
+        .unwrap();
+        assert_eq!(linux_desktop.program, PathBuf::from("/usr/bin/xdg-open"));
+
+        let missing =
+            resolve_linux_file_manager_launch(path, true, false, |_| None, |_| unreachable!())
+                .unwrap_err();
+        assert!(missing.to_string().contains("WSL file manager"));
+    }
 }

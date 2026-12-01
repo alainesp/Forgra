@@ -1,7 +1,7 @@
 use serde_json::Value;
 
 use crate::command_display::{
-    command_display_from_fields, json_value_display_text, normalize_codex_powershell_wrapper_lines,
+    command_display_from_fields, json_value_display_text, normalize_codex_shell_wrapper_lines,
 };
 
 use super::deps::HarnessKind;
@@ -94,7 +94,7 @@ impl CodexJsonlDisplayFormatter {
         if !output.is_empty() {
             self.last_agent_message = None;
         }
-        let message = normalize_codex_powershell_wrapper_lines(&message);
+        let message = normalize_codex_shell_wrapper_lines(&message);
         if suppress_if_adjacent_duplicate
             && self.last_agent_message.as_deref() == Some(message.as_str())
         {
@@ -115,7 +115,7 @@ impl CodexJsonlDisplayFormatter {
 
     fn render_raw(&mut self, raw: String) -> String {
         let mut output = self.flush_pending_command();
-        output.push_str(&normalize_codex_powershell_wrapper_lines(&raw));
+        output.push_str(&normalize_codex_shell_wrapper_lines(&raw));
         if !output.is_empty() {
             self.last_agent_message = None;
         }
@@ -313,7 +313,7 @@ impl DisplayCommandBlock {
             output.push_str(&summary);
         }
         output.push('\n');
-        output.push_str(&normalize_codex_powershell_wrapper_lines(&self.output));
+        output.push_str(&normalize_codex_shell_wrapper_lines(&self.output));
         if let Some(error) = self.error.as_deref() {
             output.push_str("Error: ");
             output.push_str(error.trim());

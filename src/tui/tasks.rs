@@ -3153,9 +3153,7 @@ fn task_event_batch_bytes(event: &TaskEvent) -> usize {
             event,
         }) => step_id.len().saturating_add(event.body().len()),
         TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Usage {
-            step_id,
-            usage: _,
-            ..
+            step_id, ..
         }) => step_id
             .len()
             .saturating_add(std::mem::size_of::<StepUsageMetrics>()),

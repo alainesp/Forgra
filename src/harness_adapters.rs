@@ -190,6 +190,7 @@ mod tests {
                 paths.extend(env::split_paths(original_path));
             }
             let joined_path = env::join_paths(paths).expect("join PATH entries");
+            #[cfg_attr(not(windows), allow(unused_mut))]
             let mut originals = vec![
                 ("PATH", original_path),
                 (

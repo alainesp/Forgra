@@ -95,6 +95,8 @@ Use this repository’s Cargo aliases for broad implementation runs. Focused tes
 
 Run the full TUI library suite separately with `cargo test-tui`. The timed probe lists the TUI tests and exercises the terminal scenarios.
 
+When validating Linux builds from Windows via WSL (`Ubuntu`), set a persistent Linux ext4 `CARGO_TARGET_DIR` (for example `CARGO_TARGET_DIR="$HOME/.cache/forgra-linux-target"`) so Linux artifacts stay fast, survive WSL VM restarts (unlike `/tmp`), and do not overwrite Windows `./target` outputs.
+
 Run `cargo coverage` only when explicitly requested. It uses the committed `cargo llvm-cov` alias and the full test suite.
 
 For end-to-end Codex workflow validation, use a disposable branch or worktree, exercise plan through queue delivery, and finish by checking queue status and `git status --short`.

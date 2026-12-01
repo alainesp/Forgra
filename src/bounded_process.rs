@@ -291,18 +291,16 @@ impl BlockingOutputReaders {
         let stderr =
             match read_blocking_stream(self.stderr.take(), &mut no_rx, label, deadline, timeout) {
                 Ok(stderr) => stderr,
-                Err(error) => match error.downcast::<BoundedProcessTimeout>() {
-                    Ok(timeout_error) => {
-                        return Err(BoundedProcessTimeout::new(
-                            timeout_error.label,
-                            timeout_error.timeout,
-                            stdout,
-                            timeout_error.stderr,
-                        )
-                        .into());
-                    }
-                    Err(error) => return Err(error),
-                },
+                Err(error) => {
+                    let timeout_error = error.downcast::<BoundedProcessTimeout>()?;
+                    return Err(BoundedProcessTimeout::new(
+                        timeout_error.label,
+                        timeout_error.timeout,
+                        stdout,
+                        timeout_error.stderr,
+                    )
+                    .into());
+                }
             };
         Ok((stdout, stderr))
     }

@@ -2700,7 +2700,7 @@ pub(super) fn detect_project_locally(base: &Utf8Path) -> ProjectDetectionResult 
     if python_project_detected(base) {
         return ProjectDetectionResult {
             project_type_label: "Python".to_owned(),
-            commands: vec![command(["python", "-m", "pytest"])],
+            commands: vec![python_pytest_command()],
             source: "local Python heuristic".to_owned(),
             rationale: "Python manifests or tests detected.".to_owned(),
             environment_setup: None,
@@ -2823,6 +2823,19 @@ fn package_script_command(package_manager: &str, script: &str) -> Vec<String> {
             script.to_owned(),
         ],
     }
+}
+
+fn python_pytest_command() -> Vec<String> {
+    python_pytest_command_for(cfg!(windows), |name| which::which(name).is_ok())
+}
+
+fn python_pytest_command_for(windows: bool, has_command: impl Fn(&str) -> bool) -> Vec<String> {
+    let executable = if windows || has_command("python") || !has_command("python3") {
+        "python"
+    } else {
+        "python3"
+    };
+    command([executable, "-m", "pytest"])
 }
 
 fn python_project_detected(base: &Utf8Path) -> bool {
@@ -3369,6 +3382,22 @@ mod tests {
 
         assert_eq!(result.project_type_label, "Gradle");
         assert_eq!(result.commands, vec![expected]);
+    }
+
+    #[test]
+    fn python_pytest_command_falls_back_to_python3_on_unix_when_python_is_missing() {
+        assert_eq!(
+            python_pytest_command_for(false, |name| name == "python3"),
+            command(["python3", "-m", "pytest"])
+        );
+        assert_eq!(
+            python_pytest_command_for(false, |name| matches!(name, "python" | "python3")),
+            command(["python", "-m", "pytest"])
+        );
+        assert_eq!(
+            python_pytest_command_for(true, |name| name == "python3"),
+            command(["python", "-m", "pytest"])
+        );
     }
 
     #[test]

@@ -297,7 +297,7 @@ impl TuiApp {
         }
     }
 
-    fn abort_all_active_tasks(&mut self) {
+    pub(in crate::tui) fn abort_all_active_tasks(&mut self) {
         let task_keys = self.active_tasks.keys().copied().collect::<Vec<_>>();
         for task_key in task_keys {
             self.abort_active_task(task_key, false, false, None);

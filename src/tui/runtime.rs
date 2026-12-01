@@ -5,6 +5,8 @@ pub(in crate::tui) const COMPOSER_PASTE_ENTER_GUARD: Duration = Duration::from_m
 const RUNNING_ANIMATION_REDRAW_INTERVAL: Duration = Duration::from_millis(250);
 const STREAM_REDRAW_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_APP_MESSAGES_PER_LOOP: usize = 64;
+#[cfg(any(unix, test))]
+const SIGNAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl TuiApp {
     pub(super) fn next_animation_redraw_at(&self, now: Instant) -> Option<Instant> {
@@ -169,6 +171,28 @@ impl TuiApp {
     pub(super) fn pending_quit_should_exit(&self, now: Instant) -> bool {
         self.pending_quit
             .is_some_and(|pending| self.active_tasks.is_empty() || now >= pending.deadline)
+    }
+
+    #[cfg(any(unix, test))]
+    pub(super) fn begin_signal_shutdown(&mut self, now: Instant, force_if_pending: bool) -> bool {
+        if let Some(pending) = &mut self.pending_quit {
+            if force_if_pending || self.active_tasks.is_empty() {
+                return true;
+            }
+            pending.deadline = pending.deadline.min(now + SIGNAL_SHUTDOWN_TIMEOUT);
+            return false;
+        }
+        self.abort_all_active_tasks();
+        self.kill_all_codex_session_tabs();
+        self.kill_all_process_tabs();
+        self.persist_tui_state_if_changed();
+        if self.active_tasks.is_empty() {
+            return true;
+        }
+        self.pending_quit = Some(PendingQuit {
+            deadline: now + SIGNAL_SHUTDOWN_TIMEOUT,
+        });
+        false
     }
 }
 
@@ -784,15 +808,172 @@ fn terminal_event_should_check_work_queues(
         || before.queue_has_runnable_pending != after.queue_has_runnable_pending
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunLoopExit {
+    Normal,
+    #[cfg(unix)]
+    Signal,
+    #[cfg(unix)]
+    Hangup,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObservedShutdownSignal {
+    Terminate,
+    Hangup,
+}
+
+#[cfg(unix)]
+struct ShutdownSignalWatcher {
+    terminate_count: Arc<std::sync::atomic::AtomicUsize>,
+    hangup_count: Arc<std::sync::atomic::AtomicUsize>,
+    seen_terminate: usize,
+    seen_hangup: usize,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl ShutdownSignalWatcher {
+    fn install() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let terminate_count = Arc::new(AtomicUsize::new(0));
+        let hangup_count = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for (kind, counter) in [
+            (SignalKind::terminate(), Arc::clone(&terminate_count)),
+            (SignalKind::hangup(), Arc::clone(&hangup_count)),
+        ] {
+            if let Ok(mut stream) = signal(kind) {
+                tasks.push(tokio::spawn(async move {
+                    while stream.recv().await.is_some() {
+                        counter.fetch_add(1, Ordering::Release);
+                    }
+                }));
+            }
+        }
+        Self {
+            terminate_count,
+            hangup_count,
+            seen_terminate: 0,
+            seen_hangup: 0,
+            tasks,
+        }
+    }
+
+    fn take_signal(&mut self) -> Option<ObservedShutdownSignal> {
+        use std::sync::atomic::Ordering;
+
+        let terminate = self.terminate_count.load(Ordering::Acquire);
+        if terminate > self.seen_terminate {
+            self.seen_terminate = terminate;
+            return Some(ObservedShutdownSignal::Terminate);
+        }
+        let hangup = self.hangup_count.load(Ordering::Acquire);
+        if hangup > self.seen_hangup {
+            self.seen_hangup = hangup;
+            return Some(ObservedShutdownSignal::Hangup);
+        }
+        None
+    }
+
+    fn any_received(&self) -> bool {
+        use std::sync::atomic::Ordering;
+
+        self.seen_terminate > 0
+            || self.seen_hangup > 0
+            || self.terminate_count.load(Ordering::Acquire) > 0
+            || self.hangup_count.load(Ordering::Acquire) > 0
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ShutdownSignalWatcher {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct ShutdownSignalWatcher;
+
+#[cfg(not(unix))]
+impl ShutdownSignalWatcher {
+    fn install() -> Self {
+        Self
+    }
+
+    fn take_signal(&mut self) -> Option<()> {
+        None
+    }
+
+    fn any_received(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(any(unix, test))]
+fn is_terminal_hangup_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<io::Error>().is_some_and(|io_error| {
+            matches!(
+                io_error.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
+            ) || {
+                #[cfg(unix)]
+                {
+                    io_error.raw_os_error() == Some(libc::EIO)
+                }
+                #[cfg(not(unix))]
+                {
+                    false
+                }
+            }
+        })
+    })
+}
+
 pub async fn run() -> Result<()> {
+    let mut shutdown_signals = ShutdownSignalWatcher::install();
     let current_dir = current_utf8_dir()?;
     let mut app = TuiApp::new(current_dir)?;
     app.update_crash_contexts();
+    #[cfg(unix)]
+    if shutdown_signals.any_received() {
+        return Ok(());
+    }
     let (terminal, restore_state) = setup_terminal()?;
     let mut terminal_guard = TerminalRestoreGuard::new(terminal, restore_state);
-    let result = run_loop(terminal_guard.terminal_mut(), &mut app).await;
-    terminal_guard.restore()?;
-    result
+    let result = run_loop(
+        terminal_guard.terminal_mut(),
+        &mut app,
+        &mut shutdown_signals,
+    )
+    .await;
+    let restore_result = terminal_guard.restore();
+    match result {
+        #[cfg(unix)]
+        Ok(RunLoopExit::Hangup | RunLoopExit::Signal) => {
+            if let Err(error) = restore_result
+                && !is_terminal_hangup_error(&error)
+            {
+                return Err(error);
+            }
+            Ok(())
+        }
+        Ok(RunLoopExit::Normal) => {
+            restore_result?;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = restore_result;
+            Err(error)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -876,7 +1057,11 @@ fn enabled_connector_sync_intervals(app: &TuiApp) -> BTreeMap<String, Duration> 
         .collect()
 }
 
-pub(super) async fn run_loop(terminal: &mut TuiTerminal, app: &mut TuiApp) -> Result<()> {
+async fn run_loop(
+    terminal: &mut TuiTerminal,
+    app: &mut TuiApp,
+    shutdown_signals: &mut ShutdownSignalWatcher,
+) -> Result<RunLoopExit> {
     let probe_shutdown = CancellationToken::new();
     let _cancel_probes_on_exit = probe_shutdown.drop_guard_ref();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
@@ -909,10 +1094,64 @@ pub(super) async fn run_loop(terminal: &mut TuiTerminal, app: &mut TuiApp) -> Re
     let mut terminal_events = TerminalEventReader::new()?;
     let mut composer_paste_enter_guard = ComposerPlainEnterPasteGuard::default();
     let mut check_work_queues = false;
+    #[cfg(unix)]
+    let mut terminal_hung_up = false;
     loop {
+        #[cfg(unix)]
+        if let Some(signal) = shutdown_signals.take_signal() {
+            probe_shutdown.cancel();
+            match signal {
+                ObservedShutdownSignal::Terminate => {
+                    if app.begin_signal_shutdown(Instant::now(), true) {
+                        return Ok(if terminal_hung_up {
+                            RunLoopExit::Hangup
+                        } else {
+                            RunLoopExit::Signal
+                        });
+                    }
+                    if !terminal_hung_up {
+                        redraw.request(RedrawRequest::StateRefresh);
+                    }
+                }
+                ObservedShutdownSignal::Hangup => {
+                    terminal_hung_up = true;
+                    if app.begin_signal_shutdown(Instant::now(), false) {
+                        return Ok(RunLoopExit::Hangup);
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (
+            shutdown_signals.take_signal(),
+            shutdown_signals.any_received(),
+        );
+
         app.update_crash_contexts();
-        if redraw.take_request() {
-            draw_tui_frame(terminal, app)?;
+        let skip_terminal_io = {
+            #[cfg(unix)]
+            {
+                terminal_hung_up
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        };
+        if !skip_terminal_io && redraw.take_request() {
+            if let Err(error) = draw_tui_frame(terminal, app) {
+                let error = anyhow::Error::from(error);
+                #[cfg(unix)]
+                if shutdown_signals.any_received() || is_terminal_hangup_error(&error) {
+                    probe_shutdown.cancel();
+                    terminal_hung_up = true;
+                    if app.begin_signal_shutdown(Instant::now(), false) {
+                        return Ok(RunLoopExit::Hangup);
+                    }
+                    continue;
+                }
+                return Err(error);
+            }
             redraw.mark_drawn();
             redraw.set_animation_deadline(app.next_animation_redraw_at(Instant::now()));
         }
@@ -932,7 +1171,30 @@ pub(super) async fn run_loop(terminal: &mut TuiTerminal, app: &mut TuiApp) -> Re
         }
         let now = Instant::now();
         if app.pending_quit_should_exit(now) {
-            return Ok(());
+            #[cfg(unix)]
+            if terminal_hung_up {
+                return Ok(RunLoopExit::Hangup);
+            }
+            #[cfg(unix)]
+            if shutdown_signals.any_received() {
+                return Ok(RunLoopExit::Signal);
+            }
+            return Ok(RunLoopExit::Normal);
+        }
+        #[cfg(unix)]
+        if terminal_hung_up {
+            let wait = app
+                .pending_quit_deadline()
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::ZERO)
+                .min(TERMINAL_INPUT_POLL_INTERVAL);
+            if !wait.is_zero()
+                && let Ok(Some(message)) = tokio::time::timeout(wait, app_rx.recv()).await
+            {
+                app.handle_tui_message_with_sender(message, &app_tx);
+                app.persist_tui_state_if_changed();
+            }
+            continue;
         }
         if app.pending_quit.is_none() {
             match handle_available_terminal_input(
@@ -943,10 +1205,22 @@ pub(super) async fn run_loop(terminal: &mut TuiTerminal, app: &mut TuiApp) -> Re
                 &mut redraw,
                 &mut check_work_queues,
                 &mut composer_paste_enter_guard,
-            )? {
-                AvailableTerminalInput::Quit => return Ok(()),
-                AvailableTerminalInput::Handled if redraw.requested() => continue,
-                AvailableTerminalInput::Handled | AvailableTerminalInput::None => {}
+            ) {
+                Ok(AvailableTerminalInput::Quit) => return Ok(RunLoopExit::Normal),
+                Ok(AvailableTerminalInput::Handled) if redraw.requested() => continue,
+                Ok(AvailableTerminalInput::Handled | AvailableTerminalInput::None) => {}
+                Err(error) => {
+                    #[cfg(unix)]
+                    if shutdown_signals.any_received() || is_terminal_hangup_error(&error) {
+                        probe_shutdown.cancel();
+                        terminal_hung_up = true;
+                        if app.begin_signal_shutdown(Instant::now(), false) {
+                            return Ok(RunLoopExit::Hangup);
+                        }
+                        continue;
+                    }
+                    return Err(error);
+                }
             }
         }
         if app.pending_quit.is_none() {
@@ -1014,7 +1288,7 @@ pub(super) async fn run_loop(terminal: &mut TuiTerminal, app: &mut TuiApp) -> Re
                     &mut check_work_queues,
                 )
             {
-                return Ok(());
+                return Ok(RunLoopExit::Normal);
             }
             if check_work_queues {
                 let before = LoopMutationSnapshot::capture(app);
@@ -1050,21 +1324,86 @@ pub(super) async fn run_loop(terminal: &mut TuiTerminal, app: &mut TuiApp) -> Re
             redraw.requested(),
             redraw.next_timeout(now, redraw.next_deadline(deadlines)),
         );
-        if terminal_events.poll(timeout)? {
-            let events = terminal_events.read_available()?;
-            if apply_terminal_event_batch_effects(
-                handle_terminal_event_batch(
-                    app,
-                    &app_tx,
-                    &log_tx,
-                    events,
-                    &mut composer_paste_enter_guard,
-                    Instant::now(),
-                )?,
-                &mut redraw,
-                &mut check_work_queues,
+        let poll_ready = match terminal_events.poll(timeout) {
+            Ok(ready) => ready,
+            Err(error) => {
+                #[cfg(unix)]
+                if shutdown_signals.any_received() || is_terminal_hangup_error(&error) {
+                    probe_shutdown.cancel();
+                    terminal_hung_up = true;
+                    if app.begin_signal_shutdown(Instant::now(), false) {
+                        return Ok(RunLoopExit::Hangup);
+                    }
+                    continue;
+                }
+                return Err(error);
+            }
+        };
+        #[cfg(unix)]
+        if let Some(signal) = shutdown_signals.take_signal() {
+            probe_shutdown.cancel();
+            match signal {
+                ObservedShutdownSignal::Terminate => {
+                    if app.begin_signal_shutdown(Instant::now(), true) {
+                        return Ok(if terminal_hung_up {
+                            RunLoopExit::Hangup
+                        } else {
+                            RunLoopExit::Signal
+                        });
+                    }
+                    if !terminal_hung_up {
+                        redraw.request(RedrawRequest::StateRefresh);
+                    }
+                }
+                ObservedShutdownSignal::Hangup => {
+                    terminal_hung_up = true;
+                    if app.begin_signal_shutdown(Instant::now(), false) {
+                        return Ok(RunLoopExit::Hangup);
+                    }
+                }
+            }
+            continue;
+        }
+        if poll_ready {
+            let events = match terminal_events.read_available() {
+                Ok(events) => events,
+                Err(error) => {
+                    #[cfg(unix)]
+                    if shutdown_signals.any_received() || is_terminal_hangup_error(&error) {
+                        probe_shutdown.cancel();
+                        terminal_hung_up = true;
+                        if app.begin_signal_shutdown(Instant::now(), false) {
+                            return Ok(RunLoopExit::Hangup);
+                        }
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+            let effects = match handle_terminal_event_batch(
+                app,
+                &app_tx,
+                &log_tx,
+                events,
+                &mut composer_paste_enter_guard,
+                Instant::now(),
             ) {
-                return Ok(());
+                Ok(effects) => effects,
+                Err(error) => {
+                    #[cfg(unix)]
+                    if shutdown_signals.any_received() || is_terminal_hangup_error(&error) {
+                        probe_shutdown.cancel();
+                        terminal_hung_up = true;
+                        if app.begin_signal_shutdown(Instant::now(), false) {
+                            return Ok(RunLoopExit::Hangup);
+                        }
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+            if apply_terminal_event_batch_effects(effects, &mut redraw, &mut check_work_queues) {
+                return Ok(RunLoopExit::Normal);
             }
         }
         if redraw.requested() {
@@ -1482,5 +1821,59 @@ mod redraw_scheduler_tests {
         assert!(app.harness_limits_pending);
         assert!(app.harness_limits_refresh_due);
         assert!(next_refresh > now);
+    }
+
+    #[test]
+    fn signal_shutdown_exits_immediately_when_idle_and_sets_bounded_deadline_when_busy() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        let now = Instant::now();
+
+        assert!(app.begin_signal_shutdown(now, true));
+        assert!(app.pending_quit.is_none());
+
+        let task_key = app.allocate_task_key();
+        let mut active = ActiveTask::queued(
+            Uuid::new_v4(),
+            root.join(".forgra").join("tasks").join("busy-task"),
+            "plan_implement_review".to_owned(),
+            None,
+            None,
+            HarnessTerminalSize::default(),
+            false,
+        );
+        active.phase = ActiveTaskPhase::Running;
+        let token = active.cancellation_token.clone();
+        app.active_tasks.insert(task_key, active);
+
+        assert!(!app.begin_signal_shutdown(now, false));
+        assert!(token.is_cancelled());
+        let pending = app
+            .pending_quit
+            .expect("busy signal shutdown sets pending_quit");
+        assert_eq!(pending.deadline, now + SIGNAL_SHUTDOWN_TIMEOUT);
+        assert!(!app.pending_quit_should_exit(now));
+
+        // A follow-up non-forcing hangup keeps draining rather than aborting immediately.
+        assert!(!app.begin_signal_shutdown(now + Duration::from_millis(50), false));
+        assert_eq!(
+            app.pending_quit.expect("still pending").deadline,
+            now + SIGNAL_SHUTDOWN_TIMEOUT
+        );
+
+        // A repeated SIGTERM forces immediate exit.
+        assert!(app.begin_signal_shutdown(now + Duration::from_millis(100), true));
+    }
+
+    #[test]
+    fn terminal_hangup_error_detects_broken_pipe_and_unexpected_eof() {
+        let broken_pipe = anyhow::Error::from(io::Error::new(io::ErrorKind::BrokenPipe, "pipe"));
+        let eof = anyhow::Error::from(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+        let other = anyhow::Error::from(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
+
+        assert!(is_terminal_hangup_error(&broken_pipe));
+        assert!(is_terminal_hangup_error(&eof));
+        assert!(!is_terminal_hangup_error(&other));
     }
 }

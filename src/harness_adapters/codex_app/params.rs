@@ -1,5 +1,5 @@
+use super::super::common::prompt_with_requested_skill;
 use super::super::deps::*;
-use super::super::headless::prompt_with_requested_skill;
 use super::super::*;
 use serde_json::json;
 

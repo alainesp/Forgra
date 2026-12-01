@@ -731,7 +731,7 @@ mod tests {
     fn stale_step_legacy_key_is_ignored() {
         let step = Step::harness::<CommitIntent>(
             "commit_intent",
-            HarnessKind::FakeClaude,
+            HarnessKind::FakeAntigravity,
             "commit",
             Vec::new(),
             StepMode::ReadOnly,
@@ -744,11 +744,11 @@ mod tests {
         value["agent"] = json!("fake_opencode");
         value["harness_strategy"] = json!("prompt");
         let parsed: Step = serde_json::from_value(value).unwrap();
-        assert_eq!(parsed.harness, HarnessKind::FakeClaude);
+        assert_eq!(parsed.harness, HarnessKind::FakeAntigravity);
 
         let mut stale_only = serde_json::to_value(&step).unwrap();
         stale_only.as_object_mut().unwrap().remove("harness");
-        stale_only["agent"] = json!("fake_opencode");
+        stale_only["agent"] = json!("fake_claude");
         stale_only["harness_strategy"] = json!("headless_pty");
         let parsed: Step = serde_json::from_value(stale_only).unwrap();
         assert_eq!(parsed.harness, HarnessKind::Codex);

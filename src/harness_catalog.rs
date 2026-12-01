@@ -50,26 +50,6 @@ pub(crate) fn is_antigravity_default_model(value: &str) -> bool {
 }
 pub const DEFAULT_REASONING_EFFORT: &str = "medium";
 pub const GIT_CONFLICT_REASONING_EFFORT: &str = "xhigh";
-const CLAUDE_FALLBACK_MODELS: &[FallbackHarnessModelInfo] = &[
-    FallbackHarnessModelInfo {
-        value: "sonnet",
-        efforts: &[],
-        is_default: false,
-        default_effort: None,
-    },
-    FallbackHarnessModelInfo {
-        value: "opus",
-        efforts: &[],
-        is_default: false,
-        default_effort: None,
-    },
-    FallbackHarnessModelInfo {
-        value: "haiku",
-        efforts: &[],
-        is_default: false,
-        default_effort: None,
-    },
-];
 // Known choices from the CLI codelab and observed `agy models` output.
 const ANTIGRAVITY_FALLBACK_MODELS: &[FallbackHarnessModelInfo] = &[
     FallbackHarnessModelInfo {
@@ -132,11 +112,6 @@ const FALLBACK_HARNESS_CATALOGS: &[FallbackHarnessCatalogEntryInfo] = &[
         harness: HarnessKind::Codex,
         efforts: &["low", "medium", "high", "xhigh"],
         models: &[],
-    },
-    FallbackHarnessCatalogEntryInfo {
-        harness: HarnessKind::Claude,
-        efforts: &["low", "medium", "high", "xhigh", "max"],
-        models: CLAUDE_FALLBACK_MODELS,
     },
     FallbackHarnessCatalogEntryInfo {
         harness: HarnessKind::Antigravity,
@@ -309,21 +284,6 @@ impl HarnessCatalog {
         }
         self.model_for_harness(harness, model)
             .map(|model| model.efforts)
-    }
-
-    pub fn default_effort_for_model(
-        &self,
-        harness: HarnessKind,
-        model: Option<&str>,
-        preferred: &str,
-    ) -> String {
-        if let Some(preferred) = normalized_string(preferred) {
-            return preferred;
-        }
-        model
-            .and_then(|model| self.model_for_harness(harness, model))
-            .and_then(|model| model.default_effort)
-            .unwrap_or_else(|| DEFAULT_REASONING_EFFORT.to_owned())
     }
 
     pub fn codex_default_effort_for_model(&self, model: Option<&str>, preferred: &str) -> String {
@@ -684,10 +644,6 @@ fn parse_harness_models(
     })
 }
 
-pub fn claude_fallback_catalog() -> HarnessCatalogEntry {
-    fallback_harness_catalog(HarnessKind::Claude)
-}
-
 async fn discover_harness_catalog(
     base: &Utf8Path,
     harness: HarnessKind,
@@ -695,7 +651,6 @@ async fn discover_harness_catalog(
     let harness = harness.real_kind();
     match harness {
         HarnessKind::Codex => discover_codex_catalog(base).await,
-        HarnessKind::Claude => Ok(fallback_harness_catalog(harness)),
         HarnessKind::Antigravity => match discover_command_catalog(
             harness,
             ANTIGRAVITY_CATALOG_ARGS,
@@ -1262,11 +1217,7 @@ mod tests {
     fn catalog_discovery_dispatch_follows_real_harnesses() {
         assert_eq!(
             HarnessKind::REAL_HARNESSES,
-            &[
-                HarnessKind::Codex,
-                HarnessKind::Claude,
-                HarnessKind::Antigravity,
-            ]
+            &[HarnessKind::Codex, HarnessKind::Antigravity]
         );
         assert_eq!(
             catalog_command_label(HarnessKind::Antigravity, ANTIGRAVITY_CATALOG_ARGS),
@@ -1281,18 +1232,6 @@ mod tests {
         fs::create_dir_all(&shim_dir).unwrap();
         write_catalog_shim(&shim_dir, "agy", false);
         let _env = PathEnvGuard::prepend(&shim_dir);
-
-        let claude = discover_harness_catalog(&root, HarnessKind::Claude)
-            .await
-            .unwrap();
-        assert_eq!(
-            claude
-                .models
-                .iter()
-                .map(|model| model.value.as_str())
-                .collect::<Vec<_>>(),
-            ["sonnet", "opus", "haiku"]
-        );
 
         let antigravity = discover_harness_catalog(&root, HarnessKind::Antigravity)
             .await
@@ -1829,7 +1768,7 @@ mod tests {
                 .unwrap();
         }
         catalog
-            .validate_image_input(HarnessKind::Claude, Some("p/text"))
+            .validate_image_input(HarnessKind::Antigravity, Some("p/text"))
             .unwrap();
     }
 
@@ -2007,23 +1946,6 @@ mod tests {
     }
 
     #[test]
-    fn claude_fallback_uses_local_aliases_and_efforts() {
-        let catalog = claude_fallback_catalog();
-        assert_eq!(
-            catalog
-                .models
-                .iter()
-                .map(|model| model.value.as_str())
-                .collect::<Vec<_>>(),
-            ["sonnet", "opus", "haiku"]
-        );
-        assert_eq!(
-            catalog.fallback_efforts,
-            ["low", "medium", "high", "xhigh", "max"]
-        );
-    }
-
-    #[test]
     fn stale_legacy_catalog_key_is_ignored() {
         let catalog: HarnessCatalog = serde_json::from_str(
             r#"{
@@ -2034,8 +1956,8 @@ mod tests {
                     }
                 },
                 "harnesses": {
-                    "claude": {
-                        "models": [{ "value": "new-claude" }],
+                    "antigravity": {
+                        "models": [{ "value": "new-agy" }],
                         "fallback_efforts": ["new"]
                     }
                 },
@@ -2046,8 +1968,8 @@ mod tests {
 
         assert!(!catalog.harnesses.contains_key(&HarnessKind::Codex));
         assert_eq!(
-            catalog.harnesses[&HarnessKind::Claude].models[0].value,
-            "new-claude"
+            catalog.harnesses[&HarnessKind::Antigravity].models[0].value,
+            "new-agy"
         );
     }
 
@@ -2075,6 +1997,7 @@ mod tests {
         };
         let mut old_cache = serde_json::to_value(&cached).unwrap();
         old_cache["harnesses"]["opencode"] = serde_json::json!({"models":[]});
+        old_cache["harnesses"]["claude"] = serde_json::json!({"models":[{"value":"sonnet"}]});
         write_json(tui_model_catalog_path(&root), &old_cache).unwrap();
         let (loaded, warning) = load_tui_model_catalog(&root);
         assert!(warning.is_none());
@@ -2118,8 +2041,8 @@ mod tests {
         let (invalid, warning) = load_tui_model_catalog(&root);
         assert!(warning.unwrap().contains("TUI model catalog ignored"));
         assert_eq!(
-            invalid.fallback_efforts_for_harness(HarnessKind::Claude),
-            ["low", "medium", "high", "xhigh", "max"]
+            invalid.default_model_for_harness(HarnessKind::Antigravity, None),
+            Some("Gemini 4 Neon".to_owned())
         );
 
         fs::remove_file(&path).unwrap();
@@ -2235,12 +2158,18 @@ mod tests {
 
         let settings = crate::harness_config::config_path(&root);
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
-        fs::write(&settings, r#"{"harnesses":{"enabled":["opencode"]}}"#).unwrap();
-        let cached = HarnessCatalog::with_static_fallbacks();
-        let skipped = refresh_tui_model_catalog(root.clone(), cached.clone()).await;
-        assert_eq!(skipped.catalog, cached);
-        assert!(skipped.warnings[0].contains("harnesses.enabled[0]"));
-        assert!(!tui_model_catalog_path(&root).exists());
+        for removed in ["opencode", "claude"] {
+            fs::write(
+                &settings,
+                format!(r#"{{"harnesses":{{"enabled":["{removed}"]}}}}"#),
+            )
+            .unwrap();
+            let cached = HarnessCatalog::with_static_fallbacks();
+            let skipped = refresh_tui_model_catalog(root.clone(), cached.clone()).await;
+            assert_eq!(skipped.catalog, cached);
+            assert!(skipped.warnings[0].contains("harnesses.enabled[0]"));
+            assert!(!tui_model_catalog_path(&root).exists());
+        }
         fs::write(settings, "{}").unwrap();
         let refresh =
             refresh_tui_model_catalog(root.clone(), HarnessCatalog::with_static_fallbacks()).await;

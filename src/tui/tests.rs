@@ -23,7 +23,7 @@ use ratatui::style::{Color, Modifier};
 use serde_json::json;
 use tempfile::TempDir;
 use time::OffsetDateTime;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use unicode_width::UnicodeWidthStr;
 
@@ -221,17 +221,18 @@ fn interactive_session_card_opens_live_tab_or_persisted_transcript() {
     let mut app = test_app(root.clone());
 
     let mut live_record = InteractiveSessionRecord::new(
-        InteractiveHarness::Claude,
-        "Live Claude session".to_owned(),
+        InteractiveHarness::Antigravity,
+        "Live Antigravity session".to_owned(),
         root.clone(),
         Some(interactive_transcript_dir(&root).join("live.log")),
         Vec::new(),
         Vec::new(),
         0,
     );
-    let mut live_tab = interactive_stub(&root, InteractiveHarness::Claude);
+    let mut live_tab = codex_session_stub("Live Antigravity session");
+    live_tab.harness = InteractiveHarness::Antigravity;
     live_tab.session_id = live_record.id;
-    let live_tab_id = app.push_tab(MainTabKind::Interactive(Box::new(live_tab)));
+    let live_tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(live_tab)));
     live_record.live_tab_id = Some(live_tab_id);
     app.add_interactive_session(live_record.clone()).unwrap();
     app.open_core_tab(MainView::Dashboard);
@@ -581,41 +582,6 @@ fn acp_slash_completion_includes_fresh_prioritizes_builtins_and_reopen_surfaces_
 }
 
 #[test]
-fn interactive_session_card_abort_marks_live_pty_session_killed() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
-
-    let mut record = InteractiveSessionRecord::new(
-        InteractiveHarness::Claude,
-        "Abort Claude session".to_owned(),
-        root.clone(),
-        Some(interactive_transcript_dir(&root).join("abort.log")),
-        Vec::new(),
-        Vec::new(),
-        0,
-    );
-    let session_id = record.id;
-    let mut tab = interactive_stub(&root, InteractiveHarness::Claude);
-    tab.session_id = session_id;
-    let tab_id = app.push_tab(MainTabKind::Interactive(Box::new(tab)));
-    record.live_tab_id = Some(tab_id);
-    app.add_interactive_session(record).unwrap();
-
-    app.abort_interactive_session_card(session_id);
-
-    let stored = app
-        .interactive_sessions
-        .iter()
-        .find(|record| record.id == session_id)
-        .unwrap();
-    assert_eq!(stored.status, InteractiveSessionStatus::Killed);
-    assert!(interactive_tab_ref(&app, tab_id).status.is_killed());
-    let loaded: InteractiveSessionRecord =
-        read_json(interactive_session_metadata_path(&root, session_id)).unwrap();
-    assert_eq!(loaded.status, InteractiveSessionStatus::Killed);
-}
-
-#[test]
 fn interactive_session_card_clean_removes_record_and_artifacts() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
@@ -637,8 +603,8 @@ fn interactive_session_card_clean_removes_record_and_artifacts() {
         size_bytes: 3,
     };
     let mut record = InteractiveSessionRecord::new(
-        InteractiveHarness::Claude,
-        "Clean Claude session".to_owned(),
+        InteractiveHarness::Antigravity,
+        "Clean Antigravity session".to_owned(),
         root.clone(),
         Some(transcript.clone()),
         Vec::new(),
@@ -958,7 +924,7 @@ fn dashboard_interactive_session_without_turns_uses_zero_unavailable_metrics() {
     let mut app = test_app(root.clone());
     let base = OffsetDateTime::now_utc() - time::Duration::seconds(60);
     let mut record = InteractiveSessionRecord::new(
-        InteractiveHarness::Claude,
+        InteractiveHarness::Antigravity,
         "Legacy session".to_owned(),
         root.clone(),
         None,
@@ -977,7 +943,7 @@ fn dashboard_interactive_session_without_turns_uses_zero_unavailable_metrics() {
     let text = render_to_text(&mut app, 100, 36);
 
     assert!(text.contains("Legacy session"), "{text}");
-    assert!(text.contains("Claude"), "{text}");
+    assert!(text.contains("Antigravity"), "{text}");
     assert!(!text.contains("turn 1"), "{text}");
     assert!(text.contains("0s"), "{text}");
     assert!(!text.contains("1m00s"), "{text}");
@@ -6602,7 +6568,7 @@ fn non_codex_interactive_focus_skips_codex_speed_control() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     app.composer.mode = ComposerMode::Interactive;
-    app.composer.interactive_harness = InteractiveHarness::Claude;
+    app.composer.interactive_harness = InteractiveHarness::Antigravity;
     app.composer.focus = ComposerFocus::Effort;
 
     app.handle_key(
@@ -6700,7 +6666,6 @@ fn git_file_status_diff_labels_are_status_metadata() {
 fn interactive_harness_metadata_round_trips() {
     for (harness, kind, command) in [
         (InteractiveHarness::Codex, HarnessKind::Codex, "codex"),
-        (InteractiveHarness::Claude, HarnessKind::Claude, "claude"),
         (
             InteractiveHarness::Antigravity,
             HarnessKind::Antigravity,
@@ -6718,6 +6683,7 @@ fn interactive_harness_metadata_round_trips() {
         InteractiveHarness::from_id("agy"),
         Some(InteractiveHarness::Antigravity)
     );
+    assert_eq!(InteractiveHarness::from_id("claude"), None);
     assert_eq!(InteractiveHarness::from_id("missing"), None);
 
     for (preset, id, label) in [
@@ -6826,7 +6792,7 @@ fn settings_speed_picker_gates_fast_persists_standard_and_clears_for_non_codex()
     let selected = app
         .harness_picker_entries(HarnessKind::Codex)
         .iter()
-        .position(|harness| *harness == HarnessKind::Claude)
+        .position(|harness| *harness == HarnessKind::Antigravity)
         .unwrap();
     app.settings.popover = Some(SettingsPopover::Harness { selected });
     app.handle_key(
@@ -6837,7 +6803,7 @@ fn settings_speed_picker_gates_fast_persists_standard_and_clears_for_non_codex()
     .unwrap();
     let value: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(forgra_config_path(&root)).unwrap()).unwrap();
-    assert_eq!(value["harness_profiles"]["git"]["harness"], "claude");
+    assert_eq!(value["harness_profiles"]["git"]["harness"], "antigravity");
     assert!(
         value["harness_profiles"]["git"]
             .get("codex_service_tier")
@@ -8658,8 +8624,8 @@ fn startup_recovery_converts_start_manifest_to_resume_and_preserves_run_options(
         [(
             "step".to_owned(),
             StepHarnessOverride {
-                harness: Some(HarnessKind::Claude),
-                model: Some("sonnet-preserved".to_owned()),
+                harness: Some(HarnessKind::Antigravity),
+                model: Some("gemini-preserved".to_owned()),
                 effort: Some("high".to_owned()),
                 codex_service_tier: None,
                 codex_sandbox: Some(CodexSandboxMode::WorkspaceWrite),
@@ -13716,10 +13682,6 @@ fn transient_overlays_are_cleared_and_not_reopened_while_question_is_protected()
         query: String::new(),
         selected: 0,
     });
-    app.interactive_picker = Some(InteractiveHarnessPicker {
-        harnesses: Vec::new(),
-        selected: 0,
-    });
     app.settings.popover = Some(SettingsPopover::Harness { selected: 0 });
     app.composer.popover = Some(ComposerPopover::Mode { selected: 0 });
     app.composer.slash_completion = Some(SlashCommandCompletion { selected: 0 });
@@ -13727,7 +13689,6 @@ fn transient_overlays_are_cleared_and_not_reopened_while_question_is_protected()
     let text = render_to_text(&mut app, 100, 30);
     assert!(text.contains("Choose the implementation path."));
     assert!(app.command_palette.is_none());
-    assert!(app.interactive_picker.is_none());
     assert!(app.settings.popover.is_none());
     assert!(app.composer.popover.is_none());
     assert!(app.composer.slash_completion.is_none());
@@ -16194,27 +16155,28 @@ fn terminal_and_interactive_launches_follow_current_target() {
     assert!(process.transcript_path.starts_with(forgra_root(&root)));
 
     app.target_input = second_target.to_string();
-    app.open_interactive_tab(
-        AvailableInteractiveHarness {
-            harness: InteractiveHarness::Claude,
-            command_path: exe.clone(),
-        },
-        InteractiveLaunchOptions {
-            prompt: String::new(),
-            skill: None,
-            preset: InteractivePreset::Default,
-            harness_options: HarnessOptions::default(),
-            image_attachments: Vec::new(),
+    app.open_process_tab(
+        ProcessCommandSpec {
+            title: "fake terminal two".to_owned(),
+            command: exe.clone(),
+            args: Vec::new(),
+            transcript_slug: "fake-terminal-two".to_owned(),
+            transcript_header_command: "fake terminal two".to_owned(),
+            refresh_git_on_exit: false,
         },
         &app_tx,
     )
     .unwrap();
-    let interactive = match &app.tabs[app.active_tab].kind {
-        MainTabKind::Interactive(tab) => tab,
-        _ => panic!("expected interactive tab"),
+    let second_process = match &app.tabs[app.active_tab].kind {
+        MainTabKind::Process(tab) => tab,
+        _ => panic!("expected process tab"),
     };
-    assert_same_path(&interactive.cwd, &second_target);
-    assert!(interactive.transcript_path.starts_with(forgra_root(&root)));
+    assert_same_path(&second_process.cwd, &second_target);
+    assert!(
+        second_process
+            .transcript_path
+            .starts_with(forgra_root(&root))
+    );
 
     app.open_process_tab(
         ProcessCommandSpec {
@@ -16234,7 +16196,6 @@ fn terminal_and_interactive_launches_follow_current_target() {
     };
     assert_same_path(&git_process.cwd, &root);
 
-    app.kill_all_interactive_tabs();
     app.kill_all_process_tabs();
 }
 
@@ -23664,12 +23625,6 @@ fn active_task_transcript_resizes_parser_to_pane_content_area() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     let (task_key, _) = seed_active_task_tab(&mut app, "test");
-    let (resize_sender, resize_receiver) = watch::channel(HarnessTerminalSize::default());
-    app.active_tasks
-        .get_mut(&task_key)
-        .unwrap()
-        .terminal
-        .set_resize_sender(Some(resize_sender));
 
     render_to_text(&mut app, 80, 16);
     let first_content = app
@@ -23691,7 +23646,6 @@ fn active_task_transcript_resizes_parser_to_pane_content_area() {
             cols: first_terminal_area.width.max(1),
         }
     );
-    assert_eq!(*resize_receiver.borrow(), first_terminal_size);
     assert_eq!(
         first_active.terminal.screen().size(),
         (first_terminal_size.rows, first_terminal_size.cols)
@@ -23719,7 +23673,6 @@ fn active_task_transcript_resizes_parser_to_pane_content_area() {
             cols: second_terminal_area.width.max(1),
         }
     );
-    assert_eq!(*resize_receiver.borrow(), second_terminal_size);
     assert_eq!(
         second_active.terminal.screen().size(),
         (second_terminal_size.rows, second_terminal_size.cols)
@@ -24164,30 +24117,13 @@ fn harness_limits_footer_covers_loading_available_unavailable_and_error() {
     );
     assert_eq!(harness_limits_footer(&[], false), None);
 
-    let entries = vec![
-        HarnessLimitEntry {
-            harness: HarnessKind::Codex,
-            status: codex_usage_status(4.4, 35.6, None, None, false),
-        },
-        HarnessLimitEntry {
-            harness: HarnessKind::Claude,
-            status: HarnessLimitStatus::Unavailable {
-                reason: "no API".to_owned(),
-            },
-        },
-        HarnessLimitEntry {
-            harness: HarnessKind::Antigravity,
-            status: HarnessLimitStatus::Unavailable {
-                reason: "no rolling percentage API".to_owned(),
-            },
-        },
-    ];
+    let entries = vec![HarnessLimitEntry {
+        harness: HarnessKind::Codex,
+        status: codex_usage_status(4.4, 35.6, None, None, false),
+    }];
     assert_eq!(
         harness_limits_footer(&entries, false).unwrap(),
-        (
-            "Codex 5h 96% wk 64%; Claude n/a; Antigravity n/a".to_owned(),
-            FooterTone::Muted
-        )
+        ("Codex 5h 96% wk 64%".to_owned(), FooterTone::Muted)
     );
 
     let warning = vec![HarnessLimitEntry {
@@ -24335,12 +24271,6 @@ fn harness_limits_detail_lines_cover_statuses_and_relative_times() {
             ),
         },
         HarnessLimitEntry {
-            harness: HarnessKind::Claude,
-            status: HarnessLimitStatus::Unavailable {
-                reason: "no rolling percentage API for this harness".to_owned(),
-            },
-        },
-        HarnessLimitEntry {
             harness: HarnessKind::Antigravity,
             status: HarnessLimitStatus::Error {
                 message: "credential lookup failed with full diagnostic".to_owned(),
@@ -24357,7 +24287,6 @@ fn harness_limits_detail_lines_cover_statuses_and_relative_times() {
     assert!(text.contains("  Rate Limit Reached\nReset Credits  [ Use banked reset ]"));
     assert!(!text.contains("rate limit reached: yes"));
     assert!(!text.contains("rate limit reached: no"));
-    assert!(text.contains("Claude\n  unavailable: no rolling percentage API for this harness"));
     assert!(text.contains("Antigravity\n  error: credential lookup failed with full diagnostic"));
 }
 
@@ -25030,11 +24959,10 @@ fn configured_role_harnesses_deduplicates_current_profiles() {
         r#"{
             "harness_profiles": {
                 "codex": { "harness": "codex" },
-                "claude": { "harness": "claude" },
                 "antigravity": { "harness": "antigravity" }
             },
             "roles": {
-                "git": "claude",
+                "git": "antigravity",
                 "plan": "codex",
                 "implement": "antigravity"
             }
@@ -25044,14 +24972,7 @@ fn configured_role_harnesses_deduplicates_current_profiles() {
     let (harnesses, warning) = configured_role_harnesses(&root);
 
     assert!(warning.is_none());
-    assert_eq!(
-        harnesses,
-        [
-            HarnessKind::Claude,
-            HarnessKind::Codex,
-            HarnessKind::Antigravity
-        ]
-    );
+    assert_eq!(harnesses, [HarnessKind::Antigravity, HarnessKind::Codex]);
 }
 
 #[test]
@@ -27972,7 +27893,7 @@ fn composer_config_parses_targets_presets_and_effort() {
             "composer": {
                 "mode": "interactive",
                 "workflow": "plan_implement_review",
-                "interactive_harness": "claude",
+                "interactive_harness": "antigravity",
                 "interactive_preset": "plan",
                 "targets": {
                     "codex": {
@@ -27980,9 +27901,9 @@ fn composer_config_parses_targets_presets_and_effort() {
                         "effort": "high",
                         "model_presets": ["gpt-5", "gpt-5-codex"]
                     },
-                    "claude": {
-                        "model": "claude-opus",
-                        "effort": "max"
+                    "antigravity": {
+                        "model": "Gemini 4 Neon",
+                        "effort": "High"
                     }
                 }
             }
@@ -27993,7 +27914,7 @@ fn composer_config_parses_targets_presets_and_effort() {
     assert_eq!(config.composer.mode, ComposerMode::Interactive);
     assert_eq!(
         config.composer.interactive_harness,
-        InteractiveHarness::Claude
+        InteractiveHarness::Antigravity
     );
     assert_eq!(config.composer.interactive_preset, InteractivePreset::Plan);
     let codex = config
@@ -28014,7 +27935,7 @@ fn stale_composer_aliases_are_rejected() {
             r#"{
             "composer": {
                 "selected_workflow": "ask",
-                "selected_interactive_harness": "claude"
+                "selected_interactive_harness": "antigravity"
             }
         }"#,
         )
@@ -28027,8 +27948,8 @@ fn stale_composer_aliases_are_rejected() {
             "composer": {
                 "workflow": "ask",
                 "selected_workflow": "plan_implement_review",
-                "interactive_harness": "claude",
-                "selected_interactive_harness": "claude"
+                "interactive_harness": "antigravity",
+                "selected_interactive_harness": "antigravity"
             }
         }"#,
         )
@@ -28134,7 +28055,7 @@ fn removed_tui_composer_config_keys_are_rejected() {
         r#"{
             "unknown": true,
             "composer": {
-                "interactive_agent": "claude",
+                "interactive_agent": "antigravity",
                 "unknown": "ignored"
             }
         }"#,
@@ -28146,7 +28067,7 @@ fn removed_tui_composer_config_keys_are_rejected() {
         r#"{
             "composer": {
                 "role_overrides": {
-                    "review": { "harness": "claude" }
+                    "review": { "harness": "antigravity" }
                 }
             }
         }"#,
@@ -28165,7 +28086,7 @@ fn composer_config_accepts_custom_target_specific_effort() {
         r#"{
             "composer": {
                 "targets": {
-                    "claude": { "effort": "xhigh" }
+                    "antigravity": { "effort": "xhigh" }
                 }
             }
         }"#,
@@ -28176,7 +28097,7 @@ fn composer_config_accepts_custom_target_specific_effort() {
         config
             .composer
             .targets
-            .get(&InteractiveHarness::Claude)
+            .get(&InteractiveHarness::Antigravity)
             .and_then(|target| target.effort.as_deref()),
         Some("xhigh")
     );
@@ -28196,8 +28117,8 @@ fn workflow_overrides_config_parses_and_saves() {
             "workflow_overrides": {
                 "plan_implement_review": {
                     "plan": {
-                        "harness": "claude",
-                        "model": "sonnet",
+                        "harness": "antigravity",
+                        "model": "Gemini 4 Neon",
                         "effort": "high",
                         "approval_policy": "ask_user",
                         "skill": "grill-me",
@@ -28224,8 +28145,8 @@ fn workflow_overrides_config_parses_and_saves() {
         .unwrap()
         .get("plan")
         .unwrap();
-    assert_eq!(plan.harness, Some(HarnessKind::Claude));
-    assert_eq!(plan.model.as_deref(), Some("sonnet"));
+    assert_eq!(plan.harness, Some(HarnessKind::Antigravity));
+    assert_eq!(plan.model.as_deref(), Some("Gemini 4 Neon"));
     assert_eq!(plan.effort.as_deref(), Some("high"));
     assert_eq!(plan.approval_policy, Some(ApprovalPolicy::AskUser));
     assert_eq!(
@@ -28266,7 +28187,7 @@ fn workflow_overrides_config_parses_and_saves() {
     assert_eq!(value["icons"], "ascii");
     assert_eq!(
         value["workflow_overrides"]["plan_implement_review"]["plan"]["harness"],
-        "claude"
+        "antigravity"
     );
     assert_eq!(
         value["workflow_overrides"]["plan_implement_review"]["plan"]["automation"],
@@ -28521,14 +28442,6 @@ fn onboarding_setup_page_renders_versions_and_states() {
                 adapter: "test".to_owned(),
             },
             HarnessCapability {
-                name: "claude".to_owned(),
-                path: Some("claude-path".to_owned()),
-                available: true,
-                version: None,
-                auth: "ok".to_owned(),
-                adapter: "test".to_owned(),
-            },
-            HarnessCapability {
                 name: "antigravity".to_owned(),
                 path: None,
                 available: false,
@@ -28551,9 +28464,6 @@ fn onboarding_setup_page_renders_versions_and_states() {
     let codex_row = row_containing(&buffer, "Codex")
         .map(|row| buffer_row_text(&buffer, row, 0, buffer.area.width))
         .expect("Codex row");
-    let claude_row = row_containing(&buffer, "Claude")
-        .map(|row| buffer_row_text(&buffer, row, 0, buffer.area.width))
-        .expect("Claude row");
     let antigravity_row = row_containing(&buffer, "Antigravity")
         .map(|row| buffer_row_text(&buffer, row, 0, buffer.area.width))
         .expect("Antigravity row");
@@ -28561,12 +28471,9 @@ fn onboarding_setup_page_renders_versions_and_states() {
     assert!(text.contains("Version"), "{text}");
     assert!(codex_row.contains("primary"), "{codex_row}");
     assert!(codex_row.contains("codex 1.2.3"), "{codex_row}");
-    assert!(claude_row.contains("disabled"), "{claude_row}");
-    assert!(claude_row.contains("-"), "{claude_row}");
     assert!(antigravity_row.contains("missing"), "{antigravity_row}");
     assert!(antigravity_row.contains("-"), "{antigravity_row}");
     assert!(!codex_row.contains("available"), "{codex_row}");
-    assert!(!claude_row.contains("available"), "{claude_row}");
     assert!(!antigravity_row.contains("available"), "{antigravity_row}");
 }
 
@@ -29349,19 +29256,11 @@ fn onboarding_primary_change_resets_detection_and_ignores_stale_result() {
                 adapter: "test".to_owned(),
             },
             HarnessCapability {
-                name: "claude".to_owned(),
-                path: Some("claude-path".to_owned()),
-                available: true,
-                version: Some("claude-code 1.0".to_owned()),
-                auth: "ok".to_owned(),
-                adapter: "test".to_owned(),
-            },
-            HarnessCapability {
                 name: "antigravity".to_owned(),
-                path: None,
-                available: false,
-                version: None,
-                auth: "missing".to_owned(),
+                path: Some("agy-path".to_owned()),
+                available: true,
+                version: Some("agy 1.0".to_owned()),
+                auth: "ok".to_owned(),
                 adapter: "test".to_owned(),
             },
         ],
@@ -29375,7 +29274,7 @@ fn onboarding_primary_change_resets_detection_and_ignores_stale_result() {
         onboarding.selected_harness = onboarding
             .harnesses
             .iter()
-            .position(|choice| choice.harness == HarnessKind::Claude)
+            .position(|choice| choice.harness == HarnessKind::Antigravity)
             .unwrap();
         onboarding.detection_pending = true;
         onboarding.detection_started = true;
@@ -29398,7 +29297,7 @@ fn onboarding_primary_change_resets_detection_and_ignores_stale_result() {
 
     let current_request_id = {
         let onboarding = app.onboarding.as_ref().unwrap();
-        assert_eq!(onboarding.primary_harness, Some(HarnessKind::Claude));
+        assert_eq!(onboarding.primary_harness, Some(HarnessKind::Antigravity));
         assert!(!onboarding.detection_pending);
         assert!(!onboarding.detection_started);
         assert_ne!(onboarding.detection_request_id, 10);
@@ -29649,7 +29548,7 @@ async fn onboarding_non_auto_or_non_codex_apply_does_not_create_codex_trust() {
     for (harness, automation) in [
         (HarnessKind::Codex, OnboardingAutomationChoice::Manual),
         (HarnessKind::Codex, OnboardingAutomationChoice::SemiAuto),
-        (HarnessKind::Claude, OnboardingAutomationChoice::Auto),
+        (HarnessKind::Antigravity, OnboardingAutomationChoice::Auto),
     ] {
         let (_temp, root) = temp_root();
         init_git_repo(&root);
@@ -29865,10 +29764,14 @@ async fn assert_onboarding_ai_requests(
                 },
             ),
             (
-                HarnessKind::Claude,
+                if plan_profile.harness == HarnessKind::Codex {
+                    HarnessKind::Antigravity
+                } else {
+                    HarnessKind::Codex
+                },
                 HarnessCatalogEntry {
                     models: vec![HarnessModel {
-                        value: "claude-onboarding-default".to_owned(),
+                        value: "other-onboarding-default".to_owned(),
                         display: None,
                         is_default: true,
                         context_window_tokens: None,
@@ -29883,14 +29786,19 @@ async fn assert_onboarding_ai_requests(
             ),
         ]),
     };
+    let other_harness = if plan_profile.harness == HarnessKind::Codex {
+        HarnessKind::Antigravity
+    } else {
+        HarnessKind::Codex
+    };
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
-        HarnessKind::Claude,
+        other_harness,
         true,
     )));
     assert_eq!(
         app.onboarding.as_ref().unwrap().primary_harness,
-        Some(HarnessKind::Claude)
+        Some(other_harness)
     );
     app.onboarding.as_mut().unwrap().step = OnboardingStep::Checks;
 
@@ -30842,7 +30750,7 @@ fn harness_picker_filters_enabled_harnesses_but_keeps_current() {
     fs::write(
         crate::harness_config::config_path(&root),
         serde_json::to_string_pretty(&json!({
-            "harnesses": { "enabled": ["claude"] },
+            "harnesses": { "enabled": ["antigravity"] },
             "harness_profiles": {
                 "plan": { "harness": "codex" }
             },
@@ -30857,7 +30765,7 @@ fn harness_picker_filters_enabled_harnesses_but_keeps_current() {
 
     assert_eq!(
         app.harness_picker_entries(HarnessKind::Codex),
-        vec![HarnessKind::Claude, HarnessKind::Codex]
+        vec![HarnessKind::Antigravity, HarnessKind::Codex]
     );
 }
 
@@ -31580,25 +31488,25 @@ fn saving_composer_config_preserves_existing_fields() {
     let mut composer = ComposerConfig {
         mode: ComposerMode::Interactive,
         workflow_id: "plan_implement_review".to_owned(),
-        interactive_harness: InteractiveHarness::Claude,
+        interactive_harness: InteractiveHarness::Antigravity,
         interactive_preset: InteractivePreset::Review,
         targets: BTreeMap::new(),
         role_overrides: BTreeMap::new(),
     };
     composer.targets.insert(
-        InteractiveHarness::Claude,
+        InteractiveHarness::Antigravity,
         ComposerTargetConfig {
-            model: Some("anthropic/claude-sonnet".to_owned()),
+            model: Some("Gemini 4 Neon".to_owned()),
             effort: Some("high".to_owned()),
             codex_service_tier: None,
-            model_presets: vec!["anthropic/claude-sonnet".to_owned()],
+            model_presets: vec!["Gemini 4 Neon".to_owned()],
         },
     );
     composer.role_overrides.insert(
         HarnessRole::WorkflowReview,
         HarnessProfile {
-            harness: HarnessKind::Claude,
-            model: Some("sonnet".to_owned()),
+            harness: HarnessKind::Antigravity,
+            model: Some("Gemini 4 Neon".to_owned()),
             effort: Some("none".to_owned()),
             codex_service_tier: None,
             codex_sandbox: None,
@@ -31624,9 +31532,12 @@ fn saving_composer_config_preserves_existing_fields() {
     assert_eq!(value["icons"], "ascii");
     assert_eq!(value["footer"]["fields"][0], "workspace");
     assert_eq!(value["composer"]["mode"], "interactive");
-    assert_eq!(value["composer"]["interactive_harness"], "claude");
+    assert_eq!(value["composer"]["interactive_harness"], "antigravity");
     assert_eq!(value["composer"]["interactive_preset"], "review");
-    assert_eq!(value["composer"]["targets"]["claude"]["effort"], "high");
+    assert_eq!(
+        value["composer"]["targets"]["antigravity"]["effort"],
+        "high"
+    );
     assert!(value["composer"].get("role_overrides").is_none());
 }
 
@@ -34569,9 +34480,9 @@ fn settings_table_renders_roles_and_edits_durable_role_profile() {
     assert!(text.contains("Effort"));
     assert!(text.contains("Approval"));
     assert!(text.contains("Ask the User"));
-    assert_eq!(settings_harness_entries()[2].display_name(), "Antigravity");
-    assert_eq!(settings_harness_entries()[2].harness_id(), "antigravity");
-    assert_eq!(settings_harness_entries()[2].command_name(), "agy");
+    assert_eq!(settings_harness_entries()[1].display_name(), "Antigravity");
+    assert_eq!(settings_harness_entries()[1].harness_id(), "antigravity");
+    assert_eq!(settings_harness_entries()[1].command_name(), "agy");
 
     app.handle_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -34599,7 +34510,7 @@ fn settings_table_renders_roles_and_edits_durable_role_profile() {
     let value: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(forgra_config_path(&root)).unwrap()).unwrap();
     assert_eq!(value["roles"]["git"], "git");
-    assert_eq!(value["harness_profiles"]["git"]["harness"], "claude");
+    assert_eq!(value["harness_profiles"]["git"]["harness"], "antigravity");
 
     app.handle_key(
         KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
@@ -34613,7 +34524,7 @@ fn settings_table_renders_roles_and_edits_durable_role_profile() {
         &log_tx,
     )
     .unwrap();
-    for ch in "sonnet".chars() {
+    for ch in "gemini-custom".chars() {
         app.handle_key(
             KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
             &app_tx,
@@ -34630,7 +34541,7 @@ fn settings_table_renders_roles_and_edits_durable_role_profile() {
 
     let value: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(forgra_config_path(&root)).unwrap()).unwrap();
-    assert_eq!(value["harness_profiles"]["git"]["model"], "sonnet");
+    assert_eq!(value["harness_profiles"]["git"]["model"], "gemini-custom");
     assert!(fs::read_to_string(tui_config_path(&root)).is_err());
 }
 
@@ -34648,13 +34559,11 @@ fn settings_table_renders_approval_labels_from_durable_profiles() {
                 "plan": {
                     "harness": "antigravity",
                     "approval_policy": "full_access"
-                },
-                "review": { "harness": "claude" }
+                }
             },
             "roles": {
                 "git": "write",
-                "plan": "plan",
-                "review": "review"
+                "plan": "plan"
             }
         }"#,
     );
@@ -34666,7 +34575,6 @@ fn settings_table_renders_approval_labels_from_durable_profiles() {
     assert!(text.contains("Auto"));
     assert!(text.contains("Full Access"));
     assert!(text.contains("Ask the User"));
-    assert!(text.contains("n/a"), "{text}");
 }
 
 #[test]
@@ -35102,7 +35010,7 @@ fn settings_approval_picker_writes_approval_policy_values() {
 }
 
 #[test]
-fn settings_approval_is_disabled_for_unsupported_harness_and_harness_change_clears_value() {
+fn settings_harness_change_clears_codex_sandbox_and_keeps_approval_policy() {
     let (_temp, root) = temp_root();
     write_forgra_config(
         &root,
@@ -35121,7 +35029,7 @@ fn settings_approval_is_disabled_for_unsupported_harness_and_harness_change_clea
     app.open_core_tab(MainView::Settings);
     app.settings.selection = SettingsSelection::Role(0);
     app.settings.selected_column = SettingsColumn::Harness;
-    app.settings.popover = Some(SettingsPopover::Harness { selected: 2 });
+    app.settings.popover = Some(SettingsPopover::Harness { selected: 1 });
 
     app.handle_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -35153,32 +35061,6 @@ fn settings_approval_is_disabled_for_unsupported_harness_and_harness_change_clea
     ));
 
     app.settings.selected_column = SettingsColumn::Harness;
-    app.settings.popover = Some(SettingsPopover::Harness { selected: 1 });
-    app.handle_key(
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-
-    let value: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(forgra_config_path(&root)).unwrap()).unwrap();
-    assert_eq!(value["harness_profiles"]["commit"]["harness"], "claude");
-    assert!(
-        value["harness_profiles"]["commit"]
-            .get("approval_policy")
-            .is_none()
-    );
-    assert!(
-        value["harness_profiles"]["commit"]
-            .get("codex_sandbox")
-            .is_none()
-    );
-    app.settings.selected_column = SettingsColumn::Approval;
-    app.open_settings_popover_for_column();
-    assert!(app.settings.popover.is_none());
-
-    app.settings.selected_column = SettingsColumn::Harness;
     app.settings.popover = Some(SettingsPopover::Harness { selected: 0 });
     app.handle_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -35189,13 +35071,15 @@ fn settings_approval_is_disabled_for_unsupported_harness_and_harness_change_clea
     let value: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(forgra_config_path(&root)).unwrap()).unwrap();
     assert_eq!(value["harness_profiles"]["commit"]["harness"], "codex");
+    assert_eq!(
+        value["harness_profiles"]["commit"]["approval_policy"],
+        "full_access"
+    );
     assert!(
         value["harness_profiles"]["commit"]
             .get("codex_sandbox")
             .is_none()
     );
-    let text = render_to_text(&mut app, 120, 24);
-    assert!(text.contains("Ask the User"));
 }
 
 #[test]
@@ -35205,7 +35089,7 @@ fn settings_antigravity_switch_previews_neon_high_and_leaves_overrides_unset() {
         &root,
         r#"{
             "harness_profiles": {
-                "git": { "harness": "claude", "model": "sonnet", "effort": "max" }
+                "git": { "harness": "codex", "model": "gpt-6.2-sol", "effort": "high" }
             },
             "roles": { "git": "git" }
         }"#,
@@ -35215,7 +35099,7 @@ fn settings_antigravity_switch_previews_neon_high_and_leaves_overrides_unset() {
     app.settings.selection = SettingsSelection::Role(0);
 
     app.settings.selected_column = SettingsColumn::Harness;
-    app.settings.popover = Some(SettingsPopover::Harness { selected: 2 });
+    app.settings.popover = Some(SettingsPopover::Harness { selected: 1 });
     app.handle_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &app_tx,
@@ -35477,7 +35361,7 @@ fn settings_git_model_and_effort_edits_preserve_the_other_default() {
 fn settings_editor_popovers_are_unlabeled_and_highlight_matching_values() {
     let (_temp, root) = temp_root();
     let first_model = HarnessCatalog::with_static_fallbacks()
-        .models_for_harness(HarnessKind::Claude)
+        .models_for_harness(HarnessKind::Antigravity)
         .into_iter()
         .next()
         .unwrap()
@@ -35487,7 +35371,7 @@ fn settings_editor_popovers_are_unlabeled_and_highlight_matching_values() {
         &format!(
             r#"{{
                 "harness_profiles": {{
-                    "commit": {{ "harness": "claude", "model": "{first_model}" }}
+                    "commit": {{ "harness": "antigravity", "model": "{first_model}" }}
                 }},
                 "roles": {{ "git": "commit" }}
             }}"#
@@ -35706,7 +35590,6 @@ fn command_palette_defaults_include_core_and_pane_commands() {
             "Charts",
             "Queue",
             "Doctor",
-            "Interactive",
             "Settings",
             "Harness Limits",
             "Antigravity Harness Limits",
@@ -35837,10 +35720,16 @@ fn command_palette_matches_and_displays_task_labels() {
 }
 
 #[test]
-fn command_palette_routes_settings_and_interactive_picker() {
+fn command_palette_routes_core_views_without_interactive_picker() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     let (app_tx, _) = mpsc::unbounded_channel();
+
+    assert!(
+        app.palette_entries("")
+            .iter()
+            .all(|entry| entry.label != "Interactive")
+    );
 
     app.execute_palette_entry(
         PaletteEntry::new("Settings", PaletteEntryKind::Core(MainView::Settings)),
@@ -35871,12 +35760,6 @@ fn command_palette_routes_settings_and_interactive_picker() {
         active_tab_kind(&app),
         Some(MainTabKind::Core(MainView::Charts))
     ));
-
-    app.execute_palette_entry(
-        PaletteEntry::new("Interactive", PaletteEntryKind::Interactive),
-        &app_tx,
-    );
-    assert!(app.interactive_picker.is_some());
 }
 
 #[test]
@@ -36170,9 +36053,9 @@ fn charts_filters_support_keyboard_mouse_and_persisted_state() {
 }
 
 #[test]
-fn mouse_single_click_commits_command_palette_and_interactive_picker() {
+fn mouse_single_click_commits_command_palette() {
     let (_temp, root) = temp_root();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     app.command_palette = Some(CommandPalette {
         query: "settings".to_owned(),
         selected: 0,
@@ -36197,34 +36080,6 @@ fn mouse_single_click_commits_command_palette_and_interactive_picker() {
         active_tab_kind(&app),
         Some(MainTabKind::Core(MainView::Settings))
     ));
-
-    app.interactive_picker = Some(InteractiveHarnessPicker {
-        harnesses: vec![AvailableInteractiveHarness {
-            harness: InteractiveHarness::Claude,
-            command_path: root.join("missing-claude").into_std_path_buf(),
-        }],
-        selected: 0,
-    });
-    render_to_text(&mut app, 120, 28);
-    let picker = popover_hit(&app, |kind| {
-        matches!(kind, PopoverHitKind::InteractivePickerEntry(0))
-    });
-    app.handle_mouse_event_with_channels(
-        mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            picker.area.x,
-            picker.area.y,
-        ),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-
-    assert!(
-        app.error_message
-            .as_deref()
-            .is_some_and(|message| message.starts_with("claude launch failed:"))
-    );
 }
 
 #[test]
@@ -36271,7 +36126,7 @@ fn mouse_single_click_commits_composer_and_settings_popovers() {
     assert_eq!(app.composer.prompt, "/terminal ");
     assert!(app.composer.slash_completion.is_none());
 
-    app.composer.prompt = "/claude-p".to_owned();
+    app.composer.prompt = "/agy-p".to_owned();
     app.composer.slash_completion = Some(SlashCommandCompletion { selected: 0 });
     render_to_text(&mut app, 120, 28);
     let slash = popover_hit(&app, |kind| {
@@ -36288,7 +36143,10 @@ fn mouse_single_click_commits_composer_and_settings_popovers() {
     )
     .unwrap();
     assert_eq!(app.composer.mode, ComposerMode::Interactive);
-    assert_eq!(app.composer.interactive_harness, InteractiveHarness::Claude);
+    assert_eq!(
+        app.composer.interactive_harness,
+        InteractiveHarness::Antigravity
+    );
     assert_eq!(app.composer.interactive_preset, InteractivePreset::Plan);
     assert_eq!(app.composer.prompt, "");
     assert!(app.composer.slash_completion.is_none());
@@ -36314,7 +36172,7 @@ fn mouse_single_click_commits_composer_and_settings_popovers() {
 
     let value: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(forgra_config_path(&root)).unwrap()).unwrap();
-    assert_eq!(value["harness_profiles"]["git"]["harness"], "claude");
+    assert_eq!(value["harness_profiles"]["git"]["harness"], "antigravity");
     assert!(app.settings.popover.is_none());
 }
 
@@ -36391,19 +36249,6 @@ fn outside_click_dismisses_picker_popovers_without_committing_typed_values() {
     .unwrap();
     assert_eq!(app.composer.prompt, "/t");
     assert!(app.composer.slash_completion.is_none());
-
-    app.interactive_picker = Some(InteractiveHarnessPicker {
-        harnesses: Vec::new(),
-        selected: 0,
-    });
-    render_to_text(&mut app, 120, 28);
-    app.handle_mouse_event_with_channels(
-        mouse(MouseEventKind::Down(MouseButton::Left), 0, 0),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    assert!(app.interactive_picker.is_none());
 }
 
 #[test]
@@ -37203,7 +37048,7 @@ fn composer_workflow_image_submit_checks_nested_target_default_before_queueing()
     commit_all(&repo, "initial");
     write_forgra_config(
         &repo,
-        r#"{"harness_profiles":{"review":{"harness":"claude"}},"roles":{"review":"review"}}"#,
+        r#"{"harness_profiles":{"plan":{"harness":"antigravity"},"implement":{"harness":"antigravity"},"review":{"harness":"codex"}},"roles":{"plan":"plan","implement":"implement","review":"review"}}"#,
     );
     let models = crate::harness_catalog::parse_codex_debug_models(
         r#"{"id":"provider/text","capabilities":{"input":{"text":true,"image":false}}}
@@ -37211,7 +37056,7 @@ fn composer_workflow_image_submit_checks_nested_target_default_before_queueing()
     )
     .unwrap();
     let catalog = HarnessCatalog {
-        harnesses: BTreeMap::from([(HarnessKind::Claude, models)]),
+        harnesses: BTreeMap::from([(HarnessKind::Codex, models)]),
     };
     crate::harness_catalog::save_tui_model_catalog(&repo, &catalog).unwrap();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
@@ -37227,7 +37072,7 @@ fn composer_workflow_image_submit_checks_nested_target_default_before_queueing()
     assert_eq!(
         app.error_message.as_deref(),
         Some(
-            "Claude model 'provider/text' is advertised as text-only and cannot receive image attachments"
+            "Codex model 'provider/text' is advertised as text-only and cannot receive image attachments"
         )
     );
     assert_eq!(app.composer.prompt, "Inspect this");
@@ -37249,20 +37094,20 @@ fn composer_workflow_image_submit_checks_nested_target_default_before_queueing()
 }
 
 #[test]
-fn composer_workflow_image_submit_blocks_known_text_only_claude_model_before_persist() {
+fn composer_workflow_image_submit_blocks_known_text_only_antigravity_model_before_persist() {
     let (_temp, root) = temp_git_root();
     write_forgra_config(
         &root,
         r#"{
             "harness_profiles": {
-                "review": { "harness": "claude", "model": "text-only" }
+                "review": { "harness": "antigravity", "model": "text-only" }
             },
             "roles": { "review": "review" }
         }"#,
     );
     let catalog = HarnessCatalog {
         harnesses: BTreeMap::from([(
-            HarnessKind::Claude,
+            HarnessKind::Antigravity,
             HarnessCatalogEntry {
                 models: vec![HarnessModel {
                     value: "text-only".to_owned(),
@@ -37296,7 +37141,7 @@ fn composer_workflow_image_submit_blocks_known_text_only_claude_model_before_per
     assert_eq!(
         app.error_message.as_deref(),
         Some(
-            "Claude model 'text-only' is advertised as text-only and cannot receive image attachments"
+            "Antigravity model 'text-only' is advertised as text-only and cannot receive image attachments"
         )
     );
     assert_eq!(app.composer.image_attachments.len(), 1);
@@ -37317,7 +37162,7 @@ fn composer_workflow_image_submit_blocks_known_text_only_claude_model_before_per
     assert_eq!(
         app.error_message.as_deref(),
         Some(
-            "Claude model 'text-only' is advertised as text-only and cannot receive image attachments"
+            "Antigravity model 'text-only' is advertised as text-only and cannot receive image attachments"
         )
     );
     assert_eq!(app.composer.image_attachments.len(), 1);
@@ -39557,7 +39402,7 @@ fn composer_slash_commands_filter_and_complete() {
     .unwrap();
     let matches = slash_command_matches(&app.composer.prompt, &app.workflows);
     let workflow_slash_count = app.workflows.len();
-    assert_eq!(matches.len(), workflow_slash_count + 22);
+    assert_eq!(matches.len(), workflow_slash_count + 19);
     assert_eq!(matches[0].name, format!("/{}", app.workflows[0].id));
     assert!(!app.workflows.iter().any(|workflow| workflow.id == "triage"));
     assert!(!matches.iter().any(|command| command.name == "/triage"));
@@ -39570,52 +39415,53 @@ fn composer_slash_commands_filter_and_complete() {
         SlashCommandKind::WorkflowSelector { workflow_id } if workflow_id == "ask"
     ));
     assert!(!matches.iter().any(|command| command.name == "/research"));
+    assert!(!matches.iter().any(|command| command.name == "/claude"));
     let interactive_start = workflow_slash_count;
     assert_eq!(matches[interactive_start].name, "/codex");
     assert_eq!(matches[interactive_start + 1].name, "/codex-plan");
-    assert_eq!(matches[interactive_start + 6].name, "/antigravity");
-    assert_eq!(matches[interactive_start + 8].name, "/antigravity-review");
-    assert_eq!(matches[interactive_start + 9].name, "/agy");
-    assert_eq!(matches[interactive_start + 11].name, "/agy-review");
-    assert_eq!(matches[interactive_start + 12].name, "/audit-codebase");
+    assert_eq!(matches[interactive_start + 3].name, "/antigravity");
+    assert_eq!(matches[interactive_start + 5].name, "/antigravity-review");
+    assert_eq!(matches[interactive_start + 6].name, "/agy");
+    assert_eq!(matches[interactive_start + 8].name, "/agy-review");
+    assert_eq!(matches[interactive_start + 9].name, "/audit-codebase");
     assert!(matches!(
-        matches[interactive_start + 12].kind,
+        matches[interactive_start + 9].kind,
         SlashCommandKind::AuditCodebase
     ));
-    assert_eq!(matches[interactive_start + 13].name, "/backlog");
-    assert_eq!(matches[interactive_start + 14].name, "/exit");
-    assert_eq!(matches[interactive_start + 15].name, "/for-each --items");
+    assert_eq!(matches[interactive_start + 10].name, "/backlog");
+    assert_eq!(matches[interactive_start + 11].name, "/exit");
+    assert_eq!(matches[interactive_start + 12].name, "/for-each --items");
     assert!(matches!(
-        &matches[interactive_start + 15].kind,
+        &matches[interactive_start + 12].kind,
         SlashCommandKind::ForEachTemplate {
             template: ForEachTemplateKind::Items
         }
     ));
     assert_eq!(
-        matches[interactive_start + 16].name,
+        matches[interactive_start + 13].name,
         "/for-each --from-prompt"
     );
     assert!(matches!(
-        &matches[interactive_start + 16].kind,
+        &matches[interactive_start + 13].kind,
         SlashCommandKind::ForEachTemplate {
             template: ForEachTemplateKind::FromPrompt
         }
     ));
     assert!(!matches.iter().any(|command| command.name == "/for-each"));
-    assert_eq!(matches[interactive_start + 17].name, "/git");
+    assert_eq!(matches[interactive_start + 14].name, "/git");
     assert!(
         !matches
             .iter()
             .any(|command| command.name == "/plan-subtasks")
     );
-    assert_eq!(matches[interactive_start + 18].name, "/quit");
-    assert_eq!(matches[interactive_start + 19].name, "/serial");
-    assert_eq!(matches[interactive_start + 20].name, "/suggest-features");
+    assert_eq!(matches[interactive_start + 15].name, "/quit");
+    assert_eq!(matches[interactive_start + 16].name, "/serial");
+    assert_eq!(matches[interactive_start + 17].name, "/suggest-features");
     assert!(matches!(
-        matches[interactive_start + 20].kind,
+        matches[interactive_start + 17].kind,
         SlashCommandKind::SuggestFeatures
     ));
-    assert_eq!(matches[interactive_start + 21].name, "/terminal");
+    assert_eq!(matches[interactive_start + 18].name, "/terminal");
     assert_eq!(
         app.composer.slash_completion,
         Some(SlashCommandCompletion { selected: 0 })
@@ -41520,7 +41366,6 @@ fn confirming_quit_after_abort_stops_waiting_active_tasks_synchronously() {
     let active = app.active_tasks.get_mut(&task_key).unwrap();
     active.task_id = Some(task_id);
     active.task_dir = Some(task_dir.clone());
-    active.terminal.clear_resize_sender();
     active.live_answer_sender = None;
 
     assert!(!app.request_quit());
@@ -41564,7 +41409,6 @@ fn abort_confirmation_handles_all_active_task_phases() {
     let waiting_active = app.active_tasks.get_mut(&waiting_key).unwrap();
     waiting_active.task_id = Some(waiting_id);
     waiting_active.task_dir = Some(waiting_dir.clone());
-    waiting_active.terminal.clear_resize_sender();
     waiting_active.live_answer_sender = None;
     let (running_key, _) = seed_active_task_tab(&mut app, "running abort");
     let running_token = app.active_tasks[&running_key].cancellation_token.clone();
@@ -41638,10 +41482,6 @@ fn quit_after_abort_kills_mixed_live_sessions() {
     app.push_tab(MainTabKind::Process(Box::new(process_stub(
         &root, "terminal",
     ))));
-    app.push_tab(MainTabKind::Interactive(Box::new(interactive_stub(
-        &root,
-        InteractiveHarness::Claude,
-    ))));
     let codex_session = codex_session_stub("Codex session");
     let codex_token = codex_session.cancellation_token.clone();
     app.push_tab(MainTabKind::CodexSession(Box::new(codex_session)));
@@ -41652,7 +41492,7 @@ fn quit_after_abort_kills_mixed_live_sessions() {
         Some(ConfirmAction::QuitAfterAbortAllTasks)
     ));
     assert!(app.confirmation.as_ref().is_some_and(|(message, _)| {
-        message.contains("kill all live terminal, interactive, and Codex sessions")
+        message.contains("kill all live terminal and Codex sessions")
     }));
     show_dashboard_for_modal(&mut app);
     render_to_text(&mut app, 100, 24);
@@ -41668,7 +41508,6 @@ fn quit_after_abort_kills_mixed_live_sessions() {
     assert!(running_token.is_cancelled());
     assert!(codex_token.is_cancelled());
     assert_eq!(app.live_process_count(), 0);
-    assert_eq!(app.live_interactive_count(), 0);
     assert_eq!(app.live_codex_session_count(), 0);
     assert!(app.pending_quit.is_some());
 }
@@ -41704,10 +41543,9 @@ fn composer_quit_slash_prompts_for_live_terminal_and_interactive_sessions() {
     );
 
     let (_temp, root) = temp_root();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
-    app.push_tab(MainTabKind::Interactive(Box::new(interactive_stub(
-        &root,
-        InteractiveHarness::Claude,
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.push_tab(MainTabKind::CodexSession(Box::new(codex_session_stub(
+        "Codex session",
     ))));
     app.focus_pane = FocusPane::Composer;
     app.composer.focus = ComposerFocus::Prompt;
@@ -42775,7 +42613,7 @@ fn composer_interactive_selector_sets_harness_preset_and_keeps_prompt() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
 
-    app.composer.prompt = "/claude-plan inspect routing".to_owned();
+    app.composer.prompt = "/agy-plan inspect routing".to_owned();
     app.handle_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &app_tx,
@@ -42784,7 +42622,10 @@ fn composer_interactive_selector_sets_harness_preset_and_keeps_prompt() {
     .unwrap();
 
     assert_eq!(app.composer.mode, ComposerMode::Interactive);
-    assert_eq!(app.composer.interactive_harness, InteractiveHarness::Claude);
+    assert_eq!(
+        app.composer.interactive_harness,
+        InteractiveHarness::Antigravity
+    );
     assert_eq!(app.composer.interactive_preset, InteractivePreset::Plan);
     assert_eq!(app.composer.prompt, "inspect routing");
 }
@@ -44566,12 +44407,12 @@ fn workflow_composer_git_node_uses_git_role_profile() {
         r#"{
             "harness_profiles": {
                 "commit": {
-                    "harness": "claude",
-                    "model": "sonnet-commit",
+                    "harness": "codex",
+                    "model": "gpt-commit",
                     "effort": "high"
                 },
                 "resolver": {
-                    "harness": "claude",
+                    "harness": "codex",
                     "model": "resolver-model",
                     "effort": "xhigh"
                 }
@@ -44598,14 +44439,9 @@ fn workflow_composer_git_node_uses_git_role_profile() {
         .find(|node| node.step_id == "checks")
         .unwrap();
 
-    assert_eq!(git_node.detail, "Claude / sonnet-commit / high");
+    assert_eq!(git_node.detail, "Codex / gpt-commit / high");
     assert_eq!(checks_node.detail, "run checks");
-    assert!(
-        layout
-            .layout
-            .source
-            .contains("Claude / sonnet-commit / high")
-    );
+    assert!(layout.layout.source.contains("Codex / gpt-commit / high"));
     assert!(!layout.layout.source.contains("resolver-model"));
     assert_ne!(git_node.detail, "git");
 }
@@ -45582,7 +45418,7 @@ fn workflow_composer_codex_switch_keeps_effort_inherited_and_caches_target_setti
     write_forgra_config(
         &nested,
         r#"{
-            "harness_profiles": {"git": {"harness": "claude", "model": "sonnet", "effort": "max"}},
+            "harness_profiles": {"git": {"harness": "antigravity", "model": "Gemini 3.5 Flash", "effort": "Low"}},
             "roles": {"git": "git"}
         }"#,
     );
@@ -45610,11 +45446,11 @@ fn workflow_composer_codex_switch_keeps_effort_inherited_and_caches_target_setti
     // the cached target settings without reading disk during rendering.
     fs::remove_dir_all(nested.join(".forgra")).unwrap();
     let before_switch = app.effective_workflow_step_profile(&workflow_id, git_step);
-    assert_eq!(before_switch.harness, HarnessKind::Claude);
-    assert_eq!(before_switch.model.as_deref(), Some("sonnet"));
+    assert_eq!(before_switch.harness, HarnessKind::Antigravity);
+    assert_eq!(before_switch.model.as_deref(), Some("Gemini 3.5 Flash"));
 
-    // Switch workflow Git step from Claude to Codex: model and effort stay inherited (None),
-    // and Claude's "sonnet" / "max" are discarded.
+    // Switch workflow Git step from Antigravity to Codex: model and effort stay inherited (None),
+    // and Antigravity's model / effort are discarded.
     let codex_idx = settings_harness_entries()
         .iter()
         .position(|h| *h == HarnessKind::Codex)
@@ -45699,7 +45535,7 @@ fn workflow_composer_harness_selection_clears_stale_model_for_acp() {
     write_forgra_config(
         &root,
         r#"{
-        "harness_profiles":{"plan":{"harness":"claude","model":"opus","effort":"max"}},
+        "harness_profiles":{"plan":{"harness":"codex","model":"gpt-6.2-sol","effort":"high"}},
         "roles":{"plan":"plan"}
     }"#,
     );
@@ -45714,7 +45550,7 @@ fn workflow_composer_harness_selection_clears_stale_model_for_acp() {
 
     app.composer.popover = Some(ComposerPopover::WorkflowHarness {
         step_id: "plan".to_owned(),
-        selected: 2,
+        selected: 1,
     });
     app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(
@@ -45774,7 +45610,7 @@ fn workflow_composer_diagram_picker_mouse_clicks_commit_and_close() {
     ));
     render_to_text(&mut app, 260, 30);
     let antigravity = popover_hit(&app, |kind| {
-        matches!(kind, PopoverHitKind::ComposerWorkflowHarnessEntry(2))
+        matches!(kind, PopoverHitKind::ComposerWorkflowHarnessEntry(1))
     });
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
@@ -46026,13 +45862,13 @@ fn workflow_composer_approval_rows_follow_effective_harness_support() {
     assert!(!checks.contains("Approval:"), "{checks}");
 
     app.update_workflow_node_override(&workflow_id, "plan", |override_config| {
-        override_config.harness = Some(HarnessKind::Claude);
+        override_config.harness = Some(HarnessKind::Antigravity);
     });
     let entries = format!(
         "{:?}",
         app.composer_workflow_title_menu_entries_for_step_id("plan")
     );
-    assert!(!entries.contains("Approval:"), "{entries}");
+    assert!(entries.contains("Approval: Ask the User"), "{entries}");
 }
 
 #[test]
@@ -46084,7 +45920,7 @@ fn workflow_composer_speed_picker_persists_and_clears_on_non_codex_switch() {
 
     let selected = settings_harness_entries()
         .iter()
-        .position(|harness| *harness == HarnessKind::Claude)
+        .position(|harness| *harness == HarnessKind::Antigravity)
         .unwrap();
     app.composer.popover = Some(ComposerPopover::WorkflowHarness {
         step_id: "plan".to_owned(),
@@ -46175,11 +46011,7 @@ fn workflow_composer_approval_picker_persists_and_harness_switches_apply_policy_
         Some(ApprovalPolicy::Auto)
     );
 
-    for (harness, expected) in [
-        (HarnessKind::Antigravity, Some(ApprovalPolicy::Auto)),
-        (HarnessKind::Claude, None),
-        (HarnessKind::Codex, None),
-    ] {
+    for harness in [HarnessKind::Antigravity, HarnessKind::Codex] {
         let selected = settings_harness_entries()
             .iter()
             .position(|entry| *entry == harness)
@@ -46192,7 +46024,7 @@ fn workflow_composer_approval_picker_persists_and_harness_switches_apply_policy_
         assert_eq!(
             app.workflow_node_override(&workflow_id, "plan")
                 .and_then(|override_config| override_config.approval_policy),
-            expected,
+            Some(ApprovalPolicy::Auto),
             "unexpected policy after switching to {harness:?}"
         );
     }
@@ -46206,27 +46038,7 @@ fn workflow_composer_approval_picker_persists_and_harness_switches_apply_policy_
         app.effective_workflow_step_profile(&workflow_id, &plan_step)
             .approval_policy
             .unwrap_or(ApprovalPolicy::AskUser),
-        ApprovalPolicy::AskUser
-    );
-
-    app.composer.popover = Some(ComposerPopover::WorkflowApproval {
-        step_id: "plan".to_owned(),
-        selected: 1,
-    });
-    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    let claude = settings_harness_entries()
-        .iter()
-        .position(|entry| *entry == HarnessKind::Claude)
-        .unwrap();
-    app.composer.popover = Some(ComposerPopover::WorkflowHarness {
-        step_id: "plan".to_owned(),
-        selected: claude,
-    });
-    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert_eq!(
-        app.workflow_node_override(&workflow_id, "plan")
-            .and_then(|override_config| override_config.approval_policy),
-        None
+        ApprovalPolicy::Auto
     );
 }
 
@@ -46841,7 +46653,7 @@ fn interactive_composer_switch_to_antigravity_previews_neon_high_without_pinning
         .entry(InteractiveHarness::Codex)
         .or_default()
         .model = Some("custom-codex".into());
-    app.composer.popover = Some(ComposerPopover::Target { selected: 2 });
+    app.composer.popover = Some(ComposerPopover::Target { selected: 1 });
     app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
     let text = render_to_text(&mut app, 140, 20);
@@ -46858,16 +46670,7 @@ fn interactive_composer_switch_to_antigravity_previews_neon_high_without_pinning
     assert!(options.model.is_none());
     assert!(options.effort.is_none());
     assert_eq!(
-        interactive_command_args(
-            InteractiveHarness::Antigravity,
-            &InteractiveLaunchOptions {
-                prompt: String::new(),
-                skill: None,
-                preset: InteractivePreset::Default,
-                harness_options: options,
-                image_attachments: Vec::new(),
-            },
-        ),
+        crate::acp::command_args(InteractivePreset::Default.read_only_intent(), &options),
         ["acp"]
     );
 }
@@ -47046,13 +46849,13 @@ fn workflow_composer_run_options_include_step_overrides_without_role_overrides()
         r#"{
             "harness_profiles": {
                 "planner": {
-                    "harness": "claude",
-                    "model": "sonnet",
+                    "harness": "antigravity",
+                    "model": "Gemini 4 Neon",
                     "effort": "high"
                 },
                 "reviewer": {
-                    "harness": "claude",
-                    "model": "sonnet",
+                    "harness": "antigravity",
+                    "model": "Gemini 4 Neon",
                     "effort": "none"
                 }
             },
@@ -47069,8 +46872,8 @@ fn workflow_composer_run_options_include_step_overrides_without_role_overrides()
         .insert(
             "plan".to_owned(),
             WorkflowNodeOverride {
-                harness: Some(HarnessKind::Claude),
-                model: Some("node-sonnet".to_owned()),
+                harness: Some(HarnessKind::Antigravity),
+                model: Some("node-gemini".to_owned()),
                 effort: Some("max".to_owned()),
                 codex_service_tier: None,
                 approval_policy: Some(ApprovalPolicy::Auto),
@@ -47096,12 +46899,11 @@ fn workflow_composer_run_options_include_step_overrides_without_role_overrides()
     assert!(
         options
             .harness_override_for_step("plan")
-            .is_some_and(
-                |override_config| override_config.harness == Some(HarnessKind::Claude)
-                    && override_config.model.as_deref() == Some("node-sonnet")
-                    && override_config.effort.as_deref() == Some("max")
-                    && override_config.approval_policy == Some(ApprovalPolicy::Auto)
-            )
+            .is_some_and(|override_config| override_config.harness
+                == Some(HarnessKind::Antigravity)
+                && override_config.model.as_deref() == Some("node-gemini")
+                && override_config.effort.as_deref() == Some("max")
+                && override_config.approval_policy == Some(ApprovalPolicy::Auto))
     );
     assert!(
         options
@@ -47947,8 +47749,8 @@ async fn generated_commit_prefill_uses_staged_scope_and_quotes_subject_body() {
         r#"{
             "harness_profiles": {
                 "commit": {
-                    "harness": "claude",
-                    "model": "sonnet",
+                    "harness": "antigravity",
+                    "model": "Gemini 3.5 Flash",
                     "effort": "high"
                 }
             },
@@ -47965,17 +47767,21 @@ async fn generated_commit_prefill_uses_staged_scope_and_quotes_subject_body() {
         }))],
     )]));
     let mut adapters = HarnessAdapterMap::new();
-    adapters.insert(HarnessKind::Claude, fake.clone());
+    adapters.insert(HarnessKind::Antigravity, fake.clone());
 
     let path = tui_config_path(&root);
-    let stale = r#"{"composer":{"interactive_harness":"opencode"}}"#;
-    fs::write(&path, stale).unwrap();
-    let error = generate_git_commit_prefill(&root, adapters.clone())
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("composer.interactive_harness"));
-    assert!(fake.requests().is_empty());
-    assert_eq!(fs::read_to_string(&path).unwrap(), stale);
+    for stale in [
+        r#"{"composer":{"interactive_harness":"opencode"}}"#,
+        r#"{"composer":{"interactive_harness":"claude"}}"#,
+    ] {
+        fs::write(&path, stale).unwrap();
+        let error = generate_git_commit_prefill(&root, adapters.clone())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("composer.interactive_harness"));
+        assert!(fake.requests().is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), stale);
+    }
     fs::write(path, "{}").unwrap();
     let prefill = generate_git_commit_prefill(&root, adapters).await.unwrap();
 
@@ -47988,11 +47794,14 @@ async fn generated_commit_prefill_uses_staged_scope_and_quotes_subject_body() {
     );
     let requests = fake.requests();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].harness, HarnessKind::Claude);
+    assert_eq!(requests[0].harness, HarnessKind::Antigravity);
     assert_eq!(requests[0].harness_role, Some(HarnessRole::Git));
     assert!(requests[0].timeout.is_zero());
-    assert_eq!(requests[0].options.model.as_deref(), Some("sonnet"));
-    assert_eq!(requests[0].options.effort.as_deref(), Some("high"));
+    assert_eq!(
+        requests[0].options.model.as_deref(),
+        Some("Gemini 3.5 Flash")
+    );
+    assert_eq!(requests[0].options.effort.as_deref(), Some("High"));
     assert!(
         requests[0]
             .prompt
@@ -48320,7 +48129,7 @@ fn interactive_composer_speed_chip_gates_and_resets_fast_on_user_edits() {
         .unwrap()
         .codex_service_tier = Some(CodexServiceTierOverride::Fast);
     let selected = InteractiveHarness::all()
-        .position(|harness| harness == InteractiveHarness::Claude)
+        .position(|harness| harness == InteractiveHarness::Antigravity)
         .unwrap();
     app.composer.popover = Some(ComposerPopover::Target { selected });
     app.handle_key(
@@ -48467,69 +48276,6 @@ fn composer_model_popover_accepts_modifier_bearing_printable_chars() {
             .and_then(|target| target.model.as_deref()),
         Some("@{")
     );
-}
-
-#[test]
-fn interactive_composer_args_include_prompt_model_and_effort() {
-    let options = InteractiveLaunchOptions {
-        prompt: "start\nhere".to_owned(),
-        skill: None,
-        preset: InteractivePreset::Default,
-        harness_options: HarnessOptions {
-            model: Some("model-a".to_owned()),
-            effort: Some("high".to_owned()),
-            codex_service_tier: None,
-            codex_sandbox: None,
-            approval_policy: None,
-        },
-        image_attachments: Vec::new(),
-    };
-
-    assert!(interactive_command_args(InteractiveHarness::Codex, &options).is_empty());
-    assert_eq!(
-        interactive_command_args(InteractiveHarness::Claude, &options),
-        ["--model", "model-a", "--effort", "high", "start\nhere"]
-    );
-    assert_eq!(
-        interactive_command_args(InteractiveHarness::Antigravity, &options),
-        ["acp"]
-    );
-    assert_eq!(
-        interactive_command_launch(InteractiveHarness::Claude, &options).transcript_header_command,
-        "claude --model model-a --effort high 'start\nhere'"
-    );
-    assert_eq!(
-        interactive_command_launch(InteractiveHarness::Antigravity, &options),
-        InteractiveCommandLaunch {
-            args: vec!["acp".into()],
-            transcript_header_command: "agy acp".into()
-        }
-    );
-}
-
-#[test]
-fn interactive_non_codex_launch_prompts_include_image_attachment_paths() {
-    let attachment = HarnessImageAttachment {
-        name: "whiteboard.png".to_owned(),
-        path: Utf8PathBuf::from("C:/tasks/interactive/attachments/image-01.png"),
-        mime_type: "image/png".to_owned(),
-        width: 800,
-        height: 600,
-        size_bytes: 4_096,
-    };
-    let options = InteractiveLaunchOptions {
-        prompt: "inspect".to_owned(),
-        skill: None,
-        preset: InteractivePreset::Default,
-        harness_options: HarnessOptions::default(),
-        image_attachments: vec![attachment],
-    };
-
-    let claude_args = interactive_command_args(InteractiveHarness::Claude, &options);
-    let claude_prompt = claude_args.last().unwrap();
-    assert!(claude_prompt.contains("inspect\n\nAttached images:"));
-    assert!(claude_prompt.contains("whiteboard.png (800x600, 4.0 KB):"));
-    assert!(claude_prompt.contains("C:/tasks/interactive/attachments/image-01.png"));
 }
 
 #[test]
@@ -48700,16 +48446,18 @@ fn codex_session_turn_input_includes_local_images_after_text() {
 }
 
 #[test]
-fn interactive_image_submit_checks_claude_default_after_paste() {
+fn interactive_image_submit_checks_antigravity_default_after_paste() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     app.composer.mode = ComposerMode::Interactive;
-    app.composer.interactive_harness = InteractiveHarness::Claude;
-    app.composer.targets.remove(&InteractiveHarness::Claude);
+    app.composer.interactive_harness = InteractiveHarness::Antigravity;
+    app.composer
+        .targets
+        .remove(&InteractiveHarness::Antigravity);
     app.model_catalog.harnesses.insert(
-        HarnessKind::Claude,
+        HarnessKind::Antigravity,
         crate::harness_catalog::parse_codex_debug_models(
-            r#"{"id":"provider/text","capabilities":{"input":{"text":true,"image":false}}}"#,
+            r#"{"id":"Gemini 4 Neon","capabilities":{"input":{"text":true,"image":false}}}"#,
         )
         .unwrap(),
     );
@@ -48736,7 +48484,7 @@ fn interactive_image_submit_checks_claude_default_after_paste() {
         app.error_message
             .as_deref()
             .unwrap()
-            .contains("Claude model 'provider/text'")
+            .contains("Antigravity model 'Gemini 4 Neon'")
     );
     assert_eq!(app.composer.image_attachments.len(), 1);
 }
@@ -48815,93 +48563,6 @@ fn interactive_codex_image_submit_retains_draft_until_model_switch() {
 }
 
 #[test]
-fn interactive_composer_skill_commands_translate_by_harness() {
-    let options = InteractiveLaunchOptions {
-        prompt: "stress the plan".to_owned(),
-        skill: Some("grill-me".to_owned()),
-        preset: InteractivePreset::Default,
-        harness_options: HarnessOptions::default(),
-        image_attachments: Vec::new(),
-    };
-
-    assert_eq!(
-        interactive_command_launch(InteractiveHarness::Codex, &options),
-        InteractiveCommandLaunch {
-            args: Vec::new(),
-            transcript_header_command: "codex".to_owned(),
-        }
-    );
-    assert_eq!(
-        interactive_command_launch(InteractiveHarness::Claude, &options),
-        InteractiveCommandLaunch {
-            args: vec!["/grill-me stress the plan".to_owned()],
-            transcript_header_command: "claude '/grill-me stress the plan'".to_owned(),
-        }
-    );
-    assert_eq!(
-        interactive_command_launch(InteractiveHarness::Antigravity, &options),
-        InteractiveCommandLaunch {
-            args: vec!["acp".into()],
-            transcript_header_command: "agy acp".into()
-        }
-    );
-}
-
-#[test]
-fn interactive_composer_args_omit_empty_prompt_but_keep_options() {
-    let options = InteractiveLaunchOptions {
-        prompt: String::new(),
-        skill: None,
-        preset: InteractivePreset::Default,
-        harness_options: HarnessOptions {
-            model: Some("model-a".to_owned()),
-            effort: Some("high".to_owned()),
-            codex_service_tier: None,
-            codex_sandbox: None,
-            approval_policy: None,
-        },
-        image_attachments: Vec::new(),
-    };
-
-    assert!(interactive_command_args(InteractiveHarness::Codex, &options).is_empty());
-    assert_eq!(
-        interactive_command_args(InteractiveHarness::Claude, &options),
-        ["--model", "model-a", "--effort", "high"]
-    );
-    assert_eq!(
-        interactive_command_args(InteractiveHarness::Antigravity, &options),
-        ["acp"]
-    );
-}
-
-#[test]
-fn interactive_composer_args_omit_whitespace_only_prompt_but_keep_options() {
-    let options = InteractiveLaunchOptions {
-        prompt: " \n\t ".to_owned(),
-        skill: None,
-        preset: InteractivePreset::Default,
-        harness_options: HarnessOptions {
-            model: Some("model-a".to_owned()),
-            effort: Some("high".to_owned()),
-            codex_service_tier: None,
-            codex_sandbox: None,
-            approval_policy: None,
-        },
-        image_attachments: Vec::new(),
-    };
-
-    assert!(interactive_command_args(InteractiveHarness::Codex, &options).is_empty());
-    assert_eq!(
-        interactive_command_args(InteractiveHarness::Claude, &options),
-        ["--model", "model-a", "--effort", "high"]
-    );
-    assert_eq!(
-        interactive_command_args(InteractiveHarness::Antigravity, &options),
-        ["acp"]
-    );
-}
-
-#[test]
 fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     let (_temp, root) = temp_root();
     let (plan, _) = catalog_interactive_launch_options(
@@ -48933,44 +48594,29 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     )
     .unwrap();
 
-    let codex_plan = interactive_command_launch(InteractiveHarness::Codex, &plan);
-    assert!(codex_plan.args.is_empty());
-
-    let claude_plan = interactive_command_args(InteractiveHarness::Claude, &plan);
+    assert!(plan.preset.read_only_intent());
+    assert!(review.preset.read_only_intent());
     assert!(
-        claude_plan
-            .windows(2)
-            .any(|pair| pair[0] == "--permission-mode" && pair[1] == "plan")
-    );
-    assert_eq!(claude_plan.last().unwrap(), &plan.prompt);
-
-    let antigravity_plan = interactive_command_launch(InteractiveHarness::Antigravity, &plan);
-    assert_eq!(antigravity_plan.args, ["acp", "--sandbox"]);
-
-    for mut options in [plan.clone(), review.clone()] {
-        options.harness_options.approval_policy = Some(ApprovalPolicy::FullAccess);
-        let launch = interactive_command_launch(InteractiveHarness::Antigravity, &options);
-        assert_eq!(launch.args, ["acp", "--dangerously-skip-permissions"]);
-    }
-
-    let codex_review = interactive_command_args(InteractiveHarness::Codex, &review);
-    assert!(codex_review.is_empty());
-
-    let claude_review = interactive_command_args(InteractiveHarness::Claude, &review);
-    assert!(
-        claude_review
-            .windows(2)
-            .any(|pair| pair[0] == "--permission-mode" && pair[1] == "plan")
-    );
-    assert!(
-        claude_review
-            .last()
-            .unwrap()
+        review
+            .prompt
             .starts_with("## Objective\nReview the requested repository surface")
     );
+    assert_eq!(
+        crate::acp::command_args(plan.preset.read_only_intent(), &plan.harness_options),
+        ["acp", "--sandbox"]
+    );
+    assert_eq!(
+        crate::acp::command_args(review.preset.read_only_intent(), &review.harness_options),
+        ["acp", "--sandbox"]
+    );
 
-    let antigravity_review = interactive_command_launch(InteractiveHarness::Antigravity, &review);
-    assert_eq!(antigravity_review.args, ["acp", "--sandbox"]);
+    for mut options in [plan, review] {
+        options.harness_options.approval_policy = Some(ApprovalPolicy::FullAccess);
+        assert_eq!(
+            crate::acp::command_args(options.preset.read_only_intent(), &options.harness_options),
+            ["acp", "--dangerously-skip-permissions"]
+        );
+    }
 }
 
 #[test]
@@ -49002,110 +48648,11 @@ fn interactive_codex_options_gate_untrusted_repo_full_access_profile() {
 }
 
 #[test]
-fn interactive_picker_hides_missing_harnesses() {
-    let (_temp, root) = temp_root();
-    let exe = build_fake_harness_executable(&root, "codex", 0);
-    let path = std::env::join_paths([exe.parent().unwrap().as_os_str()]).unwrap();
-
-    let harnesses =
-        available_interactive_harnesses_in_path(Some(path.as_os_str()), root.as_std_path());
-
-    assert!(harnesses.is_empty());
-}
-
-#[cfg(windows)]
-#[test]
-fn interactive_picker_uses_windows_cmd_shim_over_extensionless_file() {
-    let (_temp, root) = temp_root();
-    fs::write(root.join("claude"), "#!/bin/sh\necho claude\n").unwrap();
-    let shim = root.join("claude.cmd").into_std_path_buf();
-    fs::write(&shim, "@echo off\r\necho claude\r\n").unwrap();
-    let path = std::env::join_paths([root.as_std_path().as_os_str()]).unwrap();
-
-    let harnesses =
-        available_interactive_harnesses_in_path(Some(path.as_os_str()), root.as_std_path());
-
-    assert_eq!(harnesses.len(), 1);
-    assert_eq!(harnesses[0].harness, InteractiveHarness::Claude);
-    assert_eq!(harnesses[0].command_path, shim);
-}
-
-#[test]
-fn acp_picker_focuses_composer_without_creating_a_turn() {
-    let (_temp, root) = temp_root();
-    let (mut app, tx, log_tx) = test_app_with_channels(root.clone());
-    app.command_palette = None;
-    app.interactive_picker = Some(InteractiveHarnessPicker {
-        harnesses: vec![AvailableInteractiveHarness {
-            harness: InteractiveHarness::Antigravity,
-            command_path: root.join("unused-agy").into_std_path_buf(),
-        }],
-        selected: 0,
-    });
-    app.handle_key(
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        &tx,
-        &log_tx,
-    )
-    .unwrap();
-    assert!(app.interactive_picker.is_none());
-    assert_eq!(app.focus_pane, FocusPane::Composer);
-    assert_eq!(
-        app.composer.interactive_harness,
-        InteractiveHarness::Antigravity
-    );
-    assert!(app.interactive_sessions.is_empty());
-}
-
-#[test]
-fn interactive_picker_launch_failure_stays_open_without_tab_or_transcript() {
-    let (_temp, root) = temp_root();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
-    clear_startup_tab(&mut app);
-    app.command_palette = None;
-    app.interactive_picker = Some(InteractiveHarnessPicker {
-        harnesses: vec![AvailableInteractiveHarness {
-            harness: InteractiveHarness::Claude,
-            command_path: root.join("missing-claude").into_std_path_buf(),
-        }],
-        selected: 0,
-    });
-
-    let should_quit = app
-        .handle_key(
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &app_tx,
-            &log_tx,
-        )
-        .unwrap();
-
-    assert!(!should_quit);
-    assert!(app.interactive_picker.is_some());
-    assert!(app.tabs.is_empty());
-    assert!(active_tab_kind(&app).is_none());
-    assert!(
-        app.error_message
-            .as_deref()
-            .is_some_and(|message| message.starts_with("claude launch failed:"))
-    );
-    let transcript_dir = interactive_transcript_dir(&root);
-    let transcript_count = if transcript_dir.exists() {
-        fs::read_dir(transcript_dir).unwrap().count()
-    } else {
-        0
-    };
-    assert_eq!(transcript_count, 0);
-}
-
-#[test]
 fn removed_harness_settings_block_tui_launch_until_manually_corrected() {
     let (_temp, root) = temp_root();
     let (_target_temp, target) = crate::test_support::temp_git_repo();
-    let args_path = root.join("claude-picker-args.txt");
-    let input_path = root.join("claude-picker-input.bin");
-    let exe = build_fake_interactive_recorder(&root, "claude-picker", &args_path, &input_path);
     let mut app = test_app(root.clone());
-    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let (app_tx, _app_rx) = mpsc::unbounded_channel();
     let (log_tx, _log_rx) = mpsc::unbounded_channel();
     clear_startup_tab(&mut app);
     app.command_palette = None;
@@ -49116,9 +48663,24 @@ fn removed_harness_settings_block_tui_launch_until_manually_corrected() {
             r#"{"harness_profiles":{"plan":{"harness":"opencode"}}}"#,
         ),
         (
+            crate::harness_config::config_path(&root),
+            "harness_profiles.plan.harness",
+            r#"{"harness_profiles":{"plan":{"harness":"claude"}}}"#,
+        ),
+        (
             tui_config_path(&root),
             "composer.interactive_harness",
             r#"{"composer":{"interactive_harness":"opencode"}}"#,
+        ),
+        (
+            tui_config_path(&root),
+            "composer.interactive_harness",
+            r#"{"composer":{"interactive_harness":"claude"}}"#,
+        ),
+        (
+            tui_config_path(&root),
+            "composer.targets.claude",
+            r#"{"composer":{"targets":{"claude":{"model":"sonnet"}}}}"#,
         ),
     ] {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -49142,25 +48704,17 @@ fn removed_harness_settings_block_tui_launch_until_manually_corrected() {
         assert!(load_recent_tasks(&root).unwrap().is_empty());
         let options = InteractiveLaunchOptions {
             preset: InteractivePreset::Default,
-            prompt: String::new(),
+            prompt: "hello".to_owned(),
             skill: None,
             harness_options: HarnessOptions::default(),
             image_attachments: vec![],
         };
-        let error = app
-            .open_interactive_tab(
-                AvailableInteractiveHarness {
-                    harness: InteractiveHarness::Claude,
-                    command_path: exe.clone(),
-                },
-                options,
-                &app_tx,
-            )
-            .unwrap_err();
-        assert!(error.to_string().contains(path.as_str()));
-        assert!(error.to_string().contains(setting));
+        app.open_native_chat(InteractiveHarness::Codex, options, &app_tx, None);
+        let error = app.error_message.take().expect("blocked native chat");
+        assert!(error.contains(path.as_str()), "{error}");
+        assert!(error.contains(setting), "{error}");
+        assert!(app.tabs.is_empty());
         assert_eq!(fs::read_to_string(&path).unwrap(), stale);
-        assert!(!args_path.exists());
         fs::write(&path, "{}").unwrap();
     }
     let config_path = crate::harness_config::config_path(&root);
@@ -49168,41 +48722,7 @@ fn removed_harness_settings_block_tui_launch_until_manually_corrected() {
     assert!(TuiApp::new(root.clone()).is_ok());
     assert_eq!(fs::read(&config_path).unwrap(), [0xff]);
     fs::write(config_path, "{}").unwrap();
-    app.interactive_picker = Some(InteractiveHarnessPicker {
-        harnesses: vec![AvailableInteractiveHarness {
-            harness: InteractiveHarness::Claude,
-            command_path: exe,
-        }],
-        selected: 0,
-    });
-
-    let should_quit = app
-        .handle_key(
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &app_tx,
-            &log_tx,
-        )
-        .unwrap();
-
-    assert!(!should_quit);
-    assert!(app.interactive_picker.is_none());
-    let MainTabKind::Interactive(tab) = active_tab_kind_mut(&mut app).unwrap() else {
-        panic!("expected interactive tab");
-    };
-    let args = String::from_utf8(wait_for_file_with_interactive_output(
-        &args_path,
-        &mut app_rx,
-        tab.writer.as_ref(),
-    ))
-    .unwrap();
-    assert_eq!(
-        args.lines()
-            .take_while(|arg| *arg != "--session-id")
-            .collect::<Vec<_>>(),
-        ["--model", "sonnet", "--effort", "medium"]
-    );
-
-    kill_running_interactive(tab).unwrap();
+    assert!(TuiApp::new(root).is_ok());
 }
 
 #[test]
@@ -49924,21 +49444,20 @@ fn pane_tab_removal_keeps_selection_rule_shared() {
 #[test]
 fn close_pane_prompts_once_for_live_interactive() {
     let (_temp, root) = temp_root();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
-    app.push_tab(MainTabKind::Interactive(Box::new(interactive_stub(
-        &root,
-        InteractiveHarness::Codex,
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.push_tab(MainTabKind::CodexSession(Box::new(codex_session_stub(
+        "Codex session",
     ))));
     app.switch_tab_previous();
 
     app.close_active_pane();
 
     let (message, action) = app.confirmation.as_ref().unwrap();
-    assert!(message.contains("1 live interactive"));
+    assert!(message.contains("1 live Codex"));
     assert!(matches!(action, ConfirmAction::ClosePane { .. }));
     let text = render_to_text(&mut app, 140, 44);
     assert!(
-        text.contains("Close pane and discard/kill 1 live interactive session(s)?"),
+        text.contains("Close pane and discard/kill 1 live Codex session(s)?"),
         "{text}"
     );
     app.handle_key(ctrl_key('d'), &app_tx, &log_tx).unwrap();
@@ -49962,17 +49481,17 @@ fn inactive_terminal_split_renders_but_only_focused_terminal_captures_keys() {
     clear_startup_tab(&mut app);
     let written = Arc::new(Mutex::new(Vec::new()));
     app.open_core_tab(MainView::Settings);
-    let mut terminal = interactive_stub(&root, InteractiveHarness::Codex);
+    let mut terminal = process_stub(&root, "terminal");
     terminal.writer = Some(recording_writer(written.clone()));
-    let terminal_id = app.push_tab(MainTabKind::Interactive(Box::new(terminal)));
+    let terminal_id = app.push_tab(MainTabKind::Process(Box::new(terminal)));
     app.switch_tab_previous();
     render_to_text(&mut app, 140, 30);
     app.handle_key(alt_key(KeyCode::Char('\\')), &app_tx, &log_tx)
         .unwrap();
-    let buffer = interactive_tab_ref(&app, terminal_id).output_buffer.clone();
+    let buffer = process_tab_ref(&app, terminal_id).output_buffer.clone();
     push_shared_output(&buffer, b"terminal-ready\r\n");
     app.handle_tui_message(TuiMessage::Session(TuiSessionMessage::OutputReady(
-        TuiSessionOutputTarget::Interactive {
+        TuiSessionOutputTarget::Process {
             tab_id: terminal_id,
         },
     )));
@@ -50010,7 +49529,7 @@ fn inactive_terminal_split_renders_but_only_focused_terminal_captures_keys() {
 
     assert_eq!(&*written.lock().unwrap(), b"x");
     assert!(app.layout.side_panel.is_some());
-    assert!(app.layout.composer.is_none());
+    assert!(app.layout.composer.is_some());
 }
 
 #[test]
@@ -52349,66 +51868,6 @@ fn codex_session_launch_dir_uses_target_input_and_empty_falls_back_to_base() {
 }
 
 #[test]
-fn interactive_agent_tab_titles_include_process_state_markers() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
-    clear_startup_tab(&mut app);
-    app.icon_mode = IconMode::Unicode;
-    app.push_tab(MainTabKind::Interactive(Box::new(interactive_stub(
-        &root,
-        InteractiveHarness::Claude,
-    ))));
-
-    assert_working_tab_title(
-        &app.tab_title(&app.tabs[app.active_tab]),
-        "Claude terminal",
-        IconMode::Unicode,
-    );
-
-    {
-        let MainTabKind::Interactive(tab) = &mut app.tabs[app.active_tab].kind else {
-            panic!("expected interactive tab");
-        };
-        tab.status = PtyStatus::Exited(PtyExit {
-            code: 0,
-            signal: None,
-            success: true,
-        });
-    }
-    assert_eq!(
-        app.tab_title(&app.tabs[app.active_tab]),
-        "✓ Claude terminal"
-    );
-
-    {
-        let MainTabKind::Interactive(tab) = &mut app.tabs[app.active_tab].kind else {
-            panic!("expected interactive tab");
-        };
-        tab.status = PtyStatus::Exited(PtyExit {
-            code: 7,
-            signal: None,
-            success: false,
-        });
-    }
-    assert_eq!(
-        app.tab_title(&app.tabs[app.active_tab]),
-        "! Claude terminal"
-    );
-
-    {
-        let MainTabKind::Interactive(tab) = &mut app.tabs[app.active_tab].kind else {
-            panic!("expected interactive tab");
-        };
-        tab.harness = InteractiveHarness::Claude;
-        tab.status = PtyStatus::Failed("killed".to_owned());
-    }
-    assert_eq!(
-        app.tab_title(&app.tabs[app.active_tab]),
-        "! Claude terminal"
-    );
-}
-
-#[test]
 fn agent_session_markers_follow_ascii_icon_mode() {
     assert_eq!(
         agent_session_marker_for_frame(IconMode::Ascii, AgentSessionState::Working, 0),
@@ -53730,129 +53189,6 @@ fn pending_onboarding_work_schedules_animation_redraws() {
 }
 
 #[test]
-fn interactive_success_exit_auto_closes_after_reader_finished_and_keeps_transcript() {
-    let (_temp, root) = temp_root();
-    let transcript_path = interactive_transcript_dir(&root).join("codex.log");
-    fs::create_dir_all(transcript_path.parent().unwrap()).unwrap();
-    fs::write(&transcript_path, "fake-output\n").unwrap();
-    let mut app = test_app(root);
-    let tab_id = app.next_tab_id;
-    let mut tab = interactive_stub(&app.base_dir, InteractiveHarness::Codex);
-    tab.transcript_path = transcript_path.clone();
-    tab.writer = Some(recording_writer(Arc::new(Mutex::new(Vec::new()))));
-    app.push_tab_with_id(tab_id, MainTabKind::Interactive(Box::new(tab)));
-    let output_buffer = interactive_tab_ref(&app, tab_id).output_buffer.clone();
-
-    app.handle_tui_message(TuiMessage::InteractiveExited {
-        tab_id,
-        result: Ok(PtyExit {
-            code: 0,
-            signal: None,
-            success: true,
-        }),
-    });
-
-    assert!(app.tabs.iter().any(|tab| tab.id == tab_id));
-    let tab = interactive_tab_ref(&app, tab_id);
-    assert!(tab.drain_state.pending_success.is_some());
-    assert!(tab.writer.is_none());
-    assert!(tab.killer.is_none());
-    assert!(tab.master.is_none());
-    push_shared_output(&output_buffer, b"late interactive output\r\n");
-    app.handle_tui_message(TuiMessage::Session(TuiSessionMessage::OutputReady(
-        TuiSessionOutputTarget::Interactive { tab_id },
-    )));
-    let text = render_to_text(&mut app, 100, 20);
-    assert!(text.contains("late interactive output"), "{text}");
-    app.handle_tui_message(TuiMessage::InteractivePtyReaderFinished {
-        tab_id,
-        result: Ok(()),
-    });
-
-    assert!(!app.tabs.iter().any(|tab| tab.id == tab_id));
-    assert!(
-        fs::read_to_string(transcript_path)
-            .unwrap()
-            .contains("fake-output")
-    );
-}
-
-#[test]
-fn interactive_success_exit_auto_closes_when_reader_finishes_first() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root);
-    let tab_id = app.next_tab_id;
-    let mut tab = interactive_stub(&app.base_dir, InteractiveHarness::Claude);
-    tab.writer = Some(recording_writer(Arc::new(Mutex::new(Vec::new()))));
-    app.push_tab_with_id(tab_id, MainTabKind::Interactive(Box::new(tab)));
-
-    app.handle_tui_message(TuiMessage::InteractivePtyReaderFinished {
-        tab_id,
-        result: Ok(()),
-    });
-
-    assert!(
-        interactive_tab_ref(&app, tab_id)
-            .drain_state
-            .reader_finished
-    );
-    assert!(interactive_tab_ref(&app, tab_id).writer.is_some());
-    app.handle_tui_message(TuiMessage::InteractiveExited {
-        tab_id,
-        result: Ok(success_pty_exit()),
-    });
-
-    assert!(!app.tabs.iter().any(|tab| tab.id == tab_id));
-}
-
-#[test]
-fn interactive_nonzero_exit_stays_open() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root);
-    let tab_id = app.next_tab_id;
-    let tab = interactive_stub(&app.base_dir, InteractiveHarness::Codex);
-    app.push_tab_with_id(tab_id, MainTabKind::Interactive(Box::new(tab)));
-    app.handle_tui_message(TuiMessage::InteractiveExited {
-        tab_id,
-        result: Ok(PtyExit {
-            code: 7,
-            signal: None,
-            success: false,
-        }),
-    });
-
-    assert!(matches!(
-        app.tabs.iter().find(|tab| tab.id == tab_id).map(|tab| &tab.kind),
-        Some(MainTabKind::Interactive(term))
-            if matches!(&term.status, PtyStatus::Exited(exit) if exit.code == 7)
-    ));
-}
-
-#[test]
-fn interactive_exit_drains_buffered_output_before_status_render() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root);
-    let tab_id = app.next_tab_id;
-    let tab = interactive_stub(&app.base_dir, InteractiveHarness::Codex);
-    app.push_tab_with_id(tab_id, MainTabKind::Interactive(Box::new(tab)));
-    let buffer = interactive_tab_ref(&app, tab_id).output_buffer.clone();
-    push_shared_output(&buffer, b"final interactive output\r\n");
-
-    app.handle_tui_message(TuiMessage::InteractiveExited {
-        tab_id,
-        result: Ok(PtyExit {
-            code: 7,
-            signal: None,
-            success: false,
-        }),
-    });
-
-    let text = render_to_text(&mut app, 100, 20);
-    assert!(text.contains("final interactive output"), "{text}");
-    assert!(text.contains("exit: code 7"), "{text}");
-}
-
-#[test]
 fn process_success_exit_auto_closes_after_reader_finished_and_keeps_transcript() {
     let (_temp, root) = temp_root();
     let transcript_path = terminal_transcript_dir(&root).join("git.log");
@@ -53922,66 +53258,6 @@ fn process_success_exit_auto_closes_when_reader_finishes_first() {
     });
 
     assert!(!app.tabs.iter().any(|tab| tab.id == tab_id));
-}
-
-#[cfg(windows)]
-#[test]
-fn windows_conpty_interactive_zero_exit_drains_and_completes_dashboard_session() {
-    let (_temp, root) = temp_root();
-    let exe = build_fake_harness_executable(&root, "claude-clean-exit", 0);
-    let mut app = test_app(root.clone());
-    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
-    let tab_id = app.next_tab_id;
-
-    app.open_interactive_tab(
-        AvailableInteractiveHarness {
-            harness: InteractiveHarness::Claude,
-            command_path: exe,
-        },
-        InteractiveLaunchOptions {
-            prompt: String::new(),
-            skill: None,
-            preset: InteractivePreset::Default,
-            harness_options: HarnessOptions::default(),
-            image_attachments: Vec::new(),
-        },
-        &app_tx,
-    )
-    .unwrap();
-    let (session_id, transcript_path) = {
-        let tab = interactive_tab_ref(&app, tab_id);
-        (tab.session_id, tab.transcript_path.clone())
-    };
-
-    pump_tui_messages_until_tab_closes(&mut app, &mut app_rx, tab_id);
-
-    assert!(!app.tabs.iter().any(|tab| tab.id == tab_id));
-    let transcript = fs::read_to_string(&transcript_path).unwrap();
-    assert!(transcript.contains("fake-output"), "{transcript}");
-    assert_eq!(
-        interactive_session_status(&app, session_id),
-        InteractiveSessionStatus::Completed
-    );
-    let persisted: InteractiveSessionRecord =
-        read_json(interactive_session_metadata_path(&root, session_id)).unwrap();
-    assert_eq!(persisted.status, InteractiveSessionStatus::Completed);
-    assert_eq!(persisted.live_tab_id, None);
-
-    let running = InteractiveSessionRecord::new(
-        InteractiveHarness::Claude,
-        "Still running".to_owned(),
-        root,
-        None,
-        Vec::new(),
-        Vec::new(),
-        0,
-    );
-    app.interactive_sessions.push(running);
-    app.open_core_tab(MainView::Dashboard);
-    let dashboard = render_to_text(&mut app, 120, 36);
-    assert!(dashboard.contains("Done"), "{dashboard}");
-    assert!(dashboard.contains(&persisted.title), "{dashboard}");
-    assert!(dashboard.contains("COMPLETED"), "{dashboard}");
 }
 
 #[cfg(windows)]
@@ -54114,69 +53390,6 @@ fn process_git_exit_refreshes_git_status() {
 }
 
 #[test]
-fn interactive_killed_tab_ignores_late_exit_and_reader_error_statuses() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
-    let tab = interactive_stub(&root, InteractiveHarness::Claude);
-    let session_id = tab.session_id;
-    let tab_id = app.push_tab(MainTabKind::Interactive(Box::new(tab)));
-    attach_interactive_session_record_for_tab(&mut app, tab_id, InteractiveHarness::Claude);
-    app.abort_interactive_session_card(session_id);
-    app.error_message = None;
-
-    app.handle_tui_message(TuiMessage::InteractiveExited {
-        tab_id,
-        result: Ok(success_pty_exit()),
-    });
-    assert!(app.tabs.iter().any(|tab| tab.id == tab_id));
-    assert_interactive_tab_killed(&app, tab_id);
-    assert_eq!(
-        interactive_session_status(&app, session_id),
-        InteractiveSessionStatus::Killed
-    );
-    assert_eq!(app.error_message, None);
-
-    app.handle_tui_message(TuiMessage::InteractiveExited {
-        tab_id,
-        result: Ok(failed_pty_exit(8)),
-    });
-    assert_interactive_tab_killed(&app, tab_id);
-    assert_eq!(
-        interactive_session_status(&app, session_id),
-        InteractiveSessionStatus::Killed
-    );
-    assert_eq!(app.error_message, None);
-
-    app.handle_tui_message(TuiMessage::InteractiveExited {
-        tab_id,
-        result: Err("interactive wait failed: boom".to_owned()),
-    });
-    assert_interactive_tab_killed(&app, tab_id);
-    assert_eq!(
-        interactive_session_status(&app, session_id),
-        InteractiveSessionStatus::Killed
-    );
-    assert_eq!(app.error_message, None);
-
-    let output_buffer = interactive_tab_ref(&app, tab_id).output_buffer.clone();
-    push_shared_output(&output_buffer, b"late killed interactive output\r\n");
-    app.handle_tui_message(TuiMessage::InteractivePtyReaderFinished {
-        tab_id,
-        result: Err("interactive read failed: boom".to_owned()),
-    });
-    assert_interactive_tab_killed(&app, tab_id);
-    assert_eq!(
-        interactive_session_status(&app, session_id),
-        InteractiveSessionStatus::Killed
-    );
-    assert_eq!(app.error_message, None);
-    let text = render_to_text(&mut app, 100, 20);
-    assert!(text.contains("late killed interactive output"), "{text}");
-    assert!(!text.contains("code 8"), "{text}");
-    assert!(!text.contains("interactive read failed: boom"), "{text}");
-}
-
-#[test]
 fn process_killed_tab_ignores_late_exit_and_reader_error_statuses() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
@@ -54223,57 +53436,6 @@ fn process_killed_tab_ignores_late_exit_and_reader_error_statuses() {
     assert!(text.contains("late killed process output"), "{text}");
     assert!(!text.contains("code 9"), "{text}");
     assert!(!text.contains("terminal read failed: boom"), "{text}");
-}
-
-#[test]
-fn interactive_reader_error_after_pending_success_keeps_tab_failed_and_session_uncompleted() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
-    let tab_id = app.next_tab_id;
-    let tab = interactive_stub(&root, InteractiveHarness::Claude);
-    app.push_tab_with_id(tab_id, MainTabKind::Interactive(Box::new(tab)));
-    let session_id =
-        attach_interactive_session_record_for_tab(&mut app, tab_id, InteractiveHarness::Claude);
-
-    app.handle_tui_message(TuiMessage::InteractiveExited {
-        tab_id,
-        result: Ok(success_pty_exit()),
-    });
-    assert!(
-        interactive_tab_ref(&app, tab_id)
-            .drain_state
-            .pending_success
-            .is_some()
-    );
-    assert_eq!(
-        interactive_session_status(&app, session_id),
-        InteractiveSessionStatus::Running
-    );
-
-    let output_buffer = interactive_tab_ref(&app, tab_id).output_buffer.clone();
-    push_shared_output(&output_buffer, b"output before read error\r\n");
-    app.handle_tui_message(TuiMessage::InteractivePtyReaderFinished {
-        tab_id,
-        result: Err("interactive read failed: boom".to_owned()),
-    });
-
-    assert!(app.tabs.iter().any(|tab| tab.id == tab_id));
-    assert!(matches!(
-        interactive_tab_ref(&app, tab_id).status,
-        PtyStatus::Failed(ref error) if error == "interactive read failed: boom"
-    ));
-    assert!(
-        interactive_tab_ref(&app, tab_id)
-            .drain_state
-            .pending_success
-            .is_none()
-    );
-    assert_eq!(
-        interactive_session_status(&app, session_id),
-        InteractiveSessionStatus::Failed
-    );
-    let text = render_to_text(&mut app, 100, 20);
-    assert!(text.contains("output before read error"), "{text}");
 }
 
 #[test]
@@ -54463,17 +53625,16 @@ fn live_process_close_and_quit_prompt_before_kill() {
 #[test]
 fn live_interactive_close_and_quit_prompt_before_kill() {
     let (_temp, root) = temp_root();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     clear_startup_tab(&mut app);
-    let first = app.push_tab(MainTabKind::Interactive(Box::new(interactive_stub(
-        &root,
-        InteractiveHarness::Codex,
+    let first = app.push_tab(MainTabKind::CodexSession(Box::new(codex_session_stub(
+        "Codex session",
     ))));
 
     app.close_active_tab();
     assert!(matches!(
         app.confirmation.as_ref().map(|(_, action)| action),
-        Some(ConfirmAction::KillInteractive { tab_id }) if *tab_id == first
+        Some(ConfirmAction::KillCodexSession { tab_id }) if *tab_id == first
     ));
     show_dashboard_for_modal(&mut app);
     render_to_text(&mut app, 120, 30);
@@ -54487,13 +53648,12 @@ fn live_interactive_close_and_quit_prompt_before_kill() {
     assert!(
         app.tabs
             .iter()
-            .all(|tab| !matches!(tab.kind, MainTabKind::Interactive(_)))
+            .all(|tab| !matches!(tab.kind, MainTabKind::CodexSession(_)))
     );
 
     app.open_core_tab(MainView::Settings);
-    app.push_tab(MainTabKind::Interactive(Box::new(interactive_stub(
-        &root,
-        InteractiveHarness::Claude,
+    app.push_tab(MainTabKind::CodexSession(Box::new(codex_session_stub(
+        "Codex session",
     ))));
     app.switch_tab_previous();
     app.handle_key(
@@ -55805,97 +54965,6 @@ fn interactive_key_encoding() {
 }
 
 #[test]
-fn interactive_running_tab_renders_output_without_input_box_or_terminal_border() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
-    let tab_id = app.push_tab(MainTabKind::Interactive(Box::new(interactive_stub(
-        &root,
-        InteractiveHarness::Codex,
-    ))));
-
-    let buffer = interactive_tab_ref(&app, tab_id).output_buffer.clone();
-    push_shared_output(&buffer, b"harness-ready\r\n");
-    app.handle_tui_message(TuiMessage::Session(TuiSessionMessage::OutputReady(
-        TuiSessionOutputTarget::Interactive { tab_id },
-    )));
-
-    let text = render_to_text(&mut app, 100, 24);
-    assert!(text.contains("harness-ready"));
-    assert!(!text.contains("Input"));
-    assert!(!text.contains("Codex interactive"));
-    assert!(!text.contains("Ask Forgra"));
-    assert!(app.layout.side_panel.is_some());
-    assert!(app.layout.composer.is_none());
-}
-
-#[test]
-fn interactive_pty_scrollback_zero_renders_live_tail() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
-    clear_startup_tab(&mut app);
-    app.side_panel_visible = false;
-    let tab_id = app.push_tab(MainTabKind::Interactive(Box::new(interactive_stub(
-        &root,
-        InteractiveHarness::Claude,
-    ))));
-    render_to_text(&mut app, 100, 18);
-    append_interactive_lines(&mut app, tab_id, 1, 48);
-
-    let text = render_to_text(&mut app, 100, 18);
-
-    assert_eq!(interactive_tab_ref(&app, tab_id).scrollback, 0);
-    assert!(text.contains("pty transcript line 48"));
-    assert!(!text.contains("pty transcript line 01"));
-}
-
-#[test]
-fn interactive_pty_manual_scrollback_is_preserved_when_output_arrives() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
-    clear_startup_tab(&mut app);
-    app.side_panel_visible = false;
-    let tab_id = app.push_tab(MainTabKind::Interactive(Box::new(interactive_stub(
-        &root,
-        InteractiveHarness::Claude,
-    ))));
-    render_to_text(&mut app, 100, 18);
-    append_interactive_lines(&mut app, tab_id, 1, 48);
-    render_to_text(&mut app, 100, 18);
-
-    app.scroll_interactive_by_id(tab_id, -6);
-    assert_eq!(interactive_tab_ref(&app, tab_id).scrollback, 6);
-    append_interactive_lines(&mut app, tab_id, 49, 56);
-    render_to_text(&mut app, 100, 18);
-
-    assert_eq!(interactive_tab_ref(&app, tab_id).scrollback, 6);
-}
-
-#[test]
-fn interactive_pty_scrolling_back_to_zero_resumes_live_tail() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
-    clear_startup_tab(&mut app);
-    app.side_panel_visible = false;
-    let tab_id = app.push_tab(MainTabKind::Interactive(Box::new(interactive_stub(
-        &root,
-        InteractiveHarness::Claude,
-    ))));
-    render_to_text(&mut app, 100, 18);
-    append_interactive_lines(&mut app, tab_id, 1, 48);
-    render_to_text(&mut app, 100, 18);
-    app.scroll_interactive_by_id(tab_id, -6);
-    append_interactive_lines(&mut app, tab_id, 49, 56);
-    render_to_text(&mut app, 100, 18);
-
-    app.scroll_interactive_by_id(tab_id, 6);
-    append_interactive_lines(&mut app, tab_id, 57, 60);
-    let text = render_to_text(&mut app, 100, 18);
-
-    assert_eq!(interactive_tab_ref(&app, tab_id).scrollback, 0);
-    assert!(text.contains("pty transcript line 60"));
-}
-
-#[test]
 fn process_pty_scrolling_matches_interactive_direction() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
@@ -55925,7 +54994,7 @@ fn process_pty_scrolling_matches_interactive_direction() {
 #[test]
 fn interactive_session_tabs_insert_into_dashboard_pane() {
     let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
+    let mut app = test_app(root);
     app.open_core_tab(MainView::Settings);
     render_to_text(&mut app, 140, 30);
     let dashboard_pane = app
@@ -55942,7 +55011,7 @@ fn interactive_session_tabs_insert_into_dashboard_pane() {
 
     app.push_tab_with_id_dashboard_pane(
         tab_id,
-        MainTabKind::Interactive(Box::new(interactive_stub(&root, InteractiveHarness::Codex))),
+        MainTabKind::CodexSession(Box::new(codex_session_stub("Codex session"))),
     );
 
     assert_eq!(app.pane_tree.leaf_count(), 1);
@@ -55950,14 +55019,14 @@ fn interactive_session_tabs_insert_into_dashboard_pane() {
     assert_eq!(app.active_pane_tab_id(), Some(tab_id));
     assert!(matches!(
         active_tab_kind(&app),
-        Some(MainTabKind::Interactive(_))
+        Some(MainTabKind::CodexSession(_))
     ));
 }
 
 #[test]
 fn dashboard_pane_insertion_creates_dashboard_when_absent() {
     let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
+    let mut app = test_app(root);
     clear_startup_tab(&mut app);
     assert!(
         app.tabs
@@ -55968,10 +55037,7 @@ fn dashboard_pane_insertion_creates_dashboard_when_absent() {
 
     app.push_tab_with_id_dashboard_pane(
         tab_id,
-        MainTabKind::Interactive(Box::new(interactive_stub(
-            &root,
-            InteractiveHarness::Claude,
-        ))),
+        MainTabKind::CodexSession(Box::new(codex_session_stub("Antigravity session"))),
     );
 
     let dashboard_tab = app
@@ -55989,24 +55055,6 @@ fn dashboard_pane_insertion_creates_dashboard_when_absent() {
             .is_some_and(|tab_ids| tab_ids.contains(&dashboard_tab.id)
                 && tab_ids.contains(&tab_id))
     );
-}
-
-#[test]
-fn interactive_output_replies_to_cursor_position_query() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
-    let written = Arc::new(Mutex::new(Vec::new()));
-    let mut tab = interactive_stub(&root, InteractiveHarness::Codex);
-    tab.writer = Some(recording_writer(written.clone()));
-    let tab_id = app.push_tab(MainTabKind::Interactive(Box::new(tab)));
-
-    let buffer = interactive_tab_ref(&app, tab_id).output_buffer.clone();
-    push_shared_output(&buffer, b"ready\x1b[6n");
-    app.handle_tui_message(TuiMessage::Session(TuiSessionMessage::OutputReady(
-        TuiSessionOutputTarget::Interactive { tab_id },
-    )));
-
-    assert_eq!(&*written.lock().unwrap(), b"\x1b[1;6R");
 }
 
 #[test]
@@ -56028,60 +55076,7 @@ fn process_output_replies_to_cursor_position_query() {
 }
 
 #[test]
-fn interactive_running_main_focus_routes_ordinary_keys_to_pty() {
-    let (_temp, root) = temp_root();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
-    let written = Arc::new(Mutex::new(Vec::new()));
-    let mut tab = interactive_stub(&root, InteractiveHarness::Codex);
-    tab.writer = Some(recording_writer(written.clone()));
-    app.push_tab(MainTabKind::Interactive(Box::new(tab)));
-
-    let pane_count = app.pane_tree.leaf_count();
-    app.status_message = None;
-    for key in [
-        KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE),
-        KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
-        ctrl_key('c'),
-        ctrl_key('p'),
-        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
-        alt_key(KeyCode::Char('\\')),
-        alt_key(KeyCode::Char('-')),
-        KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
-        KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
-        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
-        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
-        KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE),
-        KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE),
-    ] {
-        app.handle_key(key, &app_tx, &log_tx).unwrap();
-    }
-
-    assert_eq!(
-        &*written.lock().unwrap(),
-        b"hi\r\r\x03\x10r\x1b\\\x1b-\x1b[D\x1b[A\x1b[C\x1b[B\t\x1bOP\x1b[24~"
-    );
-    assert_eq!(app.pane_tree.leaf_count(), pane_count);
-    assert!(app.command_palette.is_none());
-    assert!(app.status_message.is_none());
-    assert!(app.confirmation.is_none());
-}
-
-#[test]
 fn pty_backed_tabs_forward_paste_to_writers() {
-    let (_interactive_temp, interactive_root) = temp_root();
-    let mut interactive_app = test_app(interactive_root.clone());
-    let interactive_written = Arc::new(Mutex::new(Vec::new()));
-    let mut interactive = interactive_stub(&interactive_root, InteractiveHarness::Codex);
-    interactive.writer = Some(recording_writer(interactive_written.clone()));
-    interactive_app.push_tab(MainTabKind::Interactive(Box::new(interactive)));
-
-    interactive_app.handle_paste("first\nsecond").unwrap();
-
-    assert_eq!(&*interactive_written.lock().unwrap(), b"first\nsecond");
-
     let (_process_temp, process_root) = temp_root();
     let mut process_app = test_app(process_root.clone());
     let process_written = Arc::new(Mutex::new(Vec::new()));
@@ -56093,238 +55088,6 @@ fn pty_backed_tabs_forward_paste_to_writers() {
     process_app.handle_paste("alpha\r\nbeta").unwrap();
 
     assert_eq!(&*process_written.lock().unwrap(), b"alpha\r\nbeta");
-}
-
-#[test]
-fn running_claude_interactive_main_focus_routes_bare_esc_to_pty() {
-    let (_temp, root) = temp_root();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
-    let written = Arc::new(Mutex::new(Vec::new()));
-    let mut tab = interactive_stub(&root, InteractiveHarness::Claude);
-    tab.writer = Some(recording_writer(written.clone()));
-    let tab_id = app.push_tab(MainTabKind::Interactive(Box::new(tab)));
-    let tab_count = app.tabs.len();
-
-    app.handle_key(
-        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-
-    assert_eq!(&*written.lock().unwrap(), b"\x1b");
-    assert!(app.command_palette.is_none());
-    assert!(app.confirmation.is_none());
-    assert_eq!(app.focus_pane, FocusPane::Main);
-    assert_eq!(app.tabs.len(), tab_count);
-    assert_eq!(app.active_pane_tab_id(), Some(tab_id));
-    assert!(matches!(
-        active_tab_kind(&app),
-        Some(MainTabKind::Interactive(tab)) if tab.harness == InteractiveHarness::Claude
-    ));
-}
-
-#[test]
-fn running_interactive_focus_shortcuts_do_not_write_to_pty() {
-    let (_temp, root) = temp_root();
-    fs::write(root.join("a.txt"), "alpha").unwrap();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
-    let written = Arc::new(Mutex::new(Vec::new()));
-    let mut tab = interactive_stub(&root, InteractiveHarness::Codex);
-    tab.writer = Some(recording_writer(written.clone()));
-    app.push_tab(MainTabKind::Interactive(Box::new(tab)));
-
-    app.handle_key(ctrl_key('i'), &app_tx, &log_tx).unwrap();
-    assert_eq!(app.focus_pane, FocusPane::Main);
-    assert_eq!(app.composer.prompt, "");
-    assert_eq!(&*written.lock().unwrap(), b"");
-
-    app.handle_key(ctrl_key('e'), &app_tx, &log_tx).unwrap();
-    assert_eq!(app.focus_pane, FocusPane::Side);
-    assert_eq!(app.active_side_panel, SidePanel::Explorer);
-    let selected = app.explorer.selected;
-    app.handle_key(
-        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    if app.explorer.rows.len() > 1 {
-        assert_ne!(app.explorer.selected, selected);
-    }
-    assert_eq!(&*written.lock().unwrap(), b"");
-
-    app.handle_key(ctrl_key('g'), &app_tx, &log_tx).unwrap();
-    assert_eq!(app.active_side_panel, SidePanel::Git);
-    app.handle_key(
-        KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    assert_eq!(app.focus_pane, FocusPane::Main);
-    app.handle_key(
-        KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    assert_eq!(&*written.lock().unwrap(), b"z");
-
-    app.handle_key(ctrl_key('w'), &app_tx, &log_tx).unwrap();
-    assert!(matches!(
-        app.confirmation.as_ref().map(|(_, action)| action),
-        Some(ConfirmAction::KillInteractive { .. })
-    ));
-    assert_eq!(&*written.lock().unwrap(), b"z");
-}
-
-#[test]
-fn running_interactive_ctrl_tab_switches_tabs_before_pty() {
-    let (_temp, root) = temp_root();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
-    app.open_core_tab(MainView::Settings);
-    let written = Arc::new(Mutex::new(Vec::new()));
-    let mut tab = interactive_stub(&root, InteractiveHarness::Codex);
-    tab.writer = Some(recording_writer(written.clone()));
-    app.push_tab(MainTabKind::Interactive(Box::new(tab)));
-
-    app.handle_key(
-        KeyEvent::new(KeyCode::BackTab, KeyModifiers::CONTROL),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    assert!(matches!(
-        active_tab_kind(&app),
-        Some(MainTabKind::Core(MainView::Settings))
-    ));
-    assert_eq!(&*written.lock().unwrap(), b"");
-
-    app.handle_key(
-        KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    app.handle_key(
-        KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    assert_eq!(&*written.lock().unwrap(), b"z");
-}
-
-#[test]
-fn running_interactive_tab_hides_composer_only_when_focused() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
-    app.open_core_tab(MainView::Settings);
-
-    app.push_tab(MainTabKind::Interactive(Box::new(interactive_stub(
-        &root,
-        InteractiveHarness::Codex,
-    ))));
-
-    assert!(app.side_panel_visible);
-    assert_eq!(app.focus_pane, FocusPane::Main);
-    render_to_text(&mut app, 100, 20);
-    assert!(app.layout.side_panel.is_some());
-    assert!(app.layout.composer.is_none());
-
-    app.switch_tab_previous();
-
-    assert!(app.side_panel_visible);
-    assert!(matches!(
-        active_tab_kind(&app),
-        Some(MainTabKind::Core(MainView::Settings))
-    ));
-    render_to_text(&mut app, 100, 20);
-    assert!(app.layout.side_panel.is_some());
-    assert!(app.layout.composer.is_some());
-}
-
-#[test]
-fn running_interactive_tab_keeps_hidden_side_panel_state_on_switch() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
-    app.open_core_tab(MainView::Settings);
-    app.side_panel_visible = false;
-
-    app.push_tab(MainTabKind::Interactive(Box::new(interactive_stub(
-        &root,
-        InteractiveHarness::Codex,
-    ))));
-    app.switch_tab_previous();
-
-    assert!(!app.side_panel_visible);
-    render_to_text(&mut app, 100, 20);
-    assert!(app.layout.side_panel.is_none());
-    assert!(app.layout.composer.is_some());
-}
-
-#[test]
-fn running_interactive_tab_keeps_side_panel_on_process_exit() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
-    let tab_id = app.push_tab(MainTabKind::Interactive(Box::new(interactive_stub(
-        &root,
-        InteractiveHarness::Codex,
-    ))));
-
-    app.handle_tui_message(TuiMessage::InteractiveExited {
-        tab_id,
-        result: Ok(PtyExit {
-            code: 7,
-            signal: None,
-            success: false,
-        }),
-    });
-
-    assert!(app.side_panel_visible);
-    assert!(matches!(
-        active_tab_kind(&app),
-        Some(MainTabKind::Interactive(term))
-            if matches!(&term.status, PtyStatus::Exited(exit) if exit.code == 7)
-    ));
-}
-
-#[test]
-fn running_interactive_tab_allows_side_panel_reveal_attempts() {
-    let (_temp, root) = temp_root();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
-    let written = Arc::new(Mutex::new(Vec::new()));
-    let mut tab = interactive_stub(&root, InteractiveHarness::Codex);
-    tab.writer = Some(recording_writer(written.clone()));
-    app.side_panel_visible = false;
-    app.push_tab(MainTabKind::Interactive(Box::new(tab)));
-
-    app.handle_key(ctrl_key('e'), &app_tx, &log_tx).unwrap();
-
-    assert!(app.side_panel_visible);
-    assert_eq!(app.active_side_panel, SidePanel::Explorer);
-    assert_eq!(app.focus_pane, FocusPane::Side);
-    assert_eq!(&*written.lock().unwrap(), b"");
-
-    app.handle_key(ctrl_key('b'), &app_tx, &log_tx).unwrap();
-    assert!(!app.side_panel_visible);
-    render_to_text(&mut app, 100, 20);
-    let explorer_hit = app
-        .layout
-        .activity_rail_hits
-        .iter()
-        .find(|hit| hit.item == ActivityRailItem::Explorer)
-        .unwrap()
-        .clone();
-    app.handle_mouse_event(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        app.layout.activity_rail.unwrap().x,
-        explorer_hit.y,
-    ));
-
-    assert!(app.side_panel_visible);
-    assert_eq!(app.focus_pane, FocusPane::Side);
 }
 
 #[test]
@@ -57249,10 +56012,6 @@ fn workspace_state_persists_only_durable_tabs_and_pruned_panes() {
     app.push_tab(MainTabKind::Process(Box::new(process_stub(
         &root, "terminal",
     ))));
-    app.push_tab(MainTabKind::Interactive(Box::new(interactive_stub(
-        &root,
-        InteractiveHarness::Claude,
-    ))));
     app.push_tab(MainTabKind::CodexSession(Box::new(codex_session_stub(
         "Codex session",
     ))));
@@ -58073,44 +56832,6 @@ fn main() {{
     exe.into_std_path_buf()
 }
 
-fn wait_for_file_with_interactive_output(
-    path: &Utf8Path,
-    app_rx: &mut mpsc::UnboundedReceiver<TuiMessage>,
-    writer: Option<&Arc<Mutex<Box<dyn Write + Send>>>>,
-) -> Vec<u8> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let output = Vec::new();
-    loop {
-        match fs::read(path) {
-            Ok(bytes) if !bytes.is_empty() => return bytes,
-            _ => {}
-        }
-        while let Ok(message) = app_rx.try_recv() {
-            match message {
-                TuiMessage::Session(TuiSessionMessage::OutputReady(
-                    TuiSessionOutputTarget::Interactive { .. },
-                )) => {
-                    let _ = write_pty_bytes(writer, b"\x1b[1;1R");
-                }
-                TuiMessage::InteractiveExited { result, .. } => {
-                    panic!(
-                        "interactive exited before writing {path}: {result:?}; output={}",
-                        String::from_utf8_lossy(&output)
-                    );
-                }
-                _ => {}
-            }
-        }
-        if Instant::now() >= deadline {
-            panic!(
-                "timed out waiting for {path}; output={}",
-                String::from_utf8_lossy(&output)
-            );
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-}
-
 struct RecordingWriter {
     written: Arc<Mutex<Vec<u8>>>,
 }
@@ -58162,22 +56883,6 @@ fn codex_session_cache_snapshot(app: &TuiApp, tab_id: u64) -> (CodexSessionRende
     (cache.key.clone(), cache.rebuild_count)
 }
 
-fn append_interactive_lines(app: &mut TuiApp, tab_id: u64, start: usize, end: usize) {
-    let mut text = (start..=end)
-        .map(|line| format!("pty transcript line {line:02}"))
-        .collect::<Vec<_>>()
-        .join("\r\n");
-    if start > 1 {
-        text.insert_str(0, "\r\n");
-    }
-    let bytes = text.into_bytes();
-    let buffer = interactive_tab_ref(app, tab_id).output_buffer.clone();
-    push_shared_output(&buffer, &bytes);
-    app.handle_tui_message(TuiMessage::Session(TuiSessionMessage::OutputReady(
-        TuiSessionOutputTarget::Interactive { tab_id },
-    )));
-}
-
 fn append_process_lines(app: &mut TuiApp, tab_id: u64, start: usize, end: usize) {
     let mut text = (start..=end)
         .map(|line| format!("process transcript line {line:02}"))
@@ -58194,16 +56899,6 @@ fn append_process_lines(app: &mut TuiApp, tab_id: u64, start: usize, end: usize)
     )));
 }
 
-fn interactive_tab_ref(app: &TuiApp, tab_id: u64) -> &InteractiveTab {
-    app.tabs
-        .iter()
-        .find_map(|tab| match &tab.kind {
-            MainTabKind::Interactive(interactive) if tab.id == tab_id => Some(interactive.as_ref()),
-            _ => None,
-        })
-        .expect("interactive tab")
-}
-
 fn process_tab_ref(app: &TuiApp, tab_id: u64) -> &ProcessTab {
     app.tabs
         .iter()
@@ -58214,42 +56909,12 @@ fn process_tab_ref(app: &TuiApp, tab_id: u64) -> &ProcessTab {
         .expect("process tab")
 }
 
-fn attach_interactive_session_record_for_tab(
-    app: &mut TuiApp,
-    tab_id: u64,
-    harness: InteractiveHarness,
-) -> uuid::Uuid {
-    let (session_id, cwd, transcript_path) = {
-        let tab = interactive_tab_ref(app, tab_id);
-        (tab.session_id, tab.cwd.clone(), tab.transcript_path.clone())
-    };
-    let mut record = InteractiveSessionRecord::new(
-        harness,
-        format!("{} session", harness.label()),
-        cwd,
-        Some(transcript_path),
-        Vec::new(),
-        Vec::new(),
-        tab_id,
-    );
-    record.id = session_id;
-    app.add_interactive_session(record).unwrap();
-    session_id
-}
-
 fn interactive_session_status(app: &TuiApp, session_id: uuid::Uuid) -> InteractiveSessionStatus {
     app.interactive_sessions
         .iter()
         .find(|record| record.id == session_id)
         .expect("interactive session record")
         .status
-}
-
-fn assert_interactive_tab_killed(app: &TuiApp, tab_id: u64) {
-    assert!(
-        interactive_tab_ref(app, tab_id).status.is_killed(),
-        "interactive tab should remain killed"
-    );
 }
 
 fn assert_process_tab_killed(app: &TuiApp, tab_id: u64) {
@@ -58272,36 +56937,6 @@ fn failed_pty_exit(code: u32) -> PtyExit {
         code,
         signal: None,
         success: false,
-    }
-}
-
-fn interactive_stub(root: &Utf8Path, harness: InteractiveHarness) -> InteractiveTab {
-    let size = PtySize {
-        rows: 24,
-        cols: 80,
-        pixel_width: 0,
-        pixel_height: 0,
-    };
-    let transcript_path = interactive_transcript_dir(root).join("stub.log");
-    let (tx, _rx) = mpsc::unbounded_channel();
-    InteractiveTab {
-        session_id: uuid::Uuid::new_v4(),
-        harness,
-        cwd: root.to_path_buf(),
-        transcript_path: transcript_path.clone(),
-        output_buffer: shared_output_buffer(
-            OutputBufferTarget::Interactive { tab_id: 0 },
-            transcript_path,
-            tx,
-        ),
-        parser: vt100::Parser::new(size.rows, size.cols, INTERACTIVE_SCROLLBACK_LIMIT),
-        writer: None,
-        killer: None,
-        master: None,
-        status: PtyStatus::Running,
-        drain_state: PtyDrainState::default(),
-        scrollback: 0,
-        size,
     }
 }
 
@@ -58442,11 +57077,7 @@ fn process_stub(root: &Utf8Path, title: &str) -> ProcessTab {
         command_line: title.to_owned(),
         cwd: root.to_path_buf(),
         transcript_path: transcript_path.clone(),
-        output_buffer: shared_output_buffer(
-            OutputBufferTarget::Process { tab_id: 0 },
-            transcript_path,
-            tx,
-        ),
+        output_buffer: shared_output_buffer(0, transcript_path, tx),
         parser: vt100::Parser::new(size.rows, size.cols, PROCESS_SCROLLBACK_LIMIT),
         writer: None,
         killer: None,
@@ -60355,7 +58986,7 @@ fn reworkable_review_blocked_task(root: &Utf8Path) -> RecentTask {
     .unwrap();
     let review = Step::harness::<ReviewResult>(
         "review",
-        HarnessKind::FakeClaude,
+        HarnessKind::FakeAntigravity,
         "review",
         vec!["implement".to_owned()],
         StepMode::ReadOnly,
@@ -60402,7 +59033,7 @@ fn reworkable_review_blocked_task(root: &Utf8Path) -> RecentTask {
         },
         StepTaskMetadata {
             id: "review".to_owned(),
-            harness: Some(HarnessKind::FakeClaude),
+            harness: Some(HarnessKind::FakeAntigravity),
             mode: StepMode::ReadOnly,
             status: StepStatus::Blocked,
             pending_question: None,
@@ -61061,7 +59692,6 @@ fn assert_composer_focus_unchanged_after_modal_action(
 
 fn seed_active_task_tab(app: &mut TuiApp, workflow_id: &str) -> (TaskKey, u64) {
     let task_key = app.allocate_task_key();
-    let (terminal_resize_sender, _) = watch::channel(HarnessTerminalSize::default());
     let tab_id = app.push_tab(MainTabKind::ActiveTask(ActiveTaskTab {
         task_key: Some(task_key),
         workflow_id: workflow_id.to_owned(),
@@ -61072,19 +59702,16 @@ fn seed_active_task_tab(app: &mut TuiApp, workflow_id: &str) -> (TaskKey, u64) {
         output_selection_locked: false,
         follow_tail: true,
     }));
-    app.active_tasks.insert(task_key, {
-        let mut active = ActiveTask::running_for_test(
+    app.active_tasks.insert(
+        task_key,
+        ActiveTask::running_for_test(
             workflow_id.to_owned(),
             Some(workflow_id.to_owned()),
             Some(tab_id),
             HarnessTerminalSize::default(),
             false,
-        );
-        active
-            .terminal
-            .set_resize_sender(Some(terminal_resize_sender));
-        active
-    });
+        ),
+    );
     app.selected_task_card = Some(TaskCardSelection::Active(task_key));
     (task_key, tab_id)
 }

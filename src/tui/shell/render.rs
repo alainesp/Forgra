@@ -462,10 +462,6 @@ impl TuiApp {
         if self.task_label_editor.is_some() {
             self.render_task_label_editor(frame, root);
         }
-        if self.interactive_picker.is_some() {
-            self.set_cursor_target(None);
-            self.render_interactive_picker(frame, root);
-        }
         if self.branch_picker.is_some() {
             self.set_cursor_target(None);
             self.render_branch_picker(frame, root);
@@ -503,7 +499,6 @@ impl TuiApp {
     fn non_footer_transient_overlay_open(&self) -> bool {
         self.command_palette.is_some()
             || self.task_label_editor.is_some()
-            || self.interactive_picker.is_some()
             || self.branch_picker.is_some()
             || self.settings.popover.is_some()
             || self.charts.picker.is_some()
@@ -1076,9 +1071,6 @@ impl TuiApp {
             MainTabKind::ActiveTask(run) => {
                 let run = run.clone();
                 self.render_active_task_tab(frame, area, pane_id, tab_id, &run, pane_focused);
-            }
-            MainTabKind::Interactive(_) => {
-                self.render_interactive_tab(frame, area, tab_id, pane_focused)
             }
             MainTabKind::CodexSession(_) => {
                 self.render_codex_session_tab(frame, area, tab_id, pane_focused)
@@ -1977,7 +1969,6 @@ impl TuiApp {
             Some(MainTabKind::Core(MainView::Settings)) => "Settings",
             Some(MainTabKind::Task(_)) => "Task details",
             Some(MainTabKind::ActiveTask(_)) => "Active task",
-            Some(MainTabKind::Interactive(_)) => "Interactive",
             Some(MainTabKind::CodexSession(tab)) => tab.harness.label(),
             Some(MainTabKind::Process(_)) => "Terminal",
             Some(MainTabKind::File(_)) => "File",

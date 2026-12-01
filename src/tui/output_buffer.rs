@@ -127,25 +127,9 @@ fn push_coalesced<T>(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OutputBufferTarget {
-    Interactive { tab_id: u64 },
-    Process { tab_id: u64 },
-}
-
-impl OutputBufferTarget {
-    fn ready_message(self) -> TuiMessage {
-        let target = match self {
-            Self::Interactive { tab_id } => TuiSessionOutputTarget::Interactive { tab_id },
-            Self::Process { tab_id } => TuiSessionOutputTarget::Process { tab_id },
-        };
-        TuiMessage::Session(TuiSessionMessage::OutputReady(target))
-    }
-}
-
 #[derive(Debug)]
 pub(super) struct BoundedOutputBuffer {
-    target: OutputBufferTarget,
+    tab_id: u64,
     transcript_path: Utf8PathBuf,
     app_tx: mpsc::UnboundedSender<TuiMessage>,
     bytes: Vec<u8>,
@@ -164,13 +148,13 @@ pub(super) struct OutputBufferDrain {
 
 impl BoundedOutputBuffer {
     fn new(
-        target: OutputBufferTarget,
+        tab_id: u64,
         transcript_path: Utf8PathBuf,
         app_tx: mpsc::UnboundedSender<TuiMessage>,
         cap_bytes: usize,
     ) -> Self {
         Self {
-            target,
+            tab_id,
             transcript_path,
             app_tx,
             bytes: Vec::new(),
@@ -236,28 +220,32 @@ impl CoalescedWakeTarget for BoundedOutputBuffer {
     fn wake_signal(&self) -> WakeSignal {
         WakeSignal {
             tx: self.app_tx.clone(),
-            message: self.target.ready_message(),
+            message: TuiMessage::Session(TuiSessionMessage::OutputReady(
+                TuiSessionOutputTarget::Process {
+                    tab_id: self.tab_id,
+                },
+            )),
         }
     }
 }
 
 pub(super) fn shared_output_buffer(
-    target: OutputBufferTarget,
+    tab_id: u64,
     transcript_path: Utf8PathBuf,
     app_tx: mpsc::UnboundedSender<TuiMessage>,
 ) -> SharedOutputBuffer {
-    shared_output_buffer_with_cap(target, transcript_path, app_tx, VISIBLE_OUTPUT_CAP_BYTES)
+    shared_output_buffer_with_cap(tab_id, transcript_path, app_tx, VISIBLE_OUTPUT_CAP_BYTES)
 }
 
 #[cfg(test)]
 pub(super) fn shared_output_buffer_with_cap(
-    target: OutputBufferTarget,
+    tab_id: u64,
     transcript_path: Utf8PathBuf,
     app_tx: mpsc::UnboundedSender<TuiMessage>,
     cap_bytes: usize,
 ) -> SharedOutputBuffer {
     Arc::new(Mutex::new(BoundedOutputBuffer::new(
-        target,
+        tab_id,
         transcript_path,
         app_tx,
         cap_bytes,
@@ -266,13 +254,13 @@ pub(super) fn shared_output_buffer_with_cap(
 
 #[cfg(not(test))]
 fn shared_output_buffer_with_cap(
-    target: OutputBufferTarget,
+    tab_id: u64,
     transcript_path: Utf8PathBuf,
     app_tx: mpsc::UnboundedSender<TuiMessage>,
     cap_bytes: usize,
 ) -> SharedOutputBuffer {
     Arc::new(Mutex::new(BoundedOutputBuffer::new(
-        target,
+        tab_id,
         transcript_path,
         app_tx,
         cap_bytes,
@@ -578,8 +566,8 @@ mod tests {
     fn output_buffer_coalesces_wakes_and_keeps_bounded_tail() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let buffer = shared_output_buffer_with_cap(
-            OutputBufferTarget::Interactive { tab_id: 7 },
-            Utf8PathBuf::from(".forgra/interactive/test.log"),
+            7,
+            Utf8PathBuf::from(".forgra/terminal/test.log"),
             tx,
             10,
         );
@@ -591,7 +579,7 @@ mod tests {
         assert!(matches!(
             rx.try_recv(),
             Ok(TuiMessage::Session(TuiSessionMessage::OutputReady(
-                TuiSessionOutputTarget::Interactive { tab_id: 7 }
+                TuiSessionOutputTarget::Process { tab_id: 7 }
             )))
         ));
         assert!(rx.try_recv().is_err());

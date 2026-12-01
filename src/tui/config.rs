@@ -917,7 +917,6 @@ fn footer_field_from_id(field: FooterFieldId) -> FooterField {
 fn interactive_harness_from_id(harness: InteractiveHarnessId) -> InteractiveHarness {
     match harness {
         InteractiveHarnessId::Codex => InteractiveHarness::Codex,
-        InteractiveHarnessId::Claude => InteractiveHarness::Claude,
         InteractiveHarnessId::Antigravity => InteractiveHarness::Antigravity,
     }
 }

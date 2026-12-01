@@ -38,7 +38,7 @@ pub(super) async fn run_codex_app_server(mut request: HarnessRequest) -> Result<
     let mut stdout = BoundedTextTail::default();
     let mut stderr = BoundedTextTail::default();
     request.prompt =
-        super::headless::prompt_with_attachment_manifest(&request, request.prompt.clone())?;
+        super::common::prompt_with_attachment_manifest(&request, request.prompt.clone())?;
     let original_prompt = params::prompt_for_codex_app_server_log(&request)?;
     let deadline = codex_wall_deadline(request.timeout);
     let mut idle_recoveries = 0;

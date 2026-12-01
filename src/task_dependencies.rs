@@ -444,38 +444,40 @@ mod tests {
 
     #[test]
     fn completed_removed_harness_dependency_retains_delivery_state() {
-        let (_temp, root) = temp_utf8_dir();
-        let mut owner = TaskMetadata::new("owner", root.clone(), None, TaskKind::Workflow, 1);
-        let dependency = write_mutating_completed_run(&root, true);
-        let store = ArtifactStore::open(&root, dependency.id).unwrap();
-        owner.depends_on.push(dependency.id);
-        let mut saved = serde_json::to_value(dependency).unwrap();
-        saved["graph"]["steps"][0]["harness"] = json!("opencode");
-        crate::artifacts::write_json(store.metadata_path(), &saved).unwrap();
-        validate_task_dependencies(&root, &root, owner.id, &owner.depends_on).unwrap();
-        let pending = evaluate_task_dependencies(&root, &owner);
-        assert!(matches!(
-            pending.dependencies[0].state,
-            TaskDependencyState::Waiting(_)
-        ));
-        saved["git_commit"] = json!({"sha":"abc", "committed_at": OffsetDateTime::UNIX_EPOCH});
-        crate::artifacts::write_json(store.metadata_path(), &saved).unwrap();
-        let bytes = fs::read(store.metadata_path()).unwrap();
-        assert!(evaluate_task_dependencies(&root, &owner).is_satisfied());
-        assert!(
-            ArtifactStore::open(&root, store.task_id())
-                .unwrap_err()
-                .is::<crate::artifacts::UnsupportedHarness>()
-        );
-        assert_eq!(fs::read(store.metadata_path()).unwrap(), bytes);
-        saved["status"] = json!("running");
-        crate::artifacts::write_json(store.metadata_path(), &saved).unwrap();
-        assert!(
-            evaluate_task_dependencies(&root, &owner)
-                .problem_message()
-                .unwrap()
-                .contains("unsupported harness 'opencode'")
-        );
+        for removed in ["opencode", "claude", "fake_claude"] {
+            let (_temp, root) = temp_utf8_dir();
+            let mut owner = TaskMetadata::new("owner", root.clone(), None, TaskKind::Workflow, 1);
+            let dependency = write_mutating_completed_run(&root, true);
+            let store = ArtifactStore::open(&root, dependency.id).unwrap();
+            owner.depends_on.push(dependency.id);
+            let mut saved = serde_json::to_value(dependency).unwrap();
+            saved["graph"]["steps"][0]["harness"] = json!(removed);
+            crate::artifacts::write_json(store.metadata_path(), &saved).unwrap();
+            validate_task_dependencies(&root, &root, owner.id, &owner.depends_on).unwrap();
+            let pending = evaluate_task_dependencies(&root, &owner);
+            assert!(matches!(
+                pending.dependencies[0].state,
+                TaskDependencyState::Waiting(_)
+            ));
+            saved["git_commit"] = json!({"sha":"abc", "committed_at": OffsetDateTime::UNIX_EPOCH});
+            crate::artifacts::write_json(store.metadata_path(), &saved).unwrap();
+            let bytes = fs::read(store.metadata_path()).unwrap();
+            assert!(evaluate_task_dependencies(&root, &owner).is_satisfied());
+            assert!(
+                ArtifactStore::open(&root, store.task_id())
+                    .unwrap_err()
+                    .is::<crate::artifacts::UnsupportedHarness>()
+            );
+            assert_eq!(fs::read(store.metadata_path()).unwrap(), bytes);
+            saved["status"] = json!("running");
+            crate::artifacts::write_json(store.metadata_path(), &saved).unwrap();
+            assert!(
+                evaluate_task_dependencies(&root, &owner)
+                    .problem_message()
+                    .unwrap()
+                    .contains(&format!("unsupported harness '{removed}'"))
+            );
+        }
     }
 
     #[test]

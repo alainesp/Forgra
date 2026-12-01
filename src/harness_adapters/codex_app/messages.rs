@@ -1,5 +1,5 @@
+use super::super::common::parse_harness_json;
 use super::super::deps::*;
-use super::super::headless::parse_harness_json;
 use super::super::*;
 use crate::codex_app_server::{CodexAppServerMessage, CodexAppServerRawJsonlTail};
 use crate::codex_semantic::{

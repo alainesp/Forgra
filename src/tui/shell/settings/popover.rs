@@ -298,17 +298,13 @@ impl TuiApp {
                 }
             }
             SettingsColumn::Approval => {
-                if harness_supports_approval_policy(profile.harness) {
-                    let selected = settings_approval_entries()
-                        .iter()
-                        .position(|policy| {
-                            *policy == profile.approval_policy.unwrap_or(ApprovalPolicy::AskUser)
-                        })
-                        .unwrap_or(0);
-                    Some(SettingsPopover::Approval { selected })
-                } else {
-                    None
-                }
+                let selected = settings_approval_entries()
+                    .iter()
+                    .position(|policy| {
+                        *policy == profile.approval_policy.unwrap_or(ApprovalPolicy::AskUser)
+                    })
+                    .unwrap_or(0);
+                Some(SettingsPopover::Approval { selected })
             }
         };
     }

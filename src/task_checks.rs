@@ -1174,25 +1174,27 @@ mod tests {
 
     #[test]
     fn migration_skips_removed_harness_and_updates_supported_unfinished_task() {
-        let (_temp, root) = crate::test_support::temp_utf8_dir();
-        seed_config(&root, &[vec!["cargo", "test"]]);
-        let legacy = seed_task(&root, TaskStatus::Completed, &["old"]);
-        let mut saved = serde_json::to_value(legacy.read_metadata().unwrap()).unwrap();
-        saved["steps"][0]["harness"] = serde_json::json!("opencode");
-        let bytes = serde_json::to_vec(&saved).unwrap();
-        fs::write(legacy.metadata_path(), &bytes).unwrap();
-        let supported = seed_task(&root, TaskStatus::Stopped, &["old"]);
-        let report = migrate_all_unfinished_checks_from_queue_config(
-            &root,
-            TaskChecksMigrationOptions { apply: true },
-        )
-        .unwrap();
-        assert_eq!((report.scanned, report.skipped, report.updated), (2, 1, 1));
-        assert_eq!(
-            supported.read_metadata().unwrap().status,
-            TaskStatus::Queued
-        );
-        assert_eq!(fs::read(legacy.metadata_path()).unwrap(), bytes);
+        for removed in ["opencode", "claude"] {
+            let (_temp, root) = crate::test_support::temp_utf8_dir();
+            seed_config(&root, &[vec!["cargo", "test"]]);
+            let legacy = seed_task(&root, TaskStatus::Completed, &["old"]);
+            let mut saved = serde_json::to_value(legacy.read_metadata().unwrap()).unwrap();
+            saved["steps"][0]["harness"] = serde_json::json!(removed);
+            let bytes = serde_json::to_vec(&saved).unwrap();
+            fs::write(legacy.metadata_path(), &bytes).unwrap();
+            let supported = seed_task(&root, TaskStatus::Stopped, &["old"]);
+            let report = migrate_all_unfinished_checks_from_queue_config(
+                &root,
+                TaskChecksMigrationOptions { apply: true },
+            )
+            .unwrap();
+            assert_eq!((report.scanned, report.skipped, report.updated), (2, 1, 1));
+            assert_eq!(
+                supported.read_metadata().unwrap().status,
+                TaskStatus::Queued
+            );
+            assert_eq!(fs::read(legacy.metadata_path()).unwrap(), bytes);
+        }
     }
 
     #[test]

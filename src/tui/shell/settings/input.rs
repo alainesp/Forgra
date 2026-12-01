@@ -221,11 +221,6 @@ impl TuiApp {
                                 profile.codex_sandbox = None;
                                 profile.codex_service_tier = None;
                             }
-                            if !harness_supports_approval_policy(harness)
-                                || !harness_supports_approval_policy(profile.harness)
-                            {
-                                profile.approval_policy = None;
-                            }
                             profile.harness = harness;
                             self.set_role_profile(role, profile);
                         }
@@ -420,10 +415,8 @@ impl TuiApp {
                         if let Some(policy) = entries.get(selected).copied() {
                             let role = self.selected_settings_role();
                             let mut profile = self.settings_edit_profile(role);
-                            if harness_supports_approval_policy(profile.harness) {
-                                profile.approval_policy = Some(policy);
-                                self.set_role_profile(role, profile);
-                            }
+                            profile.approval_policy = Some(policy);
+                            self.set_role_profile(role, profile);
                         }
                     }
                     _ => self.settings.popover = Some(SettingsPopover::Approval { selected }),

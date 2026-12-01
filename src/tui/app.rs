@@ -91,7 +91,6 @@ pub struct TuiApp {
     pub(super) user_question_state: Option<UserQuestionUiState>,
     pub(super) pending_user_question_submission: Option<PendingUserQuestionSubmission>,
     pub(super) saved_user_question_drafts: BTreeMap<UserQuestionKey, UserQuestionDraftState>,
-    pub(super) interactive_picker: Option<InteractiveHarnessPicker>,
     pub(super) branch_picker: Option<BranchPickerState>,
     pub(super) onboarding: Option<OnboardingWizard>,
     pub(super) onboarding_request_id: u64,
@@ -417,7 +416,6 @@ impl TuiApp {
             user_question_state: None,
             pending_user_question_submission: None,
             saved_user_question_drafts: BTreeMap::new(),
-            interactive_picker: None,
             branch_picker: None,
             onboarding,
             onboarding_request_id: 0,
@@ -578,12 +576,6 @@ fn crash_context_for_tab(tab: &MainTab) -> Option<crate::crash::CrashContext> {
             id: task.task_id.map(|id| id.to_string()),
             title: task_title_display(&task.workflow_id),
             status: "open".to_owned(),
-        }),
-        MainTabKind::Interactive(session) => Some(crate::crash::CrashContext {
-            kind: "interactive_session".to_owned(),
-            id: Some(session.session_id.to_string()),
-            title: format!("{} terminal", session.harness.label()),
-            status: format!("{:?}", session.status),
         }),
         MainTabKind::CodexSession(session) => Some(crate::crash::CrashContext {
             kind: "codex_session".to_owned(),

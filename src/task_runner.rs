@@ -44,9 +44,9 @@ use crate::git::{
 };
 use crate::harness_adapters::{
     CodexJsonlDisplayFormatter, CodexServiceTierOverride, HarnessAdapterMap, HarnessExecution,
-    HarnessExecutionControl, HarnessExecutionOutput, HarnessExecutionTerminal,
-    HarnessExecutionWorkspace, HarnessLiveAnswer, HarnessOptions, HarnessOutput,
-    HarnessQuestionKind, HarnessRequest, HarnessResponse, HarnessStreamEvent, HarnessUserQuestion,
+    HarnessExecutionControl, HarnessExecutionOutput, HarnessExecutionWorkspace, HarnessLiveAnswer,
+    HarnessOptions, HarnessOutput, HarnessQuestionKind, HarnessRequest, HarnessResponse,
+    HarnessStreamEvent, HarnessUserQuestion,
 };
 use crate::harness_catalog::{HarnessCatalog, load_tui_model_catalog};
 use crate::harness_config::{
@@ -3281,10 +3281,6 @@ impl TaskRunner {
                         Some(store.stderr_path(&step.id)),
                         Some(store.step_transcript_path(&step.id)),
                     ),
-                    HarnessExecutionTerminal::new(
-                        control.terminal_size,
-                        control.terminal_resize_receiver.clone(),
-                    ),
                     HarnessExecutionWorkspace::new(
                         options.codex_process_owner.clone(),
                         Some(run_worktree.to_path_buf()),
@@ -5369,7 +5365,6 @@ impl TaskRunner {
             execution: HarnessExecution::new(
                 HarnessExecutionControl::new(control.cancellation_token.clone(), attempt),
                 HarnessExecutionOutput::default(),
-                HarnessExecutionTerminal::default(),
                 HarnessExecutionWorkspace::new(
                     options.codex_process_owner.clone(),
                     Some(cwd.to_path_buf()),
@@ -5551,10 +5546,6 @@ impl TaskRunner {
                         Some(store.stdout_path(&step.id)),
                         Some(store.stderr_path(&step.id)),
                         Some(store.step_transcript_path(&step.id)),
-                    ),
-                    HarnessExecutionTerminal::new(
-                        control.terminal_size,
-                        control.terminal_resize_receiver.clone(),
                     ),
                     HarnessExecutionWorkspace::new(
                         options.codex_process_owner.clone(),
@@ -12098,7 +12089,8 @@ mod tests {
         let (_temp, root) = temp_utf8_dir();
         let mut metadata = TaskMetadata::new("test", root.clone(), None, TaskKind::Workflow, 1);
         let step =
-            read_only_step::<GateResult>("implement", HarnessKind::FakeClaude, Vec::new()).unwrap();
+            read_only_step::<GateResult>("implement", HarnessKind::FakeAntigravity, Vec::new())
+                .unwrap();
         metadata.steps.push(StepTaskMetadata::pending(&step));
         let store = ArtifactStore::create(&root, &metadata).unwrap();
         let attachment = HarnessImageAttachment {
@@ -12110,7 +12102,7 @@ mod tests {
             size_bytes: 75,
         };
         let request = HarnessRequest {
-            harness: HarnessKind::FakeClaude,
+            harness: HarnessKind::FakeAntigravity,
             harness_role: Some(HarnessRole::WorkflowImplement),
             step_id: "implement".to_owned(),
             skill: None,
@@ -12462,7 +12454,7 @@ mod tests {
             event_sender: Some(event_sender),
             ..TaskControl::default()
         };
-        let mut formatter = CodexJsonlDisplayFormatter::for_harness(HarnessKind::Claude);
+        let mut formatter = CodexJsonlDisplayFormatter::for_harness(HarnessKind::Antigravity);
         let mut batcher = HarnessStreamBatcher::default();
         let mut stream_capture = TranscriptStreamCapture::default();
 
@@ -12583,7 +12575,7 @@ mod tests {
                     )?,
                     read_only_step::<ReviewResult>(
                         "review",
-                        HarnessKind::FakeClaude,
+                        HarnessKind::FakeAntigravity,
                         vec!["implement".into()],
                     )?,
                     Step::tool::<GateResult>(
@@ -13017,7 +13009,7 @@ mod tests {
                     .with_description("run checks"),
                     read_only_step::<ReviewResult>(
                         "review",
-                        HarnessKind::FakeClaude,
+                        HarnessKind::FakeAntigravity,
                         vec!["plan".into(), "implement".into(), "checks".into()],
                     )?
                     .with_automation(self.review_automation),
@@ -13151,7 +13143,7 @@ mod tests {
             .with_automation(StepAutomationMode::Manual),
             read_only_step::<ReviewResult>(
                 "review",
-                HarnessKind::FakeClaude,
+                HarnessKind::FakeAntigravity,
                 vec!["implement".into()],
             )
             .unwrap(),
@@ -13694,7 +13686,7 @@ mod tests {
                 .unwrap();
         let review = read_only_step::<ReviewResult>(
             "review",
-            HarnessKind::FakeClaude,
+            HarnessKind::FakeAntigravity,
             vec!["implement".to_owned()],
         )
         .unwrap();
@@ -13945,7 +13937,7 @@ mod tests {
                 .unwrap();
         let review = read_only_step::<ReviewResult>(
             "review",
-            HarnessKind::FakeClaude,
+            HarnessKind::FakeAntigravity,
             vec!["implement".to_owned()],
         )
         .unwrap();
@@ -14607,14 +14599,14 @@ mod tests {
     fn fake_runner(workflow: Box<dyn Workflow>, fake: Arc<FakeHarnessAdapter>) -> TaskRunner {
         let mut adapters = HarnessAdapterMap::new();
         adapters.insert(HarnessKind::Codex, fake.clone());
-        adapters.insert(HarnessKind::Claude, fake);
+        adapters.insert(HarnessKind::Antigravity, fake);
         TaskRunner::new(WorkflowRegistry::new(vec![workflow]).unwrap(), adapters)
     }
 
     fn fake_builtin_runner(fake: Arc<FakeHarnessAdapter>) -> TaskRunner {
         let mut adapters = HarnessAdapterMap::new();
         adapters.insert(HarnessKind::Codex, fake.clone());
-        adapters.insert(HarnessKind::Claude, fake);
+        adapters.insert(HarnessKind::Antigravity, fake);
         TaskRunner::new(
             WorkflowRegistry::new(crate::workflows::built_in_workflows()).unwrap(),
             adapters,
@@ -15187,8 +15179,12 @@ mod tests {
                 StepMode::ReadOnly,
             )
             .unwrap(),
-            read_only_step::<GateResult>("review", HarnessKind::FakeClaude, vec!["checks".into()])
-                .unwrap(),
+            read_only_step::<GateResult>(
+                "review",
+                HarnessKind::FakeAntigravity,
+                vec!["checks".into()],
+            )
+            .unwrap(),
         ];
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
@@ -15487,7 +15483,7 @@ mod tests {
         let options = TaskOptions::with_step_harness_overrides([(
             "plan".to_owned(),
             StepHarnessOverride {
-                harness: Some(HarnessKind::FakeClaude),
+                harness: Some(HarnessKind::FakeAntigravity),
                 model: Some("persisted-model".to_owned()),
                 ..StepHarnessOverride::default()
             },
@@ -15510,7 +15506,7 @@ mod tests {
         assert_eq!(started.status, TaskStatus::Completed);
         let requests = fake.requests();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].harness, HarnessKind::FakeClaude);
+        assert_eq!(requests[0].harness, HarnessKind::FakeAntigravity);
         assert_eq!(
             requests[0].options.model.as_deref(),
             Some("persisted-model")
@@ -16357,7 +16353,7 @@ mod tests {
     ) -> TaskRunner {
         let mut adapters = HarnessAdapterMap::new();
         adapters.insert(HarnessKind::Codex, adapter.clone());
-        adapters.insert(HarnessKind::Claude, adapter);
+        adapters.insert(HarnessKind::Antigravity, adapter);
         TaskRunner::new(WorkflowRegistry::new(vec![workflow]).unwrap(), adapters)
     }
 
@@ -16906,7 +16902,7 @@ exit 1
             skill: None,
         };
         let role_profile = HarnessProfile {
-            harness: HarnessKind::FakeClaude,
+            harness: HarnessKind::FakeAntigravity,
             model: Some("role-model".to_owned()),
             effort: Some("max".to_owned()),
             codex_service_tier: None,
@@ -16982,7 +16978,7 @@ exit 1
         )]));
         let runner = fake_runner(Box::new(AskThenPlanWorkflow), fake.clone());
         let step_override = StepHarnessOverride {
-            harness: Some(HarnessKind::FakeClaude),
+            harness: Some(HarnessKind::FakeAntigravity),
             model: Some("runtime-model".to_owned()),
             effort: Some("high".to_owned()),
             codex_service_tier: None,
@@ -17024,7 +17020,7 @@ exit 1
         assert_eq!(completed.status, TaskStatus::Completed);
         let request = fake.requests().pop().expect("plan request");
         assert_eq!(request.step_id, "plan");
-        assert_eq!(request.harness, HarnessKind::FakeClaude);
+        assert_eq!(request.harness, HarnessKind::FakeAntigravity);
         assert_eq!(request.options.model.as_deref(), Some("runtime-model"));
         assert_eq!(request.options.effort.as_deref(), Some("high"));
         assert_eq!(
@@ -17231,8 +17227,7 @@ exit 1
         let store = ArtifactStore::open(&target, completed.task_id).unwrap();
         let prompt = fs::read_to_string(store.prompt_path("plan")).unwrap();
         assert!(prompt.starts_with("$source-skill test"));
-        assert!(prompt.contains("matching this schema"));
-        assert!(prompt.trim_end().ends_with("FORGRA_JSON_RESPONSE_BEGIN"));
+        assert!(prompt.contains("Respond with JSON matching this schema:"));
     }
 
     #[tokio::test]
@@ -23574,13 +23569,13 @@ exit 1
                 .unwrap(),
                 read_only_step::<ReviewResult>(
                     "review_a",
-                    HarnessKind::FakeClaude,
+                    HarnessKind::FakeAntigravity,
                     vec!["implement".into()],
                 )
                 .unwrap(),
                 read_only_step::<ReviewResult>(
                     "review_b",
-                    HarnessKind::FakeClaude,
+                    HarnessKind::FakeAntigravity,
                     vec!["implement".into()],
                 )
                 .unwrap(),
@@ -28284,7 +28279,7 @@ exit 1
                 .unwrap();
         let review = read_only_step::<ReviewResult>(
             "review",
-            HarnessKind::FakeClaude,
+            HarnessKind::FakeAntigravity,
             vec!["implement".into()],
         )
         .unwrap();
@@ -29294,7 +29289,7 @@ exit 1
         ]));
         let review = read_only_step::<ReviewResult>(
             "review",
-            HarnessKind::FakeClaude,
+            HarnessKind::FakeAntigravity,
             vec!["plan".into(), "implement".into(), "checks".into()],
         )
         .unwrap()
@@ -30408,7 +30403,7 @@ exit 1
             vec![FakeAction::json(plan_value("## Plan\n- one"))],
         )]));
         let mut adapters = HarnessAdapterMap::new();
-        adapters.insert(HarnessKind::FakeClaude, fake.clone());
+        adapters.insert(HarnessKind::FakeAntigravity, fake.clone());
         let runner = TaskRunner::new(
             WorkflowRegistry::new(vec![Box::new(RoleWorkflow) as Box<dyn Workflow>]).unwrap(),
             adapters,
@@ -30428,7 +30423,7 @@ exit 1
                 TaskOptions::with_role_overrides([(
                     HarnessRole::WorkflowPlan,
                     HarnessProfile {
-                        harness: HarnessKind::FakeClaude,
+                        harness: HarnessKind::FakeAntigravity,
                         model: Some("role-model".to_owned()),
                         effort: Some("max".to_owned()),
                         codex_service_tier: None,
@@ -30443,14 +30438,14 @@ exit 1
         assert_eq!(outcome.status, TaskStatus::Completed);
         let requests = fake.requests();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].harness, HarnessKind::FakeClaude);
+        assert_eq!(requests[0].harness, HarnessKind::FakeAntigravity);
         assert_eq!(requests[0].options.model.as_deref(), Some("role-model"));
         assert_eq!(requests[0].options.effort.as_deref(), Some("max"));
 
         let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
         let audit = store.read_harness_invocations("plan").unwrap();
         assert_eq!(audit.len(), 1);
-        assert_eq!(audit[0].harness, HarnessKind::FakeClaude);
+        assert_eq!(audit[0].harness, HarnessKind::FakeAntigravity);
         assert_eq!(audit[0].role, Some(HarnessRole::WorkflowPlan));
         assert_eq!(audit[0].requested_model.as_deref(), Some("role-model"));
         assert_eq!(audit[0].requested_effort.as_deref(), Some("max"));
@@ -30997,7 +30992,7 @@ exit 1
         ]));
         let mut adapters = HarnessAdapterMap::new();
         adapters.insert(HarnessKind::FakeCodex, fake.clone());
-        adapters.insert(HarnessKind::FakeClaude, fake.clone());
+        adapters.insert(HarnessKind::FakeAntigravity, fake.clone());
         let runner = TaskRunner::new(
             WorkflowRegistry::new(vec![
                 Box::new(TestWorkflow { mutating: true }) as Box<dyn Workflow>
@@ -31103,13 +31098,13 @@ exit 1
             "plan".into(),
             vec![FakeAction::json(plan_value("## Plan\n- codex"))],
         )]));
-        let fake_claude = Arc::new(FakeHarnessAdapter::with_actions([(
+        let fake_antigravity = Arc::new(FakeHarnessAdapter::with_actions([(
             "plan".into(),
-            vec![FakeAction::json(plan_value("## Plan\n- claude"))],
+            vec![FakeAction::json(plan_value("## Plan\n- antigravity"))],
         )]));
         let mut adapters = HarnessAdapterMap::new();
         adapters.insert(HarnessKind::FakeCodex, fake_codex.clone());
-        adapters.insert(HarnessKind::FakeClaude, fake_claude.clone());
+        adapters.insert(HarnessKind::FakeAntigravity, fake_antigravity.clone());
         let runner = TaskRunner::new(
             WorkflowRegistry::new(vec![Box::new(RoleWorkflow) as Box<dyn Workflow>]).unwrap(),
             adapters,
@@ -31130,7 +31125,7 @@ exit 1
                     [(
                         "plan".to_owned(),
                         StepHarnessOverride {
-                            harness: Some(HarnessKind::FakeClaude),
+                            harness: Some(HarnessKind::FakeAntigravity),
                             model: Some("node-model".to_owned()),
                             effort: Some("max".to_owned()),
                             codex_service_tier: None,
@@ -31158,9 +31153,9 @@ exit 1
 
         assert_eq!(outcome.status, TaskStatus::Completed);
         assert!(fake_codex.requests().is_empty());
-        let requests = fake_claude.requests();
+        let requests = fake_antigravity.requests();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].harness, HarnessKind::FakeClaude);
+        assert_eq!(requests[0].harness, HarnessKind::FakeAntigravity);
         assert_eq!(requests[0].options.model.as_deref(), Some("node-model"));
         assert_eq!(requests[0].options.effort.as_deref(), Some("max"));
     }
@@ -31269,27 +31264,29 @@ exit 1
             )
             .unwrap();
         let path = crate::runtime_config::tui_document::tui_config_path(&target);
-        let stale = r#"{"composer":{"interactive_harness":"opencode"}}"#;
-        fs::write(&path, stale).unwrap();
-        // A cancelled wait would immediately return Stopped if start entered polling.
-        let control = TaskControl::default();
-        control.cancellation_token.cancel();
-        let error = runner
-            .start_prepared(&target, prepared.task_id, control)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("composer.interactive_harness"));
-        assert!(error.to_string().contains("tui.json"));
-        assert!(fake.requests().is_empty());
-        assert_eq!(fs::read_to_string(path).unwrap(), stale);
-        assert_eq!(
-            ArtifactStore::open(&target, prepared.task_id)
-                .unwrap()
-                .read_metadata()
-                .unwrap()
-                .status,
-            TaskStatus::Backlog
-        );
+        for removed in ["opencode", "claude"] {
+            let stale = format!(r#"{{"composer":{{"interactive_harness":"{removed}"}}}}"#);
+            fs::write(&path, &stale).unwrap();
+            // A cancelled wait would immediately return Stopped if start entered polling.
+            let control = TaskControl::default();
+            control.cancellation_token.cancel();
+            let error = runner
+                .start_prepared(&target, prepared.task_id, control)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("composer.interactive_harness"));
+            assert!(error.to_string().contains("tui.json"));
+            assert!(fake.requests().is_empty());
+            assert_eq!(fs::read_to_string(&path).unwrap(), stale);
+            assert_eq!(
+                ArtifactStore::open(&target, prepared.task_id)
+                    .unwrap()
+                    .read_metadata()
+                    .unwrap()
+                    .status,
+                TaskStatus::Backlog
+            );
+        }
     }
 
     #[tokio::test]

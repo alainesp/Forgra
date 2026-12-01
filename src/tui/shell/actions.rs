@@ -91,9 +91,6 @@ impl TuiApp {
             ConfirmAction::CleanupInteractiveSession { session_id } => {
                 self.cleanup_interactive_session_card(session_id);
             }
-            ConfirmAction::KillInteractive { tab_id } => {
-                self.kill_interactive_tab(tab_id);
-            }
             ConfirmAction::StopAcpTurn { tab_id, generation } => {
                 if self
                     .codex_session_tab_mut_by_id(tab_id)
@@ -112,12 +109,10 @@ impl TuiApp {
                 self.force_close_pane(pane_id);
             }
             ConfirmAction::QuitWithLiveInteractive => {
-                self.kill_all_interactive_tabs();
                 self.kill_all_codex_session_tabs();
                 return Ok(true);
             }
             ConfirmAction::QuitWithLiveTerminals => {
-                self.kill_all_interactive_tabs();
                 self.kill_all_codex_session_tabs();
                 self.kill_all_process_tabs();
                 return Ok(true);
@@ -196,7 +191,6 @@ impl TuiApp {
             }
             ConfirmAction::QuitAfterAbortAllTasks => {
                 self.abort_all_active_tasks();
-                self.kill_all_interactive_tabs();
                 self.kill_all_codex_session_tabs();
                 self.kill_all_process_tabs();
                 if self.active_tasks.is_empty() {

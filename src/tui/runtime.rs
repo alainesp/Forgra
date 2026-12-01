@@ -93,9 +93,6 @@ impl TuiApp {
 
     pub(super) fn has_working_agent_session_animation(&self) -> bool {
         self.tabs.iter().any(|tab| match &tab.kind {
-            MainTabKind::Interactive(session) => {
-                pty_agent_session_state(&session.status) == AgentSessionState::Working
-            }
             MainTabKind::CodexSession(session) => {
                 codex_session_agent_state(session) == AgentSessionState::Working
             }
@@ -276,7 +273,6 @@ fn composer_plain_enter_guard_scope(app: &TuiApp) -> bool {
         && !app.modal_dialogs_visible()
         && app.onboarding.is_none()
         && app.command_palette.is_none()
-        && app.interactive_picker.is_none()
 }
 
 fn composer_guard_text_key(event: &Event) -> bool {
@@ -648,7 +644,6 @@ fn transient_composer_prompt_scope(app: &TuiApp) -> bool {
         && !app.modal_dialogs_visible()
         && app.onboarding.is_none()
         && app.command_palette.is_none()
-        && app.interactive_picker.is_none()
 }
 
 fn transient_composer_prompt_key(app: &TuiApp, key: KeyEvent) -> bool {
@@ -1302,9 +1297,6 @@ mod redraw_scheduler_tests {
 
     #[test]
     fn session_output_messages_still_redraw_immediately() {
-        let interactive_output = TuiMessage::Session(TuiSessionMessage::OutputReady(
-            TuiSessionOutputTarget::Interactive { tab_id: 1 },
-        ));
         let process_output = TuiMessage::Session(TuiSessionMessage::OutputReady(
             TuiSessionOutputTarget::Process { tab_id: 1 },
         ));
@@ -1316,7 +1308,7 @@ mod redraw_scheduler_tests {
             },
         });
 
-        for message in [interactive_output, process_output, codex_output] {
+        for message in [process_output, codex_output] {
             let effects = message.effects();
             assert!(effects.redraw);
             assert!(!effects.deferred_redraw);
@@ -1431,7 +1423,7 @@ mod redraw_scheduler_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         for _ in 0..3 {
             tx.send(TuiMessage::Session(TuiSessionMessage::OutputReady(
-                TuiSessionOutputTarget::Interactive { tab_id: 999 },
+                TuiSessionOutputTarget::Process { tab_id: 999 },
             )))
             .unwrap();
         }
@@ -1445,7 +1437,7 @@ mod redraw_scheduler_tests {
         assert!(matches!(
             rx.try_recv(),
             Ok(TuiMessage::Session(TuiSessionMessage::OutputReady(
-                TuiSessionOutputTarget::Interactive { .. }
+                TuiSessionOutputTarget::Process { .. }
             )))
         ));
     }

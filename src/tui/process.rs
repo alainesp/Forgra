@@ -1,7 +1,7 @@
 use super::*;
 use crate::command_display::{shell_name_for_display, shell_quote_command_line};
 
-pub(super) const PROCESS_SCROLLBACK_LIMIT: usize = INTERACTIVE_SCROLLBACK_LIMIT;
+pub(super) const PROCESS_SCROLLBACK_LIMIT: usize = PTY_SCROLLBACK_LIMIT;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,8 +374,7 @@ pub(super) fn spawn_process_tab(
 ) -> Result<ProcessTab> {
     let command_line = spec.command_line_label();
     let spawned = spawn_pty_tab(PtySpawnConfig {
-        usage_session: None,
-        target: PtyTabTarget::Process { tab_id },
+        tab_id,
         transcript_dir: terminal_transcript_dir(transcript_base),
         transcript_slug: spec.transcript_slug,
         command_path: spec.command,

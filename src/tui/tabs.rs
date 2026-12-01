@@ -16,7 +16,6 @@ pub(super) enum MainTabKind {
     GitDiff(GitDiffTab),
     Task(TaskTab),
     ActiveTask(ActiveTaskTab),
-    Interactive(Box<InteractiveTab>),
     CodexSession(Box<CodexSessionTab>),
     Process(Box<ProcessTab>),
 }
@@ -131,7 +130,6 @@ impl MainTab {
                 || format!("Running: {}", task_title_display(&run.workflow_id)),
                 |id| format!("Task: {}", short_task_id(id)),
             ),
-            MainTabKind::Interactive(tab) => format!("{} terminal", tab.harness.label()),
             MainTabKind::CodexSession(tab) => tab.title.clone(),
             MainTabKind::Process(tab) => tab.title.clone(),
         }

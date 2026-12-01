@@ -24,7 +24,6 @@ struct QueuedRunSnapshot {
     task_id: Uuid,
     task_dir: Utf8PathBuf,
     workflow_id: String,
-    terminal_size: HarnessTerminalSize,
     base: Utf8PathBuf,
     metadata: TaskMetadata,
     serial_predecessors: Vec<Uuid>,
@@ -602,7 +601,6 @@ impl TuiApp {
             task_id,
             task_dir,
             workflow_id: active.workflow_id.clone(),
-            terminal_size: active.terminal.size(),
             base,
             metadata,
             serial_predecessors: active.serial_predecessors.clone(),
@@ -761,20 +759,14 @@ impl TuiApp {
         }
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let event_forwarder = self.spawn_task_event_forwarder(task_key, event_rx, app_tx);
-        let (terminal_resize_sender, terminal_resize_receiver) = watch::channel(run.terminal_size);
         let (live_answer_sender, live_answer_receiver) = mpsc::unbounded_channel();
         if let Some(active) = self.active_tasks.get_mut(&task_key) {
             active.cancellation_token = token.clone();
-            active
-                .terminal
-                .set_resize_sender(Some(terminal_resize_sender));
             active.live_answer_sender = Some(live_answer_sender);
         }
         let control = TaskControl {
             cancellation_token: token,
             event_sender: Some(event_tx),
-            terminal_size: run.terminal_size,
-            terminal_resize_receiver: Some(terminal_resize_receiver),
             live_answer_receiver: Some(Arc::new(tokio::sync::Mutex::new(live_answer_receiver))),
         };
         let tx = app_tx.clone();

@@ -256,7 +256,6 @@ pub(crate) enum ComposerModeId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum InteractiveHarnessId {
     Codex,
-    Claude,
     Antigravity,
 }
 
@@ -783,7 +782,6 @@ fn validate_composer(raw: RawComposerConfig) -> Result<ValidatedComposerConfig> 
 fn parse_interactive_harness(value: &str, label: &str) -> Result<InteractiveHarnessId> {
     match value {
         "codex" => Ok(InteractiveHarnessId::Codex),
-        "claude" => Ok(InteractiveHarnessId::Claude),
         "antigravity" | "agy" => Ok(InteractiveHarnessId::Antigravity),
         value => bail!("unknown {label} '{value}'"),
     }

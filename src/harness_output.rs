@@ -8,64 +8,6 @@ pub(crate) const HARNESS_OUTPUT_TAIL_CAP: usize = 1024 * 1024;
 const HARNESS_ERROR_TAIL_CHARS: usize = 4096;
 
 #[derive(Debug, Clone)]
-pub(crate) struct BoundedByteTail {
-    bytes: Vec<u8>,
-    cap: usize,
-}
-
-impl Default for BoundedByteTail {
-    fn default() -> Self {
-        Self::new(HARNESS_OUTPUT_TAIL_CAP)
-    }
-}
-
-impl BoundedByteTail {
-    fn new(cap: usize) -> Self {
-        Self {
-            bytes: Vec::new(),
-            cap,
-        }
-    }
-
-    pub(crate) fn push(&mut self, chunk: &[u8]) {
-        if self.cap == 0 {
-            self.bytes.clear();
-            return;
-        }
-        if chunk.len() >= self.cap {
-            self.bytes.clear();
-            self.bytes
-                .extend_from_slice(&chunk[chunk.len().saturating_sub(self.cap)..]);
-            return;
-        }
-        let overflow = self
-            .bytes
-            .len()
-            .saturating_add(chunk.len())
-            .saturating_sub(self.cap);
-        if overflow > 0 {
-            self.bytes.drain(..overflow);
-        }
-        self.bytes.extend_from_slice(chunk);
-    }
-
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    pub(crate) fn to_string_lossy(&self) -> String {
-        let text = String::from_utf8_lossy(&self.bytes);
-        if text.len() <= self.cap {
-            text.into_owned()
-        } else {
-            let mut tail = BoundedTextTail::new(self.cap);
-            tail.push(&text);
-            tail.into_string()
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
 pub(crate) struct BoundedTextTail {
     text: String,
     cap: usize,
@@ -194,16 +136,6 @@ fn normalize_diagnostic_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bounded_byte_tail_keeps_last_cap_bytes() {
-        let mut tail = BoundedByteTail::new(5);
-        tail.push(b"abc");
-        tail.push(b"def");
-        assert_eq!(tail.as_bytes(), b"bcdef");
-        tail.push(b"123456789");
-        assert_eq!(tail.as_bytes(), b"56789");
-    }
 
     #[test]
     fn bounded_text_tail_preserves_char_boundary() {

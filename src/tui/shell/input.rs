@@ -81,10 +81,6 @@ impl TuiApp {
             self.handle_command_palette_key(key, app_tx);
             return Ok(false);
         }
-        if self.interactive_picker.is_some() {
-            self.handle_interactive_picker_key(key, app_tx);
-            return Ok(false);
-        }
         if self.branch_picker.is_some() {
             self.handle_branch_picker_key(key, app_tx);
             return Ok(false);
@@ -176,7 +172,7 @@ impl TuiApp {
             self.handle_command_palette_paste(text);
             return Ok(());
         }
-        if self.interactive_picker.is_some() || self.confirming_banked_reset() {
+        if self.confirming_banked_reset() {
             return Ok(());
         }
         self.handle_focused_surface_paste(text);
@@ -206,7 +202,7 @@ impl TuiApp {
                 ConfirmAction::QuitWithLiveTerminals,
             ));
             false
-        } else if self.live_interactive_count() > 0 || self.live_codex_session_count() > 0 {
+        } else if self.live_codex_session_count() > 0 {
             self.composer.caret_epoch = Instant::now();
             self.confirmation = Some((
                 "Kill all live interactive sessions and quit?".to_owned(),
@@ -234,9 +230,6 @@ impl TuiApp {
         let mut sessions = Vec::new();
         if self.live_process_count() > 0 {
             sessions.push("terminal");
-        }
-        if self.live_interactive_count() > 0 {
-            sessions.push("interactive");
         }
         let live_codex = self
             .tabs
@@ -378,9 +371,6 @@ impl TuiApp {
     fn active_terminal_tab_is_running(&self) -> bool {
         matches!(
             self.active_pane_tab().map(|tab| &tab.kind),
-            Some(MainTabKind::Interactive(tab)) if tab.is_running()
-        ) || matches!(
-            self.active_pane_tab().map(|tab| &tab.kind),
             Some(MainTabKind::Process(tab)) if tab.is_running()
         )
     }
@@ -437,7 +427,6 @@ impl TuiApp {
             Some(MainTabKind::Task(_) | MainTabKind::ActiveTask(_)) => {
                 self.handle_tabbed_task_details_key(key, app_tx)
             }
-            Some(MainTabKind::Interactive(_)) => self.handle_interactive_tab_key(key),
             Some(MainTabKind::CodexSession(_)) => self.handle_codex_session_tab_key(key),
             Some(MainTabKind::Process(_)) => self.handle_process_tab_key(key),
             None => {}
@@ -455,7 +444,6 @@ impl TuiApp {
         self.active_tab = index;
         match self.tabs.get(index).map(|tab| &tab.kind) {
             Some(MainTabKind::Core(view)) => self.handle_core_tab_paste(*view, text),
-            Some(MainTabKind::Interactive(_)) => self.handle_interactive_tab_paste(text),
             Some(MainTabKind::Process(_)) => self.handle_process_tab_paste(text),
             Some(
                 MainTabKind::File(_)
@@ -1591,9 +1579,6 @@ impl TuiApp {
                     }
                 }
             }
-            PopoverHitKind::InteractivePickerEntry(index) => {
-                self.commit_interactive_picker_entry(index, app_tx);
-            }
             PopoverHitKind::SettingsHarnessEntry(index) => {
                 self.settings.popover = Some(SettingsPopover::Harness { selected: index });
                 self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -1699,53 +1684,18 @@ impl TuiApp {
 
     fn dismiss_picker_popovers(&mut self) -> bool {
         let dismissed = self.command_palette.is_some()
-            || self.interactive_picker.is_some()
             || self.settings.popover.is_some()
             || self.charts.picker.is_some()
             || self.composer.popover.is_some()
             || self.composer.slash_completion.is_some()
             || self.composer.file_completion.is_some();
         self.command_palette = None;
-        self.interactive_picker = None;
         self.settings.popover = None;
         self.charts.picker = None;
         self.composer.popover = None;
         self.composer.slash_completion = None;
         self.composer.file_completion = None;
         dismissed
-    }
-
-    fn commit_interactive_picker_entry(
-        &mut self,
-        index: usize,
-        app_tx: &mpsc::UnboundedSender<TuiMessage>,
-    ) {
-        let Some(mut picker) = self.interactive_picker.take() else {
-            return;
-        };
-        picker.selected = index.min(picker.harnesses.len().saturating_sub(1));
-        if let Some(harness) = picker.harnesses.get(picker.selected).cloned() {
-            let command = harness.harness.command();
-            let selected_harness = harness.harness;
-            match self.open_interactive_tab(
-                harness,
-                InteractiveLaunchOptions {
-                    prompt: String::new(),
-                    skill: None,
-                    preset: InteractivePreset::Default,
-                    harness_options: self
-                        .interactive_harness_options(selected_harness, InteractivePreset::Default),
-                    image_attachments: Vec::new(),
-                },
-                app_tx,
-            ) {
-                Ok(()) => return,
-                Err(error) => {
-                    self.error_message = Some(format!("{command} launch failed: {error:#}"));
-                }
-            }
-        }
-        self.interactive_picker = Some(picker);
     }
 
     fn handle_main_content_click(
@@ -2023,9 +1973,6 @@ impl TuiApp {
                 }
                 MainView::Doctor | MainView::Settings => {}
             },
-            Some(MainTabKind::Interactive(_)) => {
-                self.scroll_interactive_by_id(tab_id, if delta > 0 { 3 } else { -3 });
-            }
             Some(MainTabKind::CodexSession(_)) => {
                 self.scroll_codex_session_by_id(tab_id, if delta > 0 { 3 } else { -3 });
             }

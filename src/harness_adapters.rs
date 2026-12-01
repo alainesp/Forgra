@@ -1,28 +1,18 @@
 mod deps {
     pub(super) use std::collections::{BTreeMap, VecDeque};
     pub(super) use std::fs;
-    pub(super) use std::io::Read as _;
-    pub(super) use std::process::Stdio;
-    pub(super) use std::sync::{Arc, Mutex};
-    pub(super) use std::thread;
-    pub(super) use std::time::{Duration, Instant};
+    #[cfg(test)]
+    pub(super) use std::sync::Arc;
+    pub(super) use std::sync::Mutex;
+    pub(super) use std::time::Duration;
 
     pub(super) use anyhow::{Context, Result, anyhow, bail};
     pub(super) use async_trait::async_trait;
     pub(super) use camino::{Utf8Path, Utf8PathBuf};
-    pub(super) use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
     pub(super) use serde_json::Value;
-    pub(super) use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-    pub(super) use tokio::process::Command;
-    pub(super) use tokio::sync::mpsc;
     #[cfg(test)]
     pub(super) use tokio_util::sync::CancellationToken;
 
-    pub(super) use crate::artifacts::validate_json;
-    pub(super) use crate::bounded_process::{
-        AsyncProcessTree, ProcessTermination, PtyProcessTree, configure_async_process_group,
-    };
-    pub(super) use crate::commands::resolve_command;
     pub(super) use crate::skills::apply_skill_prompt;
     #[cfg(test)]
     pub(super) use crate::workflows::types::StepMode;
@@ -36,9 +26,8 @@ mod acp_workflow;
 mod codex_app;
 mod codex_approval;
 mod codex_questions;
+mod common;
 mod fake;
-mod headless;
-#[allow(dead_code)]
 pub(crate) mod pty;
 mod routing;
 mod stream_display;
@@ -56,18 +45,16 @@ pub(crate) use self::codex_questions::{
     codex_user_question_options, codex_user_question_text,
 };
 pub use self::fake::{FakeAction, FakeEffect, FakeHarnessAdapter, FakeHarnessCall};
-pub(crate) use self::headless::prompt_with_image_attachments;
-pub use self::routing::{AntigravityAdapter, ClaudeAdapter, CodexAdapter};
+pub use self::routing::{AntigravityAdapter, CodexAdapter};
 pub(crate) use self::stream_display::{
     CodexJsonlDisplayFormatter, normalize_codex_jsonl_display_text,
 };
 pub use self::types::*;
 
 use self::codex_app::*;
-use self::headless::*;
-use self::pty::*;
+use self::common::*;
 #[cfg(test)]
-use self::routing::*;
+use self::pty::*;
 
 #[cfg(test)]
 mod tests {
@@ -86,7 +73,7 @@ mod tests {
         TRANSCRIPT_CONTEXT_COMPACTION_NAME, TranscriptEvent,
     };
     use crate::codex_process_pool::CodexProcessPool;
-    use crate::harness_output::{BoundedByteTail, HARNESS_OUTPUT_TAIL_CAP};
+    use crate::harness_output::HARNESS_OUTPUT_TAIL_CAP;
     use crate::skills::PinnedSkillSource;
     use crate::test_support::{ENV_LOCK, temp_utf8_dir};
 
@@ -101,20 +88,10 @@ mod tests {
     enum ShimMode {
         SuccessJson,
         AcpQuestions,
-        SuccessText,
-        #[cfg(not(windows))]
-        HeadlessJson,
-        #[cfg(not(windows))]
-        HeadlessNonzeroAfterJson,
-        NativeNonzeroAfterJson,
-        #[cfg(windows)]
-        NativeHeldStdoutTimeout,
-        InvalidJson,
         NonzeroStderr,
-        LargeJsonNoise,
-        LargeNonzeroStderr,
         WindowsSandboxFailure,
         ExitMidTurn,
+        #[cfg(not(windows))]
         SleepForTimeout,
         CodexAppIdleRecovery,
         CodexAppIdleRecoveryStaleTurn,
@@ -128,9 +105,6 @@ mod tests {
         CodexAppHeartbeatSystemErrorRestart,
         CodexAppContextCompaction,
         CodexAppServiceTierError,
-        NativeIdleThenSuccess,
-        #[cfg(not(windows))]
-        HeadlessIdleThenContinue,
         NotLoadedMixedOutput,
         StreamedJsonNoTurnCompleted,
         RequestUserInput,
@@ -145,20 +119,10 @@ mod tests {
             match self {
                 Self::SuccessJson => "success-json",
                 Self::AcpQuestions => "acp-questions",
-                Self::SuccessText => "success-text",
-                #[cfg(not(windows))]
-                Self::HeadlessJson => "headless-json",
-                #[cfg(not(windows))]
-                Self::HeadlessNonzeroAfterJson => "headless-nonzero-after-json",
-                Self::NativeNonzeroAfterJson => "native-nonzero-after-json",
-                #[cfg(windows)]
-                Self::NativeHeldStdoutTimeout => "native-held-stdout-timeout",
-                Self::InvalidJson => "invalid-json",
                 Self::NonzeroStderr => "nonzero-stderr",
-                Self::LargeJsonNoise => "large-json-noise",
-                Self::LargeNonzeroStderr => "large-nonzero-stderr",
                 Self::WindowsSandboxFailure => "windows-sandbox-failure",
                 Self::ExitMidTurn => "exit-mid-turn",
+                #[cfg(not(windows))]
                 Self::SleepForTimeout => "sleep-for-timeout",
                 Self::CodexAppIdleRecovery => "codex-app-idle-recovery",
                 Self::CodexAppIdleRecoveryStaleTurn => "codex-app-idle-recovery-stale-turn",
@@ -180,9 +144,6 @@ mod tests {
                 }
                 Self::CodexAppContextCompaction => "codex-app-context-compaction",
                 Self::CodexAppServiceTierError => "codex-app-service-tier-error",
-                Self::NativeIdleThenSuccess => "native-idle-then-success",
-                #[cfg(not(windows))]
-                Self::HeadlessIdleThenContinue => "headless-idle-then-continue",
                 Self::NotLoadedMixedOutput => "notloaded-mixed-output",
                 Self::StreamedJsonNoTurnCompleted => "streamed-json-no-turn-completed",
                 Self::RequestUserInput => "request-user-input",
@@ -231,7 +192,6 @@ mod tests {
             let joined_path = env::join_paths(paths).expect("join PATH entries");
             let mut originals = vec![
                 ("PATH", original_path),
-                ("CLAUDE_CONFIG_DIR", env::var_os("CLAUDE_CONFIG_DIR")),
                 (
                     "FORGRA_FAKE_AGENT_RECORD",
                     env::var_os("FORGRA_FAKE_AGENT_RECORD"),
@@ -239,10 +199,6 @@ mod tests {
                 (
                     "FORGRA_FAKE_AGENT_MODE",
                     env::var_os("FORGRA_FAKE_AGENT_MODE"),
-                ),
-                (
-                    "FORGRA_HELD_STDOUT_MARKER",
-                    env::var_os("FORGRA_HELD_STDOUT_MARKER"),
                 ),
             ];
 
@@ -255,7 +211,6 @@ mod tests {
             // original values in Drop before releasing ENV_LOCK.
             unsafe {
                 env::set_var("PATH", joined_path);
-                env::set_var("CLAUDE_CONFIG_DIR", path.join("claude-config"));
                 env::set_var("FORGRA_FAKE_AGENT_RECORD", record_path);
                 env::set_var("FORGRA_FAKE_AGENT_MODE", mode.as_str());
             }
@@ -304,7 +259,7 @@ mod tests {
     impl HarnessCliShim {
         fn new(mode: ShimMode) -> Self {
             let temp = tempdir().unwrap();
-            for name in ["codex", "claude", "agy"] {
+            for name in ["codex", "agy"] {
                 expose_fake_harness(temp.path(), name);
             }
             let record_path = temp.path().join("records.jsonl");
@@ -326,14 +281,6 @@ mod tests {
             text.lines()
                 .map(|line| serde_json::from_str(line).expect("parse shim record"))
                 .collect()
-        }
-
-        #[cfg(windows)]
-        fn set_held_stdout_marker(&self, path: &Path) {
-            // SAFETY: HarnessCliShim holds ENV_LOCK through PathEnvGuard.
-            unsafe {
-                env::set_var("FORGRA_HELD_STDOUT_MARKER", path);
-            }
         }
     }
 
@@ -538,30 +485,6 @@ mod tests {
         assert_eq!(parsed, json!({"ok": true}));
     }
 
-    #[test]
-    fn finish_headless_response_rejects_nonzero_before_output() {
-        let request = harness_request_for_command_contract(
-            Utf8PathBuf::from("."),
-            Some(HarnessRole::WorkflowReview),
-            HarnessOptions::default(),
-            PermissionPosture::ReadOnly,
-            StepArtifactFormat::Json,
-        );
-        let mut stdout = BoundedByteTail::default();
-        stdout.push(br#"{"ok":true}"#);
-
-        let error = finish_headless_response(
-            &request,
-            portable_pty::ExitStatus::with_exit_code(23),
-            stdout,
-            Some(HarnessOutput::Json(json!({"ok": true}))),
-        )
-        .unwrap_err();
-
-        let message = format!("{error:#}");
-        assert!(message.contains("harness headless pty exited with status code 23"));
-    }
-
     async fn execute_adapter(
         adapter: &dyn HarnessAdapter,
         harness: HarnessKind,
@@ -743,17 +666,7 @@ mod tests {
             fs::canonicalize(PathBuf::from(&record.cwd)).unwrap(),
             fs::canonicalize(cwd.as_std_path()).unwrap()
         );
-        let mut expected = args;
-        let binding = match harness {
-            "claude" => Some(("--session-id", "")),
-            _ => None,
-        };
-        if let Some((flag, prefix)) = binding {
-            let value = record.args.last().expect("session binding");
-            uuid::Uuid::parse_str(value.strip_prefix(prefix).unwrap()).expect("unique launch id");
-            expected.extend([flag.to_owned(), value.clone()]);
-        }
-        assert_eq!(record.args, expected);
+        assert_eq!(record.args, args);
     }
 
     fn assert_codex_app_server_record(record: &ShimRecord, cwd: &Utf8PathBuf) {
@@ -1153,24 +1066,6 @@ mod tests {
     }
 
     #[test]
-    fn non_codex_image_attachment_prompt_lists_retained_paths() {
-        let attachment = HarnessImageAttachment {
-            name: "diagram.png".to_owned(),
-            path: Utf8PathBuf::from("C:/work/run/attachments/image-01.png"),
-            mime_type: "image/png".to_owned(),
-            width: 320,
-            height: 240,
-            size_bytes: 2_048,
-        };
-
-        let prompt = prompt_with_image_attachments("Inspect this.".to_owned(), &[attachment]);
-
-        assert!(prompt.contains("Inspect this.\n\nAttached images:"));
-        assert!(prompt.contains("diagram.png (320x240, 2.0 KB):"));
-        assert!(prompt.contains("C:/work/run/attachments/image-01.png"));
-    }
-
-    #[test]
     fn codex_app_server_other_user_input_uses_tui_custom_answer_label() {
         let options = codex_user_question_options(&json!({
             "options": [
@@ -1214,7 +1109,6 @@ mod tests {
         let shim = HarnessCliShim::new(ShimMode::SuccessJson);
         let cwd = workdir(&shim);
         let codex = CodexAdapter;
-        let claude = ClaudeAdapter;
 
         let response = execute_adapter(
             &codex,
@@ -1232,43 +1126,9 @@ mod tests {
             Some(HarnessOutput::Json(json!({"harness": "codex", "ok": true})))
         );
 
-        let response = execute_adapter(
-            &claude,
-            HarnessKind::Claude,
-            &cwd,
-            HarnessOptions::default(),
-            StepMode::ReadOnly,
-            PermissionPosture::ReadOnly,
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_or_else(|error| panic!("{error:#}; records={:?}", shim.records()));
-        assert_eq!(response.usage.tokens_read, 10);
-        assert_eq!(response.request_usage.len(), 1);
-        assert_eq!(
-            response.output,
-            Some(HarnessOutput::Json(
-                json!({"harness": "claude", "ok": true})
-            ))
-        );
-
         let records = shim.records();
-        assert_eq!(records.len(), 2);
-        assert_eq!(
-            records
-                .iter()
-                .map(|record| record.harness.as_str())
-                .collect::<Vec<_>>(),
-            ["codex", "claude"]
-        );
+        assert_eq!(records.len(), 1);
         assert_codex_app_server_record(&records[0], &cwd);
-        assert_eq!(records[1].stdin.as_deref(), Some(TEST_PROMPT));
-        assert_record(
-            &records[1],
-            "claude",
-            &cwd,
-            arg_vec(&["-p", "--output-format", "json", "--json-schema", "{}"]),
-        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1278,7 +1138,6 @@ mod tests {
         fs::create_dir_all(cwd.join(".agents/skills/grill-me")).unwrap();
         fs::write(cwd.join(".agents/skills/grill-me/SKILL.md"), "grill").unwrap();
         let codex = CodexAdapter;
-        let claude = ClaudeAdapter;
 
         execute_adapter_with_format(
             &codex,
@@ -1294,24 +1153,9 @@ mod tests {
         )
         .await
         .unwrap();
-        execute_adapter_with_format(
-            &claude,
-            HarnessKind::Claude,
-            None,
-            &cwd,
-            HarnessOptions::default(),
-            StepMode::ReadOnly,
-            PermissionPosture::ReadOnly,
-            Duration::from_secs(5),
-            Some("grill-me".to_owned()),
-            StepArtifactFormat::Json,
-        )
-        .await
-        .unwrap();
 
         let records = shim.records();
         assert_codex_app_server_record(&records[0], &cwd);
-        assert_eq!(records[1].stdin.as_deref(), Some("/grill-me test prompt"));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1319,7 +1163,6 @@ mod tests {
         let shim = HarnessCliShim::new(ShimMode::SuccessJson);
         let cwd = workdir(&shim);
         let codex = CodexAdapter;
-        let claude = ClaudeAdapter;
 
         let codex_response = execute_adapter(
             &codex,
@@ -1341,43 +1184,9 @@ mod tests {
         let codex_actual = codex_response.actual_invocation.unwrap();
         assert_eq!(codex_actual.effort.as_deref(), Some("medium"));
 
-        execute_adapter(
-            &claude,
-            HarnessKind::Claude,
-            &cwd,
-            HarnessOptions {
-                model: Some("claude-model".into()),
-                effort: Some("max".into()),
-                codex_service_tier: None,
-                codex_sandbox: None,
-                approval_policy: None,
-            },
-            StepMode::ReadOnly,
-            PermissionPosture::ReadOnly,
-            SHIM_COMPLETION_TIMEOUT,
-        )
-        .await
-        .unwrap();
-
         let records = shim.records();
-        assert_eq!(records.len(), 2);
+        assert_eq!(records.len(), 1);
         assert_codex_app_server_record(&records[0], &cwd);
-        assert_record(
-            &records[1],
-            "claude",
-            &cwd,
-            arg_vec(&[
-                "-p",
-                "--model",
-                "claude-model",
-                "--effort",
-                "max",
-                "--output-format",
-                "json",
-                "--json-schema",
-                "{}",
-            ]),
-        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1385,20 +1194,6 @@ mod tests {
         let shim = HarnessCliShim::new(ShimMode::SuccessJson);
         let cwd = workdir(&shim);
         let codex = CodexAdapter;
-        let claude = ClaudeAdapter;
-
-        execute_adapter_with_role(
-            &claude,
-            HarnessKind::Claude,
-            Some(HarnessRole::WorkflowPlan),
-            &cwd,
-            HarnessOptions::default(),
-            StepMode::ReadOnly,
-            PermissionPosture::ReadOnly,
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
 
         execute_adapter_with_role(
             &codex,
@@ -1414,62 +1209,8 @@ mod tests {
         .unwrap();
 
         let records = shim.records();
-        assert_eq!(records.len(), 2);
-        assert_record(
-            &records[0],
-            "claude",
-            &cwd,
-            arg_vec(&[
-                "-p",
-                "--permission-mode",
-                "plan",
-                "--output-format",
-                "json",
-                "--json-schema",
-                "{}",
-            ]),
-        );
-        assert_codex_app_server_record(&records[1], &cwd);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn native_workflow_plan_markdown_uses_harness_output() {
-        let shim = HarnessCliShim::new(ShimMode::SuccessText);
-        let cwd = workdir(&shim);
-        let claude = ClaudeAdapter;
-
-        let claude_response = execute_adapter_with_format(
-            &claude,
-            HarnessKind::Claude,
-            Some(HarnessRole::WorkflowPlan),
-            &cwd,
-            HarnessOptions::default(),
-            StepMode::ReadOnly,
-            PermissionPosture::ReadOnly,
-            SHIM_COMPLETION_TIMEOUT,
-            None,
-            StepArtifactFormat::Markdown,
-        )
-        .await
-        .unwrap();
-        assert_eq!(claude_response.usage.tokens_written, 3);
-        assert_eq!(claude_response.request_usage.len(), 1);
-        assert_eq!(
-            claude_response
-                .output
-                .as_ref()
-                .and_then(HarnessOutput::markdown),
-            Some("markdown output from claude")
-        );
-
-        let records = shim.records();
         assert_eq!(records.len(), 1);
-        assert_record(
-            &records[0],
-            "claude",
-            &cwd,
-            arg_vec(&["-p", "--permission-mode", "plan"]),
-        );
+        assert_codex_app_server_record(&records[0], &cwd);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1538,7 +1279,6 @@ mod tests {
                 execution: HarnessExecution::new(
                     HarnessExecutionControl::default(),
                     HarnessExecutionOutput::new(Some(event_sender), None, None, None),
-                    HarnessExecutionTerminal::default(),
                     HarnessExecutionWorkspace::default(),
                 ),
             })
@@ -1570,62 +1310,6 @@ mod tests {
 
         assert_eq!(notice_count, 1);
         assert!(!raw_stream.contains("Context compacted"), "{raw_stream}");
-    }
-
-    #[test]
-    fn codex_headless_pty_command_is_retired() {
-        let shim = HarnessCliShim::new(ShimMode::SuccessJson);
-        let cwd = workdir(&shim);
-        let request = harness_request_for_command_contract(
-            cwd.clone(),
-            Some(HarnessRole::WorkflowPlan),
-            HarnessOptions::default(),
-            PermissionPosture::WorkspaceWrite,
-            StepArtifactFormat::Json,
-        );
-        let error = headless_command(&request).unwrap_err();
-        assert!(format!("{error:#}").contains("replaced by codex app-server --stdio"));
-    }
-    #[test]
-    fn headless_prompt_and_quit_sequence_are_explicit() {
-        let prompt = headless_prompt(TEST_PROMPT, &json!({"type": "object"})).unwrap();
-
-        assert!(prompt.contains(TEST_PROMPT));
-        assert!(prompt.contains("Respond with exactly one compact JSON object"));
-        assert!(prompt.contains(HEADLESS_RESPONSE_MARKER));
-        assert_eq!(HEADLESS_QUIT_KEYS, b"/quit\r\x04");
-    }
-
-    #[test]
-    fn headless_markdown_prompt_and_extractor_use_explicit_markers() {
-        let prompt = headless_prompt_for_format(
-            TEST_PROMPT,
-            &json!({"type": "object"}),
-            StepArtifactFormat::Markdown,
-        )
-        .unwrap();
-
-        assert!(prompt.contains(TEST_PROMPT));
-        assert!(prompt.contains(HEADLESS_MARKDOWN_BEGIN_MARKER));
-        assert!(prompt.contains(HEADLESS_MARKDOWN_END_MARKER));
-        assert!(!prompt.contains("<markdown>"));
-        assert_eq!(find_headless_markdown(prompt.as_bytes()), None);
-
-        let echoed_then_output = format!(
-            "{prompt}\n\x1b[32mready\x1b[0m\n{HEADLESS_MARKDOWN_BEGIN_MARKER}\n# Plan\n\nDo it.\n{HEADLESS_MARKDOWN_END_MARKER}\n"
-        );
-        assert_eq!(
-            find_headless_markdown(echoed_then_output.as_bytes()).as_deref(),
-            Some("# Plan\n\nDo it.")
-        );
-
-        let output = format!(
-            "\x1b[32mready\x1b[0m\n{HEADLESS_MARKDOWN_BEGIN_MARKER}\n# Plan\n\nDo it.\n{HEADLESS_MARKDOWN_END_MARKER}\n"
-        );
-        assert_eq!(
-            find_headless_markdown(output.as_bytes()).as_deref(),
-            Some("# Plan\n\nDo it.")
-        );
     }
 
     #[test]
@@ -1667,170 +1351,6 @@ mod tests {
 
         assert_eq!(visible, b"before \x1b[6xafter");
         assert!(responses.is_empty());
-    }
-
-    #[test]
-    fn plain_text_normalizer_strips_osc_bel_title_sequence() {
-        let normalized =
-            normalize_plain_text("\x1b]0;C:\\Program Files\\nodejs\\node.exe\x07Ready\n");
-
-        assert_eq!(normalized, "Ready\n");
-    }
-
-    #[test]
-    fn plain_text_normalizer_strips_osc_st_title_sequence() {
-        let normalized = normalize_plain_text("\x1b]0;Forgra\x1b\\Ready\n");
-
-        assert_eq!(normalized, "Ready\n");
-    }
-
-    #[test]
-    fn plain_text_normalizer_preserves_caret_escaped_csi_cursor_motion() {
-        let normalized = normalize_plain_text("first^[[2K^[[1Esecond");
-
-        assert_eq!(normalized, "first\nsecond");
-    }
-
-    #[test]
-    fn plain_text_normalizer_strips_dcs_st_sequence() {
-        let normalized = normalize_plain_text("before\x1bPpayload\x1b\\after");
-
-        assert_eq!(normalized, "beforeafter");
-    }
-
-    #[test]
-    fn headless_terminal_replay_compacts_cursor_redraw_noise() {
-        let text = replay_headless_terminal_text(
-            HarnessTerminalSize { rows: 4, cols: 40 },
-            b"Ready\nspinki\rDone\x1b[K\n",
-        );
-
-        assert!(text.contains("Ready"));
-        assert!(text.contains("Done"));
-        assert!(!text.contains("spinki"));
-        assert!(!text.contains('\x1b'));
-    }
-
-    #[test]
-    fn headless_pty_streams_raw_transcript_chunks_without_touching_stdout_log() {
-        let (_temp, cwd) = temp_utf8_dir();
-        let stdout_path = cwd.join("stdout.log");
-        let transcript_path = cwd.join("transcript.log");
-        let request = HarnessRequest {
-            harness: HarnessKind::Codex,
-            harness_role: Some(HarnessRole::WorkflowReview),
-            step_id: "review".into(),
-            skill: None,
-            skill_source: None,
-            prompt: TEST_PROMPT.into(),
-            image_attachments: Vec::new(),
-            cwd: cwd.clone(),
-            output_schema: json!({}),
-            output_format: StepArtifactFormat::Json,
-            timeout: Duration::from_secs(1),
-            mode: StepMode::ReadOnly,
-            permission: PermissionPosture::ReadOnly,
-            options: HarnessOptions::default(),
-            execution: HarnessExecution::new(
-                HarnessExecutionControl::default(),
-                HarnessExecutionOutput::new(
-                    None,
-                    Some(stdout_path.clone()),
-                    None,
-                    Some(transcript_path.clone()),
-                ),
-                HarnessExecutionTerminal::default(),
-                HarnessExecutionWorkspace::default(),
-            ),
-        };
-
-        emit_headless_chunk(&request, b"\x1b]0;C:\\Program Files\\nodejs\\node.exe").unwrap();
-        emit_headless_chunk(&request, b"\x07Ready\nspinki\rDone\x1b[K\n").unwrap();
-
-        let raw_stdout = fs::read_to_string(stdout_path).unwrap();
-        assert!(raw_stdout.contains("0;C:\\Program Files\\nodejs\\node.exe"));
-        let raw = b"\x1b]0;C:\\Program Files\\nodejs\\node.exe\x07Ready\nspinki\rDone\x1b[K\n";
-
-        let transcript = fs::read_to_string(transcript_path).unwrap();
-        assert_eq!(transcript.as_bytes(), raw);
-        assert!(transcript.contains("Ready"));
-        assert!(transcript.contains("Done"));
-        assert!(transcript.contains("0;"));
-        assert!(transcript.contains("node.exe"));
-        assert!(transcript.contains("spinki"));
-    }
-    #[test]
-    fn backend_resolver_covers_full_current_role_matrix() {
-        let all_roles = [
-            None,
-            Some(HarnessRole::Git),
-            Some(HarnessRole::ConflictResolution),
-            Some(HarnessRole::LegacyTriage),
-            Some(HarnessRole::WorkflowAsk),
-            Some(HarnessRole::WorkflowPlan),
-            Some(HarnessRole::WorkflowImplement),
-            Some(HarnessRole::WorkflowReview),
-        ];
-        let assert_backend =
-            |harness: HarnessKind, role: Option<HarnessRole>, expected: ResolvedHarnessBackend| {
-                assert_eq!(
-                    resolve_harness_backend(harness, role).unwrap(),
-                    expected,
-                    "{harness:?} {role:?}"
-                );
-            };
-        let assert_unsupported = |harness: HarnessKind, role: Option<HarnessRole>| {
-            let error = resolve_harness_backend(harness, role).unwrap_err();
-            assert!(
-                format!("{error:#}").contains("does not support"),
-                "{harness:?} {role:?}: {error:#}"
-            );
-        };
-
-        for role in all_roles {
-            assert_unsupported(HarnessKind::Codex, role);
-        }
-
-        for (role, expected) in [
-            (None, ResolvedHarnessBackend::NativeCli),
-            (Some(HarnessRole::Git), ResolvedHarnessBackend::NativeCli),
-            (
-                Some(HarnessRole::ConflictResolution),
-                ResolvedHarnessBackend::NativeCli,
-            ),
-            (
-                Some(HarnessRole::LegacyTriage),
-                ResolvedHarnessBackend::NativeCli,
-            ),
-            (
-                Some(HarnessRole::WorkflowAsk),
-                ResolvedHarnessBackend::NativeCli,
-            ),
-            (
-                Some(HarnessRole::WorkflowPlan),
-                ResolvedHarnessBackend::NativeCli,
-            ),
-            (
-                Some(HarnessRole::WorkflowImplement),
-                ResolvedHarnessBackend::NativeCli,
-            ),
-            (
-                Some(HarnessRole::WorkflowReview),
-                ResolvedHarnessBackend::HeadlessPty,
-            ),
-        ] {
-            assert_backend(HarnessKind::Claude, role, expected);
-        }
-
-        for role in all_roles {
-            assert_backend(HarnessKind::Antigravity, role, ResolvedHarnessBackend::Acp);
-        }
-
-        assert_backend(
-            HarnessKind::FakeClaude,
-            Some(HarnessRole::WorkflowReview),
-            ResolvedHarnessBackend::HeadlessPty,
-        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3116,61 +2636,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn real_adapter_bounds_large_raw_stream_tails_and_keeps_full_logs() {
-        let shim = HarnessCliShim::new(ShimMode::LargeJsonNoise);
-        let cwd = workdir(&shim);
-        let claude = ClaudeAdapter;
-        let stdout_path = cwd.join("large.stdout.log");
-        let stderr_path = cwd.join("large.stderr.log");
-
-        let response = claude
-            .execute(HarnessRequest {
-                harness: HarnessKind::Claude,
-                harness_role: None,
-                step_id: "large".into(),
-                skill: None,
-                skill_source: None,
-                prompt: TEST_PROMPT.into(),
-                image_attachments: Vec::new(),
-                cwd: cwd.clone(),
-                output_schema: json!({}),
-                output_format: StepArtifactFormat::Json,
-                timeout: SHIM_COMPLETION_TIMEOUT,
-                mode: StepMode::ReadOnly,
-                permission: PermissionPosture::ReadOnly,
-                options: HarnessOptions::default(),
-                execution: HarnessExecution {
-                    output: HarnessExecutionOutput::new(
-                        None,
-                        Some(stdout_path.clone()),
-                        Some(stderr_path.clone()),
-                        None,
-                    ),
-                    ..HarnessExecution::default()
-                },
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(
-            response.output,
-            Some(HarnessOutput::Json(
-                json!({"harness": "claude", "ok": true})
-            ))
-        );
-        assert!(response.stdout.len() <= HARNESS_OUTPUT_TAIL_CAP);
-        assert!(response.stderr.len() <= HARNESS_OUTPUT_TAIL_CAP);
-        assert!(!response.stdout.contains("leading-noise"));
-        assert!(response.stdout.contains("trailing-noise"));
-
-        let stdout_log = fs::read_to_string(stdout_path).unwrap();
-        let stderr_log = fs::read_to_string(stderr_path).unwrap();
-        assert!(stdout_log.len() > HARNESS_OUTPUT_TAIL_CAP * 2);
-        assert!(stdout_log.contains(r#"{"harness":"claude","ok":true}"#));
-        assert_eq!(stderr_log.len(), HARNESS_OUTPUT_TAIL_CAP + 8192);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn codex_app_server_bounds_large_raw_stdout_tail_and_keeps_full_log() {
         let shim = HarnessCliShim::new(ShimMode::CodexAppLargeRawStream);
         let cwd = workdir(&shim);
@@ -3285,30 +2750,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn real_adapter_error_diagnostic_uses_bounded_tail() {
-        let shim = HarnessCliShim::new(ShimMode::LargeNonzeroStderr);
-        let cwd = workdir(&shim);
-        let claude = ClaudeAdapter;
-
-        let error = execute_adapter(
-            &claude,
-            HarnessKind::Claude,
-            &cwd,
-            HarnessOptions::default(),
-            StepMode::ReadOnly,
-            PermissionPosture::ReadOnly,
-            SHIM_COMPLETION_TIMEOUT,
-        )
-        .await
-        .unwrap_err();
-
-        let message = format!("{error:#}");
-        assert!(message.contains("useful error tail"));
-        assert!(!message.contains("stderr-start"));
-        assert!(message.len() < 8 * 1024);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn codex_app_server_failure_emits_partial_usage_snapshot() {
         let shim = HarnessCliShim::new(ShimMode::NonzeroStderr);
         let cwd = workdir(&shim);
@@ -3374,360 +2815,11 @@ mod tests {
         assert_eq!(shim.records().len(), 1);
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn real_adapter_invalid_json_returns_parse_error() {
-        let shim = HarnessCliShim::new(ShimMode::InvalidJson);
-        let cwd = workdir(&shim);
-        let claude = ClaudeAdapter;
-
-        let error = execute_adapter(
-            &claude,
-            HarnessKind::Claude,
-            &cwd,
-            HarnessOptions::default(),
-            StepMode::ReadOnly,
-            PermissionPosture::ReadOnly,
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
-
-        assert!(format!("{error:#}").contains("harness stdout did not contain valid JSON"));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn native_nonzero_after_json_rejects_artifact() {
-        let shim = HarnessCliShim::new(ShimMode::NativeNonzeroAfterJson);
-        let cwd = workdir(&shim);
-        let claude = ClaudeAdapter;
-
-        let error = execute_adapter(
-            &claude,
-            HarnessKind::Claude,
-            &cwd,
-            HarnessOptions::default(),
-            StepMode::ReadOnly,
-            PermissionPosture::ReadOnly,
-            SHIM_COMPLETION_TIMEOUT,
-        )
-        .await
-        .unwrap_err();
-
-        let message = format!("{error:#}");
-        assert!(
-            message.contains("harness process exited with status"),
-            "{message}"
-        );
-        assert!(message.contains("23"));
-        assert!(!message.contains("harness stdout did not contain valid JSON"));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn real_adapter_timeout_returns_timeout_error() {
-        let shim = HarnessCliShim::new(ShimMode::SleepForTimeout);
-        let cwd = workdir(&shim);
-        let claude = ClaudeAdapter;
-
-        let error = execute_adapter_with_role(
-            &claude,
-            HarnessKind::Claude,
-            Some(HarnessRole::Git),
-            &cwd,
-            HarnessOptions::default(),
-            StepMode::ReadOnly,
-            PermissionPosture::ReadOnly,
-            Duration::from_secs(1),
-        )
-        .await
-        .unwrap_err();
-
-        assert!(format!("{error:#}").contains("harness process timed out after 1s"));
-    }
-
-    #[cfg(windows)]
-    #[tokio::test(flavor = "current_thread")]
-    async fn native_timeout_kills_descendant_holding_stdout() {
-        let shim = HarnessCliShim::new(ShimMode::NativeHeldStdoutTimeout);
-        let cwd = workdir(&shim);
-        let marker = cwd.join("held-stdout-marker.txt");
-        shim.set_held_stdout_marker(marker.as_std_path());
-        let claude = ClaudeAdapter;
-
-        let error = tokio::time::timeout(
-            SHIM_COMPLETION_TIMEOUT,
-            execute_adapter_with_role(
-                &claude,
-                HarnessKind::Claude,
-                Some(HarnessRole::Git),
-                &cwd,
-                HarnessOptions::default(),
-                StepMode::ReadOnly,
-                PermissionPosture::ReadOnly,
-                Duration::from_secs(1),
-            ),
-        )
-        .await
-        .expect("timeout handling should return before outer timeout")
-        .unwrap_err();
-
-        assert!(format!("{error:#}").contains("harness process timed out after 1s"));
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert!(!marker.exists(), "held stdout descendant survived timeout");
-    }
-
-    #[cfg(windows)]
-    #[tokio::test(flavor = "current_thread")]
-    async fn native_cancellation_kills_descendant_holding_stdout() {
-        let shim = HarnessCliShim::new(ShimMode::NativeHeldStdoutTimeout);
-        let cwd = workdir(&shim);
-        let marker = cwd.join("held-stdout-cancel-marker.txt");
-        shim.set_held_stdout_marker(marker.as_std_path());
-        let claude = ClaudeAdapter;
-        let cancellation_token = CancellationToken::new();
-        let request = HarnessRequest {
-            harness: HarnessKind::Claude,
-            harness_role: Some(HarnessRole::Git),
-            step_id: "claude".into(),
-            skill: None,
-            skill_source: None,
-            prompt: TEST_PROMPT.into(),
-            image_attachments: Vec::new(),
-            cwd: cwd.clone(),
-            output_schema: json!({}),
-            output_format: StepArtifactFormat::Json,
-            timeout: Duration::ZERO,
-            mode: StepMode::ReadOnly,
-            permission: PermissionPosture::ReadOnly,
-            options: HarnessOptions::default(),
-            execution: HarnessExecution {
-                control: HarnessExecutionControl::new(cancellation_token.clone(), 0),
-                ..HarnessExecution::default()
-            },
-        };
-        let response = claude.execute(request);
-        tokio::pin!(response);
-
-        tokio::select! {
-            _ = &mut response => panic!("harness returned before cancellation"),
-            _ = tokio::time::sleep(Duration::from_millis(200)) => {
-                cancellation_token.cancel();
-            }
-        }
-
-        let error = tokio::time::timeout(Duration::from_secs(5), &mut response)
-            .await
-            .expect("cancellation should return before outer timeout")
-            .unwrap_err();
-
-        assert!(format!("{error:#}").contains("aborted by user"));
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert!(
-            !marker.exists(),
-            "held stdout descendant survived cancellation"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn real_adapter_zero_timeout_allows_process_completion() {
-        let shim = HarnessCliShim::new(ShimMode::SuccessJson);
-        let cwd = workdir(&shim);
-        let claude = ClaudeAdapter;
-
-        // Allow for process startup under load while still bounding a hung test.
-        let response = tokio::time::timeout(
-            Duration::from_secs(30),
-            execute_adapter(
-                &claude,
-                HarnessKind::Claude,
-                &cwd,
-                HarnessOptions::default(),
-                StepMode::ReadOnly,
-                PermissionPosture::ReadOnly,
-                Duration::ZERO,
-            ),
-        )
-        .await
-        .expect("zero timeout should not hang")
-        .unwrap();
-
-        assert_eq!(
-            response.output,
-            Some(HarnessOutput::Json(
-                json!({"harness": "claude", "ok": true})
-            ))
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn claude_idle_recovery_restarts_with_continuation_prompt() {
-        let shim = HarnessCliShim::new(ShimMode::NativeIdleThenSuccess);
-        let cwd = workdir(&shim);
-        let claude = ClaudeAdapter;
-        let mut execution = short_idle_execution();
-        execution.idle_recovery.policy.idle_timeout = Duration::from_secs(1);
-        let idle_notes = execution.idle_recovery_notes_handle();
-        let prompt = format!("  {{literal}}\r\n\n{}  \n", "é".repeat(65_537));
-
-        let response = claude
-            .execute(HarnessRequest {
-                harness: HarnessKind::Claude,
-                harness_role: Some(HarnessRole::WorkflowImplement),
-                step_id: "implement".into(),
-                skill: None,
-                skill_source: None,
-                prompt: prompt.clone(),
-                image_attachments: Vec::new(),
-                cwd: cwd.clone(),
-                output_schema: json!({}),
-                output_format: StepArtifactFormat::Json,
-                timeout: Duration::ZERO,
-                mode: StepMode::Mutating,
-                permission: PermissionPosture::WorkspaceWrite,
-                options: HarnessOptions::default(),
-                execution,
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(
-            response
-                .output
-                .as_ref()
-                .and_then(HarnessOutput::json)
-                .unwrap()["partial"],
-            "partial before idle\n"
-        );
-        assert_eq!(
-            fs::read_to_string(cwd.join("partial.txt")).unwrap(),
-            "partial before idle\n"
-        );
-        assert!(response.stderr.contains("idle recovery 1/1"));
-        assert_eq!(idle_notes.snapshot().len(), 1);
-        let records = shim.records();
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[0].stdin.as_deref(), Some(prompt.as_str()));
-        let recovered_prompt = records[1].stdin.as_deref().unwrap();
-        assert!(recovered_prompt.contains("Continue from the interrupted or stalled work"));
-        assert!(recovered_prompt.contains(&prompt));
-        assert!(
-            records[1]
-                .args
-                .windows(2)
-                .any(|pair| pair == ["--json-schema", "{}"])
-        );
-    }
-
-    #[cfg(not(windows))]
-    #[tokio::test(flavor = "current_thread")]
-    async fn headless_pty_idle_recovery_writes_continue_before_completion() {
-        let shim = HarnessCliShim::new(ShimMode::HeadlessIdleThenContinue);
-        let cwd = workdir(&shim);
-        let claude = ClaudeAdapter;
-        let mut execution = short_idle_execution();
-        let idle_notes = execution.idle_recovery_notes_handle();
-        let stderr_path = cwd.join("headless.stderr");
-        execution.output.stderr_log_path = Some(stderr_path.clone());
-
-        let response = claude
-            .execute(HarnessRequest {
-                harness: HarnessKind::Claude,
-                harness_role: Some(HarnessRole::WorkflowReview),
-                step_id: "review".into(),
-                skill: None,
-                skill_source: None,
-                prompt: TEST_PROMPT.into(),
-                image_attachments: Vec::new(),
-                cwd: cwd.clone(),
-                output_schema: json!({}),
-                output_format: StepArtifactFormat::Json,
-                timeout: Duration::ZERO,
-                mode: StepMode::ReadOnly,
-                permission: PermissionPosture::ReadOnly,
-                options: HarnessOptions::default(),
-                execution,
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(
-            response
-                .output
-                .as_ref()
-                .and_then(HarnessOutput::json)
-                .unwrap()["continued"],
-            true
-        );
-        assert_eq!(idle_notes.snapshot().len(), 1);
-        assert!(
-            fs::read_to_string(stderr_path)
-                .unwrap()
-                .contains("idle recovery 1/1")
-        );
-    }
-
-    #[cfg(not(windows))]
-    #[tokio::test(flavor = "current_thread")]
-    async fn headless_pty_zero_timeout_allows_completion() {
-        let shim = HarnessCliShim::new(ShimMode::HeadlessJson);
-        let cwd = workdir(&shim);
-        let claude = ClaudeAdapter;
-
-        let response = tokio::time::timeout(
-            Duration::from_secs(2),
-            execute_adapter_with_role(
-                &claude,
-                HarnessKind::Claude,
-                Some(HarnessRole::WorkflowReview),
-                &cwd,
-                HarnessOptions::default(),
-                StepMode::ReadOnly,
-                PermissionPosture::ReadOnly,
-                Duration::ZERO,
-            ),
-        )
-        .await
-        .expect("zero timeout should not hang")
-        .unwrap();
-
-        assert_eq!(
-            response.output,
-            Some(HarnessOutput::Json(
-                json!({"harness": "claude", "ok": true})
-            ))
-        );
-    }
-
-    #[cfg(not(windows))]
-    #[tokio::test(flavor = "current_thread")]
-    async fn headless_pty_nonzero_after_json_rejects_artifact() {
-        let shim = HarnessCliShim::new(ShimMode::HeadlessNonzeroAfterJson);
-        let cwd = workdir(&shim);
-        let claude = ClaudeAdapter;
-
-        let error = execute_adapter_with_role(
-            &claude,
-            HarnessKind::Claude,
-            Some(HarnessRole::WorkflowReview),
-            &cwd,
-            HarnessOptions::default(),
-            StepMode::ReadOnly,
-            PermissionPosture::ReadOnly,
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
-
-        let message = format!("{error:#}");
-        assert!(message.contains("harness headless pty exited with status code 23"));
-        assert!(!message.contains("output did not contain valid JSON"));
-    }
-
     #[tokio::test]
     async fn fake_harnesses_simulate_supported_harnesses() {
         let (_temp, cwd) = temp_utf8_dir();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             ("codex".into(), vec![FakeAction::json(json!({"ok": true}))]),
-            ("claude".into(), vec![FakeAction::json(json!({"ok": true}))]),
             (
                 "antigravity".into(),
                 vec![FakeAction::json_with_effects(
@@ -3742,12 +2834,10 @@ mod tests {
 
         let mut map = HarnessAdapterMap::new();
         map.insert(HarnessKind::FakeCodex, fake.clone());
-        map.insert(HarnessKind::FakeClaude, fake.clone());
         map.insert(HarnessKind::FakeAntigravity, fake.clone());
 
         for (kind, step) in [
             (HarnessKind::FakeCodex, "codex"),
-            (HarnessKind::FakeClaude, "claude"),
             (HarnessKind::FakeAntigravity, "antigravity"),
         ] {
             map.execute(HarnessRequest {
@@ -3771,7 +2861,7 @@ mod tests {
             .unwrap();
         }
 
-        assert_eq!(fake.calls(), ["codex", "claude", "antigravity"]);
+        assert_eq!(fake.calls(), ["codex", "antigravity"]);
         assert_eq!(fs::read_to_string(cwd.join("changed.txt")).unwrap(), "done");
     }
 
@@ -3867,15 +2957,9 @@ mod tests {
         assert!(
             requests[0]
                 .prompt
-                .trim_end()
-                .ends_with(HEADLESS_RESPONSE_MARKER)
+                .contains("Respond with JSON matching this schema:")
         );
-        assert!(
-            requests[1]
-                .prompt
-                .trim_end()
-                .ends_with(HEADLESS_MARKDOWN_END_MARKER)
-        );
+        assert_eq!(requests[1].prompt, "test");
     }
 
     #[tokio::test]
@@ -3977,7 +3061,6 @@ mod tests {
                         Some(stderr_path.clone()),
                         Some(transcript_path.clone()),
                     ),
-                    HarnessExecutionTerminal::default(),
                     HarnessExecutionWorkspace::default(),
                 ),
             })

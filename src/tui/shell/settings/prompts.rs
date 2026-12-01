@@ -51,8 +51,6 @@ const TASK_LIFECYCLE_PROMPT_ORDER: &[&str] = &[
 const CONTEXT_PROMPT_ORDER: &[&str] = &["context.remote_tracker", "context.required_artifacts"];
 
 const TRANSPORT_PROMPT_ORDER: &[&str] = &[
-    "transport.headless_json",
-    "transport.headless_markdown",
     "transport.skill",
     "transport.image_attachments",
     "transport.idle_recovery",
@@ -2429,12 +2427,12 @@ mod tests {
         assert_eq!(app.settings.page, SettingsPage::Prompts);
         assert!(!app.filtered_prompt_entries().is_empty());
 
-        app.settings.prompts.filter = "headless json".to_owned();
+        app.settings.prompts.filter = "idle recovery".to_owned();
         app.load_selected_prompt_draft(0).unwrap();
         assert_eq!(app.filtered_prompt_entries().len(), 1);
         assert_eq!(
             app.selected_prompt_id().as_deref(),
-            Some("transport.headless_json")
+            Some("transport.idle_recovery")
         );
 
         app.settings.prompts.region = PromptSettingsRegion::Editor;
@@ -2475,7 +2473,7 @@ mod tests {
         let presentation = PromptPresentation::new(vec![
             orphan_presentation_entry("retired.prompt"),
             presentation_entry("custom.zeta", "Zeta", "Zeta custom"),
-            presentation_entry("transport.headless_json", "JSON", "Transport"),
+            presentation_entry("transport.skill", "Skill", "Transport"),
             presentation_entry("custom.alpha", "Alpha", "alpha custom"),
             presentation_entry("workflow.ask.ask", "Ask", "Workflows"),
             presentation_entry("shared.plan", "Plan", "Shared"),
@@ -2645,7 +2643,7 @@ mod tests {
 
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.open_prompt_settings();
-        assert_eq!(app.filtered_prompt_entries().len(), 31);
+        assert_eq!(app.filtered_prompt_entries().len(), 29);
         app.settings.prompts.filter = "shared.plan".to_owned();
         app.load_selected_prompt_draft(0).unwrap();
         assert!(app.settings.prompts.source_mixed);
@@ -3365,7 +3363,7 @@ mod tests {
         app.settings.prompts.region = PromptSettingsRegion::Editor;
         app.insert_prompt_text(" local draft");
         let draft = app.settings.prompts.draft.clone();
-        let other_id = "transport.headless_json";
+        let other_id = "transport.skill";
         assert_ne!(selected_id, other_id);
         let definition = app
             .settings

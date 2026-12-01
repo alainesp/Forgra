@@ -161,6 +161,7 @@ impl InteractiveSessionTurnRecord {
         }
     }
 
+    #[cfg(test)]
     fn running(
         index: u32,
         requested_model: Option<String>,
@@ -261,6 +262,7 @@ impl InteractiveSessionRecord {
         index
     }
 
+    #[cfg(test)]
     pub(super) fn push_running_turn(
         &mut self,
         requested_model: Option<String>,
@@ -795,6 +797,7 @@ impl TuiApp {
         });
     }
 
+    #[cfg(test)]
     pub(super) fn mark_interactive_session_completed(&mut self, session_id: Uuid) {
         self.update_interactive_session(session_id, |record| {
             if record.status != InteractiveSessionStatus::Killed {
@@ -953,16 +956,6 @@ impl TuiApp {
         };
         if matches!(self.tabs[index].kind, MainTabKind::CodexSession(_)) {
             self.stop_codex_session_turn(live_tab_id);
-            return;
-        }
-        if let MainTabKind::Interactive(tab) = &mut self.tabs[index].kind {
-            if tab.is_running()
-                && let Err(error) = kill_running_interactive(tab)
-            {
-                self.error_message = Some(format!("interactive kill failed: {error}"));
-            }
-            self.mark_interactive_session_killed(session_id);
-            self.status_message = Some("interactive session killed".to_owned());
         } else {
             self.error_message = Some("session tab is no longer interactive".to_owned());
         }
@@ -1042,7 +1035,6 @@ impl TuiApp {
 
     fn session_tab_matches(&self, tab_id: u64, session_id: Uuid) -> bool {
         self.tab_by_id(tab_id).is_some_and(|tab| match &tab.kind {
-            MainTabKind::Interactive(session) => session.session_id == session_id,
             MainTabKind::CodexSession(session) => session.session_id == session_id,
             _ => false,
         })
@@ -1185,7 +1177,7 @@ mod tests {
         let transcript = transcripts.join("saved.log");
         fs::write(&transcript, "chat history").unwrap();
         let chat = InteractiveSessionRecord::new(
-            InteractiveHarness::Claude,
+            InteractiveHarness::Antigravity,
             "supported".into(),
             root.clone(),
             None,
@@ -1202,6 +1194,15 @@ mod tests {
         legacy_chat["transcript_path"] = serde_json::json!(transcript);
         crate::artifacts::write_json(&chat_path, &legacy_chat).unwrap();
         let chat_bytes = fs::read(&chat_path).unwrap();
+
+        let claude_chat_id = Uuid::new_v4();
+        let claude_chat_path = interactive_session_metadata_path(&root, claude_chat_id);
+        let mut legacy_claude_chat = serde_json::to_value(&chat).unwrap();
+        legacy_claude_chat["harness"] = serde_json::json!("claude");
+        legacy_claude_chat["id"] = serde_json::json!(claude_chat_id);
+        legacy_claude_chat["transcript_path"] = serde_json::json!(transcript);
+        crate::artifacts::write_json(&claude_chat_path, &legacy_claude_chat).unwrap();
+        let claude_chat_bytes = fs::read(&claude_chat_path).unwrap();
 
         assert_eq!(recover_running_tasks_on_startup(&root).unwrap(), 1);
         assert!(!corrupt_path.exists());
@@ -1262,6 +1263,13 @@ mod tests {
                 .unwrap()
                 .contains("unsupported harness 'opencode'")
         );
+        app.open_interactive_session_card(claude_chat_id);
+        assert!(
+            app.error_message
+                .take()
+                .unwrap()
+                .contains("unsupported harness 'claude'")
+        );
         cleanup_interactive_session(&root, chat.id).unwrap();
         assert_eq!(fs::read_to_string(transcript).unwrap(), "chat history");
         assert_eq!(fs::read(image_path).unwrap(), b"image");
@@ -1270,13 +1278,14 @@ mod tests {
             "local changes"
         );
         assert_eq!(fs::read(chat_path).unwrap(), chat_bytes);
+        assert_eq!(fs::read(claude_chat_path).unwrap(), claude_chat_bytes);
         assert_eq!(fs::read(task_path).unwrap(), task_bytes);
     }
 
     #[test]
     fn session_store_create_load_update_archive_and_cleanup() {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
-        let transcript = interactive_transcript_dir(&root).join("claude.log");
+        let transcript = interactive_transcript_dir(&root).join("antigravity.log");
         let attachment_dir = interactive_transcript_dir(&root)
             .join("attachments")
             .join("images");
@@ -1294,7 +1303,7 @@ mod tests {
             size_bytes: 3,
         };
         let mut record = InteractiveSessionRecord::new(
-            InteractiveHarness::Claude,
+            InteractiveHarness::Antigravity,
             "Investigate parser".to_owned(),
             root.clone(),
             Some(transcript.clone()),
@@ -1585,7 +1594,7 @@ mod tests {
         .unwrap();
 
         let mut legacy = InteractiveSessionRecord::new(
-            InteractiveHarness::Claude,
+            InteractiveHarness::Antigravity,
             "Legacy".to_owned(),
             root.clone(),
             None,
@@ -1593,7 +1602,7 @@ mod tests {
             Vec::new(),
             13,
         );
-        legacy.push_running_turn(Some("sonnet".to_owned()), None);
+        legacy.push_running_turn(Some("gemini-3.1-pro-high".to_owned()), None);
         save_interactive_session(&root, &legacy).unwrap();
 
         let terminal_statuses = [
@@ -1862,15 +1871,15 @@ mod tests {
     fn non_codex_session_single_turn_closes_with_session() {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let mut record = InteractiveSessionRecord::new(
-            InteractiveHarness::Claude,
-            "Claude session".to_owned(),
+            InteractiveHarness::Antigravity,
+            "Antigravity session".to_owned(),
             root.clone(),
             None,
             Vec::new(),
             Vec::new(),
             7,
         );
-        record.push_running_turn(Some("sonnet".to_owned()), None);
+        record.push_running_turn(Some("gemini-3.1-pro-high".to_owned()), None);
 
         record.mark_terminal(InteractiveSessionStatus::Completed);
 
@@ -1880,7 +1889,10 @@ mod tests {
             record.turns[0].status,
             InteractiveSessionTurnStatus::Completed
         );
-        assert_eq!(record.turns[0].requested_model.as_deref(), Some("sonnet"));
+        assert_eq!(
+            record.turns[0].requested_model.as_deref(),
+            Some("gemini-3.1-pro-high")
+        );
         assert!(record.turns[0].started_at.is_some());
         assert!(record.turns[0].completed_at.is_some());
     }
@@ -1953,7 +1965,7 @@ mod tests {
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.onboarding = None;
         let record = InteractiveSessionRecord::new(
-            InteractiveHarness::Claude,
+            InteractiveHarness::Antigravity,
             "Killed session".to_owned(),
             root,
             None,

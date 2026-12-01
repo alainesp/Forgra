@@ -200,8 +200,7 @@ fn check_harness(harness: HarnessKind, options: DoctorOptions) -> HarnessCapabil
     HarnessCapability {
         name: name.to_owned(),
         available: status.version.is_some()
-            && (harness != HarnessKind::Antigravity
-                || command_status("agy", &["acp", "--help"]).version.is_some()),
+            && command_status("agy", &["acp", "--help"]).version.is_some(),
         path: status.path,
         version: status.version,
         auth: "managed by the harness CLI; Forgra only checks command availability".into(),
@@ -248,11 +247,10 @@ fn harness_adapter_detail(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Codex => Some(
             "codex app-server --stdio; sandbox read-only/workspace-write/danger-full-access; reasoning effort medium/high/xhigh",
         ),
-        HarnessKind::Claude => Some("claude -p --output-format json"),
         HarnessKind::Antigravity => Some(
             "agy acp (ACP v1), --sandbox for read-only roles unless Full Access is selected, sign in with agy acp --login",
         ),
-        HarnessKind::FakeCodex | HarnessKind::FakeClaude | HarnessKind::FakeAntigravity => None,
+        HarnessKind::FakeCodex | HarnessKind::FakeAntigravity => None,
     }
 }
 
@@ -423,11 +421,6 @@ mod tests {
                     "codex app-server --stdio; sandbox read-only/workspace-write/danger-full-access; reasoning effort medium/high/xhigh",
                 ),
                 (
-                    HarnessKind::Claude,
-                    "claude",
-                    "claude -p --output-format json",
-                ),
-                (
                     HarnessKind::Antigravity,
                     "antigravity",
                     "agy acp (ACP v1), --sandbox for read-only roles unless Full Access is selected, sign in with agy acp --login",
@@ -516,11 +509,7 @@ mod tests {
 
     #[test]
     fn harness_adapter_detail_rejects_fake_harnesses() {
-        for harness in [
-            HarnessKind::FakeCodex,
-            HarnessKind::FakeClaude,
-            HarnessKind::FakeAntigravity,
-        ] {
+        for harness in [HarnessKind::FakeCodex, HarnessKind::FakeAntigravity] {
             assert_eq!(harness_adapter_detail(harness), None);
         }
     }

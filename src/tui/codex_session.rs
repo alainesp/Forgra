@@ -260,6 +260,7 @@ pub(super) struct CodexSessionPendingQuestion {
 }
 
 impl TuiApp {
+    #[cfg(test)]
     pub(super) fn open_codex_session_tab(
         &mut self,
         options: InteractiveLaunchOptions,

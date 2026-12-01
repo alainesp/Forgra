@@ -16,8 +16,6 @@ The direct catalog covers all 19 active or deprecated entries in the lifecycle t
 
 Haiku 5.5 moves from $0.10/$0.50 input/output to $0.50/$2.50 above 100,000 input tokens. The table distinguishes 5-minute writes, 1-hour writes, reads, Batch, and the models with published Fast pricing. Mythos Preview uses its published $25/$125 input/output. Tiers with no verified public rate and usage through a separately billed cloud provider stay unpriced. [Claude pricing](https://platform.claude.com/docs/en/about-claude/pricing) · [Mythos Preview](https://www.anthropic.com/glasswing)
 
-Claude Code removes the `[1m]` selector before sending a model ID to the API. Forgra matches the result and transcript using that same ID and prices the observed request size. [Claude Code model configuration](https://code.claude.com/docs/en/model-config#select-1m-context-for-opus-4-6-or-sonnet-4-6)
-
 ## Google Gemini Developer API
 
 This new direct catalog covers 25 text-capable model IDs and redirects, including Gemini 4 Carbon, Argon, Hydrogen and Neon, Gemini 3.x and 2.5 families, text tokens in Live sessions, Gemini Decision, Robotics ER, and the two hosted Gemma 4 models. It includes published Standard, Batch, Flex, Priority, Contributor, and free rates. Gemini 3.1 Pro Preview and 2.5 Pro have separate bands above 200,000 input tokens. A rolling alias without a verified target, an unpublished cache rate, and storage billed per token-hour have no inferred per-token price. [Model inventory](https://aistudio.google.com/docs/models) · [Google pricing](https://aistudio.google.com/docs/pricing) · [Bundled Google table](../src/tui/task_cost/google.rs)

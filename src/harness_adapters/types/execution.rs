@@ -197,24 +197,6 @@ impl HarnessExecutionOutput {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct HarnessExecutionTerminal {
-    pub terminal_size: HarnessTerminalSize,
-    pub terminal_resize_receiver: Option<watch::Receiver<HarnessTerminalSize>>,
-}
-
-impl HarnessExecutionTerminal {
-    pub fn new(
-        terminal_size: HarnessTerminalSize,
-        terminal_resize_receiver: Option<watch::Receiver<HarnessTerminalSize>>,
-    ) -> Self {
-        Self {
-            terminal_size,
-            terminal_resize_receiver,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
 pub struct HarnessExecutionWorkspace {
     pub acp_recovery: Option<crate::harness_adapters::AcpRecovery>,
     pub codex_process_owner: Option<Arc<CodexProcessOwner>>,
@@ -307,7 +289,6 @@ impl Default for HarnessExecutionIdleRecovery {
 pub struct HarnessExecution {
     pub control: HarnessExecutionControl,
     pub output: HarnessExecutionOutput,
-    pub terminal: HarnessExecutionTerminal,
     pub workspace: HarnessExecutionWorkspace,
     pub idle_recovery: HarnessExecutionIdleRecovery,
 }
@@ -316,13 +297,11 @@ impl HarnessExecution {
     pub fn new(
         control: HarnessExecutionControl,
         output: HarnessExecutionOutput,
-        terminal: HarnessExecutionTerminal,
         workspace: HarnessExecutionWorkspace,
     ) -> Self {
         Self {
             control,
             output,
-            terminal,
             workspace,
             idle_recovery: HarnessExecutionIdleRecovery::default(),
         }
@@ -367,11 +346,6 @@ mod tests {
         assert!(execution.output.stdout_log_path.is_none());
         assert!(execution.output.stderr_log_path.is_none());
         assert!(execution.output.transcript_log_path.is_none());
-        assert_eq!(
-            execution.terminal.terminal_size,
-            HarnessTerminalSize::default()
-        );
-        assert!(execution.terminal.terminal_resize_receiver.is_none());
         assert!(execution.workspace.codex_process_owner.is_none());
         assert!(execution.workspace.workspace_writable_root.is_none());
         assert_eq!(
@@ -382,12 +356,8 @@ mod tests {
     }
 
     #[test]
-    fn harness_execution_constructors_wire_output_and_terminal() {
+    fn harness_execution_constructors_wire_control_and_output() {
         let (event_sender, _event_receiver) = mpsc::unbounded_channel();
-        let (resize_sender, resize_receiver) = watch::channel(HarnessTerminalSize {
-            rows: 40,
-            cols: 120,
-        });
         let stdout = Utf8PathBuf::from("stdout.log");
         let stderr = Utf8PathBuf::from("stderr.log");
         let transcript = Utf8PathBuf::from("transcript.md");
@@ -400,7 +370,6 @@ mod tests {
                 Some(stderr.clone()),
                 Some(transcript.clone()),
             ),
-            HarnessExecutionTerminal::new(*resize_sender.borrow(), Some(resize_receiver)),
             HarnessExecutionWorkspace::default(),
         );
 
@@ -412,14 +381,6 @@ mod tests {
             execution.output.transcript_log_path.as_ref(),
             Some(&transcript)
         );
-        assert_eq!(
-            execution.terminal.terminal_size,
-            HarnessTerminalSize {
-                rows: 40,
-                cols: 120
-            }
-        );
-        assert!(execution.terminal.terminal_resize_receiver.is_some());
     }
 
     #[test]

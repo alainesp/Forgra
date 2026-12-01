@@ -79,7 +79,6 @@ pub(super) struct ActiveTaskTerminalState {
     raw_bytes: Vec<u8>,
     pending_bytes: Vec<u8>,
     parser_dirty: bool,
-    resize_sender: Option<watch::Sender<HarnessTerminalSize>>,
 }
 
 impl ActiveTaskTerminalState {
@@ -90,10 +89,10 @@ impl ActiveTaskTerminalState {
             raw_bytes: Vec::new(),
             pending_bytes: Vec::new(),
             parser_dirty: false,
-            resize_sender: None,
         }
     }
 
+    #[cfg(test)]
     pub(super) fn size(&self) -> HarnessTerminalSize {
         self.size
     }
@@ -137,21 +136,7 @@ impl ActiveTaskTerminalState {
             return;
         }
         self.size = size;
-        if let Some(sender) = &self.resize_sender {
-            let _ = sender.send(size);
-        }
         self.mark_parser_dirty();
-    }
-
-    pub(super) fn set_resize_sender(
-        &mut self,
-        resize_sender: Option<watch::Sender<HarnessTerminalSize>>,
-    ) {
-        self.resize_sender = resize_sender;
-    }
-
-    pub(super) fn clear_resize_sender(&mut self) {
-        self.resize_sender = None;
     }
 
     pub(super) fn mark_dirty_if_parser_size_mismatch(&mut self) {
@@ -396,17 +381,14 @@ mod tests {
     }
 
     #[test]
-    fn terminal_resize_updates_size_signals_sender_and_marks_parser_dirty() {
+    fn terminal_resize_updates_size_and_marks_parser_dirty() {
         let initial = terminal_size(10, 80);
         let resized = terminal_size(16, 100);
-        let (resize_sender, resize_receiver) = watch::channel(initial);
         let mut terminal = ActiveTaskTerminalState::new(initial);
-        terminal.set_resize_sender(Some(resize_sender));
 
         terminal.resize(resized);
 
         assert_eq!(terminal.size(), resized);
-        assert_eq!(*resize_receiver.borrow(), resized);
         assert!(terminal.parser_dirty());
     }
 

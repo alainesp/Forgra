@@ -1,0 +1,198 @@
+use super::deps::*;
+use super::*;
+use crate::harness_output::append_bytes_lossless;
+
+pub(super) fn harness_idle_recovery_prompt(
+    request: &HarnessRequest,
+    original_prompt: &str,
+) -> Result<String> {
+    crate::prompt_catalog::PromptCatalog::load_for_target(&request.cwd)?.render(
+        "transport.idle_recovery",
+        request.execution.workspace.prompt_snapshot.as_deref(),
+        &crate::prompt_catalog::PromptValues::new().with("prompt", original_prompt),
+    )
+}
+
+pub(super) fn harness_idle_recovery_continuation(request: &HarnessRequest) -> Result<String> {
+    crate::prompt_catalog::PromptCatalog::load_for_target(&request.cwd)?.render(
+        "transport.idle_recovery",
+        request.execution.workspace.prompt_snapshot.as_deref(),
+        &crate::prompt_catalog::PromptValues::new(),
+    )
+}
+
+pub(super) fn harness_idle_stall_error(
+    harness: HarnessKind,
+    idle_timeout: Duration,
+    recoveries: u32,
+) -> String {
+    format!(
+        "{} idle stall: no harness data was received for {}s after {} idle recovery attempt(s)",
+        harness.display_name(),
+        idle_timeout.as_secs(),
+        recoveries
+    )
+}
+
+pub(super) fn harness_idle_recovery_note(
+    harness: HarnessKind,
+    idle_timeout: Duration,
+    recovery_index: u32,
+    max_recoveries: u32,
+    action: &str,
+) -> String {
+    format!(
+        "[forgra] {} idle recovery {}/{}: no harness data received for {}s; {}.\n",
+        harness.display_name(),
+        recovery_index,
+        max_recoveries,
+        idle_timeout.as_secs(),
+        action
+    )
+}
+
+pub(super) async fn append_harness_stderr_note(request: &HarnessRequest, note: &str) -> Result<()> {
+    request.execution.record_idle_recovery_note(note.trim());
+    if let Some(path) = &request.execution.output.stderr_log_path {
+        append_bytes_lossless(path, note.as_bytes()).await?;
+    }
+    if let Some(sender) = &request.execution.output.event_sender {
+        let _ = sender.send(HarnessStreamEvent::Stderr {
+            step_id: request.step_id.clone(),
+            chunk: note.to_owned(),
+        });
+    } else if let Some(path) = &request.execution.output.transcript_log_path {
+        append_bytes_lossless(path, note.as_bytes()).await?;
+    }
+    Ok(())
+}
+
+pub(super) fn prompt_with_schema(prompt: &str, schema: &Value) -> Result<String> {
+    Ok(format!(
+        "{prompt}\n\nRespond with JSON matching this schema:\n{}",
+        serde_json::to_string_pretty(schema)?
+    ))
+}
+
+pub(super) fn prompt_with_requested_skill(request: &HarnessRequest) -> Result<String> {
+    let Some(skill_name) = request.skill.as_deref() else {
+        return Ok(request.prompt.clone());
+    };
+    let skill = apply_skill_prompt(request.harness, Some(skill_name), "");
+    crate::prompt_catalog::PromptCatalog::load_for_target(&request.cwd)?.render(
+        "transport.skill",
+        request.execution.workspace.prompt_snapshot.as_deref(),
+        &crate::prompt_catalog::PromptValues::new()
+            .with("skill", skill)
+            .with("prompt", request.prompt.clone()),
+    )
+}
+
+pub(super) fn prompt_with_attachment_manifest(
+    request: &HarnessRequest,
+    prompt: String,
+) -> Result<String> {
+    let catalog = crate::prompt_catalog::PromptCatalog::load_for_target(&request.cwd)?;
+    let image_attachments = request
+        .image_attachments
+        .iter()
+        .map(|attachment| {
+            format!(
+                "- {} ({}x{}, {}): {}",
+                attachment.name,
+                attachment.width,
+                attachment.height,
+                format_bytes(attachment.size_bytes),
+                attachment.path
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    catalog.render(
+        "transport.image_attachments",
+        request.execution.workspace.prompt_snapshot.as_deref(),
+        &crate::prompt_catalog::PromptValues::new()
+            .with("prompt", prompt)
+            .with("image_attachments", image_attachments),
+    )
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub(super) fn parse_harness_json(stdout: &str) -> Result<Option<Value>> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(Some(value));
+    }
+
+    for line in trimmed.lines().rev() {
+        if let Some(value) = parse_harness_json_line(line) {
+            return Ok(Some(value));
+        }
+    }
+
+    bail!("harness stdout did not contain valid JSON")
+}
+
+fn parse_harness_json_line(line: &str) -> Option<Value> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let value: Value = serde_json::from_str(line).ok()?;
+    if let Some(output) = codex_agent_message_output(&value) {
+        return Some(output);
+    }
+    if is_codex_json_event(&value) {
+        return None;
+    }
+    Some(value)
+}
+
+pub(super) fn codex_agent_message_output(event: &Value) -> Option<Value> {
+    if event.get("type")?.as_str()? == "agent_message" {
+        return event
+            .get("text")?
+            .as_str()
+            .and_then(|text| serde_json::from_str(text).ok());
+    }
+
+    let item = event.get("item")?;
+    (item.get("type")?.as_str()? == "agent_message")
+        .then_some(())
+        .and_then(|_| item.get("text")?.as_str())
+        .and_then(|text| serde_json::from_str(text).ok())
+}
+
+pub(super) fn is_codex_json_event(value: &Value) -> bool {
+    value
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| {
+            matches!(
+                kind,
+                "thread.started"
+                    | "turn.started"
+                    | "turn.completed"
+                    | "turn.failed"
+                    | "item.started"
+                    | "item.completed"
+                    | "error"
+                    | "agent_message"
+            )
+        })
+}

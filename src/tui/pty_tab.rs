@@ -99,48 +99,8 @@ impl PtyStatus {
     }
 }
 
-pub(super) fn pty_agent_session_state(status: &PtyStatus) -> AgentSessionState {
-    match status {
-        PtyStatus::Running => AgentSessionState::Working,
-        PtyStatus::Exited(exit) if exit.success => AgentSessionState::Done,
-        PtyStatus::Exited(_) | PtyStatus::Failed(_) => AgentSessionState::Failed,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PtyTabTarget {
-    Interactive { tab_id: u64 },
-    Process { tab_id: u64 },
-}
-
-impl PtyTabTarget {
-    fn output_target(self) -> OutputBufferTarget {
-        match self {
-            Self::Interactive { tab_id } => OutputBufferTarget::Interactive { tab_id },
-            Self::Process { tab_id } => OutputBufferTarget::Process { tab_id },
-        }
-    }
-
-    fn exited_message(self, result: std::result::Result<PtyExit, String>) -> TuiMessage {
-        match self {
-            Self::Interactive { tab_id } => TuiMessage::InteractiveExited { tab_id, result },
-            Self::Process { tab_id } => TuiMessage::ProcessExited { tab_id, result },
-        }
-    }
-
-    fn reader_finished_message(self, result: std::result::Result<(), String>) -> TuiMessage {
-        match self {
-            Self::Interactive { tab_id } => {
-                TuiMessage::InteractivePtyReaderFinished { tab_id, result }
-            }
-            Self::Process { tab_id } => TuiMessage::ProcessPtyReaderFinished { tab_id, result },
-        }
-    }
-}
-
 pub(super) struct PtySpawnConfig {
-    pub(super) usage_session: Option<(Uuid, HarnessKind)>,
-    pub(super) target: PtyTabTarget,
+    pub(super) tab_id: u64,
     pub(super) transcript_dir: Utf8PathBuf,
     pub(super) transcript_slug: String,
     pub(super) command_path: PathBuf,
@@ -196,12 +156,6 @@ pub(super) fn spawn_pty_tab(config: PtySpawnConfig) -> Result<SpawnedPtyTab> {
         command.arg(arg);
     }
 
-    let mut capture = config.usage_session.and_then(|(_, kind)| {
-        crate::session_usage::UsageCapture::new(kind, &config.project_environment)
-    });
-    if let Some(observer) = &capture {
-        command.args(&observer.args);
-    }
     let mut child = match pair.slave.spawn_command(command) {
         Ok(child) => child,
         Err(error) => {
@@ -245,15 +199,12 @@ pub(super) fn spawn_pty_tab(config: PtySpawnConfig) -> Result<SpawnedPtyTab> {
     }
 
     let output_tx = config.app_tx.clone();
-    let output_buffer = shared_output_buffer(
-        config.target.output_target(),
-        transcript_path.clone(),
-        output_tx.clone(),
-    );
+    let output_buffer =
+        shared_output_buffer(config.tab_id, transcript_path.clone(), output_tx.clone());
     let reader_output_buffer = output_buffer.clone();
     let transcript_writer = Arc::new(Mutex::new(BatchedTranscriptWriter::new(transcript_file)));
     let reader_transcript_writer = transcript_writer.clone();
-    let target = config.target;
+    let tab_id = config.tab_id;
     let read_error_prefix = config.read_error_prefix;
     thread::spawn(move || {
         let mut buffer = [0_u8; 8192];
@@ -271,10 +222,10 @@ pub(super) fn spawn_pty_tab(config: PtySpawnConfig) -> Result<SpawnedPtyTab> {
                     if let Ok(mut transcript_file) = reader_transcript_writer.lock() {
                         let _ = transcript_file.flush();
                     }
-                    let _ = output_tx.send(
-                        target
-                            .reader_finished_message(Err(format!("{read_error_prefix}: {error}"))),
-                    );
+                    let _ = output_tx.send(TuiMessage::ProcessPtyReaderFinished {
+                        tab_id,
+                        result: Err(format!("{read_error_prefix}: {error}")),
+                    });
                     return;
                 }
             }
@@ -282,49 +233,28 @@ pub(super) fn spawn_pty_tab(config: PtySpawnConfig) -> Result<SpawnedPtyTab> {
         if let Ok(mut transcript_file) = reader_transcript_writer.lock() {
             let _ = transcript_file.flush();
         }
-        let _ = output_tx.send(target.reader_finished_message(Ok(())));
+        let _ = output_tx.send(TuiMessage::ProcessPtyReaderFinished {
+            tab_id,
+            result: Ok(()),
+        });
     });
 
     let app_tx = config.app_tx;
     let wait_error_prefix = config.wait_error_prefix;
     thread::spawn(move || {
-        let mut ledger = crate::session_usage::UsageLedger::default();
-        loop {
-            let status = child.try_wait();
-            if let (Some(capture), Some((session_id, _))) = (&mut capture, config.usage_session) {
-                capture.poll(&mut ledger, !matches!(status, Ok(None)));
-                if ledger.take_changed() {
-                    let (usage, request_usage) = ledger.snapshot();
-                    let _ = app_tx.send(TuiMessage::InteractiveUsage {
-                        session_id,
-                        usage,
-                        request_usage,
-                    });
-                }
-            }
-            match status {
-                Ok(Some(status)) => {
-                    if let Ok(mut transcript_file) = transcript_writer.lock() {
-                        let _ = transcript_file.flush();
-                    }
-                    let _ = app_tx.send(target.exited_message(Ok(PtyExit {
-                        code: status.exit_code(),
-                        signal: status.signal().map(str::to_owned),
-                        success: status.success(),
-                    })));
-                    break;
-                }
-                Ok(None) => thread::sleep(Duration::from_millis(50)),
-                Err(error) => {
-                    if let Ok(mut transcript_file) = transcript_writer.lock() {
-                        let _ = transcript_file.flush();
-                    }
-                    let _ = app_tx
-                        .send(target.exited_message(Err(format!("{wait_error_prefix}: {error}"))));
-                    break;
-                }
-            }
+        let status = child.wait();
+        if let Ok(mut transcript_file) = transcript_writer.lock() {
+            let _ = transcript_file.flush();
         }
+        let result = match status {
+            Ok(status) => Ok(PtyExit {
+                code: status.exit_code(),
+                signal: status.signal().map(str::to_owned),
+                success: status.success(),
+            }),
+            Err(error) => Err(format!("{wait_error_prefix}: {error}")),
+        };
+        let _ = app_tx.send(TuiMessage::ProcessExited { tab_id, result });
     });
 
     Ok(SpawnedPtyTab {
@@ -493,7 +423,6 @@ mod tests {
             exited.transcript_status_line(&transcript),
             "exit: code 7  transcript: transcript.log"
         );
-        assert_eq!(pty_agent_session_state(&exited), AgentSessionState::Failed);
 
         let failed = PtyStatus::Failed("spawn failed".to_owned());
         assert_eq!(

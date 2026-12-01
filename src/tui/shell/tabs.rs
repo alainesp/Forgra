@@ -9,7 +9,6 @@ mod state;
 impl TuiApp {
     fn clear_transient_tab_pickers(&mut self) {
         self.command_palette = None;
-        self.interactive_picker = None;
     }
 
     fn finish_tab_activation(&mut self, pane_id: u64, tab_id: u64, index: usize) {
@@ -23,7 +22,6 @@ impl TuiApp {
 
     fn cleanup_removed_tab(&mut self, tab_id: u64, index: usize) {
         let removed_session_id = match &self.tabs[index].kind {
-            MainTabKind::Interactive(session) => Some(session.session_id),
             MainTabKind::CodexSession(session) => Some(session.session_id),
             _ => None,
         };

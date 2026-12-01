@@ -467,15 +467,11 @@ pub(in crate::tui) fn matching_picker_entry(value: &str, entries: &[PickerEntry]
 }
 
 pub(in crate::tui) fn settings_approval_label(profile: &HarnessProfile) -> String {
-    if harness_supports_approval_policy(profile.harness) {
-        profile
-            .approval_policy
-            .unwrap_or(ApprovalPolicy::AskUser)
-            .display_label()
-            .to_owned()
-    } else {
-        "n/a".to_owned()
-    }
+    profile
+        .approval_policy
+        .unwrap_or(ApprovalPolicy::AskUser)
+        .display_label()
+        .to_owned()
 }
 
 pub(in crate::tui) fn label_definition_tokens(definitions: &[ConfiguredLabel<Color>]) -> String {

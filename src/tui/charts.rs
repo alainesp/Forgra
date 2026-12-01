@@ -3139,8 +3139,8 @@ diff --git a/a.txt b/a.txt
             now - time::Duration::days(2),
             vec![step(
                 "implement",
-                HarnessKind::Claude,
-                "sonnet",
+                HarnessKind::Antigravity,
+                "claude-sonnet-5-5",
                 StepUsageMetrics {
                     tokens_read: 1_000,
                     ..StepUsageMetrics::default()
@@ -3213,8 +3213,8 @@ diff --git a/a.txt b/a.txt
                 ),
                 step(
                     "review",
-                    HarnessKind::Claude,
-                    "sonnet",
+                    HarnessKind::Antigravity,
+                    "claude-sonnet-5-5",
                     StepUsageMetrics {
                         tokens_read: 1_000_000,
                         ..StepUsageMetrics::default()
@@ -3227,8 +3227,8 @@ diff --git a/a.txt b/a.txt
             time: ChartsTimeFilter::All,
             ..ChartsFilterState::default()
         };
-        filters.harnesses.insert("claude".to_owned());
-        filters.models.insert("sonnet".to_owned());
+        filters.harnesses.insert("antigravity".to_owned());
+        filters.models.insert("claude-sonnet-5-5".to_owned());
 
         let aggregate = aggregate_charts_for_test(&[run], &filters, OffsetDateTime::UNIX_EPOCH);
 

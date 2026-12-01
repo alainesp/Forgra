@@ -936,37 +936,39 @@ mod tests {
         );
         assert!(older.runtime_options.is_none());
         let older_path = tui_launch_manifest_path(&older_dir);
-        let mut saved: serde_json::Value = crate::artifacts::read_json(&older_path).unwrap();
-        saved["options"]["step_harness_overrides"]["ask"] = json!({"harness":"opencode"});
-        let saved_bytes = serde_json::to_vec(&saved).unwrap();
-        std::fs::write(&older_path, &saved_bytes).unwrap();
-        let tasks = load_task_metadata(&root).unwrap();
-        let mut state = AutomationState::new();
-        let rules = Vec::new();
-        let rule_map = rule_map(&rules);
-        let now = OffsetDateTime::now_utc();
-        let mut report = recovery_report(now);
+        for removed in ["opencode", "claude"] {
+            let mut saved: serde_json::Value = crate::artifacts::read_json(&older_path).unwrap();
+            saved["options"]["step_harness_overrides"]["ask"] = json!({"harness": removed});
+            let saved_bytes = serde_json::to_vec(&saved).unwrap();
+            std::fs::write(&older_path, &saved_bytes).unwrap();
+            let tasks = load_task_metadata(&root).unwrap();
+            let mut state = AutomationState::new();
+            let rules = Vec::new();
+            let rule_map = rule_map(&rules);
+            let now = OffsetDateTime::now_utc();
+            let mut report = recovery_report(now);
 
-        let launches = recover_prepared_automation_launches(
-            &tasks,
-            &rule_map,
-            &mut state,
-            1,
-            now,
-            &mut report,
-        )
-        .unwrap();
+            let launches = recover_prepared_automation_launches(
+                &tasks,
+                &rule_map,
+                &mut state,
+                1,
+                now,
+                &mut report,
+            )
+            .unwrap();
 
-        assert_eq!(launches.len(), 1);
-        assert_eq!(launches[0].rule_id, "nightly");
-        assert_eq!(launches[0].task_id, metadata.id);
-        assert_eq!(std::fs::read(older_path).unwrap(), saved_bytes);
-        let crate::launch_manifest::TuiLaunchOperation::Resume { options } =
-            launches[0].manifest.clone().operation
-        else {
-            panic!("expected recovered resume manifest");
-        };
-        assert_eq!(options.automation(), TaskAutomationMode::Automatic);
+            assert_eq!(launches.len(), 1);
+            assert_eq!(launches[0].rule_id, "nightly");
+            assert_eq!(launches[0].task_id, metadata.id);
+            assert_eq!(std::fs::read(&older_path).unwrap(), saved_bytes);
+            let crate::launch_manifest::TuiLaunchOperation::Resume { options } =
+                launches[0].manifest.clone().operation
+            else {
+                panic!("expected recovered resume manifest");
+            };
+            assert_eq!(options.automation(), TaskAutomationMode::Automatic);
+        }
     }
 
     #[test]

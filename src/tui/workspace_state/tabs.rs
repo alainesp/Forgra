@@ -53,10 +53,9 @@ pub(super) fn workspace_tab_state(tab: &MainTab, app: &TuiApp) -> Option<Workspa
                 expanded_output_steps: run.output.expanded_folders.clone(),
             }
         }
-        MainTabKind::ActiveTask(_)
-        | MainTabKind::Interactive(_)
-        | MainTabKind::CodexSession(_)
-        | MainTabKind::Process(_) => return None,
+        MainTabKind::ActiveTask(_) | MainTabKind::CodexSession(_) | MainTabKind::Process(_) => {
+            return None;
+        }
     };
     Some(WorkspaceTabState { id: tab.id, kind })
 }

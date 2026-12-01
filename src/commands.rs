@@ -1,5 +1,8 @@
+#[cfg(test)]
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
@@ -7,6 +10,7 @@ pub fn resolve_command(name: &str) -> Result<PathBuf> {
     which::which(name).with_context(|| resolve_context(name))
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_command_in(name: &str, paths: &OsStr, cwd: &Path) -> Result<PathBuf> {
     which::which_in(name, Some(paths), cwd).with_context(|| resolve_context(name))
 }
@@ -41,10 +45,10 @@ mod tests {
     #[test]
     fn resolves_windows_cmd_shim_when_extensionless_shim_exists() {
         let temp = tempdir().unwrap();
-        fs::write(temp.path().join("claude"), "#!/bin/sh\necho claude\n").unwrap();
-        let shim = write_cmd_shim(temp.path(), "claude");
+        fs::write(temp.path().join("agy"), "#!/bin/sh\necho agy\n").unwrap();
+        let shim = write_cmd_shim(temp.path(), "agy");
 
-        let resolved = resolve_command_in("claude", temp.path().as_os_str(), temp.path()).unwrap();
+        let resolved = resolve_command_in("agy", temp.path().as_os_str(), temp.path()).unwrap();
 
         assert_eq!(resolved, shim);
     }

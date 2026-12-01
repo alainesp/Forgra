@@ -326,9 +326,8 @@ fn aggregate_request_usage(records: &[RequestUsageRecord]) -> StepUsageMetrics {
 fn provider_from_harness(harness: HarnessKind) -> Option<Provider> {
     match harness.real_kind() {
         HarnessKind::Codex => Some(Provider::OpenAi),
-        HarnessKind::Claude => Some(Provider::Anthropic),
         HarnessKind::Antigravity => Some(Provider::Antigravity),
-        HarnessKind::FakeCodex | HarnessKind::FakeClaude | HarnessKind::FakeAntigravity => None,
+        HarnessKind::FakeCodex | HarnessKind::FakeAntigravity => None,
     }
 }
 
@@ -336,7 +335,7 @@ fn provider_from_id(provider: &str) -> Option<Provider> {
     match provider.trim().to_ascii_lowercase().as_str() {
         "google" | "google-ai-studio" | "gemini" => Some(Provider::Google),
         "openai" | "codex" => Some(Provider::OpenAi),
-        "anthropic" | "claude" => Some(Provider::Anthropic),
+        "anthropic" => Some(Provider::Anthropic),
         "antigravity" | "agy" => Some(Provider::Antigravity),
         _ => None,
     }
@@ -809,7 +808,7 @@ fn text_model_rates(
         value => value,
     };
     if provider == Provider::Anthropic {
-        let model = normalize_model_id(crate::session_usage::claude_api_model(model));
+        let model = normalize_model_id(model);
         return anthropic::rates(&model, tier, input, period).map(|rates| (provider, rates));
     }
     if !matches!(provider, Provider::Antigravity | Provider::Google) {
@@ -1061,9 +1060,7 @@ mod tests {
         r.cache_write_1h_tokens = Some(200_000);
         r.provider = Some("anthropic".into());
         assert_cost(estimate(&r, Provider::OpenAi).amount(), 2.6);
-        r.model = Some("claude-sonnet-5-5[1m]".into());
-        assert_cost(estimate(&r, Provider::OpenAi).amount(), 2.6);
-        r.model = Some("claude-opus-4-1-20250805[1m]".into());
+        r.model = Some("claude-opus-4-1-20250805".into());
         assert_eq!(estimate(&r, Provider::OpenAi).amount(), None);
         for (model, provider, threshold, short, long) in [
             ("claude-haiku-5-5", Provider::Anthropic, 100_000, 0.1, 0.5),
@@ -1284,15 +1281,10 @@ mod tests {
             tokens_cached: 1_000_000,
             ..StepUsageMetrics::default()
         };
-        let step = step(
-            Some(HarnessKind::Claude),
-            Some("anthropic"),
-            Some("sonnet"),
-            None,
-            usage,
+        assert_cost(
+            estimate_usage_cost_usd(usage, Provider::Anthropic, "sonnet"),
+            0.10,
         );
-
-        assert_cost(estimate_step_cost_usd(&step), 0.10);
     }
 
     #[test]
@@ -1401,20 +1393,15 @@ mod tests {
     }
 
     #[test]
-    fn claude_fallback_aliases_do_not_shadow_versioned_model_ids() {
+    fn anthropic_fallback_aliases_do_not_shadow_versioned_model_ids() {
         let usage = StepUsageMetrics {
             tokens_read: 1_000_000,
             ..StepUsageMetrics::default()
         };
-        let step = step(
-            Some(HarnessKind::Claude),
-            Some("anthropic"),
-            Some("opus-4.1"),
-            None,
-            usage,
+        assert_eq!(
+            estimate_usage_cost_usd(usage, Provider::Anthropic, "opus-4.1"),
+            None
         );
-
-        assert_eq!(estimate_step_cost_usd(&step), None);
     }
 
     #[test]
@@ -1457,15 +1444,17 @@ mod tests {
             tokens_read: 1_000_000,
             ..StepUsageMetrics::default()
         };
-        let step = step(
-            Some(HarnessKind::Codex),
-            Some("opencode"),
-            Some("gpt-5.2"),
-            None,
-            usage,
-        );
-        assert_eq!(step_token_usage(&step), Some(usage));
-        assert_eq!(estimate_step_cost_usd(&step), None);
+        for (provider, model) in [("opencode", "gpt-5.2"), ("claude", "claude-sonnet-5-5")] {
+            let step = step(
+                Some(HarnessKind::Codex),
+                Some(provider),
+                Some(model),
+                None,
+                usage,
+            );
+            assert_eq!(step_token_usage(&step), Some(usage), "{provider}");
+            assert_eq!(estimate_step_cost_usd(&step), None, "{provider}");
+        }
     }
 
     #[test]

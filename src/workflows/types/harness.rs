@@ -8,27 +8,27 @@ use serde::{Deserialize, Serialize};
 pub enum HarnessKind {
     #[default]
     Codex,
-    Claude,
     #[serde(alias = "agy")]
     Antigravity,
     FakeCodex,
-    FakeClaude,
     #[serde(rename = "fake_antigravity")]
     FakeAntigravity,
 }
 
 /// IDs used by older saved graphs and settings. They must never resolve to an adapter.
 pub(crate) fn removed_harness_id(id: &str) -> bool {
-    matches!(id, "opencode" | "fake_opencode" | "fake-opencode")
+    matches!(
+        id,
+        "opencode" | "fake_opencode" | "fake-opencode" | "claude" | "fake_claude" | "fake-claude"
+    )
 }
 
 impl HarnessKind {
-    pub const REAL_HARNESSES: &'static [Self] = &[Self::Codex, Self::Claude, Self::Antigravity];
+    pub const REAL_HARNESSES: &'static [Self] = &[Self::Codex, Self::Antigravity];
 
     pub fn from_harness_id(id: &str) -> Option<Self> {
         match id {
             "codex" => Some(Self::Codex),
-            "claude" => Some(Self::Claude),
             "antigravity" | "agy" => Some(Self::Antigravity),
             _ => None,
         }
@@ -37,10 +37,8 @@ impl HarnessKind {
     pub fn harness_id(self) -> &'static str {
         match self {
             Self::Codex => "codex",
-            Self::Claude => "claude",
             Self::Antigravity => "antigravity",
             Self::FakeCodex => "fake-codex",
-            Self::FakeClaude => "fake-claude",
             Self::FakeAntigravity => "fake-antigravity",
         }
     }
@@ -48,7 +46,6 @@ impl HarnessKind {
     pub fn command_name(self) -> &'static str {
         match self {
             Self::Codex | Self::FakeCodex => "codex",
-            Self::Claude | Self::FakeClaude => "claude",
             Self::Antigravity | Self::FakeAntigravity => "agy",
         }
     }
@@ -56,10 +53,8 @@ impl HarnessKind {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Codex => "Codex",
-            Self::Claude => "Claude",
             Self::Antigravity => "Antigravity",
             Self::FakeCodex => "fake-codex",
-            Self::FakeClaude => "fake-claude",
             Self::FakeAntigravity => "fake-antigravity",
         }
     }
@@ -67,7 +62,6 @@ impl HarnessKind {
     pub fn real_kind(self) -> Self {
         match self {
             Self::Codex | Self::FakeCodex => Self::Codex,
-            Self::Claude | Self::FakeClaude => Self::Claude,
             Self::Antigravity | Self::FakeAntigravity => Self::Antigravity,
         }
     }
@@ -269,12 +263,11 @@ mod tests {
                 .iter()
                 .map(|harness| harness.harness_id())
                 .collect::<Vec<_>>(),
-            ["codex", "claude", "antigravity"]
+            ["codex", "antigravity"]
         );
 
         for (kind, harness_id, command_name, display_name) in [
             (HarnessKind::Codex, "codex", "codex", "Codex"),
-            (HarnessKind::Claude, "claude", "claude", "Claude"),
             (
                 HarnessKind::Antigravity,
                 "antigravity",
@@ -300,7 +293,15 @@ mod tests {
     fn removed_harness_ids_are_absent_from_selectors_and_schema() {
         let schema = serde_json::to_value(schemars::schema_for!(HarnessKind)).unwrap();
         let variants = schema["enum"].as_array().unwrap();
-        for id in ["opencode", "fake_opencode", "fake-opencode"] {
+        for id in [
+            "opencode",
+            "fake_opencode",
+            "fake-opencode",
+            "claude",
+            "fake_claude",
+            "fake-claude",
+        ] {
+            assert!(removed_harness_id(id), "{id}");
             assert_eq!(HarnessKind::from_harness_id(id), None);
             assert!(serde_json::from_value::<HarnessKind>(json!(id)).is_err());
             assert!(!variants.contains(&json!(id)));
@@ -317,14 +318,6 @@ mod tests {
                 "fake-codex",
                 HarnessKind::Codex,
                 "fake_codex",
-            ),
-            (
-                HarnessKind::FakeClaude,
-                "fake-claude",
-                "claude",
-                "fake-claude",
-                HarnessKind::Claude,
-                "fake_claude",
             ),
             (
                 HarnessKind::FakeAntigravity,

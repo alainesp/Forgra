@@ -30,7 +30,6 @@ pub(super) struct HarnessLimitEntry {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum HarnessLimitStatus {
     CodexUsage(ProviderRateLimitDetails),
-    Unavailable { reason: String },
     Error { message: String },
 }
 
@@ -95,13 +94,8 @@ async fn refresh_harness_limits_with_snapshot(
                 None => read_codex_limit_status(|| collect_codex_limits(&base)).await,
             },
             HarnessKind::Antigravity => continue,
-            HarnessKind::Claude => HarnessLimitStatus::Unavailable {
-                reason: "no rolling percentage API".to_owned(),
-            },
-            HarnessKind::FakeCodex | HarnessKind::FakeClaude | HarnessKind::FakeAntigravity => {
-                HarnessLimitStatus::Unavailable {
-                    reason: "fake harness".to_owned(),
-                }
+            HarnessKind::FakeCodex | HarnessKind::FakeAntigravity => {
+                unreachable!("real_kind normalizes fake harness variants")
             }
         };
         entries.push(HarnessLimitEntry { harness, status });
@@ -294,9 +288,6 @@ fn harness_limit_detail_rows_for_entry(
             if limits.is_reached() {
                 lines.push(Text("  Rate Limit Reached".to_owned()));
             }
-        }
-        HarnessLimitStatus::Unavailable { reason } => {
-            lines.push(Text(format!("  unavailable: {reason}")));
         }
         HarnessLimitStatus::Error { message } => {
             lines.push(Text(format!("  error: {message}")));
@@ -638,12 +629,6 @@ fn harness_limits_footer_segments(
             HarnessLimitStatus::CodexUsage(limits) => {
                 push_codex_footer_segments(&mut segments, entry, limits, now_epoch_secs);
             }
-            HarnessLimitStatus::Unavailable { .. } => {
-                segments.push(HarnessLimitFooterSegment {
-                    text: format!("{} n/a", harness_limit_label(entry.harness)),
-                    tone: FooterTone::Muted,
-                });
-            }
             HarnessLimitStatus::Error { .. } => {
                 segments.push(HarnessLimitFooterSegment {
                     text: format!("{} error", harness_limit_label(entry.harness)),
@@ -815,26 +800,28 @@ mod refresh_tests {
 
     #[tokio::test]
     async fn limits_refresh_skips_removed_harness_after_settings_change() {
-        let (_temp, root) = crate::test_support::temp_utf8_dir();
-        let path = crate::harness_config::config_path(&root);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let stale = r#"{"harness_profiles":{"git":{"harness":"opencode"}}}"#;
-        std::fs::write(&path, stale).unwrap();
-        let refresh = refresh_harness_limits(root.clone()).await;
-        assert!(refresh.entries.unwrap().is_empty());
-        assert!(
-            refresh
-                .warning
-                .unwrap()
-                .contains("harness_profiles.git.harness")
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), stale);
-        std::fs::write(path, "{}").unwrap();
-        assert!(
-            configured_role_harnesses(&root)
-                .0
-                .contains(&HarnessKind::Codex)
-        );
+        for removed in ["opencode", "claude"] {
+            let (_temp, root) = crate::test_support::temp_utf8_dir();
+            let path = crate::harness_config::config_path(&root);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let stale = format!(r#"{{"harness_profiles":{{"git":{{"harness":"{removed}"}}}}}}"#);
+            std::fs::write(&path, &stale).unwrap();
+            let refresh = refresh_harness_limits(root.clone()).await;
+            assert!(refresh.entries.unwrap().is_empty());
+            assert!(
+                refresh
+                    .warning
+                    .unwrap()
+                    .contains("harness_profiles.git.harness")
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), stale);
+            std::fs::write(path, "{}").unwrap();
+            assert!(
+                configured_role_harnesses(&root)
+                    .0
+                    .contains(&HarnessKind::Codex)
+            );
+        }
     }
 
     #[tokio::test]

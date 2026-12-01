@@ -7,19 +7,6 @@ pub(super) enum TuiMessage {
         result: Result<QueueDrainReport, String>,
     },
     Session(TuiSessionMessage),
-    InteractiveUsage {
-        session_id: Uuid,
-        usage: StepUsageMetrics,
-        request_usage: Vec<RequestUsageRecord>,
-    },
-    InteractiveExited {
-        tab_id: u64,
-        result: Result<PtyExit, String>,
-    },
-    InteractivePtyReaderFinished {
-        tab_id: u64,
-        result: Result<(), String>,
-    },
     ProcessExited {
         tab_id: u64,
         result: Result<PtyExit, String>,
@@ -95,7 +82,6 @@ pub(super) enum TuiSessionMessage {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TuiSessionOutputTarget {
-    Interactive { tab_id: u64 },
     Process { tab_id: u64 },
     Codex { tab_id: u64 },
 }
@@ -180,11 +166,9 @@ impl TuiMessage {
             Self::Task(message) => message.effects(),
             Self::Backlog(message) => message.effects(),
             Self::QueueFinished { .. } => TuiMessageEffects::redraw_and_check_work_queues(),
-            Self::InteractiveUsage { .. }
-            | Self::InteractiveExited { .. }
-            | Self::InteractivePtyReaderFinished { .. }
-            | Self::ProcessExited { .. }
-            | Self::ProcessPtyReaderFinished { .. } => TuiMessageEffects::redraw(),
+            Self::ProcessExited { .. } | Self::ProcessPtyReaderFinished { .. } => {
+                TuiMessageEffects::redraw()
+            }
             Self::Session(message) => message.effects(),
             Self::Projection(TuiProjectionMessage::Queue { .. }) => {
                 TuiMessageEffects::redraw_and_check_work_queues()
@@ -262,12 +246,6 @@ pub(super) fn quiet_audit_codebase_group_child(metadata: &TaskMetadata) -> bool 
     )
 }
 
-#[derive(Debug, Clone, Copy)]
-enum PtyTabTarget {
-    Interactive,
-    Process,
-}
-
 impl TuiApp {
     #[cfg(test)]
     pub(super) fn handle_tui_message(&mut self, message: TuiMessage) {
@@ -332,24 +310,6 @@ impl TuiApp {
                 self.refresh_workflows();
             }
             TuiMessage::Session(message) => self.handle_session_message(message, app_tx),
-            TuiMessage::InteractiveUsage {
-                session_id,
-                usage,
-                request_usage,
-            } => {
-                let _ = self.mark_interactive_session_turn_usage(
-                    session_id,
-                    Some(1),
-                    usage,
-                    request_usage,
-                );
-            }
-            TuiMessage::InteractiveExited { tab_id, result } => {
-                self.handle_interactive_session_exited(tab_id, result);
-            }
-            TuiMessage::InteractivePtyReaderFinished { tab_id, result } => {
-                self.handle_interactive_pty_reader_finished(tab_id, result);
-            }
             TuiMessage::ProcessExited { tab_id, result } => {
                 self.handle_process_session_exited(tab_id, result);
             }
@@ -409,7 +369,6 @@ impl TuiApp {
                         active.task_id = Some(outcome.task_id);
                         active.task_dir = Some(outcome.task_dir.clone());
                         active.last_activity_at = Some(OffsetDateTime::now_utc());
-                        active.terminal.clear_resize_sender();
                         active.live_answer_sender = None;
                     }
                     self.status_message =
@@ -548,11 +507,8 @@ impl TuiApp {
     ) {
         match message {
             TuiSessionMessage::OutputReady(target) => match target {
-                TuiSessionOutputTarget::Interactive { tab_id } => {
-                    self.drain_pty_output_buffer_for_tab(tab_id, PtyTabTarget::Interactive);
-                }
                 TuiSessionOutputTarget::Process { tab_id } => {
-                    self.drain_pty_output_buffer_for_tab(tab_id, PtyTabTarget::Process);
+                    self.drain_process_output_buffer_for_tab(tab_id);
                 }
                 TuiSessionOutputTarget::Codex { tab_id } => {
                     self.drain_codex_session_output_buffer(tab_id);
@@ -568,154 +524,8 @@ impl TuiApp {
         }
     }
 
-    fn handle_interactive_session_exited(&mut self, tab_id: u64, result: Result<PtyExit, String>) {
-        self.drain_pty_output_buffer_for_tab(tab_id, PtyTabTarget::Interactive);
-        let Some(index) = self.tab_index_by_id(tab_id) else {
-            return;
-        };
-        match result {
-            Ok(exit) if exit.success => {
-                self.handle_interactive_success_exit(index, exit);
-            }
-            Ok(exit) => {
-                self.handle_interactive_unsuccessful_exit(index, exit);
-            }
-            Err(error) => {
-                self.handle_interactive_wait_error(index, error);
-            }
-        }
-    }
-
-    fn handle_interactive_pty_reader_finished(&mut self, tab_id: u64, result: Result<(), String>) {
-        self.drain_pty_output_buffer_for_tab(tab_id, PtyTabTarget::Interactive);
-        let Some(index) = self.tab_index_by_id(tab_id) else {
-            return;
-        };
-        match result {
-            Ok(()) => self.handle_interactive_reader_finished_ok(index),
-            Err(error) => self.handle_interactive_reader_error(index, error),
-        }
-    }
-
-    fn handle_interactive_success_exit(&mut self, index: usize, exit: PtyExit) {
-        let finalize_now = match &mut self.tabs[index].kind {
-            MainTabKind::Interactive(tab) => {
-                if tab.status.is_killed() || !tab.status.is_running() {
-                    return;
-                }
-                let finalize_now = if tab.drain_state.reader_finished {
-                    true
-                } else {
-                    tab.drain_state.pending_success = Some(exit);
-                    false
-                };
-                clear_interactive_process_handles(tab);
-                finalize_now
-            }
-            _ => return,
-        };
-        if finalize_now {
-            self.finalize_interactive_success_exit(index);
-        }
-    }
-
-    fn handle_interactive_unsuccessful_exit(&mut self, index: usize, exit: PtyExit) {
-        let session_id = match &mut self.tabs[index].kind {
-            MainTabKind::Interactive(tab) => {
-                if tab.status.is_killed() || !tab.status.is_running() {
-                    return;
-                }
-                tab.drain_state.pending_success = None;
-                tab.session_id
-            }
-            _ => return,
-        };
-        let label = exit_status_label(&exit);
-        self.set_pty_tab_status(index, PtyTabTarget::Interactive, PtyStatus::Exited(exit));
-        self.mark_interactive_session_failed(session_id);
-        self.error_message = Some(format!("interactive session exited {label}"));
-    }
-
-    fn handle_interactive_wait_error(&mut self, index: usize, error: String) {
-        let session_id = match &mut self.tabs[index].kind {
-            MainTabKind::Interactive(tab) => {
-                if tab.status.is_killed() || !tab.status.is_running() {
-                    return;
-                }
-                tab.drain_state.pending_success = None;
-                tab.session_id
-            }
-            _ => return,
-        };
-        self.set_pty_tab_status(
-            index,
-            PtyTabTarget::Interactive,
-            PtyStatus::Failed(error.clone()),
-        );
-        self.mark_interactive_session_failed(session_id);
-        self.error_message = Some(error);
-    }
-
-    fn handle_interactive_reader_finished_ok(&mut self, index: usize) {
-        let pending_success = match &mut self.tabs[index].kind {
-            MainTabKind::Interactive(tab) => {
-                if tab.status.is_killed() {
-                    return;
-                }
-                tab.drain_state.reader_finished = true;
-                if tab.status.is_running() {
-                    tab.drain_state.pending_success.take()
-                } else {
-                    tab.drain_state.pending_success = None;
-                    None
-                }
-            }
-            _ => return,
-        };
-        if pending_success.is_some() {
-            self.finalize_interactive_success_exit(index);
-        }
-    }
-
-    fn handle_interactive_reader_error(&mut self, index: usize, error: String) {
-        let session_id = match &mut self.tabs[index].kind {
-            MainTabKind::Interactive(tab) => {
-                if tab.status.is_killed() {
-                    return;
-                }
-                tab.drain_state.reader_finished = true;
-                tab.drain_state.pending_success = None;
-                if tab.status.is_running() {
-                    Some(tab.session_id)
-                } else {
-                    None
-                }
-            }
-            _ => return,
-        };
-        if let Some(session_id) = session_id {
-            self.set_pty_tab_status(
-                index,
-                PtyTabTarget::Interactive,
-                PtyStatus::Failed(error.clone()),
-            );
-            self.mark_interactive_session_failed(session_id);
-            self.error_message = Some(error);
-        }
-    }
-
-    fn finalize_interactive_success_exit(&mut self, index: usize) {
-        let (session_id, harness) = match &self.tabs[index].kind {
-            MainTabKind::Interactive(tab) => (tab.session_id, tab.harness.label().to_owned()),
-            _ => return,
-        };
-        self.mark_interactive_session_completed(session_id);
-        self.remove_tab_by_index(index);
-        self.status_message = Some(format!("{harness} session exited successfully"));
-    }
-
     fn handle_process_session_exited(&mut self, tab_id: u64, result: Result<PtyExit, String>) {
-        self.drain_pty_output_buffer_for_tab(tab_id, PtyTabTarget::Process);
+        self.drain_process_output_buffer_for_tab(tab_id);
         let Some(index) = self.tab_index_by_id(tab_id) else {
             return;
         };
@@ -733,7 +543,7 @@ impl TuiApp {
     }
 
     fn handle_process_pty_reader_finished(&mut self, tab_id: u64, result: Result<(), String>) {
-        self.drain_pty_output_buffer_for_tab(tab_id, PtyTabTarget::Process);
+        self.drain_process_output_buffer_for_tab(tab_id);
         let Some(index) = self.tab_index_by_id(tab_id) else {
             return;
         };
@@ -777,7 +587,7 @@ impl TuiApp {
             _ => return,
         };
         let label = exit_status_label(&exit);
-        self.set_pty_tab_status(index, PtyTabTarget::Process, PtyStatus::Exited(exit));
+        self.set_process_tab_status(index, PtyStatus::Exited(exit));
         self.error_message = Some(format!("terminal exited {label}"));
         if refresh_git {
             self.refresh_project_state();
@@ -795,11 +605,7 @@ impl TuiApp {
             }
             _ => return,
         };
-        self.set_pty_tab_status(
-            index,
-            PtyTabTarget::Process,
-            PtyStatus::Failed(error.clone()),
-        );
+        self.set_process_tab_status(index, PtyStatus::Failed(error.clone()));
         self.error_message = Some(error);
         if refresh_git {
             self.refresh_project_state();
@@ -840,11 +646,7 @@ impl TuiApp {
             _ => return,
         };
         if should_fail {
-            self.set_pty_tab_status(
-                index,
-                PtyTabTarget::Process,
-                PtyStatus::Failed(error.clone()),
-            );
+            self.set_process_tab_status(index, PtyStatus::Failed(error.clone()));
             self.error_message = Some(error);
         }
     }
@@ -968,28 +770,18 @@ impl TuiApp {
         }
     }
 
-    fn drain_pty_output_buffer_for_tab(&mut self, tab_id: u64, target: PtyTabTarget) {
-        let drain_result =
-            self.tab_mut_by_id(tab_id)
-                .and_then(|tab| match (&mut tab.kind, target) {
-                    (MainTabKind::Interactive(term), PtyTabTarget::Interactive) => {
-                        Some(drain_pty_output_buffer(
-                            &term.output_buffer,
-                            &mut term.parser,
-                            term.writer.as_ref(),
-                            term.scrollback,
-                        ))
-                    }
-                    (MainTabKind::Process(term), PtyTabTarget::Process) => {
-                        Some(drain_pty_output_buffer(
-                            &term.output_buffer,
-                            &mut term.parser,
-                            term.writer.as_ref(),
-                            term.scrollback,
-                        ))
-                    }
-                    _ => None,
-                });
+    fn drain_process_output_buffer_for_tab(&mut self, tab_id: u64) {
+        let drain_result = self
+            .tab_mut_by_id(tab_id)
+            .and_then(|tab| match &mut tab.kind {
+                MainTabKind::Process(term) => Some(drain_pty_output_buffer(
+                    &term.output_buffer,
+                    &mut term.parser,
+                    term.writer.as_ref(),
+                    term.scrollback,
+                )),
+                _ => None,
+            });
         if let Some(Err(error)) = drain_result {
             self.error_message = Some(error);
         }
@@ -1143,24 +935,14 @@ impl TuiApp {
         }
     }
 
-    fn set_pty_tab_status(&mut self, index: usize, target: PtyTabTarget, status: PtyStatus) {
+    fn set_process_tab_status(&mut self, index: usize, status: PtyStatus) {
         let terminal = !status.is_running();
-        match (self.tabs.get_mut(index).map(|tab| &mut tab.kind), target) {
-            (Some(MainTabKind::Interactive(tab)), PtyTabTarget::Interactive) => {
-                if terminal {
-                    tab.drain_state.pending_success = None;
-                }
-                tab.status = status;
-                clear_interactive_process_handles(tab);
+        if let Some(MainTabKind::Process(tab)) = self.tabs.get_mut(index).map(|tab| &mut tab.kind) {
+            if terminal {
+                tab.drain_state.pending_success = None;
             }
-            (Some(MainTabKind::Process(tab)), PtyTabTarget::Process) => {
-                if terminal {
-                    tab.drain_state.pending_success = None;
-                }
-                tab.status = status;
-                clear_process_handles(tab);
-            }
-            _ => {}
+            tab.status = status;
+            clear_process_handles(tab);
         }
         self.sync_context_from_active_tab();
     }

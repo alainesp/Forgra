@@ -49,7 +49,6 @@ impl TuiApp {
         &self,
         tab_ids: &[u64],
     ) -> Option<String> {
-        let mut live_interactive = 0;
         let mut live_codex_sessions = 0;
         let mut live_processes = 0;
         for guard in tab_ids
@@ -57,18 +56,14 @@ impl TuiApp {
             .filter_map(|tab_id| self.tab_by_id(*tab_id).and_then(tab_close_guard))
         {
             match guard {
-                TabCloseGuard::Interactive => live_interactive += 1,
                 TabCloseGuard::CodexSession => live_codex_sessions += 1,
                 TabCloseGuard::Process => live_processes += 1,
             }
         }
-        if live_interactive == 0 && live_codex_sessions == 0 && live_processes == 0 {
+        if live_codex_sessions == 0 && live_processes == 0 {
             return None;
         }
         let mut parts = Vec::new();
-        if live_interactive > 0 {
-            parts.push(format!("{live_interactive} live interactive session(s)"));
-        }
         if live_codex_sessions > 0 {
             parts.push(format!("{live_codex_sessions} live Codex session(s)"));
         }
@@ -86,14 +81,6 @@ impl TuiApp {
             return;
         };
         let mut killed_session_ids = Vec::new();
-        if let MainTabKind::Interactive(tab) = &mut self.tabs[index].kind
-            && tab.is_running()
-        {
-            killed_session_ids.push(tab.session_id);
-            if let Err(error) = kill_running_interactive(tab) {
-                self.error_message = Some(format!("interactive kill failed: {error}"));
-            }
-        }
         if let MainTabKind::Process(tab) = &mut self.tabs[index].kind
             && tab.is_running()
             && let Err(error) = kill_running_process(tab)
@@ -117,7 +104,6 @@ impl TuiApp {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TabCloseGuard {
-    Interactive,
     CodexSession,
     Process,
 }
@@ -125,10 +111,6 @@ enum TabCloseGuard {
 impl TabCloseGuard {
     fn confirmation(self, tab_id: u64) -> (String, ConfirmAction) {
         match self {
-            Self::Interactive => (
-                "Kill this interactive session?".to_owned(),
-                ConfirmAction::KillInteractive { tab_id },
-            ),
             Self::CodexSession => (
                 "Kill this Codex session?".to_owned(),
                 ConfirmAction::KillCodexSession { tab_id },
@@ -155,7 +137,6 @@ pub(in crate::tui) fn is_detachable_running_acp_tab(tab: &MainTab) -> bool {
 
 fn tab_close_guard(tab: &MainTab) -> Option<TabCloseGuard> {
     match &tab.kind {
-        MainTabKind::Interactive(tab) if tab.is_running() => Some(TabCloseGuard::Interactive),
         MainTabKind::CodexSession(session)
             if session.status.is_running()
                 && session.harness != InteractiveHarness::Antigravity =>

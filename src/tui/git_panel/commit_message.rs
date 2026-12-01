@@ -111,7 +111,6 @@ pub(in crate::tui) async fn generate_git_commit_prefill(
         execution: HarnessExecution::new(
             HarnessExecutionControl::default(),
             HarnessExecutionOutput::default(),
-            HarnessExecutionTerminal::default(),
             HarnessExecutionWorkspace::new(None, None, project_environment),
         ),
     };

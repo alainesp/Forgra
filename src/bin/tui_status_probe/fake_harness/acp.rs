@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn run_fake_acp() -> Result<()> {
+pub(super) fn run_fake_acp(record_path: &OsStr) -> Result<()> {
     let model = json!({"id":"model","category":"model","type":"select","currentValue":"Gemini Probe","options":[{"name":"Gemini Probe","value":"Gemini Probe"},{"name":"Gemini 3.5 Flash","value":"Gemini 3.5 Flash"}]});
     let thinking = json!({"id":"thought_level","category":"thought_level","type":"select","currentValue":"High","options":[{"name":"High","value":"High"},{"name":"Low","value":"Low"}]});
     let settings = json!({"sessionId":"probe-acp","modes":{"availableModes":[{"id":"plan"},{"id":"default"}],"currentModeId":"default"},"configOptions":[model,thinking]});
@@ -53,6 +53,8 @@ pub(super) fn run_fake_acp() -> Result<()> {
                     .pointer("/params/prompt/0/text")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                let prompt_args = ["acp-prompt".to_owned()];
+                record_fake_harness_invocation(record_path, "agy", &prompt_args, prompt, "")?;
                 if prompt.contains("probe agy interactive session")
                     || prompt.contains("FORGRA_ACP_PERMISSION")
                 {

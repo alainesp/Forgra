@@ -1236,7 +1236,7 @@ mod tests {
             vec![workflow_step],
         ))];
         let sessions = vec![interactive_session(
-            InteractiveHarness::Claude,
+            InteractiveHarness::Antigravity,
             now,
             vec![interactive_turn(
                 0,
@@ -1543,7 +1543,7 @@ mod tests {
         let away_options = TaskOptions::with_step_harness_overrides([(
             "plan".to_owned(),
             StepHarnessOverride {
-                harness: Some(HarnessKind::Claude),
+                harness: Some(HarnessKind::Antigravity),
                 ..StepHarnessOverride::default()
             },
         )]);
@@ -1561,9 +1561,9 @@ mod tests {
             .is_none()
         );
 
-        let claude_graph_step = Step::harness::<crate::workflows::types::GateResult>(
+        let antigravity_graph_step = Step::harness::<crate::workflows::types::GateResult>(
             "plan",
-            HarnessKind::Claude,
+            HarnessKind::Antigravity,
             "plan",
             Vec::new(),
             StepMode::ReadOnly,
@@ -1571,18 +1571,18 @@ mod tests {
             PermissionPosture::ReadOnly,
         )
         .unwrap();
-        let claude_graph = WorkflowGraph::new(vec![claude_graph_step]).unwrap();
+        let antigravity_graph = WorkflowGraph::new(vec![antigravity_graph_step]).unwrap();
         let mut overridden_to_codex = metadata(
             "target",
             TaskStatus::Queued,
             now,
-            claude_graph
+            antigravity_graph
                 .steps()
                 .iter()
                 .map(StepTaskMetadata::pending)
                 .collect(),
         );
-        overridden_to_codex.graph = Some(claude_graph);
+        overridden_to_codex.graph = Some(antigravity_graph);
         let to_codex_options = TaskOptions::with_step_harness_overrides([(
             "plan".to_owned(),
             StepHarnessOverride {

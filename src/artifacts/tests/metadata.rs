@@ -393,18 +393,18 @@ fn step_task_metadata_skipped_freezes_only_started_steps() {
 fn stale_step_task_metadata_legacy_key_is_ignored() {
     let parsed: StepTaskMetadata = serde_json::from_value(json!({
         "id": "plan",
-        "harness": "fake_claude",
+        "harness": "fake_antigravity",
         "agent": "fake_opencode",
         "mode": "read_only",
         "status": "pending",
         "attempts": 0
     }))
     .unwrap();
-    assert_eq!(parsed.harness, Some(HarnessKind::FakeClaude));
+    assert_eq!(parsed.harness, Some(HarnessKind::FakeAntigravity));
 
     let parsed: StepTaskMetadata = serde_json::from_value(json!({
         "id": "plan",
-        "agent": "fake_opencode",
+        "agent": "fake_claude",
         "mode": "read_only",
         "status": "pending",
         "attempts": 0

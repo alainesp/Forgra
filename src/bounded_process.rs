@@ -837,10 +837,6 @@ impl PtyProcessTree {
     ) -> io::Result<()> {
         self.core.terminate(label, || killer.kill())
     }
-
-    pub(crate) fn root_exited(&mut self) -> io::Result<()> {
-        self.core.root_exited()
-    }
 }
 
 #[cfg(windows)]

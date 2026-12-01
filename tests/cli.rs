@@ -119,7 +119,7 @@ fn help_and_version_do_not_create_forgra_storage() {
 fn removed_harness_settings_block_cli_launch_until_manually_corrected() {
     let workspace = CliWorkspace::with_git();
     let shims = tempdir().unwrap();
-    for name in ["codex", "claude", "agy"] {
+    for name in ["codex", "agy"] {
         let dest = shims
             .path()
             .join(format!("{name}{}", env::consts::EXE_SUFFIX));
@@ -149,8 +149,18 @@ fn removed_harness_settings_block_cli_launch_until_manually_corrected() {
         ),
         (
             "config.json",
+            "harnesses.enabled[0]",
+            r#"{"harnesses":{"enabled":["claude"]}}"#,
+        ),
+        (
+            "config.json",
             "harness_profiles.quick.harness",
             r#"{"harness_profiles":{"quick":{"harness":"opencode"}}}"#,
+        ),
+        (
+            "config.json",
+            "harness_profiles.quick.harness",
+            r#"{"harness_profiles":{"quick":{"harness":"claude"}}}"#,
         ),
         (
             "tui.json",
@@ -159,13 +169,28 @@ fn removed_harness_settings_block_cli_launch_until_manually_corrected() {
         ),
         (
             "tui.json",
+            "composer.interactive_harness",
+            r#"{"composer":{"interactive_harness":"claude"}}"#,
+        ),
+        (
+            "tui.json",
             "composer.targets.opencode",
             r#"{"composer":{"targets":{"opencode":{}}}}"#,
         ),
         (
             "tui.json",
+            "composer.targets.claude",
+            r#"{"composer":{"targets":{"claude":{}}}}"#,
+        ),
+        (
+            "tui.json",
             "workflow_overrides.ask.ask.harness",
             r#"{"workflow_overrides":{"ask":{"ask":{"harness":"opencode"}}}}"#,
+        ),
+        (
+            "tui.json",
+            "workflow_overrides.ask.ask.harness",
+            r#"{"workflow_overrides":{"ask":{"ask":{"harness":"claude"}}}}"#,
         ),
     ] {
         let path = dir.join(file);
@@ -186,7 +211,7 @@ fn removed_harness_settings_block_cli_launch_until_manually_corrected() {
     }
     std::fs::write(
         dir.join("config.json"),
-        r#"{"roles":{"ask":"quick"},"harness_profiles":{"quick":{"harness":"claude"}}}"#,
+        r#"{"roles":{"ask":"quick"},"harness_profiles":{"quick":{"harness":"antigravity"}}}"#,
     )
     .unwrap();
     // An unreadable optional TUI document keeps its existing CLI fallback.
@@ -194,7 +219,7 @@ fn removed_harness_settings_block_cli_launch_until_manually_corrected() {
     std::fs::write(&tui_path, [0xff]).unwrap();
     launch().assert().success();
     assert_eq!(std::fs::read(tui_path).unwrap(), [0xff]);
-    assert!(std::fs::read_to_string(records).unwrap().contains("claude"));
+    assert!(std::fs::read_to_string(records).unwrap().contains("agy"));
 }
 
 #[test]
@@ -203,7 +228,7 @@ fn removed_harness_saved_runs_reject_resume_and_retry_in_place() {
     let task = workspace.create_task("ask");
     let store = ArtifactStore::open(workspace.root(), task.id).unwrap();
     let path = store.metadata_path();
-    for harness in ["opencode", "fake_opencode"] {
+    for harness in ["opencode", "fake_opencode", "claude", "fake_claude"] {
         let mut stale = serde_json::to_value(&task).unwrap();
         stale["steps"] = serde_json::json!([{"id":"ask","harness":harness,"mode":"read_only","status":"failed","attempts":1}]);
         let bytes = serde_json::to_vec_pretty(&stale).unwrap();

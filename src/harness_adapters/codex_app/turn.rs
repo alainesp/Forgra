@@ -1,10 +1,10 @@
 use std::collections::VecDeque;
 
-use super::super::deps::*;
-use super::super::headless::{
+use super::super::common::{
     append_harness_stderr_note, harness_idle_recovery_continuation, harness_idle_recovery_note,
     harness_idle_recovery_prompt, harness_idle_stall_error,
 };
+use super::super::deps::*;
 use super::super::*;
 use super::messages::{
     CodexFinalMessageTracker, append_stderr, drain_codex_app_server_raw_jsonl,

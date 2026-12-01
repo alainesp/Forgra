@@ -3266,11 +3266,6 @@ impl TuiApp {
                     },
                     |recent| format!("Task: {}", task_display_name(recent)),
                 ),
-            MainTabKind::Interactive(tab) => agent_session_tab_title(
-                self.icon_mode,
-                pty_agent_session_state(&tab.status),
-                &format!("{} terminal", tab.harness.label()),
-            ),
             MainTabKind::CodexSession(tab) => {
                 agent_session_tab_title(self.icon_mode, codex_session_agent_state(tab), &tab.title)
             }

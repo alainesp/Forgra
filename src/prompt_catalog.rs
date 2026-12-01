@@ -30,13 +30,7 @@ const RETIRED_PROMPT_IDS: &[&str] = &[
 pub(crate) fn is_retired_prompt_id(id: &str) -> bool {
     RETIRED_PROMPT_IDS.contains(&id)
 }
-const STRUCTURAL_VARIABLES: &[&str] = &[
-    "prompt",
-    "schema",
-    "response_marker",
-    "markdown_begin_marker",
-    "markdown_end_marker",
-];
+const STRUCTURAL_VARIABLES: &[&str] = &["prompt", "schema"];
 
 pub const COMMON_VARIABLES: &[&str] = &[
     "user_prompt",
@@ -92,9 +86,6 @@ pub const COMMON_VARIABLES: &[&str] = &[
     "schema",
     "skill",
     "image_attachments",
-    "response_marker",
-    "markdown_begin_marker",
-    "markdown_end_marker",
     "git_output",
     "scope",
     "source_context",
@@ -1972,22 +1963,6 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. `it
         &["prompt"],
     );
     add(
-        "transport.headless_json",
-        "Headless JSON envelope",
-        "Transport",
-        "{{prompt}}\n\nRespond with exactly one compact JSON object on its own line matching this schema, without fences or prose:\n{{schema}}\n{{response_marker}}\n",
-        PromptRiskLevel::Critical,
-        &["prompt", "schema", "response_marker"],
-    );
-    add(
-        "transport.headless_markdown",
-        "Headless Markdown envelope",
-        "Transport",
-        "{{prompt}}\n\nPut only the final Markdown artifact between these exact marker lines, with no surrounding fences:\n{{markdown_begin_marker}}\n\n{{markdown_end_marker}}\n",
-        PromptRiskLevel::Critical,
-        &["prompt", "markdown_begin_marker", "markdown_end_marker"],
-    );
-    add(
         "transport.skill",
         "Skill invocation envelope",
         "Transport",
@@ -2176,9 +2151,6 @@ fn sample_value(name: &str) -> String {
         "task_id" => "00000000-0000-0000-0000-000000000001".to_owned(),
         "item_number" => "1".to_owned(),
         "item_count" => "3".to_owned(),
-        "response_marker" => "FORGRA_JSON_RESPONSE_BEGIN".to_owned(),
-        "markdown_begin_marker" => "FORGRA_MARKDOWN_RESPONSE_BEGIN".to_owned(),
-        "markdown_end_marker" => "FORGRA_MARKDOWN_RESPONSE_END".to_owned(),
         "schema" => "{\"type\":\"object\"}".to_owned(),
         "prompt" | "step_prompt" => "Complete the requested task.".to_owned(),
         "provider" => "github".to_owned(),
@@ -2706,7 +2678,9 @@ mod tests {
         let definitions = compiled_definitions().unwrap();
         validate_definition_set(definitions.values()).unwrap();
         assert!(definitions.contains_key("workflow.plan_implement_review.implement"));
-        assert!(definitions.contains_key("transport.headless_json"));
+        assert!(definitions.contains_key("transport.skill"));
+        assert!(!definitions.contains_key("transport.headless_json"));
+        assert!(!definitions.contains_key("transport.headless_markdown"));
         assert!(
             definitions
                 .values()
@@ -2718,8 +2692,8 @@ mod tests {
     fn compiled_prompt_default_size_records_the_simplification() {
         const BASELINE_CHARACTERS: usize = 28_091;
         const BASELINE_WORDS: usize = 3_684;
-        const SIMPLIFIED_CHARACTERS: usize = 17_357;
-        const SIMPLIFIED_WORDS: usize = 2_195;
+        const SIMPLIFIED_CHARACTERS: usize = 17_044;
+        const SIMPLIFIED_WORDS: usize = 2_156;
 
         let definitions = compiled_definitions().unwrap();
         let characters = definitions
@@ -2743,8 +2717,8 @@ mod tests {
         let temp = tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let catalog = PromptCatalog::load_from_owner(&root).unwrap();
-        assert_eq!(catalog.definitions().count(), 36);
-        assert_eq!(catalog.family_entries().len(), 31);
+        assert_eq!(catalog.definitions().count(), 34);
+        assert_eq!(catalog.family_entries().len(), 29);
         let expected = [
             (
                 "shared.plan",
@@ -3055,7 +3029,7 @@ mod tests {
 
         let catalog = PromptCatalog::load_from_owner(&root).unwrap();
         let rows = catalog.family_entries();
-        assert_eq!(rows.len(), 35);
+        assert_eq!(rows.len(), 33);
         for family in SHARED_FAMILIES {
             assert!(rows.iter().any(|(id, entry)| {
                 id == &PromptFamilyRowId::Family(family.id.to_owned()) && entry.definition.is_some()
@@ -3492,38 +3466,6 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. `su
     }
 
     #[test]
-    fn transport_output_markers_render_last() {
-        let definitions = compiled_definitions().unwrap();
-        let json_definition = definitions.get("transport.headless_json").unwrap();
-        let json_prompt = render_template(
-            &json_definition.default_template,
-            &json_definition.supported_variable_names(),
-            &PromptValues::new()
-                .with("prompt", "task")
-                .with("schema", "{}")
-                .with("response_marker", "JSON_MARKER"),
-            &json_definition.value_limits(),
-        )
-        .unwrap();
-        assert!(json_prompt.trim_end().ends_with("JSON_MARKER"));
-        assert_eq!(json_prompt.matches("JSON_MARKER").count(), 1);
-
-        let markdown_definition = definitions.get("transport.headless_markdown").unwrap();
-        let markdown_prompt = render_template(
-            &markdown_definition.default_template,
-            &markdown_definition.supported_variable_names(),
-            &PromptValues::new()
-                .with("prompt", "task")
-                .with("markdown_begin_marker", "MARKDOWN_BEGIN")
-                .with("markdown_end_marker", "MARKDOWN_END"),
-            &markdown_definition.value_limits(),
-        )
-        .unwrap();
-        assert!(markdown_prompt.trim_end().ends_with("MARKDOWN_END"));
-        assert_eq!(markdown_prompt.matches("MARKDOWN_END").count(), 1);
-    }
-
-    #[test]
     fn ask_renders_three_sections_and_preserves_the_user_prompt_verbatim() {
         let temp = tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
@@ -3553,8 +3495,8 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. `su
         let catalog = PromptCatalog::load_from_owner(&root).unwrap();
         let error = catalog
             .validate_draft(
-                "transport.headless_json",
-                "Return JSON without the protocol fields.",
+                "transport.idle_recovery",
+                "Continue without the prompt field.",
             )
             .unwrap_err();
         assert!(error.to_string().contains("required structural variable"));
@@ -3565,7 +3507,7 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. `su
         let temp = tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let catalog = PromptCatalog::load_from_owner(&root).unwrap();
-        let definition = catalog.definition("transport.headless_json").unwrap();
+        let definition = catalog.definition("transport.idle_recovery").unwrap();
         write_json(
             prompts_path(&root),
             &PromptOverridesFile {
@@ -3573,7 +3515,7 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. `su
                 overrides: BTreeMap::from([(
                     definition.id.clone(),
                     PromptOverride {
-                        template: "{{prompt}} {{response_marker}}".to_owned(),
+                        template: "Continue without the prompt variable.".to_owned(),
                         base_hash: definition.default_hash.clone(),
                         acknowledged_warnings: Vec::new(),
                     },
@@ -3587,12 +3529,10 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. `su
             PromptEntryStatus::InvalidFallback
         );
         assert!(missing_structure.warnings().iter().any(|warning| {
-            warning.contains("required structural variable") && warning.contains("schema")
+            warning.contains("required structural variable") && warning.contains("prompt")
         }));
 
-        let template = definition
-            .default_template
-            .replace("compact JSON", "strict JSON");
+        let template = definition.default_template.replace("Continue", "Resume");
         write_json(
             prompts_path(&root),
             &PromptOverridesFile {
@@ -3865,13 +3805,10 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. `su
     #[test]
     fn definitions_expose_only_call_site_supported_variables() {
         let definitions = compiled_definitions().unwrap();
-        let headless = definitions.get("transport.headless_json").unwrap();
+        let skill = definitions.get("transport.skill").unwrap();
         assert_eq!(
-            headless.supported_variable_names(),
-            ["prompt", "response_marker", "schema"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect()
+            skill.supported_variable_names(),
+            ["prompt", "skill"].into_iter().map(str::to_owned).collect()
         );
         let for_each = definitions.get("tui.for_each.item").unwrap();
         assert_eq!(
@@ -3892,7 +3829,7 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. `su
             &path,
             &json!({
                 "harness_profiles": {
-                    "triage": { "harness": "claude", "model": "sonnet" },
+                    "triage": { "harness": "antigravity", "model": "Gemini 4 Neon" },
                     "plan": { "harness": "codex" }
                 },
                 "roles": {
@@ -4047,7 +3984,7 @@ Return exactly one JSON object with no Markdown fences or surrounding prose: {"s
             catalog.effective_template(id, Some(&snapshot)).as_deref(),
             Some("first")
         );
-        assert!(snapshot.templates.contains_key("transport.headless_json"));
+        assert!(snapshot.templates.contains_key("transport.skill"));
         assert!(
             snapshot
                 .templates

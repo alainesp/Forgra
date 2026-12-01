@@ -105,4 +105,46 @@ mod tests {
         assert_eq!(effective_max_active_tasks(Some(3)), 3);
         assert_eq!(effective_max_active_tasks(None), default_max_active_tasks());
     }
+
+    #[test]
+    fn check_launch_harness_settings_rejects_removed_claude_selectors() {
+        for (file_name, setting, content) in [
+            (
+                "config.json",
+                "harnesses.enabled[0]",
+                r#"{"harnesses":{"enabled":["claude"]}}"#,
+            ),
+            (
+                "config.json",
+                "harness_profiles.quick.harness",
+                r#"{"harness_profiles":{"quick":{"harness":"claude"}}}"#,
+            ),
+            (
+                "tui.json",
+                "composer.interactive_harness",
+                r#"{"composer":{"interactive_harness":"claude"}}"#,
+            ),
+            (
+                "tui.json",
+                "composer.targets.claude",
+                r#"{"composer":{"targets":{"claude":{}}}}"#,
+            ),
+            (
+                "tui.json",
+                "workflow_overrides.ask.ask.harness",
+                r#"{"workflow_overrides":{"ask":{"ask":{"harness":"claude"}}}}"#,
+            ),
+        ] {
+            let (_temp, root) = crate::test_support::temp_utf8_dir();
+            let path = crate::artifacts::forgra_root(&root).join(file_name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+
+            let error = check_launch_harness_settings(&root)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("unsupported harness 'claude'"), "{error}");
+            assert!(error.contains(setting), "{error}");
+        }
+    }
 }

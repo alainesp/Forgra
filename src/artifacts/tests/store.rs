@@ -1392,22 +1392,24 @@ fn completed_subtask_without_patch_clears_parent_aggregate_patch() {
     );
 
     assert!(!second_store.final_patch_path().exists());
-    let mut saved = serde_json::to_value(&first).unwrap();
-    saved["runtime_options"] = serde_json::to_value(TaskOptions::default()).unwrap();
-    saved["runtime_options"]["step_harness_overrides"]["plan"] =
-        serde_json::json!({"harness":"opencode"});
-    write_json(first_store.metadata_path(), &saved).unwrap();
-    let original = fs::read(first_store.metadata_path()).unwrap();
-    second_store
-        .set_task_status(&mut second, TaskStatus::Completed)
-        .unwrap();
+    for removed in ["opencode", "claude"] {
+        let mut saved = serde_json::to_value(&first).unwrap();
+        saved["runtime_options"] = serde_json::to_value(TaskOptions::default()).unwrap();
+        saved["runtime_options"]["step_harness_overrides"]["plan"] =
+            serde_json::json!({"harness": removed});
+        write_json(first_store.metadata_path(), &saved).unwrap();
+        let original = fs::read(first_store.metadata_path()).unwrap();
+        second_store
+            .set_task_status(&mut second, TaskStatus::Completed)
+            .unwrap();
 
-    assert_eq!(fs::read(first_store.metadata_path()).unwrap(), original);
-    assert!(!parent_store.final_patch_path().exists());
-    assert_eq!(
-        parent_store.read_metadata().unwrap().status,
-        TaskStatus::Completed
-    );
+        assert_eq!(fs::read(first_store.metadata_path()).unwrap(), original);
+        assert!(!parent_store.final_patch_path().exists());
+        assert_eq!(
+            parent_store.read_metadata().unwrap().status,
+            TaskStatus::Completed
+        );
+    }
 }
 
 #[test]

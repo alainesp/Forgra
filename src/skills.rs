@@ -11,15 +11,10 @@ use sha2::{Digest, Sha256};
 use crate::git::GitRepo;
 use crate::workflows::types::HarnessKind;
 
-const PROJECT_SKILL_ROOTS: &[&str] = &[
-    ".agents/skills",
-    ".claude/skills",
-    ".gemini/antigravity-cli/skills",
-];
+const PROJECT_SKILL_ROOTS: &[&str] = &[".agents/skills", ".gemini/antigravity-cli/skills"];
 const GLOBAL_SKILL_ROOTS: &[&str] = &[
     ".agents/skills",
     ".codex/skills",
-    ".claude/skills",
     ".gemini/antigravity-cli/skills",
 ];
 const SKILL_FILE: &str = "SKILL.md";
@@ -217,10 +212,7 @@ pub fn apply_skill_prompt(harness: HarnessKind, skill: Option<&str>, prompt: &st
 pub fn skill_command_token(harness: HarnessKind, skill: &str) -> String {
     match harness.real_kind() {
         HarnessKind::Codex | HarnessKind::FakeCodex => format!("${skill}"),
-        HarnessKind::Claude
-        | HarnessKind::FakeClaude
-        | HarnessKind::Antigravity
-        | HarnessKind::FakeAntigravity => format!("/{skill}"),
+        HarnessKind::Antigravity | HarnessKind::FakeAntigravity => format!("/{skill}"),
     }
 }
 
@@ -351,10 +343,6 @@ mod tests {
             "$grill-me task"
         );
         assert_eq!(
-            apply_skill_prompt(HarnessKind::Claude, Some("grill-me"), "task"),
-            "/grill-me task"
-        );
-        assert_eq!(
             apply_skill_prompt(HarnessKind::Antigravity, Some("grill-me"), "task"),
             "/grill-me task"
         );
@@ -381,6 +369,10 @@ mod tests {
             "---\ndescription: no explicit name\n---\nbody\n",
         );
         write_skill(
+            &home.join(".claude/skills/global-claude"),
+            "---\nname: global-claude\n---\nbody\n",
+        );
+        write_skill(
             &home.join(".codex/skills/grill-me"),
             "---\nname: grill-me\n---\nbody\n",
         );
@@ -396,7 +388,7 @@ mod tests {
         let registry = SkillRegistry::discover_with_home(&project, Some(home)).unwrap();
         assert_eq!(
             registry.names().collect::<Vec<_>>(),
-            ["agy-skill", "claude-plan", "grill-me"]
+            ["agy-skill", "grill-me"]
         );
         assert_eq!(registry.get("grill-me").unwrap().sources.len(), 2);
         assert!(registry.warnings().is_empty());

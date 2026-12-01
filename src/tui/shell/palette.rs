@@ -20,7 +20,6 @@ pub(in crate::tui) struct PaletteEntry {
 pub(in crate::tui) enum PaletteEntryKind {
     Core(MainView),
     HarnessLimits(LimitsView),
-    Interactive,
     File(Utf8PathBuf),
     GitChange(GitChangeEntry),
     RecentTask(Uuid),
@@ -138,7 +137,6 @@ impl TuiApp {
             PaletteEntry::new("Charts", PaletteEntryKind::Core(MainView::Charts)),
             PaletteEntry::new("Queue", PaletteEntryKind::Core(MainView::Queue)),
             PaletteEntry::new("Doctor", PaletteEntryKind::Core(MainView::Doctor)),
-            PaletteEntry::new("Interactive", PaletteEntryKind::Interactive),
             PaletteEntry::new("Settings", PaletteEntryKind::Core(MainView::Settings)),
             PaletteEntry::new(
                 "Harness Limits",
@@ -286,7 +284,6 @@ impl TuiApp {
                 self.open_limits_view(anchor, view);
             }
             PaletteEntryKind::Core(view) => self.open_core_tab(view),
-            PaletteEntryKind::Interactive => self.open_interactive_picker(),
             PaletteEntryKind::File(path) => self.open_file_tab(path),
             PaletteEntryKind::GitChange(entry) => self.open_git_diff_tab(entry),
             PaletteEntryKind::RecentTask(task_id) => self.open_task_tab(task_id),

@@ -2251,7 +2251,6 @@ async fn prompt_project_detection(
         execution: HarnessExecution::new(
             HarnessExecutionControl::new(cancellation_token, 0),
             HarnessExecutionOutput::default(),
-            HarnessExecutionTerminal::default(),
             HarnessExecutionWorkspace::default(),
         ),
     };
@@ -2599,7 +2598,6 @@ async fn repair_onboarding_check_commands(
         execution: HarnessExecution::new(
             HarnessExecutionControl::new(context.cancellation_token.clone(), 0),
             HarnessExecutionOutput::default(),
-            HarnessExecutionTerminal::default(),
             HarnessExecutionWorkspace::new(None, None, project_environment),
         ),
     };
@@ -3533,7 +3531,7 @@ mod tests {
                     adapter: "test".to_owned(),
                 },
                 HarnessCapability {
-                    name: "claude".to_owned(),
+                    name: "antigravity".to_owned(),
                     path: None,
                     available: false,
                     version: None,

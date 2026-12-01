@@ -159,7 +159,6 @@ pub struct FakeHarnessCall {
     pub timeout: Duration,
     pub permission: PermissionPosture,
     pub options: HarnessOptions,
-    pub terminal_size: HarnessTerminalSize,
     pub image_attachments: Vec<HarnessImageAttachment>,
 }
 
@@ -215,7 +214,6 @@ impl HarnessAdapter for FakeHarnessAdapter {
                 timeout: request.timeout,
                 permission: request.permission,
                 options: request.options.clone(),
-                terminal_size: request.execution.terminal.terminal_size,
                 image_attachments: request.image_attachments.clone(),
             });
         let action = {
@@ -413,9 +411,19 @@ async fn record_fake_idle_recovery_note(request: &HarnessRequest, note: String) 
     emit_fake_output(request, "", &note).await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamKind {
+    Stdout,
+    Stderr,
+}
+
 fn effective_fake_prompt(request: &HarnessRequest) -> Result<String> {
-    let prompt = prompt_for_non_codex_harness(request)?;
-    catalog_headless_prompt(request, &prompt)
+    let prompt = prompt_with_requested_skill(request)?;
+    let prompt = prompt_with_attachment_manifest(request, prompt)?;
+    match request.output_format {
+        StepArtifactFormat::Json => prompt_with_schema(&prompt, &request.output_schema),
+        StepArtifactFormat::Markdown => Ok(prompt),
+    }
 }
 
 async fn emit_fake_output(request: &HarnessRequest, stdout: &str, stderr: &str) -> Result<()> {

@@ -6,16 +6,14 @@ use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::Path;
-use std::thread;
-use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use super::{
-    FAKE_CODEX_PLAN_QUESTION_ENV, FAKE_INTERACTIVE_HOLD_ENV, GENERATED_COMMIT_BODY,
-    GENERATED_COMMIT_SUBJECT, PLAN_MARKDOWN, PROBE_IMPLEMENTATION_CONTENT,
-    PROBE_IMPLEMENTATION_FILE, REVISED_PLAN_MARKDOWN, bounded_text, now_rfc3339,
+    FAKE_CODEX_PLAN_QUESTION_ENV, GENERATED_COMMIT_BODY, GENERATED_COMMIT_SUBJECT, PLAN_MARKDOWN,
+    PROBE_IMPLEMENTATION_CONTENT, PROBE_IMPLEMENTATION_FILE, REVISED_PLAN_MARKDOWN, bounded_text,
+    now_rfc3339,
 };
 
 pub(super) const FAKE_CODEX_FLOOD_PROMPT: &str = "FORGRA_PROBE_CODEX_FLOOD";
@@ -31,7 +29,7 @@ pub(super) fn maybe_run() -> Result<bool> {
         .and_then(OsStr::to_str)
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if !matches!(stem.as_str(), "codex" | "claude" | "agy") {
+    if !matches!(stem.as_str(), "codex" | "agy") {
         return Ok(false);
     }
 
@@ -46,7 +44,7 @@ pub(super) fn maybe_run() -> Result<bool> {
             return Ok(true);
         }
         record_fake_harness_invocation(&record_path, &stem, &args, &joined, "")?;
-        run_fake_acp()?;
+        run_fake_acp(&record_path)?;
         return Ok(true);
     }
     if is_codex_app_server_command(&stem, &args) {
@@ -55,13 +53,7 @@ pub(super) fn maybe_run() -> Result<bool> {
         return Ok(true);
     }
 
-    if should_hold_fake_interactive(&stem, &args) {
-        record_fake_harness_invocation(&record_path, &stem, &args, &joined, "")?;
-        simulate_fake_interactive_hold(&stem)?;
-        return Ok(true);
-    }
-
-    let stdin = read_fake_harness_stdin(&stem, &args)?;
+    let stdin = read_fake_harness_stdin()?;
     let prompt = fake_harness_prompt_text(&args, &stdin);
     record_fake_harness_invocation(&record_path, &stem, &args, &prompt, &stdin)?;
 
@@ -95,27 +87,14 @@ impl FakeHarnessOutput {
         })
     }
 
-    fn with_noise(mut self) -> Self {
-        self.stdout = format!("fake harness noise before final JSON\n{}", self.stdout);
-        self
-    }
-
     #[cfg(test)]
     pub(super) fn value(&self) -> Option<Value> {
         parse_fake_harness_json_output(&self.stdout)
     }
 }
 
-fn read_fake_harness_stdin(harness: &str, args: &[String]) -> Result<String> {
+fn read_fake_harness_stdin() -> Result<String> {
     if std::io::stdin().is_terminal() {
-        if harness == "agy" && is_fake_interactive_hold_command(harness, args) {
-            let mut stdin = String::new();
-            std::io::stdin()
-                .lock()
-                .read_line(&mut stdin)
-                .context("reading fake interactive Antigravity prompt")?;
-            return Ok(stdin);
-        }
         return Ok(String::new());
     }
     let mut stdin = String::new();
@@ -611,11 +590,11 @@ pub(super) fn fake_harness_output(
     args: &[String],
     stdin: &str,
 ) -> Result<FakeHarnessOutput> {
-    if harness == "codex" {
-        bail!("fake Codex only supports app-server --stdio");
-    }
     if is_version_command(args) {
         return Ok(FakeHarnessOutput::text(fake_version_output(harness)));
+    }
+    if harness == "codex" {
+        bail!("fake Codex only supports app-server --stdio");
     }
     if harness == "agy" && args == ["models"] {
         return Ok(FakeHarnessOutput::text(fake_antigravity_models()));
@@ -623,14 +602,8 @@ pub(super) fn fake_harness_output(
 
     let joined = fake_harness_prompt_text(args, stdin);
     let lower = joined.to_ascii_lowercase();
-    if is_markdown_plan_command(harness, args, &lower) {
+    if is_markdown_plan_command(args, &lower) {
         return Ok(FakeHarnessOutput::text(PLAN_MARKDOWN));
-    }
-
-    if is_headless_json_command(harness, args) {
-        let schema_title = schema_title_from_args(args, Some(&joined))?;
-        let output = fake_json_output_for_schema(schema_title.as_deref())?;
-        return Ok(output.with_noise());
     }
 
     let schema_title = schema_title_from_args(args, Some(&joined))?;
@@ -647,7 +620,6 @@ fn is_version_command(args: &[String]) -> bool {
 fn fake_version_output(harness: &str) -> String {
     match harness {
         "codex" => "codex-cli 0.0.0-probe\n".to_owned(),
-        "claude" => "claude-code 0.0.0-forgra-probe\n".to_owned(),
         "agy" => "agy 0.0.0-forgra-probe\n".to_owned(),
         _ => format!("{harness} 0.0.0-forgra-probe\n"),
     }
@@ -657,78 +629,11 @@ fn fake_antigravity_models() -> String {
     "Gemini Probe (High)\nGemini Probe (Low)\n".to_owned()
 }
 
-fn should_hold_fake_interactive(harness: &str, args: &[String]) -> bool {
-    let Ok(requested) = env::var(FAKE_INTERACTIVE_HOLD_ENV) else {
-        return false;
-    };
-    (matches!(requested.as_str(), "1" | "all") || requested == harness)
-        && is_fake_interactive_hold_command(harness, args)
-}
-
-pub(super) fn is_fake_interactive_hold_command(harness: &str, args: &[String]) -> bool {
-    if is_version_command(args) || is_model_catalog_command(harness, args) {
-        return false;
-    }
-    if is_codex_app_server_command(harness, args) {
-        return false;
-    }
-    let joined = args.join("\n");
-    let lower = joined.to_ascii_lowercase();
-    if is_markdown_plan_command(harness, args, &lower) {
-        return false;
-    }
-
-    match harness {
-        "codex" => false,
-        "claude" => !args.iter().any(|arg| {
-            matches!(
-                arg.as_str(),
-                "-p" | "--output-format" | "--json-schema" | "--output-schema"
-            )
-        }),
-        "agy" => true,
-        _ => false,
-    }
-}
-
-fn is_model_catalog_command(harness: &str, args: &[String]) -> bool {
-    harness == "agy" && args == ["models"]
-}
-
-fn simulate_fake_interactive_hold(harness: &str) -> Result<()> {
-    println!("fake {harness} interactive session holding");
-    std::io::stdout().flush()?;
-    loop {
-        thread::sleep(Duration::from_secs(60));
-    }
-}
-
-fn is_markdown_plan_command(harness: &str, args: &[String], lower: &str) -> bool {
-    match harness {
-        "claude" => {
-            args.iter().any(|arg| arg == "--permission-mode")
-                && args.iter().any(|arg| arg == "plan")
-                && !args.iter().any(|arg| arg == "--output-format")
-        }
-        _ => {
-            lower.contains("create a concrete implementation plan")
-                && !args.iter().any(|arg| arg == "--json")
-                && !args.iter().any(|arg| arg == "--format")
-                && !args.iter().any(|arg| arg == "--output-format")
-        }
-    }
-}
-
-fn is_headless_json_command(harness: &str, args: &[String]) -> bool {
-    match harness {
-        "claude" => !args.iter().any(|arg| {
-            matches!(
-                arg.as_str(),
-                "exec" | "-p" | "--json" | "--output-schema" | "--json-schema"
-            )
-        }),
-        _ => false,
-    }
+fn is_markdown_plan_command(args: &[String], lower: &str) -> bool {
+    lower.contains("create a concrete implementation plan")
+        && !args.iter().any(|arg| arg == "--json")
+        && !args.iter().any(|arg| arg == "--format")
+        && !args.iter().any(|arg| arg == "--output-format")
 }
 
 pub(super) fn schema_title_from_args(

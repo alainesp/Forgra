@@ -366,12 +366,6 @@ fn parse_harness_profile(name: &str, profile: RawHarnessProfile) -> Result<Harne
             name
         );
     }
-    if profile.approval_policy.is_some() && !harness_supports_approval_policy(harness) {
-        bail!(
-            "harness profile '{}' sets approval_policy, but approval_policy is only valid for codex or antigravity profiles",
-            name
-        );
-    }
     Ok(HarnessProfile {
         harness,
         model: normalized_optional_value(profile.model.as_deref()),
@@ -557,13 +551,9 @@ fn write_role_profile_to_root(
         .transpose()?
         .flatten();
     set_optional_json_field(profile_object, "codex_sandbox", codex_sandbox);
-    let approval_policy = harness_supports_approval_policy(profile.harness)
-        .then(|| {
-            profile.approval_policy.map(|approval_policy| {
-                serde_json::Value::String(approval_policy.config_value().to_owned())
-            })
-        })
-        .flatten();
+    let approval_policy = profile.approval_policy.map(|approval_policy| {
+        serde_json::Value::String(approval_policy.config_value().to_owned())
+    });
     set_optional_json_field(profile_object, "approval_policy", approval_policy);
     Ok(())
 }
@@ -700,18 +690,9 @@ pub fn effective_profile_from_base(
         .unwrap_or(DEFAULT_REASONING_EFFORT);
     profile.model = normalized_optional_value(profile.model.as_deref())
         .or_else(|| catalog.default_model_for_harness(profile.harness, role));
-    profile.effort = match profile.harness.real_kind() {
-        HarnessKind::Codex => explicit_effort.or_else(|| {
-            Some(catalog.codex_default_effort_for_model(profile.model.as_deref(), preferred_effort))
-        }),
-        _ => explicit_effort.or_else(|| {
-            Some(catalog.default_effort_for_model(
-                profile.harness,
-                profile.model.as_deref(),
-                preferred_effort,
-            ))
-        }),
-    };
+    profile.effort = explicit_effort.or_else(|| {
+        Some(catalog.codex_default_effort_for_model(profile.model.as_deref(), preferred_effort))
+    });
     profile
 }
 
@@ -808,20 +789,10 @@ pub(crate) fn normalized_optional_value(value: Option<&str>) -> Option<String> {
     }
 }
 
-pub fn harness_supports_approval_policy(harness: HarnessKind) -> bool {
-    matches!(
-        harness.real_kind(),
-        HarnessKind::Codex | HarnessKind::Antigravity
-    )
-}
-
 fn normalize_harness_profile_fields(profile: &mut HarnessProfile) {
     if profile.harness != HarnessKind::Codex {
         profile.codex_sandbox = None;
         profile.codex_service_tier = None;
-    }
-    if !harness_supports_approval_policy(profile.harness) {
-        profile.approval_policy = None;
     }
 }
 
@@ -849,7 +820,7 @@ mod tests {
     fn parses_profiles_roles_and_queue_checks() {
         let text = serde_json::to_string(&json!({
             "harnesses": {
-                "enabled": ["codex", "agy", "claude", "codex"]
+                "enabled": ["codex", "agy", "codex"]
             },
             "harness_profiles": {
                 "quick": {
@@ -861,14 +832,11 @@ mod tests {
                 "antigravity": {
                     "harness": "agy",
                     "approval_policy": "full_access"
-                },
-                "reviewer": {
-                    "harness": "claude"
                 }
             },
             "roles": {
                 "git": "quick",
-                "review": "reviewer"
+                "review": "antigravity"
             },
             "queue": {
                 "checks": [["cargo", "test"]]
@@ -890,11 +858,7 @@ mod tests {
         let config = parse_forgra_config(&text).unwrap();
         assert_eq!(
             config.harnesses.enabled,
-            vec![
-                HarnessKind::Codex,
-                HarnessKind::Antigravity,
-                HarnessKind::Claude
-            ]
+            vec![HarnessKind::Codex, HarnessKind::Antigravity]
         );
         let commit = profile_for_role(&config, HarnessRole::Git).unwrap();
         assert_eq!(commit.harness, HarnessKind::Codex);
@@ -1151,8 +1115,8 @@ mod tests {
         let before = fs::read_to_string(&path).unwrap();
         let error = update_onboarding_forgra_config(
             &root,
-            &[HarnessKind::Claude, HarnessKind::Codex],
-            HarnessKind::Claude,
+            &[HarnessKind::Antigravity, HarnessKind::Codex],
+            HarnessKind::Antigravity,
             ApprovalPolicy::Auto,
             &[vec!["cargo".to_owned(), "test".to_owned()]],
             None,
@@ -1263,75 +1227,14 @@ mod tests {
     }
 
     #[test]
-    fn onboarding_config_update_clears_approval_policy_for_unsupported_harnesses() {
-        let primary_harness = HarnessKind::Claude;
-        let (_temp, root) = temp_utf8_dir();
-        let path = config_path(&root);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(
-            &path,
-            serde_json::to_string_pretty(&json!({
-                "harness_profiles": {
-                    "plan": {
-                        "harness": "codex",
-                        "approval_policy": "auto",
-                        "codex_sandbox": "danger_full_access"
-                    }
-                },
-                "roles": {
-                    "plan": "plan"
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        update_onboarding_forgra_config(
-            &root,
-            &[primary_harness],
-            primary_harness,
-            ApprovalPolicy::FullAccess,
-            &[vec!["cargo".to_owned(), "test".to_owned()]],
-            None,
-        )
-        .unwrap();
-
-        let value: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        for info in HARNESS_ROLE_INFOS {
-            let profile = &value["harness_profiles"][info.id];
-            assert_eq!(profile["harness"], primary_harness.harness_id());
-            assert!(
-                profile.get("approval_policy").is_none(),
-                "{} should not retain approval_policy for {}",
-                info.id,
-                primary_harness.display_name()
-            );
-            assert!(
-                profile.get("codex_sandbox").is_none(),
-                "{} should not retain codex_sandbox for {}",
-                info.id,
-                primary_harness.display_name()
-            );
-        }
-
-        let config = load_validated_forgra_config(&root).unwrap();
-        for info in HARNESS_ROLE_INFOS {
-            let profile = profile_for_role(&config, info.role).unwrap();
-            assert_eq!(profile.approval_policy, None);
-            assert_eq!(profile.codex_sandbox, None);
-        }
-    }
-
-    #[test]
     fn unknown_config_keys_are_rejected_recursively() {
         let error = parse_forgra_config(
             r#"{
                 "unknown": true,
                 "harness_profiles": {
                     "reviewer": {
-                        "harness": "claude",
-                        "model": "sonnet",
+                        "harness": "antigravity",
+                        "model": "Gemini 4 Neon",
                         "unknown": "ignored"
                     }
                 },
@@ -1406,7 +1309,7 @@ mod tests {
         assert!(github.to_string().contains("unknown field `github`"));
 
         let agent = parse_forgra_config(
-            r#"{"harness_profiles":{"reviewer":{"agent":"opencode","harness":"claude"}}}"#,
+            r#"{"harness_profiles":{"reviewer":{"agent":"opencode","harness":"antigravity"}}}"#,
         )
         .unwrap_err();
         assert!(agent.to_string().contains("unknown field `agent`"));
@@ -1432,7 +1335,7 @@ mod tests {
         let error = parse_forgra_config(
             r#"{
                 "harness_profiles": {
-                    "triage": { "harness": "claude", "model": "sonnet" }
+                    "triage": { "harness": "antigravity", "model": "Gemini 4 Neon" }
                 },
                 "roles": { "triage": "missing-profile-is-ignored" }
             }"#,
@@ -1446,7 +1349,7 @@ mod tests {
         fs::write(
             &path,
             r#"{
-                "harness_profiles": { "triage": { "harness": "claude" } },
+                "harness_profiles": { "triage": { "harness": "antigravity" } },
                 "roles": { "triage": "triage" }
             }"#,
         )
@@ -1575,7 +1478,7 @@ mod tests {
             r#"{
                 "harness_profiles": {
                     "wrong": {
-                        "harness": "claude",
+                        "harness": "antigravity",
                         "codex_service_tier": "fast"
                     }
                 }
@@ -1691,16 +1594,8 @@ mod tests {
         assert!(invalid_value.contains("unknown variant"));
         assert!(invalid_value.contains("ask_user"));
 
-        let non_codex = parse_forgra_config(
-            r#"{"harness_profiles":{"bad":{"harness":"claude","approval_policy":"full_access"}}}"#,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(non_codex.contains("approval_policy"));
-        assert!(non_codex.contains("only valid for codex or antigravity profiles"));
-
         let non_codex_sandbox = parse_forgra_config(
-            r#"{"harness_profiles":{"bad":{"harness":"claude","codex_sandbox":"danger_full_access"}}}"#,
+            r#"{"harness_profiles":{"bad":{"harness":"antigravity","codex_sandbox":"danger_full_access"}}}"#,
         )
         .unwrap_err()
         .to_string();
@@ -1724,7 +1619,7 @@ mod tests {
             r#"{
                 "harness_profiles": {
                     "configured_plan": {
-                        "harness": "claude",
+                        "harness": "antigravity",
                         "model": "plan-model",
                         "effort": "high"
                     }
@@ -1824,7 +1719,7 @@ mod tests {
             "xhigh"
         );
         assert_eq!(
-            default_effort_for_harness_role(HarnessKind::Claude, HarnessRole::WorkflowPlan),
+            default_effort_for_harness_role(HarnessKind::Antigravity, HarnessRole::WorkflowPlan),
             "medium"
         );
     }
@@ -2069,8 +1964,8 @@ mod tests {
 
         let before = fs::read_to_string(&path).unwrap();
         let error = update_role_profile(&root, HarnessRole::WorkflowPlan, |profile| {
-            profile.harness = HarnessKind::Claude;
-            profile.model = Some("sonnet".to_owned());
+            profile.harness = HarnessKind::Antigravity;
+            profile.model = Some("Gemini 4 Neon".to_owned());
         })
         .unwrap_err();
 
@@ -2160,31 +2055,11 @@ mod tests {
             "full_access"
         );
 
-        update_role_profile(&root, HarnessRole::Git, |profile| {
-            profile.harness = HarnessKind::Claude;
-        })
-        .unwrap();
-
-        let value: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(value["harness_profiles"]["commit"]["harness"], "claude");
-        assert!(
-            value["harness_profiles"]["commit"]
-                .get("approval_policy")
-                .is_none()
-        );
-
-        update_role_profile(&root, HarnessRole::Git, |profile| {
-            profile.harness = HarnessKind::Codex;
-        })
-        .unwrap();
         let config = load_validated_forgra_config(&root).unwrap();
-        assert_eq!(
-            profile_for_role(&config, HarnessRole::Git)
-                .unwrap()
-                .approval_policy,
-            None
-        );
+        let loaded = profile_for_role(&config, HarnessRole::Git).unwrap();
+        assert_eq!(loaded.harness, HarnessKind::Antigravity);
+        assert_eq!(loaded.codex_sandbox, None);
+        assert_eq!(loaded.approval_policy, Some(ApprovalPolicy::FullAccess));
     }
 
     #[test]
@@ -2238,11 +2113,18 @@ mod tests {
 
     #[test]
     fn rejects_unknown_harness_and_unknown_role_ids() {
-        let harness_error =
-            parse_forgra_config(r#"{"harness_profiles":{"bad":{"harness":"missing-harness"}}}"#)
-                .unwrap_err()
-                .to_string();
-        assert!(harness_error.contains("unknown harness"));
+        for raw in [
+            r#"{"harness_profiles":{"bad":{"harness":"missing-harness"}}}"#,
+            r#"{"harness_profiles":{"bad":{"harness":"claude"}}}"#,
+            r#"{"harnesses":{"enabled":["claude"]}}"#,
+        ] {
+            let harness_error = parse_forgra_config(raw).unwrap_err().to_string();
+            assert!(
+                harness_error.contains("unknown harness")
+                    || harness_error.contains("unknown enabled harness"),
+                "{harness_error}"
+            );
+        }
 
         let role_error = parse_harness_role("not_a_role").unwrap_err().to_string();
         assert!(role_error.contains("unknown harness role"));
@@ -2318,9 +2200,9 @@ mod tests {
     #[test]
     fn apply_step_model_settings_discards_inherited_model_and_effort_on_any_provider_switch() {
         let mut profile = HarnessProfile {
-            harness: HarnessKind::Claude,
-            model: Some("sonnet".to_owned()),
-            effort: Some("max".to_owned()),
+            harness: HarnessKind::Antigravity,
+            model: Some("Gemini 4 Neon".to_owned()),
+            effort: Some("High".to_owned()),
             codex_service_tier: None,
             codex_sandbox: None,
             approval_policy: None,
@@ -2338,8 +2220,8 @@ mod tests {
             codex_sandbox: None,
             approval_policy: None,
         };
-        codex.apply_step_model_settings(Some(HarnessKind::Claude), &None, &None);
-        assert_eq!(codex.harness, HarnessKind::Claude);
+        codex.apply_step_model_settings(Some(HarnessKind::Antigravity), &None, &None);
+        assert_eq!(codex.harness, HarnessKind::Antigravity);
         assert_eq!(codex.model, None);
         assert_eq!(codex.effort, None);
     }

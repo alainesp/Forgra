@@ -32,7 +32,7 @@ mod deps {
     };
     pub(super) use serde::{Deserialize, Serialize};
     pub(super) use time::OffsetDateTime;
-    pub(super) use tokio::sync::{mpsc, watch};
+    pub(super) use tokio::sync::mpsc;
     pub(super) use tokio_util::sync::CancellationToken;
     pub(super) use tui_term::widget::PseudoTerminal;
     pub(super) use uuid::Uuid;
@@ -51,7 +51,6 @@ mod deps {
     pub(super) use crate::command_display::{
         normalize_codex_powershell_wrapper_lines, normalize_shell_command_display,
     };
-    pub(super) use crate::commands::resolve_command_in;
     pub(super) use crate::doctor::{DoctorReport, run_doctor};
     pub(super) use crate::git::{GitRepo, WorktreePruneReport, discover_forgra_state_root};
     pub(super) use crate::github::{
@@ -61,8 +60,8 @@ mod deps {
     pub(super) use crate::harness_adapters::{
         ApprovalPolicy, CodexSandboxMode, CodexServiceTier, CodexServiceTierOverride,
         HarnessAdapterMap, HarnessExecution, HarnessExecutionControl, HarnessExecutionOutput,
-        HarnessExecutionTerminal, HarnessExecutionWorkspace, HarnessLiveAnswer, HarnessOptions,
-        HarnessQuestionKind, HarnessRequest, HarnessTerminalSize, codex_approval_answer_approved,
+        HarnessExecutionWorkspace, HarnessLiveAnswer, HarnessOptions, HarnessQuestionKind,
+        HarnessRequest, HarnessTerminalSize, codex_approval_answer_approved,
         codex_approval_answer_text, codex_approval_decision, codex_approval_options,
         codex_approval_question, codex_approval_response_payload,
         codex_elicitation_response_payload, codex_live_answer_text, codex_user_input_questions,
@@ -76,9 +75,9 @@ mod deps {
     pub(super) use crate::harness_config::{
         HARNESS_ROLE_INFOS, HarnessProfile, HarnessRoleInfo, ProjectEnvironmentConfig,
         ProjectEnvironmentSetup, default_effort_for_harness_role, default_profile_for_role,
-        effective_profile_for_role, harness_supports_approval_policy, load_forgra_config,
-        load_validated_forgra_config, normalized_optional_value, profile_for_role_or_default,
-        profile_name_for_role_or_default, update_onboarding_forgra_config, update_role_profile,
+        effective_profile_for_role, load_forgra_config, load_validated_forgra_config,
+        normalized_optional_value, profile_for_role_or_default, profile_name_for_role_or_default,
+        update_onboarding_forgra_config, update_role_profile,
     };
     pub(super) use crate::labels::{
         ConfiguredLabel, configured_label_color, display_label, display_labels, labels_match_text,
@@ -100,7 +99,7 @@ mod deps {
         reconcile_pending_task_deliveries,
     };
     pub(super) use crate::registry::WorkflowSummary;
-    pub(super) use crate::skills::{SkillRegistry, apply_skill_prompt};
+    pub(super) use crate::skills::SkillRegistry;
     pub(super) use crate::task_dependencies::evaluate_task_dependencies;
     pub(super) use crate::task_runner::{
         ActionableBlockedTaskRecovery, StepHarnessOverride, StepSkillOverride, TaskControl,

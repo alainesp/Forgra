@@ -474,9 +474,6 @@ impl TuiApp {
         if self.live_codex_session_count() > 0 {
             return Some("live Codex session is running".to_owned());
         }
-        if self.live_interactive_count() > 0 {
-            return Some("live interactive session is running".to_owned());
-        }
         if self.live_process_count() > 0 {
             return Some("live process tab is running".to_owned());
         }

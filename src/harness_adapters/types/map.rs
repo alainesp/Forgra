@@ -5,7 +5,7 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 
 use super::{HarnessRequest, HarnessResponse};
-use crate::harness_adapters::routing::{AntigravityAdapter, ClaudeAdapter, CodexAdapter};
+use crate::harness_adapters::routing::{AntigravityAdapter, CodexAdapter};
 use crate::workflows::types::HarnessKind;
 
 #[async_trait]
@@ -26,7 +26,6 @@ impl HarnessAdapterMap {
     pub fn real() -> Self {
         let mut map = Self::new();
         map.insert(HarnessKind::Codex, Arc::new(CodexAdapter));
-        map.insert(HarnessKind::Claude, Arc::new(ClaudeAdapter));
         map.insert(HarnessKind::Antigravity, Arc::new(AntigravityAdapter));
         map
     }
@@ -130,14 +129,17 @@ mod tests {
     async fn fake_registration_canonicalizes_to_real_slot() {
         let mut map = HarnessAdapterMap::new();
         let (calls, adapter) = recording_adapter("fake");
-        map.insert(HarnessKind::FakeClaude, adapter);
+        map.insert(HarnessKind::FakeAntigravity, adapter);
 
-        let response = map.execute(request(HarnessKind::Claude)).await.unwrap();
+        let response = map
+            .execute(request(HarnessKind::Antigravity))
+            .await
+            .unwrap();
 
         assert_eq!(response.stdout, "fake");
         assert_eq!(
             *calls.lock().expect("recording adapter calls lock"),
-            vec![HarnessKind::Claude]
+            vec![HarnessKind::Antigravity]
         );
     }
 
@@ -168,13 +170,15 @@ mod tests {
     async fn original_request_harness_is_preserved_inside_adapter() {
         let mut map = HarnessAdapterMap::new();
         let (calls, adapter) = recording_adapter("real");
-        map.insert(HarnessKind::Claude, adapter);
+        map.insert(HarnessKind::Antigravity, adapter);
 
-        map.execute(request(HarnessKind::FakeClaude)).await.unwrap();
+        map.execute(request(HarnessKind::FakeAntigravity))
+            .await
+            .unwrap();
 
         assert_eq!(
             *calls.lock().expect("recording adapter calls lock"),
-            vec![HarnessKind::FakeClaude]
+            vec![HarnessKind::FakeAntigravity]
         );
     }
 }

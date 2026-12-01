@@ -153,8 +153,7 @@ impl TuiApp {
             MainTabKind::Task(_) | MainTabKind::ActiveTask(_) => {
                 ActiveTabContext::Core(MainView::Dashboard)
             }
-            MainTabKind::Interactive(_)
-            | MainTabKind::CodexSession(_)
+            MainTabKind::CodexSession(_)
             | MainTabKind::Process(_)
             | MainTabKind::File(_)
             | MainTabKind::BacklogDetail(_)

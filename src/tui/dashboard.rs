@@ -5328,8 +5328,8 @@ mod tests {
 
         let running = dashboard_test_interactive_session(
             &root,
-            InteractiveHarness::Claude,
-            "Claude investigation",
+            InteractiveHarness::Antigravity,
+            "Antigravity investigation",
             InteractiveSessionStatus::Running,
         );
         let completed = dashboard_test_interactive_session(
@@ -5340,8 +5340,8 @@ mod tests {
         );
         let mut archived = dashboard_test_interactive_session(
             &root,
-            InteractiveHarness::Claude,
-            "Claude archived",
+            InteractiveHarness::Antigravity,
+            "Antigravity archived",
             InteractiveSessionStatus::Completed,
         );
         let old = OffsetDateTime::now_utc() - time::Duration::hours(2);
@@ -5355,8 +5355,8 @@ mod tests {
         );
         let killed = dashboard_test_interactive_session(
             &root,
-            InteractiveHarness::Claude,
-            "Claude killed",
+            InteractiveHarness::Antigravity,
+            "Antigravity killed",
             InteractiveSessionStatus::Killed,
         );
 
@@ -5387,7 +5387,7 @@ mod tests {
         assert_eq!(running_card.status, "RUNNING");
         assert_eq!(running_card.actions, vec![DashboardCardAction::Abort]);
         assert_eq!(running_card.steps.len(), 1);
-        assert_eq!(running_card.steps[0].label, "Claude");
+        assert_eq!(running_card.steps[0].label, "Antigravity");
         assert!(running_card.aggregate_metadata.text().contains("$--"));
         let running_step = running_card.synthetic_step_state.unwrap();
         assert_eq!(running_step.task_status, TaskStatus::Running);
@@ -5418,7 +5418,7 @@ mod tests {
         assert_eq!(killed_card.section, DashboardCardSection::Active);
         assert_eq!(killed_card.status, "KILLED");
         assert_eq!(killed_card.actions, vec![DashboardCardAction::Cleanup]);
-        assert_eq!(killed_card.steps[0].label, "Claude");
+        assert_eq!(killed_card.steps[0].label, "Antigravity");
         assert_eq!(
             killed_card.synthetic_step_state.unwrap().task_status,
             TaskStatus::Failed
@@ -5436,7 +5436,7 @@ mod tests {
         assert_eq!(archived_card.section, DashboardCardSection::Done);
         assert_eq!(archived_card.status, "COMPLETED");
         assert_eq!(archived_card.actions, vec![DashboardCardAction::Cleanup]);
-        assert_eq!(archived_card.steps[0].label, "Claude");
+        assert_eq!(archived_card.steps[0].label, "Antigravity");
     }
 
     #[test]
@@ -5566,7 +5566,7 @@ mod tests {
         app.onboarding = None;
         let running = dashboard_test_interactive_session(
             &root,
-            InteractiveHarness::Claude,
+            InteractiveHarness::Antigravity,
             "Running",
             InteractiveSessionStatus::Running,
         );

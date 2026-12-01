@@ -569,7 +569,7 @@ mod tests {
     #[test]
     fn non_codex_formatter_preserves_powershell_wrapper_lines() {
         let wrapper = r#"pwsh.exe -Command "Get-ChildItem src""#;
-        let mut formatter = CodexJsonlDisplayFormatter::for_harness(HarnessKind::Claude);
+        let mut formatter = CodexJsonlDisplayFormatter::for_harness(HarnessKind::Antigravity);
 
         assert_eq!(formatter.format_chunk(wrapper), wrapper);
         assert_eq!(formatter.finish(), "");

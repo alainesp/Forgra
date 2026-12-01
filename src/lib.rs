@@ -37,7 +37,6 @@ pub(crate) mod rate_limits;
 pub mod registry;
 pub(crate) mod remote_tracker_prompt;
 pub(crate) mod runtime_config;
-mod session_usage;
 #[allow(dead_code)]
 pub(crate) mod skills;
 pub(crate) mod structured_output;

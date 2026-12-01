@@ -29,7 +29,7 @@ The integration has two ownership levels.
 
 Keep a fix at the observed boundary. Protocol framing or method support belongs in `codex_app_server.rs`; worker reuse in `codex_process_pool.rs`; workflow-turn semantics in `codex_app.rs`; approval classification in `codex_approval.rs`; interactive-only behavior in `tui/codex_session.rs`; display cleanup in `stream_display.rs`.
 
-Antigravity uses the ACP client in `src/acp.rs`. Claude Code uses the CLI and PTY adapters in `src/harness_adapters/`.
+Antigravity uses the ACP client in `src/acp.rs`.
 
 ## Real Codex first
 

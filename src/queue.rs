@@ -40,7 +40,7 @@ use crate::github::{
 };
 use crate::harness_adapters::{
     HarnessAdapterMap, HarnessExecution, HarnessExecutionControl, HarnessExecutionOutput,
-    HarnessExecutionTerminal, HarnessExecutionWorkspace, HarnessRequest,
+    HarnessExecutionWorkspace, HarnessRequest,
 };
 use crate::harness_catalog::{HarnessCatalog, load_tui_model_catalog};
 use crate::harness_config::{
@@ -5408,7 +5408,6 @@ impl QueueExecutor {
             execution: HarnessExecution::new(
                 HarnessExecutionControl::default(),
                 acp_logs,
-                HarnessExecutionTerminal::default(),
                 HarnessExecutionWorkspace::new(
                     Some(codex_process_owner),
                     Some(cwd.to_path_buf()),
@@ -5942,7 +5941,6 @@ impl QueueExecutor {
             execution: HarnessExecution::new(
                 HarnessExecutionControl::default(),
                 HarnessExecutionOutput::default(),
-                HarnessExecutionTerminal::default(),
                 HarnessExecutionWorkspace::new(
                     Some(codex_process_owner),
                     None,
@@ -9771,19 +9769,23 @@ mod tests {
         queue.recover_interrupted().unwrap();
         let executor = QueueExecutor::new(root.clone(), adapters);
         let path = crate::runtime_config::tui_document::tui_config_path(&root);
-        let stale = r#"{"workflow_overrides":{"ask":{"ask":{"harness":"opencode"}}}}"#;
-        fs::write(&path, stale).unwrap();
-        let blocked = executor.drain().await.unwrap().blocked.unwrap();
-        assert!(
-            blocked
-                .error
-                .unwrap()
-                .contains("workflow_overrides.ask.ask.harness")
-        );
-        assert_eq!(fs::read_to_string(&path).unwrap(), stale);
-        assert!(fake.requests().is_empty());
+        for removed in ["opencode", "claude"] {
+            let stale = format!(
+                r#"{{"workflow_overrides":{{"ask":{{"ask":{{"harness":"{removed}"}}}}}}}}"#
+            );
+            fs::write(&path, &stale).unwrap();
+            let blocked = executor.drain().await.unwrap().blocked.unwrap();
+            assert!(
+                blocked
+                    .error
+                    .unwrap()
+                    .contains("workflow_overrides.ask.ask.harness")
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), stale);
+            assert!(fake.requests().is_empty());
+            queue.retry_item(id).unwrap();
+        }
         fs::write(path, "{}").unwrap();
-        queue.retry_item(id).unwrap();
         executor.drain().await.unwrap();
         let log = crate::git::run_git_at(&root, ["log", "-1", "--pretty=%s"]).unwrap();
         assert_eq!(log.trim(), "Update readme");
@@ -13111,7 +13113,7 @@ mod tests {
             }))],
         )]));
         let mut adapters = HarnessAdapterMap::new();
-        adapters.insert(HarnessKind::Claude, fake.clone());
+        adapters.insert(HarnessKind::Antigravity, fake.clone());
 
         QueueStore::new(root.clone()).recover_interrupted().unwrap();
         QueueExecutor::with_role_overrides(
@@ -13120,9 +13122,9 @@ mod tests {
             BTreeMap::from([(
                 HarnessRole::Git,
                 HarnessProfile {
-                    harness: HarnessKind::Claude,
-                    model: Some("sonnet".to_owned()),
-                    effort: Some("max".to_owned()),
+                    harness: HarnessKind::Antigravity,
+                    model: Some("Gemini 4 Neon".to_owned()),
+                    effort: Some("High".to_owned()),
                     codex_service_tier: None,
                     codex_sandbox: None,
                     approval_policy: None,
@@ -13135,9 +13137,9 @@ mod tests {
 
         let requests = fake.requests();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].harness, HarnessKind::Claude);
-        assert_eq!(requests[0].options.model.as_deref(), Some("sonnet"));
-        assert_eq!(requests[0].options.effort.as_deref(), Some("max"));
+        assert_eq!(requests[0].harness, HarnessKind::Antigravity);
+        assert_eq!(requests[0].options.model.as_deref(), Some("Gemini 4 Neon"));
+        assert_eq!(requests[0].options.effort.as_deref(), Some("High"));
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]

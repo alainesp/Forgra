@@ -1,5 +1,4 @@
 use super::*;
-use crate::command_display::shell_quote_command_line;
 use unicode_width::UnicodeWidthChar;
 
 mod file_mentions;
@@ -871,12 +870,6 @@ pub(super) struct InteractiveLaunchOptions {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct InteractiveCommandLaunch {
-    pub(super) args: Vec<String>,
-    pub(super) transcript_header_command: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ForEachSource {
     Literal,
     Prompt { prompt: String },
@@ -1003,8 +996,7 @@ impl TuiApp {
     }
 
     pub(super) fn global_composer_visible(&self) -> bool {
-        !self.focused_interactive_hides_global_composer()
-            && !self.focused_codex_session_embeds_composer()
+        !self.focused_codex_session_embeds_composer()
     }
 
     pub(super) fn focused_codex_session_embeds_composer(&self) -> bool {
@@ -1012,14 +1004,6 @@ impl TuiApp {
             && matches!(
                 self.active_pane_tab().map(|tab| &tab.kind),
                 Some(MainTabKind::CodexSession(_))
-            )
-    }
-
-    fn focused_interactive_hides_global_composer(&self) -> bool {
-        self.focus_pane == FocusPane::Main
-            && matches!(
-                self.active_pane_tab().map(|tab| &tab.kind),
-                Some(MainTabKind::Interactive(_))
             )
     }
 
@@ -2765,19 +2749,17 @@ impl TuiApp {
                     trailing_action: None,
                 });
             }
-            if harness_supports_approval_policy(profile.harness) {
-                entries.push(ComposerWorkflowTitleMenuEntry {
-                    label: format!(
-                        "Approval: {}",
-                        profile
-                            .approval_policy
-                            .unwrap_or(ApprovalPolicy::AskUser)
-                            .display_label()
-                    ),
-                    action: ComposerWorkflowTitleMenuAction::EditApproval,
-                    trailing_action: None,
-                });
-            }
+            entries.push(ComposerWorkflowTitleMenuEntry {
+                label: format!(
+                    "Approval: {}",
+                    profile
+                        .approval_policy
+                        .unwrap_or(ApprovalPolicy::AskUser)
+                        .display_label()
+                ),
+                action: ComposerWorkflowTitleMenuAction::EditApproval,
+                trailing_action: None,
+            });
         }
 
         if matches!(step.kind, StepKind::Harness) {
@@ -3680,9 +3662,6 @@ impl TuiApp {
                     }
                     if harness.real_kind() != HarnessKind::Codex {
                         override_config.codex_service_tier = None;
-                    }
-                    if !harness_supports_approval_policy(harness) {
-                        override_config.approval_policy = None;
                     }
                 });
             }
@@ -6440,23 +6419,6 @@ impl TuiApp {
         {
             return Ok(());
         }
-        let harness = if selected_harness.uses_native_chat() {
-            None
-        } else {
-            match available_interactive_harnesses()
-                .into_iter()
-                .find(|harness| harness.harness == selected_harness)
-            {
-                Some(harness) => Some(harness),
-                None => {
-                    self.error_message = Some(format!(
-                        "{} is not available on PATH",
-                        selected_harness.command()
-                    ));
-                    return Ok(());
-                }
-            }
-        };
         let image_attachments = self.persist_composer_images_for_interactive_submission()?;
         let options = InteractiveLaunchOptions {
             prompt,
@@ -6465,20 +6427,12 @@ impl TuiApp {
             harness_options,
             image_attachments,
         };
-        if selected_harness.uses_native_chat() {
-            self.error_message = None;
-            if !self.submit_focused_codex_session_turn(options.clone(), app_tx) {
-                self.open_native_chat(selected_harness, options, app_tx, None);
-            }
-            if self.error_message.is_some() {
-                return Ok(());
-            }
-        } else {
-            self.open_interactive_tab(
-                harness.expect("non-native harness was resolved"),
-                options,
-                app_tx,
-            )?;
+        self.error_message = None;
+        if !self.submit_focused_codex_session_turn(options.clone(), app_tx) {
+            self.open_native_chat(selected_harness, options, app_tx, None);
+        }
+        if self.error_message.is_some() {
+            return Ok(());
         }
         self.composer.clear_submitted_prompt_and_attachments();
         self.reset_file_mention_candidate_refresh_session();
@@ -6726,18 +6680,10 @@ impl TuiApp {
                 .default_model_for_harness(harness_kind, Some(role));
         }
         if config.effort.is_none() {
-            config.effort = if harness_kind == HarnessKind::Codex {
-                Some(self.model_catalog.codex_default_effort_for_model(
-                    config.model.as_deref(),
-                    default_effort_for_harness_role(harness_kind, role),
-                ))
-            } else {
-                Some(self.model_catalog.default_effort_for_model(
-                    harness_kind,
-                    config.model.as_deref(),
-                    default_effort_for_harness_role(harness_kind, role),
-                ))
-            };
+            config.effort = Some(self.model_catalog.codex_default_effort_for_model(
+                config.model.as_deref(),
+                default_effort_for_harness_role(harness_kind, role),
+            ));
         }
         config
     }
@@ -6747,11 +6693,6 @@ impl TuiApp {
         harness: InteractiveHarness,
         preset: InteractivePreset,
     ) -> HarnessOptions {
-        if !harness_supports_approval_policy(harness.harness_kind()) {
-            return self
-                .composer_launch_target_config(harness, preset, &self.forgra_config)
-                .harness_options();
-        }
         let (config, _warning) = load_forgra_config(&self.state_dir);
         let config = gate_repo_codex_config(&self.state_dir, config.clone())
             .map(|(config, _trust)| config)
@@ -7742,64 +7683,6 @@ pub(super) fn try_load_discovered_skill_names(base: &Utf8Path) -> Result<Vec<Str
     SkillRegistry::discover(base).map(|registry| registry.names().map(str::to_owned).collect())
 }
 
-#[cfg(test)]
-pub(super) fn interactive_command_args(
-    harness: InteractiveHarness,
-    options: &InteractiveLaunchOptions,
-) -> Vec<String> {
-    interactive_command_launch(harness, options).args
-}
-
-pub(super) fn interactive_command_launch(
-    harness: InteractiveHarness,
-    options: &InteractiveLaunchOptions,
-) -> InteractiveCommandLaunch {
-    let mut args = Vec::new();
-    let launch_prompt = interactive_launch_prompt_for_harness(harness, options);
-    let prompt = apply_skill_prompt(
-        harness.harness_kind(),
-        options.skill.as_deref(),
-        &launch_prompt,
-    );
-    match harness {
-        InteractiveHarness::Codex => {}
-        InteractiveHarness::Claude => {
-            push_optional_arg(
-                &mut args,
-                "--model",
-                options.harness_options.model.as_deref(),
-            );
-            push_optional_arg(
-                &mut args,
-                "--effort",
-                options.harness_options.effort.as_deref(),
-            );
-            if options.preset.read_only_intent() {
-                args.push("--permission-mode".to_owned());
-                args.push("plan".to_owned());
-            }
-            if !prompt.trim().is_empty() {
-                args.push(prompt);
-            }
-        }
-        InteractiveHarness::Antigravity => {
-            args.extend(
-                crate::acp::command_args(
-                    options.preset.read_only_intent(),
-                    &options.harness_options,
-                )
-                .into_iter()
-                .map(str::to_owned),
-            );
-        }
-    }
-    let transcript_header_command = shell_quote_command_line(harness.command(), &args);
-    InteractiveCommandLaunch {
-        args,
-        transcript_header_command,
-    }
-}
-
 pub(super) fn interactive_launch_prompt(options: &InteractiveLaunchOptions) -> String {
     options.prompt.trim().to_owned()
 }
@@ -7834,30 +7717,11 @@ pub(super) fn catalog_interactive_launch_options_from_snapshot(
     Ok((options, snapshot))
 }
 
-fn interactive_launch_prompt_for_harness(
-    harness: InteractiveHarness,
-    options: &InteractiveLaunchOptions,
-) -> String {
-    let prompt = interactive_launch_prompt(options);
-    if harness == InteractiveHarness::Codex {
-        prompt
-    } else {
-        crate::harness_adapters::prompt_with_image_attachments(prompt, &options.image_attachments)
-    }
-}
-
 pub(super) fn interactive_preset_role(preset: InteractivePreset) -> HarnessRole {
     match preset {
         InteractivePreset::Plan => HarnessRole::WorkflowPlan,
         InteractivePreset::Review => HarnessRole::WorkflowReview,
         InteractivePreset::Default => HarnessRole::WorkflowImplement,
-    }
-}
-
-fn push_optional_arg(args: &mut Vec<String>, flag: &str, value: Option<&str>) {
-    if let Some(value) = value {
-        args.push(flag.to_owned());
-        args.push(value.to_owned());
     }
 }
 

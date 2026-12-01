@@ -2,12 +2,12 @@ use std::sync::Arc;
 
 use camino::Utf8PathBuf;
 use serde::Serialize;
-use tokio::sync::{Mutex as TokioMutex, mpsc, watch};
+use tokio::sync::{Mutex as TokioMutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::artifacts::{ArtifactStore, TaskMetadata, TaskStatus, TranscriptEvent};
-use crate::harness_adapters::{HarnessLiveAnswer, HarnessStreamEvent, HarnessTerminalSize};
+use crate::harness_adapters::{HarnessLiveAnswer, HarnessStreamEvent};
 use crate::task_options::TaskOptions;
 use crate::workflows::types::WorkflowInput;
 
@@ -92,7 +92,5 @@ pub enum TaskEvent {
 pub struct TaskControl {
     pub cancellation_token: CancellationToken,
     pub event_sender: Option<mpsc::UnboundedSender<TaskEvent>>,
-    pub terminal_size: HarnessTerminalSize,
-    pub terminal_resize_receiver: Option<watch::Receiver<HarnessTerminalSize>>,
     pub live_answer_receiver: Option<Arc<TokioMutex<mpsc::UnboundedReceiver<HarnessLiveAnswer>>>>,
 }

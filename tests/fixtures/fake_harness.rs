@@ -2,7 +2,6 @@ use std::env;
 use std::fs::OpenOptions;
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
-use std::process::Stdio;
 use std::thread;
 use std::time::Duration;
 
@@ -34,60 +33,6 @@ fn harness_name() -> String {
         .to_owned()
 }
 
-fn read_until_marker() -> String {
-    let mut input = Vec::new();
-    let mut stdin = std::io::stdin();
-    let mut buffer = [0_u8; 1];
-    loop {
-        match stdin.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                input.push(buffer[0]);
-                if String::from_utf8_lossy(&input).contains("FORGRA_JSON_RESPONSE_BEGIN") {
-                    break;
-                }
-            }
-        }
-    }
-    String::from_utf8_lossy(&input).into_owned()
-}
-
-fn read_quit_keys() -> String {
-    let mut input = Vec::new();
-    let mut stdin = std::io::stdin();
-    let mut buffer = [0_u8; 1];
-    for _ in 0..128 {
-        match stdin.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                input.push(buffer[0]);
-                if String::from_utf8_lossy(&input).contains("/quit") {
-                    break;
-                }
-            }
-        }
-    }
-    String::from_utf8_lossy(&input).into_owned()
-}
-
-fn read_recovery_prompt() -> String {
-    let mut input = Vec::new();
-    let mut stdin = std::io::stdin();
-    let mut buffer = [0_u8; 1];
-    loop {
-        match stdin.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                input.push(buffer[0]);
-                if String::from_utf8_lossy(&input).contains("FORGRA_JSON_RESPONSE_BEGIN") {
-                    break;
-                }
-            }
-        }
-    }
-    String::from_utf8_lossy(&input).into_owned()
-}
-
 fn record_invocation(
     record: &mut std::fs::File,
     harness: &str,
@@ -106,12 +51,6 @@ fn record_invocation(
     )
     .expect("write record");
     record.flush().expect("flush record");
-}
-
-fn invocation_count(record_path: &Path) -> usize {
-    std::fs::read_to_string(record_path)
-        .map(|text| text.lines().count())
-        .unwrap_or(0)
 }
 
 fn json_id(line: &str) -> String {
@@ -155,8 +94,6 @@ fn requested_service_tier_json(line: &str) -> &'static str {
 fn fake_codex_app_output(mode: &str) -> String {
     match mode {
         "success-json" => "{\"harness\":\"codex\",\"ok\":true}".to_owned(),
-        "success-text" => "markdown output from codex".to_owned(),
-        "invalid-json" => "not valid json".to_owned(),
         "codex-app-idle-recovery-stale-turn" => "{\"harness\":\"codex\",\"turn\":2}".to_owned(),
         "windows-sandbox-failure" => {
             "windows sandbox: runner error: CreateProcessAsUserW failed: 5".to_owned()
@@ -714,13 +651,7 @@ fn main() {
         harness == "codex" && args.len() == 2 && args[0] == "app-server" && args[1] == "--stdio";
     let stdin = match mode.as_str() {
         "success-json"
-        | "success-text"
-        | "invalid-json"
         | "nonzero-stderr"
-        | "native-nonzero-after-json"
-        | "native-idle-then-success"
-        | "large-nonzero-stderr"
-        | "large-json-noise"
         | "windows-sandbox-failure"
         | "sleep-for-timeout"
         | "exit-mid-turn"
@@ -743,7 +674,6 @@ fn main() {
         .expect("open record file");
     record_invocation(&mut record, &harness, &cwd, &args_json, stdin_record);
     drop(record);
-    let invocation_number = invocation_count(Path::new(&record_path));
 
     if is_codex_app_server {
         run_fake_codex_app_server(&mode);
@@ -754,78 +684,10 @@ fn main() {
         return;
     }
 
-    if let Some(id) = args
-        .windows(2)
-        .find(|p| p[0] == "--session-id")
-        .map(|p| &p[1])
-    {
-        let dir = Path::new(&env::var_os("CLAUDE_CONFIG_DIR").unwrap()).join("projects/fixture");
-        std::fs::create_dir_all(&dir).unwrap();
-        let event = format!("{{\"type\":\"assistant\",\"sessionId\":\"{id}\",\"message\":{{\"id\":\"msg_A\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":7,\"output_tokens\":3,\"cache_read_input_tokens\":2,\"cache_creation_input_tokens\":1}}}}}}");
-        std::fs::write(
-            dir.join(format!("{id}.jsonl")),
-            format!("{event}\n{event}\n"),
-        )
-        .unwrap();
-        if mode == "success-json" {
-            println!("{{\"type\":\"result\",\"session_id\":\"{id}\",\"structured_output\":{{\"harness\":\"claude\",\"ok\":true}},\"modelUsage\":{{\"claude-sonnet-5-5\":{{\"inputTokens\":7,\"outputTokens\":3,\"cacheReadInputTokens\":2,\"cacheCreationInputTokens\":1}}}}}}");
-            return;
-        }
-    }
     match mode.as_str() {
         "success-json" => println!("{{\"harness\":{},\"ok\":true}}", json_string(&harness)),
-        "success-text" => println!("markdown output from {harness}"),
-        "native-nonzero-after-json" => {
-            println!("{{\"harness\":{},\"ok\":true}}", json_string(&harness));
-            std::process::exit(23);
-        }
-        "native-held-stdout-timeout" => {
-            let child = std::process::Command::new(env::current_exe().expect("current exe"))
-                .env("FORGRA_FAKE_AGENT_MODE", "native-held-stdout-child")
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .spawn()
-                .expect("spawn held stdout child");
-            drop(child);
-            thread::sleep(Duration::from_secs(30));
-        }
-        "native-held-stdout-child" => {
-            thread::sleep(Duration::from_millis(1200));
-            println!("held-stdout-child-survived");
-            if let Some(path) = env::var_os("FORGRA_HELD_STDOUT_MARKER") {
-                std::fs::write(path, "survived\n").expect("write held stdout marker");
-            }
-            thread::sleep(Duration::from_secs(30));
-        }
-        "headless-json" => {
-            let _prompt = read_until_marker();
-            println!("\u{1b}[32mready\u{1b}[0m");
-            println!("{{\"harness\":{},\"ok\":true}}", json_string(&harness));
-        }
-        "headless-nonzero-after-json" => {
-            let _prompt = read_until_marker();
-            println!("{{\"harness\":{},\"ok\":true}}", json_string(&harness));
-            std::process::exit(23);
-        }
-        "large-json-noise" => {
-            let leading = "leading-noise".repeat(LARGE_NOISE_SIZE / "leading-noise".len() + 1);
-            let trailing = "trailing-noise".repeat(LARGE_NOISE_SIZE / "trailing-noise".len() + 1);
-            let stderr = "stderr-noise".repeat(LARGE_NOISE_SIZE / "stderr-noise".len() + 1);
-            println!("{}", &leading[..LARGE_NOISE_SIZE]);
-            println!("{{\"harness\":{},\"ok\":true}}", json_string(&harness));
-            print!("{}", &trailing[..LARGE_NOISE_SIZE]);
-            eprint!("{}", &stderr[..LARGE_NOISE_SIZE]);
-        }
-        "invalid-json" => println!("not valid json"),
         "nonzero-stderr" => {
             eprintln!("fake harness failure on {harness}");
-            std::process::exit(23);
-        }
-        "large-nonzero-stderr" => {
-            let noise = "stderr-noise".repeat(LARGE_NOISE_SIZE / "stderr-noise".len() + 1);
-            eprintln!("stderr-start");
-            eprint!("{}", &noise[..LARGE_NOISE_SIZE]);
-            eprintln!("useful error tail");
             std::process::exit(23);
         }
         "windows-sandbox-failure" => {
@@ -835,27 +697,6 @@ fn main() {
         "sleep-for-timeout" => {
             thread::sleep(Duration::from_secs(30));
             println!("{{\"harness\":{},\"ok\":true}}", json_string(&harness));
-        }
-        "native-idle-then-success" if invocation_number == 1 => {
-            std::fs::write("partial.txt", "partial before idle\n").expect("write partial file");
-            thread::sleep(Duration::from_secs(30));
-        }
-        "native-idle-then-success" => {
-            let partial = std::fs::read_to_string("partial.txt").unwrap_or_default();
-            println!(
-                "{{\"harness\":{},\"ok\":true,\"partial\":{}}}",
-                json_string(&harness),
-                json_string(&partial)
-            );
-        }
-        "headless-idle-then-continue" => {
-            let _prompt = read_until_marker();
-            let _recovery_prompt = read_recovery_prompt();
-            println!(
-                "{{\"harness\":{},\"ok\":true,\"continued\":true}}",
-                json_string(&harness)
-            );
-            let _ = read_quit_keys();
         }
         other => {
             eprintln!("unknown fake-harness mode: {other}");

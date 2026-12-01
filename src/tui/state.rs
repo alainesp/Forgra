@@ -258,9 +258,6 @@ pub(super) enum ConfirmAction {
     CleanupInteractiveSession {
         session_id: Uuid,
     },
-    KillInteractive {
-        tab_id: u64,
-    },
     StopAcpTurn {
         tab_id: u64,
         generation: u64,
@@ -315,8 +312,7 @@ impl ConfirmAction {
         match self {
             Self::ApplyFinal { task_id } | Self::CleanupSelected { task_id } => Some(*task_id),
             Self::AbortInteractiveSession { .. } | Self::CleanupInteractiveSession { .. } => None,
-            Self::KillInteractive { .. }
-            | Self::StopAcpTurn { .. }
+            Self::StopAcpTurn { .. }
             | Self::KillCodexSession { .. }
             | Self::KillProcess { .. }
             | Self::ClosePane { .. }
@@ -345,7 +341,6 @@ impl ConfirmAction {
             | Self::CleanupSelected { .. }
             | Self::AbortInteractiveSession { .. }
             | Self::CleanupInteractiveSession { .. }
-            | Self::KillInteractive { .. }
             | Self::StopAcpTurn { .. }
             | Self::KillCodexSession { .. }
             | Self::KillProcess { .. }
@@ -370,7 +365,6 @@ impl ConfirmAction {
             | Self::CleanupInteractiveSession { session_id } => Some(*session_id),
             Self::ApplyFinal { .. }
             | Self::CleanupSelected { .. }
-            | Self::KillInteractive { .. }
             | Self::StopAcpTurn { .. }
             | Self::KillCodexSession { .. }
             | Self::KillProcess { .. }
@@ -418,8 +412,7 @@ impl ConfirmAction {
             Self::PruneIdleWorktrees => Some("prune worktrees"),
             Self::ContinueLimitRisk { .. } => Some("continue queued tasks"),
             Self::QuitAfterAbortAllTasks => Some("abort tasks before quit"),
-            Self::KillInteractive { .. }
-            | Self::StopAcpTurn { .. }
+            Self::StopAcpTurn { .. }
             | Self::KillCodexSession { .. }
             | Self::KillProcess { .. }
             | Self::ClosePane { .. }

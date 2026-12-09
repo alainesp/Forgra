@@ -3073,8 +3073,8 @@ try {
         'new-tab',
         '--title', $windowTitle,
         '--suppressApplicationTitle',
-        '--startingDirectory', $FixtureDir,
-        $ForgraBin,
+        '--startingDirectory', ('"' + $FixtureDir + '"'),
+        ('"' + $ForgraBin + '"'),
         'tui'
     ) | Out-Null
     $terminalInfo = Wait-ForTerminal $windowTitle $TimeoutSeconds

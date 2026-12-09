@@ -1268,13 +1268,14 @@ mod tests {
 
     use camino::{Utf8Path, Utf8PathBuf};
     use serde_json::json;
-    use tempfile::tempdir;
+    use tempfile::TempDir;
 
     use super::*;
+    use crate::test_support::temp_utf8_dir;
 
-    fn temp_workspace() -> (tempfile::TempDir, Utf8PathBuf) {
-        let temp = tempdir().unwrap();
-        let workspace = utf8_path(temp.path().join("repo"));
+    fn temp_workspace() -> (TempDir, Utf8PathBuf) {
+        let (temp, root) = temp_utf8_dir();
+        let workspace = root.join("repo");
         std::fs::create_dir_all(workspace.as_std_path()).unwrap();
         (temp, workspace)
     }
@@ -1661,8 +1662,8 @@ mod tests {
 
     #[test]
     fn auto_approval_rejects_unresolvable_approved_root() {
-        let temp = tempdir().unwrap();
-        let missing = utf8_path(temp.path().join("missing"));
+        let (_temp, root) = temp_utf8_dir();
+        let missing = root.join("missing");
 
         assert_reject(codex_approval_decision(
             ApprovalPolicy::Auto,
@@ -1730,13 +1731,11 @@ mod tests {
 
     #[test]
     fn symlink_ancestor_containment_rejects_new_file_writes() {
-        let temp = tempdir().unwrap();
-        let workspace = utf8_path(temp.path().join("repo"));
-        let outside = temp.path().join("outside");
-        std::fs::create_dir_all(workspace.as_std_path()).unwrap();
+        let (_temp, workspace) = temp_workspace();
+        let outside = workspace.with_file_name("outside");
         std::fs::create_dir_all(&outside).unwrap();
         let link = workspace.as_std_path().join("link");
-        if create_dir_symlink(&outside, &link).is_err() {
+        if create_dir_symlink(outside.as_std_path(), &link).is_err() {
             return;
         }
 
@@ -1762,8 +1761,7 @@ mod tests {
 
     #[test]
     fn auto_approval_supports_conservative_posix_read_commands() {
-        let temp = tempdir().unwrap();
-        let workspace = utf8_path(temp.path().join("repo"));
+        let (_temp, workspace) = temp_workspace();
         std::fs::create_dir_all(workspace.join("src").as_std_path()).unwrap();
         std::fs::write(
             workspace.join("src/lib.rs").as_std_path(),
@@ -1842,10 +1840,6 @@ mod tests {
                 &workspace,
             ));
         }
-    }
-
-    fn utf8_path(path: std::path::PathBuf) -> Utf8PathBuf {
-        Utf8PathBuf::from_path_buf(path).expect("test path is utf8")
     }
 
     #[cfg(windows)]

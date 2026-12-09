@@ -1342,6 +1342,8 @@ impl CliWorkspace {
     fn new() -> Self {
         let temp = tempdir().unwrap();
         let root = utf8_path_buf(temp.path().to_path_buf(), "test root").unwrap();
+        #[cfg(windows)]
+        let root = forgra::artifacts::normalize_existing_dir(&root, "test root").unwrap();
         Self { _temp: temp, root }
     }
 

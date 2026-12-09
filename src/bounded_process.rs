@@ -647,6 +647,9 @@ impl ProcessTreeCore {
             let Some(job) = self.job.as_mut() else {
                 return fallback();
             };
+            if job.handle.is_none() {
+                return Ok(());
+            }
             if let Err(error) = job.terminate() {
                 tracing::warn!(
                     command = %label,
@@ -1380,6 +1383,22 @@ mod tests {
             !marker_path.exists(),
             "descendant survived pty process-group termination"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_termination_after_root_exit_is_idempotent() {
+        let mut tree = ProcessTreeCore {
+            job: Some(WindowsProcessJob::create_kill_on_close().expect("create job")),
+        };
+        tree.root_exited().expect("close job after root exit");
+
+        for _ in 0..2 {
+            tree.terminate("Windows job cleanup test", || {
+                panic!("closed job must not fall back to child termination")
+            })
+            .expect("terminate after root exit");
+        }
     }
 
     #[cfg(windows)]

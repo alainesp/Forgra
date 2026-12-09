@@ -36,6 +36,7 @@ impl Workspace {
         fs::write(root.join(".forgra/config.json"),json!({"harnesses":{"enabled":["agy"]},"harness_profiles":{"gemini":{"harness":"agy","approval_policy":policy,"model":"Gemini Probe"}},"roles":{"ask":"gemini","plan":"gemini","implement":"gemini","review":"gemini","git":"gemini","git_conflict_resolution":"gemini"}}).to_string()).unwrap();
         for args in [
             &["init", "-q"][..],
+            &["config", "core.autocrlf", "false"],
             &["config", "user.name", "Test"],
             &["config", "user.email", "test@example.invalid"],
             &["commit", "--allow-empty", "-qm", "baseline"],

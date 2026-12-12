@@ -65,6 +65,7 @@ const TERMINAL_FLOOD_LINES: usize = 6_000;
 struct ProbeArgs {
     #[arg(long)]
     all: bool,
+    /// Write reports, logs, and the fixture to a new or empty directory.
     #[arg(long)]
     out_dir: Option<PathBuf>,
     #[arg(long)]
@@ -547,6 +548,27 @@ fn main() -> Result<()> {
     std::process::exit(exit);
 }
 
+fn prepare_output_dirs(out_dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    if !out_dir.try_exists()? {
+        fs::create_dir_all(out_dir)
+            .with_context(|| format!("creating --out-dir {}", out_dir.display()))?;
+    }
+    let mut entries = fs::read_dir(out_dir)
+        .with_context(|| format!("reading --out-dir {}", out_dir.display()))?;
+    if entries.next().transpose()?.is_some() {
+        bail!(
+            "--out-dir {} is not empty. Choose a new or empty directory.",
+            out_dir.display()
+        );
+    }
+
+    let command_dir = out_dir.join("commands");
+    let snapshot_dir = out_dir.join("snapshots");
+    fs::create_dir(&command_dir)?;
+    fs::create_dir(&snapshot_dir)?;
+    Ok((command_dir, snapshot_dir))
+}
+
 fn run_probe(args: ProbeArgs) -> Result<i32> {
     let root = discover_repo_root(&env::current_dir()?)?;
     let _ = utf8_path_buf(root.clone(), "repo root")?;
@@ -556,11 +578,7 @@ fn run_probe(args: ProbeArgs) -> Result<i32> {
             .join("tui-probe")
             .join(timestamp_for_path()),
     };
-    fs::create_dir_all(&out_dir)?;
-    let command_dir = out_dir.join("commands");
-    let snapshot_dir = out_dir.join("snapshots");
-    fs::create_dir_all(&command_dir)?;
-    fs::create_dir_all(&snapshot_dir)?;
+    let (command_dir, snapshot_dir) = prepare_output_dirs(&out_dir)?;
 
     let timeout = Duration::from_secs(args.timeout);
     let envs = command_env(&out_dir);
@@ -4522,12 +4540,10 @@ fn sample_styles(screen: &vt100::Screen, size: TerminalSize) -> Vec<StyleSample>
 }
 
 fn create_fixture(ctx: &ProbeContext) -> Result<()> {
-    if ctx.fixture_dir.exists() {
-        fs::remove_dir_all(&ctx.fixture_dir)
-            .with_context(|| format!("removing old fixture {}", ctx.fixture_dir.display()))?;
-    }
     let fixture_root = utf8_path_buf(ctx.fixture_dir.clone(), "fixture path")?;
-    fs::create_dir_all(ctx.fixture_dir.join("src"))?;
+    fs::create_dir(&ctx.fixture_dir)
+        .with_context(|| format!("creating fixture {}", ctx.fixture_dir.display()))?;
+    fs::create_dir(ctx.fixture_dir.join("src"))?;
     fs::create_dir_all(
         ctx.fixture_dir
             .join(".gemini")
@@ -5258,6 +5274,35 @@ mod tests {
     }
 
     #[test]
+    fn output_dirs_accept_new_and_empty_directories() {
+        let temp = tempdir().unwrap();
+        let empty = temp.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        for out_dir in [empty, temp.path().join("nested/out")] {
+            let (commands, snapshots) = prepare_output_dirs(&out_dir).unwrap();
+            assert_eq!(commands, out_dir.join("commands"));
+            assert_eq!(snapshots, out_dir.join("snapshots"));
+            assert!(commands.is_dir());
+            assert!(snapshots.is_dir());
+        }
+    }
+
+    #[test]
+    fn nonempty_out_dir_is_rejected_before_any_writes() {
+        let temp = tempdir().unwrap();
+        let out_dir = temp.path();
+        let unrelated = out_dir.join(".keep");
+        fs::write(&unrelated, "untouched").unwrap();
+
+        let error = prepare_output_dirs(out_dir).unwrap_err().to_string();
+        assert!(error.contains("--out-dir"));
+        assert!(error.contains(&out_dir.display().to_string()));
+        assert!(error.contains("new or empty directory"));
+        assert_eq!(fs::read_dir(out_dir).unwrap().count(), 1);
+        assert_eq!(fs::read_to_string(unrelated).unwrap(), "untouched");
+    }
+
+    #[test]
     fn status_rollup_ignores_unsupported_for_exit() {
         let mut report = minimal_report();
         report.unsupported.push(IssueReport {
@@ -5590,6 +5635,19 @@ mod tests {
     }
 
     #[test]
+    fn fixture_creation_preserves_a_fixture_added_after_output_setup() {
+        let temp = tempdir().unwrap();
+        let ctx = test_context(temp.path());
+        fs::create_dir(&ctx.fixture_dir).unwrap();
+        let readme = ctx.fixture_dir.join("README.md");
+        fs::write(&readme, "keep this").unwrap();
+
+        assert!(create_fixture(&ctx).is_err());
+        assert_eq!(fs::read_to_string(readme).unwrap(), "keep this");
+        assert_eq!(fs::read_dir(&ctx.fixture_dir).unwrap().count(), 1);
+    }
+
+    #[test]
     fn fixture_creation_writes_expected_files_and_fake_records_path() {
         let temp = tempdir().unwrap();
         let ctx = test_context(temp.path());
@@ -5730,17 +5788,16 @@ mod tests {
     fn test_context(root: &Path) -> ProbeContext {
         let out_dir = root.join("out");
         let fixture_dir = out_dir.join("fixture");
-        fs::create_dir_all(out_dir.join("commands")).unwrap();
-        fs::create_dir_all(out_dir.join("snapshots")).unwrap();
+        let (command_dir, snapshot_dir) = prepare_output_dirs(&out_dir).unwrap();
         ProbeContext {
             root: root.to_path_buf(),
-            out_dir: out_dir.clone(),
             fixture_dir,
-            command_dir: out_dir.join("commands"),
-            snapshot_dir: out_dir.join("snapshots"),
+            command_dir,
+            snapshot_dir,
             fake_records: out_dir.join("fake-harnesses").join("records.jsonl"),
             forgra_bin: root.join("forgra"),
             env: command_env(&out_dir),
+            out_dir,
             timeout: Duration::from_secs(10),
         }
     }

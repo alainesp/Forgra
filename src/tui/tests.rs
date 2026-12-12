@@ -3336,6 +3336,52 @@ fn dashboard_git_tool_step_uses_commit_message_audit_cost() {
 }
 
 #[test]
+fn task_detail_and_cost_views_price_saved_gpt_63_astra_usage() {
+    let (_temp, root) = temp_root();
+    let model = "gpt-6.3-astra";
+    let request = crate::artifacts::RequestUsageRecord {
+        model: Some(model.into()),
+        service_tier: Some("standard".into()),
+        input_tokens: 100_000,
+        cached_input_tokens: 0,
+        cache_write_input_tokens: Some(0),
+        output_tokens: 0,
+        ..Default::default()
+    };
+    let mut step = dashboard_priced_step("plan", Some(HarnessKind::Codex), model, request.usage());
+    step.request_usage = vec![request];
+    let mut metadata = TaskMetadata::new("astra", root.clone(), None, TaskKind::Workflow, 1);
+    metadata.status = TaskStatus::Completed;
+    metadata.steps = vec![step];
+    record_test_step_executions(&mut metadata);
+    let store = ArtifactStore::create(&root, &metadata).unwrap();
+    store.write_prompt("plan", "saved prompt").unwrap();
+
+    let mut app = test_app(root);
+    app.refresh_tasks();
+    let run = app.recent_task(metadata.id).unwrap();
+    let detail = selected_step_artifact_text_for(run, 0);
+    assert!(
+        detail.lines().any(|line| line == "Step cost: $0.80"),
+        "{detail}"
+    );
+    let projected = &app.dashboard_task_projections[&metadata.id].cost;
+    assert_eq!(projected.known_usd, 0.80);
+    let totals = &app.charts.cached_aggregation().unwrap().totals;
+    assert_eq!(totals.known_cost_usd, 0.80);
+    let history = vec![run.clone(); 5];
+    let bands = estimate_candidate_task_cost_bands(
+        &history,
+        &run.metadata,
+        CandidateRunCostMode::FullRun,
+        OffsetDateTime::now_utc(),
+    );
+    assert_eq!(bands[0].band.mean_usd, 0.80);
+    let frame = render_first_step_folder(&mut app, metadata.id);
+    assert!(frame.contains("Step cost: $0.80"), "{frame}");
+}
+
+#[test]
 fn acp_historical_retries_match_in_charts_forecasts_and_task_output() {
     let (_temp, root) = temp_root();
     let now = OffsetDateTime::now_utc();
@@ -3382,20 +3428,24 @@ fn acp_historical_retries_match_in_charts_forecasts_and_task_output() {
     let bands =
         estimate_candidate_task_cost_bands(&history, &metadata, CandidateRunCostMode::FullRun, now);
     assert_eq!(bands[0].band.mean_usd, 0.12);
-    app.open_task_tab(metadata.id);
-    let id = app.active_pane_tab_id().unwrap();
-    let MainTabKind::Task(tab) = &mut app.tab_mut_by_id(id).unwrap().kind else {
-        panic!("task tab")
-    };
-    tab.output.selected = 0;
-    tab.output.selected_key = None;
-    let frame = render_to_text(&mut app, 150, 32);
+    let frame = render_first_step_folder(&mut app, metadata.id);
     assert!(
         frame.contains("~$0.12+")
             && frame.contains("Google API rates")
             && frame.contains("Assumed the requested model"),
         "{frame}"
     );
+}
+
+fn render_first_step_folder(app: &mut TuiApp, task_id: uuid::Uuid) -> String {
+    app.open_task_tab(task_id);
+    let id = app.active_pane_tab_id().unwrap();
+    let MainTabKind::Task(tab) = &mut app.tab_mut_by_id(id).unwrap().kind else {
+        panic!("task tab")
+    };
+    tab.output.selected = 0;
+    tab.output.selected_key = None;
+    render_to_text(app, 150, 32)
 }
 
 #[test]

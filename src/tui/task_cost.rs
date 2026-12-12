@@ -1546,6 +1546,39 @@ mod tests {
     }
 
     #[test]
+    fn gpt_63_astra_prices_each_token_category_at_the_context_boundary() {
+        for (tier, input, [ordinary, read, write_30m, write_12h, output]) in [
+            ("standard", 272_000, [8.0, 0.4, 10.0, 20.0, 40.0]),
+            ("standard", 272_001, [16.0, 0.8, 20.0, 40.0, 60.0]),
+            ("fast", 272_000, [16.0, 0.8, 20.0, 40.0, 80.0]),
+            ("fast", 272_001, [32.0, 1.6, 40.0, 80.0, 120.0]),
+            ("batch", 272_000, [4.0, 0.2, 5.0, 10.0, 20.0]),
+            ("batch", 272_001, [8.0, 0.4, 10.0, 20.0, 30.0]),
+        ] {
+            for (cached, short, long, rate) in [
+                (0, 0, 0, ordinary),
+                (input, 0, 0, read),
+                (0, input, 0, write_30m),
+                (0, 0, input, write_12h),
+            ] {
+                let request = RequestUsageRecord {
+                    cache_write_30m_tokens: Some(short),
+                    cache_write_12h_tokens: Some(long),
+                    ..request_usage("gpt-6.3-astra", tier, input, cached, Some(short + long), 0)
+                };
+                let result = interactive_result(&[request]);
+                assert_cost(result.amount(), per_million_cost(input, rate));
+                assert!(!result.is_incomplete());
+            }
+            let request = request_usage("gpt-6.3-astra", tier, input, 0, Some(0), 10_000);
+            assert_cost(
+                interactive_result(&[request]).amount(),
+                per_million_cost(input, ordinary) + output / 100.0,
+            );
+        }
+    }
+
+    #[test]
     fn current_openai_long_context_threshold_is_strictly_greater_than_272k() {
         let at_boundary = interactive_result(&[request_usage(
             "openai/gpt-6-astra",
@@ -1738,39 +1771,45 @@ mod tests {
 
     #[test]
     fn workflow_and_interactive_surfaces_agree_for_equivalent_requests() {
-        let records = vec![request_usage(
-            "gpt-6-astra",
-            "fast",
-            100_000,
-            20_000,
-            Some(10_000),
-            5_000,
-        )];
-        let usage = records[0].usage();
-        let mut workflow_step = step(
-            Some(HarnessKind::Codex),
-            Some("openai"),
-            Some("gpt-6-astra"),
-            Some("gpt-6-astra"),
-            usage,
-        );
-        workflow_step.request_usage = records.clone();
-        let interactive = estimate_codex_interactive_cost_result(
-            Some("gpt-6-astra"),
-            Some("fast"),
-            Some("fast"),
-            usage,
-            &records,
-        )
-        .expect("interactive cost");
-        let workflow = estimate_step_cost_result(&workflow_step).expect("workflow cost");
+        use crate::tui::{InteractiveHarness, InteractiveSessionRecord};
 
-        assert_eq!(workflow, interactive);
+        for (model, expected) in [("gpt-6-astra", 2.19), ("gpt-6.3-astra", 1.736)] {
+            let request = request_usage(model, "fast", 100_000, 20_000, Some(10_000), 5_000);
+            let usage = request.usage();
+            let mut workflow_step = step(
+                Some(HarnessKind::Codex),
+                Some("openai"),
+                Some(model),
+                Some(model),
+                usage,
+            );
+            workflow_step.request_usage = vec![request.clone()];
+            let mut session = InteractiveSessionRecord::new(
+                InteractiveHarness::Codex,
+                "test".into(),
+                ".".into(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                1,
+            );
+            let turn = session.push_running_turn(Some(model.into()), Some("fast".into()));
+            session.update_turn_usage(Some(turn), usage, vec![request]);
+            let period = PricingPeriod::Verified;
+            let interactive = estimate_interactive_turn_cost(&session, &session.turns[0], period)
+                .expect("interactive cost");
+            let workflow =
+                estimate_step_cost_result_at(&workflow_step, period).expect("workflow cost");
+
+            assert_cost(workflow.amount(), expected);
+            assert_eq!(workflow, interactive);
+        }
     }
 
     #[test]
     fn only_served_snapshots_and_fine_tuned_bases_are_priced() {
         for (model, input_price, approximate) in [
+            ("gpt-6.3-astra-2026-12-12", 8.0, true),
             ("gpt-4o-2024-08-06", 2.5, false),
             ("gpt-4o-2024-11-20", 2.5, false),
             ("gpt-4o-2027-03-02", 2.5, true),
@@ -1827,7 +1866,19 @@ mod tests {
 
     #[test]
     fn model_and_context_select_published_tier_rates() {
+        let verified = |model, tier, input| {
+            let request = request_usage(model, tier, input, 0, Some(0), 0);
+            estimate_request_cost(
+                &request,
+                Provider::OpenAi,
+                None,
+                None,
+                PricingPeriod::Verified,
+            )
+        };
         for (model, tier, input, expected) in [
+            ("openai/GPT_6.3_ASTRA", "codex_default", 100_000, 0.8),
+            ("gpt-6.3-astra", "priority", 100_000, 1.6),
             ("gpt-6.2-astra", "standard", 272_000, 2.176),
             ("gpt-6.2-astra", "standard", 272_001, 4.352016),
             ("gpt-6.2-sol", "fast", 272_001, 2.176008),
@@ -1837,27 +1888,26 @@ mod tests {
             ("gpt-5-mini", "fast", 100_000, 0.045),
             ("gpt-5.4-nano", "batch", 100_000, 0.01),
         ] {
-            let result = interactive_result(&[request_usage(model, tier, input, 0, Some(0), 0)]);
+            let result = verified(model, tier, input);
             assert_cost(result.amount(), expected);
             assert!(!result.is_incomplete());
         }
         for (model, tier, input) in [
+            ("gpt-6.3-astra", "flex", 100),
+            ("gpt-6.3-astra", "ultrafast", 100),
+            ("gpt-6.3-astra", "scale", 100),
             ("gpt-6.2-astra", "flex", 100),
             ("gpt-5.5", "fast", 272_001),
             ("codex-mini-latest", "ultrafast", 100),
             ("gpt-5.5", "scale", 100),
             ("gpt-5.5", "unknown-tier", 100),
         ] {
-            let result = interactive_result(&[request_usage(model, tier, input, 0, Some(0), 0)]);
+            let result = verified(model, tier, input);
             assert_eq!(result.amount(), None);
             assert_eq!(result.unpriced_usage.tokens_read, input);
         }
-        {
-            let tier = "";
-            let result =
-                interactive_result(&[request_usage("gpt-5.5", tier, 100_000, 0, Some(0), 0)]);
-            assert_eq!(result.text().as_deref(), Some("~$0.50"));
-        }
+        let result = verified("gpt-5.5", "", 100_000);
+        assert_eq!(result.text().as_deref(), Some("~$0.50"));
     }
 
     #[test]

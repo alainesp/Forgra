@@ -1,4 +1,4 @@
-//! Direct OpenAI USD per million tokens. All source groups verified 2026-11-21.
+//! Direct OpenAI USD per million tokens. Verified 2026-11-21 unless noted.
 //! IDs and snapshots reconciled with https://developers.openai.com/api/docs/models/all.md
 //! and https://developers.openai.com/api/docs/deprecations.md.
 
@@ -10,6 +10,12 @@ pub(super) const MODELS: &[Model] = &[
     // Flagship pricing tables, including Fast, Batch, Flex and Ultrafast list prices.
     // Additional retired Fast rates and short-context exclusions: https://openai.com/api-fast-mode/
     // https://developers.openai.com/api/docs/pricing.md
+    // GPT-6.3 Astra verified 2026-12-12.
+    model(&["gpt-6.3-astra"], &[
+        (Standard, Split(writes(8.0, 0.4, 10.0, 20.0, 40.0), writes(16.0, 0.8, 20.0, 40.0, 60.0))),
+        (Batch, Split(writes(4.0, 0.2, 5.0, 10.0, 20.0), writes(8.0, 0.4, 10.0, 20.0, 30.0))),
+        (Fast, Split(writes(16.0, 0.8, 20.0, 40.0, 80.0), writes(32.0, 1.6, 40.0, 80.0, 120.0))),
+    ]),
     model(&["gpt-6.2-astra"], &[
         (Standard, Split(writes(8.0, 0.4, 10.0, 20.0, 40.0), writes(16.0, 0.8, 20.0, 40.0, 60.0))),
         (Batch, Split(writes(4.0, 0.2, 5.0, 10.0, 20.0), writes(8.0, 0.4, 10.0, 20.0, 30.0))),

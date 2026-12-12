@@ -139,17 +139,13 @@ where
         match send_response_once(build_request(), label, config) {
             Ok(response) => return Ok(response),
             Err(error) => {
-                let retryable = retry_policy == HttpRetryPolicy::Idempotent
-                    && attempt < attempts
-                    && http_error_is_retryable(&error);
-                if !retryable {
+                if retry_policy != HttpRetryPolicy::Idempotent || attempt == attempts {
                     return Err(error);
                 }
-                let retry_after = retry_after_delay(&error);
-                thread::sleep(retry_after.unwrap_or(backoff));
-                if retry_after.is_none() {
-                    backoff = backoff.saturating_mul(2);
-                }
+                let Some(delay) = retry_delay(&error, &mut backoff) else {
+                    return Err(error);
+                };
+                thread::sleep(delay);
             }
         }
     }
@@ -204,14 +200,15 @@ fn send_response_once(
     let response_head = response_head.ok_or_else(|| anyhow::anyhow!("calling {label} failed"))?;
     let text = String::from_utf8_lossy(&body).into_owned();
     if !response_head.status.is_success() {
-        bail!(RetryableHttpStatus {
+        bail!(HttpStatusError {
             label: label.to_owned(),
             status: response_head.status,
             text,
             body_truncated,
             retry_after: response_head
-                .retry_after
-                .as_deref()
+                .headers
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
                 .and_then(|value| parse_retry_after(value, config.max_retry_after)),
         });
     }
@@ -231,7 +228,6 @@ enum HttpAttemptEvent {
 struct HttpResponseHead {
     status: StatusCode,
     content_length: Option<u64>,
-    retry_after: Option<String>,
     headers: HeaderMap,
 }
 
@@ -270,11 +266,6 @@ fn run_http_attempt_worker(
     let head = HttpResponseHead {
         status: response.status(),
         content_length: response.content_length(),
-        retry_after: response
-            .headers()
-            .get(RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned),
         headers: response.headers().clone(),
     };
     let status = head.status;
@@ -405,30 +396,32 @@ fn attempt_timeout_error<T>(
     }
 }
 
-fn http_error_is_retryable(error: &anyhow::Error) -> bool {
-    if let Some(reqwest_error) = error.downcast_ref::<reqwest::Error>() {
-        return reqwest_error.is_connect() || reqwest_error.is_timeout();
-    }
-    if let Some(status_error) = error.downcast_ref::<RetryableHttpStatus>() {
-        return matches!(
-            status_error.status,
+fn retry_delay(error: &anyhow::Error, backoff: &mut Duration) -> Option<Duration> {
+    if let Some(response) = error.downcast_ref::<HttpStatusError>() {
+        if !matches!(
+            response.status,
             StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
-        ) || status_error.status.is_server_error();
+        ) && !response.status.is_server_error()
+        {
+            return None;
+        }
+        if let Some(delay) = response.retry_after {
+            return Some(delay);
+        }
+    } else {
+        let transient = error.is::<ReadIdleTimeout>()
+            || error.is::<RequestTimeout>()
+            || error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|error| error.is_connect() || error.is_timeout());
+        if !transient {
+            return None;
+        }
     }
-    if error.downcast_ref::<ReadIdleTimeout>().is_some() {
-        return true;
-    }
-    if error.downcast_ref::<RequestTimeout>().is_some() {
-        return true;
-    }
-    false
-}
 
-fn retry_after_delay(error: &anyhow::Error) -> Option<Duration> {
-    let status = error.downcast_ref::<RetryableHttpStatus>()?;
-    (status.status == StatusCode::TOO_MANY_REQUESTS)
-        .then_some(status.retry_after)
-        .flatten()
+    let delay = *backoff;
+    *backoff = delay.saturating_mul(2);
+    Some(delay)
 }
 
 fn parse_retry_after(value: &str, max_retry_after: Duration) -> Option<Duration> {
@@ -456,7 +449,7 @@ fn parse_retry_after_with_now(
 }
 
 #[derive(Debug)]
-struct RetryableHttpStatus {
+struct HttpStatusError {
     label: String,
     status: StatusCode,
     text: String,
@@ -464,7 +457,7 @@ struct RetryableHttpStatus {
     retry_after: Option<Duration>,
 }
 
-impl std::fmt::Display for RetryableHttpStatus {
+impl std::fmt::Display for HttpStatusError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = self.text.trim();
         let truncated = if self.body_truncated {
@@ -483,7 +476,7 @@ impl std::fmt::Display for RetryableHttpStatus {
     }
 }
 
-impl std::error::Error for RetryableHttpStatus {}
+impl std::error::Error for HttpStatusError {}
 
 #[derive(Debug)]
 struct ResponseBodyTooLarge {
@@ -853,6 +846,41 @@ mod tests {
         assert_eq!(text, "ok");
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert!(started.elapsed() >= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn retry_after_applies_only_to_retryable_statuses_and_preserves_backoff() {
+        let delay = Duration::from_secs(7);
+        let mut backoff = DEFAULT_INITIAL_BACKOFF;
+        let error = |status, retry_after| {
+            anyhow::Error::new(HttpStatusError {
+                label: "test".to_owned(),
+                status,
+                text: String::new(),
+                body_truncated: false,
+                retry_after,
+            })
+        };
+        for status in [
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let response = error(status, Some(delay));
+            assert_eq!(
+                retry_delay(&response, &mut backoff),
+                Some(delay),
+                "{status}"
+            );
+        }
+        let invalid = error(StatusCode::BAD_REQUEST, Some(delay));
+        assert_eq!(retry_delay(&invalid, &mut backoff), None);
+        let fallback = error(StatusCode::SERVICE_UNAVAILABLE, None);
+        assert_eq!(
+            retry_delay(&fallback, &mut backoff),
+            Some(DEFAULT_INITIAL_BACKOFF)
+        );
+        assert_eq!(backoff, DEFAULT_INITIAL_BACKOFF * 2);
     }
 
     #[test]

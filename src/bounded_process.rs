@@ -151,7 +151,7 @@ async fn wait_for_async_output(
     options: ProcessOptions<TokioInstant>,
     cancellation_token: Option<&CancellationToken>,
 ) -> Result<Output> {
-    let mut readers = AsyncOutputReaders::spawn(child.stdout.take(), child.stderr.take());
+    let readers = AsyncOutputReaders::spawn(child.stdout.take(), child.stderr.take());
 
     let status_result = wait_for_async_status(
         &mut child,
@@ -164,35 +164,22 @@ async fn wait_for_async_output(
 
     let status = match status_result {
         Ok(status) => status,
-        Err(error) => {
+        Err(mut error) => {
             // A retry must not race the process that just timed out or was
             // cancelled. In particular, Windows can keep built executables
             // locked until the process handle has observed termination.
             let _ = child.wait().await;
             let _ = process_tree.root_exited();
-            match error.downcast::<BoundedProcessTimeout>() {
-                Ok(timeout) => {
-                    let (stdout, stderr) =
-                        readers.collect_after_termination(options.termination).await;
-                    return Err(BoundedProcessTimeout::new(
-                        timeout.label,
-                        timeout.timeout,
-                        stdout,
-                        stderr,
-                    )
-                    .into());
-                }
-                Err(error) => {
-                    readers.abort();
-                    return Err(error);
-                }
+            if let Some(timeout) = error.downcast_mut::<BoundedProcessTimeout>() {
+                (timeout.stdout, timeout.stderr) =
+                    readers.collect_after_termination(options.termination).await;
             }
+            return Err(error);
         }
     };
-    if let Err(error) = process_tree.root_exited() {
-        readers.abort();
-        return Err(error).with_context(|| format!("terminating surviving descendants of {label}"));
-    }
+    process_tree
+        .root_exited()
+        .with_context(|| format!("terminating surviving descendants of {label}"))?;
 
     let (stdout, stderr) = readers
         .read_after_exit(
@@ -392,80 +379,65 @@ impl AsyncOutputReaders {
     }
 
     async fn read_after_exit(
-        &mut self,
+        mut self,
         cancellation_token: Option<&CancellationToken>,
         label: &str,
         deadline: TokioInstant,
         timeout: Duration,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
-        let stdout = read_async_stream(
-            &mut self.stdout,
-            &mut self.stderr,
-            cancellation_token,
-            label,
-            deadline,
-            timeout,
-        )
-        .await?;
-        let stderr = match read_async_stream(
-            &mut self.stderr,
-            &mut self.stdout,
-            cancellation_token,
-            label,
-            deadline,
-            timeout,
-        )
-        .await
-        {
-            Ok(stderr) => stderr,
-            Err(error) => match error.downcast::<BoundedProcessTimeout>() {
-                Ok(timeout_error) => {
-                    return Err(BoundedProcessTimeout::new(
-                        timeout_error.label,
-                        timeout_error.timeout,
-                        stdout,
-                        timeout_error.stderr,
-                    )
-                    .into());
-                }
-                Err(error) => return Err(error),
-            },
-        };
-        Ok((stdout, stderr))
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        tokio::select! {
+            // Collect already completed readers before reporting an expired deadline.
+            biased;
+            _ = pending_cancellation(cancellation_token) => Err(anyhow!("aborted by user")),
+            result = async {
+                tokio::try_join!(
+                    read_async_stream(&mut self.stdout, &mut stdout, label),
+                    read_async_stream(&mut self.stderr, &mut stderr, label),
+                )
+            } => {
+                result?;
+                Ok((stdout, stderr))
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                Err(BoundedProcessTimeout::new(label, timeout, stdout, stderr).into())
+            }
+        }
     }
 
     async fn collect_after_termination(
-        &mut self,
+        mut self,
         termination: ProcessTermination,
     ) -> (Vec<u8>, Vec<u8>) {
-        if termination.should_wait_for_output_after_termination() {
-            (
-                collect_killed_async_stream(&mut self.stdout).await,
-                collect_killed_async_stream(&mut self.stderr).await,
-            )
-        } else {
-            self.abort();
-            (Vec::new(), Vec::new())
-        }
-    }
-
-    fn abort(&mut self) {
-        abort_async_stream(&mut self.stdout);
-        abort_async_stream(&mut self.stderr);
+        (
+            collect_killed_async_stream(&mut self.stdout, termination).await,
+            collect_killed_async_stream(&mut self.stderr, termination).await,
+        )
     }
 }
 
-async fn collect_killed_async_stream(task: &mut Option<AsyncReaderTask>) -> Vec<u8> {
-    let Some(mut handle) = task.take() else {
+impl Drop for AsyncOutputReaders {
+    fn drop(&mut self) {
+        for task in [&self.stdout, &self.stderr].into_iter().flatten() {
+            task.abort();
+        }
+    }
+}
+
+async fn collect_killed_async_stream(
+    task: &mut Option<AsyncReaderTask>,
+    termination: ProcessTermination,
+) -> Vec<u8> {
+    let Some(handle) = task else {
         return Vec::new();
     };
-    match tokio::time::timeout(KILLED_BLOCKING_OUTPUT_DRAIN_TIMEOUT, &mut handle).await {
+    if !termination.should_wait_for_output_after_termination() && !handle.is_finished() {
+        return Vec::new();
+    }
+    match tokio::time::timeout(KILLED_BLOCKING_OUTPUT_DRAIN_TIMEOUT, handle).await {
         Ok(Ok(Ok(output))) => output,
-        Ok(_) => Vec::new(),
-        Err(_) => {
-            handle.abort();
-            Vec::new()
-        }
+        _ => Vec::new(),
     }
 }
 
@@ -523,52 +495,17 @@ async fn pending_cancellation(cancellation_token: Option<&CancellationToken>) {
 }
 
 async fn read_async_stream(
-    task: &mut Option<tokio::task::JoinHandle<io::Result<Vec<u8>>>>,
-    other_task: &mut Option<tokio::task::JoinHandle<io::Result<Vec<u8>>>>,
-    cancellation_token: Option<&CancellationToken>,
+    task: &mut Option<AsyncReaderTask>,
+    output: &mut Vec<u8>,
     label: &str,
-    deadline: TokioInstant,
-    timeout: Duration,
-) -> Result<Vec<u8>> {
-    let Some(mut task) = task.take() else {
-        return Ok(Vec::new());
-    };
-    let timeout_sleep = tokio::time::sleep_until(deadline);
-    let cancellation = pending_cancellation(cancellation_token);
-    tokio::pin!(timeout_sleep);
-    tokio::pin!(cancellation);
-    let result = tokio::select! {
-        _ = &mut cancellation => {
-            task.abort();
-            abort_async_stream(other_task);
-            Err(anyhow!("aborted by user"))
-        }
-        _ = &mut timeout_sleep => {
-            task.abort();
-            abort_async_stream(other_task);
-            Err(BoundedProcessTimeout::new(
-                label,
-                timeout,
-                Vec::new(),
-                Vec::new(),
-            ).into())
-        }
-        result = &mut task => {
-            result
-                .context("joining process output reader")?
-                .with_context(|| format!("reading {label} output"))
-        }
-    };
-    if result.is_err() {
-        abort_async_stream(other_task);
+) -> Result<()> {
+    if let Some(task) = task {
+        *output = task
+            .await
+            .context("joining process output reader")?
+            .with_context(|| format!("reading {label} output"))?;
     }
-    result
-}
-
-fn abort_async_stream(task: &mut Option<tokio::task::JoinHandle<io::Result<Vec<u8>>>>) {
-    if let Some(task) = task.take() {
-        task.abort();
-    }
+    Ok(())
 }
 
 enum ProcessRoot<'a> {
@@ -1007,6 +944,54 @@ mod tests {
         let stderr = String::from_utf8_lossy(&timeout.stderr);
         assert!(stdout.contains(STDOUT_MARKER), "stdout was {stdout:?}");
         assert!(stderr.contains(STDERR_MARKER), "stderr was {stderr:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn async_output_timeout_keeps_the_completed_stream() {
+        let timeout = Duration::from_secs(5);
+        for stdout_pending in [true, false] {
+            let (_writer, pending) = tokio::io::duplex(1);
+            let readers = if stdout_pending {
+                AsyncOutputReaders::spawn(Some(pending), Some(STDERR_MARKER.as_bytes()))
+            } else {
+                AsyncOutputReaders::spawn(Some(STDOUT_MARKER.as_bytes()), Some(pending))
+            };
+            let deadline = TokioInstant::now() + timeout;
+            let error = readers
+                .read_after_exit(None, "output test", deadline, timeout)
+                .await
+                .unwrap_err()
+                .downcast::<BoundedProcessTimeout>()
+                .unwrap();
+
+            assert_eq!(TokioInstant::now(), deadline);
+            assert_eq!(error.label, "output test");
+            assert_eq!(error.timeout, timeout);
+            if stdout_pending {
+                assert!(error.stdout.is_empty());
+                assert_eq!(error.stderr, STDERR_MARKER.as_bytes());
+            } else {
+                assert_eq!(error.stdout, STDOUT_MARKER.as_bytes());
+                assert!(error.stderr.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn async_child_only_timeout_collects_completed_output_without_waiting_for_eof() {
+        let (_writer, pending) = tokio::io::duplex(1);
+        let readers = AsyncOutputReaders::spawn(Some(pending), Some(STDERR_MARKER.as_bytes()));
+        // Let the in-memory reader finish before simulating child termination.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(readers.stderr.as_ref().unwrap().is_finished());
+
+        let start = TokioInstant::now();
+        let (stdout, stderr) = readers
+            .collect_after_termination(ProcessTermination::ChildOnly)
+            .await;
+        assert_eq!(TokioInstant::now(), start);
+        assert!(stdout.is_empty());
+        assert_eq!(stderr, STDERR_MARKER.as_bytes());
     }
 
     #[tokio::test]

@@ -38,30 +38,6 @@ use crate::task_runner::{
 use crate::workflows::built_in_registry;
 use crate::workflows::types::WorkflowInput;
 
-struct DurationUnit {
-    suffix: char,
-    make: fn(i64) -> time::Duration,
-}
-
-const DURATION_UNITS: &[DurationUnit] = &[
-    DurationUnit {
-        suffix: 's',
-        make: time::Duration::seconds,
-    },
-    DurationUnit {
-        suffix: 'm',
-        make: time::Duration::minutes,
-    },
-    DurationUnit {
-        suffix: 'h',
-        make: time::Duration::hours,
-    },
-    DurationUnit {
-        suffix: 'd',
-        make: time::Duration::days,
-    },
-];
-
 const ASK_WORKFLOW_ID: &str = "ask";
 const ASK_STEP_ID: &str = "ask";
 
@@ -412,7 +388,7 @@ struct AnswerArgs {
 
 #[derive(Debug, Args)]
 struct CleanupArgs {
-    #[arg(long = "task")]
+    #[arg(long, conflicts_with = "older_than")]
     task: Option<Uuid>,
     #[arg(long)]
     older_than: Option<String>,
@@ -1413,42 +1389,47 @@ fn cleanup(
     older_than: Option<&str>,
     force: bool,
 ) -> Result<usize> {
-    if let Some(task) = task {
-        if force {
-            cleanup_task_forced(base, task)?;
-        } else {
-            cleanup_task(base, task)?;
+    match (task, older_than) {
+        (Some(task), None) => {
+            if force {
+                cleanup_task_forced(base, task)?;
+            } else {
+                cleanup_task(base, task)?;
+            }
+            Ok(1)
         }
-        return Ok(1);
+        (None, _) if force => bail!("cleanup --force requires --task"),
+        (None, Some(age)) => {
+            let cutoff = OffsetDateTime::now_utc()
+                .checked_sub(parse_duration(age)?)
+                .ok_or_else(|| anyhow!("duration '{age}' is out of range"))?;
+            cleanup_tasks_older_than(base, cutoff)
+        }
+        _ => bail!("cleanup requires exactly one of --task or --older-than"),
     }
-
-    if force {
-        bail!("cleanup --force requires --task");
-    }
-    let older_than =
-        older_than.ok_or_else(|| anyhow!("cleanup requires --task or --older-than"))?;
-    let cutoff = OffsetDateTime::now_utc() - parse_duration(older_than)?;
-    cleanup_tasks_older_than(base, cutoff)
 }
 
 fn parse_duration(text: &str) -> Result<time::Duration> {
-    if text.is_empty() {
-        bail!("duration cannot be empty");
-    }
-    let unit = DURATION_UNITS
-        .iter()
-        .find(|unit| text.ends_with(unit.suffix))
-        .ok_or_else(|| anyhow!("duration must end in s, m, h, or d"))?;
-    let number = text
-        .strip_suffix(unit.suffix)
-        .expect("duration unit suffix was matched");
-    let value: i64 = number
+    let mut chars = text.chars();
+    let seconds_per_unit = match chars.next_back() {
+        Some('s') => 1,
+        Some('m') => 60,
+        Some('h') => 3_600,
+        Some('d') => 86_400,
+        Some(_) => bail!("duration must end in s, m, h, or d"),
+        None => bail!("duration cannot be empty"),
+    };
+    let value: i64 = chars
+        .as_str()
         .parse()
         .with_context(|| format!("invalid duration '{text}'"))?;
     if value <= 0 {
         bail!("duration must be positive");
     }
-    Ok((unit.make)(value))
+    value
+        .checked_mul(seconds_per_unit)
+        .map(time::Duration::seconds)
+        .ok_or_else(|| anyhow!("duration '{text}' is out of range"))
 }
 
 #[cfg(test)]
@@ -2129,6 +2110,32 @@ mod tests {
             allow_dirty: true,
         };
         assert_eq!(item.title(), "remote sync");
+    }
+
+    #[test]
+    fn cleanup_rejects_a_task_with_an_age_filter() {
+        let task = Uuid::new_v4().to_string();
+        let args = [
+            "forgra",
+            "task",
+            "cleanup",
+            "--task",
+            &task,
+            "--older-than",
+            "1d",
+        ];
+        for force in [None, Some("--force")] {
+            let error = Cli::try_parse_from(args.into_iter().chain(force)).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn cleanup_rejects_out_of_range_ages() {
+        let (_temp, root) = temp_utf8_dir();
+        for age in ["9223372036854775807s", "9223372036854775807d"] {
+            assert!(cleanup(&root, None, Some(age), false).is_err());
+        }
     }
 
     #[test]

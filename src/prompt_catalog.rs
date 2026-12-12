@@ -1537,8 +1537,10 @@ Do not guess when intent is ambiguous or recovery fails technically.
 ## Output Contract
 Return exactly one JSON object with no Markdown fences or surrounding prose. Fields: `resolved` (boolean), `summary` (non-empty string), `remaining_paths` (unique paths from the original conflict set), and `blocker` (null, or an object with `kind` = `intent_ambiguity` or `technical`, non-empty `summary`, and `question`). Success requires true, no remaining paths, and null blocker. Failure requires false, at least one remaining path, and a blocker; ambiguity requires a non-empty question, while technical failure requires null."#;
 
-const PLAN_PROMPT_TEMPLATE: &str = "{{user_prompt}}
+const PLAN_PROMPT_TEMPLATE: &str = "## User Prompt
+{{user_prompt}}
 
+## Interview Instructions
 Interview me relentlessly about every aspect of this plan until we reach a shared understanding. Walk down each branch of the design tree, resolving dependencies between decisions one-by-one. For each question, provide your recommended answer.
 
 Ask the questions one at a time.
@@ -2679,8 +2681,8 @@ mod tests {
     fn compiled_prompt_default_size_records_the_simplification() {
         const BASELINE_CHARACTERS: usize = 28_091;
         const BASELINE_WORDS: usize = 3_684;
-        const SIMPLIFIED_CHARACTERS: usize = 17_044;
-        const SIMPLIFIED_WORDS: usize = 2_156;
+        const SIMPLIFIED_CHARACTERS: usize = 17_126;
+        const SIMPLIFIED_WORDS: usize = 2_168;
 
         let definitions = compiled_definitions().unwrap();
         let characters = definitions
@@ -2772,19 +2774,19 @@ mod tests {
             let definition = catalog.definition(id).unwrap();
             assert_eq!(definition.supported_variable_names(), supported);
 
-            let user_prompt = "Plan the requested change.";
+            let user_prompt = "Plan the requested change.\nKeep {{input_json}} literal.";
             let values = PromptValues::new()
                 .with("user_prompt", user_prompt)
                 .with("input_json", r#"{"delivery":"local"}"#);
-            let expected = [
-                user_prompt,
-                "Interview me relentlessly about every aspect of this plan until we reach a shared understanding. \
+            let expected = format!(
+                "## User Prompt\n{user_prompt}\n\n\
+                 ## Interview Instructions\n\
+                 Interview me relentlessly about every aspect of this plan until we reach a shared understanding. \
                  Walk down each branch of the design tree, resolving dependencies between decisions one-by-one. \
-                 For each question, provide your recommended answer.",
-                "Ask the questions one at a time.",
-                "If a question can be answered by exploring the codebase, explore the codebase instead.",
-            ]
-            .join("\n\n");
+                 For each question, provide your recommended answer.\n\n\
+                 Ask the questions one at a time.\n\n\
+                 If a question can be answered by exploring the codebase, explore the codebase instead."
+            );
             assert_eq!(catalog.render(id, None, &values).unwrap(), expected, "{id}");
 
             let custom = "{{user_prompt}}\nRuntime: {{input_json}}";

@@ -41,6 +41,8 @@ The Implement transcript records how many files changed or why formatting was sk
 
 Newly prepared Ask tasks use the built-in `workflow.ask.ask` template unless a project override in `.forgra/prompts.json` takes precedence. The template places the user's text verbatim under `## User Prompt`, followed by `## Constraints` (read only, no repository edits) and `## Output Contract` (a non-empty Markdown answer). Resumed and retried tasks use the template frozen at preparation.
 
+The Plan step and the interactive Plan preset share a default template. It places the user's request under `## User Prompt` and the guidance for asking questions under `## Interview Instructions`.
+
 Hidden workflows are registered support mechanisms, not public launch choices:
 
 | ID | Owner and purpose |

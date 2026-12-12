@@ -17154,9 +17154,17 @@ exit 1
         }
 
         let requests = fake.requests();
-        assert!(requests[0].prompt.starts_with("$source-skill test"));
-        assert!(requests[1].prompt.starts_with("test"));
-        assert!(requests[2].prompt.starts_with("$override-skill test"));
+        assert!(
+            requests[0]
+                .prompt
+                .starts_with("$source-skill ## User Prompt\ntest")
+        );
+        assert!(requests[1].prompt.starts_with("## User Prompt\ntest"));
+        assert!(
+            requests[2]
+                .prompt
+                .starts_with("$override-skill ## User Prompt\ntest")
+        );
     }
 
     #[tokio::test]
@@ -17192,7 +17200,7 @@ exit 1
 
         let store = ArtifactStore::open(&target, completed.task_id).unwrap();
         let prompt = fs::read_to_string(store.prompt_path("plan")).unwrap();
-        assert!(prompt.starts_with("$source-skill test"));
+        assert!(prompt.starts_with("$source-skill ## User Prompt\ntest"));
         assert!(prompt.contains("Respond with JSON matching this schema:"));
     }
 

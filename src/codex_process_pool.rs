@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::Value;
-use tokio::sync::{Mutex as TokioMutex, OwnedMutexGuard, oneshot};
+use tokio::sync::{Mutex as TokioMutex, OwnedMutexGuard, mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::artifacts::normalize_existing_dir;
@@ -73,30 +73,16 @@ struct CodexProcessPoolEntry {
 pub struct CodexProcessOwner {
     pool: Weak<CodexProcessPool>,
     key: String,
+    lease: CodexProcessPoolLease,
 }
 
 pub(crate) struct CodexPooledClient {
+    owner: Arc<CodexProcessOwner>,
     pool: Arc<CodexProcessPool>,
-    key: String,
     worker: Arc<CodexWorkerHandle>,
     checkout_kind: CodexProcessCheckoutKind,
     _serialization: OwnedMutexGuard<()>,
-    lease: CodexPooledClientLease,
     poisoned: Option<String>,
-}
-
-enum CodexPooledClientLease {
-    Owned { _owner: Arc<CodexProcessOwner> },
-    Borrowed,
-}
-
-impl CodexPooledClientLease {
-    fn release_kind(&self) -> Option<CodexProcessPoolLease> {
-        match self {
-            Self::Owned { .. } => None,
-            Self::Borrowed => Some(CodexProcessPoolLease::Borrower),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -142,7 +128,7 @@ impl CodexProcessPoolEntry {
 
 #[derive(Debug)]
 struct CodexWorkerHandle {
-    sender: std_mpsc::Sender<CodexWorkerCommand>,
+    sender: mpsc::UnboundedSender<CodexWorkerCommand>,
     lock: Arc<TokioMutex<()>>,
 }
 
@@ -263,12 +249,27 @@ impl CodexProcessPool {
         cwd: &Utf8Path,
         environment: ProjectCommandEnvironment,
     ) -> Result<Arc<CodexProcessOwner>> {
+        self.retain_entry(cwd, environment, CodexProcessPoolLease::Owner)
+    }
+
+    fn retain_entry(
+        self: &Arc<Self>,
+        cwd: &Utf8Path,
+        environment: ProjectCommandEnvironment,
+        lease: CodexProcessPoolLease,
+    ) -> Result<Arc<CodexProcessOwner>> {
         let normalized = normalize_codex_process_cwd(cwd)?;
         let key = codex_process_key_for_normalized_with_environment(&normalized, &environment);
-        self.retain_entry(&key, normalized, environment, CodexProcessPoolLease::Owner);
+        self.inner
+            .lock()
+            .expect("codex process pool lock")
+            .entry(key.clone())
+            .or_insert_with(|| CodexProcessPoolEntry::new(normalized, environment))
+            .retain(lease);
         Ok(Arc::new(CodexProcessOwner {
             pool: Arc::downgrade(self),
             key,
+            lease,
         }))
     }
 
@@ -278,12 +279,11 @@ impl CodexProcessPool {
     ) -> Result<CodexPooledClient> {
         let (worker, serialization) = self.checkout_current_worker(&owner.key).await?;
         Ok(CodexPooledClient {
+            owner,
             pool: self.clone(),
-            key: owner.key.clone(),
             worker: worker.handle,
             checkout_kind: worker.kind,
             _serialization: serialization,
-            lease: CodexPooledClientLease::Owned { _owner: owner },
             poisoned: None,
         })
     }
@@ -298,30 +298,9 @@ impl CodexProcessPool {
         cwd: &Utf8Path,
         environment: ProjectCommandEnvironment,
     ) -> Result<CodexPooledClient> {
-        let normalized = normalize_codex_process_cwd(cwd)?;
-        let key = codex_process_key_for_normalized_with_environment(&normalized, &environment);
-        self.retain_entry(
-            &key,
-            normalized,
-            environment,
-            CodexProcessPoolLease::Borrower,
-        );
-        let (worker, serialization) = match self.checkout_current_worker(&key).await {
-            Ok(checkout) => checkout,
-            Err(error) => {
-                self.release_entry(&key, CodexProcessPoolLease::Borrower);
-                return Err(error);
-            }
-        };
-        Ok(CodexPooledClient {
-            pool: self.clone(),
-            key,
-            worker: worker.handle,
-            checkout_kind: worker.kind,
-            _serialization: serialization,
-            lease: CodexPooledClientLease::Borrowed,
-            poisoned: None,
-        })
+        // Own the counted lease before waiting so cancellation releases it too.
+        let borrower = self.retain_entry(cwd, environment, CodexProcessPoolLease::Borrower)?;
+        self.checkout_owned(borrower).await
     }
 
     #[cfg(test)]
@@ -396,20 +375,6 @@ impl CodexProcessPool {
         }
     }
 
-    fn retain_entry(
-        &self,
-        key: &str,
-        cwd: Utf8PathBuf,
-        environment: ProjectCommandEnvironment,
-        lease: CodexProcessPoolLease,
-    ) {
-        let mut entries = self.inner.lock().expect("codex process pool lock");
-        entries
-            .entry(key.to_owned())
-            .or_insert_with(|| CodexProcessPoolEntry::new(cwd, environment))
-            .retain(lease);
-    }
-
     fn release_entry(&self, key: &str, lease: CodexProcessPoolLease) {
         let shutdown = {
             let mut entries = self.inner.lock().expect("codex process pool lock");
@@ -481,7 +446,7 @@ impl CodexProcessOwner {
 impl Drop for CodexProcessOwner {
     fn drop(&mut self) {
         if let Some(pool) = self.pool.upgrade() {
-            pool.release_entry(&self.key, CodexProcessPoolLease::Owner);
+            pool.release_entry(&self.key, self.lease);
         }
     }
 }
@@ -672,7 +637,7 @@ impl CodexPooledClient {
     }
 
     pub(crate) fn evict(&self) {
-        self.pool.evict_worker(&self.key, &self.worker);
+        self.pool.evict_worker(&self.owner.key, &self.worker);
     }
 
     async fn call<T>(
@@ -711,17 +676,9 @@ impl CodexPooledClient {
     }
 }
 
-impl Drop for CodexPooledClient {
-    fn drop(&mut self) {
-        if let Some(lease) = self.lease.release_kind() {
-            self.pool.release_entry(&self.key, lease);
-        }
-    }
-}
-
 impl CodexWorkerHandle {
     fn spawn(info: CodexProcessInfo) -> Result<Arc<Self>> {
-        let (sender, receiver) = std_mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded_channel();
         let (startup_sender, startup_receiver) = std_mpsc::channel();
         let thread_name = format!("forgra-codex-{}", info.pool_instance_id);
         let handle = Arc::new(Self {
@@ -779,7 +736,7 @@ impl CodexWorkerHandle {
 
 fn run_codex_worker(
     info: CodexProcessInfo,
-    receiver: std_mpsc::Receiver<CodexWorkerCommand>,
+    mut receiver: mpsc::UnboundedReceiver<CodexWorkerCommand>,
     startup: std_mpsc::Sender<std::io::Result<()>>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -797,7 +754,8 @@ fn run_codex_worker(
     }
     runtime.block_on(async move {
         let mut worker = CodexWorker::new(info);
-        for command in receiver {
+        // Keep the current-thread runtime polling the stderr reader between commands.
+        while let Some(command) = receiver.recv().await {
             let shutdown = matches!(command, CodexWorkerCommand::Shutdown { .. });
             worker.handle(command).await;
             if shutdown {
@@ -1252,17 +1210,22 @@ fn main() {
                 );
             }
             "initialize" => {
-                if mode == "large-stderr" {
-                    let noise = "pooled-stderr"
-                        .repeat(LARGE_DIAGNOSTIC_SIZE / "pooled-stderr".len() + 1);
-                    eprint!("{}", &noise[..LARGE_DIAGNOSTIC_SIZE]);
-                    eprintln!("useful stderr tail");
-                }
                 write_response(
                     &mut stdout,
                     &id,
                     "{\"userAgent\":\"forgra-test\",\"codexHome\":null,\"platformFamily\":\"test\",\"platformOs\":\"test\"}",
                 );
+                if mode == "large-stderr" {
+                    stdout.flush().unwrap();
+                    while !std::path::Path::new("start-stderr").exists() {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    let noise = "pooled-stderr"
+                        .repeat(LARGE_DIAGNOSTIC_SIZE / "pooled-stderr".len() + 1);
+                    eprint!("{}", &noise[..LARGE_DIAGNOSTIC_SIZE]);
+                    eprintln!("useful stderr tail");
+                    writeln!(record, "stderr written").unwrap();
+                }
             }
             "account/rateLimits/read" | "account/rateLimitResetCredit/consume" if mode == "banked-reset" => {
                 let mut log = OpenOptions::new().append(true).create(true).open("requests.jsonl").unwrap();
@@ -1382,12 +1345,12 @@ fn json_id(line: &str) -> Option<String> {
 
     #[test]
     fn explicit_worker_shutdown_propagates_reported_failure() {
-        let (sender, receiver) = std_mpsc::channel();
+        let (sender, mut receiver) = mpsc::unbounded_channel();
         let worker = CodexWorkerHandle {
             sender,
             lock: Arc::new(TokioMutex::new(())),
         };
-        let responder = thread::spawn(move || match receiver.recv().unwrap() {
+        let responder = thread::spawn(move || match receiver.blocking_recv().unwrap() {
             CodexWorkerCommand::Shutdown { reply } => {
                 let _ = reply.send(Err(anyhow!("forced shutdown failure")));
             }
@@ -1402,12 +1365,12 @@ fn json_id(line: &str) -> Option<String> {
 
     #[test]
     fn explicit_worker_shutdown_waits_for_result_after_app_server_deadline() {
-        let (sender, receiver) = std_mpsc::channel();
+        let (sender, mut receiver) = mpsc::unbounded_channel();
         let worker = CodexWorkerHandle {
             sender,
             lock: Arc::new(TokioMutex::new(())),
         };
-        let responder = thread::spawn(move || match receiver.recv().unwrap() {
+        let responder = thread::spawn(move || match receiver.blocking_recv().unwrap() {
             CodexWorkerCommand::Shutdown { reply } => {
                 thread::sleep(CODEX_APP_SERVER_SHUTDOWN_TIMEOUT + Duration::from_millis(100));
                 let _ = reply.send(Err(anyhow!("delayed shutdown failure")));
@@ -1801,7 +1764,7 @@ fn json_id(line: &str) -> Option<String> {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn pooled_worker_stderr_tail_is_bounded_with_marker() {
+    async fn idle_worker_drains_stderr_and_bounds_the_tail_with_a_marker() {
         let shim = CodexAppServerShim::new_with_mode("large-stderr");
         let cwd = shim.workdir();
         let pool = CodexProcessPool::new();
@@ -1811,6 +1774,11 @@ fn json_id(line: &str) -> Option<String> {
         client.initialize().await.unwrap();
         assert_eq!(pool.stats().live_workers, 1);
         drop(client);
+        fs::write(cwd.join("start-stderr"), "").unwrap();
+        assert_eq!(
+            shim.wait_for_process_records(2),
+            ["spawned", "stderr written"]
+        );
         // Shutdown joins the stderr reader. The initialize reply only synchronizes stdout.
         let stderr = pool
             .shutdown_owner_worker(&owner.key)
@@ -1822,7 +1790,6 @@ fn json_id(line: &str) -> Option<String> {
         assert!(stderr.contains("useful stderr tail"));
         assert!(stderr.len() <= HARNESS_OUTPUT_TAIL_CAP + 256);
         assert_eq!(pool.stats().live_workers, 0);
-        assert_eq!(shim.wait_for_process_records(1).len(), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1878,16 +1845,16 @@ fn json_id(line: &str) -> Option<String> {
         let replay = response.interleaved.into_replay_messages();
 
         assert!(matches!(
-            replay.first(),
+            replay.get(1),
             Some(CodexAppServerMessage::Request { method, .. })
                 if method == "item/tool/requestUserInput"
         ));
-        assert!(replay.iter().any(|message| matches!(
-            message,
-            CodexAppServerMessage::Invalid { raw }
+        assert!(matches!(
+            replay.first(),
+            Some(CodexAppServerMessage::Invalid { raw })
                 if raw.contains("Codex app-server interleaved JSON-RPC truncated/dropped")
                     && raw.contains("1 oversized")
-        )));
+        ));
         assert!(
             !replay
                 .iter()
@@ -1950,6 +1917,23 @@ fn json_id(line: &str) -> Option<String> {
             vec![r#"{"method":"thread/status/changed","params":{"threadId":"thread_fake"}}"#]
         );
         assert!(client.take_raw_jsonl().await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelling_a_waiting_borrow_releases_its_lease() {
+        let temp = tempdir().unwrap();
+        let cwd = Utf8Path::from_path(temp.path()).unwrap();
+        let pool = CodexProcessPool::new();
+        let first = pool.borrow(cwd).await.unwrap();
+
+        let mut waiting = Box::pin(pool.borrow(cwd));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(waiting.as_mut().poll(&mut context).is_pending());
+        assert_eq!(pool.stats().borrowers, 2);
+        drop(waiting);
+        assert_eq!(pool.stats().borrowers, 1);
+        drop(first);
+        assert_eq!(pool.stats().entries, 0);
     }
 
     #[tokio::test(flavor = "current_thread")]

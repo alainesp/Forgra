@@ -21,10 +21,8 @@ pub(crate) fn codex_notification_transcript_event(
         "item/commandExecution/outputDelta"
         | "command/exec/outputDelta"
         | "process/outputDelta"
-        | "item/fileChange/outputDelta" => params
-            .get("delta")
-            .or_else(|| params.get("output"))
-            .and_then(Value::as_str)
+        | "item/fileChange/outputDelta" => codex_string_field(params, "delta")
+            .or_else(|| codex_string_field(params, "output"))
             .map(|delta| {
                 TranscriptEvent::tool_output(
                     Some(method.to_owned()),
@@ -35,11 +33,11 @@ pub(crate) fn codex_notification_transcript_event(
                 .with_command(codex_command_text(params))
             }),
         "warning" | "guardianWarning" | "configWarning" | "deprecationNotice" => {
-            let message = params.get("message").and_then(Value::as_str).unwrap_or(raw);
+            let message = codex_non_empty_string_field(params, "message");
             Some(TranscriptEvent::tool_output(
                 Some(method.to_owned()),
                 Some("warning".to_owned()),
-                ensure_trailing_newline(message),
+                diagnostic_body(message, raw, "Warning"),
             ))
         }
         "turn/completed" => codex_turn_error_body(params, raw).map(|body| {
@@ -157,9 +155,13 @@ impl CodexContextCompactionKey {
 
 fn codex_command_lifecycle_event(method: &str, params: &Value, item: &Value) -> TranscriptEvent {
     let status = if method == "item/started" {
-        Some("started".to_owned())
+        "started".to_owned()
+    } else if let Some(status) = codex_status_text(item) {
+        status
+    } else if codex_item_error(item).is_some() {
+        "failed".to_owned()
     } else {
-        codex_status_text(item).or_else(|| Some("completed".to_owned()))
+        "completed".to_owned()
     };
     TranscriptEvent::tool_output(
         Some(method.to_owned()),
@@ -168,12 +170,13 @@ fn codex_command_lifecycle_event(method: &str, params: &Value, item: &Value) -> 
     )
     .with_item_id(codex_item_id(params).or_else(|| codex_item_id(item)))
     .with_command(codex_command_text(params).or_else(|| codex_command_text(item)))
-    .with_status(status)
+    .with_status(Some(status))
 }
 
 fn codex_tool_output_name(method: &str, params: &Value) -> Option<String> {
-    codex_first_field(params, &["name", "command", "path"])
-        .and_then(Value::as_str)
+    ["name", "command", "path"]
+        .iter()
+        .find_map(|key| codex_non_empty_string_field(params, key))
         .map(str::to_owned)
         .or_else(|| {
             Some(
@@ -199,15 +202,11 @@ fn codex_request_name(method: &str) -> &'static str {
 }
 
 fn codex_item_id(params: &Value) -> Option<String> {
-    codex_first_field(params, &["itemId", "item_id"])
-        .or_else(|| params.get("item").and_then(|item| item.get("id")))
-        .or_else(|| params.get("id"))
-        .and_then(codex_non_empty_string)
+    codex_non_empty_string_field(params, "itemId")
+        .or_else(|| codex_non_empty_string_field(params, "item_id"))
+        .or_else(|| codex_non_empty_string_field(params.get("item")?, "id"))
+        .or_else(|| codex_non_empty_string_field(params, "id"))
         .map(str::to_owned)
-}
-
-fn codex_first_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Value> {
-    keys.iter().find_map(|key| value.get(key))
 }
 
 fn codex_string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -226,10 +225,6 @@ fn codex_item_type(item: &Value) -> Option<&str> {
     codex_non_empty_string_field(item, "type")
 }
 
-fn codex_field_text(value: &Value, keys: &[&str]) -> Option<String> {
-    codex_first_field(value, keys).and_then(json_value_display_text)
-}
-
 fn codex_command_text(params: &Value) -> Option<String> {
     if let Some(item) = params.get("item")
         && let Some(command) = codex_command_text(item)
@@ -243,12 +238,14 @@ fn codex_command_text(params: &Value) -> Option<String> {
 }
 
 fn codex_status_text(item: &Value) -> Option<String> {
-    codex_field_text(
-        item,
-        &["exit_status", "exitStatus", "exit_code", "exitCode"],
-    )
-    .map(|status| format!("exit {status}"))
-    .or_else(|| codex_field_text(item, &["status"]))
+    ["exit_status", "exitStatus", "exit_code", "exitCode"]
+        .iter()
+        .find_map(|key| match item.get(key)? {
+            Value::Number(code) => Some(format!("exit {code}")),
+            Value::String(code) if !code.trim().is_empty() => Some(format!("exit {code}")),
+            _ => None,
+        })
+        .or_else(|| codex_non_empty_string_field(item, "status").map(str::to_owned))
 }
 
 fn codex_status_body(method: &str, params: &Value, raw: &str) -> String {
@@ -285,21 +282,19 @@ fn codex_item_is_reasoning(item: &Value) -> bool {
 }
 
 fn codex_item_is_command(item: &Value) -> bool {
-    codex_first_field(
-        item,
-        &[
-            "command",
-            "cmd",
-            "commandLine",
-            "command_line",
-            "aggregated_output",
-            "exit_code",
-            "exitCode",
-            "exit_status",
-            "exitStatus",
-        ],
-    )
-    .is_some()
+    [
+        "command",
+        "cmd",
+        "commandLine",
+        "command_line",
+        "aggregated_output",
+        "exit_code",
+        "exitCode",
+        "exit_status",
+        "exitStatus",
+    ]
+    .iter()
+    .any(|key| item.get(key).is_some())
         || codex_normalized_item_kind(item).is_some_and(|kind| {
             kind.contains("command") || kind.contains("exec") || kind.contains("shell")
         })
@@ -316,19 +311,41 @@ fn codex_turn_error_body(params: &Value, raw: &str) -> Option<String> {
     if status != Some("failed") && error.is_none() {
         return None;
     }
-    let message = error
-        .and_then(|error| error.get("message"))
-        .and_then(Value::as_str)
-        .unwrap_or(raw);
-    Some(ensure_trailing_newline(message))
+    let message = error.and_then(codex_error_message);
+    Some(diagnostic_body(message, raw, "Turn failed"))
+}
+
+fn diagnostic_body(message: Option<&str>, raw: &str, fallback: &str) -> String {
+    let body = message.unwrap_or(raw);
+    ensure_trailing_newline(if body.trim().is_empty() {
+        fallback
+    } else {
+        body
+    })
+}
+
+fn codex_error_message(error: &Value) -> Option<&str> {
+    codex_non_empty_string_field(error, "message").or_else(|| codex_non_empty_string(error))
+}
+
+fn codex_item_error(item: &Value) -> Option<&Value> {
+    ["error", "failure"]
+        .iter()
+        .filter_map(|key| item.get(key))
+        .find(|error| {
+            codex_error_message(error).is_some()
+                || error
+                    .as_object()
+                    .is_some_and(|details| details.keys().any(|key| key != "message"))
+        })
 }
 
 fn codex_item_error_body(item: &Value) -> Option<String> {
-    let error = codex_first_field(item, &["error", "failure"]).filter(|value| !value.is_null())?;
-    let body = codex_string_field(error, "message")
-        .map(str::to_owned)
-        .or_else(|| json_value_display_text(error))?;
-    (!body.trim().is_empty()).then(|| ensure_trailing_newline(&body))
+    let error = codex_item_error(item)?;
+    if let Some(message) = codex_error_message(error) {
+        return Some(ensure_trailing_newline(message));
+    }
+    json_value_display_text(error).map(|text| ensure_trailing_newline(&text))
 }
 
 fn ensure_trailing_newline(text: &str) -> String {
@@ -412,6 +429,87 @@ mod tests {
             Some(TranscriptEvent::ToolOutput { name: Some(name), body, .. })
                 if name == "warning" && body == "careful\n"
         ));
+    }
+
+    #[test]
+    fn transcript_aliases_skip_unusable_metadata_and_preserve_output_whitespace() {
+        let event = codex_notification_transcript_event(
+            "process/outputDelta",
+            &json!({
+                "itemId": null, "item_id": "command-1", "id": "fallback",
+                "name": " ", "command": null, "path": "file.txt",
+                "delta": null, "output": "  \n"
+            }),
+            "",
+        )
+        .unwrap();
+        assert_eq!(event.item_id(), Some("command-1"));
+        assert_eq!(event.body(), "  \n");
+        assert!(
+            matches!(event, TranscriptEvent::ToolOutput { name: Some(name), .. } if name == "file.txt")
+        );
+        let approval = codex_request_transcript_event(
+            "item/commandExecution/requestApproval",
+            &json!({"itemId": " ", "item_id": 1, "item": {"id": "nested"}, "id": "fallback"}),
+        );
+        assert_eq!(approval.item_id(), Some("nested"));
+    }
+
+    #[test]
+    fn command_completion_prefers_exit_then_status_then_error_without_repeating_output() {
+        for (fields, expected) in [
+            (
+                json!({"exit_status": null, "exitStatus": " ", "exit_code": {}, "exitCode": 7}),
+                "exit 7",
+            ),
+            (
+                json!({"exit_status": 0, "exitCode": 7, "error": "ignored"}),
+                "exit 0",
+            ),
+            (
+                json!({"status": "cancelled", "error": "ignored"}),
+                "cancelled",
+            ),
+            (
+                json!({"status": " ", "error": null, "failure": "broken"}),
+                "failed",
+            ),
+            (json!({"error": {"message": "broken"}}), "failed"),
+            (json!({"error": null}), "completed"),
+        ] {
+            let mut item = fields;
+            item["type"] = json!("commandExecution");
+            item["aggregated_output"] = json!("already streamed");
+            let event = codex_notification_transcript_event("item/completed", &item, "").unwrap();
+            assert_eq!(event.status(), Some(expected));
+            assert_eq!(event.body(), "");
+        }
+    }
+
+    #[test]
+    fn diagnostics_prefer_usable_messages_then_raw_text_then_short_labels() {
+        let failed = json!({"turn": {"status": "failed", "error": {"message": " "}}});
+        for (method, params, raw, expected) in [
+            ("warning", json!({"message": " "}), "raw", "raw\n"),
+            ("configWarning", json!({"extra": "hidden"}), "", "Warning\n"),
+            ("turn/completed", failed.clone(), " ", "Turn failed\n"),
+            ("turn/completed", failed, "details", "details\n"),
+            (
+                "turn/completed",
+                json!({"error": "broken"}),
+                "raw",
+                "broken\n",
+            ),
+            (
+                "item/completed",
+                json!({"type": "tool", "error": {"message": " "}, "failure": {"message": "failed"}}),
+                "",
+                "failed\n",
+            ),
+        ] {
+            let event = codex_notification_transcript_event(method, &params, raw).unwrap();
+            assert_eq!(event.body(), expected);
+        }
     }
 
     #[test]

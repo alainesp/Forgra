@@ -243,6 +243,32 @@ fn run_fake_codex_app_server(mode: &str) {
                 let turn_id = codex_turn_id(turn_start_count);
                 write_success_codex_turn(&mut stdout, mode, &turn_id);
                 write_thread_read_response(&mut stdout, &id, "active");
+            } else if mode == "codex-app-heartbeat-truncated-plan" {
+                // Evict the first delta from the 1 MiB replay buffer, leaving the suffix.
+                writeln!(
+                    stdout,
+                    r#"{{"method":"item/plan/delta","params":{{"itemId":"plan","delta":"{}"}}}}"#,
+                    "a".repeat(3300)
+                )
+                .unwrap();
+                writeln!(
+                    stdout,
+                    r#"{{"method":"thread/status/changed","params":{{"padding":"{}"}}}}"#,
+                    "x".repeat(1024 * 1024 - 2048)
+                )
+                .unwrap();
+                writeln!(
+                    stdout,
+                    r#"{{"method":"item/plan/delta","params":{{"itemId":"plan","delta":"Last step"}}}}"#
+                )
+                .unwrap();
+                writeln!(
+                    stdout,
+                    r#"{{"method":"turn/completed","params":{{"turn":{{"id":"{}","status":"completed","items":[],"itemsView":"notLoaded"}}}}}}"#,
+                    codex_turn_id(turn_start_count)
+                )
+                .unwrap();
+                write_thread_read_response(&mut stdout, &id, "active");
             } else if mode == "codex-app-heartbeat-active-completes" {
                 write_thread_read_response(&mut stdout, &id, "active");
                 let turn_id = codex_turn_id(turn_start_count);
@@ -355,6 +381,7 @@ fn run_fake_codex_app_server(mode: &str) {
                 || mode == "codex-app-idle-recovery-stale-turn"
                 || mode == "codex-app-heartbeat-active-completes"
                 || mode == "codex-app-heartbeat-interleaved-completed"
+                || mode == "codex-app-heartbeat-truncated-plan"
                 || mode == "codex-app-heartbeat-interleaved-user-input"
                 || mode == "codex-app-heartbeat-interleaved-approval"
                 || mode == "codex-app-heartbeat-timeout-user-input"

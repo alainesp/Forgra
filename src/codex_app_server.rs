@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -12,6 +13,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
 use crate::bounded_process::{AsyncProcessTree, ProcessTermination, configure_async_process_group};
+use crate::codex_semantic::{codex_item_is_agent_or_plan_output, codex_notification_item};
 use crate::commands::resolve_command;
 use crate::harness_output::HARNESS_OUTPUT_TAIL_CAP;
 use crate::project_environment::ProjectCommandEnvironment;
@@ -33,6 +35,18 @@ pub struct CodexInitializeInfo {
     pub codex_home: Option<Utf8PathBuf>,
     pub platform_family: Option<String>,
     pub platform_os: Option<String>,
+}
+
+impl CodexInitializeInfo {
+    fn from_result(result: &Value) -> Self {
+        let field = |key: &str| result.get(key).and_then(Value::as_str);
+        Self {
+            user_agent: field("userAgent").unwrap_or_default().to_owned(),
+            codex_home: field("codexHome").map(Utf8PathBuf::from),
+            platform_family: field("platformFamily").map(str::to_owned),
+            platform_os: field("platformOs").map(str::to_owned),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -61,36 +75,28 @@ pub enum CodexAppServerMessage {
 
 impl CodexAppServerMessage {
     pub fn parse_raw_json_rpc(raw: String) -> Self {
-        let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        let Ok(Value::Object(mut object)) = serde_json::from_str(&raw) else {
             return Self::Invalid { raw };
         };
-        let Some(object) = value.as_object() else {
-            return Self::Invalid { raw };
-        };
-        let id = object.get("id").cloned();
-        let method = object
-            .get("method")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        match (id, method) {
-            (Some(id), Some(method)) => Self::Request {
+        match (object.remove("id"), object.remove("method")) {
+            (Some(id), Some(Value::String(method))) => Self::Request {
                 id,
                 method,
-                params: object.get("params").cloned().unwrap_or(Value::Null),
+                params: object.remove("params").unwrap_or(Value::Null),
                 raw,
             },
-            (Some(id), None) => Self::Response {
+            (Some(id), _) => Self::Response {
                 id,
-                result: object.get("result").cloned(),
-                error: object.get("error").cloned(),
+                result: object.remove("result"),
+                error: object.remove("error"),
                 raw,
             },
-            (None, Some(method)) => Self::Notification {
+            (None, Some(Value::String(method))) => Self::Notification {
                 method,
-                params: object.get("params").cloned().unwrap_or(Value::Null),
+                params: object.remove("params").unwrap_or(Value::Null),
                 raw,
             },
-            (None, None) => Self::Invalid { raw },
+            _ => Self::Invalid { raw },
         }
     }
 
@@ -155,8 +161,14 @@ impl CodexAppServerStderrTail {
     }
 
     fn to_fatal_error_text(&self) -> String {
-        let text = self.to_log_text();
-        codex_app_server_bounded_fatal_text("Codex app-server stderr", &text)
+        let cap = self.cap.min(CODEX_APP_SERVER_FATAL_DIAGNOSTIC_CAP);
+        let (tail, dropped) = bounded_utf8_tail(&self.text, cap);
+        codex_app_server_diagnostic_text(
+            "Codex app-server stderr",
+            tail,
+            self.dropped_bytes.saturating_add(dropped),
+            cap,
+        )
     }
 }
 
@@ -179,25 +191,16 @@ impl Default for CodexAppServerStderrBuffer {
 
 impl CodexAppServerStderrBuffer {
     fn push(&mut self, text: &str) {
-        if self.cap == 0 {
-            self.dropped_bytes = self.dropped_bytes.saturating_add(text.len());
-            self.text.clear();
-            return;
-        }
         self.text.push_str(text);
         let retained_cap = codex_app_server_retained_tail_cap(
             self.cap,
             self.dropped_bytes > 0 || self.text.len() > self.cap,
         );
-        if self.text.len() <= retained_cap {
-            return;
+        let (_, dropped) = bounded_utf8_tail(&self.text, retained_cap);
+        if dropped > 0 {
+            self.dropped_bytes = self.dropped_bytes.saturating_add(dropped);
+            self.text.drain(..dropped);
         }
-        let mut start = self.text.len() - retained_cap;
-        while start < self.text.len() && !self.text.is_char_boundary(start) {
-            start += 1;
-        }
-        self.dropped_bytes = self.dropped_bytes.saturating_add(start);
-        self.text.drain(..start);
     }
 
     fn take(&mut self) -> CodexAppServerStderrTail {
@@ -239,7 +242,7 @@ impl CodexAppServerDroppedMessageStats {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CodexAppServerRawJsonlTail {
-    lines: Vec<String>,
+    lines: VecDeque<String>,
     retained_bytes: usize,
     dropped: CodexAppServerDroppedMessageStats,
     cap: usize,
@@ -248,7 +251,7 @@ pub(crate) struct CodexAppServerRawJsonlTail {
 impl Default for CodexAppServerRawJsonlTail {
     fn default() -> Self {
         Self {
-            lines: Vec::new(),
+            lines: VecDeque::new(),
             retained_bytes: 0,
             dropped: CodexAppServerDroppedMessageStats::default(),
             cap: HARNESS_OUTPUT_TAIL_CAP,
@@ -259,30 +262,22 @@ impl Default for CodexAppServerRawJsonlTail {
 impl CodexAppServerRawJsonlTail {
     fn push(&mut self, raw: String) {
         let raw_len = codex_app_server_jsonl_message_len(&raw);
-        let oversized = raw_len > self.cap;
-        if self.cap == 0 || oversized {
-            self.dropped.record(raw_len, oversized);
-            return;
-        }
-        let retained_cap =
-            codex_app_server_retained_tail_cap(self.cap, !self.dropped.is_empty()).min(self.cap);
-        let target_cap = if self.retained_bytes.saturating_add(raw_len) > self.cap {
-            codex_app_server_retained_tail_cap(self.cap, true)
+        if raw_len > self.cap {
+            self.dropped.record(raw_len, true);
         } else {
-            retained_cap
-        };
-        while self.retained_bytes.saturating_add(raw_len) > target_cap {
-            if self.lines.is_empty() {
-                self.dropped.record(raw_len, false);
-                return;
-            }
-            let removed = self.lines.remove(0);
+            self.retained_bytes += raw_len;
+            self.lines.push_back(raw);
+        }
+        let target_cap = codex_app_server_retained_tail_cap(
+            self.cap,
+            self.retained_bytes > self.cap || !self.dropped.is_empty(),
+        );
+        while self.retained_bytes > target_cap {
+            let removed = self.lines.pop_front().expect("retained raw JSONL line");
             let removed_len = codex_app_server_jsonl_message_len(&removed);
-            self.retained_bytes = self.retained_bytes.saturating_sub(removed_len);
+            self.retained_bytes -= removed_len;
             self.dropped.record(removed_len, false);
         }
-        self.retained_bytes = self.retained_bytes.saturating_add(raw_len);
-        self.lines.push(raw);
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -290,7 +285,7 @@ impl CodexAppServerRawJsonlTail {
     }
 
     pub(crate) fn into_lines(self) -> Vec<String> {
-        self.lines
+        self.lines.into()
     }
 
     pub(crate) fn truncation_marker_line(&self) -> Option<String> {
@@ -304,7 +299,6 @@ pub struct CodexAppServerInterleavedMessages {
     retained_bytes: usize,
     dropped: CodexAppServerDroppedMessageStats,
     cap: usize,
-    recoverable_request_seen: bool,
 }
 
 impl Default for CodexAppServerInterleavedMessages {
@@ -314,50 +308,60 @@ impl Default for CodexAppServerInterleavedMessages {
             retained_bytes: 0,
             dropped: CodexAppServerDroppedMessageStats::default(),
             cap: HARNESS_OUTPUT_TAIL_CAP,
-            recoverable_request_seen: false,
         }
     }
 }
 
 impl CodexAppServerInterleavedMessages {
-    fn push(&mut self, message: CodexAppServerMessage) {
-        if codex_app_server_message_is_recoverable_request(&message) {
-            self.recoverable_request_seen = true;
-        }
+    fn push(&mut self, message: CodexAppServerMessage) -> Result<(), Box<CodexAppServerMessage>> {
         let raw_len = message.raw_len();
-        let control = codex_app_server_message_is_control(&message);
-        let oversized = raw_len > self.cap;
-        if !control && (self.cap == 0 || oversized) {
-            self.dropped.record(raw_len, oversized);
-            return;
+        let oversized = raw_len > self.cap && !codex_app_server_message_is_control(&message);
+        let total = self.retained_bytes + if oversized { 0 } else { raw_len };
+        let target_cap = codex_app_server_retained_tail_cap(
+            self.cap,
+            self.retained_bytes + raw_len > self.cap || !self.dropped.is_empty(),
+        );
+        // With itemsView=notLoaded, even one missing delta can turn a suffix
+        // into the final artifact. Hand the batch back intact before eviction.
+        if (oversized && is_turn_output(&message))
+            || (total > target_cap && self.would_drop_output(&message, total - target_cap))
+        {
+            return Err(Box::new(message));
         }
-        let target_cap = if self.retained_bytes.saturating_add(raw_len) > self.cap {
-            codex_app_server_retained_tail_cap(self.cap, true)
+        if oversized {
+            self.dropped.record(raw_len, true);
         } else {
-            codex_app_server_retained_tail_cap(self.cap, !self.dropped.is_empty())
-        };
-        while !control && self.retained_bytes.saturating_add(raw_len) > target_cap {
-            if !self.drop_oldest_non_control_message() {
-                self.dropped.record(raw_len, false);
-                return;
-            }
+            self.retained_bytes = total;
+            self.messages.push(message);
         }
-        self.retained_bytes = self.retained_bytes.saturating_add(raw_len);
-        self.messages.push(message);
+        if self.retained_bytes > target_cap {
+            self.messages.retain(|message| {
+                if self.retained_bytes <= target_cap || codex_app_server_message_is_control(message)
+                {
+                    return true;
+                }
+                self.retained_bytes -= message.raw_len();
+                self.dropped.record(message.raw_len(), false);
+                false
+            });
+        }
+        Ok(())
     }
 
-    fn drop_oldest_non_control_message(&mut self) -> bool {
-        let Some(index) = self
-            .messages
-            .iter()
-            .position(|message| !codex_app_server_message_is_control(message))
-        else {
-            return false;
-        };
-        let removed = self.messages.remove(index);
-        self.retained_bytes = self.retained_bytes.saturating_sub(removed.raw_len());
-        self.dropped.record(removed.raw_len(), false);
-        true
+    fn would_drop_output(&self, next: &CodexAppServerMessage, mut excess: usize) -> bool {
+        for event in self.messages.iter().chain([next]) {
+            if codex_app_server_message_is_control(event) {
+                continue;
+            }
+            if is_turn_output(event) {
+                return true;
+            }
+            if event.raw_len() >= excess {
+                break;
+            }
+            excess -= event.raw_len();
+        }
+        false
     }
 
     pub fn is_empty(&self) -> bool {
@@ -369,29 +373,19 @@ impl CodexAppServerInterleavedMessages {
     }
 
     pub(crate) fn has_recoverable_request(&self) -> bool {
-        self.recoverable_request_seen
-            || self
-                .messages
-                .iter()
-                .any(codex_app_server_message_is_recoverable_request)
+        self.messages
+            .iter()
+            .any(codex_app_server_message_is_recoverable_request)
     }
 
-    pub(crate) fn into_replay_messages(self) -> Vec<CodexAppServerMessage> {
-        let marker = self.truncation_marker_line();
-        let mut control = Vec::new();
-        let mut diagnostics = Vec::new();
-        for message in self.messages {
-            if codex_app_server_message_is_control(&message) {
-                control.push(message);
-            } else {
-                diagnostics.push(message);
-            }
+    pub(crate) fn into_replay_messages(mut self) -> Vec<CodexAppServerMessage> {
+        // Replay stops at turn completion or a pending question. Report any
+        // truncation first and keep all retained events in arrival order.
+        if let Some(raw) = self.truncation_marker_line() {
+            self.messages
+                .insert(0, CodexAppServerMessage::Invalid { raw });
         }
-        if let Some(raw) = marker {
-            control.push(CodexAppServerMessage::Invalid { raw });
-        }
-        control.extend(diagnostics);
-        control
+        self.messages
     }
 
     fn truncation_marker_line(&self) -> Option<String> {
@@ -531,12 +525,27 @@ fn codex_app_server_message_is_control(message: &CodexAppServerMessage) -> bool 
     }
 }
 
+fn is_turn_output(message: &CodexAppServerMessage) -> bool {
+    let CodexAppServerMessage::Notification { method, params, .. } = message else {
+        return false;
+    };
+    match method.as_str() {
+        "item/plan/delta" | "item/agentMessage/delta" => params["delta"].is_string(),
+        "item/completed" => codex_notification_item(params).is_some_and(|item| {
+            codex_item_is_agent_or_plan_output(item) && item["text"].is_string()
+        }),
+        _ => false,
+    }
+}
+
 pub(crate) struct CodexAppServerClient {
     child: Child,
     process_tree: AsyncProcessTree,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
-    stderr_task: JoinHandle<Result<()>>,
+    pending_message: Option<Box<CodexAppServerMessage>>,
+    abandoned_heartbeat: Option<u64>,
+    stderr_task: Option<JoinHandle<Result<()>>>,
     stderr_buffer: Arc<Mutex<CodexAppServerStderrBuffer>>,
     next_id: u64,
     raw_jsonl: CodexAppServerRawJsonlTail,
@@ -593,30 +602,16 @@ impl CodexAppServerClient {
             .take()
             .ok_or_else(|| anyhow!("codex app-server stderr unavailable"))?;
         let stderr_buffer = Arc::new(Mutex::new(CodexAppServerStderrBuffer::default()));
-        let stderr_task_buffer = stderr_buffer.clone();
-        let stderr_task = tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr);
-            let mut buffer = [0_u8; 8192];
-            loop {
-                let read = reader.read(&mut buffer).await?;
-                if read == 0 {
-                    break;
-                }
-                let text = String::from_utf8_lossy(&buffer[..read]);
-                stderr_task_buffer
-                    .lock()
-                    .expect("codex app-server stderr buffer lock")
-                    .push(&text);
-            }
-            Ok(())
-        });
+        let stderr_task = tokio::spawn(drain_stderr(stderr, stderr_buffer.clone()));
 
         Ok(Self {
             child,
             process_tree,
             stdin,
             lines: BufReader::new(stdout).lines(),
-            stderr_task,
+            pending_message: None,
+            abandoned_heartbeat: None,
+            stderr_task: Some(stderr_task),
             stderr_buffer,
             next_id: 1,
             raw_jsonl: CodexAppServerRawJsonlTail::default(),
@@ -642,25 +637,7 @@ impl CodexAppServerClient {
             .await
             .context("initializing codex app-server")?;
         self.notify("initialized").await?;
-        Ok(CodexInitializeInfo {
-            user_agent: result
-                .get("userAgent")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            codex_home: result
-                .get("codexHome")
-                .and_then(Value::as_str)
-                .map(Utf8PathBuf::from),
-            platform_family: result
-                .get("platformFamily")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            platform_os: result
-                .get("platformOs")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        })
+        Ok(CodexInitializeInfo::from_result(&result))
     }
 
     pub(crate) fn process_id(&self) -> Option<u32> {
@@ -803,18 +780,13 @@ impl CodexAppServerClient {
     ) -> Result<CodexAppServerResponseWithInterleaved> {
         let id = self.next_request_id();
         self.write_request(id, method, params).await?;
-        let response = self
-            .wait_for_response(
-                method,
-                id,
-                timeout,
-                CodexAppServerRequestWaitMode::Interleaved,
-            )
-            .await?;
-        Ok(CodexAppServerResponseWithInterleaved {
-            result: response.result,
-            interleaved: response.interleaved,
-        })
+        self.wait_for_response(
+            method,
+            id,
+            timeout,
+            CodexAppServerRequestWaitMode::Interleaved,
+        )
+        .await
     }
 
     async fn wait_for_response(
@@ -823,7 +795,7 @@ impl CodexAppServerClient {
         id: u64,
         timeout: Duration,
         mode: CodexAppServerRequestWaitMode,
-    ) -> Result<CodexAppServerWaitResponse> {
+    ) -> Result<CodexAppServerResponseWithInterleaved> {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut interleaved = CodexAppServerInterleavedMessages::default();
         loop {
@@ -879,7 +851,7 @@ impl CodexAppServerClient {
                                 }
                             };
                         }
-                        return Ok(CodexAppServerWaitResponse {
+                        return Ok(CodexAppServerResponseWithInterleaved {
                             result: result.unwrap_or(Value::Null),
                             interleaved,
                         });
@@ -891,7 +863,24 @@ impl CodexAppServerClient {
                 CodexAppServerRequestWaitMode::Plain => {
                     self.handle_plain_unmatched_message(message).await?;
                 }
-                CodexAppServerRequestWaitMode::Interleaved => interleaved.push(message),
+                CodexAppServerRequestWaitMode::Interleaved => {
+                    if let Err(pending) = interleaved.push(message) {
+                        self.pending_message = Some(pending);
+                        self.abandoned_heartbeat = Some(id);
+                        let reason = "yielding thread/read to stream Codex turn output";
+                        if interleaved.is_empty() {
+                            interleaved.messages.push(CodexAppServerMessage::Invalid {
+                                raw: reason.to_owned(),
+                            });
+                        }
+                        return Err(CodexAppServerInterleavedError::failed(
+                            method,
+                            reason,
+                            interleaved,
+                        )
+                        .into());
+                    }
+                }
             }
         }
     }
@@ -935,6 +924,23 @@ impl CodexAppServerClient {
     }
 
     pub(crate) async fn read_message(&mut self) -> Result<CodexAppServerMessage> {
+        if let Some(message) = self.pending_message.take() {
+            return Ok(*message);
+        }
+        loop {
+            let message = self.read_next_message().await?;
+            if self
+                .abandoned_heartbeat
+                .is_some_and(|id| message.matches_response_id(id))
+            {
+                self.abandoned_heartbeat = None;
+                continue;
+            }
+            return Ok(message);
+        }
+    }
+
+    async fn read_next_message(&mut self) -> Result<CodexAppServerMessage> {
         let Some(line) = self
             .lines
             .next_line()
@@ -1002,18 +1008,27 @@ impl CodexAppServerClient {
         if let Err(error) = termination {
             return Err(error).context("terminating Codex app-server process tree");
         }
-        let stderr_buffer = self.stderr_buffer.clone();
-        let result = tokio::time::timeout_at(deadline, &mut self.stderr_task)
+        tokio::time::timeout_at(deadline, self.join_stderr())
             .await
-            .context("Codex app-server stderr shutdown did not finish within 5 seconds")?
-            .unwrap_or_else(|error| {
-                Err(anyhow!("joining codex app-server stderr reader: {error}"))
-            });
-        result.map(|()| take_stderr_from_buffer(&stderr_buffer))
+            .context("Codex app-server stderr shutdown did not finish within 5 seconds")??;
+        Ok(self.take_stderr())
+    }
+
+    async fn join_stderr(&mut self) -> Result<()> {
+        let Some(task) = &mut self.stderr_task else {
+            return Ok(());
+        };
+        // A timed read may cancel this wait. Keep the handle until it completes.
+        let result = task.await;
+        self.stderr_task = None;
+        result.context("joining codex app-server stderr reader")?
     }
 
     pub(crate) fn take_stderr(&mut self) -> CodexAppServerStderrTail {
-        take_stderr_from_buffer(&self.stderr_buffer)
+        self.stderr_buffer
+            .lock()
+            .expect("codex app-server stderr buffer lock")
+            .take()
     }
 
     async fn current_stderr(&mut self) -> CodexAppServerStderrTail {
@@ -1029,20 +1044,12 @@ impl CodexAppServerClient {
                         HARNESS_OUTPUT_TAIL_CAP,
                     );
                 }
-                match (&mut self.stderr_task).await {
-                    Ok(Ok(())) => self.take_stderr(),
-                    Ok(Err(error)) => CodexAppServerStderrTail::new(
-                        codex_app_server_bounded_fatal_text(
-                            "Codex app-server stderr reader error",
-                            &format!("{error:#}"),
-                        ),
-                        0,
-                        HARNESS_OUTPUT_TAIL_CAP,
-                    ),
+                match self.join_stderr().await {
+                    Ok(()) => self.take_stderr(),
                     Err(error) => CodexAppServerStderrTail::new(
                         codex_app_server_bounded_fatal_text(
                             "Codex app-server stderr reader error",
-                            &error.to_string(),
+                            &format!("{error:#}"),
                         ),
                         0,
                         HARNESS_OUTPUT_TAIL_CAP,
@@ -1080,24 +1087,45 @@ impl CodexAppServerClient {
     }
 }
 
-struct CodexAppServerWaitResponse {
-    result: Value,
-    interleaved: CodexAppServerInterleavedMessages,
-}
-
 #[derive(Clone, Copy)]
 enum CodexAppServerRequestWaitMode {
     Plain,
     Interleaved,
 }
 
-fn take_stderr_from_buffer(
-    stderr_buffer: &Arc<Mutex<CodexAppServerStderrBuffer>>,
-) -> CodexAppServerStderrTail {
-    stderr_buffer
-        .lock()
-        .expect("codex app-server stderr buffer lock")
-        .take()
+async fn drain_stderr(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    stderr: Arc<Mutex<CodexAppServerStderrBuffer>>,
+) -> Result<()> {
+    let mut bytes = [0_u8; 8192];
+    let mut pending = 0;
+    loop {
+        let read = reader.read(&mut bytes[pending..]).await?;
+        let end = pending + read;
+        // Keep an incomplete code point for the next read. Invalid bytes and
+        // incomplete input at EOF still use the usual lossy replacement.
+        pending = 0;
+        if read != 0 {
+            // Only the last three bytes can start an incomplete UTF-8 sequence.
+            let mut rest = &bytes[end.saturating_sub(3)..end];
+            while let Err(error) = std::str::from_utf8(rest) {
+                rest = &rest[error.valid_up_to()..];
+                let Some(len) = error.error_len() else {
+                    pending = rest.len();
+                    break;
+                };
+                rest = &rest[len..];
+            }
+        }
+        stderr
+            .lock()
+            .expect("codex app-server stderr buffer lock")
+            .push(&String::from_utf8_lossy(&bytes[..end - pending]));
+        if read == 0 {
+            return Ok(());
+        }
+        bytes.copy_within(end - pending..end, 0);
+    }
 }
 
 fn codex_app_server_diagnostic_text(
@@ -1126,26 +1154,16 @@ fn codex_app_server_jsonl_message_len(raw: &str) -> usize {
 
 pub(crate) fn codex_app_server_bounded_fatal_text(label: &str, text: &str) -> String {
     let (tail, dropped_bytes) = bounded_utf8_tail(text, CODEX_APP_SERVER_FATAL_DIAGNOSTIC_CAP);
-    if dropped_bytes == 0 {
-        tail.to_owned()
-    } else {
-        format!(
-            "{label} truncated/dropped {dropped_bytes} bytes; showing last {CODEX_APP_SERVER_FATAL_DIAGNOSTIC_CAP} bytes\n{tail}"
-        )
-    }
+    codex_app_server_diagnostic_text(
+        label,
+        tail,
+        dropped_bytes,
+        CODEX_APP_SERVER_FATAL_DIAGNOSTIC_CAP,
+    )
 }
 
 fn bounded_utf8_tail(text: &str, cap: usize) -> (&str, usize) {
-    if cap == 0 {
-        return ("", text.len());
-    }
-    if text.len() <= cap {
-        return (text, 0);
-    }
-    let mut start = text.len() - cap;
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
-    }
+    let start = text.ceil_char_boundary(text.len().saturating_sub(cap));
     (&text[start..], start)
 }
 
@@ -1225,6 +1243,22 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[tokio::test]
+    async fn unexpected_exit_can_collect_stderr_then_shutdown() {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "nonexistent_test"]);
+        let mut client = CodexAppServerClient::spawn_command_with_cwd_and_environment(
+            command,
+            None,
+            &ProjectCommandEnvironment::default(),
+        )
+        .await
+        .unwrap();
+        client.child.wait().await.unwrap();
+        client.current_stderr().await;
+        client.shutdown().await.unwrap();
+    }
 
     #[cfg(windows)]
     #[tokio::test]
@@ -1403,10 +1437,115 @@ mod tests {
             "platformFamily": "windows",
             "platformOs": "windows"
         });
+        let info = CodexInitializeInfo::from_result(&result);
+        assert_eq!(info.user_agent, "forgra/0.1");
         assert_eq!(
-            result.get("userAgent").and_then(Value::as_str),
-            Some("forgra/0.1")
+            info.codex_home.as_deref(),
+            Some(Utf8Path::new("C:/Users/test/.codex"))
         );
+        assert_eq!(info.platform_family.as_deref(), Some("windows"));
+        assert_eq!(info.platform_os.as_deref(), Some("windows"));
+        let missing = CodexInitializeInfo::from_result(&json!({"codexHome": null}));
+        assert!(missing.user_agent.is_empty());
+        assert_eq!(missing.codex_home, None);
+        assert_eq!(missing.platform_family, None);
+        assert_eq!(missing.platform_os, None);
+    }
+
+    #[tokio::test]
+    async fn stderr_preserves_split_utf8_and_replaces_invalid_and_incomplete_input() {
+        let stderr = Arc::new(Mutex::new(CodexAppServerStderrBuffer::default()));
+        let prefix = "a".repeat(8191);
+        let mut bytes = format!("{prefix}🦀").into_bytes();
+        bytes.extend_from_slice(b"\xff!\xe2\x82");
+        drain_stderr(bytes.as_slice(), stderr.clone())
+            .await
+            .unwrap();
+        assert_eq!(stderr.lock().unwrap().take().text, format!("{prefix}🦀�!�"));
+    }
+
+    #[test]
+    fn fatal_stderr_counts_original_bytes_across_both_truncations() {
+        let mut stderr = CodexAppServerStderrBuffer {
+            cap: 5000,
+            ..Default::default()
+        };
+        let suffix = "x".repeat(CODEX_APP_SERVER_FATAL_DIAGNOSTIC_CAP - 1);
+        stderr.push(&format!("{}é{suffix}", "a".repeat(1000)));
+        let fatal = stderr.take().to_fatal_error_text();
+        assert!(fatal.contains("truncated/dropped 1002 bytes"));
+        assert!(fatal.ends_with(&suffix));
+    }
+
+    #[test]
+    fn replay_keeps_requests_and_completion_in_order_under_pressure() {
+        let mut messages = CodexAppServerInterleavedMessages {
+            cap: 1024,
+            ..Default::default()
+        };
+        let request = r#"{"id":1,"method":"item/tool/requestUserInput"}"#;
+        let completion = r#"{"method":"turn/completed"}"#;
+        let output = r#"{"method":"item/agentMessage/delta"}"#;
+        for raw in ["x".repeat(920).as_str(), request, output, completion] {
+            messages
+                .push(CodexAppServerMessage::parse_raw_json_rpc(raw.to_owned()))
+                .unwrap();
+        }
+        assert!(messages.has_recoverable_request());
+        let error = CodexAppServerInterleavedError::timed_out("thread/read", messages);
+        assert!(error.timed_out_thread_read_with_recoverable_request());
+        let replay = error.replay_interleaved();
+        assert!(replay[0].raw().contains("truncated/dropped 921 bytes"));
+        assert_eq!(replay[1].raw(), request);
+        assert_eq!(replay[2].raw(), output);
+        assert_eq!(replay[3].raw(), completion);
+    }
+
+    #[test]
+    fn replay_yields_before_evicting_or_discarding_final_output() {
+        for raw in [
+            r#"{"method":"item/plan/delta","params":{"delta":"first"}}"#,
+            r#"{"method":"item/agentMessage/delta","params":{"delta":"first"}}"#,
+            r#"{"method":"item/completed","params":{"item":{"type":"plan","text":"full"}}}"#,
+            r#"{"method":"item/completed","params":{"type":"agentMessage","text":"full"}}"#,
+        ] {
+            let output = CodexAppServerMessage::parse_raw_json_rpc(raw.to_owned());
+            let mut messages = CodexAppServerInterleavedMessages {
+                cap: raw.len(),
+                ..Default::default()
+            };
+            let pending = messages.push(output).unwrap_err();
+            assert!(messages.is_empty());
+            assert_eq!(pending.raw(), raw);
+
+            messages.cap = 1024;
+            messages.push(*pending).unwrap();
+            let noise = CodexAppServerMessage::Invalid {
+                raw: "x".repeat(1000),
+            };
+            let pending = messages.push(noise).unwrap_err();
+            assert_eq!(pending.raw().len(), 1000);
+            assert!(messages.dropped.is_empty());
+            assert_eq!(messages.into_replay_messages()[0].raw(), raw);
+        }
+    }
+
+    #[test]
+    fn controls_larger_than_the_budget_are_never_dropped() {
+        let mut messages = CodexAppServerInterleavedMessages {
+            cap: 1,
+            ..Default::default()
+        };
+        for raw in [
+            r#"{"id":1,"method":"future/request"}"#,
+            r#"{"method":"turn/completed"}"#,
+        ] {
+            messages
+                .push(CodexAppServerMessage::parse_raw_json_rpc(raw.to_owned()))
+                .unwrap();
+        }
+        assert_eq!(messages.messages().len(), 2);
+        assert!(messages.dropped.is_empty());
     }
 
     #[test]
@@ -1475,7 +1614,9 @@ mod tests {
         };
 
         for _ in 0..2000 {
-            interleaved.push(CodexAppServerMessage::Invalid { raw: String::new() });
+            interleaved
+                .push(CodexAppServerMessage::Invalid { raw: String::new() })
+                .unwrap();
         }
 
         assert!(!interleaved.is_empty());
@@ -1487,6 +1628,31 @@ mod tests {
         );
         assert_eq!(interleaved.retained_bytes, 512);
         assert_eq!(interleaved.messages().len(), 512);
+    }
+
+    #[test]
+    fn oversized_line_reserves_room_for_the_marker_in_a_full_tail() {
+        let mut raw = CodexAppServerRawJsonlTail {
+            cap: 1024,
+            ..Default::default()
+        };
+        let mut interleaved = CodexAppServerInterleavedMessages {
+            cap: 1024,
+            ..Default::default()
+        };
+        for line in ["x".repeat(511), "y".repeat(511), "z".repeat(1024)] {
+            raw.push(line.clone());
+            interleaved
+                .push(CodexAppServerMessage::Invalid { raw: line })
+                .unwrap();
+        }
+        assert_eq!(raw.retained_bytes, 512);
+        assert_eq!(interleaved.retained_bytes, 512);
+        assert_eq!(raw.dropped.bytes, 1025 + 512);
+        assert_eq!(raw.dropped.messages, 2);
+        assert_eq!(raw.dropped.oversized_messages, 1);
+        assert_eq!(interleaved.dropped, raw.dropped);
+        assert_eq!(raw.into_lines(), ["y".repeat(511)]);
     }
 
     #[test]
@@ -1510,9 +1676,11 @@ mod tests {
             cap: 4,
             ..Default::default()
         };
-        interleaved.push(CodexAppServerMessage::Invalid {
-            raw: "1234".to_owned(),
-        });
+        interleaved
+            .push(CodexAppServerMessage::Invalid {
+                raw: "1234".to_owned(),
+            })
+            .unwrap();
 
         assert!(!interleaved.is_empty());
         assert_eq!(

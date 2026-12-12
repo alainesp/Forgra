@@ -97,6 +97,7 @@ mod tests {
         CodexAppIdleRecoveryStaleTurn,
         CodexAppHeartbeatActiveCompletes,
         CodexAppHeartbeatInterleavedCompleted,
+        CodexAppHeartbeatTruncatedPlan,
         CodexAppHeartbeatInterleavedUserInput,
         CodexAppHeartbeatInterleavedApproval,
         CodexAppHeartbeatTimeoutUserInput,
@@ -130,6 +131,7 @@ mod tests {
                 Self::CodexAppHeartbeatInterleavedCompleted => {
                     "codex-app-heartbeat-interleaved-completed"
                 }
+                Self::CodexAppHeartbeatTruncatedPlan => "codex-app-heartbeat-truncated-plan",
                 Self::CodexAppHeartbeatInterleavedUserInput => {
                     "codex-app-heartbeat-interleaved-user-input"
                 }
@@ -2188,9 +2190,35 @@ mod tests {
             response.output,
             Some(HarnessOutput::Json(json!({"harness": "codex", "ok": true})))
         );
+        assert_eq!(response.usage.tokens_read, 12);
+        assert_eq!(response.usage.tokens_written, 5);
+        assert_eq!(response.usage.tokens_cached, 3);
+        assert_eq!(response.usage.tool_calls, 1);
+        assert!(response.stdout.contains(r#""harness":"codex""#));
         assert_eq!(shim.records().len(), 1);
         assert!(!response.stderr.contains("idle recovery"));
         assert!(idle_notes.snapshot().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn codex_app_server_heartbeat_preserves_plan_under_pressure_without_turn_items() {
+        let shim = HarnessCliShim::new(ShimMode::CodexAppHeartbeatTruncatedPlan);
+        let mut request = harness_request_for_command_contract(
+            workdir(&shim),
+            Some(HarnessRole::WorkflowPlan),
+            HarnessOptions::default(),
+            PermissionPosture::ReadOnly,
+            StepArtifactFormat::Markdown,
+        );
+        request.execution = short_idle_execution();
+        request.execution.idle_recovery.policy.idle_timeout = Duration::from_secs(1);
+
+        let response = CodexAdapter.execute(request).await.unwrap();
+        let Some(HarnessOutput::Markdown(plan)) = response.output else {
+            panic!("missing plan");
+        };
+        assert_eq!(plan.len(), 3309);
+        assert_eq!(plan, format!("{}Last step", "a".repeat(3300)));
     }
 
     #[tokio::test(flavor = "current_thread")]

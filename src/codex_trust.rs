@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File, TryLockError};
 use std::io;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
@@ -56,24 +58,6 @@ pub struct CodexTrustCommandReport {
 #[serde(deny_unknown_fields)]
 struct CodexTrustAcknowledgement {
     profiles: BTreeMap<String, String>,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct LegacyCodexTrustAcknowledgement {
-    #[serde(default)]
-    fingerprint: Option<String>,
-    #[serde(default)]
-    acknowledged_at: Option<OffsetDateTime>,
-    #[serde(default)]
-    ui_profiles: BTreeMap<String, LegacyCodexProfileTrustAcknowledgement>,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct LegacyCodexProfileTrustAcknowledgement {
-    fingerprint: String,
-    acknowledged_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,8 +234,8 @@ pub fn trust_codex_config(
         .map(|(name, profile)| Ok((name.clone(), profile.fingerprint()?)))
         .collect::<Result<BTreeMap<_, _>>>()?;
     let acknowledgement = CodexTrustAcknowledgement { profiles };
-    let written = read_codex_trust_acknowledgement_for_mutation(&trust_path)?.as_ref()
-        != Some(&acknowledgement);
+    let _lock = lock_codex_trust(&trust_path)?;
+    let written = read_codex_trust_acknowledgement(&trust_path)?.as_ref() != Some(&acknowledgement);
     if written {
         write_json(&trust_path, &acknowledgement)?;
     }
@@ -276,9 +260,9 @@ pub fn trust_codex_profile(
     else {
         return Ok(false);
     };
-    let mut acknowledgement =
-        read_codex_trust_acknowledgement_for_mutation(&trust_path)?.unwrap_or_default();
     let fingerprint = profile.fingerprint()?;
+    let _lock = lock_codex_trust(&trust_path)?;
+    let mut acknowledgement = read_codex_trust_acknowledgement(&trust_path)?.unwrap_or_default();
     if acknowledgement.profiles.get(profile_name) == Some(&fingerprint) {
         return Ok(false);
     }
@@ -291,8 +275,8 @@ pub fn trust_codex_profile(
 
 pub fn revoke_codex_profile_trust(repo_root: &Utf8Path, profile_name: &str) -> Result<bool> {
     let trust_path = trust_path_for_repo(repo_root)?;
-    let Some(mut acknowledgement) = read_codex_trust_acknowledgement_for_mutation(&trust_path)?
-    else {
+    let _lock = lock_codex_trust(&trust_path)?;
+    let Some(mut acknowledgement) = read_codex_trust_acknowledgement(&trust_path)? else {
         return Ok(false);
     };
     let removed = acknowledgement.profiles.remove(profile_name).is_some();
@@ -360,37 +344,81 @@ fn downgrade_untrusted_codex_profile(profile: &mut HarnessProfile) {
     }
 }
 
+// Atomic replacement changes the data file's identity. All writers lock the same
+// persistent sibling across the entire read, update and replacement or removal.
+fn lock_codex_trust(path: &Utf8Path) -> Result<File> {
+    let lock_path = path.with_extension("lock");
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {parent}"))?;
+    }
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("opening Codex trust lock at {lock_path}"))?;
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    bail!("Codex trust is busy at {lock_path}, retry the update");
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("locking {lock_path}"));
+            }
+        }
+    }
+}
+
 fn read_codex_trust_acknowledgement(path: &Utf8Path) -> Result<Option<CodexTrustAcknowledgement>> {
-    let value: serde_json::Value = read_json(path)?;
-    if let Ok(acknowledgement) = serde_json::from_value(value.clone()) {
-        return Ok(Some(acknowledgement));
-    }
-    if is_legacy_codex_trust_acknowledgement(&value) {
-        return Ok(None);
-    }
-    serde_json::from_value::<CodexTrustAcknowledgement>(value)
-        .with_context(|| format!("parsing Codex trust acknowledgement at {path}"))
-        .map(Some)
-}
-
-fn is_legacy_codex_trust_acknowledgement(value: &serde_json::Value) -> bool {
-    let Some(object) = value.as_object() else {
-        return false;
+    let value: Value = match read_json(path) {
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        result => result?,
     };
-    if object.contains_key("profiles") {
-        return false;
+    if value.get("profiles").is_some() {
+        return serde_json::from_value(value)
+            .with_context(|| format!("parsing Codex trust acknowledgement at {path}"))
+            .map(Some);
     }
-    serde_json::from_value::<LegacyCodexTrustAcknowledgement>(value.clone()).is_ok()
+    // A repository acknowledgement and per-profile acknowledgements could
+    // coexist. Each must be complete when present.
+    let legacy = match value.get("ui_profiles") {
+        Some(profiles) => {
+            let has_repo_record =
+                value.get("fingerprint").is_some() || value.get("acknowledged_at").is_some();
+            (!has_repo_record || is_legacy_trust_record(&value))
+                && profiles
+                    .as_object()
+                    .is_some_and(|map| map.values().all(is_legacy_trust_record))
+        }
+        None => is_legacy_trust_record(&value),
+    };
+    if !legacy {
+        bail!("unrecognized Codex trust acknowledgement at {path}");
+    }
+    Ok(None)
 }
 
-fn read_codex_trust_acknowledgement_for_mutation(
-    path: &Utf8Path,
-) -> Result<Option<CodexTrustAcknowledgement>> {
-    match read_codex_trust_acknowledgement(path) {
-        Ok(acknowledgement) => Ok(acknowledgement),
-        Err(error) if path.exists() => Err(error),
-        Err(_) => Ok(None),
-    }
+fn is_legacy_trust_record(value: &Value) -> bool {
+    value
+        .get("fingerprint")
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.trim().is_empty())
+        && value
+            .get("acknowledged_at")
+            .is_some_and(|timestamp| OffsetDateTime::deserialize(timestamp).is_ok())
 }
 
 fn dangerous_codex_config(config: &ForgraConfig) -> Result<Option<DangerousCodexConfig>> {
@@ -785,6 +813,16 @@ mod tests {
                 },
                 "another_unknown_top_level": 42
             }),
+            serde_json::json!({
+                "fingerprint": "legacy-broad",
+                "acknowledged_at": timestamp,
+                "ui_profiles": {
+                    "danger": {
+                        "fingerprint": "legacy-profile",
+                        "acknowledged_at": timestamp
+                    }
+                }
+            }),
         ];
         for legacy in legacy_records {
             write_json(&trust_path, &legacy).unwrap();
@@ -799,6 +837,8 @@ mod tests {
                     .unwrap()
                     .has_untrusted_dangerous_config()
             );
+            write_json(&trust_path, &legacy).unwrap();
+            assert!(trust_codex_profile(&repo_root, &config, "danger").unwrap());
         }
         let stored: serde_json::Value = read_json(&trust_path).unwrap();
         assert_eq!(stored.as_object().unwrap().len(), 1);
@@ -806,22 +846,63 @@ mod tests {
     }
 
     #[test]
-    fn malformed_profiles_fail_closed_and_block_mutation() {
+    fn unknown_partial_and_malformed_records_fail_closed_and_block_mutation() {
+        use serde_json::json;
+
         let (_temp, repo_root) = temp_git_repo();
         let config = dangerous_config();
         let trust_path = trust_path_for_repo(&repo_root).unwrap();
-        write_json(&trust_path, &serde_json::json!({"profiles": []})).unwrap();
+        for record in [
+            json!({"profiles": []}),
+            json!({}),
+            json!({"new_format": true}),
+            json!({"fingerprint": "partial"}),
+            json!({"acknowledged_at": OffsetDateTime::UNIX_EPOCH}),
+            json!({"ui_profiles": {"danger": {"fingerprint": "partial"}}}),
+            json!({"ui_profiles": {}, "fingerprint": "ambiguous"}),
+            json!({"ui_profiles": {}, "acknowledged_at": OffsetDateTime::UNIX_EPOCH}),
+            json!({"ui_profiles": {}, "fingerprint": "legacy", "acknowledged_at": null}),
+            json!({
+                "fingerprint": "legacy", "acknowledged_at": OffsetDateTime::UNIX_EPOCH,
+                "ui_profiles": {"danger": {"fingerprint": "partial"}}
+            }),
+            json!({"profiles": {}, "ui_profiles": {}}),
+            json!([{"danger": "unexpected"}]),
+        ] {
+            write_json(&trust_path, &record).unwrap();
+            let original = fs::read(&trust_path).unwrap();
+            assert!(
+                evaluate_codex_trust(&repo_root, &config)
+                    .unwrap()
+                    .has_untrusted_dangerous_config()
+            );
+            assert!(trust_codex_config(&repo_root, &config).is_err(), "{record}");
+            assert!(trust_codex_profile(&repo_root, &config, "danger").is_err());
+            assert!(revoke_codex_profile_trust(&repo_root, "danger").is_err());
+            assert_eq!(fs::read(&trust_path).unwrap(), original);
+        }
+    }
 
-        assert!(
-            evaluate_codex_trust(&repo_root, &config)
-                .unwrap()
-                .has_untrusted_dangerous_config()
-        );
-        assert!(trust_codex_config(&repo_root, &config).is_err());
-        assert!(trust_codex_profile(&repo_root, &config, "danger").is_err());
-        assert!(revoke_codex_profile_trust(&repo_root, "danger").is_err());
-        let stored: serde_json::Value = read_json(&trust_path).unwrap();
-        assert!(stored["profiles"].is_array());
+    #[test]
+    fn trust_writers_share_a_persistent_lock_and_leave_busy_records_unchanged() {
+        let (_temp, repo_root) = temp_git_repo();
+        let config = two_dangerous_roles_config();
+        let path = trust_path_for_repo(&repo_root).unwrap();
+        trust_codex_profile(&repo_root, &config, "plan-danger").unwrap();
+        let original = fs::read(&path).unwrap();
+        let lock = lock_codex_trust(&path).unwrap();
+        for error in [
+            trust_codex_config(&repo_root, &config).unwrap_err(),
+            trust_codex_profile(&repo_root, &config, "review-danger").unwrap_err(),
+            revoke_codex_profile_trust(&repo_root, "plan-danger").unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("busy"), "{error}");
+        }
+        assert_eq!(fs::read(&path).unwrap(), original);
+        drop(lock);
+        assert!(revoke_codex_profile_trust(&repo_root, "plan-danger").unwrap());
+        assert!(!path.exists());
+        assert!(path.with_extension("lock").exists());
     }
 
     #[test]

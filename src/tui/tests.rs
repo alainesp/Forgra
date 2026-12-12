@@ -29183,6 +29183,7 @@ fn onboarding_checks_repair_keeps_original_results_until_revised_rerun() {
         TuiOnboardingMessage::VerificationProgress {
             request_id,
             progress: OnboardingVerificationProgress::RevisedCommandsReady {
+                phase: OnboardingVerificationPhase::HarnessRepair,
                 commands: vec![revised.clone()],
             },
         },
@@ -29932,6 +29933,160 @@ async fn onboarding_derives_remote_push_without_triage_settings() {
         );
         assert_eq!(tui_config["tasks"]["max_active"], 1);
         assert_eq!(app.remote_push_after_task_delivery, expected);
+    }
+}
+
+fn onboarding_cargo_without_nextest(root: &Utf8Path) -> String {
+    #[cfg(windows)]
+    let cargo = {
+        let path = root.join("cargo.cmd");
+        fs::write(
+            &path,
+            r#"@echo off
+echo %*>>calls.txt
+if "%1"=="nextest" (
+    echo error: no such command: `nextest` 1>&2
+    exit /b 101
+)
+if "%1"=="test" if exist fail-tests exit /b 1
+exit /b 0
+"#,
+        )
+        .unwrap();
+        path
+    };
+    #[cfg(unix)]
+    let cargo = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join("cargo");
+        fs::write(
+            &path,
+            r#"#!/bin/sh
+echo "$*" >>calls.txt
+if [ "$1" = nextest ]; then
+    echo 'error: no such command: `nextest`' >&2
+    exit 101
+fi
+if [ "$1" = test ] && [ -f fail-tests ]; then exit 1; fi
+exit 0
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    cargo.to_string()
+}
+
+async fn verify_onboarding_without_harness(root: &Utf8Path, commands: Vec<Vec<String>>) -> TuiApp {
+    let mut app = TuiApp::new(root.to_owned()).unwrap();
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::Codex,
+        true,
+    )));
+    app.onboarding.as_mut().unwrap().check_commands = commands;
+    app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
+    receive_and_handle_onboarding_verification_finished(&mut app, &mut app_rx).await;
+    app
+}
+
+#[tokio::test]
+async fn onboarding_missing_nextest_verifies_and_saves_cargo_test_for_workflow_and_queue() {
+    let (_temp, root) = temp_root();
+    let cargo = onboarding_cargo_without_nextest(&root);
+    let commands = vec![
+        vec![cargo.clone(), "fmt".into(), "--check".into()],
+        vec![cargo.clone(), "nextest".into(), "run".into()],
+        vec![cargo.clone(), "clippy".into()],
+    ];
+    let app = verify_onboarding_without_harness(&root, commands).await;
+
+    assert!(app.onboarding.is_none(), "{:?}", app.error_message);
+    let calls = fs::read_to_string(root.join("calls.txt")).unwrap();
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        [
+            "fmt --check",
+            "nextest run",
+            "clippy",
+            "fmt --check",
+            "test",
+            "clippy"
+        ]
+    );
+    let expected = json!([
+        [cargo, "fmt", "--check"],
+        [cargo, "test"],
+        [cargo, "clippy"]
+    ]);
+    let config: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(crate::harness_config::config_path(&root)).unwrap(),
+    )
+    .unwrap();
+    let tui: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(config["queue"]["checks"], expected);
+    assert_eq!(
+        tui["workflow_overrides"]["plan_implement_review"]["checks"]["commands"],
+        expected
+    );
+}
+
+#[tokio::test]
+async fn onboarding_missing_nextest_keeps_failed_fallback_and_custom_checks_editable() {
+    for custom in [false, true] {
+        let (_temp, root) = temp_root();
+        let cargo = onboarding_cargo_without_nextest(&root);
+        fs::write(root.join("fail-tests"), "").unwrap();
+        let mut check = vec![cargo.clone(), "nextest".into(), "run".into()];
+        if custom {
+            check.extend(["--profile".into(), "ci".into()]);
+        }
+        let app = verify_onboarding_without_harness(&root, vec![check.clone()]).await;
+
+        let wizard = app.onboarding.as_ref().unwrap();
+        let error = wizard.verification_error.as_deref().unwrap();
+        if custom {
+            assert_eq!(wizard.check_commands, vec![check]);
+            assert!(error.contains("Install cargo-nextest"), "{error}");
+        } else {
+            assert_eq!(wizard.check_commands, vec![vec![cargo, "test".to_owned()]]);
+            assert!(error.contains("Revised checks still failed"), "{error}");
+        }
+        assert!(!crate::harness_config::config_path(&root).exists());
+        assert!(!tui_config_path(&root).exists());
+    }
+}
+
+#[tokio::test]
+async fn onboarding_missing_nextest_survives_a_later_check_launch_error() {
+    for custom in [false, true] {
+        let (_temp, root) = temp_root();
+        let cargo = onboarding_cargo_without_nextest(&root);
+        let mut nextest = vec![cargo.clone(), "nextest".into(), "run".into()];
+        if custom {
+            nextest.push("--locked".into());
+        }
+        let missing = vec![root.join("missing-check.exe").to_string()];
+        let commands = vec![nextest, missing.clone()];
+        let app = verify_onboarding_without_harness(&root, commands.clone()).await;
+
+        let wizard = app.onboarding.as_ref().unwrap();
+        let error = wizard.verification_error.as_deref().unwrap();
+        let calls = fs::read_to_string(root.join("calls.txt")).unwrap();
+        if custom {
+            assert_eq!(wizard.check_commands, commands);
+            assert!(error.contains("Install cargo-nextest"), "{error}");
+            assert_eq!(calls.trim(), "nextest run --locked");
+        } else {
+            assert_eq!(wizard.check_commands, [vec![cargo, "test".into()], missing]);
+            assert!(error.contains("missing-check.exe"), "{error}");
+            assert_eq!(wizard.selected_command, 1);
+            assert_eq!(calls.lines().collect::<Vec<_>>(), ["nextest run", "test"]);
+        }
+        assert!(!crate::harness_config::config_path(&root).exists());
+        assert!(!tui_config_path(&root).exists());
     }
 }
 
@@ -30726,6 +30881,7 @@ fn onboarding_revised_runner_error_preserves_progress_statuses_after_failure() {
         TuiOnboardingMessage::VerificationProgress {
             request_id,
             progress: OnboardingVerificationProgress::RevisedCommandsReady {
+                phase: OnboardingVerificationPhase::HarnessRepair,
                 commands: revised.clone(),
             },
         },

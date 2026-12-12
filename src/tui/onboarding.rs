@@ -2,7 +2,8 @@ use super::*;
 
 use crate::harness_config::ForgraConfig;
 use crate::task_checks::{
-    CheckCommandProgress, CheckRunOptions, DEFAULT_CHECK_TIMEOUT, run_check_commands,
+    CheckCommandProgress, CheckFailurePolicy, CheckRunOptions, DEFAULT_CHECK_TIMEOUT,
+    run_check_commands,
 };
 use crate::workflows::types::CheckCommandResult;
 use time::format_description::well_known::Rfc3339;
@@ -172,6 +173,7 @@ pub(super) struct ProjectDetectionResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OnboardingVerificationPhase {
     InitialChecks,
+    CargoTestFallback,
     HarnessRepair,
 }
 
@@ -213,6 +215,7 @@ pub(super) enum OnboardingVerificationProgress {
         error: Option<String>,
     },
     RevisedCommandsReady {
+        phase: OnboardingVerificationPhase,
         commands: Vec<Vec<String>>,
     },
 }
@@ -271,7 +274,6 @@ pub(super) struct OnboardingWizard {
     pub(super) verification_command_statuses: Vec<OnboardingCommandStatus>,
     pub(super) last_check_result: Option<RunChecksResult>,
     pub(super) verification_error: Option<String>,
-    pub(super) harness_revised_commands: Option<Vec<Vec<String>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -327,7 +329,6 @@ impl OnboardingWizard {
             verification_command_statuses: Vec::new(),
             last_check_result: None,
             verification_error: None,
-            harness_revised_commands: None,
         };
         if let Some(report) = doctor_report {
             wizard.apply_doctor_report(report);
@@ -491,7 +492,6 @@ impl OnboardingWizard {
         self.verification_phase = None;
         self.last_check_result = None;
         self.verification_error = Some(ONBOARDING_VERIFICATION_STOPPED_MESSAGE.to_owned());
-        self.harness_revised_commands = None;
         self.verification_command_statuses.clear();
         self.step = OnboardingStep::Checks;
         self.clamp_selected_command();
@@ -690,14 +690,12 @@ impl OnboardingWizard {
     fn reset_verification_feedback_for_start(&mut self) {
         self.last_check_result = None;
         self.verification_error = None;
-        self.harness_revised_commands = None;
         self.reset_verification_command_statuses();
     }
 
     fn clear_verification_feedback(&mut self) {
         self.last_check_result = None;
         self.verification_error = None;
-        self.harness_revised_commands = None;
         self.verification_command_statuses.clear();
         if !self.verification_pending {
             self.verification_phase = None;
@@ -767,10 +765,9 @@ impl OnboardingWizard {
                     self.last_check_result = Some(result);
                 }
             }
-            OnboardingVerificationProgress::RevisedCommandsReady { commands } => {
-                self.verification_phase = Some(OnboardingVerificationPhase::HarnessRepair);
-                self.replace_check_commands(commands.clone());
-                self.harness_revised_commands = Some(commands);
+            OnboardingVerificationProgress::RevisedCommandsReady { phase, commands } => {
+                self.verification_phase = Some(phase);
+                self.replace_check_commands(commands);
                 self.last_check_result = None;
                 self.verification_error = None;
                 self.reset_verification_command_statuses();
@@ -786,10 +783,7 @@ impl OnboardingWizard {
         self.last_check_result =
             onboarding_result_matching_commands(&outcome.commands, outcome).cloned();
         self.verification_error = outcome.error.clone();
-        self.harness_revised_commands = (outcome.phase
-            == OnboardingVerificationPhase::HarnessRepair)
-            .then(|| outcome.commands.clone());
-        if outcome.phase == OnboardingVerificationPhase::HarnessRepair {
+        if outcome.phase != OnboardingVerificationPhase::InitialChecks {
             self.replace_check_commands(outcome.commands.clone());
         }
         if let Some(result) = self.last_check_result.as_ref() {
@@ -1272,10 +1266,13 @@ impl TuiApp {
             if !self.ensure_workspace_owner("apply onboarding") {
                 return;
             }
-            let commands = outcome.commands.clone();
-            let persist_result = self.persist_onboarding_config(&commands);
+            let persist_result = self.persist_onboarding_config(&outcome.commands);
             if let Err(error) = persist_result {
                 self.error_message = Some(error);
+            } else if outcome.phase == OnboardingVerificationPhase::CargoTestFallback {
+                self.status_message = Some(
+                    "Onboarding saved with cargo test because nextest is unavailable".to_owned(),
+                );
             }
             return;
         }
@@ -1676,6 +1673,9 @@ impl TuiApp {
         if onboarding.verification_pending {
             lines.push(Line::from(""));
             let message = match onboarding.verification_phase {
+                Some(OnboardingVerificationPhase::CargoTestFallback) => {
+                    "nextest unavailable, retrying checks with cargo test...".to_owned()
+                }
                 Some(OnboardingVerificationPhase::HarnessRepair) => {
                     let harness = onboarding
                         .primary_harness
@@ -2377,9 +2377,25 @@ where
     }
 }
 
+fn missing_cargo_nextest(result: &CheckCommandResult) -> bool {
+    !result.success
+        && result.status_code == Some(101)
+        && result.command.first().is_some_and(|program| {
+            matches!(
+                Utf8Path::new(program).file_name(),
+                Some("cargo" | "cargo.exe" | "cargo.cmd")
+            )
+        })
+        && result
+            .stderr
+            .lines()
+            .chain(result.stdout.lines())
+            .any(|line| sanitize_plain_text(line).trim() == "error: no such command: `nextest`")
+}
+
 async fn repair_and_retry_onboarding_checks<F>(
     context: OnboardingVerificationContext,
-    commands: Vec<Vec<String>>,
+    mut commands: Vec<Vec<String>>,
     initial_failure: OnboardingInitialCheckFailure,
     on_progress: &mut F,
 ) -> OnboardingVerificationOutcome
@@ -2393,6 +2409,46 @@ where
             initial_failure.result.clone(),
             initial_failure.result.clone(),
         );
+    }
+    let missing_nextest: Vec<_> = initial_failure
+        .result
+        .iter()
+        .flat_map(|result| result.commands.iter().enumerate())
+        .filter(|(_, check)| missing_cargo_nextest(check))
+        .collect();
+    if !missing_nextest.is_empty() {
+        // Only the plain run has an unambiguous replacement. Keep aliases and
+        // custom selectors intact for the user to review.
+        if missing_nextest
+            .iter()
+            .any(|(_, check)| check.command[1..] != ["nextest", "run"])
+        {
+            return OnboardingVerificationOutcome {
+                phase: OnboardingVerificationPhase::InitialChecks,
+                commands,
+                result: initial_failure.result,
+                initial_result: None,
+                error: Some(
+                    "Install cargo-nextest or edit the check to use cargo test.".to_owned(),
+                ),
+            };
+        }
+        for (index, _) in missing_nextest.into_iter().rev() {
+            let fallback = vec![commands[index][0].clone(), "test".to_owned()];
+            if commands.contains(&fallback) {
+                commands.remove(index);
+            } else {
+                commands[index] = fallback;
+            }
+        }
+        return retry_onboarding_checks(
+            context,
+            commands,
+            initial_failure.result,
+            OnboardingVerificationPhase::CargoTestFallback,
+            on_progress,
+        )
+        .await;
     }
     on_progress(OnboardingVerificationProgress::RepairStarted {
         result: initial_failure.result.clone(),
@@ -2428,50 +2484,57 @@ where
             };
         }
     };
+    retry_onboarding_checks(
+        context,
+        repaired_commands,
+        initial_failure.result,
+        OnboardingVerificationPhase::HarnessRepair,
+        on_progress,
+    )
+    .await
+}
+
+async fn retry_onboarding_checks(
+    context: OnboardingVerificationContext,
+    commands: Vec<Vec<String>>,
+    initial_result: Option<RunChecksResult>,
+    phase: OnboardingVerificationPhase,
+    on_progress: &mut impl FnMut(OnboardingVerificationProgress),
+) -> OnboardingVerificationOutcome {
     if context.cancellation_token.is_cancelled() {
         return onboarding_verification_stopped_outcome(
-            OnboardingVerificationPhase::HarnessRepair,
-            repaired_commands,
-            initial_failure.result.clone(),
-            initial_failure.result.clone(),
+            phase,
+            commands,
+            initial_result.clone(),
+            initial_result,
         );
     }
     on_progress(OnboardingVerificationProgress::RevisedCommandsReady {
-        commands: repaired_commands.clone(),
+        phase,
+        commands: commands.clone(),
     });
     match run_onboarding_check_commands(
         &context.base,
-        &repaired_commands,
+        &commands,
         context.environment_setup.as_ref(),
-        OnboardingVerificationPhase::HarnessRepair,
+        phase,
         &context.cancellation_token,
         on_progress,
     )
     .await
     {
         Ok(result) if context.cancellation_token.is_cancelled() => {
-            onboarding_verification_stopped_outcome(
-                OnboardingVerificationPhase::HarnessRepair,
-                repaired_commands,
-                Some(result.clone()),
-                initial_failure.result.clone(),
-            )
+            onboarding_verification_stopped_outcome(phase, commands, Some(result), initial_result)
         }
-        Ok(result) if result.passed => OnboardingVerificationOutcome {
-            phase: OnboardingVerificationPhase::HarnessRepair,
-            commands: repaired_commands,
-            result: Some(result),
-            initial_result: initial_failure.result.clone(),
-            error: None,
-        },
         Ok(result) => {
-            let error = concise_check_failure("Revised checks still failed", &result);
+            let error = (!result.passed)
+                .then(|| concise_check_failure("Revised checks still failed", &result));
             OnboardingVerificationOutcome {
-                phase: OnboardingVerificationPhase::HarnessRepair,
-                commands: repaired_commands,
+                phase,
+                commands,
                 result: Some(result),
-                initial_result: initial_failure.result.clone(),
-                error: Some(error),
+                initial_result,
+                error,
             }
         }
         Err(error) => {
@@ -2480,17 +2543,17 @@ where
                 || crate::task_runner::is_user_abort_error(&message)
             {
                 onboarding_verification_stopped_outcome(
-                    OnboardingVerificationPhase::HarnessRepair,
-                    repaired_commands,
-                    initial_failure.result.clone(),
-                    initial_failure.result.clone(),
+                    phase,
+                    commands,
+                    initial_result.clone(),
+                    initial_result,
                 )
             } else {
                 OnboardingVerificationOutcome {
-                    phase: OnboardingVerificationPhase::HarnessRepair,
-                    commands: repaired_commands,
+                    phase,
+                    commands,
                     result: None,
-                    initial_result: initial_failure.result.clone(),
+                    initial_result,
                     error: Some(format!("Revised check verification failed: {message}")),
                 }
             }
@@ -2522,12 +2585,17 @@ async fn run_onboarding_check_commands(
     on_progress: &mut impl FnMut(OnboardingVerificationProgress),
 ) -> Result<RunChecksResult> {
     let project_environment = project_environment_for_setup(base, environment_setup);
+    let mut options = CheckRunOptions::workflow(DEFAULT_CHECK_TIMEOUT);
+    if phase == OnboardingVerificationPhase::InitialChecks {
+        // A later launch error must not hide earlier diagnostics used to choose the retry.
+        options.failure_policy = CheckFailurePolicy::RecordFailedCommand;
+    }
     run_check_commands(
         base,
         commands,
         cancellation_token,
         &project_environment,
-        CheckRunOptions::workflow(DEFAULT_CHECK_TIMEOUT),
+        options,
         |progress| {
             on_progress(onboarding_verification_progress_from_runner(
                 phase, progress,
@@ -3241,6 +3309,30 @@ mod tests {
         assert!(repair.contains("`commands`"));
         assert!(repair.contains("`rationale`"));
         assert!(!repair.contains("CheckCommandRepairResult V2"));
+    }
+
+    #[test]
+    fn missing_nextest_requires_cargos_missing_command_diagnostic() {
+        let mut check = CheckCommandResult {
+            command: command(["cargo", "nextest", "run"]),
+            status_code: Some(101),
+            success: false,
+            stdout: String::new(),
+            stderr: "error: no such command: `nextest`\n\nhelp: install cargo-nextest".to_owned(),
+        };
+        assert!(missing_cargo_nextest(&check));
+        check.stderr = "\x1b[1m\x1b[91merror\x1b[0m: no such command: `nextest`\r\n".to_owned();
+        assert!(missing_cargo_nextest(&check));
+        check.command[0] = "other".to_owned();
+        assert!(!missing_cargo_nextest(&check));
+        check.command[0] = "cargo".to_owned();
+        check.status_code = Some(100);
+        assert!(!missing_cargo_nextest(&check));
+        check.status_code = Some(101);
+        check.stderr = "error: no such command: `other`\nhelp: try nextest".to_owned();
+        assert!(!missing_cargo_nextest(&check));
+        check.stderr = "error: nextest test run failed".to_owned();
+        assert!(!missing_cargo_nextest(&check));
     }
 
     #[test]

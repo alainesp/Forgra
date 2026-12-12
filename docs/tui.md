@@ -234,6 +234,8 @@ First-use onboarding detects harness availability, sets the approval policy for 
 
 Onboarding uses the effective Plan profile to suggest project check commands. Forgra runs the commands locally before saving them. If verification fails, onboarding can ask for one revision and run the revised commands locally. When Plan uses Codex, both requests use `gpt-6.2-sol` with `high` reasoning and retain the profile’s service tier, sandbox, and approval policy. Other harnesses use their configured Plan profiles. Ordinary Plan runs use their saved settings.
 
+If Cargo reports that `nextest` is missing during `cargo nextest run`, onboarding uses its one retry to verify the full list with `cargo test`. It saves the revised workflow and queue checks only if they all pass. For aliases or commands with extra options, onboarding keeps the list open for editing. To keep using nextest, run `cargo install cargo-nextest --locked` and verify `cargo nextest --version` before applying onboarding. Existing saved checks stay unchanged until you apply onboarding again.
+
 Visual Studio C++ detection precedes .NET and can save the Developer Shell recipe. Rerunning onboarding preserves unrelated overrides and removes a stale project-environment recipe when no environment is detected. Merely loading an existing repository configuration does not add `roles.ask`, rewrite the file, or migrate persisted legacy Ask graphs; new Ask launches use the standalone default until the role is configured.
 
 For TUI behavior changes, add focused tests and run the risk-based probe from [AGENTS.md](../AGENTS.md). For latency investigations, begin with [Profiling](profiling.md). Render/input changes must keep action hitboxes limited to the visible glyph or text rather than trailing padding.

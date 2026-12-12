@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::Path;
 
 use serde_json::Value;
@@ -11,111 +12,103 @@ enum KnownShell {
     Posix,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Token {
-    text: String,
-    start: usize,
-    end: usize,
-}
-
-enum ShellCommandUnwrap {
-    Recurse(String),
-    Final(String),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandSource {
+    Explicit,
+    Transcript,
 }
 
 pub(crate) fn normalize_shell_command_display(command: &str) -> String {
-    normalize_shell_command_display_with_depth(command, MAX_UNWRAP_DEPTH)
+    unwrap_command(command, CommandSource::Explicit, MAX_UNWRAP_DEPTH)
+        .unwrap_or_else(|| command.to_owned())
 }
 
 pub(crate) fn normalize_codex_shell_wrapper_lines(text: &str) -> String {
     let mut normalized = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
-        let (body, line_ending) = if let Some(body) = line.strip_suffix("\r\n") {
-            (body, "\r\n")
-        } else if let Some(body) = line.strip_suffix('\n') {
-            (body, "\n")
+        let end = line.trim_end().len();
+        let trimmed = line[..end].trim_start();
+        let command = trimmed.strip_prefix("$ ").map_or(trimmed, str::trim_start);
+        if let Some(payload) = unwrap_command(command, CommandSource::Transcript, MAX_UNWRAP_DEPTH)
+        {
+            normalized.push_str(&line[..end - command.len()]);
+            normalized.push_str(&payload);
+            normalized.push_str(&line[end..]);
         } else {
-            (line, "")
-        };
-        normalized.push_str(&normalize_codex_shell_wrapper_line(body));
-        normalized.push_str(line_ending);
+            normalized.push_str(line);
+        }
     }
     normalized
 }
 
-fn normalize_codex_shell_wrapper_line(line: &str) -> String {
-    let leading_len = line.len() - line.trim_start_matches(char::is_whitespace).len();
-    let trailing_start = line.trim_end_matches(char::is_whitespace).len();
-    if leading_len >= trailing_start {
-        return line.to_owned();
+fn unwrap_command(command: &str, source: CommandSource, depth: usize) -> Option<String> {
+    if depth == 0 {
+        return None;
+    }
+    let mut tail = command;
+    let shell = known_shell_name(&take_word(&mut tail, None)?)?;
+    if source == CommandSource::Transcript && depth == MAX_UNWRAP_DEPTH && shell == KnownShell::Cmd
+    {
+        return None;
+    }
+    let raw_args = tail;
+    let escape = match (source, shell) {
+        (CommandSource::Transcript, KnownShell::Posix) => Some('\\'),
+        (CommandSource::Transcript, KnownShell::PowerShell) => Some('`'),
+        _ => None,
+    };
+    let args = std::iter::from_fn(|| take_word(&mut tail, escape));
+    if !consume_command_flag(shell, source, args) {
+        // Explicit command records also feed auto-approval. Keep its PowerShell
+        // fallback opaque, including script, encoded and unknown arguments.
+        let raw_args = raw_args.trim();
+        return (source == CommandSource::Explicit
+            && shell == KnownShell::PowerShell
+            && !raw_args.is_empty())
+        .then(|| raw_args.to_owned());
     }
 
-    let trimmed = &line[leading_len..trailing_start];
-    let (marker, command) = trimmed
-        .strip_prefix("$ ")
-        .map_or(("", trimmed), |command| ("$ ", command));
-    if !is_codex_shell_wrapper_command(command) {
-        return line.to_owned();
-    }
-    let command = normalize_shell_command_display(command);
-    if command == trimmed.strip_prefix(marker).unwrap_or(trimmed) {
-        return line.to_owned();
-    }
-
-    format!(
-        "{}{marker}{command}{}",
-        &line[..leading_len],
-        &line[trailing_start..]
-    )
-}
-
-fn is_codex_shell_wrapper_command(command: &str) -> bool {
-    lex_command_line_token(command, 0).is_some_and(|(executable, _)| {
-        matches!(
-            known_shell_name(&executable.text),
-            Some(KnownShell::PowerShell | KnownShell::Posix)
-        )
-    })
-}
-
-fn normalize_shell_command_display_with_depth(command: &str, max_depth: usize) -> String {
-    let mut current = command.to_owned();
-    for _ in 0..max_depth {
-        let Some(unwrap) = unwrap_shell_command_string(&current) else {
-            break;
-        };
-        let (next, recurse) = match unwrap {
-            ShellCommandUnwrap::Recurse(next) => (next, true),
-            ShellCommandUnwrap::Final(next) => (next, false),
-        };
-        if next.trim().is_empty() || next == current {
-            break;
+    let payload = match shell {
+        KnownShell::PowerShell => Cow::Borrowed(powershell_payload(tail.trim(), source)?),
+        KnownShell::Posix | KnownShell::Cmd => {
+            let raw = tail;
+            let first = take_word(&mut tail, escape)?;
+            if tail.trim().is_empty() {
+                first
+            } else if shell == KnownShell::Cmd && balanced_quotes(tail, None) {
+                Cow::Borrowed(raw.trim())
+            } else {
+                return None;
+            }
         }
-        current = next;
-        if !recurse {
-            break;
-        }
+    };
+    if payload.trim().is_empty() {
+        return None;
     }
-    current
+    Some(unwrap_command(&payload, source, depth - 1).unwrap_or_else(|| payload.into_owned()))
 }
 
 fn normalize_shell_command_display_words(words: &[String]) -> String {
-    let display = shell_words::join(words.iter().map(String::as_str));
-    let Some(unwrap) = unwrap_shell_command_words(words) else {
-        return display;
+    let Some(shell) = words.first().and_then(|word| known_shell_name(word)) else {
+        return shell_words::join(words);
     };
-    let (next, recurse) = match unwrap {
-        ShellCommandUnwrap::Recurse(next) => (next, true),
-        ShellCommandUnwrap::Final(next) => (next, false),
+    let args = &words[1..];
+    let mut options = args.iter();
+    if !consume_command_flag(shell, CommandSource::Explicit, &mut options) {
+        return if shell == KnownShell::PowerShell && !args.is_empty() {
+            shell_words::join(args)
+        } else {
+            shell_words::join(words)
+        };
+    }
+
+    let payload = match options.as_slice() {
+        [command] if !command.trim().is_empty() => Cow::Borrowed(command.as_str()),
+        rest @ [_, _, ..] if shell != KnownShell::Posix => Cow::Owned(shell_words::join(rest)),
+        _ => return shell_words::join(words),
     };
-    if next.trim().is_empty() || next == display {
-        return display;
-    }
-    if recurse {
-        normalize_shell_command_display_with_depth(&next, MAX_UNWRAP_DEPTH - 1)
-    } else {
-        next
-    }
+    unwrap_command(&payload, CommandSource::Explicit, MAX_UNWRAP_DEPTH - 1)
+        .unwrap_or_else(|| payload.into_owned())
 }
 
 fn command_display_from_value(value: &Value) -> Option<String> {
@@ -170,133 +163,86 @@ pub(crate) fn shell_name_for_display(command: &Path) -> String {
     }
 }
 
-fn unwrap_shell_command_string(command: &str) -> Option<ShellCommandUnwrap> {
-    if let Some(payload) = unwrap_powershell_command_string(command) {
-        return Some(payload);
-    }
-    let tokens = lex_command_line(command)?;
-    let shell = tokens
-        .first()
-        .and_then(|token| known_shell_name(&token.text))?;
-    if shell == KnownShell::PowerShell {
-        return None;
-    }
-    let payload_index = shell_payload_index(shell, &tokens)?;
-    match shell {
-        KnownShell::PowerShell => None,
-        KnownShell::Cmd => Some(ShellCommandUnwrap::Recurse(payload_tail_text(
-            command,
-            &tokens,
-            payload_index,
-        ))),
-        KnownShell::Posix => tokens
-            .get(payload_index)
-            .map(|token| ShellCommandUnwrap::Recurse(token.text.clone())),
-    }
-}
-
-fn unwrap_powershell_command_string(command: &str) -> Option<ShellCommandUnwrap> {
-    let (executable, mut cursor) = lex_command_line_token(command, 0)?;
-    if known_shell_name(&executable.text) != Some(KnownShell::PowerShell) {
-        return None;
-    }
-    let raw_tail = command.get(cursor..)?.trim();
-    if raw_tail.is_empty() {
-        return None;
-    }
-
-    loop {
-        let Some((option, next_cursor)) = lex_command_line_token(command, cursor) else {
-            return Some(ShellCommandUnwrap::Final(raw_tail.to_owned()));
-        };
-        let option_name = option.text.to_ascii_lowercase();
-        if matches!(
-            option_name.as_str(),
-            "-encodedcommand" | "-enc" | "-file" | "-f"
-        ) {
-            return Some(ShellCommandUnwrap::Final(raw_tail.to_owned()));
-        }
-        if matches!(option_name.as_str(), "-command" | "-c") {
-            let payload = command.get(next_cursor..)?.trim();
-            if payload.is_empty() {
-                return None;
+// Stop at the command flag so the caller can render the remaining raw text
+// or structured arguments without re-lexing the payload.
+fn consume_command_flag(
+    shell: KnownShell,
+    source: CommandSource,
+    mut args: impl Iterator<Item = impl AsRef<str>>,
+) -> bool {
+    while let Some(arg) = args.next() {
+        let arg = arg.as_ref();
+        match shell {
+            KnownShell::PowerShell => match arg.to_ascii_lowercase().as_str() {
+                "-command" | "-c" => return true,
+                "-configurationname" | "-custompipename" | "-executionpolicy" | "-inputformat"
+                | "-outputformat" | "-settingsfile" | "-version" | "-windowstyle"
+                | "-workingdirectory" => {
+                    if args.next().is_none() {
+                        return false;
+                    }
+                }
+                "-interactive" | "-login" | "-mta" | "-noexit" | "-nologo" | "-noninteractive"
+                | "-noprofile" | "-noprofileloadtime" | "-sta" => {}
+                _ => return false,
+            },
+            KnownShell::Cmd => match arg.to_ascii_lowercase().as_str() {
+                "/c" | "/k" => return true,
+                "/d" | "/s" | "/q" | "/a" | "/u" | "/e:on" | "/e:off" | "/f:on" | "/f:off"
+                | "/v:on" | "/v:off" => {}
+                _ if source == CommandSource::Transcript => return false,
+                _ => {}
+            },
+            KnownShell::Posix => {
+                if matches!(arg, "--login" | "--noprofile" | "--norc") {
+                    continue;
+                }
+                let Some(flags) = arg.strip_prefix('-') else {
+                    return false;
+                };
+                if flags.is_empty() || !flags.bytes().all(|flag| matches!(flag, b'l' | b'c')) {
+                    return false;
+                }
+                if flags.contains('c') {
+                    return true;
+                }
             }
-            return Some(ShellCommandUnwrap::Recurse(remove_outer_transport_quotes(
-                payload,
-            )));
         }
-        if powershell_option_takes_value(&option_name) {
-            let Some((_, next_cursor)) = lex_command_line_token(command, next_cursor) else {
-                return Some(ShellCommandUnwrap::Final(raw_tail.to_owned()));
-            };
-            cursor = next_cursor;
-            continue;
-        }
-        if !is_powershell_switch(&option_name) {
-            return Some(ShellCommandUnwrap::Final(raw_tail.to_owned()));
-        }
-        cursor = next_cursor;
     }
+    false
 }
 
-fn powershell_option_takes_value(option: &str) -> bool {
-    matches!(
-        option,
-        "-configurationname"
-            | "-custompipename"
-            | "-executionpolicy"
-            | "-inputformat"
-            | "-outputformat"
-            | "-settingsfile"
-            | "-version"
-            | "-windowstyle"
-            | "-workingdirectory"
-    )
-}
-
-fn is_powershell_switch(option: &str) -> bool {
-    matches!(
-        option,
-        "-interactive"
-            | "-login"
-            | "-mta"
-            | "-noexit"
-            | "-nologo"
-            | "-noninteractive"
-            | "-noprofile"
-            | "-noprofileloadtime"
-            | "-sta"
-    )
-}
-
-fn remove_outer_transport_quotes(payload: &str) -> String {
-    let Some(first) = payload.chars().next() else {
-        return String::new();
-    };
-    if !matches!(first, '\'' | '"') {
-        return payload.to_owned();
+fn powershell_payload(payload: &str, source: CommandSource) -> Option<&str> {
+    if let Some(quote @ ('\'' | '"')) = payload.chars().next()
+        && let Some(inner) = payload[1..].strip_suffix(quote)
+        && is_single_transport_quoted_payload(payload, quote, source)
+    {
+        return Some(inner);
     }
-    let Some(inner) = payload
-        .strip_prefix(first)
-        .and_then(|inner| inner.strip_suffix(first))
-    else {
-        return payload.to_owned();
-    };
-    if is_single_transport_quoted_payload(payload, first) {
-        inner.to_owned()
-    } else {
-        payload.to_owned()
-    }
+    (source == CommandSource::Explicit || balanced_quotes(payload, Some('`'))).then_some(payload)
 }
 
-fn is_single_transport_quoted_payload(payload: &str, quote: char) -> bool {
+fn is_single_transport_quoted_payload(payload: &str, quote: char, source: CommandSource) -> bool {
     let other_quote = if quote == '\'' { b'"' } else { b'\'' };
     let quote = quote as u8;
     let bytes = payload.as_bytes();
     let mut inside_other_quote = false;
 
-    for index in 1..bytes.len().saturating_sub(1) {
+    let mut chars = payload.char_indices().skip(1);
+    while let Some((index, ch)) = chars.next() {
+        if index == bytes.len() - 1 {
+            return !inside_other_quote;
+        }
         let byte = bytes[index];
+        // A doubled delimiter or a backtick escape can consume the final
+        // quote. In transcripts it must then have a separate terminator.
+        if source == CommandSource::Transcript
+            && ((quote == b'"' && ch == '`')
+                || (!inside_other_quote && byte == quote && bytes[index + 1] == quote))
+        {
+            chars.next();
+            continue;
+        }
         if byte == other_quote {
             inside_other_quote = !inside_other_quote;
             continue;
@@ -310,149 +256,15 @@ fn is_single_transport_quoted_payload(payload: &str, quote: char) -> bool {
         // quoting shape used by complex PowerShell command records.
         let previous = bytes[index - 1];
         let next = bytes[index + 1];
-        let touches_quote = matches!(previous, b'\'' | b'"') || matches!(next, b'\'' | b'"');
-        if !touches_quote {
-            return false;
-        }
-    }
-
-    !inside_other_quote
-}
-
-fn unwrap_shell_command_words(words: &[String]) -> Option<ShellCommandUnwrap> {
-    let shell = words.first().and_then(|word| known_shell_name(word))?;
-    if shell == KnownShell::PowerShell && words.len() == 1 {
-        return None;
-    }
-    let tokens = words
-        .iter()
-        .enumerate()
-        .map(|(index, word)| Token {
-            text: word.clone(),
-            start: index,
-            end: index + 1,
-        })
-        .collect::<Vec<_>>();
-    if shell == KnownShell::PowerShell && powershell_has_empty_command_mode(&tokens) {
-        return None;
-    }
-    let Some(payload_index) = shell_payload_index(shell, &tokens) else {
-        return (shell == KnownShell::PowerShell).then(|| {
-            ShellCommandUnwrap::Final(shell_words::join(words.iter().skip(1).map(String::as_str)))
-        });
-    };
-    match shell {
-        KnownShell::PowerShell | KnownShell::Cmd => {
-            let payload = words.get(payload_index..)?;
-            match payload {
-                [] => None,
-                [command] => Some(ShellCommandUnwrap::Recurse(command.clone())),
-                _ => Some(ShellCommandUnwrap::Recurse(shell_words::join(
-                    payload.iter().map(String::as_str),
-                ))),
-            }
-        }
-        KnownShell::Posix => words
-            .get(payload_index)
-            .cloned()
-            .map(ShellCommandUnwrap::Recurse),
-    }
-}
-
-fn powershell_has_empty_command_mode(tokens: &[Token]) -> bool {
-    let mut index = 1;
-    while let Some(token) = tokens.get(index) {
-        let arg = token.text.to_ascii_lowercase();
-        if matches!(arg.as_str(), "-command" | "-c") {
-            return index + 1 == tokens.len();
-        }
-        if powershell_option_takes_value(&arg) {
-            if tokens.get(index + 1).is_none() {
-                return false;
-            }
-            index += 2;
+        if previous == other_quote || next == other_quote {
             continue;
         }
-        if !is_powershell_switch(&arg) {
+        if source == CommandSource::Transcript || (previous != quote && next != quote) {
             return false;
         }
-        index += 1;
     }
+
     false
-}
-
-fn shell_payload_index(shell: KnownShell, tokens: &[Token]) -> Option<usize> {
-    match shell {
-        KnownShell::PowerShell => powershell_payload_index(tokens),
-        KnownShell::Cmd => cmd_payload_index(tokens),
-        KnownShell::Posix => posix_payload_index(tokens),
-    }
-}
-
-fn powershell_payload_index(tokens: &[Token]) -> Option<usize> {
-    let mut index = 1;
-    while let Some(token) = tokens.get(index) {
-        let arg = token.text.to_ascii_lowercase();
-        if matches!(arg.as_str(), "-command" | "-c") {
-            return (index + 1 < tokens.len()).then_some(index + 1);
-        }
-        if matches!(arg.as_str(), "-encodedcommand" | "-enc" | "-file" | "-f") {
-            return None;
-        }
-        if powershell_option_takes_value(&arg) {
-            tokens.get(index + 1)?;
-            index += 2;
-            continue;
-        }
-        if !is_powershell_switch(&arg) {
-            return None;
-        }
-        index += 1;
-    }
-    None
-}
-
-fn cmd_payload_index(tokens: &[Token]) -> Option<usize> {
-    for (index, token) in tokens.iter().enumerate().skip(1) {
-        if matches!(token.text.to_ascii_lowercase().as_str(), "/c" | "/k") {
-            return (index + 1 < tokens.len()).then_some(index + 1);
-        }
-    }
-    None
-}
-
-fn posix_payload_index(tokens: &[Token]) -> Option<usize> {
-    let mut index = 1;
-    while let Some(token) = tokens.get(index) {
-        let arg = token.text.as_str();
-        if arg == "--" {
-            return None;
-        }
-        if matches!(arg, "--login" | "--noprofile" | "--norc") {
-            index += 1;
-            continue;
-        }
-        let flags = arg
-            .strip_prefix('-')
-            .filter(|flags| !flags.is_empty() && !flags.starts_with('-'))?;
-        if !flags.chars().all(|flag| matches!(flag, 'l' | 'c')) {
-            return None;
-        }
-        if flags.contains('c') {
-            return (index + 2 == tokens.len()).then_some(index + 1);
-        }
-        index += 1;
-    }
-    None
-}
-
-fn payload_tail_text(command: &str, tokens: &[Token], payload_index: usize) -> String {
-    let token = &tokens[payload_index];
-    if payload_index + 1 == tokens.len() && token.end == command.trim_end().len() {
-        token.text.clone()
-    } else {
-        command[token.start..].trim().to_owned()
-    }
 }
 
 fn known_shell_name(command: &str) -> Option<KnownShell> {
@@ -497,61 +309,64 @@ pub(crate) fn json_value_display_text(value: &Value) -> Option<String> {
     }
 }
 
-fn lex_command_line(command: &str) -> Option<Vec<Token>> {
-    let mut tokens = Vec::new();
-    let mut cursor = 0;
-    while !command.get(cursor..)?.trim().is_empty() {
-        let (token, next_cursor) = lex_command_line_token(command, cursor)?;
-        tokens.push(token);
-        cursor = next_cursor;
+fn balanced_quotes(text: &str, escape: Option<char>) -> bool {
+    let mut quote = None;
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        match quote {
+            None | Some('"') if Some(ch) == escape => {
+                if chars.next().is_none() {
+                    return false;
+                }
+            }
+            Some(active) if ch == active => quote = None,
+            None if matches!(ch, '\'' | '"') => quote = Some(ch),
+            _ => {}
+        }
     }
-    Some(tokens)
+    quote.is_none()
 }
 
-fn lex_command_line_token(command: &str, start: usize) -> Option<(Token, usize)> {
-    let mut current = String::new();
-    let mut token_start = None;
-    let mut quote = None;
-
-    for (relative_index, ch) in command.get(start..)?.char_indices() {
-        let index = start + relative_index;
-        if quote.is_none() && ch.is_whitespace() {
-            if let Some(token_start) = token_start {
-                return Some((
-                    Token {
-                        text: current,
-                        start: token_start,
-                        end: index,
-                    },
-                    index,
-                ));
-            }
-            continue;
-        }
-        if token_start.is_none() {
-            token_start = Some(index);
-        }
-        match quote {
-            Some(active) if ch == active => quote = None,
-            Some(_) => current.push(ch),
-            None if matches!(ch, '\'' | '"') => quote = Some(ch),
-            None => current.push(ch),
-        }
+// Borrow plain words. Only transcript parsing interprets shell escapes.
+fn take_word<'a>(tail: &mut &'a str, escape: Option<char>) -> Option<Cow<'a, str>> {
+    let text = tail.trim_start();
+    if text.is_empty() {
+        return None;
     }
-
+    let mut word = String::new();
+    let mut start = 0;
+    let mut end = text.len();
+    let mut quote = None;
+    let mut chars = text.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        match quote {
+            None if ch.is_whitespace() => {
+                end = index;
+                break;
+            }
+            None | Some('"') if Some(ch) == escape => {
+                let (_, escaped) = chars.next()?;
+                if ch == '\\' && quote.is_some() && !matches!(escaped, '$' | '`' | '"' | '\\') {
+                    continue;
+                }
+            }
+            Some(active) if ch == active => quote = None,
+            None if matches!(ch, '\'' | '"') => quote = Some(ch),
+            _ => continue,
+        }
+        word.push_str(&text[start..index]);
+        start = index + 1;
+    }
     if quote.is_some() {
         return None;
     }
-    token_start.map(|token_start| {
-        (
-            Token {
-                text: current,
-                start: token_start,
-                end: command.len(),
-            },
-            command.len(),
-        )
-    })
+    *tail = &text[end..];
+    if start == 0 {
+        Some(Cow::Borrowed(&text[..end]))
+    } else {
+        word.push_str(&text[start..end]);
+        Some(Cow::Owned(word))
+    }
 }
 
 #[cfg(test)]
@@ -607,6 +422,11 @@ mod tests {
         let inverse_payload = r#"rg -n '""^"'\s*//|'"^"'\s*#\[test\]|'"^"'\s*fn [a-zA-Z0-9_]+\' src/tui/shell/settings/prompts.rs; '"$global:LASTEXITCODE=0"#;
 
         assert_eq!(normalize_shell_command_display(command), payload);
+        assert_eq!(normalize_codex_shell_wrapper_lines(command), payload);
+        assert_eq!(
+            normalize_codex_shell_wrapper_lines(inverse_command),
+            inverse_payload
+        );
         assert_eq!(
             normalize_shell_command_display(inverse_command),
             inverse_payload
@@ -896,6 +716,154 @@ mod tests {
             command_display_from_value(&json!(["pwsh", "bash", "-lc", "cargo test"])),
             Some("bash -lc 'cargo test'".to_owned())
         );
+    }
+
+    #[test]
+    fn transcript_keeps_prose_scripts_and_incomplete_commands_verbatim() {
+        for line in [
+            "PowerShell is available on Windows.",
+            "PowerShell -Command",
+            "pwsh -NoProfile -c ''",
+            "pwsh -Command \"  \"",
+            "pwsh -Command 'unterminated",
+            "pwsh -c Write-Output \"partial",
+            "pwsh -c 'left' + 'partial",
+            "pwsh -c 'echo hi''",
+            "pwsh -c ''echo hi'",
+            "pwsh -c \"echo hi\"\"",
+            "pwsh -c \"echo hi`\"",
+            "pwsh -c Write-Output \"hi`\"",
+            "pwsh -c Write-Output `",
+            "pwsh -WorkingDirectory 'partial -Command echo",
+            "pwsh -WorkingDirectory \"partial`\" -Command echo",
+            "pwsh -WorkingDirectory -Command echo",
+            "pwsh -File script.ps1 -Command arg",
+            "pwsh -f build.ps1",
+            "pwsh ./build.ps1",
+            "pwsh -EncodedCommand abc",
+            "powershell.exe -enc abc",
+            "pwsh -Unknown -c pwd",
+            "bash -lc 'unfinished",
+            r#"bash -lc "echo \"hi"#,
+            r#"bash -lc "echo hi\""#,
+            "sh -c ''",
+            "cmd /C echo hello",
+        ] {
+            let text = format!("  {line} \r\n\t$ {line}\n{line}");
+            assert_eq!(normalize_codex_shell_wrapper_lines(&text), text);
+        }
+    }
+
+    #[test]
+    fn transcript_handles_shell_escapes_without_changing_explicit_commands() {
+        for (command, expected) in [
+            ("pwsh -c 'echo it''s fine'", "echo it''s fine"),
+            ("pwsh -c 'echo hi'''", "echo hi''"),
+            ("pwsh -c \"echo `\"hi`\"\"", "echo `\"hi`\""),
+            ("pwsh -c Write-Output `\"", "Write-Output `\""),
+            (r#"bash -lc "echo \"hi\"""#, r#"echo "hi""#),
+            (r#"sh -c 'echo \"hi'"#, r#"echo \"hi"#),
+        ] {
+            assert_eq!(normalize_codex_shell_wrapper_lines(command), expected);
+        }
+        assert_eq!(
+            normalize_shell_command_display("pwsh -c 'echo hi''"),
+            "echo hi'"
+        );
+        assert_eq!(
+            normalize_shell_command_display(r#"bash -lc "echo \"hi"#),
+            r#"echo \hi"#
+        );
+    }
+
+    #[test]
+    fn nested_cmd_requires_recognized_options_only_in_transcripts() {
+        let command = "pwsh -Command 'cmd /Unknown /C echo test'";
+        assert_eq!(
+            normalize_codex_shell_wrapper_lines(command),
+            "cmd /Unknown /C echo test"
+        );
+        assert_eq!(normalize_shell_command_display(command), "echo test");
+        assert_eq!(
+            normalize_codex_shell_wrapper_lines("pwsh -c 'cmd /d /S /C echo test'"),
+            "echo test"
+        );
+    }
+
+    #[test]
+    fn transcript_shortens_only_complete_layers_of_nested_commands() {
+        let text = concat!(
+            "  $   pwsh -c git status --short  \r\n",
+            "\tPowerShell -Command 'bash -lc \"cargo test\"'\n",
+            "sh -c 'pwsh -File build.ps1'\r\n",
+            "pwsh -c \"PowerShell is a shell\"\n",
+            "pwsh -c 'cmd /C echo hi'\n",
+            "bash -c pwd",
+        );
+        assert_eq!(
+            normalize_codex_shell_wrapper_lines(text),
+            "  $   git status --short  \r\n\tcargo test\npwsh -File build.ps1\r\nPowerShell is a shell\necho hi\npwd"
+        );
+        let deep = format!("{}pwd", "pwsh -c ".repeat(9));
+        assert_eq!(normalize_codex_shell_wrapper_lines(&deep), "pwsh -c pwd");
+    }
+
+    #[test]
+    fn powershell_options_consume_the_same_arguments_in_all_forms() {
+        for (args, expected) in [
+            (
+                vec![
+                    "-NoLogo",
+                    "-WorkingDirectory",
+                    "src lib",
+                    "-C",
+                    "git status",
+                ],
+                "git status",
+            ),
+            (
+                vec!["-ExecutionPolicy", "-Command", "-NoProfile", "-c", "pwd"],
+                "pwd",
+            ),
+            (vec!["-Version", "-c"], "-Version -c"),
+            (vec!["-WindowStyle"], "-WindowStyle"),
+            (vec!["-NoProfile", "-Command"], "pwsh -NoProfile -Command"),
+            (vec!["-Unknown", "-c", "pwd"], "-Unknown -c pwd"),
+            (vec!["-enc", "abc"], "-enc abc"),
+            (vec!["-File", "build.ps1"], "-File build.ps1"),
+        ] {
+            let raw = format!("pwsh {}", shell_words::join(&args));
+            assert_eq!(normalize_shell_command_display(&raw), expected);
+            let program = json!({"program": "pwsh", "args": args});
+            assert_eq!(
+                command_display_from_fields(&program, &[]).as_deref(),
+                Some(expected)
+            );
+            let words = std::iter::once("pwsh").chain(args).collect::<Vec<_>>();
+            assert_eq!(
+                command_display_from_value(&json!(words)).as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn structured_powershell_preserves_argument_boundaries_and_literal_quotes() {
+        for (args, expected) in [
+            (
+                json!(["-c", "echo", "two words", ""]),
+                "echo 'two words' ''",
+            ),
+            (json!(["-c", "'quoted'"]), "'quoted'"),
+            (json!(["-c", ""]), "pwsh -c ''"),
+            (json!(["-c", "bash -lc 'git status'"]), "git status"),
+        ] {
+            let value = json!({"program": "pwsh", "args": args});
+            assert_eq!(
+                command_display_from_fields(&value, &[]).as_deref(),
+                Some(expected)
+            );
+        }
     }
 
     #[test]

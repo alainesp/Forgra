@@ -1,12 +1,15 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::sync::LazyLock;
 
 use anyhow::Result;
 use camino::Utf8Path;
+use regex::Regex;
 use serde_json::Value;
 
 use crate::artifacts::{ArtifactStore, TaskMetadata};
 use crate::git::{GitCommandOutput, run_git_raw_at};
+use crate::log_redaction::redact_secrets;
 use crate::prompt_catalog::PromptValues;
 #[cfg(test)]
 use crate::prompt_catalog::{CONFLICT_RESOLUTION_PROMPT_TEMPLATE, render_template};
@@ -17,6 +20,8 @@ const IMPLEMENTATION_CONTEXT_LIMIT: usize = 4_000;
 const PATCH_CONTEXT_LIMIT: usize = 8_000;
 const GIT_OUTPUT_LIMIT: usize = 6_000;
 const CONFLICT_DIFF_LIMIT: usize = 16_000;
+const NO_CONFLICT_DIFF: &str = "[no git diff --cc output]";
+
 #[derive(Debug, Clone)]
 pub(crate) struct ConflictTaskContext {
     pub(crate) task_id: String,
@@ -50,9 +55,13 @@ pub(crate) fn task_conflict_context(
         .and_then(|step| render_step_artifact(store, step).ok())
         .map(|text| truncate_for_prompt(&text, PLAN_CONTEXT_LIMIT, "plan truncated"));
 
-    let implementation_context_body = graph
-        .and_then(implementation_context_step)
-        .and_then(|step| render_implementation_context(store, step));
+    let implementation_context_body =
+        graph
+            .and_then(implementation_context_step)
+            .and_then(|step| {
+                let value = store.read_artifact(&step.id).ok()?;
+                Some(render_implementation_context(&step.id, value))
+            });
 
     ConflictTaskContext {
         task_id: metadata.id.to_string(),
@@ -67,7 +76,7 @@ pub(crate) fn task_conflict_context(
         patch_touched_paths: patch_touched_paths.clone(),
         task_patch_excerpt: task_patch
             .filter(|patch| !patch.trim().is_empty())
-            .map(|patch| truncate_for_prompt(patch, PATCH_CONTEXT_LIMIT, "patch truncated")),
+            .map(|patch| redacted_excerpt(patch, PATCH_CONTEXT_LIMIT, "patch truncated")),
     }
 }
 
@@ -90,49 +99,24 @@ pub(crate) fn conflict_resolution_prompt_values(
     cwd: &Utf8Path,
     input: ConflictResolutionPromptInput<'_>,
 ) -> Result<PromptValues> {
-    let allowed_paths = allowed_edit_paths(input.conflicted_paths, input.task_context);
-    let conflict_diff = conflict_diff_context(cwd, input.conflicted_paths)?;
-    let task_id = input
-        .task_context
-        .map(|context| context.task_id.as_str())
-        .unwrap_or_default();
-    let workflow_id = input
-        .task_context
-        .map(|context| context.workflow_id.as_str())
-        .unwrap_or_default();
-    let user_prompt = input
-        .task_context
-        .map(|context| context.original_user_request.trim())
-        .unwrap_or_default();
-    let plan = input
-        .task_context
-        .and_then(|context| context.approved_plan_excerpt.as_deref())
-        .unwrap_or_default();
-    let implementation_context = input
-        .task_context
-        .and_then(|context| context.implementation_context_body.as_deref())
-        .unwrap_or_default();
-    let source_patch = input
-        .task_context
-        .and_then(|context| context.task_patch_excerpt.as_deref())
-        .unwrap_or_default();
-    let patch_touched_paths = input
-        .task_context
-        .map(|context| format_path_list(context.patch_touched_paths.iter()))
-        .unwrap_or_default();
+    let context = input.task_context;
+    let conflicts = input.conflicted_paths.iter().map(String::as_str);
+    let mut allowed_paths = conflicts.clone().collect::<BTreeSet<_>>();
+    let patch_touched_paths = if let Some(context) = context {
+        let paths = context.patch_touched_paths.iter().map(String::as_str);
+        allowed_paths.extend(paths.clone());
+        format_path_list(paths)
+    } else {
+        String::new()
+    };
 
-    // Simplification evidence: the previous two population phases seeded and then overwrote
-    // seven task-context variables; this single phase assigns every variable exactly once.
     Ok(PromptValues::new()
         .with("title", input.title.trim())
         .with("scope", input.scope.trim())
         .with("source_context", input.source_context.unwrap_or_default())
         .with("target_branch", input.target_head)
-        .with(
-            "conflicted_paths",
-            format_path_list(input.conflicted_paths.iter()),
-        )
-        .with("allowed_edit_paths", format_path_list(allowed_paths.iter()))
+        .with("conflicted_paths", format_path_list(conflicts))
+        .with("allowed_edit_paths", format_path_list(allowed_paths))
         .with(
             "git_output",
             truncate_for_prompt(
@@ -143,68 +127,105 @@ pub(crate) fn conflict_resolution_prompt_values(
         )
         .with(
             "conflict_diff",
-            truncate_for_prompt(
-                &conflict_diff,
-                CONFLICT_DIFF_LIMIT,
-                "conflict diff truncated",
-            ),
+            conflict_diff_context(cwd, input.conflicted_paths)?,
         )
-        .with("task_id", task_id)
-        .with("workflow_id", workflow_id)
-        .with("user_prompt", user_prompt)
-        .with("plan", plan)
-        .with("implementation_context", implementation_context)
-        .with("source_patch", source_patch)
+        .with("task_id", context.map_or("", |c| c.task_id.as_str()))
+        .with(
+            "workflow_id",
+            context.map_or("", |c| c.workflow_id.as_str()),
+        )
+        .with(
+            "user_prompt",
+            context.map_or("", |c| c.original_user_request.trim()),
+        )
+        .with(
+            "plan",
+            context
+                .and_then(|c| c.approved_plan_excerpt.as_deref())
+                .unwrap_or_default(),
+        )
+        .with(
+            "implementation_context",
+            context
+                .and_then(|c| c.implementation_context_body.as_deref())
+                .unwrap_or_default(),
+        )
+        .with(
+            "source_patch",
+            context
+                .and_then(|c| c.task_patch_excerpt.as_deref())
+                .unwrap_or_default(),
+        )
         .with("patch_touched_paths", patch_touched_paths))
 }
 
-fn render_implementation_context(store: &ArtifactStore, step: &Step) -> Option<String> {
-    let value = store.read_artifact(&step.id).ok()?;
+fn render_implementation_context(step_id: &str, mut value: Value) -> String {
+    const SUMMARY: &str = "Summary: ";
+    const VALIDATION: &str = "Validation summary: ";
     let mut body = String::new();
-    let _ = writeln!(body, "Step: {}", step.id);
+    append_implementation_field(&mut body, "Step: ", step_id, 0);
 
-    if let Some(summary) = value.get("summary").and_then(Value::as_str) {
-        let _ = writeln!(body, "Summary: {}", summary.trim());
+    let summary = value.get("summary").and_then(Value::as_str).map(str::trim);
+    let validation = value
+        .get("validation_summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    if let Some(summary) = summary {
+        // Split the content budget after both labels and newlines. Whichever
+        // field is shorter leaves its unused bytes for the other.
+        let available = IMPLEMENTATION_CONTEXT_LIMIT
+            .saturating_sub(body.len() + SUMMARY.len() + VALIDATION.len() + 2);
+        let reserve = validation.map_or(0, |text| {
+            VALIDATION.len() + 1 + text.len().min(available / 2)
+        });
+        append_implementation_field(&mut body, SUMMARY, summary, reserve);
     }
-    if let Some(validation_summary) = value.get("validation_summary").and_then(Value::as_str) {
-        let _ = writeln!(body, "Validation summary: {}", validation_summary.trim());
+    if let Some(validation) = validation {
+        append_implementation_field(&mut body, VALIDATION, validation, 0);
     }
-    let changed_files = value
-        .get("changed_files")
-        .and_then(Value::as_array)
-        .map(|files| {
-            files
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    if !changed_files.is_empty() {
-        let _ = write!(
-            body,
-            "Changed files:\n{}\n",
-            format_path_list(changed_files.iter())
-        );
+    if let Some(patch) = value.get("patch_artifact").and_then(Value::as_str) {
+        append_implementation_field(&mut body, "Patch artifact: ", patch, 0);
     }
-    if let Some(patch_artifact) = value.get("patch_artifact").and_then(Value::as_str) {
-        let _ = writeln!(body, "Patch artifact: {patch_artifact}");
-    }
-    if let Some(excerpt) = serde_json::to_string_pretty(&value).ok().map(|text| {
-        truncate_for_prompt(
-            &text,
-            IMPLEMENTATION_CONTEXT_LIMIT,
-            "implementation artifact truncated",
-        )
-    }) {
-        let _ = write!(
-            body,
-            "\nImplementation artifact excerpt:\n{}\n",
-            excerpt.trim()
-        );
+    if body.len() < IMPLEMENTATION_CONTEXT_LIMIT
+        && let Some(files) = value.get("changed_files").and_then(Value::as_array)
+        && !files.is_empty()
+    {
+        let paths = format_path_list(files.iter().filter_map(Value::as_str));
+        append_implementation_field(&mut body, "Changed files:\n", &paths, 0);
     }
 
-    Some(body)
+    if let Some(fields) = value.as_object_mut() {
+        for key in [
+            "summary",
+            "validation_summary",
+            "patch_artifact",
+            "changed_files",
+        ] {
+            fields.remove(key);
+        }
+        if fields.is_empty() {
+            return body;
+        }
+    }
+    if body.len() < IMPLEMENTATION_CONTEXT_LIMIT
+        && let Ok(extra) = serde_json::to_string_pretty(&value)
+    {
+        append_implementation_field(&mut body, "\nImplementation artifact excerpt:\n", &extra, 0);
+    }
+    body
+}
+
+fn append_implementation_field(body: &mut String, label: &str, text: &str, reserved: usize) {
+    let limit =
+        IMPLEMENTATION_CONTEXT_LIMIT.saturating_sub(body.len() + label.len() + 1 + reserved);
+    let excerpt = truncate_for_prompt(text, limit, "implementation artifact truncated");
+    if excerpt.is_empty() {
+        return;
+    }
+    body.push_str(label);
+    body.push_str(&excerpt);
+    body.push('\n');
 }
 
 fn plan_context_step(graph: &WorkflowGraph) -> Option<&Step> {
@@ -223,11 +244,7 @@ fn implementation_context_step(graph: &WorkflowGraph) -> Option<&Step> {
         .or_else(|| {
             graph.steps().iter().find(|step| {
                 step.mode == StepMode::Mutating
-                    && step
-                        .output_schema
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .is_some_and(|title| title == "ImplementationResult")
+                    && step.output_type_title() == Some("ImplementationResult")
             })
         })
         .or_else(|| graph.step("implement"))
@@ -244,10 +261,48 @@ fn render_step_artifact(store: &ArtifactStore, step: &Step) -> Result<String> {
 }
 
 fn conflict_diff_context(cwd: &Utf8Path, conflicted_paths: &[String]) -> Result<String> {
-    let mut args = vec!["diff".to_owned(), "--cc".to_owned(), "--".to_owned()];
-    args.extend(conflicted_paths.iter().cloned());
-    let output = run_git_raw_at(cwd, &args)?;
-    Ok(format_conflict_diff_output(&output))
+    if conflicted_paths.is_empty() {
+        return Ok(NO_CONFLICT_DIFF.to_owned());
+    }
+    let args = ["--literal-pathspecs", "diff", "--cc", "--"]
+        .into_iter()
+        .chain(conflicted_paths.iter().map(String::as_str));
+    let output = run_git_raw_at(cwd, args)?;
+    Ok(redacted_excerpt(
+        &format_conflict_diff_output(&output),
+        CONFLICT_DIFF_LIMIT,
+        "conflict diff truncated",
+    ))
+}
+
+fn redacted_excerpt(text: &str, limit: usize, marker: &str) -> String {
+    // The shared redactor inspects the first and last byte of an Authorization
+    // value as possible quotes. Find every prefix, even if an earlier one
+    // on the same line will disappear during URL userinfo redaction.
+    static AUTHORIZATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\bAuthorization\s*[:=]\s*").expect("valid header pattern")
+    });
+    let mut safe = String::new();
+    let mut cursor = 0;
+    if !text.is_ascii() {
+        for header in AUTHORIZATION.find_iter(text) {
+            let start = header.end();
+            if start <= cursor {
+                continue;
+            }
+            let value = text[start..].split(['\r', '\n']).next().unwrap_or_default();
+            safe.push_str(&text[cursor..start]);
+            safe.push_str(&value.replace(|ch: char| !ch.is_ascii() && !ch.is_whitespace(), "*"));
+            cursor = start + value.len();
+        }
+    }
+    let input = if cursor == 0 {
+        text
+    } else {
+        safe.push_str(&text[cursor..]);
+        &safe
+    };
+    truncate_for_prompt(&redact_secrets(input), limit, marker)
 }
 
 fn format_conflict_diff_output(output: &GitCommandOutput) -> String {
@@ -259,53 +314,60 @@ fn format_conflict_diff_output(output: &GitCommandOutput) -> String {
         text.push_str(output.stderr.trim());
     }
     if text.trim().is_empty() {
-        "[no git diff --cc output]".to_owned()
+        NO_CONFLICT_DIFF.to_owned()
     } else {
         text
     }
 }
 
-fn allowed_edit_paths(
-    conflicted_paths: &[String],
-    task_context: Option<&ConflictTaskContext>,
-) -> Vec<String> {
-    let mut allowed = conflicted_paths.iter().cloned().collect::<BTreeSet<_>>();
-    if let Some(task_context) = task_context {
-        allowed.extend(task_context.patch_touched_paths.iter().cloned());
+fn format_path_list<'a>(paths: impl IntoIterator<Item = &'a str>) -> String {
+    let mut list = String::new();
+    for path in paths {
+        if !list.is_empty() {
+            list.push('\n');
+        }
+        list.push_str("- ");
+        if path.is_empty()
+            || path.starts_with(['-', ':'])
+            || path.chars().any(|ch| {
+                ch.is_whitespace()
+                    || ch.is_control()
+                    || matches!(ch, '"' | '\'' | '\\' | '[' | ']' | '*' | '?' | '`')
+            })
+        {
+            let _ = write!(list, "{path:?}");
+        } else {
+            list.push_str(path);
+        }
     }
-    allowed.into_iter().collect()
-}
-
-fn format_path_list<'a, I>(paths: I) -> String
-where
-    I: IntoIterator<Item = &'a String>,
-{
-    let paths = paths
-        .into_iter()
-        .map(|path| format!("- {path}"))
-        .collect::<Vec<_>>();
-    if paths.is_empty() {
-        return "(none)".to_owned();
+    if list.is_empty() {
+        list.push_str("(none)");
     }
-    paths.join("\n")
+    list
 }
 
 fn truncate_for_prompt(text: &str, limit: usize, marker: &str) -> String {
     if text.len() <= limit {
         return text.to_owned();
     }
-    let mut truncated = text
-        .char_indices()
-        .take_while(|(index, _)| *index < limit)
-        .map(|(_, ch)| ch)
-        .collect::<String>();
-    let _ = write!(truncated, "\n\n[{marker}]");
+    let suffix = format!("\n\n[{marker}]");
+    let Some(available) = limit.checked_sub(suffix.len()) else {
+        return String::new();
+    };
+    let mut truncated = text[..text.floor_char_boundary(available)].to_owned();
+    truncated.push_str(&suffix);
     truncated
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use serde_json::json;
+
     use super::*;
+    use crate::artifacts::TaskKind;
+    use crate::git::run_git_status_at;
     use crate::test_support::temp_git_repo;
 
     fn test_context(patch_touched_paths: &[&str]) -> ConflictTaskContext {
@@ -528,10 +590,301 @@ mod tests {
     }
 
     #[test]
-    fn truncation_keeps_utf8_boundaries_and_appends_marker() {
-        let truncated = truncate_for_prompt("ééé", 3, "sample truncated");
+    fn empty_conflicts_do_not_require_a_git_working_directory() {
+        let (_temp, cwd) = temp_git_repo();
+        let missing = cwd.join("does-not-exist");
+        assert_eq!(
+            conflict_diff_context(&missing, &[]).unwrap(),
+            NO_CONFLICT_DIFF
+        );
+    }
 
-        assert_eq!(truncated, "éé\n\n[sample truncated]");
-        assert!(truncated.is_char_boundary(truncated.len()));
+    #[test]
+    fn conflict_diff_selects_literal_paths_and_redacts_before_truncation() {
+        let (_temp, cwd) = temp_git_repo();
+        let literal = "file[12].txt";
+        let other = "file1.txt";
+        for path in [literal, other] {
+            fs::write(cwd.join(path), "initial\n").unwrap();
+        }
+        run_git_status_at(&cwd, ["add", "."]).unwrap();
+        let contents = format!(
+            "PASSWORD=private{}\nAuthorization: café\nvisible\n{}\n",
+            "s".repeat(CONFLICT_DIFF_LIMIT),
+            "é".repeat(CONFLICT_DIFF_LIMIT)
+        );
+        fs::write(cwd.join(literal), &contents).unwrap();
+        fs::write(cwd.join(other), "unrelated\n").unwrap();
+
+        let diff = conflict_diff_context(&cwd, &[literal.to_owned()]).unwrap();
+        assert!(diff.contains(literal));
+        assert!(diff.contains("PASSWORD=[REDACTED]"));
+        assert!(diff.contains("+Authorization: [REDACTED]"));
+        assert!(!diff.contains("café"));
+        assert!(diff.contains("visible"));
+        assert!(!diff.contains("private"));
+        assert!(!diff.contains(other));
+        assert!(!diff.contains("unrelated"));
+        assert!(diff.ends_with("[conflict diff truncated]"));
+        assert!(diff.len() <= CONFLICT_DIFF_LIMIT);
+        assert_eq!(fs::read_to_string(cwd.join(literal)).unwrap(), contents);
+    }
+
+    #[test]
+    fn patch_redaction_precedes_the_byte_limit_and_leaves_the_patch_intact() {
+        let (_temp, cwd) = temp_git_repo();
+        let metadata = TaskMetadata::new("test", cwd.clone(), None, TaskKind::Workflow, 1);
+        let store = ArtifactStore::create(&cwd, &metadata).unwrap();
+        let patch = format!(
+            "+TOKEN={}\n+Authorization: café\n-authorization=🦀abc\r\n+café after secret",
+            "s".repeat(PATCH_CONTEXT_LIMIT)
+        );
+        let context =
+            task_conflict_context(&store, &metadata, None, &BTreeSet::new(), Some(&patch));
+        assert_eq!(
+            context.task_patch_excerpt.as_deref(),
+            Some(concat!(
+                "+TOKEN=[REDACTED]\n+Authorization: [REDACTED]\n",
+                "-authorization=[REDACTED]\r\n+café after secret"
+            ))
+        );
+        assert!(patch.contains("ssss"));
+        assert!(patch.contains("Authorization: café"));
+    }
+
+    #[test]
+    fn unicode_headers_keep_the_redactors_scheme_and_quote_handling() {
+        let text = "+é\n+AUTHORIZATION:\u{a0}Bearer café\t\n-Authorization='🦀'\n+clé=é";
+        assert_eq!(
+            redacted_excerpt(text, PATCH_CONTEXT_LIMIT, "patch truncated"),
+            "+é\n+AUTHORIZATION:\u{a0}Bearer [REDACTED]\t\n-Authorization='[REDACTED]'\n+clé=é"
+        );
+        let text = "+https://user:Authorization=abc@example.org Authorization:\n+café";
+        assert_eq!(
+            redacted_excerpt(text, PATCH_CONTEXT_LIMIT, "patch truncated"),
+            "+https://[REDACTED]@example.org Authorization:\n[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn context_limits_include_markers_and_leave_stored_artifacts_unchanged() {
+        use crate::workflows::types::{HarnessKind, ImplementationResult, PermissionPosture};
+        use std::time::Duration;
+
+        let (_temp, cwd) = temp_git_repo();
+        let metadata = TaskMetadata::new("test", cwd.clone(), None, TaskKind::Workflow, 1);
+        let store = ArtifactStore::create(&cwd, &metadata).unwrap();
+        let plan = Step::harness_markdown(
+            "plan",
+            HarnessKind::FakeCodex,
+            "plan",
+            vec![],
+            StepMode::ReadOnly,
+            Duration::from_secs(1),
+            PermissionPosture::ReadOnly,
+        )
+        .unwrap();
+        let build = Step::harness::<ImplementationResult>(
+            "build",
+            HarnessKind::FakeCodex,
+            "build",
+            vec!["plan".to_owned()],
+            StepMode::Mutating,
+            Duration::from_secs(1),
+            PermissionPosture::WorkspaceWrite,
+        )
+        .unwrap();
+        let text = "x".repeat(PATCH_CONTEXT_LIMIT + 1);
+        let result = json!({
+            "summary": text, "validation_summary": "checked", "changed_files": [],
+            "patch_artifact": null, "file_line_stats": null
+        });
+        store.write_markdown_artifact("plan", &text).unwrap();
+        store
+            .write_artifact("build", &result, &build.output_schema)
+            .unwrap();
+        let graph = WorkflowGraph::new(vec![plan, build]).unwrap();
+        let context = task_conflict_context(
+            &store,
+            &metadata,
+            Some(&graph),
+            &BTreeSet::new(),
+            Some(&text),
+        );
+        let values = conflict_resolution_prompt_values(
+            &cwd,
+            ConflictResolutionPromptInput {
+                title: "Resolve",
+                scope: "scope",
+                source_context: None,
+                task_context: Some(&context),
+                target_head: "head",
+                conflicted_paths: &[],
+                git_output: &text,
+            },
+        )
+        .unwrap();
+        for (key, limit) in [
+            ("plan", PLAN_CONTEXT_LIMIT),
+            ("implementation_context", IMPLEMENTATION_CONTEXT_LIMIT),
+            ("source_patch", PATCH_CONTEXT_LIMIT),
+            ("git_output", GIT_OUTPUT_LIMIT),
+        ] {
+            let excerpt = values.get(key).unwrap();
+            assert_eq!(excerpt.len(), limit, "{key}");
+            assert!(excerpt.contains("truncated]"), "{key}");
+        }
+        assert_eq!(store.read_artifact("build").unwrap(), result);
+        assert_eq!(store.read_markdown_artifact("plan").unwrap(), text);
+    }
+
+    #[test]
+    fn ambiguous_paths_stay_on_one_quoted_line_each() {
+        assert_eq!(
+            format_path_list([
+                "src/lib.rs",
+                " spaced ",
+                "a\n- fake",
+                "a\rb\tc",
+                "a\"b\\c",
+                "a[12].rs",
+                ":!ignored",
+                "-flag",
+            ]),
+            concat!(
+                "- src/lib.rs\n- \" spaced \"\n- \"a\\n- fake\"\n- \"a\\rb\\tc\"\n",
+                "- \"a\\\"b\\\\c\"\n- \"a[12].rs\"\n- \":!ignored\"\n- \"-flag\"",
+            )
+        );
+    }
+
+    #[test]
+    fn implementation_renders_known_fields_once_then_retains_extra_fields() {
+        let body = render_implementation_context(
+            "implement",
+            json!({
+                "summary": " updated ",
+                "validation_summary": " checked ",
+                "patch_artifact": "task.patch",
+                "changed_files": ["a.rs", "b\nc"],
+                "file_line_stats": [{"path":"a.rs","added":1}],
+                "custom": {"more":true}
+            }),
+        );
+        let (fields, extra) = body
+            .split_once("\nImplementation artifact excerpt:\n")
+            .unwrap();
+        assert_eq!(
+            fields,
+            concat!(
+                "Step: implement\nSummary: updated\nValidation summary: checked\n",
+                "Patch artifact: task.patch\nChanged files:\n- a.rs\n- \"b\\nc\"\n"
+            )
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(extra).unwrap(),
+            json!({
+                "file_line_stats": [{"path":"a.rs","added":1}],
+                "custom": {"more":true}
+            })
+        );
+    }
+
+    #[test]
+    fn implementation_omits_missing_optional_sections() {
+        assert_eq!(
+            render_implementation_context("build", json!({})),
+            "Step: build\n"
+        );
+        assert_eq!(
+            render_implementation_context(
+                "build",
+                json!({"summary":"done","patch_artifact":null,"changed_files":[]})
+            ),
+            "Step: build\nSummary: done\n"
+        );
+        assert_eq!(
+            render_implementation_context("build", json!({"validation_summary":"passed"})),
+            "Step: build\nValidation summary: passed\n"
+        );
+    }
+
+    #[test]
+    fn implementation_shares_one_budget_and_redistributes_unused_summary_space() {
+        for (summary, validation) in [(8000, 8000), (8000, 8), (8, 8000)] {
+            let body = render_implementation_context(
+                "build",
+                json!({
+                    "summary": "X".repeat(summary), "validation_summary": "Y".repeat(validation),
+                    "patch_artifact": "omitted.patch", "changed_files": ["omitted.rs"], "other": "omitted"
+                }),
+            );
+            assert_eq!(body.len(), IMPLEMENTATION_CONTEXT_LIMIT);
+            let x = body.matches('X').count();
+            let y = body.matches('Y').count();
+            if summary == validation {
+                assert!(x.abs_diff(y) <= 1 && x > 1900);
+            } else {
+                assert_eq!(x.min(y), 8);
+                assert!(x.max(y) > 3800);
+            }
+            assert!(body.contains("[implementation artifact truncated]"));
+            assert!(!body.contains("omitted"));
+        }
+    }
+
+    #[test]
+    fn implementation_never_shows_a_partial_path_without_a_marker() {
+        let body = render_implementation_context(
+            "build",
+            json!({
+                "summary": "X".repeat(3931),
+                "validation_summary": "OK",
+                "changed_files": ["src/main.rs"]
+            }),
+        );
+        assert!(body.ends_with("Validation summary: OK\n"));
+    }
+
+    #[test]
+    fn implementation_bounds_lower_priority_fields_too() {
+        let large = "🦀".repeat(IMPLEMENTATION_CONTEXT_LIMIT);
+        for value in [
+            json!({"patch_artifact":large, "changed_files":["omitted.rs"]}),
+            json!({"patch_artifact":"task.patch", "changed_files":[large], "other":"omitted"}),
+            json!({"file_line_stats":[{"path":large}]}),
+        ] {
+            let body = render_implementation_context("build", value);
+            assert!(body.len() <= IMPLEMENTATION_CONTEXT_LIMIT);
+            assert!(body.ends_with("[implementation artifact truncated]\n"));
+            assert!(!body.contains("omitted"));
+        }
+    }
+
+    #[test]
+    fn truncation_keeps_utf8_boundaries_and_appends_marker() {
+        let suffix = "\n\n[sample truncated]";
+        let text = "é🦀".repeat(8);
+        for limit in 0..=text.len() {
+            let result = truncate_for_prompt(&text, limit, "sample truncated");
+            assert!(result.len() <= limit);
+            if limit == text.len() {
+                assert_eq!(result, text);
+            } else if limit >= suffix.len() {
+                let prefix = result.strip_suffix(suffix).unwrap();
+                assert!(text.starts_with(prefix));
+                assert!(limit - result.len() < 4);
+            } else {
+                assert!(result.is_empty());
+            }
+        }
+        assert_eq!(
+            truncate_for_prompt(&text, suffix.len() + 5, "sample truncated"),
+            format!("é{suffix}")
+        );
+        assert_eq!(
+            truncate_for_prompt(&text, suffix.len() + 6, "sample truncated"),
+            format!("é🦀{suffix}")
+        );
     }
 }

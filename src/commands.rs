@@ -1,44 +1,51 @@
-#[cfg(test)]
-use std::ffi::OsStr;
-#[cfg(test)]
-use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
 pub fn resolve_command(name: &str) -> Result<PathBuf> {
-    which::which(name).with_context(|| resolve_context(name))
-}
-
-#[cfg(test)]
-pub(crate) fn resolve_command_in(name: &str, paths: &OsStr, cwd: &Path) -> Result<PathBuf> {
-    which::which_in(name, Some(paths), cwd).with_context(|| resolve_context(name))
-}
-
-fn resolve_context(name: &str) -> String {
-    format!("resolving command '{name}'")
+    which::which(name).with_context(|| format!("resolving command '{name}'"))
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
     use tempfile::tempdir;
 
     use super::*;
 
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
+    fn resolve_command_in(name: &str, dir: &Path) -> PathBuf {
+        which::which_in(name, Some(dir.as_os_str()), dir).unwrap()
+    }
+
+    #[test]
+    fn resolves_absolute_executable_path() {
+        let temp = tempdir().unwrap();
+        let executable = write_executable(temp.path(), "tool");
+        assert_eq!(
+            resolve_command(executable.to_str().unwrap()).unwrap(),
+            executable
+        );
+    }
+
+    #[test]
+    fn missing_command_preserves_exact_context() {
+        let temp = tempdir().unwrap();
+        let missing = temp.path().join("missing.cmd");
+        let name = missing.to_str().unwrap();
+        assert_eq!(
+            resolve_command(name).unwrap_err().to_string(),
+            format!("resolving command '{name}'")
+        );
+    }
 
     #[cfg(windows)]
     #[test]
     fn resolves_windows_cmd_shim_through_pathext() {
         let temp = tempdir().unwrap();
-        let shim = write_cmd_shim(temp.path(), "codex");
-
-        let resolved = resolve_command_in("codex", temp.path().as_os_str(), temp.path()).unwrap();
-
-        assert_eq!(resolved, shim);
+        let shim = write_executable(temp.path(), "codex");
+        assert_eq!(resolve_command_in("codex", temp.path()), shim);
     }
 
     #[cfg(windows)]
@@ -46,48 +53,35 @@ mod tests {
     fn resolves_windows_cmd_shim_when_extensionless_shim_exists() {
         let temp = tempdir().unwrap();
         fs::write(temp.path().join("agy"), "#!/bin/sh\necho agy\n").unwrap();
-        let shim = write_cmd_shim(temp.path(), "agy");
-
-        let resolved = resolve_command_in("agy", temp.path().as_os_str(), temp.path()).unwrap();
-
-        assert_eq!(resolved, shim);
+        let shim = write_executable(temp.path(), "agy");
+        assert_eq!(resolve_command_in("agy", temp.path()), shim);
     }
 
     #[cfg(unix)]
     #[test]
     fn resolves_executable_from_path() {
         let temp = tempdir().unwrap();
-        let executable = temp.path().join("codex");
-        fs::write(&executable, "#!/bin/sh\necho codex\n").unwrap();
+        let executable = write_executable(temp.path(), "codex");
+        assert_eq!(resolve_command_in("codex", temp.path()), executable);
+    }
+
+    #[cfg(unix)]
+    fn write_executable(dir: &Path, name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let executable = dir.join(name);
+        fs::write(&executable, "#!/bin/sh\necho ok\n").unwrap();
         let mut permissions = fs::metadata(&executable).unwrap().permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(&executable, permissions).unwrap();
 
-        let resolved = resolve_command_in("codex", temp.path().as_os_str(), temp.path()).unwrap();
-
-        assert_eq!(resolved, executable);
+        executable
     }
 
     #[cfg(windows)]
-    fn write_cmd_shim(dir: &Path, name: &str) -> PathBuf {
+    fn write_executable(dir: &Path, name: &str) -> PathBuf {
         let shim = dir.join(format!("{name}.cmd"));
         fs::write(&shim, format!("@echo off\r\necho {name}\r\n")).unwrap();
         shim
-    }
-
-    #[test]
-    fn missing_command_preserves_exact_context() {
-        let temp = tempdir().unwrap();
-
-        let result = resolve_command_in(
-            "definitely-not-a-forgra-command",
-            temp.path().as_os_str(),
-            temp.path(),
-        );
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "resolving command 'definitely-not-a-forgra-command'"
-        );
     }
 }

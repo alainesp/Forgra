@@ -13,7 +13,7 @@ use crate::remote_tracker_prompt::{
     with_trusted_remote_issue_preamble,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) enum AutomationCandidate {
     Schedule {
         due_at: OffsetDateTime,
@@ -68,9 +68,9 @@ impl AutomationCandidate {
         }
     }
 
-    pub(super) fn tracker_source(&self) -> Option<TrackerItemSource> {
+    pub(super) fn tracker_source(&self) -> Option<&TrackerItemSource> {
         match self {
-            Self::TrackerIssue { source, .. } => Some(source.clone()),
+            Self::TrackerIssue { source, .. } => Some(source),
             Self::Schedule { .. } => None,
         }
     }
@@ -79,37 +79,43 @@ impl AutomationCandidate {
 pub(super) fn resolve_action_target(
     base: &Utf8Path,
     action: &AutomationWorkflowActionConfig,
-) -> Result<Utf8PathBuf> {
-    let Some(target) = &action.target else {
-        return Ok(base.to_path_buf());
-    };
-    if target.is_absolute() {
-        Ok(target.clone())
-    } else {
-        Ok(base.join(target))
+) -> Utf8PathBuf {
+    match &action.target {
+        Some(target) => base.join(target),
+        None => base.to_path_buf(),
     }
 }
 
-pub(super) fn tracker_issue_matches(
-    rule: &AutomationRuleConfig,
-    source: &TrackerItemSource,
-) -> bool {
-    let AutomationTriggerConfig::TrackerIssue {
-        labels_any,
-        labels_all,
-        labels_none,
-        ..
-    } = &rule.trigger
-    else {
-        return false;
-    };
-    let labels = tracker_label_set(&source.original_labels);
-    let any = tracker_label_set(labels_any);
-    let all = tracker_label_set(labels_all);
-    let none = tracker_label_set(labels_none);
-    (any.is_empty() || any.iter().any(|label| labels.contains(label)))
-        && all.iter().all(|label| labels.contains(label))
-        && none.iter().all(|label| !labels.contains(label))
+pub(super) struct TrackerLabelFilter {
+    any: BTreeSet<String>,
+    all: BTreeSet<String>,
+    none: BTreeSet<String>,
+}
+
+impl TrackerLabelFilter {
+    pub(super) fn from_rule(rule: &AutomationRuleConfig) -> Option<Self> {
+        let AutomationTriggerConfig::TrackerIssue {
+            labels_any,
+            labels_all,
+            labels_none,
+            ..
+        } = &rule.trigger
+        else {
+            return None;
+        };
+        Some(Self {
+            any: tracker_label_set(labels_any),
+            all: tracker_label_set(labels_all),
+            none: tracker_label_set(labels_none),
+        })
+    }
+
+    pub(super) fn matches(&self, source: &TrackerItemSource) -> bool {
+        let labels = tracker_label_set(&source.original_labels);
+        (self.any.is_empty() || !self.any.is_disjoint(&labels))
+            && self.all.is_subset(&labels)
+            && self.none.is_disjoint(&labels)
+    }
 }
 
 fn tracker_label_set(labels: &[String]) -> BTreeSet<String> {
@@ -142,7 +148,7 @@ pub(super) fn render_prompt_template(
 fn candidate_prompt_values(
     candidate: &AutomationCandidate,
 ) -> (crate::prompt_catalog::PromptValues, bool) {
-    let (values, include_tracker_preamble) = match candidate {
+    match candidate {
         AutomationCandidate::Schedule { due_at } => (
             crate::prompt_catalog::PromptValues::new()
                 .with("schedule.due_at", format_datetime(*due_at)),
@@ -188,8 +194,7 @@ fn candidate_prompt_values(
                 true,
             )
         }
-    };
-    (values, include_tracker_preamble)
+    }
 }
 
 #[cfg(test)]
@@ -300,7 +305,11 @@ mod tests {
             &["Help Wanted", "good first issue"],
         );
 
-        assert!(tracker_issue_matches(&rule, &source));
+        assert!(
+            TrackerLabelFilter::from_rule(&rule)
+                .unwrap()
+                .matches(&source)
+        );
     }
 
     #[test]
@@ -414,7 +423,7 @@ mod tests {
             OffsetDateTime::now_utc(),
         );
 
-        assert_eq!(candidate.tracker_source(), Some(source));
+        assert_eq!(candidate.tracker_source(), Some(&source));
         assert!(automation_source.github_issue.is_none());
         let tracker_issue = automation_source.tracker_issue.unwrap();
         assert_eq!(tracker_issue.connector_id, "jira-main");

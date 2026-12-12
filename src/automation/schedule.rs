@@ -6,7 +6,8 @@ use time::{Duration, OffsetDateTime, Time, Weekday};
 
 use super::candidate::AutomationCandidate;
 use super::types::{
-    AutomationRuleConfig, AutomationState, AutomationTriggerConfig, WeeklyAtConfig,
+    AutomationRuleConfig, AutomationRunReport, AutomationState, AutomationTriggerConfig,
+    FireOrigin, WeeklyAtConfig,
 };
 use crate::artifacts::{AutomationTaskSource, AutomationTriggerKind};
 
@@ -20,20 +21,25 @@ pub(super) fn consume_recovered_fire_key(
     state: &mut AutomationState,
     source: &AutomationTaskSource,
     now: OffsetDateTime,
+    report: &mut AutomationRunReport,
 ) {
-    let schedule_state = (source.trigger_kind == AutomationTriggerKind::Schedule)
-        .then(|| recovered_schedule_state(rule_map, &source.rule_id, &source.fire_key, now));
     let rule_state = state.rule_mut(&source.rule_id);
-    rule_state.fired_keys.insert(source.fire_key.clone());
-    rule_state.last_fire_key = Some(source.fire_key.clone());
-    rule_state.last_fired_at = Some(source.fired_at);
-    if let Some(schedule_state) = schedule_state {
-        if let Some(next_due) = schedule_state.next_due {
-            rule_state.next_due = Some(next_due);
-        }
-        rule_state.last_error = schedule_state.last_error;
-    } else {
-        rule_state.last_error = None;
+    rule_state.record_fire(&source.fire_key, source.fired_at, FireOrigin::Recovered);
+    if source.trigger_kind != AutomationTriggerKind::Schedule {
+        return;
+    }
+    let recovered = recovered_schedule_state(
+        rule_map,
+        &source.rule_id,
+        &source.fire_key,
+        now,
+        rule_state.next_due,
+    );
+    if let Some(next_due) = recovered.next_due {
+        rule_state.next_due = Some(next_due);
+    }
+    if let Some(error) = recovered.last_error {
+        report.record_error(state, &source.rule_id, error, Some(source.fire_key.clone()));
     }
 }
 
@@ -42,6 +48,7 @@ fn recovered_schedule_state(
     rule_id: &str,
     fire_key: &str,
     now: OffsetDateTime,
+    pending: Option<OffsetDateTime>,
 ) -> RecoveredScheduleState {
     let Some(rule) = rule_map.get(rule_id) else {
         return RecoveredScheduleState {
@@ -60,7 +67,20 @@ fn recovered_schedule_state(
         };
     }
 
-    let due_at = match parse_recovered_schedule_due(rule_id, fire_key) {
+    let parsed = parse_recovered_schedule_due(rule_id, fire_key);
+    // A different occurrence can be overdue even while recovering this one.
+    if let Some(due) = pending
+        && parsed.as_ref().ok() != Some(&due)
+        && Schedule::from_rule(rule).is_ok_and(|schedule| schedule.matches(due))
+    {
+        return RecoveredScheduleState {
+            next_due: Some(due),
+            last_error: parsed.err().map(|error| {
+                format!("failed to parse recovered schedule fire key '{fire_key}': {error:#}")
+            }),
+        };
+    }
+    let due_at = match parsed {
         Ok(due_at) => due_at,
         Err(parse_error) => {
             return recovered_schedule_fallback(rule, fire_key, now, "parse", &parse_error);
@@ -84,7 +104,7 @@ fn recovered_schedule_fallback(
     stage: &str,
     error: &anyhow::Error,
 ) -> RecoveredScheduleState {
-    match first_future_schedule_due(rule, now) {
+    match next_schedule_due_after(rule, now, now) {
         Ok(next_due) => RecoveredScheduleState {
             next_due: Some(next_due),
             last_error: Some(format!(
@@ -109,15 +129,104 @@ fn parse_recovered_schedule_due(rule_id: &str, fire_key: &str) -> Result<OffsetD
         .with_context(|| format!("parsing schedule due timestamp '{due_at}'"))
 }
 
-fn first_future_schedule_due(
-    rule: &AutomationRuleConfig,
-    now: OffsetDateTime,
-) -> Result<OffsetDateTime> {
-    let due_at = initial_schedule_due(rule, now)?;
-    if due_at > now {
-        Ok(due_at)
-    } else {
-        next_schedule_due_after(rule, due_at, now)
+#[derive(Clone, Copy)]
+pub(super) enum Schedule {
+    Interval(i64),
+    Calendar {
+        weekday: Option<Weekday>,
+        clock: Time,
+    },
+}
+
+impl Schedule {
+    pub(super) fn from_rule(rule: &AutomationRuleConfig) -> Result<Self> {
+        let AutomationTriggerConfig::Schedule {
+            every,
+            daily_at,
+            weekly_at,
+        } = &rule.trigger
+        else {
+            bail!("rule '{}' is not a schedule rule", rule.id);
+        };
+        match (every, daily_at, weekly_at) {
+            (Some(every), None, None) => {
+                if every.seconds == 0 {
+                    bail!("schedule every for rule '{}' must be positive", rule.id);
+                }
+                let span = time::PrimitiveDateTime::MAX - time::PrimitiveDateTime::MIN;
+                if every.seconds > span.whole_seconds() as u64 {
+                    bail!(
+                        "schedule every for rule '{}' exceeds the supported date range",
+                        rule.id
+                    );
+                }
+                Ok(Self::Interval(every.seconds as i64))
+            }
+            (None, Some(time), None) => Ok(Self::Calendar {
+                weekday: None,
+                clock: parse_clock_time(time)
+                    .with_context(|| format!("invalid daily_at for rule '{}'", rule.id))?,
+            }),
+            (None, None, Some(weekly)) => {
+                let (weekday, clock) = parse_weekly_at(weekly)
+                    .with_context(|| format!("invalid weekly_at for rule '{}'", rule.id))?;
+                Ok(Self::Calendar {
+                    weekday: Some(weekday),
+                    clock,
+                })
+            }
+            _ => bail!(
+                "schedule trigger for rule '{}' must set exactly one of every, daily_at, or weekly_at",
+                rule.id
+            ),
+        }
+    }
+
+    fn matches(self, due: OffsetDateTime) -> bool {
+        match self {
+            Self::Interval(_) => true,
+            Self::Calendar { weekday, clock } => due
+                .checked_to_offset(time::UtcOffset::UTC)
+                .is_some_and(|due| {
+                    due.time() == clock && weekday.is_none_or(|day| day == due.weekday())
+                }),
+        }
+    }
+
+    fn next_after(self, due: OffsetDateTime, now: OffsetDateTime) -> Result<OffsetDateTime> {
+        let next = match self {
+            Self::Interval(seconds) => {
+                let elapsed = (now - due).whole_seconds().max(0);
+                let periods = elapsed / seconds + 1;
+                let advance = seconds
+                    .checked_mul(periods)
+                    .context("schedule interval overflow")?;
+                due.checked_add(Duration::seconds(advance))
+            }
+            Self::Calendar { weekday, clock } => {
+                let after = now
+                    .max(due)
+                    .checked_to_offset(time::UtcOffset::UTC)
+                    .context("schedule date overflow")?;
+                let days = match weekday {
+                    Some(day) => (i64::from(day.number_days_from_monday())
+                        - i64::from(after.weekday().number_days_from_monday()))
+                    .rem_euclid(7),
+                    None => 0,
+                };
+                let days = if days == 0 && clock <= after.time() {
+                    if weekday.is_some() { 7 } else { 1 }
+                } else {
+                    days
+                };
+                after
+                    .date()
+                    .with_time(clock)
+                    .assume_utc()
+                    .checked_add(Duration::days(days))
+            }
+        };
+        next.context("schedule date overflow")
     }
 }
 
@@ -125,66 +234,25 @@ pub(super) fn schedule_candidate(
     rule: &AutomationRuleConfig,
     state: &mut AutomationState,
     now: OffsetDateTime,
-) -> Result<Option<AutomationCandidate>> {
-    let Some(candidate) = peek_schedule_candidate(rule, state, now)? else {
-        return Ok(None);
+) -> Result<Option<(AutomationCandidate, String)>> {
+    let schedule = Schedule::from_rule(rule)?;
+    let state = state.rule_mut(&rule.id);
+    let due_at = match state.next_due.filter(|due| schedule.matches(*due)) {
+        Some(due) => due,
+        None if matches!(schedule, Schedule::Interval(_)) => now,
+        None => schedule.next_after(now, now)?,
     };
-    if state
-        .rule_mut(&rule.id)
-        .fired_keys
-        .contains(&candidate.fire_key(rule))
-    {
-        return Ok(None);
-    }
-    Ok(Some(candidate))
-}
-
-pub(super) fn peek_schedule_candidate(
-    rule: &AutomationRuleConfig,
-    state: &mut AutomationState,
-    now: OffsetDateTime,
-) -> Result<Option<AutomationCandidate>> {
-    let due_at = {
-        let rule_state = state.rule_mut(&rule.id);
-        match rule_state.next_due {
-            Some(next_due) => next_due,
-            None => initial_schedule_due(rule, now)?,
-        }
-    };
-    state.rule_mut(&rule.id).next_due = Some(due_at);
+    state.next_due = Some(due_at);
     if due_at > now {
         return Ok(None);
     }
-    Ok(Some(AutomationCandidate::Schedule { due_at }))
-}
-
-fn initial_schedule_due(
-    rule: &AutomationRuleConfig,
-    now: OffsetDateTime,
-) -> Result<OffsetDateTime> {
-    match &rule.trigger {
-        AutomationTriggerConfig::Schedule { every: Some(_), .. } => Ok(now),
-        AutomationTriggerConfig::Schedule {
-            daily_at: Some(time),
-            ..
-        } => {
-            let clock = parse_clock_time(time)?;
-            let today = datetime_on_date(now.date(), clock);
-            if today <= now {
-                Ok(today + Duration::days(1))
-            } else {
-                Ok(today)
-            }
-        }
-        AutomationTriggerConfig::Schedule {
-            weekly_at: Some(weekly),
-            ..
-        } => {
-            let (weekday, time) = parse_weekly_at(weekly)?;
-            Ok(datetime_for_weekday_on_or_after(now, weekday, time))
-        }
-        _ => bail!("rule '{}' is not a schedule rule", rule.id),
+    let candidate = AutomationCandidate::Schedule { due_at };
+    let key = candidate.fire_key(rule);
+    if state.fired_keys.contains(&key) {
+        state.next_due = Some(schedule.next_after(due_at, now)?);
+        return Ok(None);
     }
+    Ok(Some((candidate, key)))
 }
 
 pub(super) fn next_schedule_due_after(
@@ -192,41 +260,7 @@ pub(super) fn next_schedule_due_after(
     due_at: OffsetDateTime,
     now: OffsetDateTime,
 ) -> Result<OffsetDateTime> {
-    match &rule.trigger {
-        AutomationTriggerConfig::Schedule {
-            every: Some(every), ..
-        } => {
-            let every = every.seconds.max(1);
-            let delta = (now - due_at).whole_seconds().max(0) as u64;
-            let periods = delta / every + 1;
-            Ok(due_at
-                + Duration::seconds((periods.saturating_mul(every)).min(i64::MAX as u64) as i64))
-        }
-        AutomationTriggerConfig::Schedule {
-            daily_at: Some(time),
-            ..
-        } => {
-            let time = parse_clock_time(time)?;
-            let mut next = datetime_on_date(due_at.date(), time) + Duration::days(1);
-            if next <= now {
-                let days = ((now - next).whole_days() + 1).max(1);
-                next += Duration::days(days);
-            }
-            Ok(next)
-        }
-        AutomationTriggerConfig::Schedule {
-            weekly_at: Some(weekly),
-            ..
-        } => {
-            let (_, time) = parse_weekly_at(weekly)?;
-            let mut next = datetime_on_date(due_at.date(), time) + Duration::weeks(1);
-            while next <= now {
-                next += Duration::weeks(1);
-            }
-            Ok(next)
-        }
-        _ => bail!("rule '{}' is not a schedule rule", rule.id),
-    }
+    Schedule::from_rule(rule)?.next_after(due_at, now)
 }
 
 pub(super) fn parse_duration_seconds(text: &str) -> Result<u64> {
@@ -248,7 +282,7 @@ pub(super) fn parse_duration_seconds(text: &str) -> Result<u64> {
     if value == 0 {
         bail!("duration must be positive");
     }
-    Ok(value.saturating_mul(multiplier))
+    value.checked_mul(multiplier).context("duration overflow")
 }
 
 pub(super) fn parse_clock_time(text: &str) -> Result<Time> {
@@ -294,38 +328,6 @@ fn parse_weekday(text: &str) -> Result<Weekday> {
     }
 }
 
-fn datetime_on_date(date: time::Date, time: Time) -> OffsetDateTime {
-    date.with_time(time).assume_utc()
-}
-
-fn datetime_for_weekday_on_or_after(
-    now: OffsetDateTime,
-    weekday: Weekday,
-    time: Time,
-) -> OffsetDateTime {
-    let current = weekday_index(now.weekday());
-    let target = weekday_index(weekday);
-    let days_until = (target - current).rem_euclid(7);
-    let candidate = datetime_on_date(now.date() + Duration::days(days_until), time);
-    if candidate <= now {
-        candidate + Duration::weeks(1)
-    } else {
-        candidate
-    }
-}
-
-fn weekday_index(weekday: Weekday) -> i64 {
-    match weekday {
-        Weekday::Monday => 0,
-        Weekday::Tuesday => 1,
-        Weekday::Wednesday => 2,
-        Weekday::Thursday => 3,
-        Weekday::Friday => 4,
-        Weekday::Saturday => 5,
-        Weekday::Sunday => 6,
-    }
-}
-
 pub(super) fn format_datetime(value: OffsetDateTime) -> String {
     value.format(&Rfc3339).unwrap_or_else(|_| value.to_string())
 }
@@ -348,6 +350,98 @@ mod tests {
     }
 
     #[test]
+    fn calendar_boundaries_edits_and_long_gaps_use_the_configured_weekday() {
+        let now = time::macros::datetime!(2026-01-05 12:00 UTC);
+        for (daily_at, weekly_at, days) in [
+            (Some("12:00".to_owned()), None, 1),
+            (None, Some(WeeklyAtConfig::Text("Mon 12:00".to_owned())), 7),
+        ] {
+            let rule = schedule_rule(
+                AutomationTriggerConfig::Schedule {
+                    every: None,
+                    daily_at,
+                    weekly_at,
+                },
+                "prompt",
+            );
+            let mut state = AutomationState::default();
+            assert!(
+                schedule_candidate(&rule, &mut state, now)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                state.rules["nightly"].next_due,
+                Some(now + Duration::days(days))
+            );
+            let old = now - Duration::weeks(3000) - Duration::hours(1);
+            state.rule_mut("nightly").next_due = Some(old);
+            assert!(
+                schedule_candidate(&rule, &mut state, now)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                state.rules["nightly"].next_due,
+                Some(now + Duration::days(days))
+            );
+            assert!(
+                next_schedule_due_after(&rule, now, time::PrimitiveDateTime::MAX.assume_utc())
+                    .is_err()
+            );
+        }
+        let rule = schedule_rule(
+            AutomationTriggerConfig::Schedule {
+                every: None,
+                daily_at: None,
+                weekly_at: Some(WeeklyAtConfig::Text("Wed 12:00".to_owned())),
+            },
+            "prompt",
+        );
+        let due = now - Duration::weeks(4000);
+        let mut state = AutomationState::default();
+        state.rule_mut("nightly").next_due = Some(due);
+        assert!(
+            schedule_candidate(&rule, &mut state, now)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            state.rules["nightly"].next_due,
+            Some(now + Duration::days(2))
+        );
+        assert_eq!(
+            next_schedule_due_after(&rule, due, now).unwrap(),
+            now + Duration::days(2)
+        );
+    }
+
+    #[test]
+    fn interval_keeps_pending_time_once_and_skips_consumed_occurrences() {
+        let now = time::macros::datetime!(2026-01-05 12:00 UTC);
+        let due = now - Duration::seconds(93);
+        let rule = every_minute_rule();
+        let mut state = AutomationState::default();
+        state.rule_mut("nightly").next_due = Some(due);
+        let (_, key) = schedule_candidate(&rule, &mut state, now).unwrap().unwrap();
+        assert_eq!(key, format!("schedule:nightly:{}", format_datetime(due)));
+        state
+            .rule_mut("nightly")
+            .record_fire(&key, now, FireOrigin::Prepared);
+        assert!(
+            schedule_candidate(&rule, &mut state, now)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            state.rules["nightly"].next_due,
+            Some(due + Duration::minutes(2))
+        );
+        let max = time::PrimitiveDateTime::MAX.assume_utc();
+        assert!(next_schedule_due_after(&rule, max, max).is_err());
+    }
+
+    #[test]
     fn schedule_next_fire_coalesces_missed_every_windows() {
         let rule = every_minute_rule();
         let due = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
@@ -367,7 +461,7 @@ mod tests {
         let rules = vec![every_minute_rule()];
         let rules_by_id = rule_map(&rules);
 
-        let recovered = recovered_schedule_state(&rules_by_id, "nightly", &fire_key, now);
+        let recovered = recovered_schedule_state(&rules_by_id, "nightly", &fire_key, now, None);
 
         assert_eq!(recovered.next_due, Some(due_at + Duration::minutes(6)));
         assert_eq!(recovered.last_error, None);
@@ -380,7 +474,7 @@ mod tests {
         let rules = vec![every_minute_rule()];
         let rules_by_id = rule_map(&rules);
 
-        let recovered = recovered_schedule_state(&rules_by_id, "nightly", fire_key, now);
+        let recovered = recovered_schedule_state(&rules_by_id, "nightly", fire_key, now, None);
 
         assert_eq!(recovered.next_due, Some(now + Duration::minutes(1)));
         assert_eq!(
@@ -406,13 +500,13 @@ mod tests {
         )];
         let rules_by_id = rule_map(&rules);
 
-        let recovered = recovered_schedule_state(&rules_by_id, "nightly", &fire_key, now);
+        let recovered = recovered_schedule_state(&rules_by_id, "nightly", &fire_key, now, None);
 
         assert_eq!(recovered.next_due, None);
         assert_eq!(
             recovered.last_error,
             Some(format!(
-                "failed to advance recovered schedule fire key '{fire_key}': time must use HH:MM; failed to recompute next_due: time must use HH:MM"
+                "failed to advance recovered schedule fire key '{fire_key}': invalid daily_at for rule 'nightly': time must use HH:MM; failed to recompute next_due: invalid daily_at for rule 'nightly': time must use HH:MM"
             ))
         );
     }

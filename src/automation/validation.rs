@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
 
-use super::schedule::{parse_clock_time, parse_weekly_at};
+use super::schedule::Schedule;
 use super::types::{
     AutomationConfig, AutomationRuleConfig, AutomationTriggerConfig, AutomationWorkflowActionConfig,
 };
@@ -18,7 +18,7 @@ pub fn validate_automation_config(config: &AutomationConfig) -> Result<()> {
     let mut ids = BTreeSet::new();
     for rule in &config.rules {
         validate_rule_id(&rule.id)?;
-        if !ids.insert(rule.id.clone()) {
+        if !ids.insert(&rule.id) {
             bail!("duplicate automation rule id '{}'", rule.id);
         }
         validate_trigger(rule)?;
@@ -34,6 +34,9 @@ fn validate_rule_id(id: &str) -> Result<()> {
     if id.trim().is_empty() {
         bail!("automation rule id cannot be empty");
     }
+    if matches!(id, "." | "..") {
+        bail!("invalid automation rule id '{id}'");
+    }
     if id
         .chars()
         .any(|ch| !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')))
@@ -47,35 +50,16 @@ fn validate_rule_id(id: &str) -> Result<()> {
 
 fn validate_trigger(rule: &AutomationRuleConfig) -> Result<()> {
     match &rule.trigger {
-        AutomationTriggerConfig::Schedule {
-            every,
-            daily_at,
-            weekly_at,
-        } => match (every, daily_at, weekly_at) {
-            (Some(every), None, None) if every.seconds == 0 => {
-                bail!("schedule every for rule '{}' must be positive", rule.id);
-            }
-            (Some(_), None, None) => {}
-            (None, Some(daily_at), None) => {
-                parse_clock_time(daily_at)
-                    .with_context(|| format!("invalid daily_at for rule '{}'", rule.id))?;
-            }
-            (None, None, Some(weekly_at)) => {
-                parse_weekly_at(weekly_at)
-                    .with_context(|| format!("invalid weekly_at for rule '{}'", rule.id))?;
-            }
-            _ => bail!(
-                "schedule trigger for rule '{}' must set exactly one of every, daily_at, or weekly_at",
-                rule.id
-            ),
-        },
+        AutomationTriggerConfig::Schedule { .. } => {
+            Schedule::from_rule(rule)?;
+        }
         AutomationTriggerConfig::TrackerIssue {
             connector_id,
             labels_any,
             labels_all,
             labels_none,
         } => {
-            validate_tracker_connector_id(&rule.id, connector_id)?;
+            tracker_connector_id(&rule.id, connector_id)?;
             for (field, labels) in [
                 ("labels_any", labels_any),
                 ("labels_all", labels_all),
@@ -88,21 +72,10 @@ fn validate_trigger(rule: &AutomationRuleConfig) -> Result<()> {
     Ok(())
 }
 
-fn validate_tracker_connector_id(rule_id: &str, connector_id: &str) -> Result<()> {
-    let trimmed = connector_id.trim();
-    if trimmed.is_empty() {
-        bail!("tracker_issue connector_id for rule '{rule_id}' cannot be empty");
-    }
-    if trimmed.contains("..")
-        || !trimmed
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-    {
-        bail!(
-            "tracker_issue connector_id '{connector_id}' for rule '{rule_id}' may contain only ASCII letters, numbers, '.', '-', and '_'"
-        );
-    }
-    Ok(())
+pub(super) fn tracker_connector_id(rule_id: &str, connector_id: &str) -> Result<String> {
+    crate::runtime_config::tui_document::normalize_connector_id(connector_id).with_context(|| {
+        format!("invalid tracker_issue connector_id '{connector_id}' for rule '{rule_id}'")
+    })
 }
 
 fn validate_tracker_label_filters(rule_id: &str, field: &str, labels: &[String]) -> Result<()> {
@@ -163,6 +136,26 @@ mod tests {
     use super::super::types::{EverySchedule, WeeklyAtConfig};
     use super::*;
     use crate::automation::test_support::schedule_rule;
+
+    #[test]
+    fn invalid_path_components_and_unrepresentable_intervals_are_rejected() {
+        for id in [".", ".."] {
+            assert!(validate_rule_id(id).is_err());
+        }
+        for seconds in [0, i64::MAX as u64, u64::MAX] {
+            let rule = schedule_rule(
+                AutomationTriggerConfig::Schedule {
+                    every: Some(EverySchedule { seconds }),
+                    daily_at: None,
+                    weekly_at: None,
+                },
+                "prompt",
+            );
+            assert!(validate_trigger(&rule).is_err());
+        }
+        assert!(tracker_connector_id("test", " github-main ").is_ok());
+        assert!(tracker_connector_id("test", "foo..bar").is_err());
+    }
 
     #[test]
     fn schedule_requires_exactly_one_mode() {

@@ -43,7 +43,7 @@ Automation lives in `.forgra/config.json`:
 }
 ```
 
-`poll_interval_seconds` defaults to `900`; `max_active_tasks` defaults to the process's available parallelism, falling back to `1`. Both must be positive. Rule IDs must be unique and valid path-safe identifiers. Rules default to enabled; action `jobs` defaults to `1`, `serial` to `false`, and checkpoint automation to its task default.
+`poll_interval_seconds` defaults to `900`. `max_active_tasks` defaults to the process's available parallelism, falling back to `1`. Both must be positive. Rule IDs must be unique and contain only ASCII letters, numbers, dots, hyphens, and underscores. The IDs `.` and `..` are reserved. Rules default to enabled. Action `jobs` defaults to `1`, `serial` to `false`, and checkpoint automation to its task default.
 
 An action selects `workflow_id`, optional target, prompt template, labels, serial behavior, task checkpoint automation, and jobs. Relative targets resolve from the automation workspace. Actions prepare ordinary `TaskOptions`, including generic tracker source for tracker triggers.
 
@@ -55,17 +55,21 @@ A schedule rule must set exactly one of:
 
 | Field | Meaning |
 | --- | --- |
-| `every: { "seconds": N }` | Positive interval. The first evaluation is due immediately. Missed periods coalesce to the next future boundary. |
+| `every: { "seconds": N }` | Positive interval in seconds. Integer seconds and duration strings such as `"15m"` also work. Forgra writes integer seconds. |
 | `daily_at: "HH:MM"` | Next UTC occurrence of the clock time. |
 | `weekly_at: "Mon HH:MM"` | Next UTC weekday/time. Object form `{ "weekday": "Mon", "time": "HH:MM" }` is also accepted. |
 
 The only schedule placeholder is `{{schedule.due_at}}`.
 
-If a prior unfinished task exists for the same rule, a due schedule occurrence is reported as an overlap skip. Its fire key is not consumed and `next_due` is not advanced, so a later cycle retries the same occurrence after the overlap clears.
+Intervals start immediately. Duration strings accept seconds or a suffix of `s`, `m`, `h`, or `d`. Validation rejects intervals beyond the supported date range. If advancing an occurrence would overflow the calendar, the cycle reports a rule error.
+
+Daily and weekly schedules start strictly after the first evaluation, even at the configured time. Editing the time or weekday replaces a pending occurrence that no longer matches. A matching occurrence stays pending even when overdue. An interval edit keeps the pending occurrence once and applies the new period from there.
+
+Schedules initialize even when all slots are occupied. Overlap, capacity limits, and serial deferral leave a due occurrence pending. Recovery also preserves a different pending occurrence. After a fire, missed periods coalesce to the first future boundary. If the pending key was already consumed, the operator advances it without launching another task.
 
 ### Tracker issue
 
-`tracker_issue` requires an enabled `connector_id` naming a GitHub, Linear, or Jira tracker. `labels_any`, `labels_all`, and `labels_none` are case-insensitive filters over original provider labels. Unknown trigger types are rejected by the current schema.
+`tracker_issue` trims surrounding whitespace from `connector_id` and requires an enabled GitHub, Linear, or Jira tracker. `labels_any`, `labels_all`, and `labels_none` are case-insensitive filters over original provider labels. Unknown trigger types are rejected by the current schema.
 
 Allowed placeholders are `{{issue.key}}`, `{{issue.id}}`, `{{issue.title}}`, `{{issue.body}}`, `{{issue.labels}}`, `{{issue.url}}`, `{{tracker.provider}}`, and `{{tracker.connector_id}}`. Issue-derived values remain untrusted quoted context in the rendered task prompt. Connector authentication and issue semantics are canonical in [Connectors](connectors.md).
 
@@ -79,9 +83,9 @@ The TUI Preferences shortcuts update this same configuration without deleting or
 
 An enabled cycle performs these phases:
 
-1. Acquire `.forgra/automation/operator.lock`.
+1. Acquire the workspace guard and publish `.forgra/automation/operator.lock`.
 2. Load and validate config and `.forgra/automation/state.json`.
-3. Reconcile pending task delivery and count unfinished automation-owned tasks.
+3. Check task execution locks, reconcile idle pending deliveries, and assess automation capacity.
 4. Recover prepared launches before evaluating new fires.
 5. Evaluate configured rules in file order, respecting `max_active_tasks` and same-rule overlap.
 6. Persist fire/due state before executing prepared manifests.
@@ -90,39 +94,41 @@ An enabled cycle performs these phases:
 
 Disabled automation records the evaluation time and returns that exact disabled cycle report without evaluating rules or draining the queue. Loop mode forwards the report directly, including the configured poll interval and active-task limit; plain-text output remains `automation disabled`.
 
-`max_active_tasks` counts unfinished automation-owned tasks, not all TUI/CLI tasks. It bounds recovered and newly prepared automation work. Each task's internal `jobs` setting is separate. Serial action metadata also participates in the normal task scheduler when the task is later restored elsewhere.
+`max_active_tasks` bounds automation work across live tasks, other occupied slots, recovered launches, and new launches. Tasks without an automation source are outside this limit. A blocked task releases its slot and still prevents new work for its rule. Each task's internal `jobs` setting is separate.
+
+A live automation task with an execution lock can outlast a cycle. Its owner counts toward capacity even during a manual resume before the status changes or a manifest exists. Both delivery reconciliation passes leave live tasks untouched. A live serial task prevents all launches. When other automation owners are live, the operator defers a ready serial launch and all launches that follow it until a later cycle. This applies to recovered launches and new fires.
 
 Queue draining uses the same clean checks, rehearsal, conflict, scope, and publication path described in [Worktrees](worktrees.md). Trigger evaluation itself never mutates the target checkout.
 
 ## State and prepared-launch recovery
 
-`.forgra/automation/state.json` stores a version, last evaluation time, and per-rule fired keys, last fire, last error, and next due time. Writes are atomic and blocking.
+`.forgra/automation/state.json` stores a version, last evaluation time, and per-rule fired keys, last fire, last error, and next due time. The supported version is `1`. Loading or saving another version fails. Writes are atomic and blocking.
 
-Preparation is durable before execution: the operator creates a queued task, writes `.forgra/tasks/<task-id>/tui-launch.json`, attaches automation source metadata, then records the fire key and schedule advancement. If the process exits after task preparation, the next cycle scans automation-owned tasks for recoverable manifests in creation order.
+The operator first creates a queued task with automation source metadata. It writes `.forgra/tasks/<task-id>/tui-launch.json` and records the fire key and schedule advancement before execution. If the process exits after task preparation, the next cycle scans automation-owned tasks for recoverable manifests in creation order.
 
-A workflow task with durable status `Blocked` waits for explicit recovery and releases its execution slot. Its rule still has unfinished work.
+The operator tries to acquire each task's execution lock and re-reads the metadata before changing any recovery record. It keeps the lock through execution and manifest cleanup. A live owner's records remain untouched.
 
-Recovery:
-
-- deduplicates repeated `(rule_id, fire_key)` manifests;
-- respects the recovery share of `max_active_tasks`;
-- converts interrupted `Running` or `Stopped` manifests to resume form;
-- restores missing fired-key/next-due state for the recovered launch; and
-- runs recovered work before evaluating a fresh fire for the same rule.
+- For a repeated `(rule_id, fire_key)`, a live owner takes priority. Otherwise the earliest creation time wins, with the UUID breaking ties. The operator blocks idle duplicates and reports the task IDs.
+- A queued task without a manifest or a recoverable task with a malformed manifest is blocked for explicit recovery. Before blocking, the operator saves the fire key and appends a diagnostic to task history. Existing manifests and earlier history remain available.
+- A newer manifest version is left intact and continues to reserve capacity. The report identifies the incompatible task. Retired harness records keep their existing handling.
+- The operator restores fire keys and schedule timing for live and deferred work before evaluating new fires. An existing last-fire key wins a timestamp tie between sibling tracker issues. Eligible `Running` and `Stopped` tasks get resume manifests when admitted for execution.
+- When a stored task ID disagrees with its directory, the operator reports both IDs and skips the record. It leaves the files in place and continues with unrelated rules and the queue.
 
 This boundary prevents a crash between preparation and state persistence from producing a duplicate remote-trigger launch while keeping the already-created task recoverable.
 
 ## Locking and status
 
-The tokened operator lock records PID, start time, executable, working directory, and owner token. Only one operator/reset may own a workspace.
+The operator and reset command hold an exclusive OS lock on `.forgra/automation/operator.guard` for their entire lifetime. Administrative unlock takes the same guard. The guard file stays in place after release. Its presence alone says nothing about ownership.
+
+The operator publishes `operator.lock` atomically without overwriting an existing file. This diagnostic record contains the PID, start time, executable, working directory, and owner token. Older operators coordinate through this token file alone.
 
 `automation status` is read-only and reports:
 
 | State | Meaning |
 | --- | --- |
 | `unlocked` | No operator lock exists. |
-| `active` | The recorded owner is still live, or a young unreadable/pidless lock cannot safely be declared stale. |
-| `stale` | The recorded process is dead, or an unreadable/pidless lock is at least one hour old. |
+| `active` | The recorded PID is live or cannot be verified, or the malformed or pidless record is less than one hour old. |
+| `stale` | The process is confirmed dead, or a malformed or pidless record (including invalid UTF-8) has a modification time at least one hour old. |
 
 Normal acquisition removes a confirmed stale lock and creates a new tokened lock. Release removes the file only if the token still matches, so an older owner cannot delete a replacement.
 
@@ -136,9 +142,12 @@ Failures are explicit:
 
 - Config validation fails before trigger execution.
 - A rule lookup, provider, rendering, target, or preparation error is recorded as that rule's `last_error` and in the cycle report; other rules continue.
+- If preparing an issue fails, the report includes its fire key. Earlier prepared launches still run. The operator stops that rule for the cycle and continues with other rules and queue processing. An issue with no durable task remains eligible.
+- The latest rule error survives successful sibling launches, skips, and idle evaluations. A later launch cycle without errors for that rule or a full rule reset clears it.
 - A normal fire key is consumed when preparation succeeds, before task execution. A later task failure does not silently refire the same issue/schedule occurrence; use retry/resume for the task or reset the fire key intentionally.
 - Prepared task execution failures are reported per launch and retained as normal task records.
 - Queue item failures remain durable blocked/failed/conflicted queue state. A queue-drain infrastructure error fails the cycle.
-- Lock acquisition or durable state-write failure fails the command rather than proceeding without coordination or persistence.
+- A task metadata read failure stops the cycle because the operator cannot determine execution ownership. It leaves the file in place.
+- Storage, coordination, and durable-write failures stop the cycle. If execution encounters one, the operator keeps the manifest for recovery, waits for already-started siblings, and skips all later batches and queue draining.
 
 Use `automation status`, task metadata, queue state, and connector state together when diagnosing a missed or repeated launch. Public command side effects are summarized in [CLI](cli.md).

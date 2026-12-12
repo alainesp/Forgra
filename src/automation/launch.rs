@@ -1,21 +1,23 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::future::Future;
 
 use anyhow::{Context, Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
 use time::OffsetDateTime;
-use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use super::schedule::consume_recovered_fire_key;
-use super::tasks::{TaskMetadataEntry, automation_task_has_recoverable_manifest};
+use super::state::save_automation_state;
+use super::tasks::{AutomationTaskSummary, PendingTask};
 use super::types::{
-    AutomationRuleConfig, AutomationRunReport, AutomationSkippedRule, AutomationState,
+    AutomationRuleConfig, AutomationRunReport, AutomationSkippedRule, AutomationState, FireOrigin,
 };
-use crate::artifacts::TaskStatus;
+use crate::artifacts::{TaskExecutionLock, TaskStatus};
+use crate::harness_adapters::HarnessAdapterMap;
 use crate::launch_manifest::{
-    TuiLaunchManifest, execute_tui_launch_manifest, prepare_triggered_workflow_launch,
-    read_tui_launch_manifest, write_tui_launch_manifest,
+    LaunchStorageError, NewerLaunchManifest, TuiLaunchManifest,
+    execute_tui_launch_manifest_with_lock, prepare_triggered_workflow_launch,
+    write_tui_launch_manifest,
 };
 use crate::task_runner::{TaskControl, TaskOptions};
 use crate::workflows::types::WorkflowInput;
@@ -36,14 +38,8 @@ pub(super) struct PreparedAutomationLaunch {
     pub(super) fire_key: String,
     pub(super) task_id: Uuid,
     pub(super) manifest: TuiLaunchManifest,
-}
-
-impl PreparedAutomationLaunch {
-    fn is_serial(&self) -> bool {
-        self.manifest
-            .workflow_options()
-            .is_some_and(TaskOptions::is_serial)
-    }
+    execution_lock: Option<TaskExecutionLock>,
+    serial: bool,
 }
 
 pub(super) fn prepare_automation_launch(
@@ -61,86 +57,130 @@ pub(super) fn prepare_automation_launch(
         fired_at,
         next_due,
     } = request;
+    let serial = options.is_serial();
     let (outcome, manifest) =
         prepare_triggered_workflow_launch(base, &workflow_id, input, jobs, options)?;
 
     let rule_state = state.rule_mut(&rule_id);
-    rule_state.fired_keys.insert(fire_key.clone());
-    rule_state.last_fire_key = Some(fire_key.clone());
-    rule_state.last_fired_at = Some(fired_at);
+    rule_state.record_fire(&fire_key, fired_at, FireOrigin::Prepared);
     if let Some(next_due) = next_due {
         rule_state.next_due = Some(next_due);
     }
-    rule_state.last_error = None;
 
     Ok(PreparedAutomationLaunch {
         rule_id,
         fire_key,
         task_id: outcome.task_id,
         manifest,
+        execution_lock: None,
+        serial,
     })
 }
 
 pub(super) fn recover_prepared_automation_launches(
-    tasks: &[TaskMetadataEntry],
+    tasks: &mut AutomationTaskSummary,
     rule_map: &BTreeMap<String, &AutomationRuleConfig>,
     state: &mut AutomationState,
-    max_active_tasks: usize,
+    capacity: usize,
     now: OffsetDateTime,
     report: &mut AutomationRunReport,
 ) -> Result<Vec<PreparedAutomationLaunch>> {
-    let mut candidates = tasks
-        .iter()
-        .filter(|entry| automation_task_has_recoverable_manifest(entry))
-        .filter(|entry| entry.metadata.automation_source.is_some())
-        .collect::<Vec<_>>();
-    candidates.sort_by_key(|entry| (entry.metadata.created_at, entry.metadata.id));
-
     let mut launches = Vec::new();
-    let mut seen_fire_keys = BTreeSet::new();
-    for entry in candidates {
-        let Some(source) = entry.metadata.automation_source.as_ref() else {
+    let mut owners = BTreeMap::new();
+    for (id, source) in &tasks.live_owners {
+        owners.insert((source.rule_id.clone(), source.fire_key.clone()), *id);
+        consume_recovered_fire_key(rule_map, state, source, now, report);
+    }
+    for PendingTask {
+        store,
+        mut metadata,
+        lock,
+        manifest,
+    } in std::mem::take(&mut tasks.pending)
+    {
+        let source = metadata
+            .automation_source
+            .as_ref()
+            .context("missing automation source")?;
+        let task_id = metadata.id;
+        let key = (source.rule_id.clone(), source.fire_key.clone());
+        let owner = *owners.entry(key).or_insert(task_id);
+        // Restore the original schedule phase before capacity or serial
+        // admission can defer this task and initialize its rule from "now".
+        if owner == task_id {
+            consume_recovered_fire_key(rule_map, state, source, now, report);
+        }
+        // Newer records participate in ownership selection but must remain
+        // readable by the version which created them, even if duplicated.
+        if let Err(error) = &manifest
+            && error.is::<NewerLaunchManifest>()
+        {
+            report.record_error(
+                state,
+                &source.rule_id,
+                format!("task {task_id}: {error:#}"),
+                Some(source.fire_key.clone()),
+            );
             continue;
-        };
-        let rule_id = source.rule_id.clone();
-        let fire_key = source.fire_key.clone();
-        if !seen_fire_keys.insert((rule_id.clone(), fire_key.clone())) {
+        }
+        let manifest = if owner != task_id {
             report.skipped.push(AutomationSkippedRule {
-                rule_id,
+                rule_id: source.rule_id.clone(),
                 reason: "duplicate recovered automation fire key".to_owned(),
-                fire_key: Some(fire_key),
+                fire_key: Some(source.fire_key.clone()),
             });
-            continue;
-        }
-        if launches.len() >= max_active_tasks {
-            report.skipped.push(AutomationSkippedRule {
-                rule_id,
-                reason: "automation max_active_tasks reached while recovering prepared task"
-                    .to_owned(),
-                fire_key: Some(fire_key),
-            });
-            continue;
-        }
-        let mut manifest = read_tui_launch_manifest(&entry.task_dir).with_context(|| {
-            format!(
-                "reading automation launch manifest for task {}",
-                entry.metadata.id
-            )
-        })?;
-        if matches!(
-            entry.metadata.status,
-            TaskStatus::Running | TaskStatus::Stopped
-        ) {
-            manifest = manifest.recovered_running_manifest();
-            write_tui_launch_manifest(&entry.task_dir, &manifest)?;
-        }
+            Err(anyhow!(
+                "duplicate automation fire key owned by task {owner}"
+            ))
+        } else {
+            manifest
+        };
 
-        consume_recovered_fire_key(rule_map, state, source, now);
+        let mut manifest = match manifest {
+            Ok(manifest) => manifest,
+            Err(reason) => {
+                let diagnostic = format!("blocked automation task {task_id}: {reason:#}");
+                report.record_error(
+                    state,
+                    &source.rule_id,
+                    diagnostic.clone(),
+                    Some(source.fire_key.clone()),
+                );
+                // Make the reservation durable before removing the task from
+                // automatic recovery, even if this process exits during blocking.
+                save_automation_state(&store.storage_base()?, state)?;
+                store.append_history_event("automation_recovery", &diagnostic, None)?;
+                crate::task_runner::blocked_worktree::block(&store, &mut metadata, None)?;
+                continue;
+            }
+        };
+        let serial = metadata.serial
+            || manifest
+                .workflow_options()
+                .is_some_and(TaskOptions::is_serial);
+        let skip_reason = tasks.serial_skip_reason(serial).or_else(|| {
+            (launches.len() >= capacity)
+                .then_some("automation max_active_tasks reached while recovering prepared task")
+        });
+        if let Some(reason) = skip_reason {
+            report.skipped.push(AutomationSkippedRule {
+                rule_id: source.rule_id.clone(),
+                reason: reason.to_owned(),
+                fire_key: Some(source.fire_key.clone()),
+            });
+            continue;
+        }
+        if matches!(metadata.status, TaskStatus::Running | TaskStatus::Stopped) {
+            manifest = manifest.recovered_running_manifest();
+            write_tui_launch_manifest(store.root(), &manifest)?;
+        }
         launches.push(PreparedAutomationLaunch {
-            rule_id,
-            fire_key,
-            task_id: entry.metadata.id,
+            rule_id: source.rule_id.clone(),
+            fire_key: source.fire_key.clone(),
+            task_id,
             manifest,
+            execution_lock: Some(lock),
+            serial,
         });
     }
     Ok(launches)
@@ -152,22 +192,23 @@ pub(super) struct CompletedAutomationLaunch {
     pub(super) outcome: Result<crate::task_runner::TaskOutcome>,
 }
 
-struct AutomationLaunchTask {
-    pub(super) rule_id: String,
-    pub(super) fire_key: String,
-    pub(super) task_id: Uuid,
-    handle: JoinHandle<Result<crate::task_runner::TaskOutcome>>,
-}
-
 pub(super) async fn execute_prepared_automation_launches(
     base: Utf8PathBuf,
     launches: Vec<PreparedAutomationLaunch>,
-) -> Vec<CompletedAutomationLaunch> {
+    adapters: HarnessAdapterMap,
+) -> Result<Vec<CompletedAutomationLaunch>> {
     execute_prepared_automation_launches_with(
         base,
         launches,
-        |base, task_id, manifest| async move {
-            execute_tui_launch_manifest(base, task_id, manifest, TaskControl::default()).await
+        move |base, task_id, manifest, lock| {
+            execute_tui_launch_manifest_with_lock(
+                base,
+                task_id,
+                manifest,
+                TaskControl::default(),
+                adapters.clone(),
+                lock,
+            )
         },
     )
     .await
@@ -177,67 +218,57 @@ async fn execute_prepared_automation_launches_with<F, Fut>(
     base: Utf8PathBuf,
     launches: Vec<PreparedAutomationLaunch>,
     execute: F,
-) -> Vec<CompletedAutomationLaunch>
+) -> Result<Vec<CompletedAutomationLaunch>>
 where
-    F: Fn(Utf8PathBuf, Uuid, TuiLaunchManifest) -> Fut + Clone + Send + Sync + 'static,
+    F: Fn(Utf8PathBuf, Uuid, TuiLaunchManifest, Option<TaskExecutionLock>) -> Fut
+        + Clone
+        + Send
+        + Sync
+        + 'static,
     Fut: Future<Output = Result<crate::task_runner::TaskOutcome>> + Send + 'static,
 {
-    let execute_batch = |base: Utf8PathBuf, launches: Vec<PreparedAutomationLaunch>, execute: F| async move {
+    let mut completed = Vec::with_capacity(launches.len());
+    let mut launches = launches.into_iter().peekable();
+    while launches.peek().is_some() {
         let mut tasks = Vec::new();
-        for launch in launches {
-            let PreparedAutomationLaunch {
-                rule_id,
-                fire_key,
-                task_id,
-                manifest,
-            } = launch;
+        while let Some(launch) = launches.next_if(|next| tasks.is_empty() || !next.serial) {
             let execute = execute.clone();
             let task_base = base.clone();
-            let handle = tokio::spawn(async move { execute(task_base, task_id, manifest).await });
-            tasks.push(AutomationLaunchTask {
-                rule_id,
-                fire_key,
-                task_id,
-                handle,
+            let task_id = launch.task_id;
+            let handle = tokio::spawn(async move {
+                execute(task_base, task_id, launch.manifest, launch.execution_lock).await
             });
+            tasks.push((launch.rule_id, launch.fire_key, task_id, handle));
+            if launch.serial {
+                break;
+            }
         }
 
-        let mut completed = Vec::new();
-        for task in tasks {
-            let outcome = task.handle.await.unwrap_or_else(|error| {
+        // Join every sibling before propagating a fatal error. Dropping a
+        // running handle would detach the task from operator ownership.
+        let mut fatal = None;
+        for (rule_id, fire_key, task_id, handle) in tasks {
+            let outcome = handle.await.unwrap_or_else(|error| {
                 Err(anyhow!(
-                    "automation launch task for task {} failed: {error}",
-                    task.task_id
+                    "automation launch task for task {task_id} failed: {error}"
                 ))
             });
-            completed.push(CompletedAutomationLaunch {
-                rule_id: task.rule_id,
-                fire_key: task.fire_key,
-                outcome,
-            });
+            match outcome {
+                Err(error) if error.is::<LaunchStorageError>() => {
+                    fatal.get_or_insert(error);
+                }
+                outcome => completed.push(CompletedAutomationLaunch {
+                    rule_id,
+                    fire_key,
+                    outcome,
+                }),
+            }
         }
-        completed
-    };
-
-    let mut completed = Vec::new();
-    let mut concurrent_launches = Vec::new();
-    for launch in launches {
-        if launch.is_serial() {
-            completed.extend(
-                execute_batch(
-                    base.clone(),
-                    std::mem::take(&mut concurrent_launches),
-                    execute.clone(),
-                )
-                .await,
-            );
-            completed.extend(execute_batch(base.clone(), vec![launch], execute.clone()).await);
-        } else {
-            concurrent_launches.push(launch);
+        if let Some(error) = fatal {
+            return Err(error);
         }
     }
-    completed.extend(execute_batch(base, concurrent_launches, execute).await);
-    completed
+    Ok(completed)
 }
 
 #[cfg(test)]
@@ -256,7 +287,7 @@ mod tests {
         forgra_root,
     };
     use crate::automation::schedule::{format_datetime, schedule_candidate};
-    use crate::automation::tasks::load_task_metadata;
+    use crate::automation::tasks::{assess_automation_tasks, load_task_metadata};
     use crate::automation::test_support::{
         prepared_automation_task, recovery_report, rule_map, schedule_rule,
     };
@@ -266,7 +297,8 @@ mod tests {
         HarnessUserQuestion,
     };
     use crate::launch_manifest::{
-        execute_tui_launch_manifest_with_test_adapters, tui_launch_manifest_path,
+        execute_tui_launch_manifest_with_test_adapters, read_tui_launch_manifest,
+        tui_launch_manifest_path,
     };
     use crate::prompt_catalog::{PROMPT_SNAPSHOT_VERSION, PromptSnapshot, PromptSnapshotEntry};
     use crate::queue::{
@@ -419,9 +451,15 @@ mod tests {
         let mut state = AutomationState::new();
         let mut report = recovery_report(now);
 
-        let launches =
-            recover_prepared_automation_launches(&tasks, &rules, &mut state, 1, now, &mut report)
-                .unwrap();
+        let launches = recover_prepared_automation_launches(
+            &mut assess_automation_tasks(&tasks).unwrap(),
+            &rules,
+            &mut state,
+            1,
+            now,
+            &mut report,
+        )
+        .unwrap();
 
         assert_eq!(launches.len(), 1);
         assert_eq!(launches[0].task_id, first.id);
@@ -437,6 +475,8 @@ mod tests {
             rule_id: format!("rule-{index}"),
             fire_key: format!("fire-{index}"),
             task_id: Uuid::new_v4(),
+            serial,
+            execution_lock: None,
             manifest: TuiLaunchManifest::resume_workflow(if serial {
                 TaskOptions::serial()
             } else {
@@ -468,7 +508,7 @@ mod tests {
         let completed = execute_prepared_automation_launches_with(
             Utf8PathBuf::from("."),
             launches,
-            move |_, task_id, _| {
+            move |_, task_id, _, _| {
                 let active = active_for_execute.clone();
                 let max_active = max_for_execute.clone();
                 async move {
@@ -481,7 +521,8 @@ mod tests {
                 }
             },
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(completed.len(), 2);
         assert_eq!(max_active.load(Ordering::SeqCst), 2);
@@ -527,7 +568,7 @@ mod tests {
         let completed = execute_prepared_automation_launches_with(
             Utf8PathBuf::from("."),
             launches,
-            move |_, task_id, _| {
+            move |_, task_id, _, _| {
                 let active = active_for_execute.clone();
                 let first_max_active = first_max_for_execute.clone();
                 let second_max_active = second_max_for_execute.clone();
@@ -565,7 +606,8 @@ mod tests {
                 }
             },
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(completed.len(), 5);
         assert_eq!(first_max_active.load(Ordering::SeqCst), 2);
@@ -583,6 +625,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fatal_failure_joins_the_current_batch_and_stops_before_the_next_one() {
+        use std::sync::Mutex;
+
+        for serial in [false, true] {
+            let first = launch(0, serial);
+            let failed = first.task_id;
+            let sibling = launch(1, false);
+            let sibling_id = sibling.task_id;
+            let completed = Arc::new(Mutex::new(Vec::new()));
+            let observed = completed.clone();
+            let result = execute_prepared_automation_launches_with(
+                ".".into(),
+                vec![first, sibling, launch(2, true), launch(3, false)],
+                move |_, id, _, _| {
+                    let observed = observed.clone();
+                    async move {
+                        if id == failed {
+                            return Err(
+                                anyhow!("manifest cleanup failed").context(LaunchStorageError)
+                            );
+                        }
+                        tokio::task::yield_now().await;
+                        observed.lock().unwrap().push(id);
+                        Ok(successful_outcome(id))
+                    }
+                },
+            )
+            .await;
+            assert!(result.is_err_and(|error| error.is::<LaunchStorageError>()));
+            let expected = if serial { vec![] } else { vec![sibling_id] };
+            assert_eq!(*completed.lock().unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn preserves_other_results_and_order_when_a_launch_panics() {
         let launches = (0..3).map(|index| launch(index, false)).collect::<Vec<_>>();
         let panicked_task_id = launches[1].task_id;
@@ -590,14 +667,15 @@ mod tests {
         let completed = execute_prepared_automation_launches_with(
             Utf8PathBuf::from("."),
             launches,
-            move |_, task_id, _| async move {
+            move |_, task_id, _, _| async move {
                 if task_id == panicked_task_id {
                     panic!("executor panic");
                 }
                 Ok(successful_outcome(task_id))
             },
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(completed.len(), 3);
         assert_eq!(completed[0].rule_id, "rule-0");
@@ -753,7 +831,7 @@ mod tests {
         let mut report = recovery_report(now);
 
         let launches = recover_prepared_automation_launches(
-            &tasks,
+            &mut assess_automation_tasks(&tasks).unwrap(),
             &rule_map,
             &mut state,
             1,
@@ -776,25 +854,12 @@ mod tests {
         };
         assert_eq!(options.automation(), TaskAutomationMode::Automatic);
 
-        let execution_adapters = adapters.clone();
-        let mut completed = execute_prepared_automation_launches_with(
-            root.clone(),
-            launches,
-            move |base, task_id, manifest| {
-                let adapters = execution_adapters.clone();
-                async move {
-                    execute_tui_launch_manifest_with_test_adapters(
-                        base,
-                        task_id,
-                        manifest,
-                        TaskControl::default(),
-                        adapters,
-                    )
-                    .await
-                }
-            },
-        )
-        .await;
+        assert!(store.try_acquire_execution_lock().unwrap().is_none());
+        let mut completed =
+            execute_prepared_automation_launches(root.clone(), launches, adapters.clone())
+                .await
+                .unwrap();
+        assert!(store.try_acquire_execution_lock().unwrap().is_some());
         let waiting = completed.pop().unwrap().outcome.unwrap();
         assert_eq!(waiting.status, TaskStatus::WaitingForUser);
         assert_eq!(fake.calls(), ["auto_learn"]);
@@ -949,7 +1014,7 @@ mod tests {
             let mut report = recovery_report(now);
 
             let launches = recover_prepared_automation_launches(
-                &tasks,
+                &mut assess_automation_tasks(&tasks).unwrap(),
                 &rule_map,
                 &mut state,
                 1,
@@ -1001,7 +1066,7 @@ mod tests {
         let mut report = recovery_report(now);
 
         let launches = recover_prepared_automation_launches(
-            &tasks,
+            &mut assess_automation_tasks(&tasks).unwrap(),
             &rule_map,
             &mut state,
             1,
@@ -1049,7 +1114,7 @@ mod tests {
         let mut state = AutomationState::new();
         let mut report = recovery_report(recovery_now);
         recover_prepared_automation_launches(
-            &tasks,
+            &mut assess_automation_tasks(&tasks).unwrap(),
             &rule_map,
             &mut state,
             1,
@@ -1107,7 +1172,7 @@ mod tests {
         let mut report = recovery_report(due_at + Duration::seconds(10));
 
         let launches = recover_prepared_automation_launches(
-            &tasks,
+            &mut assess_automation_tasks(&tasks).unwrap(),
             &rule_map,
             &mut state,
             4,
@@ -1131,6 +1196,194 @@ mod tests {
         assert!(tui_launch_manifest_path(&first_dir).exists());
         assert!(tui_launch_manifest_path(&second_dir).exists());
         assert_ne!(first.id, second.id);
+        let diagnostic = &report.errors[0].message;
+        assert!(diagnostic.contains(&first.id.to_string()));
+        assert!(diagnostic.contains(&second.id.to_string()));
+        let second_store = ArtifactStore::open(&root, second.id).unwrap();
+        assert_eq!(
+            second_store.read_metadata().unwrap().status,
+            TaskStatus::Blocked
+        );
+        assert!(second_dir.join("history/event-0001.json").exists());
+
+        drop(launches);
+        let store = ArtifactStore::open(&root, first.id).unwrap();
+        let mut metadata = store.read_metadata().unwrap();
+        store
+            .set_task_status(&mut metadata, TaskStatus::Completed)
+            .unwrap();
+        let mut tasks = assess_automation_tasks(&load_task_metadata(&root).unwrap()).unwrap();
+        assert!(tasks.unfinished_rule_ids.contains("nightly"));
+        assert_eq!(tasks.reserved, 0);
+        let next = recover_prepared_automation_launches(
+            &mut tasks,
+            &rule_map,
+            &mut state,
+            4,
+            due_at,
+            &mut recovery_report(due_at),
+        )
+        .unwrap();
+        assert!(next.is_empty());
+        assert!(!second_dir.join("history/event-0002.json").exists());
+    }
+
+    #[test]
+    fn live_owner_wins_even_when_newer_and_serial_recovery_defers_successors() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let now = time::macros::datetime!(2026-01-05 12:00 UTC);
+        let create = |id: &str, offset| {
+            prepared_automation_task(
+                &root,
+                id,
+                AutomationTriggerKind::TrackerIssue,
+                id,
+                now,
+                now + Duration::seconds(offset),
+                TaskStatus::Running,
+            )
+        };
+        let (duplicate, _) = create("same", 0);
+        let (before, _) = create("before", 1);
+        let (mut serial, serial_dir) = create("serial", 2);
+        serial.serial = true;
+        ArtifactStore::open(&root, serial.id)
+            .unwrap()
+            .replace_metadata(&serial)
+            .unwrap();
+        create("after", 3);
+        let (live, live_dir) = create("same", 4);
+        let live_store = ArtifactStore::open(&root, live.id).unwrap();
+        let owner = live_store.acquire_execution_lock().unwrap();
+        let live_manifest = fs::read(tui_launch_manifest_path(&live_dir)).unwrap();
+        let mut tasks = assess_automation_tasks(&load_task_metadata(&root).unwrap()).unwrap();
+        assert_eq!(tasks.reserved, 1);
+        let mut report = recovery_report(now);
+        let mut state = AutomationState::default();
+        let launches = recover_prepared_automation_launches(
+            &mut tasks,
+            &BTreeMap::new(),
+            &mut state,
+            5,
+            now,
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].task_id, before.id);
+        assert!(tasks.serial_skip_reason(false).is_some());
+        assert_eq!(report.skipped.len(), 3);
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].message.contains(&live.id.to_string()));
+        assert_eq!(
+            ArtifactStore::open(&root, duplicate.id)
+                .unwrap()
+                .read_metadata()
+                .unwrap()
+                .status,
+            TaskStatus::Blocked
+        );
+        assert_eq!(
+            fs::read(tui_launch_manifest_path(&live_dir)).unwrap(),
+            live_manifest
+        );
+        assert_eq!(
+            live_store.read_metadata().unwrap().status,
+            TaskStatus::Running
+        );
+        assert!(matches!(
+            read_tui_launch_manifest(&serial_dir).unwrap().operation,
+            crate::launch_manifest::TuiLaunchOperation::Start { .. }
+        ));
+        assert!(
+            ArtifactStore::open(&root, before.id)
+                .unwrap()
+                .try_acquire_execution_lock()
+                .unwrap()
+                .is_none()
+        );
+        drop(owner);
+    }
+
+    #[test]
+    fn recovery_preserves_the_last_prepared_sibling_at_the_same_timestamp() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let mut state = AutomationState::default();
+        let rule = state.rule_mut("issues");
+        rule.record_fire("a", now, FireOrigin::Prepared);
+        rule.record_fire("b", now, FireOrigin::Prepared);
+        assert_eq!(rule.last_fire_key.as_deref(), Some("b"));
+        prepared_automation_task(
+            &root,
+            "issues",
+            AutomationTriggerKind::TrackerIssue,
+            "a",
+            now,
+            now,
+            TaskStatus::Queued,
+        );
+        let mut tasks = assess_automation_tasks(&load_task_metadata(&root).unwrap()).unwrap();
+        let launches = recover_prepared_automation_launches(
+            &mut tasks,
+            &BTreeMap::new(),
+            &mut state,
+            1,
+            now,
+            &mut recovery_report(now),
+        )
+        .unwrap();
+        assert_eq!(launches.len(), 1);
+        assert_eq!(state.rules["issues"].last_fire_key.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn recovery_rereads_status_and_preserves_unconsumed_overdue_schedule_and_newer_fire() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let now = time::macros::datetime!(2026-01-05 12:00 UTC);
+        let old = now - Duration::days(1);
+        let key = format!("schedule:nightly:{}", format_datetime(old));
+        let (task, _) = prepared_automation_task(
+            &root,
+            "nightly",
+            AutomationTriggerKind::Schedule,
+            &key,
+            old,
+            old,
+            TaskStatus::Queued,
+        );
+        let tasks = load_task_metadata(&root).unwrap();
+        let mut state = AutomationState::default();
+        let overdue = now - Duration::hours(1);
+        let rule = state.rule_mut("nightly");
+        rule.next_due = Some(overdue);
+        rule.record_fire("newer", now, FireOrigin::Prepared);
+        let rules = [crate::automation::test_support::interval_rule("nightly")];
+        let launches = recover_prepared_automation_launches(
+            &mut assess_automation_tasks(&tasks).unwrap(),
+            &rule_map(&rules),
+            &mut state,
+            1,
+            now,
+            &mut recovery_report(now),
+        )
+        .unwrap();
+        assert_eq!(launches.len(), 1);
+        let saved = &state.rules["nightly"];
+        assert_eq!(saved.next_due, Some(overdue));
+        assert_eq!(saved.last_fire_key.as_deref(), Some("newer"));
+        assert_eq!(saved.last_fired_at, Some(now));
+        assert!(saved.fired_keys.contains(&key));
+        drop(launches);
+        let store = ArtifactStore::open(&root, task.id).unwrap();
+        let mut metadata = store.read_metadata().unwrap();
+        store
+            .set_task_status(&mut metadata, TaskStatus::Blocked)
+            .unwrap();
+        let summary = assess_automation_tasks(&tasks).unwrap();
+        assert!(summary.pending.is_empty());
+        assert_eq!(summary.reserved, 0);
+        assert!(summary.unfinished_rule_ids.contains("nightly"));
     }
 
     #[test]
@@ -1166,7 +1419,7 @@ mod tests {
         let mut report = recovery_report(now);
 
         let launches = recover_prepared_automation_launches(
-            &tasks,
+            &mut assess_automation_tasks(&tasks).unwrap(),
             &rule_map,
             &mut state,
             1,

@@ -3,29 +3,135 @@ use std::fs;
 
 use anyhow::{Context, Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
+use uuid::Uuid;
 
+use super::types::AutomationRuleError;
 use crate::artifacts::{
-    TaskMetadata, TaskStatus, read_execution_task_metadata_or_quarantine, task_metadata_path,
-    tasks_root,
+    ArtifactStore, AutomationTaskSource, FINAL_PATCH_SELECTOR, TaskExecutionLock, TaskMetadata,
+    TaskStatus, UnsupportedHarness, task_metadata_path, tasks_root,
 };
-use crate::launch_manifest::tui_launch_manifest_path;
+use crate::launch_manifest::{
+    LaunchStorageError, NewerLaunchManifest, TuiLaunchManifest, read_tui_launch_manifest,
+    task_base_from_task_dir, tui_launch_manifest_path,
+};
+use crate::queue::{QueueStore, enqueue_task_delivery_from_metadata};
+use crate::task_delivery::{TaskDeliveryState, classify_task_delivery_for_parts};
 
 pub(super) struct TaskMetadataEntry {
     pub(super) metadata: TaskMetadata,
     pub(super) task_dir: Utf8PathBuf,
 }
 
+struct ObservedTask {
+    store: ArtifactStore,
+    metadata: TaskMetadata,
+    lock: Option<TaskExecutionLock>,
+}
+
+impl TaskMetadataEntry {
+    fn observe(&self, errors: &mut Vec<AutomationRuleError>) -> Result<Option<ObservedTask>> {
+        let id = self.metadata.id;
+        let Ok(base) = task_base_from_task_dir(&self.task_dir, id) else {
+            report_identity_mismatch(&self.metadata, &self.task_dir, errors);
+            return Ok(None);
+        };
+        let store = match ArtifactStore::open(&base, id) {
+            Err(error) if error.is::<UnsupportedHarness>() => return Ok(None),
+            result => result?,
+        };
+        let lock = store.try_acquire_execution_lock()?;
+        // The scan is only a hint. Re-read under ownership before any write,
+        // including reconciliation on either side of a launch batch.
+        let mut metadata = store.read_metadata()?;
+        if metadata.id != id {
+            report_identity_mismatch(&metadata, &self.task_dir, errors);
+            return Ok(None);
+        }
+        if lock.is_some() && needs_delivery(&metadata) {
+            reconcile_delivery(&base, &store, &mut metadata, errors)?;
+        }
+        Ok(Some(ObservedTask {
+            store,
+            metadata,
+            lock,
+        }))
+    }
+}
+
+fn needs_delivery(metadata: &TaskMetadata) -> bool {
+    metadata.status == TaskStatus::CompletedPendingDelivery && metadata.parent_subtask.is_none()
+}
+
+// The workspace-wide queue reconciler scans without execution locks. Use the
+// same delivery classifier and enqueue path for this owned record only.
+fn reconcile_delivery(
+    base: &Utf8Path,
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    errors: &mut Vec<AutomationRuleError>,
+) -> Result<()> {
+    let items = QueueStore::new(base.to_path_buf()).list_items()?;
+    let has_patch = match fs::metadata(store.final_patch_path()) {
+        Ok(file) => file.is_file() && file.len() > 0,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    let result = match classify_task_delivery_for_parts(metadata, has_patch, &items) {
+        TaskDeliveryState::Ready => {
+            enqueue_task_delivery_from_metadata(base, metadata, FINAL_PATCH_SELECTOR)
+                .map(|_| ())
+                .map_err(LaunchStorageError::classify)
+        }
+        TaskDeliveryState::Problem(message) => Err(anyhow!(message)),
+        TaskDeliveryState::Delivered { .. }
+        | TaskDeliveryState::InFlight { .. }
+        | TaskDeliveryState::Blocked { .. }
+        | TaskDeliveryState::NotRequired => Ok(()),
+    };
+    match result {
+        Ok(()) => store.set_task_status(metadata, TaskStatus::Completed),
+        Err(error) if error.is::<LaunchStorageError>() => Err(error),
+        Err(error) => {
+            let message = format!(
+                "reconciling delivery for completed task {} failed: {error:#}",
+                metadata.id
+            );
+            store.append_history_event("delivery_reconciliation_error", &message, None)?;
+            errors.push(AutomationRuleError::new(
+                "task_delivery_reconciliation",
+                message,
+                None,
+            ));
+            Ok(())
+        }
+    }
+}
+
+pub(super) fn reconcile_after_launches(
+    base: &Utf8Path,
+    errors: &mut Vec<AutomationRuleError>,
+) -> Result<()> {
+    for entry in load_task_metadata(base)? {
+        if needs_delivery(&entry.metadata) {
+            entry.observe(errors)?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum AutomationTaskDisposition {
+enum AutomationTaskDisposition {
     Inactive,
     AwaitingRecovery,
     OccupiesSlot,
     Recoverable,
+    MissingManifest,
 }
 
 impl AutomationTaskDisposition {
     fn classify(status: TaskStatus, launch_manifest_exists: bool) -> Self {
         match status {
+            TaskStatus::Queued if !launch_manifest_exists => Self::MissingManifest,
             TaskStatus::Queued | TaskStatus::Running | TaskStatus::WaitingForDependencies => {
                 if launch_manifest_exists {
                     Self::Recoverable
@@ -49,41 +155,130 @@ impl AutomationTaskDisposition {
     }
 }
 
-pub(super) struct AutomationTaskSummary {
-    pub(super) occupied_count: usize,
-    pub(super) unrecoverable_occupied_count: usize,
-    pub(super) unfinished_rule_ids: BTreeSet<String>,
+pub(super) struct PendingTask {
+    pub(super) store: ArtifactStore,
+    pub(super) metadata: TaskMetadata,
+    pub(super) lock: TaskExecutionLock,
+    pub(super) manifest: Result<TuiLaunchManifest>,
 }
 
-pub(super) fn summarize_automation_tasks(tasks: &[TaskMetadataEntry]) -> AutomationTaskSummary {
-    let mut summary = AutomationTaskSummary {
-        occupied_count: 0,
-        unrecoverable_occupied_count: 0,
-        unfinished_rule_ids: BTreeSet::new(),
-    };
-    for entry in tasks
-        .iter()
-        .filter(|entry| entry.metadata.automation_source.is_some())
-    {
-        match automation_task_disposition(entry) {
-            AutomationTaskDisposition::Inactive => continue,
-            AutomationTaskDisposition::AwaitingRecovery => {}
-            AutomationTaskDisposition::OccupiesSlot => {
-                summary.occupied_count += 1;
-                summary.unrecoverable_occupied_count += 1;
-            }
-            AutomationTaskDisposition::Recoverable => summary.occupied_count += 1,
+#[derive(Default)]
+pub(super) struct AutomationTaskSummary {
+    // Reservations that cannot be used for this cycle's execution batch.
+    pub(super) reserved: usize,
+    pub(super) unfinished_rule_ids: BTreeSet<String>,
+    pub(super) pending: Vec<PendingTask>,
+    pub(super) live_owners: Vec<(Uuid, AutomationTaskSource)>,
+    pub(super) errors: Vec<AutomationRuleError>,
+    serial_deferred: bool,
+}
+
+impl AutomationTaskSummary {
+    pub(super) fn serial_skip_reason(&mut self, serial: bool) -> Option<&'static str> {
+        self.serial_deferred |= serial && !self.live_owners.is_empty();
+        self.serial_deferred
+            .then_some("automation serial execution deferred while another task is running")
+    }
+}
+
+pub(super) fn assess_automation_tasks(
+    tasks: &[TaskMetadataEntry],
+) -> Result<AutomationTaskSummary> {
+    use AutomationTaskDisposition::*;
+
+    let mut summary = AutomationTaskSummary::default();
+    for entry in tasks {
+        if entry.metadata.automation_source.is_none() && !needs_delivery(&entry.metadata) {
+            continue;
         }
-        if let Some(source) = entry.metadata.automation_source.as_ref() {
+        let Some(ObservedTask {
+            store,
+            metadata,
+            lock,
+        }) = entry.observe(&mut summary.errors)?
+        else {
+            continue;
+        };
+        let Some(source) = metadata.automation_source.as_ref() else {
+            continue;
+        };
+        // A manual resume can own even a stopped, blocked or terminal task
+        // before publishing its new status or creating a manifest.
+        let Some(lock) = lock else {
             summary.unfinished_rule_ids.insert(source.rule_id.clone());
+            summary.reserved += 1;
+            summary.serial_deferred |= metadata.serial
+                || metadata
+                    .runtime_options
+                    .as_ref()
+                    .is_some_and(|options| options.is_serial());
+            summary.live_owners.push((metadata.id, source.clone()));
+            continue;
+        };
+        let disposition = AutomationTaskDisposition::classify(
+            metadata.status,
+            tui_launch_manifest_path(store.root()).try_exists()?,
+        );
+        if disposition == Inactive {
+            continue;
         }
+        summary.unfinished_rule_ids.insert(source.rule_id.clone());
+        if disposition == AwaitingRecovery {
+            continue;
+        }
+        let manifest = match disposition {
+            OccupiesSlot => {
+                summary.reserved += 1;
+                continue;
+            }
+            MissingManifest => Err(anyhow!("missing launch manifest")),
+            Recoverable => match read_tui_launch_manifest(store.root()) {
+                Ok(manifest) => Ok(manifest),
+                Err(error) if error.is::<UnsupportedHarness>() => continue,
+                Err(error) if error.is::<NewerLaunchManifest>() => {
+                    summary.reserved += 1;
+                    Err(error)
+                }
+                Err(error) if error.is::<std::io::Error>() => return Err(error),
+                Err(error) => Err(error.context("malformed launch manifest")),
+            },
+            Inactive | AwaitingRecovery => unreachable!(),
+        };
+        summary.pending.push(PendingTask {
+            store,
+            metadata,
+            lock,
+            manifest,
+        });
     }
     summary
+        .pending
+        .sort_by_key(|task| (task.metadata.created_at, task.metadata.id));
+    Ok(summary)
+}
+
+fn report_identity_mismatch(
+    metadata: &TaskMetadata,
+    task_dir: &Utf8Path,
+    errors: &mut Vec<AutomationRuleError>,
+) {
+    let source = metadata.automation_source.as_ref();
+    let error = AutomationRuleError::new(
+        source.map_or("task_metadata", |source| &source.rule_id),
+        format!(
+            "task directory {task_dir} does not match task id {}",
+            metadata.id
+        ),
+        source.map(|source| source.fire_key.clone()),
+    );
+    if !errors.contains(&error) {
+        errors.push(error);
+    }
 }
 
 pub(super) fn load_task_metadata(base: &Utf8Path) -> Result<Vec<TaskMetadataEntry>> {
     let tasks_dir = tasks_root(base);
-    if !tasks_dir.exists() {
+    if !tasks_dir.try_exists()? {
         return Ok(Vec::new());
     }
     let mut tasks = Vec::new();
@@ -95,35 +290,22 @@ pub(super) fn load_task_metadata(base: &Utf8Path) -> Result<Vec<TaskMetadataEntr
         let task_dir = Utf8PathBuf::from_path_buf(entry.path())
             .map_err(|path| anyhow!("task path is not UTF-8: {}", path.display()))?;
         let metadata_path = task_metadata_path(&task_dir);
-        if metadata_path.exists() {
-            let Some(metadata) =
-                read_execution_task_metadata_or_quarantine(&metadata_path, "task metadata")
-            else {
-                continue;
-            };
-            tasks.push(TaskMetadataEntry { metadata, task_dir });
+        if !metadata_path.try_exists()? {
+            continue;
         }
+        // A sharing violation or other read failure makes capacity unknown.
+        // Never quarantine a record on the basis of a failed read.
+        let bytes = fs::read(&metadata_path).with_context(|| format!("reading {metadata_path}"))?;
+        let metadata = match serde_json::from_slice::<TaskMetadata>(&bytes) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                tracing::warn!("skipping unreadable task record {metadata_path}: {error}");
+                continue;
+            }
+        };
+        tasks.push(TaskMetadataEntry { metadata, task_dir });
     }
     Ok(tasks)
-}
-
-pub(super) fn read_remote_push_after_task_delivery(base: &Utf8Path) -> bool {
-    crate::runtime_config::tui_document::read_remote_push_after_task_delivery(base)
-}
-
-fn automation_task_has_launch_manifest(entry: &TaskMetadataEntry) -> bool {
-    tui_launch_manifest_path(&entry.task_dir).exists()
-}
-
-pub(super) fn automation_task_disposition(entry: &TaskMetadataEntry) -> AutomationTaskDisposition {
-    AutomationTaskDisposition::classify(
-        entry.metadata.status,
-        automation_task_has_launch_manifest(entry),
-    )
-}
-
-pub(super) fn automation_task_has_recoverable_manifest(entry: &TaskMetadataEntry) -> bool {
-    automation_task_disposition(entry) == AutomationTaskDisposition::Recoverable
 }
 
 #[cfg(test)]
@@ -207,10 +389,10 @@ mod tests {
             now + Duration::seconds(4),
         ));
 
-        let summary = summarize_automation_tasks(&tasks);
+        let summary = assess_automation_tasks(&tasks).unwrap();
 
-        assert_eq!(summary.occupied_count, 3);
-        assert_eq!(summary.unrecoverable_occupied_count, 1);
+        assert_eq!(summary.pending.len(), 2);
+        assert_eq!(summary.reserved, 1);
         assert_eq!(
             summary.unfinished_rule_ids,
             BTreeSet::from(["repeated".to_owned(), "unrecoverable".to_owned()])
@@ -219,11 +401,11 @@ mod tests {
 
     #[test]
     fn classifies_every_task_status_with_and_without_launch_manifest() {
-        use AutomationTaskDisposition::{AwaitingRecovery, Inactive, OccupiesSlot, Recoverable};
+        use AutomationTaskDisposition::*;
 
         let cases = [
             (TaskStatus::Backlog, OccupiesSlot, OccupiesSlot),
-            (TaskStatus::Queued, OccupiesSlot, Recoverable),
+            (TaskStatus::Queued, MissingManifest, Recoverable),
             (TaskStatus::Running, OccupiesSlot, Recoverable),
             (
                 TaskStatus::WaitingForDependencies,

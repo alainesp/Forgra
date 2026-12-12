@@ -21,21 +21,28 @@ pub fn automation_state_path(base: &Utf8Path) -> Utf8PathBuf {
 
 pub fn load_automation_state(base: &Utf8Path) -> Result<AutomationState> {
     let path = automation_state_path(base);
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(AutomationState::new());
     }
     let state: AutomationState = read_json(&path)?;
+    validate_version(&path, &state)?;
+    Ok(state)
+}
+
+fn validate_version(path: &Utf8Path, state: &AutomationState) -> Result<()> {
     if state.version != AUTOMATION_STATE_VERSION {
         bail!(
             "unsupported automation state version {} in {path}",
             state.version
         );
     }
-    Ok(state)
+    Ok(())
 }
 
 pub fn save_automation_state(base: &Utf8Path, state: &AutomationState) -> Result<()> {
-    write_json(automation_state_path(base), state)
+    let path = automation_state_path(base);
+    validate_version(&path, state)?;
+    write_json(path, state)
 }
 
 pub fn reset_automation_state(
@@ -97,6 +104,25 @@ pub fn automation_status(base: &Utf8Path) -> Result<AutomationStatusReport> {
 mod tests {
     use super::*;
     use time::OffsetDateTime;
+
+    #[test]
+    fn default_state_round_trips_and_invalid_versions_cannot_overwrite_it() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut state = AutomationState::default();
+        assert_eq!(state.version, 1);
+        save_automation_state(&root, &state).unwrap();
+        assert_eq!(load_automation_state(&root).unwrap(), state);
+        for version in [0, 2] {
+            state.version = version;
+            assert!(save_automation_state(&root, &state).is_err());
+            assert_eq!(
+                load_automation_state(&root).unwrap(),
+                AutomationState::default()
+            );
+        }
+        write_json(automation_state_path(&root), &state).unwrap();
+        assert!(load_automation_state(&root).is_err());
+    }
 
     #[test]
     fn status_omits_auto_learn_and_reports_enabled_empty_rules() {

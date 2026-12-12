@@ -1,3 +1,7 @@
+//! Workspace automation prepares ordinary workflow launches. The operator owns
+//! fire state and admission, while each recovered task stays under its own
+//! execution lock until the shared manifest executor finishes.
+
 mod candidate;
 mod launch;
 mod lock;

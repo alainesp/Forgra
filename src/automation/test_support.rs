@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::sync::Arc;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use time::OffsetDateTime;
@@ -7,14 +8,15 @@ use time::OffsetDateTime;
 use super::state::{automation_lock_path, automation_root};
 use super::types::{
     AutomationRuleConfig, AutomationRunReport, AutomationTriggerConfig,
-    AutomationWorkflowActionConfig,
+    AutomationWorkflowActionConfig, EverySchedule,
 };
 use crate::artifacts::{
     AutomationTaskSource, AutomationTriggerKind, TaskMetadata, TaskStatus, write_json,
 };
+use crate::harness_adapters::{FakeAction, FakeHarnessAdapter, HarnessAdapterMap};
 use crate::launch_manifest::{TuiLaunchManifest, write_tui_launch_manifest};
 use crate::task_runner::TaskOptions;
-use crate::workflows::types::{TaskAutomationMode, WorkflowInput};
+use crate::workflows::types::{HarnessKind, TaskAutomationMode, WorkflowInput};
 
 pub(crate) fn schedule_rule(
     trigger: AutomationTriggerConfig,
@@ -34,6 +36,39 @@ pub(crate) fn schedule_rule(
             jobs: 1,
         },
     }
+}
+
+pub(super) fn interval_rule(id: &str) -> AutomationRuleConfig {
+    let mut rule = schedule_rule(
+        AutomationTriggerConfig::Schedule {
+            every: Some(EverySchedule { seconds: 60 }),
+            daily_at: None,
+            weekly_at: None,
+        },
+        "Task at {{schedule.due_at}}",
+    );
+    rule.id = id.to_owned();
+    rule
+}
+
+pub(super) fn configure(root: &Utf8Path, capacity: usize, rules: &[AutomationRuleConfig]) {
+    write_json(
+        crate::artifacts::forgra_root(root).join("config.json"),
+        &serde_json::json!({
+            "automation": {"enabled": true, "max_active_tasks": capacity, "rules": rules}
+        }),
+    )
+    .unwrap();
+}
+
+pub(super) fn fake_ask(count: usize) -> (HarnessAdapterMap, Arc<FakeHarnessAdapter>) {
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+        "ask".to_owned(),
+        vec![FakeAction::text("Answer".to_owned()); count],
+    )]));
+    let mut adapters = HarnessAdapterMap::new();
+    adapters.insert(HarnessKind::Codex, fake.clone());
+    (adapters, fake)
 }
 
 pub(crate) fn recovery_report(now: OffsetDateTime) -> AutomationRunReport {

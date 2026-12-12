@@ -1,8 +1,9 @@
 use anyhow::{Context, Result, anyhow, bail};
 use camino::Utf8Path;
 
-use super::candidate::{AutomationCandidate, tracker_issue_matches};
+use super::candidate::{AutomationCandidate, TrackerLabelFilter};
 use super::types::AutomationRuleConfig;
+use super::validation::tracker_connector_id;
 use crate::connectors::{
     JiraIssue, LinearIssue, SharedJiraApi, SharedLinearApi, TrackerConnectorConfig,
     TrackerItemSource, TrackerProvider, jira_description_plain_text, jira_issue_source,
@@ -10,6 +11,7 @@ use crate::connectors::{
     real_linear_api, sanitize_tracker_labels,
 };
 use crate::github::{GitHubIssue, SharedGitHubApi, infer_repo_from_origin, real_github_api};
+use crate::launch_manifest::LaunchStorageError;
 
 #[derive(Clone, Default)]
 pub(super) struct AutomationTrackerClients {
@@ -40,7 +42,10 @@ impl AutomationTrackerClients {
         rule: &AutomationRuleConfig,
         connector_id: &str,
     ) -> Result<Vec<AutomationCandidate>> {
-        let config = load_connector_config(base)?;
+        let connector_id = tracker_connector_id(&rule.id, connector_id)?;
+        let connector_id = connector_id.as_str();
+        let filter = TrackerLabelFilter::from_rule(rule).context("expected tracker_issue rule")?;
+        let config = load_connector_config(base).map_err(LaunchStorageError::classify)?;
         let tracker = config.trackers.get(connector_id).ok_or_else(|| {
             anyhow!(
                 "tracker_issue connector '{connector_id}' for rule '{}' is not configured",
@@ -53,20 +58,17 @@ impl AutomationTrackerClients {
                 rule.id
             );
         }
-        let candidates = match tracker.provider {
+        let mut candidates = match tracker.provider {
             TrackerProvider::GitHub => self.github_candidates(base, connector_id, tracker),
             TrackerProvider::Linear => self.linear_candidates(connector_id, tracker),
             TrackerProvider::Jira => self.jira_candidates(base, connector_id, tracker),
         }?;
-        Ok(candidates
-            .into_iter()
-            .filter(|candidate| {
-                candidate
-                    .tracker_source()
-                    .as_ref()
-                    .is_some_and(|source| tracker_issue_matches(rule, source))
-            })
-            .collect())
+        candidates.retain(|candidate| {
+            candidate
+                .tracker_source()
+                .is_some_and(|source| filter.matches(source))
+        });
+        Ok(candidates)
     }
 
     fn github_candidates(
@@ -139,8 +141,8 @@ impl AutomationTrackerClients {
 fn github_issue_candidate(connector_id: &str, issue: GitHubIssue) -> Result<AutomationCandidate> {
     let original_labels = issue
         .labels
-        .iter()
-        .map(|label| label.name.clone())
+        .into_iter()
+        .map(|label| label.name)
         .collect::<Vec<_>>();
     let labels = sanitize_tracker_labels(&original_labels, "github-label")?;
     Ok(AutomationCandidate::TrackerIssue {
@@ -149,7 +151,7 @@ fn github_issue_candidate(connector_id: &str, issue: GitHubIssue) -> Result<Auto
             provider: TrackerProvider::GitHub,
             remote_id: issue.id.to_string(),
             remote_key: issue.number.to_string(),
-            url: issue.html_url.clone(),
+            url: issue.html_url,
             original_labels,
             labels,
         },
@@ -238,6 +240,73 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn partial_preparation_runs_earlier_and_unrelated_launches_then_retries_the_failed_key() {
+        use crate::automation::launch::prepare_automation_launch;
+        use crate::automation::test_support::{configure, fake_ask, interval_rule};
+        use crate::automation::{AutomationOperator, load_automation_state};
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        save_tracker(
+            &root,
+            "github-main",
+            TrackerConnectorConfig {
+                repo: Some(GitHubRepo::parse("owner/repo").unwrap()),
+                ..tracker_config(TrackerProvider::GitHub)
+            },
+        );
+        let rule = tracker_rule(" github-main ", &[" Ready "]);
+        let other = interval_rule("other");
+        configure(&root, 4, &[rule, other]);
+        let operator =
+            AutomationOperator::new(root.clone()).with_github_api(Arc::new(FakeGitHubApi {
+                issues: (1..=3)
+                    .map(|id| github_issue(id, id, "Issue", &["READY"], false))
+                    .collect(),
+            }));
+        let now = time::macros::datetime!(2026-01-05 12:00 UTC);
+        let (adapters, fake) = fake_ask(4);
+        let report = operator
+            .run_cycle_with(now, adapters.clone(), |base, state, request| {
+                if request.fire_key.ends_with(":github:2") {
+                    bail!("cannot prepare issue B");
+                }
+                prepare_automation_launch(base, state, request)
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(report.launched, 2, "{report:?}");
+        assert_eq!(fake.calls(), ["ask", "ask"]);
+        assert_eq!(
+            report.launched_tasks[0].fire_key,
+            "tracker_issue:nightly:github-main:github:1"
+        );
+        assert_eq!(report.launched_tasks[1].rule_id, "other");
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(
+            report.errors[0].fire_key.as_deref(),
+            Some("tracker_issue:nightly:github-main:github:2")
+        );
+        assert!(report.queue.is_some());
+        let state = load_automation_state(&root).unwrap();
+        assert_eq!(state.rules["nightly"].fired_keys.len(), 1);
+        assert_eq!(
+            state.rules["nightly"].last_error.as_deref(),
+            Some("cannot prepare issue B")
+        );
+
+        let retry = operator
+            .run_cycle_with(now, adapters, prepare_automation_launch)
+            .await
+            .unwrap();
+        assert_eq!(retry.launched, 2, "{retry:?}");
+        assert!(retry.errors.is_empty());
+        assert_eq!(fake.calls().len(), 4);
+        let state = load_automation_state(&root).unwrap();
+        assert_eq!(state.rules["nightly"].fired_keys.len(), 3);
+        assert!(state.rules["nightly"].last_error.is_none());
+    }
+
     #[test]
     fn github_routing_excludes_pull_requests_and_filters_original_labels() {
         let (_temp, root) = crate::test_support::temp_git_repo();
@@ -261,14 +330,15 @@ mod tests {
         let candidates = clients
             .list_candidates(
                 &root,
-                &tracker_rule("github-main", &["Needs Review"]),
-                "github-main",
+                &tracker_rule(" github-main ", &[" needs REVIEW "]),
+                " github-main ",
             )
             .unwrap();
 
         assert_eq!(candidates.len(), 1);
         let source = candidates[0].tracker_source().unwrap();
         assert_eq!(source.remote_id, "10");
+        assert_eq!(source.connector_id.as_deref(), Some("github-main"));
         assert_eq!(source.original_labels, ["Needs Review"]);
     }
 

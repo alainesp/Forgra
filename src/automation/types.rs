@@ -189,18 +189,20 @@ impl<'de> Deserialize<'de> for EverySchedule {
     where
         D: Deserializer<'de>,
     {
-        let value = Value::deserialize(deserializer)?;
-        if let Some(seconds) = value.as_u64() {
-            return Ok(Self { seconds });
+        #[derive(Deserialize)]
+        #[serde(untagged, deny_unknown_fields)]
+        enum Interval {
+            Seconds(u64),
+            Object { seconds: u64 },
+            Duration(String),
         }
-        if let Some(text) = value.as_str() {
-            return parse_duration_seconds(text)
-                .map(|seconds| Self { seconds })
-                .map_err(serde::de::Error::custom);
-        }
-        Err(serde::de::Error::custom(
-            "schedule every must be a positive number of seconds or a duration string",
-        ))
+        let seconds = match Interval::deserialize(deserializer)? {
+            Interval::Seconds(seconds) | Interval::Object { seconds } => seconds,
+            Interval::Duration(text) => {
+                parse_duration_seconds(&text).map_err(serde::de::Error::custom)?
+            }
+        };
+        Ok(Self { seconds })
     }
 }
 
@@ -211,13 +213,19 @@ pub enum WeeklyAtConfig {
     Parts { weekday: String, time: String },
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutomationState {
     pub version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_evaluated_at: Option<OffsetDateTime>,
     #[serde(default)]
     pub rules: BTreeMap<String, AutomationRuleState>,
+}
+
+impl Default for AutomationState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AutomationState {
@@ -250,6 +258,27 @@ pub struct AutomationRuleState {
     pub last_error: Option<String>,
 }
 
+pub(super) enum FireOrigin {
+    Prepared,
+    Recovered,
+}
+
+impl AutomationRuleState {
+    pub(super) fn record_fire(&mut self, key: &str, fired_at: OffsetDateTime, origin: FireOrigin) {
+        self.fired_keys.insert(key.to_owned());
+        // Siblings prepared in one cycle share a timestamp. Only preparation
+        // knows their order, so recovery must preserve an existing tie.
+        if self.last_fired_at.is_none_or(|last| {
+            fired_at > last
+                || (fired_at == last
+                    && (self.last_fire_key.is_none() || matches!(origin, FireOrigin::Prepared)))
+        }) {
+            self.last_fire_key = Some(key.to_owned());
+            self.last_fired_at = Some(fired_at);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AutomationRunReport {
     pub enabled: bool,
@@ -268,6 +297,18 @@ pub struct AutomationRunReport {
 }
 
 impl AutomationRunReport {
+    pub(super) fn record_error(
+        &mut self,
+        state: &mut AutomationState,
+        rule_id: &str,
+        message: String,
+        fire_key: Option<String>,
+    ) {
+        state.rule_mut(rule_id).last_error = Some(message.clone());
+        self.errors
+            .push(AutomationRuleError::new(rule_id, message, fire_key));
+    }
+
     pub(super) fn empty(
         enabled: bool,
         evaluated_at: OffsetDateTime,
@@ -380,6 +421,26 @@ pub struct AutomationRuleStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interval_forms_serialize_as_integer_seconds() {
+        for value in [
+            serde_json::json!(120),
+            serde_json::json!("2m"),
+            serde_json::json!({"seconds": 120}),
+        ] {
+            let every: EverySchedule = serde_json::from_value(value).unwrap();
+            assert_eq!(every.seconds, 120);
+            assert_eq!(serde_json::to_value(every).unwrap(), 120);
+        }
+        for value in [
+            serde_json::json!({"seconds": 60, "minutes": 1}),
+            serde_json::json!({"seconds": -1}),
+            serde_json::json!("18446744073709551615d"),
+        ] {
+            assert!(serde_json::from_value::<EverySchedule>(value).is_err());
+        }
+    }
 
     #[test]
     fn automation_config_rejects_legacy_max_active_runs() {

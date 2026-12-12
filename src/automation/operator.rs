@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration as StdDuration;
 
-use anyhow::{Context, Result};
-use camino::Utf8PathBuf;
+use anyhow::Result;
+use camino::{Utf8Path, Utf8PathBuf};
 use time::OffsetDateTime;
 use tokio::time::sleep;
 
@@ -13,21 +13,21 @@ use super::launch::{
     recover_prepared_automation_launches,
 };
 use super::lock::AutomationLock;
-use super::schedule::{next_schedule_due_after, peek_schedule_candidate, schedule_candidate};
+use super::schedule::{next_schedule_due_after, schedule_candidate};
 use super::state::{load_automation_state, save_automation_state};
-use super::tasks::{
-    load_task_metadata, read_remote_push_after_task_delivery, summarize_automation_tasks,
-};
+use super::tasks::{assess_automation_tasks, load_task_metadata, reconcile_after_launches};
 use super::tracker::AutomationTrackerClients;
 use super::types::{
-    AutomationLaunchedTask, AutomationRuleConfig, AutomationRuleError, AutomationRunReport,
-    AutomationSkippedRule, AutomationState, AutomationTriggerConfig,
+    AutomationLaunchedTask, AutomationRuleConfig, AutomationRunReport, AutomationSkippedRule,
+    AutomationState, AutomationTriggerConfig,
 };
 use crate::connectors::{SharedJiraApi, SharedLinearApi};
 use crate::github::SharedGitHubApi;
 use crate::harness_adapters::HarnessAdapterMap;
 use crate::labels::normalize_labels;
-use crate::queue::{QueueExecutor, QueueExecutorOptions, reconcile_pending_task_deliveries};
+use crate::launch_manifest::LaunchStorageError;
+use crate::queue::{QueueExecutor, QueueExecutorOptions};
+use crate::runtime_config::tui_document::read_remote_push_after_task_delivery;
 use crate::task_runner::TaskOptions;
 use crate::workflows::types::WorkflowInput;
 
@@ -81,6 +81,20 @@ impl AutomationOperator {
     }
 
     async fn run_cycle_at(&self, now: OffsetDateTime) -> Result<AutomationRunReport> {
+        self.run_cycle_with(now, HarnessAdapterMap::real(), prepare_automation_launch)
+            .await
+    }
+
+    pub(super) async fn run_cycle_with(
+        &self,
+        now: OffsetDateTime,
+        adapters: HarnessAdapterMap,
+        prepare: fn(
+            &Utf8Path,
+            &mut AutomationState,
+            AutomationLaunchRequest,
+        ) -> Result<PreparedAutomationLaunch>,
+    ) -> Result<AutomationRunReport> {
         let config = crate::harness_config::load_validated_forgra_config(&self.base)?.automation;
         let mut state = load_automation_state(&self.base)?;
         state.last_evaluated_at = Some(now);
@@ -94,29 +108,32 @@ impl AutomationOperator {
             ));
         }
 
-        let delivery_reconciliation = reconcile_pending_task_deliveries(&self.base)?;
-        let existing_tasks = load_task_metadata(&self.base)?;
-        let task_summary = summarize_automation_tasks(&existing_tasks);
-        let recovery_limit = config
-            .max_active_tasks
-            .saturating_sub(task_summary.unrecoverable_occupied_count);
         let mut report = AutomationRunReport::empty(
             true,
             now,
             config.poll_interval_seconds,
             config.max_active_tasks,
         );
-        append_delivery_reconciliation_errors(&mut report, delivery_reconciliation.errors);
+        let mut tasks = assess_automation_tasks(&load_task_metadata(&self.base)?)?;
+        for error in tasks.errors.drain(..) {
+            if error.fire_key.is_some() {
+                tasks.unfinished_rule_ids.insert(error.rule_id.clone());
+                report.record_error(&mut state, &error.rule_id, error.message, error.fire_key);
+            } else {
+                report.errors.push(error);
+            }
+        }
         let rule_map = config
             .rules
             .iter()
             .map(|rule| (rule.id.clone(), rule))
             .collect::<BTreeMap<_, _>>();
+        let capacity = config.max_active_tasks.saturating_sub(tasks.reserved);
         let mut launches = recover_prepared_automation_launches(
-            &existing_tasks,
+            &mut tasks,
             &rule_map,
             &mut state,
-            recovery_limit,
+            capacity,
             now,
             &mut report,
         )?;
@@ -124,14 +141,9 @@ impl AutomationOperator {
             .iter()
             .map(|launch| launch.rule_id.clone())
             .collect::<BTreeSet<_>>();
-        let mut unfinished_count = task_summary.occupied_count;
-        let unfinished_rules = task_summary.unfinished_rule_ids;
 
         for rule in &config.rules {
             state.rule_mut(&rule.id).last_evaluated_at = Some(now);
-            if recovering_rules.contains(&rule.id) {
-                continue;
-            }
             if !rule.enabled {
                 report.skipped.push(AutomationSkippedRule {
                     rule_id: rule.id.clone(),
@@ -140,34 +152,90 @@ impl AutomationOperator {
                 });
                 continue;
             }
-            if unfinished_rules.contains(&rule.id) {
-                let skipped_fire_key = self.skip_due_rule_for_overlap(rule, &mut state, now)?;
+            // Schedules keep their phase even when no launch can be admitted.
+            let due = if matches!(rule.trigger, AutomationTriggerConfig::Schedule { .. }) {
+                match schedule_candidate(rule, &mut state, now) {
+                    Ok(due) => due,
+                    Err(error) => {
+                        report.record_error(&mut state, &rule.id, format!("{error:#}"), None);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            if recovering_rules.contains(&rule.id) {
+                continue;
+            }
+            let skip = if tasks.unfinished_rule_ids.contains(&rule.id) {
+                Some("unfinished automation task already exists for rule")
+            } else if launches.len() >= capacity {
+                Some("automation max_active_tasks reached")
+            } else {
+                tasks.serial_skip_reason(false)
+            };
+            if let Some(reason) = skip {
                 report.skipped.push(AutomationSkippedRule {
                     rule_id: rule.id.clone(),
-                    reason: "unfinished automation task already exists for rule".to_owned(),
-                    fire_key: skipped_fire_key,
+                    reason: reason.to_owned(),
+                    fire_key: due.map(|(_, key)| key),
                 });
                 continue;
             }
-            if unfinished_count >= config.max_active_tasks {
-                report.skipped.push(AutomationSkippedRule {
-                    rule_id: rule.id.clone(),
-                    reason: "automation max_active_tasks reached".to_owned(),
-                    fire_key: None,
-                });
-                continue;
-            }
-
-            match self.evaluate_rule(
-                rule,
-                &mut state,
-                now,
-                config.max_active_tasks,
-                &mut unfinished_count,
-            ) {
-                Ok(rule_launches) => launches.extend(rule_launches),
-                Err(error) => {
-                    record_rule_error(&mut state, &mut report, &rule.id, error, None);
+            let issues = match &rule.trigger {
+                AutomationTriggerConfig::Schedule { .. } => Vec::new(),
+                AutomationTriggerConfig::TrackerIssue { connector_id, .. } => {
+                    match self
+                        .tracker_clients
+                        .list_candidates(&self.base, rule, connector_id)
+                    {
+                        Ok(candidates) => candidates,
+                        Err(error) if error.is::<LaunchStorageError>() => return Err(error),
+                        Err(error) => {
+                            let message = format!(
+                                "listing tracker issues for connector '{connector_id}' in rule '{}': {error:#}",
+                                rule.id
+                            );
+                            report.record_error(&mut state, &rule.id, message, None);
+                            continue;
+                        }
+                    }
+                }
+            };
+            let issues = issues.into_iter().map(|candidate| {
+                let key = candidate.fire_key(rule);
+                (candidate, key)
+            });
+            for (candidate, fire_key) in due.into_iter().chain(issues) {
+                if launches.len() >= capacity {
+                    break;
+                }
+                if state.rules[&rule.id].fired_keys.contains(&fire_key) {
+                    continue;
+                }
+                if let Some(reason) = tasks.serial_skip_reason(rule.action.serial) {
+                    report.skipped.push(AutomationSkippedRule {
+                        rule_id: rule.id.clone(),
+                        reason: reason.to_owned(),
+                        fire_key: Some(fire_key),
+                    });
+                    break;
+                }
+                match self
+                    .launch_request(rule, candidate, &fire_key, now)
+                    .and_then(|request| prepare(&self.base, &mut state, request))
+                {
+                    Ok(launch) => launches.push(launch),
+                    Err(error) if error.is::<LaunchStorageError>() => return Err(error),
+                    Err(error) => {
+                        report.record_error(
+                            &mut state,
+                            &rule.id,
+                            format!("{error:#}"),
+                            Some(fire_key),
+                        );
+                        break;
+                    }
                 }
             }
         }
@@ -177,13 +245,13 @@ impl AutomationOperator {
         record_launch_outcomes(
             &mut state,
             &mut report,
-            execute_prepared_automation_launches(self.base.clone(), launches).await,
+            execute_prepared_automation_launches(self.base.clone(), launches, adapters.clone())
+                .await?,
         );
         save_automation_state(&self.base, &state)?;
 
-        let delivery_reconciliation = reconcile_pending_task_deliveries(&self.base)?;
-        append_delivery_reconciliation_errors(&mut report, delivery_reconciliation.errors);
-        let queue_report = QueueExecutor::new(self.base.clone(), HarnessAdapterMap::real())
+        reconcile_after_launches(&self.base, &mut report.errors)?;
+        let queue_report = QueueExecutor::new(self.base.clone(), adapters)
             .with_options(QueueExecutorOptions {
                 remote_push_after_task_delivery: read_remote_push_after_task_delivery(&self.base),
                 ..QueueExecutorOptions::default()
@@ -194,76 +262,21 @@ impl AutomationOperator {
         Ok(report)
     }
 
-    fn evaluate_rule(
-        &self,
-        rule: &AutomationRuleConfig,
-        state: &mut AutomationState,
-        now: OffsetDateTime,
-        max_active_tasks: usize,
-        unfinished_count: &mut usize,
-    ) -> Result<Vec<PreparedAutomationLaunch>> {
-        match &rule.trigger {
-            AutomationTriggerConfig::Schedule { .. } => {
-                let Some(candidate) = schedule_candidate(rule, state, now)? else {
-                    return Ok(Vec::new());
-                };
-                if *unfinished_count >= max_active_tasks {
-                    return Ok(Vec::new());
-                }
-                let launch = self.prepare_launch(rule, candidate, state, now)?;
-                *unfinished_count += 1;
-                Ok(vec![launch])
-            }
-            AutomationTriggerConfig::TrackerIssue { connector_id, .. } => {
-                let mut launches = Vec::new();
-                let candidates = self
-                    .tracker_clients
-                    .list_candidates(&self.base, rule, connector_id)
-                    .with_context(|| {
-                        format!(
-                            "listing tracker issues for connector '{connector_id}' in rule '{}'",
-                            rule.id
-                        )
-                    })?;
-                for candidate in candidates {
-                    if *unfinished_count >= max_active_tasks {
-                        break;
-                    }
-                    if state
-                        .rule_mut(&rule.id)
-                        .fired_keys
-                        .contains(&candidate.fire_key(rule))
-                    {
-                        continue;
-                    }
-                    let launch = self.prepare_launch(rule, candidate, state, now)?;
-                    *unfinished_count += 1;
-                    launches.push(launch);
-                }
-                Ok(launches)
-            }
-        }
-    }
-
-    fn prepare_launch(
+    fn launch_request(
         &self,
         rule: &AutomationRuleConfig,
         candidate: AutomationCandidate,
-        state: &mut AutomationState,
+        fire_key: &str,
         now: OffsetDateTime,
-    ) -> Result<PreparedAutomationLaunch> {
-        let fire_key = candidate.fire_key(rule);
+    ) -> Result<AutomationLaunchRequest> {
         let rendered_prompt = render_prompt_template(&rule.action.prompt_template, &candidate)?;
-        let target = resolve_action_target(&self.base, &rule.action)?;
+        let target = resolve_action_target(&self.base, &rule.action);
         let labels = normalize_labels(rule.action.labels.iter().map(String::as_str))?;
         let mut options = TaskOptions::default()
             .with_labels(labels)
             .with_serial(rule.action.serial)
             .with_automation(rule.action.automation)
-            .with_automation_source(candidate.automation_source(rule, &fire_key, now));
-        if let Some(source) = candidate.tracker_source() {
-            options = options.with_tracker_source(source);
-        }
+            .with_automation_source(candidate.automation_source(rule, fire_key, now));
         let input = WorkflowInput {
             user_prompt: rendered_prompt,
             target,
@@ -274,60 +287,22 @@ impl AutomationOperator {
             AutomationCandidate::Schedule { due_at } => {
                 Some(next_schedule_due_after(rule, due_at, now)?)
             }
-            AutomationCandidate::TrackerIssue { .. } => None,
+            AutomationCandidate::TrackerIssue { source, .. } => {
+                options = options.with_tracker_source(source);
+                None
+            }
         };
-        prepare_automation_launch(
-            &self.base,
-            state,
-            AutomationLaunchRequest {
-                workflow_id: rule.action.workflow_id.clone(),
-                input,
-                jobs: rule.action.jobs,
-                options,
-                rule_id: rule.id.clone(),
-                fire_key,
-                fired_at: now,
-                next_due,
-            },
-        )
+        Ok(AutomationLaunchRequest {
+            workflow_id: rule.action.workflow_id.clone(),
+            input,
+            jobs: rule.action.jobs,
+            options,
+            rule_id: rule.id.clone(),
+            fire_key: fire_key.to_owned(),
+            fired_at: now,
+            next_due,
+        })
     }
-
-    fn skip_due_rule_for_overlap(
-        &self,
-        rule: &AutomationRuleConfig,
-        state: &mut AutomationState,
-        now: OffsetDateTime,
-    ) -> Result<Option<String>> {
-        if !matches!(rule.trigger, AutomationTriggerConfig::Schedule { .. }) {
-            return Ok(None);
-        }
-        let Some(candidate) = peek_schedule_candidate(rule, state, now)? else {
-            return Ok(None);
-        };
-        Ok(Some(candidate.fire_key(rule)))
-    }
-}
-
-fn append_delivery_reconciliation_errors(report: &mut AutomationRunReport, errors: Vec<String>) {
-    report.errors.extend(
-        errors
-            .into_iter()
-            .map(|error| AutomationRuleError::new("task_delivery_reconciliation", error, None)),
-    );
-}
-
-fn record_rule_error(
-    state: &mut AutomationState,
-    report: &mut AutomationRunReport,
-    rule_id: &str,
-    error: anyhow::Error,
-    fire_key: Option<String>,
-) {
-    let message = format!("{error:#}");
-    state.rule_mut(rule_id).last_error = Some(message.clone());
-    report
-        .errors
-        .push(AutomationRuleError::new(rule_id, message, fire_key));
 }
 
 fn record_launch_outcomes(
@@ -339,21 +314,29 @@ fn record_launch_outcomes(
         match completed.outcome {
             Ok(outcome) => {
                 report.launched_tasks.push(AutomationLaunchedTask {
-                    rule_id: completed.rule_id.clone(),
+                    rule_id: completed.rule_id,
                     fire_key: completed.fire_key,
                     task_id: outcome.task_id,
                     task_dir: outcome.task_dir,
                     status: outcome.status,
                 });
-                state.rule_mut(&completed.rule_id).last_error = None;
             }
-            Err(error) => record_rule_error(
+            Err(error) => report.record_error(
                 state,
-                report,
                 &completed.rule_id,
-                error,
+                format!("{error:#}"),
                 Some(completed.fire_key),
             ),
+        }
+    }
+    let failed = report
+        .errors
+        .iter()
+        .map(|error| &error.rule_id)
+        .collect::<BTreeSet<_>>();
+    for task in &report.launched_tasks {
+        if !failed.contains(&task.rule_id) {
+            state.rule_mut(&task.rule_id).last_error = None;
         }
     }
     report.launched = report.launched_tasks.len();
@@ -385,7 +368,10 @@ mod tests {
         TaskMetadata, TaskStatus, forgra_root, write_json,
     };
     use crate::automation::schedule::format_datetime;
-    use crate::automation::test_support::schedule_rule;
+    use crate::automation::test_support::{
+        configure, fake_ask, interval_rule, prepared_automation_task, recovery_report,
+        schedule_rule,
+    };
     use crate::connectors::{TrackerItemSource, TrackerProvider};
     use crate::git::GitRepo;
     use crate::launch_manifest::{
@@ -396,6 +382,610 @@ mod tests {
         HarnessKind, ImplementationResult, PermissionPosture, RunChecksResult, Step, StepMode,
         TaskAutomationMode, ToolSpec, WorkflowGraph,
     };
+
+    #[test]
+    fn only_a_later_clean_launch_cycle_clears_the_latest_rule_error() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let success = || CompletedAutomationLaunch {
+            rule_id: "tracker".to_owned(),
+            fire_key: "ok".to_owned(),
+            outcome: Ok(crate::task_runner::TaskOutcome {
+                task_id: Uuid::new_v4(),
+                task_dir: "task".into(),
+                status: TaskStatus::Completed,
+            }),
+        };
+        let failure = |message: &str| CompletedAutomationLaunch {
+            rule_id: "tracker".to_owned(),
+            fire_key: "bad".to_owned(),
+            outcome: Err(anyhow::anyhow!("{message}")),
+        };
+        let mut state = AutomationState::default();
+        let mut report = recovery_report(now);
+        record_launch_outcomes(
+            &mut state,
+            &mut report,
+            vec![failure("first"), failure("second"), success()],
+        );
+        assert_eq!(report.launched, 1);
+        assert_eq!(report.errors.len(), 2);
+        record_launch_outcomes(&mut state, &mut recovery_report(now), vec![]);
+        assert_eq!(state.rules["tracker"].last_error.as_deref(), Some("second"));
+        record_launch_outcomes(&mut state, &mut recovery_report(now), vec![success()]);
+        assert!(state.rules["tracker"].last_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn preparation_storage_failures_stop_before_saving_state_or_draining_the_queue() {
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        let now = OffsetDateTime::UNIX_EPOCH;
+        configure(
+            &root,
+            2,
+            &[interval_rule("nightly"), interval_rule("other")],
+        );
+        let operator = AutomationOperator::new(root.clone());
+        let (adapters, fake) = fake_ask(2);
+        let locks = forgra_root(&root).join("task-locks");
+        fs::write(&locks, "not a directory").unwrap();
+        let error = operator
+            .run_cycle_with(now, adapters.clone(), prepare_automation_launch)
+            .await
+            .unwrap_err();
+        assert!(error.is::<LaunchStorageError>(), "{error:#}");
+        assert!(error.is::<std::io::Error>());
+        fs::remove_file(locks).unwrap();
+
+        let _fault = crate::artifacts::set_before_persist_fault_hook(|file| {
+            if file.ends_with("task.json") {
+                anyhow::bail!("injected initial metadata failure");
+            }
+            Ok(())
+        });
+        let error = operator
+            .run_cycle_with(now, adapters, prepare_automation_launch)
+            .await
+            .unwrap_err();
+        assert!(error.is::<LaunchStorageError>(), "{error:#}");
+        assert!(format!("{error:#}").contains("injected initial metadata failure"));
+        assert!(!crate::automation::automation_state_path(&root).exists());
+        assert!(load_task_metadata(&root).unwrap().is_empty());
+        assert!(fake.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn recovered_runner_storage_failure_retains_manifest_and_defers_serial_successor() {
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        let now = time::macros::datetime!(2026-01-05 12:00 UTC);
+        let operator = AutomationOperator::new(root.clone());
+        let first = interval_rule("nightly");
+        let mut serial = interval_rule("serial");
+        serial.action.serial = true;
+        let candidate = AutomationCandidate::Schedule { due_at: now };
+        let key = candidate.fire_key(&first);
+        let request = operator
+            .launch_request(&first, candidate, &key, now)
+            .unwrap();
+        let launch =
+            prepare_automation_launch(&root, &mut AutomationState::default(), request).unwrap();
+        let store = ArtifactStore::open(&root, launch.task_id).unwrap();
+        let mut metadata = store.read_metadata().unwrap();
+        metadata.status = TaskStatus::Running;
+        metadata.runtime_options = None;
+        store.replace_metadata(&metadata).unwrap();
+        configure(&root, 2, &[first, serial]);
+        let (adapters, fake) = fake_ask(2);
+        let path = store.metadata_path();
+        let fault = crate::artifacts::set_before_persist_fault_hook(move |file| {
+            if file == path.as_std_path() {
+                return Err(std::io::Error::other("cannot persist resume metadata").into());
+            }
+            Ok(())
+        });
+        let error = operator
+            .run_cycle_with(now, adapters.clone(), prepare_automation_launch)
+            .await
+            .unwrap_err();
+        assert!(error.is::<LaunchStorageError>(), "{error:#}");
+        assert!(format!("{error:#}").contains("cannot persist resume metadata"));
+        assert!(fake.calls().is_empty());
+        assert_eq!(store.read_metadata().unwrap().status, TaskStatus::Running);
+        assert!(matches!(
+            read_tui_launch_manifest(store.root()).unwrap().operation,
+            TuiLaunchOperation::Resume { .. }
+        ));
+        let tasks = load_task_metadata(&root).unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert!(
+            tasks
+                .iter()
+                .any(|task| task.metadata.status == TaskStatus::Queued)
+        );
+        drop(fault);
+        let report = operator
+            .run_cycle_with(now, adapters, prepare_automation_launch)
+            .await
+            .unwrap();
+        assert_eq!(report.launched, 2, "{report:?}");
+        assert!(report.errors.is_empty());
+        assert_eq!(fake.calls(), ["ask", "ask"]);
+    }
+
+    #[tokio::test]
+    async fn unreadable_metadata_stops_the_cycle_without_quarantine() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        configure(&root, 2, &[interval_rule("other")]);
+        let dir = crate::artifacts::task_root(&root, Uuid::new_v4());
+        let path = crate::artifacts::task_metadata_path(&dir);
+        fs::create_dir_all(&path).unwrap();
+        let error = AutomationOperator::new(root.clone())
+            .run_cycle_at(OffsetDateTime::UNIX_EPOCH)
+            .await
+            .unwrap_err();
+        assert!(error.is::<std::io::Error>(), "{error:#}");
+        assert!(format!("{error:#}").contains("task.json"));
+        assert!(path.is_dir());
+        assert!(!dir.join(".corrupt").exists());
+        assert!(!crate::automation::automation_state_path(&root).exists());
+    }
+
+    #[tokio::test]
+    async fn mismatched_identity_is_reported_without_recovery_or_delivery_writes() {
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        let now = OffsetDateTime::UNIX_EPOCH;
+        configure(&root, 1, &[interval_rule("broken"), interval_rule("other")]);
+        let (mut metadata, dir) = prepared_automation_task(
+            &root,
+            "broken",
+            AutomationTriggerKind::TrackerIssue,
+            "broken:key",
+            now,
+            now,
+            TaskStatus::CompletedPendingDelivery,
+        );
+        let directory_id = metadata.id;
+        metadata.id = Uuid::new_v4();
+        let path = crate::artifacts::task_metadata_path(&dir);
+        write_json(&path, &metadata).unwrap();
+        let original = fs::read(&path).unwrap();
+        let (adapters, fake) = fake_ask(1);
+        let report = AutomationOperator::new(root)
+            .run_cycle_with(now, adapters, prepare_automation_launch)
+            .await
+            .unwrap();
+        assert_eq!(report.errors.len(), 1, "{report:?}");
+        let diagnostic = &report.errors[0];
+        assert!(diagnostic.message.contains(&directory_id.to_string()));
+        assert!(diagnostic.message.contains(&metadata.id.to_string()));
+        assert_eq!(diagnostic.fire_key.as_deref(), Some("broken:key"));
+        assert_eq!(report.launched_tasks[0].rule_id, "other");
+        assert_eq!(fake.calls(), ["ask"]);
+        assert!(report.queue.is_some());
+        assert_eq!(fs::read(path).unwrap(), original);
+        assert!(tui_launch_manifest_path(&dir).exists());
+    }
+
+    #[tokio::test]
+    async fn full_capacity_initializes_schedules_and_keeps_overdue_occurrences() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let now = time::macros::datetime!(2026-01-05 12:00 UTC);
+        let daily = schedule_rule(
+            AutomationTriggerConfig::Schedule {
+                every: None,
+                daily_at: Some("12:00".to_owned()),
+                weekly_at: None,
+            },
+            "daily",
+        );
+        configure(&root, 1, &[interval_rule("every"), daily]);
+        prepared_automation_task(
+            &root,
+            "occupied",
+            AutomationTriggerKind::TrackerIssue,
+            "occupied:key",
+            now,
+            now,
+            TaskStatus::WaitingForUser,
+        );
+        let operator = AutomationOperator::new(root.clone());
+        for at in [now, now + Duration::days(3)] {
+            let report = operator.run_cycle_at(at).await.unwrap();
+            assert_eq!(report.launched, 0);
+            assert_eq!(report.skipped.len(), 2);
+            let state = load_automation_state(&root).unwrap();
+            assert_eq!(state.rules["every"].next_due, Some(now));
+            assert_eq!(
+                state.rules["nightly"].next_due,
+                Some(now + Duration::days(1))
+            );
+            assert!(state.rules["every"].fired_keys.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn live_serial_owner_wins_without_manifest_and_prevents_delivery_rewrites() {
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        let now = time::macros::datetime!(2026-01-05 12:00 UTC);
+        configure(&root, 4, &[interval_rule("other")]);
+        let (duplicate, _) = prepared_automation_task(
+            &root,
+            "tracker",
+            AutomationTriggerKind::TrackerIssue,
+            "tracker:1",
+            now,
+            now,
+            TaskStatus::Queued,
+        );
+        let (mut live, dir) = prepared_automation_task(
+            &root,
+            "tracker",
+            AutomationTriggerKind::TrackerIssue,
+            "tracker:1",
+            now,
+            now + Duration::seconds(1),
+            TaskStatus::Stopped,
+        );
+        let store = ArtifactStore::open(&root, live.id).unwrap();
+        let owner = store.acquire_execution_lock().unwrap();
+        fs::remove_file(tui_launch_manifest_path(&dir)).unwrap();
+        live.serial = true;
+        let operator = AutomationOperator::new(root.clone());
+        let (adapters, fake) = fake_ask(1);
+        for status in [TaskStatus::Stopped, TaskStatus::CompletedPendingDelivery] {
+            live.status = status;
+            store.replace_metadata(&live).unwrap();
+            let original = fs::read(store.metadata_path()).unwrap();
+            let report = operator
+                .run_cycle_with(now, adapters.clone(), prepare_automation_launch)
+                .await
+                .unwrap();
+            assert_eq!(report.launched, 0, "{report:?}");
+            assert!(fake.calls().is_empty());
+            assert!(report.queue.is_some());
+            assert_eq!(fs::read(store.metadata_path()).unwrap(), original);
+            assert!(!tui_launch_manifest_path(&dir).exists());
+            if status == TaskStatus::Stopped {
+                assert_eq!(report.errors.len(), 1);
+                assert!(report.errors[0].message.contains(&live.id.to_string()));
+                assert!(report.errors[0].message.contains(&duplicate.id.to_string()));
+                let other = ArtifactStore::open(&root, duplicate.id).unwrap();
+                assert_eq!(other.read_metadata().unwrap().status, TaskStatus::Blocked);
+            } else {
+                assert!(report.errors.is_empty());
+            }
+        }
+        drop(owner);
+        let report = operator
+            .run_cycle_with(now, adapters, prepare_automation_launch)
+            .await
+            .unwrap();
+        assert_eq!(report.launched, 1);
+        assert_eq!(store.read_metadata().unwrap().status, TaskStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn capacity_deferral_restores_the_original_interval_before_schedule_evaluation() {
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        let now = time::macros::datetime!(2026-01-05 12:00 UTC);
+        let rule = interval_rule("nightly");
+        let operator = AutomationOperator::new(root.clone());
+        let candidate = AutomationCandidate::Schedule { due_at: now };
+        let key = candidate.fire_key(&rule);
+        let request = operator
+            .launch_request(&rule, candidate, &key, now)
+            .unwrap();
+        let prepared =
+            prepare_automation_launch(&root, &mut AutomationState::default(), request).unwrap();
+        configure(&root, 1, &[rule]);
+        let (mut live, _) = prepared_automation_task(
+            &root,
+            "tracker",
+            AutomationTriggerKind::TrackerIssue,
+            "tracker:issue",
+            now,
+            now,
+            TaskStatus::Running,
+        );
+        let store = ArtifactStore::open(&root, live.id).unwrap();
+        let owner = store.acquire_execution_lock().unwrap();
+        let (adapters, fake) = fake_ask(1);
+        let cycle = |seconds| {
+            operator.run_cycle_with(
+                now + Duration::seconds(seconds),
+                adapters.clone(),
+                prepare_automation_launch,
+            )
+        };
+        let report = cycle(10).await.unwrap();
+        assert_eq!(report.launched, 0);
+        let state = load_automation_state(&root).unwrap();
+        assert_eq!(
+            state.rules["nightly"].next_due,
+            Some(now + Duration::minutes(1))
+        );
+        assert!(state.rules["nightly"].fired_keys.contains(&key));
+        assert!(state.rules["tracker"].fired_keys.contains("tracker:issue"));
+        store
+            .set_task_status(&mut live, TaskStatus::Completed)
+            .unwrap();
+        drop(owner);
+        let recovered = cycle(20).await.unwrap();
+        assert_eq!(recovered.launched, 1, "{recovered:?}");
+        assert_eq!(recovered.launched_tasks[0].task_id, prepared.task_id);
+        assert_eq!(cycle(30).await.unwrap().launched, 0);
+        assert_eq!(fake.calls(), ["ask"]);
+        let state = load_automation_state(&root).unwrap();
+        assert_eq!(
+            state.rules["nightly"].next_due,
+            Some(now + Duration::minutes(1))
+        );
+        assert!(state.rules["tracker"].fired_keys.contains("tracker:issue"));
+    }
+
+    #[tokio::test]
+    async fn live_work_defers_fresh_serial_and_following_rules() {
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        let now = time::macros::datetime!(2026-01-05 12:00 UTC);
+        let (mut live, _) = prepared_automation_task(
+            &root,
+            "live",
+            AutomationTriggerKind::TrackerIssue,
+            "live:key",
+            now,
+            now,
+            TaskStatus::Running,
+        );
+        let store = ArtifactStore::open(&root, live.id).unwrap();
+        let owner = store.acquire_execution_lock().unwrap();
+        let mut serial = interval_rule("serial");
+        serial.action.serial = true;
+        configure(
+            &root,
+            5,
+            &[interval_rule("before"), serial, interval_rule("after")],
+        );
+        let operator = AutomationOperator::new(root.clone());
+        let (adapters, fake) = fake_ask(1);
+        let report = operator
+            .run_cycle_with(now, adapters.clone(), prepare_automation_launch)
+            .await
+            .unwrap();
+        assert_eq!(report.launched, 1, "{report:?}");
+        assert_eq!(report.launched_tasks[0].rule_id, "before");
+        assert_eq!(report.skipped.len(), 2);
+        let state = load_automation_state(&root).unwrap();
+        assert_eq!(state.rules["serial"].next_due, Some(now));
+        assert_eq!(state.rules["after"].next_due, Some(now));
+        live.serial = true;
+        store.replace_metadata(&live).unwrap();
+        let report = operator
+            .run_cycle_with(
+                now + Duration::minutes(2),
+                adapters,
+                prepare_automation_launch,
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.launched, 0);
+        assert_eq!(report.skipped.len(), 3);
+        assert_eq!(fake.calls(), ["ask"]);
+        drop(owner);
+    }
+
+    #[tokio::test]
+    async fn invalid_manifests_block_once_while_unrelated_tasks_and_queue_continue() {
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        let now = time::macros::datetime!(2026-01-05 12:00 UTC);
+        configure(
+            &root,
+            1,
+            &[
+                interval_rule("missing"),
+                interval_rule("broken"),
+                interval_rule("other"),
+            ],
+        );
+        let (missing, missing_dir) = prepared_automation_task(
+            &root,
+            "missing",
+            AutomationTriggerKind::TrackerIssue,
+            "missing:key",
+            now,
+            now,
+            TaskStatus::Queued,
+        );
+        fs::remove_file(tui_launch_manifest_path(&missing_dir)).unwrap();
+        let (broken, broken_dir) = prepared_automation_task(
+            &root,
+            "broken",
+            AutomationTriggerKind::TrackerIssue,
+            "broken:key",
+            now,
+            now,
+            TaskStatus::Running,
+        );
+        let path = tui_launch_manifest_path(&broken_dir);
+        fs::write(&path, [0xff, 0xfe]).unwrap();
+        let operator = AutomationOperator::new(root.clone());
+        let (adapters, fake) = fake_ask(1);
+        let report = operator
+            .run_cycle_with(now, adapters.clone(), prepare_automation_launch)
+            .await
+            .unwrap();
+        assert_eq!(report.launched, 1, "{report:?}");
+        assert_eq!(report.launched_tasks[0].rule_id, "other");
+        assert!(report.queue.is_some());
+        assert_eq!(report.errors.len(), 2);
+        let again = operator
+            .run_cycle_with(now, adapters, prepare_automation_launch)
+            .await
+            .unwrap();
+        assert!(again.errors.is_empty());
+        assert_eq!(again.launched, 0);
+        assert_eq!(fake.calls(), ["ask"]);
+        assert_eq!(fs::read(path).unwrap(), [0xff, 0xfe]);
+        assert!(!tui_launch_manifest_path(&missing_dir).exists());
+        let state = load_automation_state(&root).unwrap();
+        for task in [broken, missing] {
+            let source = task.automation_source.unwrap();
+            let store = ArtifactStore::open(&root, task.id).unwrap();
+            assert_eq!(store.read_metadata().unwrap().status, TaskStatus::Blocked);
+            let history = store.root().join("history");
+            let diagnostic = fs::read_to_string(history.join("event-0001.json")).unwrap();
+            assert!(diagnostic.contains(&task.id.to_string()));
+            assert!(!history.join("event-0002.json").exists());
+            assert!(
+                state.rules[&source.rule_id]
+                    .fired_keys
+                    .contains(&source.fire_key)
+            );
+            assert!(state.rules[&source.rule_id].last_error.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn newer_manifest_stays_untouched_and_reserves_capacity() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let now = time::macros::datetime!(2026-01-05 12:00 UTC);
+        configure(&root, 1, &[interval_rule("other")]);
+        let (task, dir) = prepared_automation_task(
+            &root,
+            "future",
+            AutomationTriggerKind::TrackerIssue,
+            "future:key",
+            now,
+            now,
+            TaskStatus::Queued,
+        );
+        let path = tui_launch_manifest_path(&dir);
+        let bytes = br#"{"version":42,"operation":"unknown"}"#;
+        fs::write(&path, bytes).unwrap();
+        let report = AutomationOperator::new(root.clone())
+            .run_cycle_at(now)
+            .await
+            .unwrap();
+        assert_eq!(report.launched, 0);
+        assert!(report.queue.is_some());
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].message.contains("version 42"));
+        assert_eq!(report.errors[0].fire_key.as_deref(), Some("future:key"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let (duplicate, _) = prepared_automation_task(
+            &root,
+            "future",
+            AutomationTriggerKind::TrackerIssue,
+            "future:key",
+            now,
+            now + Duration::seconds(1),
+            TaskStatus::Queued,
+        );
+        let again = AutomationOperator::new(root.clone())
+            .run_cycle_at(now)
+            .await
+            .unwrap();
+        assert_eq!(again.launched, 0);
+        assert_eq!(
+            ArtifactStore::open(&root, duplicate.id)
+                .unwrap()
+                .read_metadata()
+                .unwrap()
+                .status,
+            TaskStatus::Blocked
+        );
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert_eq!(
+            ArtifactStore::open(&root, task.id)
+                .unwrap()
+                .read_metadata()
+                .unwrap()
+                .status,
+            TaskStatus::Queued
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_state_save_recovers_the_same_prepared_task_before_any_new_fire() {
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        let now = time::macros::datetime!(2026-01-05 12:00 UTC);
+        configure(&root, 2, &[interval_rule("nightly")]);
+        let operator = AutomationOperator::new(root.clone());
+        let (adapters, fake) = fake_ask(1);
+        let path = crate::automation::automation_state_path(&root);
+        let fault = crate::artifacts::set_before_persist_fault_hook(move |file| {
+            if file == path.as_std_path() {
+                anyhow::bail!("injected state failure");
+            }
+            Ok(())
+        });
+        let error = operator
+            .run_cycle_with(now, adapters.clone(), prepare_automation_launch)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("injected state failure"));
+        assert!(fake.calls().is_empty());
+        let records = load_task_metadata(&root).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].metadata.status, TaskStatus::Queued);
+        drop(fault);
+
+        let report = operator
+            .run_cycle_with(
+                now + Duration::minutes(5),
+                adapters,
+                prepare_automation_launch,
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.launched, 1, "{report:?}");
+        assert_eq!(report.launched_tasks[0].task_id, records[0].metadata.id);
+        assert_eq!(fake.calls(), ["ask"]);
+        let state = load_automation_state(&root).unwrap();
+        assert_eq!(
+            state.rules["nightly"].next_due,
+            Some(now + Duration::minutes(6))
+        );
+        assert_eq!(state.rules["nightly"].fired_keys.len(), 1);
+        assert!(!tui_launch_manifest_path(&records[0].task_dir).exists());
+    }
+
+    #[tokio::test]
+    async fn failed_fire_reservation_keeps_invalid_task_pending_for_recovery() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let now = OffsetDateTime::UNIX_EPOCH;
+        configure(&root, 1, &[]);
+        let (task, dir) = prepared_automation_task(
+            &root,
+            "missing",
+            AutomationTriggerKind::TrackerIssue,
+            "missing:key",
+            now,
+            now,
+            TaskStatus::Queued,
+        );
+        fs::remove_file(tui_launch_manifest_path(&dir)).unwrap();
+        let path = crate::automation::automation_state_path(&root);
+        let fault = crate::artifacts::set_before_persist_fault_hook(move |file| {
+            if file == path.as_std_path() {
+                anyhow::bail!("injected state failure");
+            }
+            Ok(())
+        });
+        let operator = AutomationOperator::new(root.clone());
+        let error = operator.run_cycle_at(now).await.unwrap_err();
+        assert!(format!("{error:#}").contains("injected state failure"));
+        let store = ArtifactStore::open(&root, task.id).unwrap();
+        assert_eq!(store.read_metadata().unwrap().status, TaskStatus::Queued);
+        assert!(!dir.join("history/event-0001.json").exists());
+        drop(fault);
+        operator.run_cycle_at(now).await.unwrap();
+        assert_eq!(store.read_metadata().unwrap().status, TaskStatus::Blocked);
+        assert!(
+            load_automation_state(&root).unwrap().rules["missing"]
+                .fired_keys
+                .contains("missing:key")
+        );
+    }
 
     #[test]
     fn automation_operator_remains_clone() {
@@ -467,9 +1057,11 @@ mod tests {
         let mut state = AutomationState::new();
         let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
 
-        let launch = operator
-            .prepare_launch(&rule, candidate, &mut state, now)
+        let key = candidate.fire_key(&rule);
+        let request = operator
+            .launch_request(&rule, candidate, &key, now)
             .unwrap();
+        let launch = prepare_automation_launch(&root, &mut state, request).unwrap();
 
         let tasks = load_task_metadata(&root).unwrap();
         assert_eq!(tasks.len(), 1);

@@ -44,7 +44,18 @@ pub(crate) fn set_before_persist_fault_hook(
 }
 
 pub(crate) fn write_atomic_text(path: impl AsRef<Path>, text: &str) -> Result<()> {
-    stage_atomic_text(path.as_ref(), text, persist_temp_file_replace)
+    let path = path.as_ref();
+    // Workflow starts can stage retry evidence before publishing the execution.
+    // Never replace an earlier attempt's evidence, even if publication fails.
+    if super::paths::is_execution_retry_file(path) {
+        anyhow::ensure!(
+            write_atomic_text_noclobber(path, text)?,
+            "retry evidence already exists at {}",
+            path.display()
+        );
+        return Ok(());
+    }
+    stage_atomic_text(path, text, persist_temp_file_replace)
 }
 
 pub(crate) fn write_atomic_text_noclobber(path: impl AsRef<Path>, text: &str) -> Result<bool> {
@@ -166,10 +177,15 @@ pub(crate) fn sync_parent_dir_best_effort(path: &Path) {
 }
 
 fn temp_file_for(path: &Path, prefix: &str) -> io::Result<NamedTempFile> {
+    let parent = temp_parent_dir(path);
+    // tempfile passes both names directly to Win32. Use the extended-length
+    // parent for both sides of the rename, including a not-yet-created target.
+    #[cfg(windows)]
+    let parent = fs::canonicalize(parent)?;
     TempFileBuilder::new()
         .prefix(prefix)
         .suffix(".tmp")
-        .tempfile_in(temp_parent_dir(path))
+        .tempfile_in(parent)
 }
 
 fn finalize_temp_file<T>(
@@ -235,9 +251,11 @@ fn persist_temp_file_with_retry<T>(
     path: &Path,
     mut persist: impl FnMut(NamedTempFile, &Path) -> Result<T, tempfile::PersistError>,
 ) -> io::Result<T> {
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let destination = file.path().with_file_name(name);
     let mut retry_delays = WINDOWS_PERSIST_RETRY_DELAYS_MS.into_iter();
     loop {
-        match persist(file, path) {
+        match persist(file, &destination) {
             Ok(result) => return Ok(result),
             Err(error) => {
                 let io_error = error.error;

@@ -28280,7 +28280,7 @@ exit 1
             "passed": false, "summary": "two failed checks", "commands": [
                 {"command": ["build"], "status_code": 3, "success": false, "stdout": "", "stderr": "build failed"},
                 {"command": ["lint"], "status_code": null, "success": false, "stdout": "lint failed", "stderr": ""},
-                {"command": ["pass"], "status_code": 0, "success": true, "stdout": "history only"}
+                {"command": ["pass"], "status_code": 0, "success": true, "stdout": "history only", "stderr": ""}
             ]
         });
         store

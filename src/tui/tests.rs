@@ -9152,7 +9152,7 @@ fn persisted_codex_user_question_uses_first_line_as_title() {
         UserQuestionPresentation::Question,
         OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
     );
-    let store = ArtifactStore::create(&root, &run.metadata).unwrap();
+    let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
     store
         .write_question(
             "plan",
@@ -9169,7 +9169,7 @@ fn persisted_codex_user_question_uses_first_line_as_title() {
             }),
         )
         .unwrap();
-    run.task_dir = store.root().to_path_buf();
+    run.metadata = store.read_metadata().unwrap();
     let mut app = test_app(root);
     app.recent_tasks = vec![run.clone()];
     app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
@@ -17860,6 +17860,7 @@ fn resumed_v2_step_hydrates_before_new_semantic_events_without_hex_or_duplicatio
     let (mut run, store) = active_transcript_recent_task(&root, &[("plan", StepStatus::Running)]);
     run.metadata.transcript_format = TaskTranscriptFormat::LegacyV2;
     write_json(store.metadata_path(), &run.metadata).unwrap();
+    let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
     let persisted = "persisted legacy answer\n";
     let transcript = encode_legacy_transcript_event(&TranscriptEvent::agent(persisted));
     write_test_execution_transcript(&store, "plan", &transcript);

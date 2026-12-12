@@ -112,3 +112,87 @@ impl_numbered_json_record!(CheckRework => "check-rework");
 impl_numbered_json_record!(FailureRetry => "retry");
 impl_numbered_json_record!(StepRetryFeedback => "retry-feedback");
 impl_numbered_json_record!(StepUserAnswer => "answer");
+
+pub(super) fn numbered_json_name(name: &str) -> Option<(&str, &str)> {
+    let (prefix, digits) = name.strip_suffix(".json")?.rsplit_once('-')?;
+    (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some((prefix, digits))
+}
+
+pub(super) fn write_numbered_json(
+    dir: &Utf8Path,
+    prefix: &str,
+    index: usize,
+    value: &impl Serialize,
+) -> Result<Utf8PathBuf> {
+    let path = dir.join(format!("{prefix}-{index:04}.json"));
+    if !write_json_noclobber(&path, value)? {
+        bail!("numbered history already exists at {path}");
+    }
+    Ok(path)
+}
+
+pub(super) fn next_index(highest: usize) -> Result<usize> {
+    highest
+        .checked_add(1)
+        .context("numbered history index exhausted")
+}
+
+// Only inspect quarantined names when allocating. Never parse their contents.
+pub(super) fn scan_numbered_files(
+    dir: &Utf8Path,
+    prefix: &str,
+    allocating: bool,
+    mut visit: impl FnMut(usize, &std::path::Path) -> Result<()>,
+) -> Result<usize> {
+    let mut highest = 0;
+    for quarantined in [false, true] {
+        if quarantined && !allocating {
+            break;
+        }
+        let directory = if quarantined {
+            dir.join(".corrupt")
+        } else {
+            dir.to_owned()
+        };
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading history {directory}"));
+            }
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let original = if quarantined && name.ends_with(".corrupt") {
+                name.split_once(".json.")
+                    .map_or(name, |(stem, _)| &name[..stem.len() + 5])
+            } else {
+                name
+            };
+            let Some((kind, digits)) = numbered_json_name(original) else {
+                continue;
+            };
+            if kind != prefix {
+                continue;
+            }
+            let index = digits
+                .parse()
+                .with_context(|| format!("history index out of range in {name}"))?;
+            highest = highest.max(index);
+            if !quarantined {
+                if !entry.file_type()?.is_file() {
+                    bail!("expected a history file at {}", entry.path().display());
+                }
+                visit(index, &entry.path())?;
+            }
+        }
+    }
+    Ok(highest)
+}
+
+pub(super) fn next_file_index(dir: &Utf8Path, prefix: &str) -> Result<usize> {
+    next_index(scan_numbered_files(dir, prefix, true, |_, _| Ok(()))?)
+}

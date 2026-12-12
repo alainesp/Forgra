@@ -715,6 +715,15 @@ pub struct StepExecutionRecord {
     pub completed_at: Option<OffsetDateTime>,
 }
 
+impl StepExecutionRecord {
+    pub(super) fn same_identity(&self, other: &Self) -> bool {
+        self.sequence == other.sequence
+            && self.step_id == other.step_id
+            && self.attempt == other.attempt
+            && self.execution_dir == other.execution_dir
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskDeliveryBranchMode {
@@ -1027,6 +1036,9 @@ impl TaskMetadata {
         attempt: u32,
         started_at: OffsetDateTime,
     ) -> u32 {
+        if let Some(record) = self.step_execution(step_id, attempt) {
+            return record.sequence;
+        }
         self.record_execution_start(step_id, attempt, None, None, Vec::new(), started_at)
     }
 
@@ -1058,13 +1070,16 @@ impl TaskMetadata {
         artifact_paths: Vec<String>,
         started_at: OffsetDateTime,
     ) -> u32 {
+        // The public staging API is infallible. An exhausted proposal must
+        // never resolve to the existing last execution, even before commit.
         let sequence = self
             .step_executions
             .iter()
             .map(|record| record.sequence)
             .max()
             .unwrap_or(0)
-            .saturating_add(1);
+            .checked_add(1)
+            .unwrap_or(0);
         let directory_label = display_label.as_deref().unwrap_or(step_id);
         let execution_dir = execution_directory_name(sequence, directory_label);
         self.step_executions.push(StepExecutionRecord {
@@ -1083,7 +1098,32 @@ impl TaskMetadata {
         sequence
     }
 
+    pub(super) fn validate_execution_identities(&self) -> Result<()> {
+        let mut sequences = std::collections::HashSet::new();
+        let mut directories = std::collections::HashSet::new();
+        for record in &self.step_executions {
+            if record.sequence == 0 {
+                bail!("execution sequence exhausted");
+            }
+            if !sequences.insert(record.sequence) {
+                bail!("conflicting execution sequence {}", record.sequence);
+            }
+            if !super::paths::is_execution_directory(&record.execution_dir)
+                || !directories.insert(record.execution_dir.to_ascii_lowercase())
+            {
+                bail!(
+                    "invalid or conflicting execution directory {:?}",
+                    record.execution_dir
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn execution(&self, sequence: u32) -> Option<&StepExecutionRecord> {
+        if sequence == 0 {
+            return None;
+        }
         self.step_executions
             .iter()
             .find(|record| record.sequence == sequence)
@@ -1092,8 +1132,8 @@ impl TaskMetadata {
     pub fn latest_step_execution(&self, step_id: &str) -> Option<&StepExecutionRecord> {
         self.step_executions
             .iter()
-            .rev()
-            .find(|record| record.step_id == step_id)
+            .filter(|record| record.step_id == step_id)
+            .max_by_key(|record| record.sequence)
     }
 
     pub fn step_execution(&self, step_id: &str, attempt: u32) -> Option<&StepExecutionRecord> {
@@ -1179,19 +1219,13 @@ where
     D: serde::Deserializer<'de>,
 {
     let execution_dir = String::deserialize(deserializer)?;
-    if is_safe_execution_directory(&execution_dir) {
+    if super::paths::is_execution_directory(&execution_dir) {
         Ok(execution_dir)
     } else {
         Err(serde::de::Error::custom(format!(
             "execution directory must be one safe relative path component: {execution_dir:?}"
         )))
     }
-}
-
-fn is_safe_execution_directory(execution_dir: &str) -> bool {
-    !execution_dir.is_empty()
-        && !execution_dir.contains(['/', '\\'])
-        && Utf8Path::new(execution_dir).file_name() == Some(execution_dir)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1502,6 +1536,12 @@ mod tests {
             r"nested\escape",
             "/absolute",
             r"C:\absolute",
+            "C:relative",
+            "bad\0name",
+            "history",
+            "attachments",
+            "NUL.log",
+            "trailing.",
         ] {
             let mut unsafe_value = value.clone();
             unsafe_value["step_executions"][0]["execution_dir"] = json!(execution_dir);

@@ -8,6 +8,18 @@ pub(super) const ATTACHMENTS_DIR: &str = "attachments";
 pub(super) const HISTORY_DIR: &str = "history";
 pub(super) const TASK_METADATA_FILE: &str = "task.json";
 pub(super) const FINAL_PATCH_FILE: &str = "final.patch";
+pub(super) const RETRY_PREFLIGHT_PATCH: &str = "retry-preflight.patch";
+pub(super) const IMPLEMENTATION_RETRY_INPUT: &str = "implementation-retry.json";
+
+pub(super) fn is_execution_retry_file(path: &std::path::Path) -> bool {
+    matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some(RETRY_PREFLIGHT_PATCH | IMPLEMENTATION_RETRY_INPUT)
+    ) && path
+        .ancestors()
+        .nth(3)
+        .is_some_and(|dir| dir.ends_with(".forgra/tasks"))
+}
 
 pub fn task_root(base: &Utf8Path, task_id: Uuid) -> Utf8PathBuf {
     tasks_root(base).join(task_id.to_string())
@@ -22,7 +34,7 @@ pub fn task_metadata_path(task_dir: &Utf8Path) -> Utf8PathBuf {
 }
 
 pub(crate) fn task_execution_path(task_dir: &Utf8Path, execution_dir: &str) -> Utf8PathBuf {
-    debug_assert_valid_execution_dir(execution_dir);
+    debug_assert!(is_execution_directory(execution_dir));
     task_dir.join(execution_dir)
 }
 
@@ -31,7 +43,7 @@ pub(crate) fn task_execution_file_path(
     execution_dir: &str,
     file_name: &str,
 ) -> Utf8PathBuf {
-    debug_assert!(!file_name.contains(['/', '\\']));
+    debug_assert!(is_safe_component(file_name));
     task_execution_path(task_dir, execution_dir).join(file_name)
 }
 
@@ -122,15 +134,85 @@ fn debug_assert_valid_step_path_component(step_id: &str) {
     );
 }
 
-fn debug_assert_valid_execution_dir(execution_dir: &str) {
-    debug_assert!(
-        !execution_dir.is_empty()
-            && !execution_dir.contains('/')
-            && !execution_dir.contains('\\')
-            && execution_dir != "."
-            && execution_dir != "..",
-        "invalid execution directory: {execution_dir:?}"
-    );
+fn is_safe_component(name: &str) -> bool {
+    if name.is_empty()
+        || name.trim() != name
+        || name.ends_with('.')
+        || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        || name.chars().any(char::is_control)
+    {
+        return false;
+    }
+    // Keep files portable to Windows, where device names also match with extensions.
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_lowercase();
+    !matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        && !matches!(
+            stem.as_bytes(),
+            [b'c', b'o', b'm', b'1'..=b'9'] | [b'l', b'p', b't', b'1'..=b'9']
+        )
+}
+
+pub(super) fn is_execution_directory(name: &str) -> bool {
+    is_safe_component(name)
+        && !matches!(
+            name.to_ascii_lowercase().as_str(),
+            HISTORY_DIR
+                | ATTACHMENTS_DIR
+                | TASK_METADATA_FILE
+                | FINAL_PATCH_FILE
+                | ".corrupt"
+                | "execution.lock"
+        )
+}
+
+pub(super) fn validate_auxiliary_name(name: &str) -> Result<()> {
+    if name.contains(['/', '\\']) {
+        bail!("artifact file name cannot contain path separators: {name}");
+    }
+    if !is_safe_component(name) {
+        bail!("invalid artifact file name: {name:?}");
+    }
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "prompt.md"
+            | "stdout.log"
+            | "stderr.log"
+            | "transcript.md"
+            | "harness-invocations.json"
+            | "output.json"
+            | "output.md"
+            | "plan.md"
+            | "patch.patch"
+            | "delivery-rework.patch"
+            | RETRY_PREFLIGHT_PATCH
+            | FINAL_PATCH_FILE
+            | "inherited.patch"
+            | "pending-conflict.json"
+            | IMPLEMENTATION_RETRY_INPUT
+            | ".corrupt"
+    ) || matches!(
+        super::records::numbered_json_name(&lower),
+        Some((
+            PlanRevision::PREFIX
+                | ReviewRework::PREFIX
+                | CheckRework::PREFIX
+                | FailureRetry::PREFIX
+                | StepRetryFeedback::PREFIX
+                | StepUserAnswer::PREFIX
+                | "question"
+                | "event",
+            _
+        ))
+    ) {
+        bail!("reserved artifact file name: {name}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

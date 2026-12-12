@@ -733,6 +733,220 @@ fn user_answers_preserve_kind_and_global_order_across_steps() {
 }
 
 #[test]
+fn patch_lookup_uses_execution_order_and_never_skips_a_broken_selection() {
+    let (_temp, target) = temp_utf8_dir();
+    let mut metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    for id in ["first", "second"] {
+        let step = Step::ask_user::<GateResult>(id, "question?", vec![]).unwrap();
+        metadata.steps.push(StepTaskMetadata::pending(&step));
+    }
+    let store = ArtifactStore::create(&target, &metadata).unwrap();
+    assert!(store.patch_path_for_step(&metadata, "first").is_err());
+    metadata.steps[0].patch = Some("01-first/patch.patch".into());
+    assert!(
+        store
+            .patch_path_for_step(&metadata, FINAL_PATCH_SELECTOR)
+            .is_err()
+    );
+    store.write_patch_artifacts("first", "v1").unwrap();
+    let snapshot = store.read_metadata().unwrap();
+    store.write_patch_artifacts("second", "v2").unwrap();
+    store.write_final_patch("").unwrap();
+    let second = store.patch_path("second");
+    assert_eq!(
+        store
+            .patch_path_for_step(&snapshot, FINAL_PATCH_SELECTOR)
+            .unwrap(),
+        second
+    );
+    fs::remove_file(&second).unwrap();
+    let error = store
+        .patch_path_for_step(&snapshot, FINAL_PATCH_SELECTOR)
+        .unwrap_err();
+    assert!(error.to_string().contains(second.as_str()), "{error}");
+    store.write_patch_artifacts("second", "v2").unwrap();
+    metadata = store.read_metadata().unwrap();
+    metadata.steps[0].attempts = 2;
+    store.replace_metadata(&metadata).unwrap();
+    store.write_patch_artifacts("first", "v3").unwrap();
+    metadata = store.read_metadata().unwrap();
+    metadata.step_executions.reverse();
+    store.replace_metadata(&metadata).unwrap();
+    let newest = store.root().join("03-first").join("patch.patch");
+    store.write_final_patch("").unwrap();
+    assert_eq!(
+        store
+            .patch_path_for_step(&snapshot, FINAL_PATCH_SELECTOR)
+            .unwrap(),
+        newest
+    );
+    assert_eq!(
+        store
+            .patch_path_for_step(&metadata, FINAL_PATCH_SELECTOR)
+            .unwrap(),
+        newest
+    );
+    assert_eq!(
+        store.patch_path_for_step(&metadata, "first").unwrap(),
+        newest
+    );
+    fs::remove_file(&newest).unwrap();
+    for selector in ["first", FINAL_PATCH_SELECTOR] {
+        let error = store.patch_path_for_step(&metadata, selector).unwrap_err();
+        assert!(error.to_string().contains(newest.as_str()), "{error}");
+    }
+    metadata.steps[0].patch = Some("01-first/patch.patch".into());
+    assert!(
+        store
+            .patch_path_for_step(&metadata, FINAL_PATCH_SELECTOR)
+            .is_err()
+    );
+    store.write_final_patch("final").unwrap();
+    assert_eq!(
+        store
+            .patch_path_for_step(&metadata, FINAL_PATCH_SELECTOR)
+            .unwrap(),
+        store.final_patch_path()
+    );
+    metadata.id = Uuid::new_v4();
+    assert!(
+        store
+            .patch_path_for_step(&metadata, FINAL_PATCH_SELECTOR)
+            .is_err()
+    );
+}
+
+#[test]
+fn auxiliary_names_are_validated_before_allocation_and_recovery_evidence_is_preserved() {
+    let (_temp, target) = temp_utf8_dir();
+    let metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    let store = ArtifactStore::create(&target, &metadata).unwrap();
+    for name in [
+        "",
+        " ",
+        ".",
+        "..",
+        "../outside",
+        "C:relative",
+        "bad\0name",
+        "aux.txt",
+        "name.",
+        "name ",
+        "output.json",
+        "OUTPUT.MD",
+        "plan.md",
+        "prompt.md",
+        "stdout.log",
+        "stderr.log",
+        "transcript.md",
+        "harness-invocations.json",
+        "patch.patch",
+        "delivery-rework.patch",
+        "final.patch",
+        "retry-preflight.patch",
+        ".corrupt",
+        "question-1.json",
+        "answer-0001.json",
+        "retry-0010.json",
+        "retry-feedback-0010.json",
+        "event-0001.json",
+        "revision-10000.json",
+        "rework-0001.json",
+        "check-rework-0001.json",
+    ] {
+        assert!(
+            store
+                .write_step_auxiliary_text_artifact("git", name, "test")
+                .is_err(),
+            "{name}"
+        );
+        assert!(
+            store
+                .write_attempt_auxiliary_json_artifact("git", 1, name, &json!({}))
+                .is_err(),
+            "{name}"
+        );
+        assert!(
+            store
+                .write_execution_patch_file("git", name, "patch")
+                .is_err(),
+            "{name}"
+        );
+    }
+    assert!(store.read_metadata().unwrap().step_executions.is_empty());
+    let path = store
+        .write_execution_patch_file("git", "original.patch", "original")
+        .unwrap()
+        .unwrap();
+    assert!(
+        store
+            .write_execution_patch_file("git", "original.patch", " \n")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .write_step_auxiliary_text_artifact("git", "original.patch", "bad")
+            .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(store.root().join(path)).unwrap(),
+        "original"
+    );
+    for name in [
+        "git_apply.log",
+        "conflict_resolution_prompt.md",
+        "readonly-worktree-warning-attempt-01.json",
+    ] {
+        store
+            .write_step_auxiliary_text_artifact("git", name, "diagnostic")
+            .unwrap();
+    }
+}
+
+#[test]
+fn invalid_saved_handoffs_report_the_step_and_path_and_remain_repairable() {
+    let (_temp, target) = temp_utf8_dir();
+    let mut metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    let step = Step::ask_user::<GateResult>("gate", "passed?", vec![]).unwrap();
+    metadata.graph = Some(WorkflowGraph::new(vec![step]).unwrap());
+    let store = ArtifactStore::create(&target, &metadata).unwrap();
+    store
+        .write_artifact("gate", &json!({"passed":true, "summary":"yes"}), &json!({}))
+        .unwrap();
+    assert_eq!(store.read_artifact("gate").unwrap()["passed"], true);
+    let path = store.artifact_path("gate");
+    for text in ["{", r#"{"summary":"missing passed"}"#] {
+        fs::write(&path, text).unwrap();
+        let error = store.read_artifact("gate").unwrap_err().to_string();
+        assert!(
+            error.contains("gate") && error.contains(path.as_str()),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+    metadata = store.read_metadata().unwrap();
+    metadata.graph = None;
+    store.replace_metadata(&metadata).unwrap();
+    assert_eq!(
+        store.read_artifact("gate").unwrap()["summary"],
+        "missing passed"
+    );
+    store.write_markdown_artifact("plan", "# Plan").unwrap();
+    let path = store.artifact_path_with_format("plan", StepArtifactFormat::Markdown);
+    fs::write(&path, "  \r\n").unwrap();
+    let error = store
+        .read_markdown_artifact("plan")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("plan") && error.contains(path.as_str()),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), "  \r\n");
+}
+
+#[test]
 fn artifact_store_covers_patch_lookup() {
     let (_temp, target) = temp_utf8_dir();
     let mut metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
@@ -762,7 +976,8 @@ fn artifact_store_covers_patch_lookup() {
         store.patch_path_for_step(&metadata, "plan").unwrap(),
         store.patch_path("plan")
     );
-    metadata.steps[0].patch = None;
+    store.write_patch_artifacts("plan", "").unwrap();
+    metadata = store.read_metadata().unwrap();
     assert!(
         store
             .patch_path_for_step(&metadata, FINAL_PATCH_SELECTOR)
@@ -807,6 +1022,213 @@ fn artifact_store_paths_cover_runtime_fallbacks() {
             .unwrap_err()
             .to_string()
             .contains("path separators")
+    );
+}
+
+#[test]
+fn concurrent_creation_and_first_writes_preserve_unique_execution_identities() {
+    let (_temp, target) = temp_utf8_dir();
+    let metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    let barrier = Barrier::new(2);
+    let results = thread::scope(|scope| {
+        let create = || {
+            barrier.wait();
+            ArtifactStore::create(&target, &metadata)
+        };
+        let other = scope.spawn(create);
+        [create(), other.join().unwrap()]
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    let store = ArtifactStore::open(&target, metadata.id).unwrap();
+    let barrier = Barrier::new(8);
+    thread::scope(|scope| {
+        for step in ["one", "two", "three", "four", "one", "two", "three", "four"] {
+            let barrier = &barrier;
+            let store = &store;
+            scope.spawn(move || {
+                barrier.wait();
+                store.acquire_execution_for_write(step, None).unwrap();
+            });
+        }
+    });
+    let current = store.read_metadata().unwrap();
+    assert_eq!(current.step_executions.len(), 4);
+    for step in ["one", "two", "three", "four"] {
+        assert!(current.step_execution(step, 1).is_some());
+    }
+    assert!(ArtifactStore::create(&target, &metadata).is_err());
+    assert_eq!(
+        store.read_metadata().unwrap().step_executions,
+        current.step_executions
+    );
+}
+
+#[test]
+fn allocation_rejects_unclaimed_directories_but_recovers_a_retained_step_pointer() {
+    let (_temp, target) = temp_utf8_dir();
+    let mut metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    let step = Step::ask_user::<GateResult>("git", "question?", vec![]).unwrap();
+    metadata.steps.push(StepTaskMetadata::pending(&step));
+    let store = ArtifactStore::create(&target, &metadata).unwrap();
+    let patch = store.write_patch_artifacts("git", "saved").unwrap();
+    store.replace_metadata(&metadata).unwrap();
+    assert!(store.write_patch_artifacts("git", "new").is_err());
+    assert!(store.read_metadata().unwrap().step_executions.is_empty());
+    metadata.steps[0].patch = patch;
+    store.replace_metadata(&metadata).unwrap();
+    store.write_artifact("git", &json!({}), &json!({})).unwrap();
+    assert_eq!(
+        fs::read_to_string(store.patch_path("git")).unwrap(),
+        "saved"
+    );
+    assert_eq!(store.read_metadata().unwrap().step_executions.len(), 1);
+}
+
+#[test]
+fn runtime_starts_check_directories_before_publishing_and_protect_retry_evidence() {
+    let (_temp, target) = temp_utf8_dir();
+    let mut metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    let step = Step::ask_user::<GateResult>("implement", "question?", vec![]).unwrap();
+    metadata.steps.push(StepTaskMetadata::pending(&step));
+    let store = ArtifactStore::create(&target, &metadata).unwrap();
+    let now = OffsetDateTime::now_utc();
+    let mut proposed = metadata.clone();
+    proposed.record_step_execution_start("implement", 1, now);
+    let dir = store.root().join("01-implement");
+    let prompt = dir.join("prompt.md");
+    write_atomic_text(&prompt, "saved").unwrap();
+    assert!(
+        store
+            .write_runtime_metadata_preserving_user_fields(&mut proposed)
+            .is_err()
+    );
+    assert!(store.write_prompt("implement", "replacement").is_err());
+    assert_eq!(fs::read_to_string(&prompt).unwrap(), "saved");
+    assert!(store.read_metadata().unwrap().step_executions.is_empty());
+
+    // The runner stages retry files before it commits metadata.
+    store.write_prompt("plan", "first").unwrap();
+    metadata = store.read_metadata().unwrap();
+    let sequence = metadata.record_step_execution_start("implement", 1, now);
+    let retry = store.root().join("02-implement/implementation-retry.json");
+    write_json(&retry, &1).unwrap();
+    metadata.steps[0].retry_state.implementation_retry_execution = Some(sequence);
+    store
+        .write_runtime_metadata_preserving_user_fields(&mut metadata)
+        .unwrap();
+    assert!(write_json(&retry, &2).is_err());
+    assert_eq!(read_json::<u32>(&retry).unwrap(), 1);
+    let original = store.root().join("02-implement/retry-preflight.patch");
+    write_atomic_text(&original, "original").unwrap();
+    let replay = store.root().join("03-implement/retry-preflight.patch");
+    metadata.record_step_execution_start("implement", 2, now);
+    write_atomic_text(&replay, "original").unwrap();
+    store
+        .write_runtime_metadata_preserving_user_fields(&mut metadata)
+        .unwrap();
+    assert!(write_atomic_text(&replay, "replacement").is_err());
+    assert_eq!(fs::read_to_string(&replay).unwrap(), "original");
+}
+
+#[test]
+fn conflicting_runtime_executions_and_sequence_exhaustion_do_not_overwrite_history() {
+    let (_temp, target) = temp_utf8_dir();
+    let mut stale = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    let store = ArtifactStore::create(&target, &stale).unwrap();
+    store.write_prompt("first", "saved").unwrap();
+    let saved = fs::read(store.metadata_path()).unwrap();
+    stale.record_step_execution_start("other", 1, OffsetDateTime::now_utc());
+    assert!(
+        store
+            .write_runtime_metadata_preserving_user_fields(&mut stale)
+            .is_err()
+    );
+    let mut collision = store.read_metadata().unwrap();
+    collision.record_step_execution_start("other", 1, OffsetDateTime::now_utc());
+    collision.step_executions[1].execution_dir = "01-FIRST".to_owned();
+    assert!(
+        store
+            .write_runtime_metadata_preserving_user_fields(&mut collision)
+            .is_err()
+    );
+    collision.step_executions[1].execution_dir = "02-other".to_owned();
+    collision.step_executions[1].sequence = 1;
+    assert!(
+        store
+            .write_runtime_metadata_preserving_user_fields(&mut collision)
+            .is_err()
+    );
+    assert_eq!(fs::read(store.metadata_path()).unwrap(), saved);
+    let mut full = store.read_metadata().unwrap();
+    full.step_executions[0].sequence = u32::MAX;
+    store.replace_metadata(&full).unwrap();
+    assert!(store.acquire_execution_for_write("first", None).is_ok());
+    assert!(store.write_prompt("second", "new").is_err());
+    assert_eq!(
+        fs::read_to_string(store.prompt_path("first")).unwrap(),
+        "saved"
+    );
+    assert_eq!(
+        store.read_metadata().unwrap().step_executions,
+        full.step_executions
+    );
+    // A proposal made before another writer reached the limit must not fill
+    // an apparent gap in the saved execution list.
+    let mut stale = full.clone();
+    stale.step_executions.clear();
+    stale.record_step_execution_start("other", 1, OffsetDateTime::now_utc());
+    assert!(
+        store
+            .write_runtime_metadata_preserving_user_fields(&mut stale)
+            .is_err()
+    );
+    let retry = store.root().join("01-first/implementation-retry.json");
+    write_json(&retry, &1).unwrap();
+    let proposed = full.record_step_execution_start("first", 2, OffsetDateTime::now_utc());
+    assert!(full.execution(proposed).is_none());
+    assert!(
+        store
+            .write_runtime_metadata_preserving_user_fields(&mut full)
+            .is_err()
+    );
+    assert_eq!(read_json::<i32>(&retry).unwrap(), 1);
+    assert_eq!(store.read_metadata().unwrap().step_executions.len(), 1);
+}
+
+#[test]
+fn concurrent_questions_retain_every_file_and_commit_the_latest_pointer() {
+    let (_temp, target) = temp_utf8_dir();
+    let mut metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    let step = Step::ask_user::<GateResult>("ask", "question?", vec![]).unwrap();
+    metadata.steps.push(StepTaskMetadata::pending(&step));
+    let store = ArtifactStore::create(&target, &metadata).unwrap();
+    let barrier = Barrier::new(8);
+    thread::scope(|scope| {
+        for value in 1..=8 {
+            let store = &store;
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                let path = store.write_question("ask", &value).unwrap();
+                assert_eq!(read_json::<i32>(store.root().join(path)).unwrap(), value);
+            });
+        }
+    });
+    let dir = store.latest_execution("ask").unwrap().root();
+    assert_eq!(store.question_path("ask"), dir.join("question-0008.json"));
+    let guard = set_before_persist_fault_hook(|path| {
+        if path.ends_with("task.json") {
+            bail!("pointer failure");
+        }
+        Ok(())
+    });
+    assert!(store.write_question("ask", &9).is_err());
+    drop(guard);
+    assert_eq!(store.question_path("ask"), dir.join("question-0008.json"));
+    assert_eq!(read_json::<i32>(dir.join("question-0009.json")).unwrap(), 9);
+    assert_eq!(
+        store.write_question("ask", &10).unwrap(),
+        "01-ask/question-0010.json"
     );
 }
 
@@ -924,6 +1346,173 @@ fn artifact_store_rejects_invalid_step_ids_at_result_boundaries() {
             .unwrap(),
         store.final_patch_path()
     );
+}
+
+#[test]
+fn retry_histories_only_consume_exact_names_and_reserve_both_indices() {
+    let (_temp, target) = temp_utf8_dir();
+    let metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    let store = ArtifactStore::create(&target, &metadata).unwrap();
+    store
+        .write_artifact("step", &json!({}), &json!({}))
+        .unwrap();
+    let feedback = store
+        .append_step_retry_feedback("step", "try again")
+        .unwrap();
+    let dir = store.latest_execution("step").unwrap().root();
+    for name in [
+        "retry-other.json",
+        "retry-+40.json",
+        "retry-100.json.bak",
+        "retry-100.json.old.json",
+    ] {
+        fs::write(dir.join(name), "{").unwrap();
+    }
+    let mut retry = store
+        .append_failure_retry("step", "first", "error", false)
+        .unwrap();
+    assert_eq!((feedback.index, retry.index), (1, 1));
+    assert_eq!(
+        store
+            .latest_step_retry_feedback("step")
+            .unwrap()
+            .unwrap()
+            .feedback,
+        "try again"
+    );
+    assert!(!dir.join(".corrupt").exists());
+    retry.index = 7;
+    write_json(dir.join("retry-0001.json"), &retry).unwrap();
+    retry.index = 2;
+    write_json(dir.join("retry-0005.json"), &retry).unwrap();
+    assert_eq!(
+        store
+            .failure_retries_for_step("step")
+            .unwrap()
+            .iter()
+            .map(|r| r.index)
+            .collect::<Vec<_>>(),
+        [2, 7]
+    );
+    assert_eq!(
+        store
+            .append_failure_retry("step", "", "", false)
+            .unwrap()
+            .index,
+        8
+    );
+    retry.index = 3;
+    write_json(dir.join("retry-0011.json"), &retry).unwrap();
+    assert_eq!(
+        store
+            .append_failure_retry("step", "", "", false)
+            .unwrap()
+            .index,
+        12
+    );
+    fs::write(dir.join("retry-0015.json"), [0xff]).unwrap();
+    assert_eq!(
+        store
+            .append_failure_retry("step", "", "", false)
+            .unwrap()
+            .index,
+        16
+    );
+    let misplaced = dir.join(".corrupt/retry-feedback-0020.json.old.corrupt");
+    write_json(&misplaced, &feedback).unwrap();
+    assert_eq!(
+        store
+            .append_failure_retry("step", "", "", false)
+            .unwrap()
+            .index,
+        17
+    );
+    assert_eq!(
+        store.append_step_retry_feedback("step", "").unwrap().index,
+        21
+    );
+    assert_eq!(
+        read_json::<StepRetryFeedback>(misplaced).unwrap().feedback,
+        "try again"
+    );
+}
+
+#[test]
+fn history_read_failure_is_reported_without_quarantine() {
+    let (_temp, target) = temp_utf8_dir();
+    let metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    let store = ArtifactStore::create(&target, &metadata).unwrap();
+    let dir = store
+        .acquire_execution_for_write("step", None)
+        .unwrap()
+        .root();
+    let path = dir.join("retry-0001.json");
+    fs::create_dir_all(&path).unwrap();
+    assert!(store.failure_retries_for_step("step").is_err());
+    assert!(store.append_failure_retry("step", "", "", false).is_err());
+    assert!(path.is_dir());
+    assert!(!dir.join(".corrupt").exists());
+}
+
+#[test]
+#[cfg(windows)]
+fn locked_history_file_stops_reads_and_appends_without_moving_the_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (_temp, target) = temp_utf8_dir();
+    let metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    let store = ArtifactStore::create(&target, &metadata).unwrap();
+    store
+        .append_failure_retry("step", "saved", "", false)
+        .unwrap();
+    let path = store.failure_retry_path(1);
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    let err = store.failure_retries_for_step("step").unwrap_err();
+    assert!(err.is::<std::io::Error>());
+    assert!(store.append_failure_retry("step", "", "", false).is_err());
+    drop(held);
+    assert_eq!(read_json::<FailureRetry>(&path).unwrap().feedback, "saved");
+    assert!(!path.parent().unwrap().join(".corrupt").exists());
+}
+
+#[test]
+fn all_numbered_writes_reject_collisions_and_exhaustion() {
+    let (_temp, target) = temp_utf8_dir();
+    let metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    let store = ArtifactStore::create(&target, &metadata).unwrap();
+    let dir = store
+        .acquire_execution_for_write("step", None)
+        .unwrap()
+        .root();
+    let history = task_history_dir(store.root());
+    let append = |prefix| match prefix {
+        "event" => store.append_history_event("test", "message", None),
+        "question" => store.write_question("step", &json!({})).map(drop),
+        _ => store.append_failure_retry("step", "", "", false).map(drop),
+    };
+    for (prefix, root) in [("event", &history), ("question", &dir), ("retry", &dir)] {
+        let file = root.join(format!("{prefix}-0001.json"));
+        let guard = set_before_persist_fault_hook({
+            let file = file.clone();
+            move |path| {
+                if file.as_std_path() == path {
+                    fs::write(path, "concurrent")?;
+                }
+                Ok(())
+            }
+        });
+        assert!(append(prefix).is_err());
+        drop(guard);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "concurrent");
+        fs::create_dir_all(root.join(".corrupt")).unwrap();
+        let reserved = root.join(format!(".corrupt/{prefix}-{}.json.old.corrupt", usize::MAX));
+        fs::write(&reserved, "saved").unwrap();
+        assert!(format!("{:#}", append(prefix).unwrap_err()).contains("exhausted"));
+        assert_eq!(fs::read_to_string(reserved).unwrap(), "saved");
+    }
 }
 
 #[test]
@@ -1269,10 +1858,15 @@ fn parent_subtask_patch_copy_fault_preserves_parent_patch_and_propagates() {
         .unwrap();
 
     let parent_final_path = parent_store.final_patch_path();
+    let lock_path = forgra_root(&target)
+        .join(METADATA_LOCKS_DIR)
+        .join(format!("{}.lock", parent.id));
     let _fault = set_before_persist_fault_hook({
         let parent_final_path = parent_final_path.clone();
         move |path| {
             if path == parent_final_path.as_std_path() {
+                let lock = OpenOptions::new().read(true).write(true).open(&lock_path)?;
+                assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
                 bail!("injected parent patch copy failure");
             }
             Ok(())
@@ -1354,6 +1948,26 @@ fn completed_subtask_without_patch_clears_parent_aggregate_patch() {
     );
 
     assert!(!second_store.final_patch_path().exists());
+    let start = Barrier::new(3);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            first_store.sync_parent_subtask(&first).unwrap();
+        });
+        scope.spawn(|| {
+            start.wait();
+            second_store
+                .set_task_status(&mut second, TaskStatus::Completed)
+                .unwrap();
+        });
+        start.wait();
+        parent_store.set_favorite(true).unwrap();
+    });
+    let synced = parent_store.read_metadata().unwrap();
+    assert!(synced.favorite);
+    assert_eq!(synced.status, TaskStatus::Completed);
+    assert!(!parent_store.final_patch_path().exists());
+
     for removed in ["opencode", "claude"] {
         let mut saved = serde_json::to_value(&first).unwrap();
         saved["runtime_options"] = serde_json::to_value(TaskOptions::default()).unwrap();

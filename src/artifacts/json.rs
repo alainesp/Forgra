@@ -14,8 +14,8 @@ use super::{TaskDependencyMetadata, TaskMetadata};
 
 pub fn read_json<T: DeserializeOwned>(path: impl AsRef<Path>) -> Result<T> {
     let path = path.as_ref();
-    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
 }
 
 pub fn write_json<T: Serialize>(path: impl AsRef<Path>, value: &T) -> Result<()> {
@@ -39,12 +39,24 @@ pub(crate) fn read_json_or_quarantine<T: DeserializeOwned>(
     label: &str,
 ) -> Option<T> {
     let path = path.as_ref();
+    try_read_json_or_quarantine(path, label).unwrap_or_else(|error| {
+        tracing::warn!("skipping unreadable {label} {}: {error:#}", path.display());
+        None
+    })
+}
+
+pub(super) fn try_read_json_or_quarantine<T: DeserializeOwned>(
+    path: &Path,
+    label: &str,
+) -> Result<Option<T>> {
     match read_json(path) {
-        Ok(value) => Some(value),
-        Err(error) => {
-            quarantine_corrupt_json(path, label, &error);
-            None
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.is::<serde_json::Error>() => {
+            quarantine_corrupt_json(path, label, &error)
+                .with_context(|| format!("quarantining malformed {label} {}", path.display()))?;
+            Ok(None)
         }
+        Err(error) => Err(error),
     }
 }
 
@@ -138,6 +150,7 @@ pub(crate) fn read_task_dependency_metadata(
     if metadata.id != id {
         bail!("dependency task id does not match '{id}'");
     }
+    metadata.validate_execution_identities()?;
     Ok(TaskDependencyMetadata {
         unsupported_harness: harnesses
             .0
@@ -155,12 +168,27 @@ pub(crate) fn read_execution_task_metadata_or_quarantine(
     path: &camino::Utf8Path,
     label: &str,
 ) -> Option<TaskMetadata> {
-    let value = read_json_or_quarantine::<Value>(path, label)?;
+    let value = super::read_json_or_quarantine::<Value>(path, label)?;
     if value.get("storage_layout").and_then(Value::as_str) != Some("execution_v1") {
         return None;
     }
     match parse_task_metadata(path, value) {
-        Ok(metadata) => Some(metadata),
+        Ok(metadata) => {
+            // Callers reopen by id. Only return the exact directory task_root would use.
+            let directory = path.parent().and_then(|dir| dir.file_name());
+            if directory != Some(metadata.id.to_string().as_str()) {
+                tracing::warn!(
+                    "skipping {label} {path}: directory does not match task id {}",
+                    metadata.id
+                );
+                return None;
+            }
+            if let Err(error) = metadata.validate_execution_identities() {
+                tracing::warn!("skipping {label} {path}: {error:#}");
+                return None;
+            }
+            Some(metadata)
+        }
         Err(error) if error.is::<UnsupportedHarness>() => None,
         Err(error) => {
             quarantine_corrupt_json(path, label, &error);

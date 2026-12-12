@@ -9,6 +9,23 @@ use crate::test_support::temp_utf8_dir;
 use super::*;
 
 #[cfg(windows)]
+#[test]
+fn long_artifact_paths_support_atomic_creation_replacement_and_copy() {
+    let (_temp, mut dir) = temp_utf8_dir();
+    for _ in 0..8 {
+        dir.push("isolated-worktree-execution-directory");
+    }
+    let path = dir.join("session.json");
+    assert!(write_atomic_text_noclobber(&path, "first").unwrap());
+    assert!(!write_atomic_text_noclobber(&path, "second").unwrap());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "first");
+    write_atomic_text(&path, "third").unwrap();
+    let copy = dir.join("copy.json");
+    copy_file_atomic(&path, &copy).unwrap();
+    assert_eq!(fs::read_to_string(copy).unwrap(), "third");
+}
+
+#[cfg(windows)]
 fn lock_against_replace(path: &Path) -> fs::File {
     use std::os::windows::fs::OpenOptionsExt as _;
 

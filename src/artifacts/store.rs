@@ -1,10 +1,13 @@
 use super::*;
 use std::{
+    collections::HashMap,
     fs::{File, OpenOptions, TryLockError},
     thread,
     time::{Duration, Instant},
 };
 
+use super::paths::{IMPLEMENTATION_RETRY_INPUT, RETRY_PREFLIGHT_PATCH};
+use super::records::{next_file_index, next_index, scan_numbered_files, write_numbered_json};
 use crate::id_validation::validate_step_id;
 
 const METADATA_LOCKS_DIR: &str = "task-locks";
@@ -44,6 +47,10 @@ pub struct ExecutionArtifactStore {
     task_root: Utf8PathBuf,
     record: StepExecutionRecord,
     transcript_format: TaskTranscriptFormat,
+}
+
+fn execution_patch_path(root: &Utf8Path, record: &StepExecutionRecord) -> Utf8PathBuf {
+    task_execution_file_path(root, &record.execution_dir, "patch.patch")
 }
 
 impl ExecutionArtifactStore {
@@ -95,7 +102,7 @@ impl ExecutionArtifactStore {
     }
 
     pub fn patch_path(&self) -> Utf8PathBuf {
-        self.file_path("patch.patch")
+        execution_patch_path(&self.task_root, &self.record)
     }
 
     pub(crate) fn delivery_rework_patch_path(&self) -> Utf8PathBuf {
@@ -103,9 +110,7 @@ impl ExecutionArtifactStore {
     }
 
     pub fn auxiliary_path(&self, file_name: &str) -> Result<Utf8PathBuf> {
-        if file_name.contains('/') || file_name.contains('\\') {
-            bail!("artifact file name cannot contain path separators: {file_name}");
-        }
+        super::paths::validate_auxiliary_name(file_name)?;
         Ok(self.file_path(file_name))
     }
 }
@@ -131,26 +136,22 @@ impl ArtifactStore {
 
     pub fn create(target: &Utf8Path, metadata: &TaskMetadata) -> Result<Self> {
         let root = task_root(target, metadata.id);
-        fs::create_dir_all(&root)?;
-        let existing_metadata_path = task_metadata_path(&root);
-        if existing_metadata_path.is_file()
-            && let Ok(existing) = read_json::<TaskMetadata>(&existing_metadata_path)
-            && existing.transcript_format != metadata.transcript_format
-        {
-            bail!(
-                "cannot change task '{}' transcript format from {:?} to {:?}",
-                metadata.id,
-                existing.transcript_format,
-                metadata.transcript_format
-            );
-        }
-
         let store = Self {
             root,
             task_id: metadata.id,
             transcript_format: metadata.transcript_format,
         };
-        store.replace_metadata(metadata)?;
+        let _lock = store.acquire_metadata_write_lock()?;
+        store.ensure_metadata_matches_store(metadata)?;
+        if !write_json_noclobber(store.metadata_path(), metadata)? {
+            // Preserve identity and transcript-format diagnostics on a collision.
+            store.read_metadata()?;
+            bail!(
+                "task '{}' already exists at {}",
+                metadata.id,
+                store.metadata_path()
+            );
+        }
         Ok(store)
     }
 
@@ -210,6 +211,14 @@ impl ArtifactStore {
     pub fn latest_execution(&self, step_id: &str) -> Result<ExecutionArtifactStore> {
         validate_step_id(step_id)?;
         let metadata = self.read_metadata()?;
+        self.latest_execution_from(&metadata, step_id)
+    }
+
+    fn latest_execution_from(
+        &self,
+        metadata: &TaskMetadata,
+        step_id: &str,
+    ) -> Result<ExecutionArtifactStore> {
         let record = metadata
             .latest_step_execution(step_id)
             .cloned()
@@ -238,30 +247,89 @@ impl ArtifactStore {
         attempt: Option<u32>,
     ) -> Result<ExecutionArtifactStore> {
         validate_step_id(step_id)?;
-        let mut metadata = self.read_metadata()?;
+        self.with_locked_metadata(|mut metadata| {
+            self.ensure_execution_locked(&mut metadata, step_id, attempt)
+        })
+    }
+
+    // Publish a new execution before writing any of its files, so even a
+    // failed pointer update leaves numbered history reachable on retry.
+    fn ensure_execution_locked(
+        &self,
+        metadata: &mut TaskMetadata,
+        step_id: &str,
+        attempt: Option<u32>,
+    ) -> Result<ExecutionArtifactStore> {
         let attempt = attempt.unwrap_or_else(|| {
             metadata
                 .step(step_id)
-                .map(|step| step.attempts.max(1))
-                .unwrap_or(1)
+                .map_or(1, |step| step.attempts.max(1))
         });
-        if let Some(record) = metadata.step_execution(step_id, attempt).cloned() {
-            return Ok(self.execution_store(record));
+        if let Some(record) = metadata.step_execution(step_id, attempt) {
+            return Ok(self.execution_store(record.clone()));
         }
-        metadata.record_artifact_execution_start(
-            step_id,
-            attempt,
-            None,
-            None,
-            Vec::new(),
-            OffsetDateTime::now_utc(),
-        );
+        let sequence =
+            metadata.record_step_execution_start(step_id, attempt, OffsetDateTime::now_utc());
         let record = metadata
-            .step_execution(step_id, attempt)
-            .cloned()
-            .expect("newly recorded execution must be present");
-        self.write_runtime_metadata_preserving_user_fields(&mut metadata)?;
-        Ok(self.execution_store(record))
+            .execution(sequence)
+            .context("execution sequence exhausted")?;
+        self.validate_new_execution(metadata, record, None)?;
+        self.persist_metadata(metadata)?;
+        Ok(self.execution_store(record.clone()))
+    }
+
+    fn validate_new_execution(
+        &self,
+        current: &TaskMetadata,
+        record: &StepExecutionRecord,
+        proposed_step: Option<&StepTaskMetadata>,
+    ) -> Result<()> {
+        let dir = task_execution_path(&self.root, &record.execution_dir);
+        match fs::symlink_metadata(&dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).with_context(|| format!("checking {dir}")),
+            Ok(info) if !info.is_dir() => bail!("invalid execution directory {dir}"),
+            Ok(_) => {}
+        }
+        // An explicit metadata replacement can retain a step's file pointers
+        // without its execution list. Only reclaim a directory owned by this step.
+        if let Some(step) = current.step(&record.step_id) {
+            for pointer in [&step.artifact, &step.patch, &step.pending_question]
+                .into_iter()
+                .flatten()
+            {
+                let path = self.root.join(pointer);
+                if path.parent() == Some(&dir) && path.is_file() {
+                    return Ok(());
+                }
+            }
+        }
+        // The runner can stage one recovery file before publishing a start.
+        // A staged file never authorizes adopting other files alongside it.
+        if let Some(step) = proposed_step {
+            let mut entries = fs::read_dir(&dir)?;
+            if let Some(entry) = entries.next().transpose()?
+                && entries.next().transpose()?.is_none()
+                && entry.file_type()?.is_file()
+            {
+                if entry.file_name() == IMPLEMENTATION_RETRY_INPUT
+                    && step.retry_state.implementation_retry_execution == Some(record.sequence)
+                {
+                    return Ok(());
+                }
+                if entry.file_name() == RETRY_PREFLIGHT_PATCH
+                    && let Some(previous) = current.latest_step_execution(&step.id)
+                {
+                    let prior = task_execution_path(&self.root, &previous.execution_dir);
+                    if prior.join(RETRY_PREFLIGHT_PATCH).try_exists()?
+                        || prior.join("pending-conflict.json").try_exists()?
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        bail!("execution directory {dir} already exists")
     }
 
     pub fn prompt_path(&self, step_id: &str) -> Utf8PathBuf {
@@ -324,9 +392,7 @@ impl ArtifactStore {
     }
 
     pub fn transcript_artifact_path(&self, step_id: &str) -> Utf8PathBuf {
-        self.latest_execution(step_id)
-            .expect("transcript path requires a recorded execution")
-            .transcript_path()
+        self.step_transcript_path(step_id)
     }
 
     pub fn attempt_transcript_artifact_path(&self, step_id: &str, attempt: u32) -> Utf8PathBuf {
@@ -360,33 +426,27 @@ impl ArtifactStore {
     }
 
     pub fn plan_revision_path(&self, index: usize) -> Utf8PathBuf {
-        let existing = self.numbered_record_path::<PlanRevision>(index);
-        if existing.exists() {
-            return existing;
-        }
-        self.latest_execution("plan")
-            .map(|execution| execution.root().join(format!("revision-{index:04}.json")))
-            .unwrap_or(existing)
+        self.numbered_record_path::<PlanRevision>(index, Some("plan"))
     }
 
     pub fn review_rework_path(&self, index: usize) -> Utf8PathBuf {
-        self.numbered_record_path::<ReviewRework>(index)
+        self.numbered_record_path::<ReviewRework>(index, None)
     }
 
     pub fn check_rework_path(&self, index: usize) -> Utf8PathBuf {
-        self.numbered_record_path::<CheckRework>(index)
+        self.numbered_record_path::<CheckRework>(index, None)
     }
 
     pub fn failure_retry_path(&self, index: usize) -> Utf8PathBuf {
-        self.numbered_record_path::<FailureRetry>(index)
+        self.numbered_record_path::<FailureRetry>(index, None)
     }
 
     pub fn step_retry_feedback_path(&self, index: usize) -> Utf8PathBuf {
-        self.numbered_record_path::<StepRetryFeedback>(index)
+        self.numbered_record_path::<StepRetryFeedback>(index, None)
     }
 
     pub fn step_user_answer_path(&self, index: usize) -> Utf8PathBuf {
-        self.numbered_record_path::<StepUserAnswer>(index)
+        self.numbered_record_path::<StepUserAnswer>(index, None)
     }
 
     pub fn patch_path(&self, step_id: &str) -> Utf8PathBuf {
@@ -408,25 +468,42 @@ impl ArtifactStore {
         metadata: &TaskMetadata,
         step_id: &str,
     ) -> Result<Utf8PathBuf> {
-        if step_id == FINAL_PATCH_SELECTOR {
-            let path = self.final_patch_path();
-            if path.exists() {
-                return Ok(path);
+        self.ensure_metadata_matches_store(metadata)?;
+        let saved = self.read_metadata()?;
+        let path = if step_id == FINAL_PATCH_SELECTOR {
+            let final_patch = self.final_patch_path();
+            if final_patch.try_exists()? {
+                final_patch
+            } else {
+                self.latest_step_patch_path(metadata, &saved)?
             }
-            return self.latest_step_patch_path(metadata);
+        } else {
+            validate_step_id(step_id)?;
+            self.patch_execution(metadata, &saved, step_id)?
+                .patch_path()
+        };
+        if !path.is_file() {
+            bail!(
+                "task '{}' missing selected patch for '{step_id}' at {path}",
+                self.task_id
+            );
         }
-        validate_step_id(step_id)?;
-        Ok(self.patch_path(step_id))
+        Ok(path)
     }
 
     pub fn read_metadata(&self) -> Result<TaskMetadata> {
-        super::json::read_task_metadata(&self.metadata_path())
+        let metadata = super::json::read_task_metadata(&self.metadata_path())?;
+        self.ensure_metadata_matches_store(&metadata)?;
+        Ok(metadata)
+    }
+
+    fn persist_metadata(&self, metadata: &TaskMetadata) -> Result<()> {
+        self.ensure_metadata_matches_store(metadata)?;
+        write_json(self.metadata_path(), metadata)
     }
 
     pub fn replace_metadata(&self, metadata: &TaskMetadata) -> Result<()> {
-        let _lock = self.acquire_metadata_write_lock()?;
-        self.ensure_metadata_matches_store(metadata)?;
-        write_json(self.metadata_path(), metadata)
+        self.with_locked_metadata(|_| self.persist_metadata(metadata))
     }
 
     pub(crate) fn replace_metadata_and_sync_parent_subtask(
@@ -468,46 +545,56 @@ impl ArtifactStore {
         &self,
         metadata: &mut TaskMetadata,
     ) -> Result<()> {
-        let _lock = self.acquire_metadata_write_lock()?;
-        self.ensure_metadata_matches_store(metadata)?;
-        let path = self.metadata_path();
-        let current = read_json::<TaskMetadata>(&path)
-            .with_context(|| format!("reading existing task metadata {}", path.as_str()))?;
-        if current.id != metadata.id {
-            bail!(
-                "existing metadata for task '{}' cannot be overwritten by task '{}'",
-                current.id,
-                metadata.id
-            );
-        }
-        for execution in current.step_executions.iter().cloned() {
-            if !metadata
+        self.with_locked_metadata(|current| {
+            self.ensure_metadata_matches_store(metadata)?;
+            let mut saved: HashMap<_, _> = current
                 .step_executions
                 .iter()
-                .any(|candidate| candidate.sequence == execution.sequence)
-            {
-                metadata.step_executions.push(execution);
+                .map(|record| (record.sequence, record))
+                .collect();
+            let highest = saved.keys().copied().max().unwrap_or_default();
+            for candidate in &metadata.step_executions {
+                if let Some(execution) = saved.remove(&candidate.sequence) {
+                    if !candidate.same_identity(execution) {
+                        bail!("conflicting identity for execution {}", execution.sequence);
+                    }
+                    continue;
+                }
+                if candidate.sequence <= highest {
+                    bail!(
+                        "cannot insert execution {} into saved history",
+                        candidate.sequence
+                    );
+                }
+                self.validate_new_execution(
+                    &current,
+                    candidate,
+                    metadata.step(&candidate.step_id),
+                )?;
             }
-        }
-        metadata
-            .step_executions
-            .sort_by_key(|execution| execution.sequence);
-        for execution in &mut metadata.step_executions {
-            if execution.completed_at.is_none()
-                && let Some(step) = metadata.steps.iter().find(|step| {
-                    step.id == execution.step_id && step.attempts.max(1) == execution.attempt
-                })
-            {
-                execution.completed_at = step.completed_at;
+            metadata
+                .step_executions
+                .extend(saved.into_values().cloned());
+            metadata
+                .step_executions
+                .sort_by_key(|execution| execution.sequence);
+            for execution in &mut metadata.step_executions {
+                if execution.completed_at.is_none()
+                    && let Some(step) = metadata.steps.iter().find(|step| {
+                        step.id == execution.step_id && step.attempts.max(1) == execution.attempt
+                    })
+                {
+                    execution.completed_at = step.completed_at;
+                }
             }
-        }
-        for step in &mut metadata.steps {
-            if let Some(current_step) = current.step(&step.id) {
-                step.pending_question = current_step.pending_question.clone();
+            for step in &mut metadata.steps {
+                if let Some(current_step) = current.step(&step.id) {
+                    step.pending_question = current_step.pending_question.clone();
+                }
             }
-        }
-        preserve_user_owned_metadata_fields(metadata, current);
-        write_json(path, metadata)
+            preserve_user_owned_metadata_fields(metadata, current);
+            self.persist_metadata(metadata)
+        })
     }
 
     pub fn write_runtime_metadata_preserving_user_fields_and_sync_parent_subtask(
@@ -543,19 +630,21 @@ impl ArtifactStore {
         })
     }
 
-    fn mutate_current_metadata(
+    fn with_locked_metadata<T>(&self, update: impl FnOnce(TaskMetadata) -> Result<T>) -> Result<T> {
+        let _lock = self.acquire_metadata_write_lock()?;
+        update(self.read_metadata()?)
+    }
+
+    pub(super) fn mutate_current_metadata(
         &self,
         update: impl FnOnce(&mut TaskMetadata) -> Result<bool>,
     ) -> Result<TaskMetadata> {
-        let _lock = self.acquire_metadata_write_lock()?;
-        let path = self.metadata_path();
-        let mut metadata = read_json::<TaskMetadata>(&path)
-            .with_context(|| format!("reading existing task metadata {}", path.as_str()))?;
-        self.ensure_metadata_matches_store(&metadata)?;
-        if update(&mut metadata)? {
-            write_json(path, &metadata)?;
-        }
-        Ok(metadata)
+        self.with_locked_metadata(|mut metadata| {
+            if update(&mut metadata)? {
+                self.persist_metadata(&metadata)?;
+            }
+            Ok(metadata)
+        })
     }
 
     /// Check the current status and perform the edit under the same lock as task startup.
@@ -627,7 +716,6 @@ impl ArtifactStore {
     }
 
     pub fn write_prompt(&self, step_id: &str, prompt: &str) -> Result<()> {
-        validate_step_id(step_id)?;
         let execution = self.acquire_execution_for_write(step_id, None)?;
         write_atomic_text(execution.prompt_path(), prompt)?;
         Ok(())
@@ -663,7 +751,6 @@ impl ArtifactStore {
     }
 
     pub fn read_logs(&self, step_id: &str) -> Result<(String, String)> {
-        validate_step_id(step_id)?;
         let execution = self.latest_execution(step_id)?;
         Ok((
             read_text_or_empty(&execution.stdout_path(), "stdout log")?,
@@ -672,7 +759,6 @@ impl ArtifactStore {
     }
 
     pub fn read_log_tails(&self, step_id: &str) -> Result<(String, String)> {
-        validate_step_id(step_id)?;
         let execution = self.latest_execution(step_id)?;
         Ok((
             crate::harness_output::read_utf8_lossy_tail(
@@ -693,7 +779,6 @@ impl ArtifactStore {
         stdout: &str,
         stderr: &str,
     ) -> Result<String> {
-        validate_step_id(step_id)?;
         let path = self
             .acquire_execution_for_write(step_id, Some(attempt))?
             .transcript_path();
@@ -719,7 +804,6 @@ impl ArtifactStore {
         step_id: &str,
         attempt: u32,
     ) -> Result<String> {
-        validate_step_id(step_id)?;
         let path = self
             .acquire_execution_for_write(step_id, Some(attempt))?
             .transcript_path();
@@ -752,7 +836,6 @@ impl ArtifactStore {
         attempt: u32,
         event: &TranscriptEvent,
     ) -> Result<()> {
-        validate_step_id(step_id)?;
         let path = self
             .acquire_execution_for_write(step_id, Some(attempt))?
             .transcript_path();
@@ -816,9 +899,12 @@ impl ArtifactStore {
         file_name: &str,
         write: impl FnOnce(&Utf8Path) -> Result<()>,
     ) -> Result<String> {
-        validate_step_id(step_id)?;
+        super::paths::validate_auxiliary_name(file_name)?;
+        if file_name.eq_ignore_ascii_case("original.patch") {
+            bail!("reserved artifact file name: {file_name}");
+        }
         let execution = self.acquire_execution_for_write(step_id, attempt)?;
-        let path = execution.auxiliary_path(file_name)?;
+        let path = execution.file_path(file_name);
         write(&path)?;
         Ok(relative_to_task(&self.root, &path))
     }
@@ -831,16 +917,30 @@ impl ArtifactStore {
         let path = execution.output_path(StepArtifactFormat::Json);
         write_json(&path, value)?;
         let relative = relative_to_task(&self.root, &path);
-        self.persist_step_artifact_pointer(step_id, Some(relative.clone()))?;
+        self.persist_step_pointer(step_id, |step| step.artifact = Some(relative.clone()))?;
         Ok(relative)
     }
 
     pub fn read_artifact(&self, step_id: &str) -> Result<Value> {
         validate_step_id(step_id)?;
-        read_json(
-            self.latest_execution(step_id)?
-                .output_path(StepArtifactFormat::Json),
-        )
+        let metadata = self.read_metadata()?;
+        let path = self
+            .latest_execution_from(&metadata, step_id)?
+            .output_path(StepArtifactFormat::Json);
+        let value = read_json(&path)
+            .with_context(|| format!("reading JSON artifact for step '{step_id}' at {path}"))?;
+        if let Some(step) = metadata
+            .graph
+            .as_ref()
+            .and_then(|graph| graph.step(step_id))
+            && step.artifact_format == StepArtifactFormat::Json
+            && !step.output_schema.is_null()
+        {
+            validate_json(&value, &step.output_schema).with_context(|| {
+                format!("artifact for step '{step_id}' at {path} does not match its saved schema")
+            })?;
+        }
+        Ok(value)
     }
 
     pub fn read_harness_invocations(&self, step_id: &str) -> Result<Vec<HarnessInvocationAudit>> {
@@ -876,7 +976,6 @@ impl ArtifactStore {
         step_id: &str,
         invocations: &[HarnessInvocationAudit],
     ) -> Result<String> {
-        validate_step_id(step_id)?;
         let execution = self.acquire_execution_for_write(step_id, None)?;
         let path = execution.harness_invocations_path();
         let execution_invocations = invocations
@@ -898,48 +997,43 @@ impl ArtifactStore {
         let path = execution.output_path(StepArtifactFormat::Markdown);
         write_atomic_text(&path, markdown)?;
         let relative = relative_to_task(&self.root, &path);
-        self.persist_step_artifact_pointer(step_id, Some(relative.clone()))?;
+        self.persist_step_pointer(step_id, |step| step.artifact = Some(relative.clone()))?;
         Ok(relative)
     }
 
     pub fn read_markdown_artifact(&self, step_id: &str) -> Result<String> {
-        validate_step_id(step_id)?;
         let path = self
             .latest_execution(step_id)?
             .output_path(StepArtifactFormat::Markdown);
-        Ok(fs::read_to_string(path)?)
+        let markdown = fs::read_to_string(&path)
+            .with_context(|| format!("reading Markdown artifact for step '{step_id}' at {path}"))?;
+        if markdown.trim().is_empty() {
+            bail!("empty Markdown artifact for step '{step_id}' at {path}");
+        }
+        Ok(markdown)
     }
 
     pub fn write_question<T: Serialize>(&self, step_id: &str, value: &T) -> Result<String> {
         validate_step_id(step_id)?;
-        let execution = self.acquire_execution_for_write(step_id, None)?;
-        let dir = execution.root();
-        let index = next_prefixed_file_index(&dir, "question")?;
-        let path = dir.join(format!("question-{index:04}.json"));
-        write_json(&path, value)?;
-        let relative = relative_to_task(&self.root, &path);
-        self.mutate_current_metadata(|metadata| {
-            let Some(step) = metadata.steps.iter_mut().find(|step| step.id == step_id) else {
-                return Ok(false);
-            };
-            step.pending_question = Some(relative.clone());
-            metadata.touch();
-            Ok(true)
-        })?;
-        Ok(relative)
+        self.with_locked_metadata(|mut metadata| {
+            let dir = self
+                .ensure_execution_locked(&mut metadata, step_id, None)?
+                .root();
+            let index = next_file_index(&dir, "question")?;
+            let path = write_numbered_json(&dir, "question", index, value)?;
+            let relative = relative_to_task(&self.root, &path);
+            if update_step_pointer(&mut metadata, step_id, |step| {
+                step.pending_question = Some(relative.clone());
+            }) {
+                self.persist_metadata(&metadata)?;
+            }
+            Ok(relative)
+        })
     }
 
     pub fn remove_question(&self, step_id: &str) -> Result<()> {
         validate_step_id(step_id)?;
-        self.mutate_current_metadata(|metadata| {
-            let Some(step) = metadata.steps.iter_mut().find(|step| step.id == step_id) else {
-                return Ok(false);
-            };
-            step.pending_question = None;
-            metadata.touch();
-            Ok(true)
-        })?;
-        Ok(())
+        self.persist_step_pointer(step_id, |step| step.pending_question = None)
     }
 
     pub fn append_plan_revision(
@@ -951,7 +1045,7 @@ impl ArtifactStore {
         validate_step_id(plan_step)?;
         validate_step_id(approval_step)?;
         let plan = self.read_markdown_artifact(plan_step)?;
-        self.append_numbered_json_record(Some(plan_step), |index| PlanRevision {
+        self.append_numbered_json_record(plan_step, |index| PlanRevision {
             index,
             plan_step: plan_step.to_owned(),
             approval_step: approval_step.to_owned(),
@@ -985,7 +1079,7 @@ impl ArtifactStore {
         validate_step_id(review_step)?;
         validate_step_id(implement_step)?;
         let review = self.read_artifact(review_step)?;
-        self.append_numbered_json_record(Some(review_step), |index| ReviewRework {
+        self.append_numbered_json_record(review_step, |index| ReviewRework {
             index,
             review_step: review_step.to_owned(),
             implement_step: implement_step.to_owned(),
@@ -1041,7 +1135,7 @@ impl ArtifactStore {
     ) -> Result<CheckRework> {
         validate_step_id(check_step)?;
         validate_step_id(implement_step)?;
-        self.append_numbered_json_record(Some(check_step), |index| CheckRework {
+        self.append_numbered_json_record(check_step, |index| CheckRework {
             index,
             check_step: check_step.to_owned(),
             implement_step: implement_step.to_owned(),
@@ -1076,7 +1170,7 @@ impl ArtifactStore {
         automatic: bool,
     ) -> Result<FailureRetry> {
         validate_step_id(step)?;
-        self.append_numbered_json_record(Some(step), |index| FailureRetry {
+        self.append_numbered_json_record(step, |index| FailureRetry {
             index,
             step: step.to_owned(),
             feedback: feedback.to_owned(),
@@ -1096,9 +1190,8 @@ impl ArtifactStore {
         step: &str,
         feedback: &str,
     ) -> Result<StepRetryFeedback> {
-        validate_step_id(step)?;
         let artifact = self.read_artifact(step)?;
-        self.append_numbered_json_record(Some(step), |index| StepRetryFeedback {
+        self.append_numbered_json_record(step, |index| StepRetryFeedback {
             index,
             step: step.to_owned(),
             feedback: feedback.to_owned(),
@@ -1134,7 +1227,7 @@ impl ArtifactStore {
         kind: StepUserAnswerKind,
     ) -> Result<StepUserAnswer> {
         validate_step_id(step)?;
-        self.append_numbered_json_record(Some(step), |index| StepUserAnswer {
+        self.append_numbered_json_record(step, |index| StepUserAnswer {
             index,
             step: step.to_owned(),
             question: question.to_owned(),
@@ -1150,22 +1243,22 @@ impl ArtifactStore {
     }
 
     pub fn write_patch_artifacts(&self, step_id: &str, patch: &str) -> Result<Option<String>> {
-        validate_step_id(step_id)?;
         let execution = self.acquire_execution_for_write(step_id, None)?;
         let step_path = execution.patch_path();
         if patch.trim().is_empty() {
             remove_file_if_exists(&step_path)?;
             remove_file_if_exists(self.final_patch_path())?;
-            self.persist_step_patch_pointer(step_id, None)?;
+            self.persist_step_pointer(step_id, |step| step.patch = None)?;
             return Ok(None);
         }
         let patch_rel = self.write_optional_patch(step_path, patch)?;
         self.write_optional_patch(self.final_patch_path(), patch)?;
-        self.persist_step_patch_pointer(step_id, patch_rel.clone())?;
+        self.persist_step_pointer(step_id, |step| step.patch = patch_rel.clone())?;
         Ok(patch_rel)
     }
 
     pub fn write_final_patch(&self, patch: &str) -> Result<Option<String>> {
+        self.read_metadata()?;
         let path = self.final_patch_path();
         if patch.trim().is_empty() {
             remove_file_if_exists(path)?;
@@ -1180,9 +1273,9 @@ impl ArtifactStore {
         file_name: &str,
         patch: &str,
     ) -> Result<Option<String>> {
-        validate_step_id(step_id)?;
+        super::paths::validate_auxiliary_name(file_name)?;
         let execution = self.acquire_execution_for_write(step_id, None)?;
-        self.write_optional_patch(execution.auxiliary_path(file_name)?, patch)
+        self.write_optional_patch(execution.file_path(file_name), patch)
     }
 
     fn write_optional_patch(&self, path: Utf8PathBuf, patch: &str) -> Result<Option<String>> {
@@ -1202,28 +1295,30 @@ impl ArtifactStore {
         if message.trim().is_empty() {
             return Ok(());
         }
-        let _lock = self.acquire_metadata_write_lock()?;
         let dir = task_history_dir(&self.root);
-        let index = next_prefixed_file_index(&dir, "event")?;
         let event = TaskHistoryEvent {
             timestamp: OffsetDateTime::now_utc(),
             kind: kind.to_owned(),
             message: message.to_owned(),
             related_step_id: related_step_id.map(str::to_owned),
         };
-        write_json(dir.join(format!("event-{index:04}.json")), &event)
+        self.with_locked_metadata(|_| {
+            let index = next_file_index(&dir, "event")?;
+            write_numbered_json(&dir, "event", index, &event)?;
+            Ok(())
+        })
     }
 
     fn ensure_execution_layout_task(&self) -> Result<TaskMetadata> {
         let path = self.metadata_path();
         let metadata = super::json::read_task_metadata(&path).map_err(|error| {
-            if let Ok(unsupported) = error.downcast::<UnsupportedHarness>() {
-                return unsupported.into();
+            match error.downcast::<UnsupportedHarness>() {
+                Ok(unsupported) => unsupported.into(),
+                Err(error) => error.context(format!(
+                    "reading task '{}' under the execution-v1 storage layout",
+                    self.task_id
+                )),
             }
-            anyhow!(
-                "task '{}' was not found under the execution-v1 storage layout",
-                self.task_id
-            )
         })?;
         if metadata.id != self.task_id || metadata.storage_layout != TaskStorageLayout::ExecutionV1
         {
@@ -1232,13 +1327,14 @@ impl ArtifactStore {
                 self.task_id
             );
         }
+        metadata.validate_execution_identities()?;
         Ok(metadata)
     }
 
-    fn ensure_metadata_matches_store(&self, metadata: &TaskMetadata) -> Result<()> {
+    pub(super) fn ensure_metadata_matches_store(&self, metadata: &TaskMetadata) -> Result<()> {
         if metadata.id != self.task_id {
             bail!(
-                "cannot write metadata for task '{}' through store for task '{}'",
+                "metadata task id '{}' does not match store task '{}'",
                 metadata.id,
                 self.task_id
             );
@@ -1251,48 +1347,73 @@ impl ArtifactStore {
                 metadata.transcript_format
             );
         }
-        Ok(())
+        metadata.validate_execution_identities()
     }
 
-    fn persist_step_artifact_pointer(&self, step_id: &str, path: Option<String>) -> Result<()> {
+    fn persist_step_pointer(
+        &self,
+        step_id: &str,
+        update: impl FnOnce(&mut StepTaskMetadata),
+    ) -> Result<()> {
         self.mutate_current_metadata(|metadata| {
-            let Some(step) = metadata.steps.iter_mut().find(|step| step.id == step_id) else {
-                return Ok(false);
-            };
-            step.artifact = path;
-            metadata.touch();
-            Ok(true)
+            Ok(update_step_pointer(metadata, step_id, update))
         })?;
         Ok(())
     }
 
-    fn persist_step_patch_pointer(&self, step_id: &str, path: Option<String>) -> Result<()> {
-        self.mutate_current_metadata(|metadata| {
-            let Some(step) = metadata.steps.iter_mut().find(|step| step.id == step_id) else {
-                return Ok(false);
-            };
-            step.patch = path;
-            metadata.touch();
-            Ok(true)
-        })?;
-        Ok(())
-    }
-
-    fn latest_step_patch_path(&self, metadata: &TaskMetadata) -> Result<Utf8PathBuf> {
-        for step in metadata.steps.iter().rev() {
-            if step.patch.is_none() {
-                continue;
-            }
-            validate_step_id(&step.id)?;
-            let path = self.patch_path(&step.id);
-            if path.exists() {
-                return Ok(path);
+    fn patch_execution(
+        &self,
+        metadata: &TaskMetadata,
+        saved: &TaskMetadata,
+        step_id: &str,
+    ) -> Result<ExecutionArtifactStore> {
+        let execution = self.latest_execution_from(saved, step_id)?;
+        // A prior snapshot can still describe a valid earlier attempt. Verify
+        // its identity against history, then select from the saved executions.
+        let snapshot = metadata
+            .latest_step_execution(step_id)
+            .unwrap_or(&execution.record);
+        if !saved
+            .execution(snapshot.sequence)
+            .is_some_and(|record| record.same_identity(snapshot))
+        {
+            bail!("inconsistent patch execution for step '{step_id}'");
+        }
+        for (source, record) in [(metadata, snapshot), (saved, &execution.record)] {
+            if let Some(pointer) = source.step(step_id).and_then(|step| step.patch.as_deref())
+                && pointer
+                    != relative_to_task(&self.root, &execution_patch_path(&self.root, record))
+            {
+                bail!("inconsistent patch pointer '{pointer}' for step '{step_id}'");
             }
         }
-        Err(anyhow!(
-            "run '{}' does not contain a patch artifact",
-            metadata.id
-        ))
+        Ok(execution)
+    }
+
+    fn latest_step_patch_path(
+        &self,
+        metadata: &TaskMetadata,
+        saved: &TaskMetadata,
+    ) -> Result<Utf8PathBuf> {
+        for step in metadata.steps.iter().filter(|step| step.patch.is_some()) {
+            if saved.step(&step.id).is_none_or(|step| step.patch.is_none()) {
+                bail!("inconsistent patch pointer for step '{}'", step.id);
+            }
+        }
+        let mut latest: Option<ExecutionArtifactStore> = None;
+        for step in saved.steps.iter().filter(|step| step.patch.is_some()) {
+            validate_step_id(&step.id)?;
+            let execution = self.patch_execution(metadata, saved, &step.id)?;
+            if latest
+                .as_ref()
+                .is_none_or(|old| execution.record.sequence > old.record.sequence)
+            {
+                latest = Some(execution);
+            }
+        }
+        latest
+            .map(|execution| execution.patch_path())
+            .ok_or_else(|| anyhow!("run '{}' does not contain a patch artifact", metadata.id))
     }
 
     fn sync_parent_subtask(&self, metadata: &TaskMetadata) -> Result<()> {
@@ -1305,117 +1426,102 @@ impl ArtifactStore {
             Err(error) if error.is::<UnsupportedHarness>() => return Ok(()),
             Err(error) => return Err(error),
         };
-        let mut parent = parent_store.read_metadata()?;
-        if !matches!(parent.kind, TaskKind::SubtaskGroup { .. }) {
-            return Ok(());
-        }
-        let Some(subtasks) = parent.subtasks.as_ref() else {
-            return Ok(());
-        };
-
-        let mut first_non_completed = None;
-        let mut latest_completed_patch = None;
-        for child in &subtasks.children {
-            let child_metadata = read_task_dependency_metadata(&base, child.task_id)?;
-            if child_metadata.status == TaskStatus::Completed {
-                let patch_path = task_final_patch_path(&task_root(&base, child.task_id));
-                latest_completed_patch = Some(patch_path.exists().then_some(patch_path));
-            } else if first_non_completed.is_none() {
-                first_non_completed = Some(child_metadata.status);
+        parent_store.mutate_current_metadata(|parent| {
+            if !matches!(parent.kind, TaskKind::SubtaskGroup { .. }) {
+                return Ok(false);
             }
-        }
+            let Some(subtasks) = parent.subtasks.as_ref() else {
+                return Ok(false);
+            };
 
-        match latest_completed_patch {
-            Some(Some(patch_path)) => {
-                copy_file_atomic(&patch_path, parent_store.final_patch_path()).with_context(
-                    || {
-                        format!(
-                            "copying latest completed subtask patch {patch_path} to parent task {}",
-                            parent.id
-                        )
-                    },
-                )?;
+            let mut first_non_completed = None;
+            let mut latest_completed_patch = None;
+            for child in &subtasks.children {
+                let child_metadata = read_task_dependency_metadata(&base, child.task_id)?;
+                if child_metadata.status == TaskStatus::Completed {
+                    let patch_path = task_final_patch_path(&task_root(&base, child.task_id));
+                    latest_completed_patch = Some(patch_path.try_exists()?.then_some(patch_path));
+                } else if first_non_completed.is_none() {
+                    first_non_completed = Some(child_metadata.status);
+                }
             }
-            Some(None) => {
-                remove_file_if_exists(parent_store.final_patch_path())?;
-            }
-            None => {}
-        }
 
-        let mut next_status = first_non_completed.unwrap_or(TaskStatus::Completed);
-        if next_status == TaskStatus::Completed && parent_store.final_patch_path().exists() {
-            next_status = TaskStatus::CompletedPendingDelivery;
-        }
-        if parent.status != next_status {
-            parent.set_status(next_status);
-        } else {
-            parent.touch();
-        }
-        parent_store.write_runtime_metadata_preserving_user_fields(&mut parent)?;
+            match latest_completed_patch {
+                Some(Some(patch_path)) => {
+                    copy_file_atomic(&patch_path, parent_store.final_patch_path()).with_context(
+                        || {
+                            format!(
+                                "copying subtask patch {patch_path} to parent task {}",
+                                parent.id
+                            )
+                        },
+                    )?;
+                }
+                Some(None) => {
+                    remove_file_if_exists(parent_store.final_patch_path())?;
+                }
+                None => {}
+            }
+
+            let mut next_status = first_non_completed.unwrap_or(TaskStatus::Completed);
+            if next_status == TaskStatus::Completed
+                && parent_store.final_patch_path().try_exists()?
+            {
+                next_status = TaskStatus::CompletedPendingDelivery;
+            }
+            if parent.status != next_status {
+                parent.set_status(next_status);
+            } else {
+                parent.touch();
+            }
+            Ok(true)
+        })?;
         Ok(())
     }
 
     fn append_numbered_json_record<T>(
         &self,
-        step_id: Option<&str>,
+        step_id: &str,
         build: impl FnOnce(usize) -> T,
     ) -> Result<T>
     where
         T: DeserializeOwned + NumberedJsonRecord + Serialize,
     {
-        let execution_dir = step_id
-            .map(|step_id| {
-                self.acquire_execution_for_write(step_id, None)
-                    .map(|store| store.root())
-            })
-            .transpose()?;
-        let _lock = self.acquire_metadata_write_lock()?;
-        let index = self.next_numbered_index::<T>()?;
-        let record = build(index);
-        let dir = execution_dir.unwrap_or_else(|| task_history_dir(&self.root));
-        write_json(dir.join(format!("{}-{index:04}.json", T::PREFIX)), &record)?;
-        Ok(record)
+        self.with_locked_metadata(|mut metadata| {
+            let execution = self.ensure_execution_locked(&mut metadata, step_id, None)?;
+            let index = next_index(self.scan_records::<T>(&metadata, true, |_, _| {})?)?;
+            let record = build(index);
+            write_numbered_json(&execution.root(), T::PREFIX, index, &record)?;
+            Ok(record)
+        })
     }
 
-    fn next_numbered_index<T>(&self) -> Result<usize>
+    fn latest_numbered_entry<T>(&self, mut matches: impl FnMut(&T) -> bool) -> Result<Option<T>>
     where
         T: DeserializeOwned + NumberedJsonRecord,
     {
-        let max_record_index = self
-            .read_numbered_json_dir::<T>()?
-            .into_iter()
-            .map(|record| record.index())
-            .max();
-        let max_file_index = self.max_numbered_json_file_index::<T>()?;
-        Ok(max_record_index
-            .into_iter()
-            .chain(max_file_index)
-            .max()
-            .map_or(1, |index| index.saturating_add(1)))
-    }
-
-    fn latest_numbered_entry<T>(&self, matches: impl FnMut(&T) -> bool) -> Result<Option<T>>
-    where
-        T: DeserializeOwned + NumberedJsonRecord,
-    {
-        Ok(self
-            .read_numbered_json_dir::<T>()?
-            .into_iter()
-            .filter(matches)
-            .max_by_key(NumberedJsonRecord::index))
+        let mut latest: Option<T> = None;
+        self.scan_records(&self.read_metadata()?, false, |_, record: T| {
+            if matches(&record)
+                && latest
+                    .as_ref()
+                    .is_none_or(|old| record.index() >= old.index())
+            {
+                latest = Some(record);
+            }
+        })?;
+        Ok(latest)
     }
 
     fn matching_numbered_entries<T>(&self, matches: impl FnMut(&T) -> bool) -> Result<Vec<T>>
     where
         T: DeserializeOwned + NumberedJsonRecord,
     {
-        let mut entries = self
-            .read_numbered_json_dir::<T>()?
+        Ok(self
+            .matching_numbered_entries_with_sequence(matches)?
             .into_iter()
-            .filter(matches)
-            .collect::<Vec<_>>();
-        entries.sort_by_key(NumberedJsonRecord::index);
-        Ok(entries)
+            .map(|(_, record)| record)
+            .collect())
     }
 
     fn matching_numbered_entries_with_sequence<T>(
@@ -1425,85 +1531,43 @@ impl ArtifactStore {
     where
         T: DeserializeOwned + NumberedJsonRecord,
     {
-        let mut entries = self
-            .read_numbered_json_dir_with_sequence::<T>()?
-            .into_iter()
-            .filter(|(_, value)| matches(value))
-            .collect::<Vec<_>>();
+        let mut entries = Vec::new();
+        self.scan_records(&self.read_metadata()?, false, |sequence, record: T| {
+            if matches(&record) {
+                entries.push((sequence, record));
+            }
+        })?;
         entries.sort_by_key(|(_, value)| value.index());
         Ok(entries)
     }
 
-    fn read_numbered_json_dir<T>(&self) -> Result<Vec<T>>
-    where
-        T: DeserializeOwned + NumberedJsonRecord,
-    {
-        Ok(self
-            .read_numbered_json_dir_with_sequence::<T>()?
-            .into_iter()
-            .map(|(_, value)| value)
-            .collect())
-    }
-
-    fn read_numbered_json_dir_with_sequence<T>(&self) -> Result<Vec<(Option<u32>, T)>>
-    where
-        T: DeserializeOwned + NumberedJsonRecord,
-    {
-        let mut values = Vec::new();
-        for (sequence, dir) in self.numbered_record_dirs_with_sequence()? {
-            if !dir.exists() {
-                continue;
-            }
-            for entry in fs::read_dir(dir)? {
-                let entry = entry?;
-                if !entry.file_type()?.is_file() {
-                    continue;
-                }
-                let file_name = entry.file_name();
-                let Some(file_name) = file_name.to_str() else {
-                    continue;
-                };
-                if !file_name.starts_with(&format!("{}-", T::PREFIX))
-                    || !file_name.ends_with(".json")
+    fn scan_records<T: DeserializeOwned + NumberedJsonRecord>(
+        &self,
+        metadata: &TaskMetadata,
+        allocating: bool,
+        mut visit: impl FnMut(Option<u32>, T),
+    ) -> Result<usize> {
+        let mut highest = 0;
+        for (sequence, dir) in self.numbered_record_dirs(metadata) {
+            let files = scan_numbered_files(&dir, T::PREFIX, allocating, |_, path| {
+                if let Some(record) =
+                    super::json::try_read_json_or_quarantine::<T>(path, "numbered history")?
                 {
-                    continue;
+                    highest = highest.max(record.index());
+                    visit(sequence, record);
                 }
-                if let Some(value) = read_json_or_quarantine(entry.path(), "numbered history") {
-                    values.push((sequence, value));
-                }
-            }
+                Ok(())
+            })?;
+            highest = highest.max(files);
         }
-        Ok(values)
+        Ok(highest)
     }
 
-    fn max_numbered_json_file_index<T>(&self) -> Result<Option<usize>>
-    where
-        T: NumberedJsonRecord,
-    {
-        let mut max_index = None;
-        for dir in self.numbered_record_dirs()? {
-            max_index = max_index.max(max_numbered_json_file_index_in_dir(&dir, T::PREFIX)?);
-            if dir.exists() {
-                max_index = max_index.max(max_numbered_json_file_index_in_dir(
-                    &dir.join(".corrupt"),
-                    T::PREFIX,
-                )?);
-            }
-        }
-        Ok(max_index)
-    }
-
-    fn numbered_record_dirs(&self) -> Result<Vec<Utf8PathBuf>> {
-        Ok(self
-            .numbered_record_dirs_with_sequence()?
-            .into_iter()
-            .map(|(_, dir)| dir)
-            .collect())
-    }
-
-    fn numbered_record_dirs_with_sequence(&self) -> Result<Vec<(Option<u32>, Utf8PathBuf)>> {
-        let metadata = self.read_metadata()?;
-        let mut dirs = metadata
+    fn numbered_record_dirs(
+        &self,
+        metadata: &TaskMetadata,
+    ) -> impl Iterator<Item = (Option<u32>, Utf8PathBuf)> {
+        metadata
             .step_executions
             .iter()
             .map(|execution| {
@@ -1512,20 +1576,43 @@ impl ArtifactStore {
                     task_execution_path(&self.root, &execution.execution_dir),
                 )
             })
-            .collect::<Vec<_>>();
-        dirs.push((None, task_history_dir(&self.root)));
-        Ok(dirs)
+            .chain(std::iter::once((None, task_history_dir(&self.root))))
     }
 
-    fn numbered_record_path<T: NumberedJsonRecord>(&self, index: usize) -> Utf8PathBuf {
+    fn numbered_record_path<T: NumberedJsonRecord>(
+        &self,
+        index: usize,
+        fallback_step: Option<&str>,
+    ) -> Utf8PathBuf {
         let file_name = format!("{}-{index:04}.json", T::PREFIX);
-        self.numbered_record_dirs()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|dir| dir.join(&file_name))
-            .find(|path| path.exists())
-            .unwrap_or_else(|| task_history_dir(&self.root).join(file_name))
+        if let Ok(metadata) = self.read_metadata() {
+            for (_, dir) in self.numbered_record_dirs(&metadata) {
+                let path = dir.join(&file_name);
+                if path.exists() {
+                    return path;
+                }
+            }
+            if let Some(record) =
+                fallback_step.and_then(|step| metadata.latest_step_execution(step))
+            {
+                return task_execution_file_path(&self.root, &record.execution_dir, &file_name);
+            }
+        }
+        task_history_dir(&self.root).join(file_name)
     }
+}
+
+fn update_step_pointer(
+    metadata: &mut TaskMetadata,
+    step_id: &str,
+    update: impl FnOnce(&mut StepTaskMetadata),
+) -> bool {
+    let Some(step) = metadata.steps.iter_mut().find(|step| step.id == step_id) else {
+        return false;
+    };
+    update(step);
+    metadata.touch();
+    true
 }
 
 fn preserve_user_owned_metadata_fields(metadata: &mut TaskMetadata, current: TaskMetadata) {
@@ -1549,48 +1636,16 @@ fn write_optional_text(path: Utf8PathBuf, text: &str) -> Result<()> {
     }
 }
 
-fn next_prefixed_file_index(dir: &Utf8Path, prefix: &str) -> Result<usize> {
-    Ok(
-        max_numbered_json_file_index_in_dir(dir, prefix)?
-            .map_or(1, |index| index.saturating_add(1)),
-    )
-}
-
 fn latest_prefixed_file(dir: &Utf8Path, prefix: &str) -> Option<Utf8PathBuf> {
-    fs::read_dir(dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            numbered_json_file_index(&name, prefix).map(|index| (index, entry.path()))
-        })
-        .max_by_key(|(index, _)| *index)
-        .and_then(|(_, path)| Utf8PathBuf::from_path_buf(path).ok())
-}
-
-fn max_numbered_json_file_index_in_dir(dir: &Utf8Path, prefix: &str) -> Result<Option<usize>> {
-    if !dir.exists() {
-        return Ok(None);
-    }
-    let mut max_index = None;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
+    let mut latest = None;
+    scan_numbered_files(dir, prefix, false, |index, path| {
+        if latest.as_ref().is_none_or(|(old, _)| index >= *old) {
+            latest = Some((index, path.to_owned()));
         }
-        max_index = max_index.max(numbered_json_file_index(&entry.file_name(), prefix));
-    }
-    Ok(max_index)
-}
-
-fn numbered_json_file_index(name: &std::ffi::OsStr, prefix: &str) -> Option<usize> {
-    let name = name.to_str()?;
-    let name = name.strip_prefix(prefix)?.strip_prefix('-')?;
-    let index = name
-        .strip_suffix(".json")
-        .or_else(|| name.split_once(".json.").map(|(index, _)| index))?;
-    index.parse().ok()
+        Ok(())
+    })
+    .ok()?;
+    Utf8PathBuf::from_path_buf(latest?.1).ok()
 }
 
 fn try_coalesce_attempt_transcript_event(

@@ -8,6 +8,95 @@ use crate::workflows::types::GateResult;
 use super::*;
 
 #[test]
+fn unreadable_or_misplaced_metadata_is_skipped_without_quarantine() {
+    use crate::artifacts::{ArtifactStore, TaskKind};
+    let (_temp, target) = crate::test_support::temp_utf8_dir();
+    let mut metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    let store = ArtifactStore::create(&target, &metadata).unwrap();
+    let path = store.metadata_path();
+    metadata.id = Uuid::new_v4();
+    write_json(&path, &metadata).unwrap();
+    assert!(read_execution_task_metadata_or_quarantine(&path, "test").is_none());
+    assert!(store.read_metadata().is_err());
+    assert!(store.toggle_favorite().is_err());
+    assert!(store.write_final_patch("wrong task").is_err());
+    assert!(store.acquire_execution_for_write("plan", None).is_err());
+    assert!(store.append_history_event("test", "message", None).is_err());
+    assert!(read_task_dependency_metadata(&target, store.task_id()).is_err());
+    assert_eq!(read_json::<TaskMetadata>(&path).unwrap().id, metadata.id);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(read_execution_task_metadata_or_quarantine(&path, "test").is_none());
+    assert!(path.is_dir());
+    assert!(!store.root().join(".corrupt").exists());
+}
+
+#[test]
+fn discovery_only_returns_canonical_tasks_with_unambiguous_executions() {
+    use crate::artifacts::{ArtifactStore, TaskKind, tasks_root};
+    let (_temp, target) = crate::test_support::temp_utf8_dir();
+    let mut metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    metadata.record_step_execution_start("plan", 1, OffsetDateTime::UNIX_EPOCH);
+    metadata.record_step_execution_start("plan", 2, OffsetDateTime::UNIX_EPOCH);
+    let store = ArtifactStore::create(&target, &metadata).unwrap();
+    let path = store.metadata_path();
+    let copy = tasks_root(&target)
+        .join(metadata.id.simple().to_string())
+        .join("task.json");
+    write_json(&copy, &metadata).unwrap();
+    assert!(read_execution_task_metadata_or_quarantine(&copy, "test").is_none());
+    assert!(copy.is_file());
+    assert!(read_execution_task_metadata_or_quarantine(&path, "test").is_some());
+
+    for field in ["sequence", "execution_dir"] {
+        let mut invalid = serde_json::to_value(&metadata).unwrap();
+        invalid["step_executions"][1][field] = invalid["step_executions"][0][field].clone();
+        write_json(&path, &invalid).unwrap();
+        assert!(read_execution_task_metadata_or_quarantine(&path, "test").is_none());
+        assert!(ArtifactStore::open(&target, metadata.id).is_err());
+        assert!(read_task_dependency_metadata(&target, metadata.id).is_err());
+        assert_eq!(read_json::<Value>(&path).unwrap(), invalid);
+    }
+    assert!(!store.root().join(".corrupt").exists());
+}
+
+#[test]
+fn unsupported_harness_remains_inspectable_but_cannot_be_mutated() {
+    use crate::artifacts::{ArtifactStore, StepTaskMetadata, TaskKind};
+    let (_temp, target) = crate::test_support::temp_utf8_dir();
+    let mut metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    let step =
+        crate::workflows::types::Step::ask_user::<GateResult>("ask", "ask?", vec![]).unwrap();
+    metadata.steps.push(StepTaskMetadata::pending(&step));
+    let store = ArtifactStore::create(&target, &metadata).unwrap();
+    let path = store.metadata_path();
+    let mut value = serde_json::to_value(&metadata).unwrap();
+    value["steps"][0]["harness"] = json!("opencode");
+    write_json(&path, &value).unwrap();
+    assert!(read_execution_task_metadata_or_quarantine(&path, "test").is_none());
+    assert!(
+        store
+            .read_metadata()
+            .unwrap_err()
+            .is::<UnsupportedHarness>()
+    );
+    assert!(
+        store
+            .set_favorite(true)
+            .unwrap_err()
+            .is::<UnsupportedHarness>()
+    );
+    assert!(
+        read_task_dependency_metadata(&target, metadata.id)
+            .unwrap()
+            .execution_blocker()
+            .is_some()
+    );
+    assert_eq!(read_json::<Value>(&path).unwrap(), value);
+    assert!(!store.root().join(".corrupt").exists());
+}
+
+#[test]
 fn schema_validation_accepts_valid_and_rejects_malformed() {
     let schema = serde_json::to_value(schemars::schema_for!(GateResult)).unwrap();
     let valid = json!({

@@ -1,16 +1,28 @@
 use camino::Utf8PathBuf;
 use serde_json::json;
-use tempfile::tempdir;
 
 use crate::artifacts::ArtifactStore;
+use crate::test_support::temp_utf8_dir;
 use crate::workflows::types::{GateResult, Step};
 
 use super::*;
 
+fn read_only_plan_step() -> Step {
+    Step::harness::<GateResult>(
+        "plan",
+        crate::workflows::types::HarnessKind::FakeCodex,
+        "test",
+        Vec::new(),
+        crate::workflows::types::StepMode::ReadOnly,
+        std::time::Duration::from_secs(1),
+        crate::workflows::types::PermissionPosture::ReadOnly,
+    )
+    .unwrap()
+}
+
 #[test]
 fn task_transcript_format_defaults_legacy_but_new_metadata_persists_readable_v3() {
-    let temp = tempdir().unwrap();
-    let target = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let (_temp, target) = temp_utf8_dir();
     let metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
     let mut value = serde_json::to_value(&metadata).unwrap();
 
@@ -24,8 +36,16 @@ fn task_transcript_format_defaults_legacy_but_new_metadata_persists_readable_v3(
     let store = ArtifactStore::create(&target, &metadata).unwrap();
     let mut changed = metadata.clone();
     changed.transcript_format = TaskTranscriptFormat::LegacyV2;
-    assert!(store.replace_metadata(&changed).is_err());
-    assert!(ArtifactStore::create(&target, &changed).is_err());
+    for error in [
+        store.replace_metadata(&changed).unwrap_err(),
+        ArtifactStore::create(&target, &changed).unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("transcript format"), "{error:#}");
+    }
+    assert_eq!(
+        store.read_metadata().unwrap().transcript_format,
+        TaskTranscriptFormat::ReadableV3
+    );
 }
 
 #[test]
@@ -94,16 +114,7 @@ fn step_task_metadata_transitions_keep_state_updates_together() {
 
 #[test]
 fn step_task_metadata_reset_preserves_completed_attempt_elapsed_time() {
-    let step = Step::harness::<GateResult>(
-        "plan",
-        crate::workflows::types::HarnessKind::FakeCodex,
-        "test",
-        Vec::new(),
-        crate::workflows::types::StepMode::ReadOnly,
-        std::time::Duration::from_secs(1),
-        crate::workflows::types::PermissionPosture::ReadOnly,
-    )
-    .unwrap();
+    let step = read_only_plan_step();
     let mut metadata = StepTaskMetadata::pending(&step);
     let first_start = OffsetDateTime::UNIX_EPOCH;
     let first_end = first_start + time::Duration::seconds(10);
@@ -137,16 +148,7 @@ fn step_task_metadata_reset_preserves_completed_attempt_elapsed_time() {
 
 #[test]
 fn step_task_metadata_running_transition_preserves_failed_attempt_elapsed_time() {
-    let step = Step::harness::<GateResult>(
-        "plan",
-        crate::workflows::types::HarnessKind::FakeCodex,
-        "test",
-        Vec::new(),
-        crate::workflows::types::StepMode::ReadOnly,
-        std::time::Duration::from_secs(1),
-        crate::workflows::types::PermissionPosture::ReadOnly,
-    )
-    .unwrap();
+    let step = read_only_plan_step();
     let mut metadata = StepTaskMetadata::pending(&step);
     let failed_start = OffsetDateTime::UNIX_EPOCH;
     let failed_end = failed_start + time::Duration::seconds(7);
@@ -199,16 +201,7 @@ fn step_retry_state_deserializes_legacy_and_serializes_used_counters() {
     assert_eq!(legacy.implement_preflight_stale_head_retries_used, 0);
     assert_eq!(legacy.git_patch_replay_stale_head_retries_used, 0);
 
-    let step = Step::harness::<GateResult>(
-        "plan",
-        crate::workflows::types::HarnessKind::FakeCodex,
-        "test",
-        Vec::new(),
-        crate::workflows::types::StepMode::ReadOnly,
-        std::time::Duration::from_secs(1),
-        crate::workflows::types::PermissionPosture::ReadOnly,
-    )
-    .unwrap();
+    let step = read_only_plan_step();
     let mut pending = StepTaskMetadata::pending(&step);
     pending.retry_state.structured_repair_retries_used = 1;
     let value = serde_json::to_value(&pending).unwrap();
@@ -234,7 +227,8 @@ fn step_execution_record_rejects_missing_execution_directory() {
         "completed_at": OffsetDateTime::UNIX_EPOCH
     }));
 
-    assert!(parsed.is_err());
+    let error = parsed.unwrap_err();
+    assert!(error.to_string().contains("execution_dir"), "{error}");
 }
 
 #[test]
@@ -250,16 +244,7 @@ fn step_usage_metrics_serialize_sparsely() {
     assert_eq!(legacy_usage.tokens_read, 100);
     assert_eq!(legacy_usage.tokens_cache_written, 0);
 
-    let step = Step::harness::<GateResult>(
-        "plan",
-        crate::workflows::types::HarnessKind::FakeCodex,
-        "test",
-        Vec::new(),
-        crate::workflows::types::StepMode::ReadOnly,
-        std::time::Duration::from_secs(1),
-        crate::workflows::types::PermissionPosture::ReadOnly,
-    )
-    .unwrap();
+    let step = read_only_plan_step();
     let pending = StepTaskMetadata::pending(&step);
     let value = serde_json::to_value(&pending).unwrap();
     assert!(value.get("usage").is_none());
@@ -367,16 +352,7 @@ fn step_task_metadata_deserializes_legacy_auxiliary_artifacts_default() {
 
 #[test]
 fn step_task_metadata_skipped_freezes_only_started_steps() {
-    let step = Step::harness::<GateResult>(
-        "plan",
-        crate::workflows::types::HarnessKind::FakeCodex,
-        "test",
-        Vec::new(),
-        crate::workflows::types::StepMode::ReadOnly,
-        std::time::Duration::from_secs(1),
-        crate::workflows::types::PermissionPosture::ReadOnly,
-    )
-    .unwrap();
+    let step = read_only_plan_step();
     let mut pending = StepTaskMetadata::pending(&step);
     pending.mark_skipped();
     assert!(pending.started_at.is_none());
@@ -415,16 +391,7 @@ fn stale_step_task_metadata_legacy_key_is_ignored() {
 
 #[test]
 fn step_task_metadata_records_harness_only_for_harness_steps() {
-    let harness_step = Step::harness::<GateResult>(
-        "plan",
-        crate::workflows::types::HarnessKind::FakeCodex,
-        "test",
-        Vec::new(),
-        crate::workflows::types::StepMode::ReadOnly,
-        std::time::Duration::from_secs(1),
-        crate::workflows::types::PermissionPosture::ReadOnly,
-    )
-    .unwrap();
+    let harness_step = read_only_plan_step();
     let tool_step = Step::tool::<GateResult>(
         "gate",
         crate::workflows::types::ToolSpec::Gate {
@@ -444,20 +411,11 @@ fn step_task_metadata_records_harness_only_for_harness_steps() {
 
 #[test]
 fn task_metadata_step_updates_touch_parent_metadata() {
-    let step = Step::harness::<GateResult>(
-        "plan",
-        crate::workflows::types::HarnessKind::FakeCodex,
-        "test",
-        Vec::new(),
-        crate::workflows::types::StepMode::ReadOnly,
-        std::time::Duration::from_secs(1),
-        crate::workflows::types::PermissionPosture::ReadOnly,
-    )
-    .unwrap();
+    let step = read_only_plan_step();
     let target = Utf8PathBuf::from("repo");
     let mut metadata = TaskMetadata::new("test", target, None, TaskKind::Workflow, 1);
     metadata.steps = vec![StepTaskMetadata::pending(&step)];
-    let original_updated_at = metadata.updated_at;
+    metadata.updated_at = OffsetDateTime::UNIX_EPOCH;
 
     metadata
         .update_step("plan", |step| {
@@ -465,14 +423,19 @@ fn task_metadata_step_updates_touch_parent_metadata() {
         })
         .unwrap();
 
-    assert!(metadata.updated_at >= original_updated_at);
+    assert!(metadata.updated_at > OffsetDateTime::UNIX_EPOCH);
     assert_eq!(
         metadata
             .step("plan")
             .and_then(|step| step.artifact.as_deref()),
         Some("artifacts/plan.json")
     );
-    assert!(metadata.update_step("missing", |_| {}).is_err());
+    let updated_at = metadata.updated_at;
+    let error = metadata
+        .update_step("missing", |_| panic!("unexpected step"))
+        .unwrap_err();
+    assert!(error.to_string().contains("missing"), "{error}");
+    assert_eq!(metadata.updated_at, updated_at);
 }
 
 #[test]
@@ -570,6 +533,7 @@ fn task_metadata_subtasks_default_and_round_trip() {
 fn task_status_predicates_cover_lifecycle_checks() {
     for status in [
         TaskStatus::Backlog,
+        TaskStatus::Queued,
         TaskStatus::Running,
         TaskStatus::WaitingForDependencies,
         TaskStatus::WaitingForUser,
@@ -577,9 +541,6 @@ fn task_status_predicates_cover_lifecycle_checks() {
         TaskStatus::Stopped,
         TaskStatus::Failed,
         TaskStatus::CompletedPendingDelivery,
-        TaskStatus::Completed,
-        TaskStatus::Queued,
-        TaskStatus::Completed,
         TaskStatus::Completed,
     ] {
         assert_eq!(status.is_running(), status == TaskStatus::Running);

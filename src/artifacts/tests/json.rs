@@ -1,8 +1,8 @@
 use std::fs;
 
 use serde_json::json;
-use tempfile::tempdir;
 
+use crate::test_support::temp_utf8_dir;
 use crate::workflows::types::GateResult;
 
 use super::*;
@@ -19,7 +19,8 @@ fn schema_validation_accepts_valid_and_rejects_malformed() {
     let invalid = json!({
         "summary": "missing passed"
     });
-    assert!(validate_json(&invalid, &schema).is_err());
+    let error = validate_json(&invalid, &schema).unwrap_err();
+    assert!(error.to_string().contains("passed"), "{error}");
 }
 
 #[test]
@@ -55,20 +56,30 @@ fn patch_output_fields_are_inserted_together() {
 
 #[test]
 fn patch_output_fields_ignore_non_object_values() {
-    let mut non_object = Value::Null;
-    insert_patch_output_fields(&mut non_object, vec!["x".to_owned()], Some("patch"));
-    assert_eq!(non_object, Value::Null);
+    for original in [
+        Value::Null,
+        json!(false),
+        json!(42),
+        json!("text"),
+        json!([{}]),
+    ] {
+        let mut value = original.clone();
+        insert_patch_output_fields(&mut value, vec!["x".to_owned()], Some("patch"));
+        assert_eq!(value, original);
+    }
 }
 
 #[test]
 fn repeated_quarantine_of_same_source_name_preserves_both_payloads() {
-    let temp = tempdir().unwrap();
-    let source = temp.path().join("task.json");
+    let (_temp, root) = temp_utf8_dir();
+    let source = root.join("task.json");
 
     fs::write(&source, "first corrupt payload").unwrap();
     let first = quarantine_corrupt_json(&source, "task metadata", &"invalid JSON").unwrap();
+    assert!(!source.exists());
     fs::write(&source, "second corrupt payload").unwrap();
     let second = quarantine_corrupt_json(&source, "task metadata", &"invalid JSON").unwrap();
+    assert!(!source.exists());
 
     assert_ne!(first, second);
     assert_eq!(fs::read_to_string(&first).unwrap(), "first corrupt payload");
@@ -79,7 +90,7 @@ fn repeated_quarantine_of_same_source_name_preserves_both_payloads() {
     for destination in [first, second] {
         assert_eq!(
             destination.parent(),
-            Some(temp.path().join(".corrupt").as_path())
+            Some(root.join(".corrupt").as_std_path())
         );
         assert!(
             destination

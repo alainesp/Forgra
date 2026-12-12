@@ -389,12 +389,7 @@ impl TranscriptStreamCapture {
         if let Some(remainder) = text.strip_prefix(stream) {
             return remainder.to_owned();
         }
-        let overlap = longest_suffix_prefix_overlap(stream, text);
-        if overlap == 0 {
-            text.to_owned()
-        } else {
-            text[overlap..].to_owned()
-        }
+        text[longest_suffix_prefix_overlap(stream, text)..].to_owned()
     }
 
     fn stream(&self, kind: TranscriptStreamKind) -> &str {
@@ -406,19 +401,29 @@ impl TranscriptStreamCapture {
 }
 
 fn longest_suffix_prefix_overlap(left: &str, right: &str) -> usize {
-    right
-        .char_indices()
-        .map(|(index, _)| index)
-        .chain(std::iter::once(right.len()))
-        .filter(|&index| left.ends_with(&right[..index]))
-        .max()
-        .unwrap_or(0)
+    // KMP only needs the prefix that fits in the captured stream tail.
+    let len = left.len().min(right.len());
+    let pattern = &right.as_bytes()[..len];
+    let tail = &left.as_bytes()[left.len() - len..];
+    fn advance(pattern: &[u8], prefix: &[usize], mut matched: usize, byte: u8) -> usize {
+        while matched > 0 && pattern[matched] != byte {
+            matched = prefix[matched - 1];
+        }
+        matched + usize::from(pattern[matched] == byte)
+    }
+
+    let mut prefix = vec![0; len];
+    for i in 1..len {
+        prefix[i] = advance(pattern, &prefix, prefix[i - 1], pattern[i]);
+    }
+    // The two slices have equal length, so a full match can only occur at the
+    // last byte. A matching UTF-8 suffix always ends on a character boundary.
+    tail.iter()
+        .fold(0, |matched, &byte| advance(pattern, &prefix, matched, byte))
 }
 
 pub(crate) fn transcript_source_has_markers(source: &str) -> bool {
-    transcript_source_has_legacy_markers(source)
-        || transcript_source_has_semantic_markers(source)
-        || source.contains(TRANSCRIPT_END_MARKER)
+    transcript_source_has_legacy_markers(source) || transcript_source_has_semantic_markers(source)
 }
 
 pub(crate) fn transcript_source_has_legacy_markers(source: &str) -> bool {
@@ -427,12 +432,37 @@ pub(crate) fn transcript_source_has_legacy_markers(source: &str) -> bool {
         || source.contains(TRANSCRIPT_END_MARKER)
 }
 
-fn transcript_source_has_v2_markers(source: &str) -> bool {
-    source.contains(TRANSCRIPT_V2_MARKER_PREFIX)
+pub(crate) fn transcript_source_has_semantic_markers(source: &str) -> bool {
+    first_semantic_marker(source).is_some()
 }
 
-pub(crate) fn transcript_source_has_semantic_markers(source: &str) -> bool {
-    transcript_source_has_v2_markers(source) || source.contains(TRANSCRIPT_V3_MARKER_PREFIX)
+pub(crate) fn first_semantic_marker(source: &str) -> Option<usize> {
+    next_semantic_transcript_marker(source, 0).map(|marker| marker.start)
+}
+
+// Walk record boundaries so literal markers in a body cannot change the format.
+// The bounds are absolute file offsets, even when the body extends past the probe.
+pub(crate) fn transcript_probe_body_range(probe: &str) -> Option<std::ops::Range<usize>> {
+    let mut position = 0;
+    while let Some(marker) = next_semantic_transcript_marker(probe, position) {
+        position = marker.start + 1;
+        match marker.format {
+            TaskTranscriptFormat::LegacyV2 => {
+                if let Ok(block) = marker.decode_block(probe) {
+                    position = block.range.end;
+                }
+            }
+            TaskTranscriptFormat::ReadableV3 => {
+                if let Ok((_, body)) = decode_v3_body_range(probe, marker.start) {
+                    if body.end >= probe.len() {
+                        return Some(body);
+                    }
+                    position = body.end;
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn encode_transcript_event(event: &TranscriptEvent) -> Result<String> {
@@ -492,127 +522,94 @@ pub(crate) struct DecodedTranscriptEventBlock {
     pub(crate) lossless_body: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Default)]
 pub(crate) struct LossyDecodedTranscript {
     pub(crate) events: Vec<TranscriptEvent>,
+    // One byte offset per event, pointing at the first fragment after coalescing.
+    pub(crate) event_offsets: Vec<usize>,
     pub(crate) had_omissions: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TranscriptRecordFormat {
-    LegacyV2,
-    ReadableV3,
-}
-
-impl TranscriptRecordFormat {
-    const ALL: [Self; 2] = [Self::LegacyV2, Self::ReadableV3];
-
-    fn marker_prefix(self) -> &'static str {
-        match self {
-            Self::LegacyV2 => TRANSCRIPT_V2_MARKER_PREFIX,
-            Self::ReadableV3 => TRANSCRIPT_V3_MARKER_PREFIX,
-        }
-    }
-
-    fn decode_block(
-        self,
-        source: &str,
-        marker_start: usize,
-    ) -> Result<DecodedTranscriptEventBlock> {
-        match self {
-            Self::LegacyV2 => decode_v2_transcript_block(source, marker_start),
-            Self::ReadableV3 => decode_v3_transcript_block(source, marker_start),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct TranscriptRecordMarker {
     start: usize,
-    format: TranscriptRecordFormat,
+    format: TaskTranscriptFormat,
+}
+
+impl TranscriptRecordMarker {
+    fn decode_block(self, source: &str) -> Result<DecodedTranscriptEventBlock> {
+        match self.format {
+            TaskTranscriptFormat::LegacyV2 => decode_v2_transcript_block(source, self.start),
+            TaskTranscriptFormat::ReadableV3 => decode_v3_transcript_block(source, self.start),
+        }
+    }
 }
 
 pub(crate) fn decode_transcript_event_blocks(
     source: &str,
 ) -> Result<Option<Vec<DecodedTranscriptEventBlock>>> {
-    if !transcript_source_has_semantic_markers(source) {
-        return Ok(None);
-    }
     let mut blocks = Vec::new();
     let mut position = 0;
     while let Some(marker) = next_semantic_transcript_marker(source, position) {
-        let block = marker.format.decode_block(source, marker.start)?;
+        let block = marker.decode_block(source)?;
         position = block.range.end;
         blocks.push(block);
     }
-    Ok(Some(blocks))
+    Ok((!blocks.is_empty()).then_some(blocks))
 }
 
 pub(crate) fn decode_transcript_events_lossy(source: &str) -> Option<LossyDecodedTranscript> {
-    if !transcript_source_has_semantic_markers(source) {
-        return None;
-    }
-    let mut events = Vec::new();
+    let mut marker = next_semantic_transcript_marker(source, 0)?;
+    let mut decoded = LossyDecodedTranscript::default();
     let mut coalesce_with_previous = true;
-    let mut had_omissions = false;
-    let mut position = 0;
-    while let Some(marker) = next_semantic_transcript_marker(source, position) {
-        let decoded = marker.format.decode_block(source, marker.start);
-        match decoded {
+    loop {
+        let next = match marker.decode_block(source) {
             Ok(block) => {
-                position = block.range.end;
-                append_transcript_event(&mut events, block.event, coalesce_with_previous);
+                decoded.append(block.event, marker.start, coalesce_with_previous);
                 coalesce_with_previous = true;
+                next_semantic_transcript_marker(source, block.range.end)
             }
             Err(_) => {
-                had_omissions = true;
-                if marker.format == TranscriptRecordFormat::ReadableV3
-                    && let Some(recovery) = recover_readable_v3_body(source, marker.start)
+                decoded.had_omissions = true;
+                let next = next_semantic_transcript_marker(source, marker.start + 1);
+                let end = next.map_or(source.len(), |marker| marker.start);
+                if marker.format == TaskTranscriptFormat::ReadableV3
+                    && let Some(recovered) = recover_readable_v3_body(&source[marker.start..end])
                 {
-                    if !recovery.body.is_empty() {
-                        append_transcript_event(
-                            &mut events,
-                            TranscriptEvent::agent(recovery.body),
-                            coalesce_with_previous,
-                        );
-                        coalesce_with_previous = true;
-                    } else {
-                        coalesce_with_previous = false;
-                    }
-                    if let Some(next_position) = recovery.next_position {
-                        position = next_position;
-                        continue;
-                    }
-                    break;
+                    decoded.append(recovered.event, marker.start, coalesce_with_previous);
+                    coalesce_with_previous = !recovered.skipped_text;
+                } else {
+                    coalesce_with_previous = false;
                 }
-                coalesce_with_previous = false;
-                position = marker
-                    .start
-                    .saturating_add(marker.format.marker_prefix().len());
+                next
             }
-        }
+        };
+        let Some(next) = next else { break };
+        marker = next;
     }
-    Some(LossyDecodedTranscript {
-        events,
-        had_omissions,
-    })
+    Some(decoded)
 }
 
 fn next_semantic_transcript_marker(
     source: &str,
     position: usize,
 ) -> Option<TranscriptRecordMarker> {
-    let rest = source.get(position..)?;
-    TranscriptRecordFormat::ALL
-        .into_iter()
-        .filter_map(|format| {
-            rest.find(format.marker_prefix())
-                .map(|offset| TranscriptRecordMarker {
-                    start: position + offset,
-                    format,
-                })
+    // Scan once, even when the rest of the file contains only one format.
+    source
+        .get(position..)?
+        .match_indices("<!--")
+        .find_map(|(offset, _)| {
+            let start = position + offset;
+            let record = &source[start..];
+            let format = if record.starts_with(TRANSCRIPT_V3_MARKER_PREFIX) {
+                TaskTranscriptFormat::ReadableV3
+            } else if record.starts_with(TRANSCRIPT_V2_MARKER_PREFIX) {
+                TaskTranscriptFormat::LegacyV2
+            } else {
+                return None;
+            };
+            Some(TranscriptRecordMarker { start, format })
         })
-        .min_by_key(|marker| marker.start)
 }
 
 fn decode_v2_transcript_block(
@@ -669,20 +666,11 @@ fn decode_v3_transcript_block(
     source: &str,
     marker_start: usize,
 ) -> Result<DecodedTranscriptEventBlock> {
-    let (metadata, body_start) = decode_v3_header(source, marker_start)?;
-    if metadata.body_encoding.is_some() {
-        bail!("malformed transcript-v3 marker: body encoding is not supported");
-    }
-    let body_bytes = metadata
-        .body_bytes
-        .ok_or_else(|| anyhow!("malformed transcript-v3 marker: missing body_bytes"))?;
-    let body_end = body_start
-        .checked_add(body_bytes)
-        .ok_or_else(|| anyhow!("malformed transcript-v3 marker: body length overflow"))?;
+    let (metadata, range) = decode_v3_body_range(source, marker_start)?;
+    let mut record_end = range.end;
     let body = source
-        .get(body_start..body_end)
+        .get(range)
         .ok_or_else(|| anyhow!("malformed transcript-v3 marker: truncated body"))?;
-    let mut record_end = body_end;
     if !body.is_empty() && !body.ends_with('\n') {
         if source.as_bytes().get(record_end) != Some(&b'\n') {
             bail!("malformed transcript-v3 marker: missing framing newline");
@@ -696,7 +684,10 @@ fn decode_v3_transcript_block(
     })
 }
 
-fn decode_v3_header(source: &str, marker_start: usize) -> Result<(TranscriptEventMetadata, usize)> {
+fn decode_v3_body_range(
+    source: &str,
+    marker_start: usize,
+) -> Result<(TranscriptEventMetadata, std::ops::Range<usize>)> {
     let metadata_start = marker_start + TRANSCRIPT_V3_MARKER_PREFIX.len();
     let marker_end = source[metadata_start..]
         .find(" -->")
@@ -709,52 +700,44 @@ fn decode_v3_header(source: &str, marker_start: usize) -> Result<(TranscriptEven
     if source.as_bytes().get(body_start) != Some(&b'\n') {
         bail!("malformed transcript-v3 marker: missing header newline");
     }
-    Ok((metadata, body_start + 1))
+    if metadata.body_encoding.is_some() {
+        bail!("malformed transcript-v3 marker: body encoding is not supported");
+    }
+    let body_bytes = metadata
+        .body_bytes
+        .ok_or_else(|| anyhow!("malformed transcript-v3 marker: missing body_bytes"))?;
+    let body_start = body_start + 1;
+    let body_end = body_start
+        .checked_add(body_bytes)
+        .ok_or_else(|| anyhow!("malformed transcript-v3 marker: body length overflow"))?;
+    Ok((metadata, body_start..body_end))
 }
 
 struct ReadableV3Recovery {
-    body: String,
-    next_position: Option<usize>,
+    event: TranscriptEvent,
+    skipped_text: bool,
 }
 
-fn recover_readable_v3_body(source: &str, marker_start: usize) -> Option<ReadableV3Recovery> {
-    let (metadata, body_start) = decode_v3_header(source, marker_start).ok()?;
-    let body_bytes = metadata.body_bytes?;
-    let available = source.len().saturating_sub(body_start);
-    if let Some(next_marker) = next_semantic_transcript_marker(source, body_start) {
-        return Some(ReadableV3Recovery {
-            body: source.get(body_start..next_marker.start)?.to_owned(),
-            next_position: Some(next_marker.start),
-        });
-    }
-    if body_bytes >= available {
-        return Some(ReadableV3Recovery {
-            body: source.get(body_start..)?.to_owned(),
-            next_position: None,
-        });
-    }
-    let body_end = body_start.checked_add(body_bytes)?;
-    let body = source.get(body_start..body_end)?;
-    (!body.is_empty() && !body.ends_with('\n') && body_end == source.len()).then(|| {
-        ReadableV3Recovery {
-            body: body.to_owned(),
-            next_position: None,
-        }
+fn recover_readable_v3_body(record: &str) -> Option<ReadableV3Recovery> {
+    let (metadata, body) = decode_v3_body_range(record, 0).ok()?;
+    let end = record.floor_char_boundary(body.end);
+    (end > body.start).then(|| ReadableV3Recovery {
+        event: metadata.into_event(record[body.start..end].to_owned()),
+        skipped_text: end < record.len(),
     })
 }
 
-fn append_transcript_event(
-    events: &mut Vec<TranscriptEvent>,
-    event: TranscriptEvent,
-    coalesce_with_previous: bool,
-) {
-    if coalesce_with_previous
-        && let Some(previous) = events.last_mut()
-        && previous.coalesces_with(&event)
-    {
-        previous.push_body(event.body());
-    } else {
-        events.push(event);
+impl LossyDecodedTranscript {
+    fn append(&mut self, event: TranscriptEvent, start: usize, coalesce: bool) {
+        if coalesce
+            && let Some(previous) = self.events.last_mut()
+            && previous.coalesces_with(&event)
+        {
+            previous.push_body(event.body());
+        } else {
+            self.events.push(event);
+            self.event_offsets.push(start);
+        }
     }
 }
 
@@ -1058,7 +1041,7 @@ mod tests {
 
         assert!(decode_transcript_events(malformed_v2).is_err());
         assert!(decode_transcript_events(malformed_v3).is_err());
-        assert!(transcript_source_has_v2_markers(malformed_v2));
+        assert!(transcript_source_has_semantic_markers(malformed_v2));
         assert!(transcript_source_has_semantic_markers(malformed_v3));
     }
 
@@ -1238,6 +1221,92 @@ mod tests {
             decoded.events,
             vec![TranscriptEvent::agent("before recovered after")]
         );
+        assert_eq!(decoded.event_offsets, [0]);
+    }
+
+    #[test]
+    fn lossy_v3_recovery_keeps_tool_identity_and_metadata() {
+        for event in [
+            TranscriptEvent::tool_call(
+                "tool/request",
+                Some("shell".into()),
+                json!({"command": "cargo test"}),
+                "partial",
+            ),
+            TranscriptEvent::tool_output(
+                Some("tool/result".into()),
+                Some("shell".into()),
+                "partial",
+            ),
+        ] {
+            let event = event
+                .with_item_id(Some("item-1".into()))
+                .with_command(Some("cargo test".into()))
+                .with_status(Some("running".into()));
+            let mut complete = event.clone();
+            complete.push_body(" missing");
+            let before = encode_transcript_event(&TranscriptEvent::agent("answer")).unwrap();
+            let encoded = encode_transcript_event(&complete).unwrap();
+            let source = format!("{before}{}", encoded.strip_suffix(" missing\n").unwrap());
+
+            assert!(decode_transcript_events(&source).is_err());
+            let decoded = decode_transcript_events_lossy(&source).unwrap();
+            assert!(decoded.had_omissions);
+            assert_eq!(decoded.events, [TranscriptEvent::agent("answer"), event]);
+            assert_eq!(decoded.event_offsets, [0, before.len()]);
+        }
+    }
+
+    #[test]
+    fn lossy_v3_recovery_caps_bytes_at_complete_characters_and_preserves_gaps() {
+        let before = encode_transcript_event(&TranscriptEvent::agent("before ")).unwrap();
+        let after = encode_transcript_event(&TranscriptEvent::agent("after")).unwrap();
+        for (len, body) in [(2, "okEXTRA"), (3, "ok🦀")] {
+            let damaged = format!(
+                "{before}{TRANSCRIPT_V3_MARKER_PREFIX}{{\"type\":\"agent\",\"body_bytes\":{len}}} -->\n{body}"
+            );
+            let at_eof = decode_transcript_events_lossy(&damaged).unwrap();
+            assert!(at_eof.had_omissions);
+            assert_eq!(at_eof.events, [TranscriptEvent::agent("before ok")]);
+
+            let source = format!("{damaged}{after}");
+            assert!(decode_transcript_events(&source).is_err());
+            let decoded = decode_transcript_events_lossy(&source).unwrap();
+            assert!(decoded.had_omissions);
+            assert_eq!(
+                decoded.events,
+                [
+                    TranscriptEvent::agent("before ok"),
+                    TranscriptEvent::agent("after"),
+                ]
+            );
+            assert_eq!(decoded.event_offsets, [0, damaged.len()]);
+        }
+    }
+
+    #[test]
+    fn lossy_v3_recovery_omits_encoded_and_unreadable_bodies_before_legacy_records() {
+        let before = encode_transcript_event(&TranscriptEvent::agent("before")).unwrap();
+        let after = encode_transcript_event_v2(&TranscriptEvent::agent("after")).unwrap();
+        for record in [
+            "{\"type\":\"agent\",\"body_bytes\":6,\"body_encoding\":\"hex\"} -->\n616263\n",
+            "{\"type\":\"agent\",\"body_bytes\":1} -->\n🦀",
+            "{\"type\":\"agent\"} -->\nno length",
+        ] {
+            let damaged = format!("{before}{TRANSCRIPT_V3_MARKER_PREFIX}{record}");
+            let source = format!("{damaged}{after}");
+            assert!(decode_transcript_events(&source).is_err());
+            let decoded = decode_transcript_events_lossy(&source).unwrap();
+            assert!(decoded.had_omissions);
+            assert_eq!(
+                decoded.events,
+                [
+                    TranscriptEvent::agent("before"),
+                    TranscriptEvent::agent("after"),
+                ]
+            );
+            assert_eq!(decoded.event_offsets, [0, damaged.len()]);
+        }
     }
 
     #[test]
@@ -1380,6 +1449,45 @@ mod tests {
             transcript_stdout_for_harness_response(stdout, None, Some("final markdown response"));
 
         assert_eq!(filtered, stdout);
+    }
+
+    #[test]
+    fn stream_overlap_matches_utf8_suffixes_and_prefixes() {
+        let samples = [
+            "", "a", "aaa", "abab", "baba", "ababa", "é", "é🦀", "🦀a", "a🦀a", "\n",
+        ];
+        for left in samples {
+            for right in samples {
+                let expected = (0..=right.len())
+                    .rev()
+                    .find(|&len| {
+                        right
+                            .get(..len)
+                            .is_some_and(|prefix| left.ends_with(prefix))
+                    })
+                    .unwrap();
+                assert_eq!(
+                    longest_suffix_prefix_overlap(left, right),
+                    expected,
+                    "{left:?} {right:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn transcript_stream_capture_matches_repetitive_output_at_the_tail_limit() {
+        let mut capture = TranscriptStreamCapture::default();
+        let kind = TranscriptStreamKind::Stdout;
+        let repeated = "a".repeat(HARNESS_OUTPUT_TAIL_CAP - 1);
+        capture.push(kind, "x");
+        capture.push(kind, &repeated);
+        assert_eq!(capture.unstreamed_text(kind, &format!("{repeated}b")), "b");
+        assert_eq!(capture.unstreamed_text(kind, "aaa\n"), "");
+        assert_eq!(
+            capture.unstreamed_text(kind, &format!("x{repeated}done")),
+            "done"
+        );
     }
 
     #[test]

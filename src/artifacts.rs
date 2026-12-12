@@ -52,18 +52,20 @@ pub(crate) use self::rework::reset_rework_descendants;
 pub(crate) use self::store::TaskExecutionLock;
 pub use self::store::{ArtifactStore, ExecutionArtifactStore};
 pub(crate) use self::transcript::{
-    DecodedTranscriptEventBlock, LossyDecodedTranscript, TRANSCRIPT_CONTEXT_COMPACTION_BODY,
+    DecodedTranscriptEventBlock, TRANSCRIPT_CONTEXT_COMPACTION_BODY,
     TRANSCRIPT_CONTEXT_COMPACTION_METHOD, TRANSCRIPT_CONTEXT_COMPACTION_NAME,
     TRANSCRIPT_END_MARKER, TRANSCRIPT_HARNESS_ANSWER_METHOD, TRANSCRIPT_HARNESS_ANSWER_NAME,
-    TranscriptStreamCapture, TranscriptStreamKind, decode_transcript_event_blocks,
-    decode_transcript_events_lossy, encode_transcript_event_for_format,
-    for_each_visible_transcript_segment, transcript_source_has_markers,
+    TRANSCRIPT_V3_MARKER_PREFIX, TranscriptStreamCapture, TranscriptStreamKind,
+    decode_transcript_event_blocks, decode_transcript_events_lossy,
+    encode_transcript_event_for_format, first_semantic_marker, for_each_visible_transcript_segment,
+    transcript_probe_body_range, transcript_source_has_markers,
     transcript_source_has_semantic_markers, transcript_stderr_for_harness_response,
     transcript_stdout_for_harness_response,
 };
 #[cfg(test)]
-pub(crate) use self::transcript::{TRANSCRIPT_STDERR_MARKER, TRANSCRIPT_STDOUT_MARKER};
-pub(crate) use self::transcript::{TRANSCRIPT_V2_MARKER_PREFIX, TRANSCRIPT_V3_MARKER_PREFIX};
+pub(crate) use self::transcript::{
+    TRANSCRIPT_STDERR_MARKER, TRANSCRIPT_STDOUT_MARKER, TRANSCRIPT_V2_MARKER_PREFIX,
+};
 pub use self::transcript::{
     TranscriptBodyEncoding, TranscriptEvent, TranscriptEventKind, TranscriptEventMetadata,
     decode_transcript_events, encode_transcript_event,

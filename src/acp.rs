@@ -343,8 +343,54 @@ struct Connection<W = ChildStdin, R = ChildStdout> {
     input: W,
     lines: Lines<BufReader<R>>,
     next_id: u64,
-    commands: BTreeMap<String, Value>,
-    opening_balances: BTreeMap<String, f64>,
+    setup: BTreeMap<String, SetupUpdates>,
+}
+
+#[derive(Default)]
+struct SetupUpdates {
+    commands: Option<Value>,
+    config: Option<Value>,
+    usd: Option<f64>,
+}
+
+impl SetupUpdates {
+    fn observe(&mut self, method: &str, update: &Value) {
+        match update["sessionUpdate"].as_str() {
+            Some("available_commands_update") if update["availableCommands"].is_array() => {
+                self.commands = Some(update["availableCommands"].clone());
+            }
+            // Load replays history. Only command advertisements describe this
+            // connection. Use the load reply and later calls for configuration.
+            _ if method == "session/load" => {}
+            Some("config_option_update") if update["configOptions"].is_array() => {
+                self.config = Some(update["configOptions"].clone());
+            }
+            _ => {
+                if let Some(total) = session_usd(update) {
+                    self.usd = Some(total);
+                }
+            }
+        }
+    }
+
+    fn apply(self, session: &mut Session, reply: &Value) -> bool {
+        let config = reply
+            .get("configOptions")
+            .filter(|v| v.is_array())
+            .cloned()
+            .or(self.config);
+        let changed = config.is_some() || self.commands.is_some() || self.usd.is_some();
+        if let Some(config) = config {
+            session.config = config;
+        }
+        if let Some(commands) = self.commands {
+            session.commands = commands;
+        }
+        if self.usd.is_some() {
+            session.last_session_usd = self.usd;
+        }
+        changed
+    }
 }
 
 impl Drop for OwnedProcess {
@@ -385,8 +431,7 @@ impl Connection {
             input,
             lines,
             next_id: 0,
-            commands: BTreeMap::new(),
-            opening_balances: BTreeMap::new(),
+            setup: BTreeMap::new(),
         })
     }
 }
@@ -434,22 +479,13 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 if msg.get("method").is_some() && msg.get("id").is_some() {
                     self.unsupported(&msg["id"]).await?;
                 } else if msg["method"] == "session/update"
-                    && msg.pointer("/params/update/sessionUpdate")
-                        == Some(&json!("available_commands_update"))
-                    && let Some(s) = msg.pointer("/params/sessionId").and_then(Value::as_str)
-                {
-                    self.commands.insert(
-                        s.to_owned(),
-                        msg["params"]["update"]["availableCommands"].clone(),
-                    );
-                }
-                if msg["method"] == "session/update"
                     && let Some(id) = msg["params"]["sessionId"].as_str()
-                    && let Some(total) = session_usd(&msg["params"]["update"])
                 {
-                    self.opening_balances.insert(id.to_owned(), total);
+                    self.setup
+                        .entry(id.to_owned())
+                        .or_default()
+                        .observe(method, &msg["params"]["update"]);
                 }
-                // session/load can replay the entire previous conversation here.
             }
         })
         .await
@@ -476,7 +512,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             .map(read_json::<Session>)
             .transpose()?;
         let new_session = prior.is_none();
-        let (id, mut config) = if let Some(prior) = &prior {
+        let (id, config) = if let Some(prior) = &prior {
             ensure!(
                 prior.cwd == turn.cwd,
                 "ACP session belongs to {}; retry explicitly in the restored workspace",
@@ -516,23 +552,16 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             (id, config)
         };
         let images = caps.pointer("/promptCapabilities/image") == Some(&Value::Bool(true));
-        let replayed_opening_balance = self.opening_balances.remove(&id);
+        let opening = self.setup.remove(&id).unwrap_or_default();
         let mut session = Session {
-            last_session_usd: if new_session {
-                replayed_opening_balance.or(Some(0.0))
-            } else {
-                prior.as_ref().and_then(|s| s.last_session_usd)
-            },
+            last_session_usd: prior.as_ref().map_or(Some(0.0), |s| s.last_session_usd),
             session_id: id,
             cwd: turn.cwd.to_owned(),
             images: Some(images),
             commands: Value::Null,
-            config: config["configOptions"].clone(),
+            config: Value::Null,
         };
-        session.commands = self
-            .commands
-            .remove(&session.session_id)
-            .unwrap_or_default();
+        opening.apply(&mut session, &config);
         if new_session {
             save_session(turn, host, &session)?;
         }
@@ -564,7 +593,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             let Some(value) = explicit.or(preference) else {
                 continue;
             };
-            if let Some(option) = find_config_option(&config["configOptions"], category) {
+            let updated = if let Some(option) = session.config_option(category) {
                 let choices = select_options(option);
                 let chosen = choices
                     .iter()
@@ -609,14 +638,11 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                         && variant.is_none()
                         && (is_antigravity_default_model(name) || is_antigravity_default_model(id));
                 }
-                if chosen["value"] != option["currentValue"] {
-                    let selection = json!({"sessionId": session.session_id, "configId": option["id"], "value": chosen["value"]});
-                    let updated = self.call("session/set_config_option", selection).await?;
-                    if updated["configOptions"].is_array() {
-                        config["configOptions"] = updated["configOptions"].clone();
-                        config_changed = true;
-                    }
+                if chosen["value"] == option["currentValue"] {
+                    continue;
                 }
+                let selection = json!({"sessionId": session.session_id, "configId": option["id"], "value": chosen["value"]});
+                self.call("session/set_config_option", selection).await?
             } else if category == "mode"
                 && let Some(modes) = config
                     .pointer("/modes/availableModes")
@@ -638,24 +664,26 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                             .flatten()
                     })
                     .with_context(|| format!("ACP session does not offer mode '{value}'"))?;
-                if current != Some(value) {
-                    self.call(
-                        "session/set_mode",
-                        json!({"sessionId":session.session_id,"modeId":value}),
-                    )
-                    .await?;
+                if current == Some(value) {
+                    continue;
                 }
+                self.call(
+                    "session/set_mode",
+                    json!({"sessionId":session.session_id,"modeId":value}),
+                )
+                .await?
             } else if explicit.is_some() && (category != "mode" || turn.plan) {
                 bail!("ACP session does not offer {category} '{value}'");
-            }
-        }
-        // Load replay was drained above. A balance received during configuration is fresh.
-        if let Some(total) = self.opening_balances.remove(&session.session_id) {
-            session.last_session_usd = Some(total);
-            config_changed = true;
+            } else {
+                continue;
+            };
+            config_changed |= self
+                .setup
+                .remove(&session.session_id)
+                .unwrap_or_default()
+                .apply(&mut session, &updated);
         }
         if config_changed || !new_session {
-            session.config = config["configOptions"].clone();
             save_session(turn, host, &session)?;
         }
         Ok((session, images))
@@ -791,12 +819,18 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     let mut pending: Option<(AcpDialog, PendingAnswer)> = None;
     let mut calls = BTreeMap::<String, Value>::new();
     let mut assistant_message = None::<String>;
-    let mut after_tool = false;
     let mut outstanding_prompts = BTreeMap::from([(id, PromptKind::Primary)]);
     let mut idle_recoveries = 0;
     let idle_timeout = host.idle_timeout();
     loop {
-        if outstanding_prompts.is_empty() && pending.is_none() && dialogs.is_empty() {
+        if outstanding_prompts.is_empty()
+            && pending.is_none()
+            && dialogs.is_empty()
+            && turn
+                .steer
+                .as_ref()
+                .is_none_or(mpsc::UnboundedReceiver::is_empty)
+        {
             result.usage.tool_calls = calls.len() as u64;
             return Ok(result);
         }
@@ -811,18 +845,31 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
             _=token.cancelled()=>TurnEvent::Cancel,
             answer=async{pending.as_mut().expect("pending dialog").1.as_mut().await},if pending.is_some()=>TurnEvent::Answer(answer?),
             input = async { turn.steer.as_mut().expect("steer channel").recv().await },
-                if turn.steer.is_some() && pending.is_none() && dialogs.is_empty() => TurnEvent::Steer(input),
+                if turn.steer.is_some() && pending.is_none() && dialogs.is_empty() => {
+                    let Some(input) = input else {
+                        turn.steer = None;
+                        continue;
+                    };
+                    host.event(TranscriptEvent::tool_output(
+                        Some("acp/steer".into()),
+                        Some("Steer".into()),
+                        crate::log_redaction::redact_secrets(&input),
+                    ))?;
+                    TurnEvent::Prompt(PromptKind::Steer, input)
+                },
             msg=client.read()=>TurnEvent::Message(msg?),
-            _=tokio::time::sleep(idle_timeout.unwrap_or_default()), if idle_timeout.is_some() && pending.is_none() => TurnEvent::Idle,
-        };
-        match event {
-            TurnEvent::Idle => {
+            _=tokio::time::sleep(idle_timeout.unwrap_or_default()), if idle_timeout.is_some() && pending.is_none() => {
                 let continuation = host.recover_idle(idle_recoveries)?;
                 idle_recoveries += 1;
-                let params = json!({"sessionId":session.session_id, "prompt":[{"type":"text","text":continuation}]});
+                TurnEvent::Prompt(PromptKind::Recovery, continuation)
+            },
+        };
+        match event {
+            TurnEvent::Prompt(kind, input) => {
+                let params = json!({"sessionId":session.session_id, "prompt":[{"type":"text","text":input}]});
                 invalidate_balance(&turn, host, &mut session)?;
                 let id = client.start("session/prompt", params).await?;
-                outstanding_prompts.insert(id, PromptKind::Recovery);
+                outstanding_prompts.insert(id, kind);
                 usage.start_prompt(id, &session, turn.options.model.as_deref());
                 usage
                     .publish(&mut result, &turn, &mut session, host)
@@ -856,25 +903,6 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                         result.question = Some(question);
                         return Ok(result);
                     }
-                }
-            }
-            TurnEvent::Steer(input) => {
-                if let Some(input) = input {
-                    host.event(TranscriptEvent::tool_output(
-                        Some("acp/steer".into()),
-                        Some("Steer".into()),
-                        crate::log_redaction::redact_secrets(&input),
-                    ))?;
-                    let params = json!({"sessionId":session.session_id, "prompt":[{"type":"text","text":input}]});
-                    invalidate_balance(&turn, host, &mut session)?;
-                    let steer_id = client.start("session/prompt", params).await?;
-                    outstanding_prompts.insert(steer_id, PromptKind::Steer);
-                    usage.start_prompt(steer_id, &session, turn.options.model.as_deref());
-                    usage
-                        .publish(&mut result, &turn, &mut session, host)
-                        .await?;
-                } else {
-                    turn.steer = None
                 }
             }
             TurnEvent::Message(mut msg) => {
@@ -925,16 +953,20 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                         merge_tool_update(&mut action, &params["toolCall"]);
                         msg["params"]["toolCall"] = action;
                     }
-                    if let Some(dialog) =
-                        AcpDialog::new(&msg, turn.options, turn.read_only, turn.cwd)?
-                    {
-                        if let Some(value) = host.immediate_answer(&dialog)? {
-                            client.send(json!({"id":dialog.id,"result":value})).await?;
-                        } else {
-                            dialogs.push_back(dialog);
+                    match AcpDialog::new(&msg, turn.options, turn.read_only, turn.cwd) {
+                        Ok(Some(dialog)) => {
+                            if let Some(value) = host.immediate_answer(&dialog)? {
+                                client.send(json!({"id":dialog.id,"result":value})).await?;
+                            } else {
+                                dialogs.push_back(dialog);
+                            }
                         }
-                    } else {
-                        client.unsupported(&msg["id"]).await?;
+                        Ok(None) => client.unsupported(&msg["id"]).await?,
+                        Err(_) => {
+                            client.send(json!({"id":msg["id"],"error":{
+                                "code":-32602,"message":"Invalid ACP form schema. Supply an object schema with local references."
+                            }})).await?;
+                        }
                     }
                 } else if method == "session/update" {
                     let u = &params["update"];
@@ -946,14 +978,12 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                                 .filter(|s| !s.is_empty())
                             {
                                 let message_id = u["messageId"].as_str();
-                                if after_tool
-                                    || message_id
-                                        .is_some_and(|id| assistant_message.as_deref() != Some(id))
+                                if message_id
+                                    .is_some_and(|id| assistant_message.as_deref() != Some(id))
                                 {
                                     flush_agent_text(host, pending_text)?;
                                     result.text.clear();
                                 }
-                                after_tool = false;
                                 if let Some(id) = message_id {
                                     assistant_message = Some(id.to_owned());
                                 }
@@ -964,7 +994,8 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                         Some("tool_call" | "tool_call_update") => {
                             if u["sessionUpdate"] == "tool_call" {
                                 flush_agent_text(host, pending_text)?;
-                                after_tool = true;
+                                result.text.clear();
+                                assistant_message = None;
                             }
                             if let Some(event) = tool_event(&mut calls, u) {
                                 host.event(event)?;
@@ -999,10 +1030,9 @@ enum PromptKind {
 }
 
 enum TurnEvent {
-    Idle,
+    Prompt(PromptKind, String),
     Cancel,
     Answer(DialogAnswer),
-    Steer(Option<String>),
     Message(Value),
 }
 

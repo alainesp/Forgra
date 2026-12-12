@@ -142,10 +142,9 @@ fn read_pty_snapshot(
     let mut screen = vt100::Parser::new(32, 120, 0);
     let mut queries = HeadlessTerminalQueryHandler::default();
     let deadline = Instant::now() + timeout;
-    let result = (|| loop {
-        anyhow::ensure!(!shutdown.is_cancelled(), "agy quota probe cancelled");
-        if output.exists() {
-            return crate::artifacts::read_json(output);
+    let stopped = (|| loop {
+        if shutdown.is_cancelled() || output.exists() {
+            break Ok(());
         }
         if Instant::now() >= deadline {
             bail!("Timed out waiting for the agy status line to report quotas.");
@@ -160,14 +159,28 @@ fn read_pty_snapshot(
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => bail!("agy exited before reporting quotas."),
         }
-        if child.try_wait()?.is_some() && !output.exists() {
+        if child.try_wait()?.is_some() {
             bail!("agy exited before reporting quotas.");
         }
     })();
     drop(rx);
     tree.terminate(killer.as_mut(), LABEL)?;
     child.wait()?;
-    result
+    probe_result(output, shutdown, stopped)
+}
+
+// The callback can publish between the last poll and any terminal event.
+// Resolve the race once, after the probe and its descendants have stopped.
+fn probe_result(
+    output: &Path,
+    shutdown: &CancellationToken,
+    stopped: Result<()>,
+) -> Result<Snapshot> {
+    anyhow::ensure!(!shutdown.is_cancelled(), "agy quota probe cancelled");
+    if !output.exists() {
+        stopped?;
+    }
+    crate::artifacts::read_json(output)
 }
 
 fn prompt_requirement(screen: &str) -> Option<&'static str> {
@@ -200,6 +213,34 @@ mod tests {
 
     const FAKE_SCENARIO: &str = "FORGRA_FAKE_AGY_SCENARIO";
 
+    fn publish_sample(output: &Path) {
+        capture_status_line(br#"{"email":"private@example.com","model":{"id":"Gemini","effort":"high"},"quota":{"gemini-weekly":{"remaining_fraction":0.5,"reset_in_seconds":120}}}"#.as_slice(), output).unwrap();
+    }
+
+    #[test]
+    fn publication_between_poll_and_terminal_failure_wins_except_on_shutdown() {
+        let scratch = tempfile::tempdir().unwrap();
+        let output = scratch.path().join("quota.json");
+        let shutdown = CancellationToken::new();
+        let stopped = || Err(anyhow::anyhow!("terminal stopped"));
+        assert_eq!(
+            probe_result(&output, &shutdown, stopped())
+                .unwrap_err()
+                .to_string(),
+            "terminal stopped"
+        );
+        publish_sample(&output);
+        let sample = probe_result(&output, &shutdown, stopped()).unwrap();
+        assert_eq!(sample.quota["gemini-weekly"].remaining_fraction, Some(0.5));
+        shutdown.cancel();
+        assert!(
+            probe_result(&output, &shutdown, stopped())
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+    }
+
     // The subprocess behaves like the interactive CLI before its first prompt.
     #[test]
     #[ignore]
@@ -207,13 +248,13 @@ mod tests {
         let Ok(scenario) = env::var(FAKE_SCENARIO) else {
             return;
         };
+        if scenario.starts_with("quota") {
+            publish_sample(Path::new(&env::var_os(OUTPUT).unwrap()));
+        }
         match scenario.as_str() {
-            "quota" => {
-                let path = env::var_os(OUTPUT).unwrap();
-                capture_status_line(br#"{"email":"private@example.com","model":{"id":"Gemini","effort":"high"},"quota":{"gemini-weekly":{"remaining_fraction":0.5,"reset_in_seconds":120}}}"#.as_slice(), Path::new(&path)).unwrap();
-            }
-            "trust" => println!("Do you trust the files in this folder?"),
-            "login" => println!("Sign in with Google to continue"),
+            "exit" | "quota-exit" => return,
+            "trust" | "quota-trust" => println!("Do you trust the files in this folder?"),
+            "login" | "quota-login" => println!("Sign in with Google to continue"),
             "cancel" => {
                 let path = env::var_os(OUTPUT).unwrap();
                 std::fs::write(Path::new(&path).with_extension("ready"), []).unwrap();
@@ -226,7 +267,17 @@ mod tests {
     #[test]
     fn antigravity_limits_probe_extracts_only_quota_and_stops_at_prompts_or_deadline() {
         let scratch = tempfile::tempdir().unwrap();
-        for scenario in ["quota", "trust", "login", "timeout", "cancel"] {
+        for scenario in [
+            "quota",
+            "quota-exit",
+            "quota-trust",
+            "quota-login",
+            "exit",
+            "trust",
+            "login",
+            "timeout",
+            "cancel",
+        ] {
             let mut command = CommandBuilder::new(env::current_exe().unwrap());
             command.args([
                 "--ignored",
@@ -259,13 +310,14 @@ mod tests {
                 read_pty_snapshot(command, &output, deadline, &shutdown)
             });
             match scenario {
-                "quota" => {
+                "quota" | "quota-exit" | "quota-trust" | "quota-login" => {
                     let snapshot = result.unwrap();
                     assert_eq!(snapshot.model.unwrap().id.as_deref(), Some("Gemini"));
                     assert_eq!(snapshot.quota["gemini-weekly"].resets_at(100), Some(220));
                     let written = std::fs::read_to_string(output).unwrap();
                     assert!(!written.contains("private") && !written.contains("effort"));
                 }
+                "exit" => assert!(result.unwrap_err().to_string().contains("exited")),
                 "trust" => assert!(result.unwrap_err().to_string().contains("workspace trust")),
                 "login" => assert!(result.unwrap_err().to_string().contains("requires sign-in")),
                 "cancel" => assert!(result.unwrap_err().to_string().contains("cancelled")),

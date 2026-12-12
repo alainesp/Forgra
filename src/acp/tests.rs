@@ -11,8 +11,45 @@ fn wire(stream: DuplexStream) -> Wire {
         lines: BufReader::new(read).lines(),
         process: None,
         next_id: 0,
-        commands: Default::default(),
-        opening_balances: Default::default(),
+        setup: Default::default(),
+    }
+}
+
+fn wires() -> (Wire, Wire) {
+    let (a, b) = tokio::io::duplex(16384);
+    (wire(a), wire(b))
+}
+
+fn test_host() -> (TestHost, mpsc::UnboundedReceiver<(Value, ReplySender)>) {
+    let (questions, rx) = mpsc::unbounded_channel();
+    let host = TestHost {
+        idle_timeout: None,
+        opened: false,
+        snapshots: vec![],
+        usage_receipts: None,
+        events: vec![],
+        questions,
+    };
+    (host, rx)
+}
+
+fn test_turn<'a>(
+    cwd: &'a Utf8Path,
+    environment: &'a ProjectCommandEnvironment,
+    options: &'a HarnessOptions,
+) -> Turn<'a> {
+    Turn {
+        cwd,
+        environment,
+        options,
+        read_only: true,
+        plan: false,
+        prompt: "start",
+        images: &[],
+        session_file: None,
+        resume: false,
+        cancellation: CancellationToken::new(),
+        steer: None,
     }
 }
 
@@ -81,11 +118,137 @@ async fn permission(server: &mut Wire, id: u64) {
     server.send(json!({"id":id,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"kind":"other","title":"Inspect"},"options":[{"name":"Allow once","optionId":"ok","kind":"allow_once"}]}})).await.unwrap();
 }
 
+async fn finish(server: &mut Wire, prompt: &Value, usage: Value) {
+    server
+        .send(json!({"id":prompt["id"],"result":{"stopReason":"end_turn","usage":usage}}))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn setup_notifications_drive_later_selections_and_survive_empty_replies() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (mut client, mut server) = wires();
+    let (mut host, _) = test_host();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions {
+        model: Some("second".into()),
+        effort: Some("high".into()),
+        ..Default::default()
+    };
+    let turn = test_turn(&root, &env, &opts);
+    let script = async {
+        let init = server.read().await.unwrap();
+        server
+            .send(json!({"id":init["id"],"result":{"protocolVersion":1}}))
+            .await
+            .unwrap();
+        let new = server.read().await.unwrap();
+        let mut config =
+            json!([{"id":"model","currentValue":"first","options":[{"value":"second"}]}]);
+        update(
+            &mut server,
+            json!({"sessionUpdate":"config_option_update","configOptions":config}),
+        )
+        .await;
+        update(&mut server, json!({"sessionUpdate":"available_commands_update","availableCommands":[{"name":"early"}]})).await;
+        server
+            .send(json!({"id":new["id"],"result":{"sessionId":"s"}}))
+            .await
+            .unwrap();
+        let model = server.read().await.unwrap();
+        assert_eq!(model["params"]["value"], "second");
+        config[0]["currentValue"] = json!("second");
+        config
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"thought_level","currentValue":"low","options":[{"value":"high"}]}));
+        update(
+            &mut server,
+            json!({"sessionUpdate":"config_option_update","configOptions":config}),
+        )
+        .await;
+        server
+            .send(json!({"id":model["id"],"result":{}}))
+            .await
+            .unwrap();
+        let effort = server.read().await.unwrap();
+        assert_eq!(effort["params"]["value"], "high");
+        update(&mut server, json!({"sessionUpdate":"available_commands_update","availableCommands":[{"name":"/late"}]})).await;
+        server.send(json!({"method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"config_option_update","configOptions":[]}}})).await.unwrap();
+        server
+            .send(json!({"id":effort["id"],"result":{}}))
+            .await
+            .unwrap();
+    };
+    let (opened, ()) = tokio::join!(client.open(&turn, &mut host), script);
+    let (session, _) = opened.unwrap();
+    assert_eq!(session.current_value("model"), Some("second"));
+    assert_eq!(session.current_value("thought_level"), Some("low"));
+    assert_eq!(
+        session.available_commands(),
+        [("late".into(), String::new())]
+    );
+}
+
+#[tokio::test]
+async fn dialog_drains_queued_steer_after_primary_finishes_and_tool_clears_progress() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (mut client, mut server) = wires();
+    let (mut host, mut dialogs) = test_host();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let (steer, rx) = mpsc::unbounded_channel();
+    let turn = Turn {
+        steer: Some(rx),
+        ..test_turn(&root, &env, &opts)
+    };
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let primary = server.read().await.unwrap();
+        update(
+            &mut server,
+            json!({"sessionUpdate":"agent_message_chunk","content":{"text":"progress"}}),
+        )
+        .await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"tool_call","toolCallId":"tool"}),
+        )
+        .await;
+        permission(&mut server, 100).await;
+        let (_, answer) = dialogs.recv().await.unwrap();
+        steer.send("continue".into()).unwrap();
+        finish(&mut server, &primary, Value::Null).await;
+        // The unsupported request is a barrier behind the primary reply.
+        server
+            .send(json!({"id":101,"method":"unknown","params":{"sessionId":"s"}}))
+            .await
+            .unwrap();
+        assert_eq!(server.read().await.unwrap()["error"]["code"], -32601);
+        answer.send(json!({})).unwrap();
+        assert_eq!(server.read().await.unwrap()["id"], 100);
+        let follow_up = server.read().await.unwrap();
+        assert_eq!(follow_up["params"]["prompt"][0]["text"], "continue");
+        finish(&mut server, &follow_up, Value::Null).await;
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    let outcome = outcome.unwrap();
+    assert_eq!(outcome.text, "");
+    assert_eq!(outcome.request_usage.len(), 2);
+    assert!(host.events.iter().any(|event| event.body() == "progress"));
+}
+
 #[tokio::test]
 async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
-    let (a, b) = tokio::io::duplex(16384);
-    let mut client = wire(a);
-    let mut server = wire(b);
+    let (mut client, mut server) = wires();
     let (_tmp, root) = crate::test_support::temp_utf8_dir();
     let path = root.join("acp.json");
     write_json(
@@ -101,29 +264,14 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
     )
     .unwrap();
     let (steer, rx) = mpsc::unbounded_channel();
-    let (qtx, mut qrx) = mpsc::unbounded_channel();
-    let mut host = TestHost {
-        idle_timeout: None,
-        opened: false,
-        snapshots: vec![],
-        usage_receipts: None,
-        events: vec![],
-        questions: qtx,
-    };
+    let (mut host, mut qrx) = test_host();
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
     let turn = Turn {
-        cwd: &root,
-        environment: &env,
-        options: &opts,
-        read_only: true,
-        plan: false,
-        prompt: "start",
-        images: &[],
         session_file: Some(&path),
         resume: true,
-        cancellation: CancellationToken::new(),
         steer: Some(rx),
+        ..test_turn(&root, &env, &opts)
     };
     let script = async {
         boot(&mut server, "session/load").await;
@@ -206,34 +354,16 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
 
 #[tokio::test]
 async fn cancel_with_pending_permission_discards_its_reply() {
-    let (a, b) = tokio::io::duplex(8192);
-    let mut c = wire(a);
-    let mut s = wire(b);
+    let (mut c, mut s) = wires();
     let (_tmp, root) = crate::test_support::temp_utf8_dir();
-    let (q, mut questions) = mpsc::unbounded_channel();
-    let mut host = TestHost {
-        idle_timeout: None,
-        opened: false,
-        snapshots: vec![],
-        usage_receipts: None,
-        events: vec![],
-        questions: q,
-    };
+    let (mut host, mut questions) = test_host();
     let token = CancellationToken::new();
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
     let turn = Turn {
-        cwd: &root,
-        environment: &env,
-        options: &opts,
         read_only: false,
-        plan: false,
-        prompt: "start",
-        images: &[],
-        session_file: None,
-        resume: false,
         cancellation: token.clone(),
-        steer: None,
+        ..test_turn(&root, &env, &opts)
     };
     let script = async {
         boot(&mut s, "session/new").await;
@@ -273,9 +403,7 @@ async fn failed_session_binding_or_missing_provider_session_never_sends_a_prompt
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
     for resume in [false, true] {
-        let (a, b) = tokio::io::duplex(8192);
-        let mut client = wire(a);
-        let mut server = wire(b);
+        let (mut client, mut server) = wires();
         let path = if resume {
             root.join("acp.json")
         } else {
@@ -295,27 +423,12 @@ async fn failed_session_binding_or_missing_provider_session_never_sends_a_prompt
             )
             .unwrap();
         }
-        let (questions, _rx) = mpsc::unbounded_channel();
-        let mut host = TestHost {
-            idle_timeout: None,
-            opened: false,
-            snapshots: vec![],
-            usage_receipts: None,
-            events: vec![],
-            questions,
-        };
+        let (mut host, _rx) = test_host();
         let turn = Turn {
-            cwd: &root,
-            environment: &env,
-            options: &opts,
-            read_only: true,
-            plan: false,
             prompt: "saved prompt",
-            images: &[],
             session_file: Some(&path),
             resume,
-            cancellation: CancellationToken::new(),
-            steer: None,
+            ..test_turn(&root, &env, &opts)
         };
         let script = async {
             if resume {
@@ -358,6 +471,184 @@ fn plan_question_dialog(edit_schema: impl FnOnce(&mut Value)) -> AcpDialog {
     )
     .unwrap()
     .unwrap()
+}
+
+fn form_request(schema: &Value) -> Value {
+    json!({"id":87,"method":"elicitation/create","params":{
+        "sessionId":"s","message":"Configure","requestedSchema":schema
+    }})
+}
+
+fn form_dialog(schema: &Value) -> AcpDialog {
+    AcpDialog::new(
+        &form_request(schema),
+        &HarnessOptions::default(),
+        false,
+        Utf8Path::new("."),
+    )
+    .unwrap()
+    .unwrap()
+}
+
+fn live_answer(selected_index: usize, notes: &str) -> HarnessLiveAnswer {
+    HarnessLiveAnswer {
+        selected_index,
+        notes: Some(notes.to_owned()),
+        answer: Value::Null,
+    }
+}
+
+#[tokio::test]
+async fn bad_forms_and_unusable_permissions_reply_without_opening_a_dialog() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let external = root.join("external.json");
+    write_json(&external, &json!({"type":"object"})).unwrap();
+    let file_url = url::Url::from_file_path(&external).unwrap();
+    let (mut client, mut server) = wires();
+    let (mut host, mut dialogs) = test_host();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = test_turn(&root, &env, &opts);
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let prompt = server.read().await.unwrap();
+        for schema in [
+            Value::Null,
+            json!({"type":"string"}),
+            json!({"$defs":{"text":{"type":"string"}},"$ref":"#/$defs/text"}),
+            json!({"type":"object","definitions":{"alias":{"$ref":"#/definitions/value"},
+                "value":{"type":["string","null"]}},"$ref":"#/definitions/alias"}),
+            json!({"$defs":{"text":{"$anchor":"text","type":"string"}},"$ref":"#text"}),
+            json!({"type":"object","properties":[]}),
+            json!({"type":"object","properties":{"n":{"type":"invalid"}}}),
+            json!({"type":"object","properties":{"n":{"$ref":"#/$defs/missing"}}}),
+            json!({"type":"object","properties":{"n":{"$ref":"https://example.invalid/schema"}}}),
+            json!({"type":"object","$ref":file_url.as_str()}),
+        ] {
+            // A resumed decline would bypass validation of the supplied content.
+            let decline = encode_dialog_selection(json!({"index":2}));
+            assert!(validate_form_answer(&schema, decline).is_err(), "{schema}");
+            server.send(form_request(&schema)).await.unwrap();
+            let error = server.read().await.unwrap();
+            assert_eq!(error["id"], 87);
+            assert_eq!(error["error"]["code"], -32602, "{schema}");
+        }
+        for options in [
+            json!([]),
+            json!([{"name":"Allow","optionId":" "}]),
+            json!([{"name":"Allow","optionId":"id"},{"name":"Deny","optionId":"id"}]),
+        ] {
+            server
+                .send(json!({"id":88,"method":"session/request_permission",
+                "params":{"sessionId":"s","options":options}}))
+                .await
+                .unwrap();
+            let cancelled = server.read().await.unwrap();
+            assert_eq!(cancelled["id"], 88);
+            assert_eq!(cancelled["result"]["outcome"]["outcome"], "cancelled");
+        }
+        server
+            .send(form_request(&json!({"type":"object"})))
+            .await
+            .unwrap();
+        let (id, reply) = dialogs.recv().await.unwrap();
+        assert_eq!(id, 87);
+        reply.send(json!({"action":"decline"})).unwrap();
+        assert_eq!(server.read().await.unwrap()["result"]["action"], "decline");
+        finish(&mut server, &prompt, Value::Null).await;
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn mixed_choices_keep_typed_values_and_root_definitions() {
+    let schema = json!({
+        "type":"object",
+        "$defs":{
+            "count":{"type":"integer","minimum":1},
+            "disabled":{"const":false,"title":"Disabled"},
+            "answer":{"$anchor":"answer","title":"Preset","const":42},
+            "alias":{"$ref":"#answer"},
+            "preset":{"anyOf":[{"$ref":"#/$defs/alias"},{"type":"string"}]}
+        },
+        "properties":{
+            "count":{"oneOf":[{"$ref":"#/$defs/disabled"},{"$ref":"#/$defs/count"}]},
+            "extra":{"$ref":"#/$defs/count"},
+            "preset":{"$ref":"#/$defs/preset"}
+        },
+        "required":["count","preset"]
+    });
+    let dialog = form_dialog(&schema);
+    let mut steps = [
+        ("Enter value", "0"),
+        ("Enter value", "7"),
+        ("Skip", ""),
+        ("Preset", ""),
+        ("Submit", ""),
+    ]
+    .into_iter();
+    let reply = dialog
+        .interact(|q| {
+            let (action, notes) = steps.next().expect("unexpected prompt");
+            if matches!(action, "Enter value" | "Preset") {
+                assert_eq!(q.options[0].label, "Enter value");
+                assert_eq!(
+                    q.options[1].label,
+                    if action == "Preset" {
+                        "Preset"
+                    } else {
+                        "Disabled"
+                    }
+                );
+            }
+            let index = q.options.iter().position(|o| o.label == action).unwrap();
+            std::future::ready(Ok(live_answer(index, notes)))
+        })
+        .await
+        .unwrap();
+    assert!(steps.next().is_none());
+    let values = json!({"count":7,"preset":42});
+    let accepted = validate_form_answer(&schema, values.clone()).unwrap();
+    assert_eq!(accepted, json!({"action":"accept","content":values}));
+    assert!(matches!(reply, DialogAnswer::Reply(v) if v == accepted));
+}
+
+#[tokio::test]
+async fn whole_form_retries_invalid_json_and_schema_errors_with_local_references() {
+    let schema = json!({
+        "definitions":{"answer":{"type":"object","required":["note"],"properties":{"note":{"type":"string"}}}},
+        "$ref":"#/definitions/answer"
+    });
+    let dialog = form_dialog(&schema);
+    let mut answers = ["{", "{}", r#"{"note":"hello"}"#].into_iter().enumerate();
+    let result = dialog
+        .interact(|q| {
+            let (attempt, text) = answers.next().expect("unexpected retry");
+            assert_eq!(q.options[0].label, "Submit form");
+            assert_eq!(q.question.contains("Form validation failed"), attempt > 0);
+            std::future::ready(Ok(live_answer(0, text)))
+        })
+        .await
+        .unwrap();
+    assert!(answers.next().is_none());
+    assert!(
+        matches!(result, DialogAnswer::Reply(v) if v == json!({"action":"accept","content":{"note":"hello"}}))
+    );
+    for (index, action) in [(1, "decline"), (2, "cancel")] {
+        let result = form_dialog(&json!({"type":"object","properties":{}}))
+            .interact(|_| std::future::ready(Ok(live_answer(index, ""))))
+            .await
+            .unwrap();
+        assert!(matches!(result, DialogAnswer::Reply(v) if v == json!({"action":action})));
+    }
 }
 
 #[tokio::test]
@@ -548,19 +839,11 @@ async fn form_preserves_ids_choice_values_types_and_optional_omissions() {
 
 #[tokio::test]
 async fn acp_idle_recovers_once_after_user_answer_then_reports_stall() {
-    let (a, b) = tokio::io::duplex(8192);
-    let (mut client, mut server) = (wire(a), wire(b));
+    let (mut client, mut server) = wires();
     let (_temp, root) = crate::test_support::temp_utf8_dir();
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (mut host, mut rx) = test_host();
     let idle = Duration::from_millis(80);
-    let mut host = TestHost {
-        idle_timeout: Some(idle),
-        opened: false,
-        snapshots: vec![],
-        usage_receipts: None,
-        events: vec![],
-        questions: tx,
-    };
+    host.idle_timeout = Some(idle);
     let turn = Turn {
         cwd: &root,
         environment: &ProjectCommandEnvironment::default(),
@@ -600,32 +883,15 @@ async fn acp_idle_recovers_once_after_user_answer_then_reports_stall() {
 
 #[tokio::test]
 async fn idle_recovery_rpc_error_fails_turn_instead_of_declined_steer() {
-    let (a, b) = tokio::io::duplex(8192);
-    let (mut client, mut server) = (wire(a), wire(b));
+    let (mut client, mut server) = wires();
     let (_temp, root) = crate::test_support::temp_utf8_dir();
-    let (tx, _rx) = mpsc::unbounded_channel();
-    let mut host = TestHost {
-        idle_timeout: Some(Duration::from_millis(40)),
-        opened: false,
-        snapshots: vec![],
-        usage_receipts: None,
-        events: vec![],
-        questions: tx,
-    };
+    let (mut host, _rx) = test_host();
+    host.idle_timeout = Some(Duration::from_millis(40));
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
     let turn = Turn {
-        cwd: &root,
-        environment: &env,
-        options: &opts,
         read_only: false,
-        plan: false,
-        prompt: "start",
-        images: &[],
-        session_file: None,
-        resume: false,
-        cancellation: CancellationToken::new(),
-        steer: None,
+        ..test_turn(&root, &env, &opts)
     };
     let script = async {
         boot(&mut server, "session/new").await;
@@ -736,8 +1002,7 @@ async fn antigravity_selects_only_advertised_defaults_before_the_first_prompt() 
             Some("ACP thought_level selection"),
         ),
     ] {
-        let (a, b) = tokio::io::duplex(8192);
-        let (mut client, mut server) = (wire(a), wire(b));
+        let (mut client, mut server) = wires();
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let path = root.join("acp.json");
         if resume {
@@ -754,14 +1019,7 @@ async fn antigravity_selects_only_advertised_defaults_before_the_first_prompt() 
             )
             .unwrap();
         }
-        let mut host = TestHost {
-            idle_timeout: None,
-            opened: false,
-            snapshots: vec![],
-            usage_receipts: None,
-            events: vec![],
-            questions: mpsc::unbounded_channel().0,
-        };
+        let (mut host, _) = test_host();
         let opts = HarnessOptions {
             model: explicit_model.map(str::to_owned),
             effort: explicit_effort.map(str::to_owned),
@@ -769,17 +1027,10 @@ async fn antigravity_selects_only_advertised_defaults_before_the_first_prompt() 
         };
         let env = ProjectCommandEnvironment::default();
         let turn = Turn {
-            cwd: &root,
-            environment: &env,
-            options: &opts,
-            read_only: true,
-            plan: false,
             prompt: "hello",
-            images: &[],
             session_file: Some(&path),
             resume,
-            cancellation: CancellationToken::new(),
-            steer: None,
+            ..test_turn(&root, &env, &opts)
         };
         let script = async move {
             let init = server.read().await.unwrap();
@@ -861,18 +1112,9 @@ async fn antigravity_selects_only_advertised_defaults_before_the_first_prompt() 
 
 #[tokio::test]
 async fn antigravity_open_sets_advertised_model_then_effort_and_custom_non_plan_mode() {
-    let (a, b) = tokio::io::duplex(8192);
-    let (mut client, mut server) = (wire(a), wire(b));
+    let (mut client, mut server) = wires();
     let (_temp, root) = crate::test_support::temp_utf8_dir();
-    let (tx, _rx) = mpsc::unbounded_channel();
-    let mut host = TestHost {
-        idle_timeout: None,
-        opened: false,
-        snapshots: vec![],
-        usage_receipts: None,
-        events: vec![],
-        questions: tx,
-    };
+    let (mut host, _rx) = test_host();
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions {
         model: Some("Gemini 4 Neon".into()),
@@ -880,17 +1122,9 @@ async fn antigravity_open_sets_advertised_model_then_effort_and_custom_non_plan_
         ..Default::default()
     };
     let turn = Turn {
-        cwd: &root,
-        environment: &env,
-        options: &opts,
         read_only: false,
-        plan: false,
         prompt: "hello",
-        images: &[],
-        session_file: None,
-        resume: false,
-        cancellation: CancellationToken::new(),
-        steer: None,
+        ..test_turn(&root, &env, &opts)
     };
     let config_options = json!([
         {
@@ -1179,6 +1413,50 @@ fn permission_replies_use_only_the_grants_allowed_by_the_effective_policy() {
             .automatic
     };
     let selected = |id| Some(json!({"outcome":{"outcome":"selected","optionId":id}}));
+    for choices in [
+        vec![],
+        vec![json!({"optionId":"  ","name":"Allow","kind":"allow_once"})],
+        vec![
+            once.clone(),
+            json!({"optionId":"one","name":"Deny","kind":"reject_once"}),
+        ],
+    ] {
+        for policy in [
+            ApprovalPolicy::AskUser,
+            ApprovalPolicy::Auto,
+            ApprovalPolicy::FullAccess,
+        ] {
+            assert_eq!(
+                reply(policy, false, &tool, &choices),
+                Some(json!({"outcome":{"outcome":"cancelled"}}))
+            );
+        }
+    }
+    let conflicting_edit =
+        json!({"kind":"edit","rawInput":{"Path":"README.md","TargetFile":"other.md"}});
+    for action in [
+        &conflicting_edit,
+        &json!({"kind":"edit","rawInput":{"AbsolutePath":"README.md","path":"other.md"}}),
+        &json!({"kind":"execute","rawInput":{"CommandLine":"git status","command":"cargo check"}}),
+        &json!({"kind":"execute","rawInput":{"command":"git status","Cwd":".","cwd":"other"}}),
+        &json!({"kind":"execute","rawInput":{"command":"git status","Cwd":123}}),
+    ] {
+        let choices = [once.clone(), reject.clone()];
+        assert_eq!(reply(ApprovalPolicy::Auto, false, action, &choices), None);
+        assert_eq!(
+            reply(ApprovalPolicy::FullAccess, false, action, &choices),
+            selected("one")
+        );
+    }
+    assert_eq!(
+        reply(
+            ApprovalPolicy::Auto,
+            true,
+            &conflicting_edit,
+            &[once.clone(), reject.clone()]
+        ),
+        selected("deny")
+    );
     let both = [always.clone(), once];
     for read_only in [false, true] {
         assert_eq!(
@@ -1241,7 +1519,7 @@ fn permission_decision_supports_absolute_path_and_normalized_locations() {
                 "sessionId": "s",
                 "toolCall": {
                     "kind": "edit",
-                    "rawInput": {"AbsolutePath": file.as_str()},
+                    "rawInput": {"AbsolutePath": file.as_str(), "Path":"./src/lib.rs"},
                     "locations": [{"path": "src/lib.rs"}]
                 },
                 "options": [{"optionId": "ok", "kind": "allow_once", "name": "Allow once"}]
@@ -1264,33 +1542,18 @@ async fn acp_steering_preserves_prompt_models_and_balance_coverage() {
     for cancel in [false, true] {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let path = root.join("session.json");
-        let (a, b) = tokio::io::duplex(8192);
-        let (mut client, mut server) = (wire(a), wire(b));
-        let (questions, mut dialogs) = mpsc::unbounded_channel();
+        let (mut client, mut server) = wires();
+        let (mut host, mut dialogs) = test_host();
         let (steer, steering) = mpsc::unbounded_channel();
         let token = CancellationToken::new();
-        let mut host = TestHost {
-            idle_timeout: None,
-            opened: false,
-            events: vec![],
-            snapshots: vec![],
-            usage_receipts: None,
-            questions,
-        };
         let env = ProjectCommandEnvironment::default();
         let opts = HarnessOptions::default();
         let turn = Turn {
-            cwd: &root,
-            environment: &env,
-            options: &opts,
-            read_only: true,
-            plan: false,
             prompt: "primary",
-            images: &[],
-            resume: false,
             session_file: Some(&path),
             cancellation: token.clone(),
             steer: Some(steering),
+            ..test_turn(&root, &env, &opts)
         };
         let script = async {
             let config = |model: &str| {
@@ -1369,32 +1632,16 @@ async fn acp_steering_preserves_prompt_models_and_balance_coverage() {
 async fn acp_session_checkpoint_waits_for_durable_usage() {
     let (_temp, root) = crate::test_support::temp_utf8_dir();
     let path = root.join("session.json");
-    let (a, b) = tokio::io::duplex(8192);
-    let (mut client, mut server) = (wire(a), wire(b));
-    let (questions, _) = mpsc::unbounded_channel();
+    let (mut client, mut server) = wires();
+    let (mut host, _) = test_host();
     let (receipts, mut pending) = mpsc::unbounded_channel();
-    let mut host = TestHost {
-        idle_timeout: None,
-        opened: false,
-        events: vec![],
-        snapshots: vec![],
-        usage_receipts: Some(receipts),
-        questions,
-    };
+    host.usage_receipts = Some(receipts);
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
     let turn = Turn {
-        cwd: &root,
-        environment: &env,
-        options: &opts,
-        read_only: true,
-        plan: false,
         prompt: "cost",
-        images: &[],
-        resume: false,
         session_file: Some(&path),
-        cancellation: CancellationToken::new(),
-        steer: None,
+        ..test_turn(&root, &env, &opts)
     };
     let script = async {
         boot(&mut server, "session/new").await;
@@ -1440,29 +1687,13 @@ async fn acp_session_usd_survives_resume_and_excludes_unattributable_balances() 
         ("USD", vec![1.50], None, Some(1.50)),
         ("USD", vec![1.70], Some(0.20), Some(1.70)),
     ] {
-        let (a, b) = tokio::io::duplex(8192);
-        let (mut client, mut server) = (wire(a), wire(b));
-        let (questions, _rx) = mpsc::unbounded_channel();
-        let mut host = TestHost {
-            idle_timeout: None,
-            opened: false,
-            events: vec![],
-            snapshots: vec![],
-            usage_receipts: None,
-            questions,
-        };
+        let (mut client, mut server) = wires();
+        let (mut host, _rx) = test_host();
         let turn = Turn {
-            cwd: &root,
-            environment: &env,
-            options: &opts,
-            read_only: true,
-            plan: false,
             prompt: "cost",
-            images: &[],
             session_file: Some(&path),
             resume,
-            cancellation: CancellationToken::new(),
-            steer: None,
+            ..test_turn(&root, &env, &opts)
         };
         let script = async {
             boot(
@@ -1511,7 +1742,7 @@ async fn acp_session_usd_survives_resume_and_excludes_unattributable_balances() 
 }
 
 #[tokio::test]
-async fn acp_session_load_replay_balance_does_not_override_saved_checkpoint() {
+async fn acp_session_load_ignores_replayed_model_and_balance_without_reply_config() {
     assert_resumed_session_charge(Some(0.20), None).await;
 }
 
@@ -1531,37 +1762,21 @@ async fn assert_resumed_session_charge(saved: Option<f64>, fresh: Option<f64>) {
             session_id: "s".into(),
             cwd: root.clone(),
             images: Some(false),
-            commands: Value::Null,
+            commands: json!([{"name":"obsolete"}]),
             config: json!([]),
             last_session_usd: saved,
         },
     )
     .unwrap();
-    let (a, b) = tokio::io::duplex(8192);
-    let (mut client, mut server) = (wire(a), wire(b));
-    let (questions, _rx) = mpsc::unbounded_channel();
-    let mut host = TestHost {
-        idle_timeout: None,
-        opened: false,
-        events: vec![],
-        snapshots: vec![],
-        usage_receipts: None,
-        questions,
-    };
+    let (mut client, mut server) = wires();
+    let (mut host, _rx) = test_host();
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
     let turn = Turn {
-        cwd: &root,
-        environment: &env,
-        options: &opts,
-        read_only: true,
-        plan: false,
         prompt: "resumed",
-        images: &[],
         session_file: Some(&path),
         resume: true,
-        cancellation: CancellationToken::new(),
-        steer: None,
+        ..test_turn(&root, &env, &opts)
     };
     let script = async {
         let init = server.read().await.unwrap();
@@ -1571,16 +1786,22 @@ async fn assert_resumed_session_charge(saved: Option<f64>, fresh: Option<f64>) {
             .unwrap();
         let load = server.read().await.unwrap();
         assert_eq!(load["method"], "session/load");
-        // Replay an older historical balance before completing session/load.
+        // History is not an acknowledgement, even when the load reply is empty.
+        update(
+            &mut server,
+            json!({"sessionUpdate":"config_option_update",
+            "configOptions":[{"id":"model","currentValue":"historical"}]}),
+        )
+        .await;
         update(
             &mut server,
             json!({"sessionUpdate":"usage_update","cost":{"currency":"USD","amount":0.10}}),
         )
         .await;
         let config = if fresh.is_some() {
-            json!({"modes": {"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}})
+            json!({"configOptions":[],"modes": {"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}})
         } else {
-            json!({"configOptions":[]})
+            json!({})
         };
         server
             .send(json!({"id":load["id"],"result":config}))
@@ -1589,6 +1810,18 @@ async fn assert_resumed_session_charge(saved: Option<f64>, fresh: Option<f64>) {
         if let Some(balance) = fresh {
             let set_mode = server.read().await.unwrap();
             assert_eq!(set_mode["method"], "session/set_mode");
+            update(
+                &mut server,
+                json!({"sessionUpdate":"available_commands_update",
+                "availableCommands":[{"name":"/current"}]}),
+            )
+            .await;
+            update(
+                &mut server,
+                json!({"sessionUpdate":"config_option_update",
+                "configOptions":[{"id":"model","currentValue":"confirmed"}]}),
+            )
+            .await;
             update(
                 &mut server,
                 json!({"sessionUpdate":"usage_update","cost":{"currency":"USD","amount":balance}}),
@@ -1625,9 +1858,20 @@ async fn assert_resumed_session_charge(saved: Option<f64>, fresh: Option<f64>) {
         (usd - expected).abs() < 1e-6,
         "expected {expected}, got {usd}"
     );
+    let saved = read_json::<Session>(&path).unwrap();
+    assert_eq!(saved.last_session_usd, Some(0.30));
+    assert_eq!(saved.current_value("model"), fresh.map(|_| "confirmed"));
     assert_eq!(
-        read_json::<Session>(&path).unwrap().last_session_usd,
-        Some(0.30)
+        result.request_usage[0].model.as_deref(),
+        fresh.map(|_| "confirmed")
+    );
+    assert_eq!(
+        saved.available_commands(),
+        if fresh.is_some() {
+            vec![("current".into(), String::new())]
+        } else {
+            vec![]
+        }
     );
 }
 
@@ -1635,32 +1879,16 @@ async fn assert_resumed_session_charge(saved: Option<f64>, fresh: Option<f64>) {
 async fn acp_untagged_balance_during_steering_does_not_cover_later_steer_tokens() {
     let (_temp, root) = crate::test_support::temp_utf8_dir();
     let path = root.join("session.json");
-    let (a, b) = tokio::io::duplex(8192);
-    let (mut client, mut server) = (wire(a), wire(b));
-    let (questions, mut dialogs) = mpsc::unbounded_channel();
+    let (mut client, mut server) = wires();
+    let (mut host, mut dialogs) = test_host();
     let (steer, steering) = mpsc::unbounded_channel();
-    let mut host = TestHost {
-        idle_timeout: None,
-        opened: false,
-        events: vec![],
-        snapshots: vec![],
-        usage_receipts: None,
-        questions,
-    };
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
     let turn = Turn {
-        cwd: &root,
-        environment: &env,
-        options: &opts,
-        read_only: true,
-        plan: false,
         prompt: "primary",
-        images: &[],
-        resume: false,
         session_file: Some(&path),
-        cancellation: CancellationToken::new(),
         steer: Some(steering),
+        ..test_turn(&root, &env, &opts)
     };
     let script = async {
         boot(&mut server, "session/new").await;
@@ -1697,6 +1925,254 @@ async fn acp_untagged_balance_during_steering_does_not_cover_later_steer_tokens(
 }
 
 #[tokio::test]
+async fn overlapping_usage_requires_fresh_coverage_of_the_last_outstanding_prompt() {
+    for primary_first in [false, true] {
+        for fresh in [false, true] {
+            let (_temp, root) = crate::test_support::temp_utf8_dir();
+            let path = root.join("session.json");
+            let (mut client, mut server) = wires();
+            let (mut host, _) = test_host();
+            let (steer, rx) = mpsc::unbounded_channel();
+            steer.send("steer".into()).unwrap();
+            let env = ProjectCommandEnvironment::default();
+            let opts = HarnessOptions::default();
+            let turn = Turn {
+                steer: Some(rx),
+                session_file: Some(&path),
+                ..test_turn(&root, &env, &opts)
+            };
+            let script = async {
+                boot(&mut server, "session/new").await;
+                let primary = server.read().await.unwrap();
+                let added = server.read().await.unwrap();
+                let (first, last) = if primary_first {
+                    (&primary, &added)
+                } else {
+                    (&added, &primary)
+                };
+                let report = |id: &Value, amount: f64, n: u64| {
+                    json!({"sessionUpdate":"usage_update","promptId":id,
+                        "usage":{"inputTokens":n},"cost":{"currency":"USD","amount":amount}})
+                };
+                update(&mut server, report(&added["id"], 0.25, 3)).await;
+                finish(&mut server, first, json!({"inputTokens":7})).await;
+                update(
+                    &mut server,
+                    json!({"sessionUpdate":"usage_update","usage":{"inputTokens":900}}),
+                )
+                .await;
+                for id in [first["id"].clone(), json!(999), json!("3"), Value::Null] {
+                    update(&mut server, report(&id, 0.25, 800)).await;
+                }
+                // Neither the high RPC id nor a replay after the first reply proves coverage.
+                update(&mut server, report(&last["id"], 0.25, 11)).await;
+                if fresh {
+                    update(&mut server, report(&last["id"], 0.50, 12)).await;
+                }
+                finish(&mut server, last, json!({"outputTokens":5})).await;
+            };
+            let (outcome, ()) = tokio::join!(
+                run_connected(&mut client, turn, &mut host, Duration::ZERO),
+                script
+            );
+            let outcome = outcome.unwrap();
+            assert_eq!(outcome.usage.tokens_read, if fresh { 19 } else { 18 });
+            assert_eq!(outcome.usage.tokens_written, 5);
+            let expected = fresh.then_some(0.50);
+            assert_eq!(
+                outcome.request_usage[0]
+                    .reported_turn_usd
+                    .as_ref()
+                    .and_then(|n| n.as_f64()),
+                expected
+            );
+            assert_eq!(
+                read_json::<Session>(&path).unwrap().last_session_usd,
+                expected
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn declining_a_steer_cannot_transfer_its_balance_to_a_newer_steer() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let path = root.join("session.json");
+    let (mut client, mut server) = wires();
+    let (mut host, mut dialogs) = test_host();
+    let (steer, rx) = mpsc::unbounded_channel();
+    steer.send("first".into()).unwrap();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        steer: Some(rx),
+        session_file: Some(&path),
+        ..test_turn(&root, &env, &opts)
+    };
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let primary = server.read().await.unwrap();
+        let first = server.read().await.unwrap();
+        finish(&mut server, &primary, json!({"inputTokens":5})).await;
+        let cost = json!({"currency":"USD","amount":0.25});
+        update(
+            &mut server,
+            json!({"sessionUpdate":"usage_update","promptId":first["id"],"cost":cost}),
+        )
+        .await;
+        // Wait until the first balance has been persisted before adding another steer.
+        permission(&mut server, 101).await;
+        let (_, answer) = dialogs.recv().await.unwrap();
+        assert_eq!(
+            read_json::<Session>(&path).unwrap().last_session_usd,
+            Some(0.25)
+        );
+        steer.send("second".into()).unwrap();
+        answer.send(json!({})).unwrap();
+        assert_eq!(server.read().await.unwrap()["id"], 101);
+        let second = server.read().await.unwrap();
+        server
+            .send(json!({"id":first["id"],"error":{"code":-1,"message":"declined"}}))
+            .await
+            .unwrap();
+        update(
+            &mut server,
+            json!({"sessionUpdate":"usage_update","promptId":second["id"],"cost":cost}),
+        )
+        .await;
+        finish(&mut server, &second, json!({"inputTokens":7})).await;
+    };
+    let (outcome, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    let outcome = outcome.unwrap();
+    assert_eq!(outcome.usage.tokens_read, 12);
+    assert_eq!(outcome.request_usage.len(), 2);
+    assert_eq!(read_json::<Session>(&path).unwrap().last_session_usd, None);
+    assert!(
+        host.snapshots
+            .iter()
+            .skip_while(|s| s.len() < 3)
+            .all(|s| s[0].reported_turn_usd.is_none())
+    );
+}
+
+#[tokio::test]
+async fn invalid_prompt_ids_never_fall_back_to_a_single_prompt() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (mut client, mut server) = wires();
+    let (mut host, _) = test_host();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = test_turn(&root, &env, &opts);
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let prompt = server.read().await.unwrap();
+        for id in [json!(99), json!("3"), Value::Null] {
+            update(
+                &mut server,
+                json!({"sessionUpdate":"usage_update","promptId":id,
+                "usage":{"inputTokens":999},"cost":{"currency":"USD","amount":0.40}}),
+            )
+            .await;
+        }
+        finish(&mut server, &prompt, json!({"inputTokens":1})).await;
+    };
+    let (outcome, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    let outcome = outcome.unwrap();
+    assert_eq!(outcome.usage.tokens_read, 1);
+    assert!(outcome.request_usage[0].reported_turn_usd.is_none());
+}
+
+async fn run_usage_reports(
+    reports: impl IntoIterator<Item = Value>,
+    final_usage: Value,
+) -> (Outcome, TestHost) {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (mut client, mut server) = wires();
+    let (mut host, _) = test_host();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = test_turn(&root, &env, &opts);
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let prompt = server.read().await.unwrap();
+        for usage in reports {
+            update(
+                &mut server,
+                json!({"sessionUpdate":"usage_update","usage":usage}),
+            )
+            .await;
+        }
+        finish(&mut server, &prompt, final_usage).await;
+    };
+    let (outcome, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    (outcome.unwrap(), host)
+}
+
+#[tokio::test]
+async fn older_usage_cannot_fill_missing_counters_on_the_active_model() {
+    let first = json!({"model":"first","inputTokens":10,"outputTokens":2,"cachedWriteTokens":4});
+    let (outcome, _) = run_usage_reports(
+        [first.clone(), json!({"model":"second","outputTokens":3})],
+        first,
+    )
+    .await;
+    let records = outcome.request_usage;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1].model.as_deref(), Some("second"));
+    assert_eq!(records[1].output_tokens, 1);
+    assert_eq!(records[1].cache_write_input_tokens, None);
+    assert!(
+        records[1]
+            .incomplete_reasons
+            .iter()
+            .any(|r| r == "input_tokens_missing")
+    );
+}
+
+#[tokio::test]
+async fn older_models_are_ignored_but_partial_counter_advances_still_split_usage() {
+    let (outcome, host) = run_usage_reports(
+        [
+            json!({"inputTokens":10,"outputTokens":5,"cachedReadTokens":4,"model":"first"}),
+            json!({"inputTokens":9,"outputTokens":5,"model":"old"}),
+            json!({"cachedReadTokens":1,"model":"old"}),
+            json!({"inputTokens":12}),
+            json!({"inputTokens":11,"cachedReadTokens":6,"cachedWriteTokens":0,"model":"next"}),
+            json!({"inputTokens":13,"outputTokens":6,"cachedWriteTokens":3}),
+        ],
+        json!({"model":"old","cachedWriteTokens":1}),
+    )
+    .await;
+    let records = outcome.request_usage;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].model.as_deref(), Some("first"));
+    assert_eq!(records[0].input_tokens, 12);
+    assert_eq!(records[0].cache_write_input_tokens, None);
+    assert_eq!(records[1].model.as_deref(), Some("next"));
+    assert_eq!(records[1].input_tokens, 1);
+    assert_eq!(records[1].output_tokens, 1);
+    assert_eq!(records[1].cached_input_tokens, 2);
+    assert_eq!(records[1].cache_write_input_tokens, Some(3));
+    assert!(host.snapshots.iter().any(|records| {
+        records.len() == 2
+            && records[1].cache_write_input_tokens == Some(0)
+            && records[1]
+                .incomplete_reasons
+                .iter()
+                .any(|r| r == "output_tokens_missing")
+    }));
+}
+
+#[tokio::test]
 async fn acp_cumulative_model_switch_preserves_earlier_tokens_and_splits_delta() {
     assert_model_switch_delta(false).await;
 }
@@ -1707,58 +2183,14 @@ async fn acp_model_switch_at_zero_delta_applies_to_next_unlabeled_usage() {
 }
 
 async fn assert_model_switch_delta(report_switch_early: bool) {
-    let (_temp, root) = crate::test_support::temp_utf8_dir();
-    let path = root.join("session.json");
-    let (a, b) = tokio::io::duplex(8192);
-    let (mut client, mut server) = (wire(a), wire(b));
-    let (questions, _rx) = mpsc::unbounded_channel();
-    let mut host = TestHost {
-        idle_timeout: None,
-        opened: false,
-        events: vec![],
-        snapshots: vec![],
-        usage_receipts: None,
-        questions,
-    };
-    let env = ProjectCommandEnvironment::default();
-    let opts = HarnessOptions::default();
-    let turn = Turn {
-        cwd: &root,
-        environment: &env,
-        options: &opts,
-        read_only: true,
-        plan: false,
-        prompt: "switch",
-        images: &[],
-        resume: false,
-        session_file: Some(&path),
-        cancellation: CancellationToken::new(),
-        steer: None,
-    };
-    let script = async {
-        boot(&mut server, "session/new").await;
-        let prompt = server.read().await.unwrap();
-        update(
-            &mut server,
-            json!({"sessionUpdate":"usage_update","usage":{"inputTokens":40000,"outputTokens":0,"model":"gemini-4-neon"}}),
-        )
-        .await;
-        let mut usage = json!({"inputTokens":41000,"outputTokens":0});
-        if report_switch_early {
-            update(&mut server, json!({"sessionUpdate":"usage_update","usage":{"inputTokens":40000,"outputTokens":0,"model":"gemini-4-argon"}})).await;
-        } else {
-            usage["model"] = json!("gemini-4-argon");
-        }
-        server
-            .send(json!({"id":prompt["id"],"result":{"stopReason":"end_turn","usage":usage}}))
-            .await
-            .unwrap();
-    };
-    let (result, ()) = tokio::join!(
-        run_connected(&mut client, turn, &mut host, Duration::ZERO),
-        script
-    );
-    let result = result.unwrap();
+    let mut reports = vec![json!({"inputTokens":40000,"outputTokens":0,"model":"gemini-4-neon"})];
+    let mut usage = json!({"inputTokens":41000,"outputTokens":0});
+    if report_switch_early {
+        reports.push(json!({"inputTokens":40000,"outputTokens":0,"model":"gemini-4-argon"}));
+    } else {
+        usage["model"] = json!("gemini-4-argon");
+    }
+    let (result, _) = run_usage_reports(reports, usage).await;
     assert_eq!(result.usage.tokens_read, 41_000);
     assert_eq!(result.request_usage.len(), 2);
     assert_eq!(

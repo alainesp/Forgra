@@ -32,6 +32,67 @@ fn cancelled() -> Value {
     json!({"outcome":{"outcome":"cancelled"}})
 }
 
+struct LocalOnly;
+
+impl jsonschema::Retrieve for LocalOnly {
+    fn retrieve(
+        &self,
+        _: &jsonschema::Uri<String>,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        Err("ACP forms cannot retrieve external schemas".into())
+    }
+}
+
+struct FormSchema {
+    validator: jsonschema::Validator,
+    registry: jsonschema::Registry,
+    base: jsonschema::Uri<String>,
+}
+
+impl FormSchema {
+    fn compile(schema: &Value) -> Result<Self> {
+        ensure!(schema.is_object(), "Expected an ACP object schema");
+        let validator = jsonschema::options()
+            .with_retriever(LocalOnly)
+            .build(schema)?;
+        // The validator checks answers. Use the same draft and local-only
+        // resolution for the root type and the presentation of field choices.
+        let resource = validator.draft().create_resource(schema.clone());
+        let base = jsonschema::Uri::parse(resource.id().unwrap_or("json-schema:///").to_owned())?;
+        let registry = jsonschema::Registry::options()
+            .retriever(LocalOnly)
+            .build([(base.as_str(), resource)])?;
+        let form = Self {
+            validator,
+            registry,
+            base,
+        };
+        for definition in form.definitions(schema) {
+            ensure!(
+                definition != false
+                    && definition.get("type").is_none_or(|t| {
+                        t == "object"
+                            || t.as_array()
+                                .is_some_and(|types| types.iter().any(|t| t == "object"))
+                    }),
+                "Expected an ACP object schema"
+            );
+        }
+        Ok(form)
+    }
+
+    fn definitions<'a>(&'a self, field: &'a Value) -> impl Iterator<Item = &'a Value> {
+        let mut resolver = self.registry.resolver(self.base.clone());
+        let mut seen = std::collections::BTreeSet::new();
+        std::iter::successors(Some(field), move |value| {
+            let resolved = resolver.lookup(value["$ref"].as_str()?).ok()?;
+            resolver = resolved.resolver().clone();
+            let target = resolved.contents();
+            seen.insert(std::ptr::from_ref(target)).then_some(target)
+        })
+    }
+}
+
 impl AcpDialog {
     pub(crate) fn new(
         msg: &Value,
@@ -42,23 +103,19 @@ impl AcpDialog {
         let p = &msg["params"];
         let (question, automatic) = match msg["method"].as_str() {
             Some("session/request_permission") => {
-                let choices = p["options"]
-                    .as_array()
-                    .context("ACP permission options missing")?;
+                let choices = p["options"].as_array().map_or(&[][..], Vec::as_slice);
                 let tool = &p["toolCall"];
+                let mut ids = std::collections::BTreeSet::new();
                 let options = choices
                     .iter()
                     .map(|v| {
-                        Ok(option(
-                            v["name"]
-                                .as_str()
-                                .context("permission option name missing")?,
-                            v["optionId"]
-                                .as_str()
-                                .context("permission option ID missing")?,
-                        ))
+                        let id = v["optionId"].as_str()?;
+                        let label = v["name"].as_str()?;
+                        (!id.trim().is_empty() && !label.trim().is_empty() && ids.insert(id))
+                            .then(|| option(label, id))
                     })
-                    .collect::<Result<Vec<_>>>()?;
+                    .collect::<Option<Vec<_>>>()
+                    .unwrap_or_default();
                 let action =
                     crate::log_redaction::redact_secrets(&serde_json::to_string_pretty(tool)?);
                 let question = HarnessUserQuestion {
@@ -66,19 +123,18 @@ impl AcpDialog {
                     kind: HarnessQuestionKind::AcpPermission,
                     options,
                 };
-                let automatic = permission_response(
-                    opts.codex_approval_policy(),
-                    choices,
-                    tool,
-                    read_only,
-                    cwd,
-                );
+                let automatic = if question.options.is_empty() {
+                    Some(cancelled())
+                } else {
+                    permission_response(opts.codex_approval_policy(), choices, tool, read_only, cwd)
+                };
                 (question, automatic)
             }
             Some("elicitation/create" | "session/elicitation" | "session/request_input")
-                if p["requestedSchema"].is_object() && p["mode"] != "url" =>
+                if p["mode"] != "url" =>
             {
                 let schema = &p["requestedSchema"];
+                FormSchema::compile(schema)?;
                 let question = format!(
                     "{}\nSupply the form as JSON in the answer notes.\n{}",
                     p["message"].as_str().unwrap_or("Antigravity needs input"),
@@ -113,18 +169,38 @@ impl AcpDialog {
         Fut: Future<Output = Result<HarnessLiveAnswer>>,
     {
         if self.question.kind == HarnessQuestionKind::AcpPermission {
+            if self.question.options.is_empty() {
+                return Ok(DialogAnswer::Reply(cancelled()));
+            }
             let answer = ask(self.question.clone()).await?;
             return Ok(DialogAnswer::Reply(
                 self.reply_permission(answer.selected_index)?,
             ));
         }
         let schema = &self.params["requestedSchema"];
-        if let Some(questions) = ask_question_fields(schema) {
-            return answer_ask_questions(schema, questions, ask).await;
+        let form = FormSchema::compile(schema)?;
+        let validator = &form.validator;
+        if let Some(questions) = ask_question_fields(schema, &form) {
+            return answer_ask_questions(validator, questions, ask).await;
         }
-        let properties = schema["properties"]
-            .as_object()
-            .context("Missing ACP form properties")?;
+        let Some(properties) = schema["properties"].as_object().filter(|p| !p.is_empty()) else {
+            let mut question = self.question.clone();
+            loop {
+                let answer = ask(question.clone()).await?;
+                let selection = encode_dialog_selection(json!({
+                    "index":answer.selected_index + 1, "notes":answer.notes
+                }));
+                match form_reply(validator, selection) {
+                    Ok(reply) => return Ok(DialogAnswer::Reply(reply)),
+                    Err(error) => {
+                        question.question = format!(
+                            "{}\nForm validation failed: {error}",
+                            self.question.question
+                        );
+                    }
+                }
+            }
+        };
         let message = self.params["message"]
             .as_str()
             .unwrap_or("Antigravity form");
@@ -137,17 +213,21 @@ impl AcpDialog {
                     .into_iter()
                     .flatten()
                     .any(|name| name == id);
-                let choices = form_choices(field);
-                let mut options = choices
-                    .iter()
-                    .map(|(label, _)| option(label, ""))
-                    .collect::<Vec<_>>();
-                let entry = if choices.is_empty() {
+                // Use a referenced field's presentation hints. Validation below
+                // always uses the complete schema, including any sibling constraints.
+                let definition = form.definitions(field).last().unwrap_or(field);
+                let choices = form_choices(definition, &form);
+                let mut options = Vec::new();
+                let alternatives = definition.get("oneOf").or_else(|| definition.get("anyOf"));
+                if choices.is_empty()
+                    || alternatives
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| a.len() > choices.len())
+                {
                     options.push(option("Enter value", "Use the answer notes"));
-                    Some(0)
-                } else {
-                    None
-                };
+                }
+                let first_choice = options.len();
+                options.extend(choices.iter().map(|(label, _)| option(label, "")));
                 let skip = if !required {
                     let n = options.len();
                     options.push(option("Skip", "Leave the optional field empty"));
@@ -157,11 +237,13 @@ impl AcpDialog {
                 };
                 let cancel = options.len();
                 options.push(option("Cancel form", "Dismiss this request"));
-                let heading = field["title"].as_str().unwrap_or(id);
-                let description = field["description"].as_str().unwrap_or("");
+                let hint = |key: &str| field[key].as_str().or_else(|| definition[key].as_str());
+                let heading = hint("title").unwrap_or(id);
+                let description = hint("description").unwrap_or("");
+                let field_type = hint("type");
                 let mut prompt = format!(
                     "{message}\n{heading} ({id}, {}{})\n{description}",
-                    field["type"].as_str().unwrap_or("choice"),
+                    field_type.unwrap_or("choice"),
                     if required { ", required" } else { "" }
                 );
                 if let Some(error) = review_error.take() {
@@ -181,18 +263,22 @@ impl AcpDialog {
                     if skip == Some(n) {
                         break;
                     }
-                    let value = if entry == Some(n) {
+                    let value = if n < first_choice {
                         let text = answer.notes.as_deref().unwrap_or_default();
-                        if field["type"] == "string" {
+                        if field_type == Some("string") {
                             Some(json!(text))
                         } else {
-                            serde_json::from_str(text).ok()
+                            Some(serde_json::from_str(text).unwrap_or_else(|_| json!(text)))
                         }
                     } else {
-                        choices.get(n).map(|(_, v)| v.clone())
+                        choices.get(n - first_choice).map(|(_, v)| v.clone())
                     };
+                    // Keep the root schema in scope for local references. Leave
+                    // missing fields and cross-field constraints to final review.
                     if let Some(v) = value
-                        && crate::artifacts::validate_json(&v, field).is_ok()
+                        && !validator
+                            .iter_errors(&json!({(id): &v}))
+                            .any(|error| error.schema_path.as_str().starts_with("/properties/"))
                     {
                         values[id] = v;
                         break;
@@ -210,12 +296,8 @@ impl AcpDialog {
                 ],
             };
             match ask(review).await?.selected_index {
-                0 => match crate::artifacts::validate_json(&values, schema) {
-                    Ok(()) => {
-                        return Ok(DialogAnswer::Reply(
-                            json!({"action":"accept","content":values}),
-                        ));
-                    }
+                0 => match accept_form(validator, values) {
+                    Ok(reply) => return Ok(DialogAnswer::Reply(reply)),
                     Err(error) => {
                         review_error = Some(error.to_string());
                         continue;
@@ -232,6 +314,9 @@ impl AcpDialog {
             self.question.kind == HarnessQuestionKind::AcpPermission,
             "ACP dialog is not a permission request"
         );
+        if self.question.options.is_empty() {
+            return Ok(cancelled());
+        }
         let id = self.params["options"]
             .get(selected_index)
             .and_then(|v| v["optionId"].as_str())
@@ -249,7 +334,10 @@ struct AskQuestionField<'a> {
 
 // Antigravity represents each single-select question as two alternative properties.
 // Either may be omitted so a custom answer can stand on its own.
-fn ask_question_fields(schema: &Value) -> Option<Vec<AskQuestionField<'_>>> {
+fn ask_question_fields<'a>(
+    schema: &'a Value,
+    form: &FormSchema,
+) -> Option<Vec<AskQuestionField<'a>>> {
     let properties = schema["properties"].as_object()?;
     let pair_count = properties.len() / 2;
     let min = schema.get("minProperties").map_or(Some(0), Value::as_u64)?;
@@ -302,7 +390,7 @@ fn ask_question_fields(schema: &Value) -> Option<Vec<AskQuestionField<'_>>> {
                 (Some(values), None) | (None, Some(values)) => values.as_array()?,
                 _ => return None,
             };
-            let choices = form_choices(field);
+            let choices = form_choices(field, form);
             if choices.is_empty()
                 || choices.len() != advertised.len()
                 || field.get("enumNames").is_some_and(|names| {
@@ -327,7 +415,7 @@ fn ask_question_fields(schema: &Value) -> Option<Vec<AskQuestionField<'_>>> {
 }
 
 async fn answer_ask_questions<F, Fut>(
-    schema: &Value,
+    validator: &jsonschema::Validator,
     fields: Vec<AskQuestionField<'_>>,
     mut ask: F,
 ) -> Result<DialogAnswer>
@@ -335,7 +423,6 @@ where
     F: FnMut(HarnessUserQuestion) -> Fut,
     Fut: Future<Output = Result<HarnessLiveAnswer>>,
 {
-    let validator = jsonschema::validator_for(schema)?;
     let mut content = json!({});
     let mut remaining = fields.iter();
     loop {
@@ -427,6 +514,18 @@ pub(crate) fn dialog_selection(answer: &Value) -> Option<&Value> {
 }
 
 pub(crate) fn validate_form_answer(schema: &Value, answer: Value) -> Result<Value> {
+    form_reply(&FormSchema::compile(schema)?.validator, answer)
+}
+
+fn accept_form(validator: &jsonschema::Validator, answer: Value) -> Result<Value> {
+    ensure!(answer.is_object(), "Enter the form as a JSON object");
+    if let Err(error) = validator.validate(&answer) {
+        bail!("{error} at {}", error.instance_path);
+    }
+    Ok(json!({"action":"accept","content":answer}))
+}
+
+fn form_reply(validator: &jsonschema::Validator, answer: Value) -> Result<Value> {
     if let Some(answer) = dialog_selection(&answer) {
         return match answer["index"].as_u64() {
             Some(1) => {
@@ -436,24 +535,21 @@ pub(crate) fn validate_form_answer(schema: &Value, answer: Value) -> Result<Valu
                         .context("Enter the form as JSON in the answer notes")?,
                 )
                 .context("Enter the form as a JSON object")?;
-                crate::artifacts::validate_json(&value, schema)?;
-                Ok(json!({"action":"accept","content":value}))
+                accept_form(validator, value)
             }
             Some(2) => Ok(json!({"action":"decline"})),
             Some(3) => Ok(json!({"action":"cancel"})),
             _ => bail!("Unknown form action"),
         };
     }
-    if let Err(error) = crate::artifacts::validate_json(&answer, schema) {
-        // Older queue clients use a bare decline/cancel when the schema rejects it as content.
-        if matches!(answer["action"].as_str(), Some("decline" | "cancel"))
-            && answer.as_object().is_some_and(|o| o.len() == 1)
-        {
-            return Ok(answer);
-        }
-        return Err(error);
+    // Older queue clients use a bare decline/cancel when the schema rejects it as content.
+    if matches!(answer["action"].as_str(), Some("decline" | "cancel"))
+        && answer.as_object().is_some_and(|o| o.len() == 1)
+        && !validator.is_valid(&answer)
+    {
+        return Ok(answer);
     }
-    Ok(json!({"action":"accept","content":answer}))
+    accept_form(validator, answer)
 }
 
 #[cfg(test)]
@@ -519,19 +615,31 @@ fn permission_response(
     }
 }
 
+// All supplied spellings must identify the same action before Auto can decide.
+fn action_input<'a>(
+    raw: &'a Value,
+    keys: &[&str],
+    same: impl Fn(&str, &str) -> bool,
+) -> Option<&'a str> {
+    let mut values = keys.iter().filter_map(|key| raw.get(*key));
+    let first = values.next()?.as_str().filter(|s| !s.trim().is_empty())?;
+    values
+        .all(|v| v.as_str().is_some_and(|s| same(first, s)))
+        .then_some(first)
+}
+
 // Use the provider's action inputs. Display titles and summaries do not authorize an action.
 fn auto_permission_decision(tool: &Value, cwd: &Utf8Path) -> Option<bool> {
     let raw = &tool["rawInput"];
+    let same_path = |a: &str, b: &str| same_path_in_cwd(cwd, a, b);
     match tool["kind"].as_str() {
         Some("execute") => {
-            let command = raw
-                .get("CommandLine")
-                .or_else(|| raw.get("command"))?
-                .as_str()?;
-            let dir = raw
-                .get("Cwd")
-                .or_else(|| raw.get("cwd"))
-                .and_then(Value::as_str);
+            let command = action_input(raw, &["CommandLine", "command"], |a, b| a == b)?;
+            let dir = if raw.get("Cwd").is_some() || raw.get("cwd").is_some() {
+                action_input(raw, &["Cwd", "cwd"], same_path)?
+            } else {
+                "."
+            };
             let decision = codex_approval_decision(
                 ApprovalPolicy::Auto,
                 "item/commandExecution/requestApproval",
@@ -539,19 +647,18 @@ fn auto_permission_decision(tool: &Value, cwd: &Utf8Path) -> Option<bool> {
                 cwd,
             )
             .approved();
-            if decision == Some(true) && dir.is_some_and(|d| !same_path_in_cwd(cwd, d, ".")) {
+            if decision == Some(true) && !same_path(dir, ".") {
                 None
             } else {
                 decision
             }
         }
         Some("edit") => {
-            let path = raw
-                .get("Path")
-                .or_else(|| raw.get("TargetFile"))
-                .or_else(|| raw.get("AbsolutePath"))
-                .or_else(|| raw.get("path"))?
-                .as_str()?;
+            let path = action_input(
+                raw,
+                &["Path", "TargetFile", "AbsolutePath", "path"],
+                same_path,
+            )?;
             if tool["locations"].as_array().into_iter().flatten().any(|l| {
                 l["path"]
                     .as_str()
@@ -571,11 +678,17 @@ fn auto_permission_decision(tool: &Value, cwd: &Utf8Path) -> Option<bool> {
     }
 }
 
-fn form_choices(field: &Value) -> Vec<(String, Value)> {
-    if let Some(options) = field["oneOf"].as_array() {
+fn form_choices(field: &Value, form: &FormSchema) -> Vec<(String, Value)> {
+    if let Some(options) = field["oneOf"]
+        .as_array()
+        .or_else(|| field["anyOf"].as_array())
+    {
         return options
             .iter()
-            .filter_map(|v| Some((v["title"].as_str()?.into(), v.get("const")?.clone())))
+            .filter_map(|alternative| {
+                let hint = |key: &str| form.definitions(alternative).find_map(|v| v.get(key));
+                Some((hint("title")?.as_str()?.into(), hint("const")?.clone()))
+            })
             .collect();
     }
     if let Some(options) = field["enum"].as_array() {

@@ -106,7 +106,7 @@ use uuid::Uuid;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::artifacts::set_before_persist_fault_hook;
+    use crate::artifacts::{ArtifactStore, TaskStatus, set_before_persist_fault_hook};
     use crate::github::GitHubPrMode;
     use crate::test_support::{ENV_LOCK, temp_git_repo, temp_utf8_dir};
     use std::io::{Read, Write};
@@ -120,6 +120,7 @@ mod tests {
         labels: Vec<LinearIssueLabel>,
         created: Mutex<Vec<CreateLinearIssueRequest>>,
         list_error: Option<String>,
+        on_list: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl LinearApi for FakeLinearApi {
@@ -135,6 +136,9 @@ mod tests {
         }
 
         fn list_open_issues(&self, _team_id: &str) -> Result<Vec<LinearIssue>> {
+            if let Some(on_list) = &self.on_list {
+                on_list();
+            }
             if let Some(error) = &self.list_error {
                 anyhow::bail!("{error}");
             }
@@ -169,6 +173,7 @@ mod tests {
         issues: Mutex<Vec<JiraIssue>>,
         created: Mutex<Vec<CreateJiraIssueRequest>>,
         search_error: Option<String>,
+        on_create: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl JiraApi for FakeJiraApi {
@@ -180,6 +185,9 @@ mod tests {
         }
 
         fn create_issue(&self, request: &CreateJiraIssueRequest) -> Result<JiraIssue> {
+            if let Some(on_create) = &self.on_create {
+                on_create();
+            }
             self.created.lock().unwrap().push(request.clone());
             let labels = request
                 .fields
@@ -816,7 +824,7 @@ mod tests {
             original_labels: Vec::new(),
             labels: Vec::new(),
         });
-        save_backlog_for_sync(&root, vec![existing]).unwrap();
+        seed_backlog(&root, vec![existing]).unwrap();
 
         let error = sync_jira_tracker(&root, "jira-main", &settings, &api).unwrap_err();
         let error = format!("{error:#}");
@@ -1657,10 +1665,198 @@ mod tests {
 
         let source = items[0].source.clone().unwrap();
         ignore_tracker_source(&root, &source).unwrap();
-        save_backlog_for_sync(&root, Vec::new()).unwrap();
+        fs::remove_dir_all(crate::artifacts::task_root(&root, items[0].id)).unwrap();
         let ignored = sync_linear_tracker(&root, "linear-main", &settings, &api).unwrap();
         assert_eq!(ignored.ignored, 1);
         assert!(load_backlog_for_sync(&root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn linear_sync_preserves_items_started_or_added_during_fetch() {
+        let (_temp, root) = temp_utf8_dir();
+        let settings = linear_tracker_config();
+        let issue = linear_issue("one", "ENG-1", "Original", "Body", &[]);
+        let mut api = FakeLinearApi {
+            issues_pages: Mutex::new(vec![vec![issue]]),
+            ..FakeLinearApi::default()
+        };
+        sync_linear_tracker(&root, "linear-main", &settings, &api).unwrap();
+        let item = load_backlog_for_sync(&root).unwrap().remove(0);
+        let started = ArtifactStore::open(&root, item.id).unwrap();
+        let added_id = Uuid::new_v4();
+        api.on_list = Some(Box::new({
+            let root = root.clone();
+            let started = started.clone();
+            move || {
+                let mut metadata = started.read_metadata().unwrap();
+                metadata.set_status(TaskStatus::Queued);
+                started.replace_metadata(&metadata).unwrap();
+
+                let mut added = local_backlog_item(added_id, "Just linked", "Keep me", "ask");
+                added.source = Some(
+                    linear_issue_source(
+                        "linear-main",
+                        &linear_issue("two", "ENG-2", "Just linked", "Body", &[]),
+                    )
+                    .unwrap(),
+                );
+                seed_backlog(&root, vec![added]).unwrap();
+            }
+        }));
+
+        let report = sync_linear_tracker(&root, "linear-main", &settings, &api).unwrap();
+        assert_eq!((report.imported, report.updated, report.removed), (0, 0, 0));
+        assert_eq!(started.read_metadata().unwrap().status, TaskStatus::Queued);
+        let backlog = load_backlog_for_sync(&root).unwrap();
+        assert_eq!(backlog.len(), 1);
+        assert_eq!(backlog[0].id, added_id);
+    }
+
+    #[test]
+    fn linear_sync_does_not_duplicate_or_overwrite_an_issue_linked_during_fetch() {
+        let (_temp, root) = temp_utf8_dir();
+        let id = Uuid::new_v4();
+        seed_backlog(
+            &root,
+            vec![local_backlog_item(id, "Local", "Original", "ask")],
+        )
+        .unwrap();
+        let settings = linear_tracker_config();
+        let api = FakeLinearApi {
+            issues_pages: Mutex::new(vec![vec![linear_issue(
+                "created-id",
+                "ENG-9",
+                "Remote",
+                "Body",
+                &[],
+            )]]),
+            on_list: Some(Box::new({
+                let root = root.clone();
+                let tracker = ResolvedTrackerConnector {
+                    id: "linear-main".to_owned(),
+                    config: settings.clone(),
+                };
+                move || {
+                    create_linear_issue_from_backlog_item(
+                        &root,
+                        id,
+                        &tracker,
+                        &FakeLinearApi::default(),
+                    )
+                    .unwrap();
+                }
+            })),
+            ..FakeLinearApi::default()
+        };
+
+        let report = sync_linear_tracker(&root, "linear-main", &settings, &api).unwrap();
+        assert_eq!((report.imported, report.updated, report.removed), (0, 0, 0));
+        let items = load_backlog_for_sync(&root).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Local");
+        assert_eq!(items[0].tracker_source().unwrap().remote_id, "created-id");
+        let state = load_connector_state(&root, "linear-main").unwrap();
+        assert_eq!(state.created_item_links[&id].remote_id, "created-id");
+    }
+
+    #[test]
+    fn sync_keeps_ignores_and_creation_links_recorded_during_reconciliation() {
+        let (_temp, root) = temp_utf8_dir();
+        let mut settings = linear_tracker_config();
+        settings.auto_start_label = Some("ready".to_owned());
+        settings.default_workflow_id = "missing-workflow".to_owned();
+        let api = FakeLinearApi {
+            issues_pages: Mutex::new(vec![vec![
+                linear_issue("one", "ENG-1", "Update", "Body", &[]),
+                linear_issue("two", "ENG-2", "Remove", "Body", &[]),
+            ]]),
+            ..FakeLinearApi::default()
+        };
+        sync_linear_tracker(&root, "linear-main", &settings, &api).unwrap();
+        let items = load_backlog_for_sync(&root).unwrap();
+        let updated = items.iter().find(|item| item.title == "Update").unwrap();
+        let removed = items.iter().find(|item| item.title == "Remove").unwrap();
+        let created_id = Uuid::new_v4();
+        seed_backlog(
+            &root,
+            vec![local_backlog_item(created_id, "Publish", "Body", "ask")],
+        )
+        .unwrap();
+        api.issues_pages.lock().unwrap()[0][0] =
+            linear_issue("one", "ENG-1", "Updated", "Body", &["ready"]);
+        let hook = set_before_persist_fault_hook({
+            let root = root.clone();
+            let path = ArtifactStore::open(&root, updated.id)
+                .unwrap()
+                .metadata_path();
+            let removed_id = removed.id;
+            let tracker = ResolvedTrackerConnector {
+                id: "linear-main".to_owned(),
+                config: settings.clone(),
+            };
+            move |destination| {
+                if destination == path.as_std_path() {
+                    ArtifactStore::with_locked_backlog_task(&root, removed_id, |dir, metadata| {
+                        ignore_tracker_source(&root, &metadata.tracker_source().unwrap())?;
+                        fs::remove_dir_all(dir)?;
+                        Ok(true)
+                    })?;
+                    create_linear_issue_from_backlog_item(
+                        &root,
+                        created_id,
+                        &tracker,
+                        &FakeLinearApi::default(),
+                    )?;
+                }
+                Ok(())
+            }
+        });
+
+        let report = sync_linear_tracker(&root, "linear-main", &settings, &api).unwrap();
+        drop(hook);
+        assert_eq!(report.auto_start_failed, 1);
+        let state = load_connector_state(&root, "linear-main").unwrap();
+        assert!(state.ignored_remote_ids.contains("two"));
+        assert_eq!(
+            state.created_item_links[&created_id].remote_id,
+            "created-id"
+        );
+        assert!(state.started_item_links.contains_key("one"));
+        assert_eq!(state.last_sync.unwrap().updated, 1);
+        let next = sync_linear_tracker(&root, "linear-main", &settings, &api).unwrap();
+        assert_eq!((next.imported, next.ignored), (0, 1));
+    }
+
+    #[test]
+    fn linear_and_jira_capture_failures_are_recorded_by_direct_sync() {
+        let (_temp, root) = temp_utf8_dir();
+        fs::create_dir_all(forgra_root(&root)).unwrap();
+        fs::write(crate::artifacts::tasks_root(&root), "not a directory").unwrap();
+        let linear = sync_linear_tracker(
+            &root,
+            "linear",
+            &linear_tracker_config(),
+            &FakeLinearApi::default(),
+        );
+        let jira = sync_jira_tracker(
+            &root,
+            "jira",
+            &jira_tracker_config(),
+            &FakeJiraApi::default(),
+        );
+        for (provider, result) in [
+            (TrackerProvider::Linear, linear),
+            (TrackerProvider::Jira, jira),
+        ] {
+            let error = result.unwrap_err();
+            let status = load_connector_state(&root, provider.id())
+                .unwrap()
+                .last_sync
+                .unwrap();
+            assert_eq!(status.provider, provider);
+            assert!(!status.ok);
+            assert_eq!(status.error, Some(format!("{error:#}")));
+        }
     }
 
     #[test]
@@ -2099,7 +2295,7 @@ mod tests {
     fn linear_create_resolves_labels_and_records_missing_warnings() {
         let (_temp, root) = temp_utf8_dir();
         let backlog_id = Uuid::new_v4();
-        save_backlog_for_sync(
+        seed_backlog(
             &root,
             vec![local_backlog_item(
                 backlog_id,
@@ -2168,7 +2364,7 @@ mod tests {
             original_labels: vec!["Ready".to_owned()],
             labels: vec!["Ready".to_owned()],
         });
-        save_backlog_for_sync(&root, vec![item]).unwrap();
+        seed_backlog(&root, vec![item]).unwrap();
         let mut config = linear_tracker_config();
         config.team = None;
         config.team_id = None;
@@ -2195,7 +2391,7 @@ mod tests {
     fn jira_create_builds_adf_merges_fields_and_records_created_item_state() {
         let (_temp, root) = temp_utf8_dir();
         let backlog_id = Uuid::new_v4();
-        save_backlog_for_sync(
+        seed_backlog(
             &root,
             vec![local_backlog_item(
                 backlog_id,
@@ -2262,6 +2458,68 @@ mod tests {
     }
 
     #[test]
+    fn jira_create_only_links_the_current_item_and_preserves_concurrent_edits() {
+        let (_temp, root) = temp_utf8_dir();
+        let id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+        let added_id = Uuid::new_v4();
+        seed_backlog(
+            &root,
+            vec![
+                local_backlog_item(id, "Publish", "Original body", "ask"),
+                local_backlog_item(other_id, "Other", "Body", "ask"),
+            ],
+        )
+        .unwrap();
+        let tracker = ResolvedTrackerConnector {
+            id: "jira-main".to_owned(),
+            config: jira_tracker_config(),
+        };
+        let api = FakeJiraApi {
+            on_create: Some(Box::new({
+                let root = root.clone();
+                move || {
+                    let store = ArtifactStore::open(&root, id).unwrap();
+                    let mut metadata = store.read_metadata().unwrap();
+                    metadata.title = "Edited".to_owned();
+                    metadata.labels = vec!["Local".to_owned()];
+                    metadata.depends_on = vec![other_id];
+                    store.replace_metadata(&metadata).unwrap();
+                    let other = ArtifactStore::open(&root, other_id).unwrap();
+                    let mut metadata = other.read_metadata().unwrap();
+                    metadata.set_status(TaskStatus::Running);
+                    other.replace_metadata(&metadata).unwrap();
+                    seed_backlog(
+                        &root,
+                        vec![local_backlog_item(added_id, "New", "Keep", "ask")],
+                    )
+                    .unwrap();
+                }
+            })),
+            ..FakeJiraApi::default()
+        };
+
+        create_jira_issue_from_backlog_item(&root, id, &tracker, &api).unwrap();
+        let current = ArtifactStore::open(&root, id)
+            .unwrap()
+            .read_metadata()
+            .unwrap();
+        assert_eq!(current.title, "Edited");
+        assert_eq!(current.labels, vec!["Local"]);
+        assert_eq!(current.depends_on, vec![other_id]);
+        assert_eq!(current.tracker_source.unwrap().remote_key, "FGR-9");
+        assert_eq!(
+            ArtifactStore::open(&root, other_id)
+                .unwrap()
+                .read_metadata()
+                .unwrap()
+                .status,
+            TaskStatus::Running
+        );
+        assert!(ArtifactStore::open(&root, added_id).is_ok());
+    }
+
+    #[test]
     fn jira_create_existing_linked_item_is_noop() {
         let (_temp, root) = temp_utf8_dir();
         let backlog_id = Uuid::new_v4();
@@ -2275,7 +2533,7 @@ mod tests {
             original_labels: vec!["Ready".to_owned()],
             labels: vec!["Ready".to_owned()],
         });
-        save_backlog_for_sync(&root, vec![item]).unwrap();
+        seed_backlog(&root, vec![item]).unwrap();
         let tracker = ResolvedTrackerConnector {
             id: "jira-main".to_owned(),
             config: jira_tracker_config(),

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -72,20 +73,39 @@ pub fn connector_state_path(base: &Utf8Path, connector_id: &str) -> Result<Utf8P
         .join(CONNECTOR_STATE_FILE))
 }
 
-pub fn load_connector_state(base: &Utf8Path, connector_id: &str) -> Result<ConnectorState> {
-    let path = connector_state_path(base, connector_id)?;
-    if !path.exists() {
+// Lock a stable sibling of state.json. Atomic writes replace the state file itself.
+pub(super) fn open_connector_lock(base: &Utf8Path, connector_id: &str, name: &str) -> Result<File> {
+    let path = connector_state_path(base, connector_id)?.with_file_name(name);
+    fs::create_dir_all(path.parent().unwrap())?;
+    File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("opening connector lock {path}"))
+}
+
+fn lock_state(base: &Utf8Path, connector_id: &str) -> Result<File> {
+    let file = open_connector_lock(base, connector_id, "state.lock")?;
+    file.lock()
+        .with_context(|| format!("locking state for connector '{connector_id}'"))?;
+    Ok(file)
+}
+
+fn read_state(path: &Utf8Path) -> Result<ConnectorState> {
+    if !path.try_exists()? {
         return Ok(ConnectorState::default());
     }
-    let state: ConnectorState = match read_json(&path) {
+    let state: ConnectorState = match read_json(path) {
         Ok(state) => state,
         Err(error) => {
-            crate::artifacts::quarantine_corrupt_json(&path, "connector state", &error);
+            crate::artifacts::quarantine_corrupt_json(path, "connector state", &error);
             let mut state = ConnectorState::default();
             state
                 .warnings
                 .push(CONNECTOR_STATE_RESET_WARNING.to_owned());
-            save_connector_state(base, connector_id, &state)?;
+            write_json(path, &state)?;
             return Ok(state);
         }
     };
@@ -98,17 +118,40 @@ pub fn load_connector_state(base: &Utf8Path, connector_id: &str) -> Result<Conne
     Ok(state)
 }
 
+pub fn load_connector_state(base: &Utf8Path, connector_id: &str) -> Result<ConnectorState> {
+    let path = connector_state_path(base, connector_id)?;
+    if !path.try_exists()? {
+        return Ok(ConnectorState::default());
+    }
+    // Recovery of corrupt state also writes a replacement.
+    let _lock = lock_state(base, connector_id)?;
+    read_state(&path)
+}
+
 pub fn save_connector_state(
     base: &Utf8Path,
     connector_id: &str,
     state: &ConnectorState,
 ) -> Result<()> {
+    let _lock = lock_state(base, connector_id)?;
     write_json(connector_state_path(base, connector_id)?, state)
 }
 
+pub(crate) fn update_connector_state<T>(
+    base: &Utf8Path,
+    connector_id: &str,
+    update: impl FnOnce(&mut ConnectorState) -> T,
+) -> Result<T> {
+    let _lock = lock_state(base, connector_id)?;
+    let path = connector_state_path(base, connector_id)?;
+    let mut state = read_state(&path)?;
+    let result = update(&mut state);
+    write_json(path, &state)?;
+    Ok(result)
+}
+
 pub fn ignore_tracker_source(base: &Utf8Path, source: &TrackerItemSource) -> Result<()> {
-    let connector_id = source.connector_state_id();
-    let mut state = load_connector_state(base, &connector_id)?;
-    state.ignored_remote_ids.insert(source.remote_id.clone());
-    save_connector_state(base, &connector_id, &state)
+    update_connector_state(base, &source.connector_state_id(), |state| {
+        state.ignored_remote_ids.insert(source.remote_id.clone());
+    })
 }

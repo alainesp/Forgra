@@ -558,17 +558,43 @@ impl ArtifactStore {
         Ok(metadata)
     }
 
+    /// Check the current status and perform the edit under the same lock as task startup.
+    /// A task that disappeared or left Backlog while the caller was waiting is skipped.
+    pub(crate) fn with_locked_backlog_task(
+        base: &Utf8Path,
+        task_id: Uuid,
+        edit: impl FnOnce(&Utf8Path, TaskMetadata) -> Result<bool>,
+    ) -> Result<bool> {
+        let root = task_root(base, task_id);
+        let _lock = Self::lock_metadata(&root, task_id)?;
+        let path = task_metadata_path(&root);
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        let metadata = super::json::read_task_metadata(&path)?;
+        if metadata.id != task_id {
+            bail!("backlog task id does not match '{task_id}'");
+        }
+        if metadata.status != TaskStatus::Backlog {
+            return Ok(false);
+        }
+        edit(&root, metadata)
+    }
+
     fn acquire_metadata_write_lock(&self) -> Result<MetadataWriteLock> {
-        let tasks_dir = self
-            .root
+        Self::lock_metadata(&self.root, self.task_id)
+    }
+
+    fn lock_metadata(root: &Utf8Path, task_id: Uuid) -> Result<MetadataWriteLock> {
+        let tasks_dir = root
             .parent()
-            .ok_or_else(|| anyhow!("task '{}' has no tasks directory", self.task_id))?;
+            .ok_or_else(|| anyhow!("task '{task_id}' has no tasks directory"))?;
         let forgra_dir = tasks_dir
             .parent()
-            .ok_or_else(|| anyhow!("task '{}' has no .forgra directory", self.task_id))?;
+            .ok_or_else(|| anyhow!("task '{task_id}' has no .forgra directory"))?;
         let path = forgra_dir
             .join(METADATA_LOCKS_DIR)
-            .join(format!("{}.lock", self.task_id));
+            .join(format!("{task_id}.lock"));
         ensure_parent_dir(path.as_std_path())?;
         let file = OpenOptions::new()
             .read(true)
@@ -583,10 +609,7 @@ impl ArtifactStore {
                 Ok(()) => return Ok(MetadataWriteLock { file }),
                 Err(TryLockError::WouldBlock) => {
                     if started_at.elapsed() >= METADATA_LOCK_TIMEOUT {
-                        bail!(
-                            "timed out waiting for task metadata lock for run '{}'",
-                            self.task_id
-                        );
+                        bail!("timed out waiting for task metadata lock for run '{task_id}'");
                     }
                     thread::sleep(METADATA_LOCK_POLL);
                 }

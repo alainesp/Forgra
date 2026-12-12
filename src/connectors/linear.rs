@@ -420,6 +420,7 @@ pub(super) fn linear_remote_issue(
         title: issue.title.clone(),
         prompt: linear_issue_prompt(owner_root, issue)?,
         source: linear_issue_source(connector_id, issue)?,
+        github: None,
     })
 }
 

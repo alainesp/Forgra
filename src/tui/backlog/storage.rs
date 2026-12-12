@@ -68,25 +68,14 @@ pub(in crate::tui) fn add_backlog_item(
 }
 
 pub(in crate::tui) fn remove_backlog_item(base: &Utf8Path, id: Uuid) -> Result<bool> {
-    let Ok(store) = ArtifactStore::find_from(base, id) else {
-        return Ok(false);
-    };
-    let metadata = store.read_metadata()?;
-    if metadata.status != TaskStatus::Backlog {
-        return Ok(false);
-    }
-    let item = backlog_item_from_task(metadata)?;
-    let tracker_source = item.tracker_source();
-    let github_source = item.github.clone();
-    if let Some(source) = &tracker_source {
-        crate::connectors::ignore_tracker_source(base, source)?;
-    } else if let Some(source) = &github_source {
-        ignore_issue_for_backlog_source(base, source)?;
-    }
-    fs::remove_dir_all(store.root())
-        .with_context(|| format!("removing backlog task {}", store.root()))?;
-    remove_backlog_attachment_dir(base, id)?;
-    Ok(true)
+    ArtifactStore::with_locked_backlog_task(base, id, |root, metadata| {
+        if let Some(source) = metadata.tracker_source() {
+            crate::connectors::ignore_tracker_source(base, &source)?;
+        }
+        fs::remove_dir_all(root).with_context(|| format!("removing backlog task {root}"))?;
+        remove_backlog_attachment_dir(base, id)?;
+        Ok(true)
+    })
 }
 
 fn sort_backlog_items(items: &mut [BacklogItem]) {
@@ -249,6 +238,43 @@ mod tests {
                 .collect::<Vec<_>>(),
             [newer.id, older.id]
         );
+    }
+
+    #[test]
+    fn removal_holds_the_task_lock_while_recording_the_ignored_source() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let item = add_backlog_item(&root, "Local".into(), "ask".into(), vec![], &[]).unwrap();
+        let store = ArtifactStore::open(&root, item.id).unwrap();
+        let mut metadata = store.read_metadata().unwrap();
+        metadata.github_source = Some(crate::github::GitHubTaskSource {
+            repo: GitHubRepo::parse("owner/repo").unwrap(),
+            issue_id: 99,
+            issue_number: 7,
+            issue_url: "https://github.com/owner/repo/issues/7".into(),
+            original_labels: vec![],
+            labels: vec![],
+        });
+        store.replace_metadata(&metadata).unwrap();
+        let state_path = crate::connectors::connector_state_path(&root, "github").unwrap();
+        let lock_path = forgra_root(&root)
+            .join("task-locks")
+            .join(format!("{}.lock", item.id));
+        let _hook = crate::artifacts::set_before_persist_fault_hook(move |path| {
+            if path == state_path.as_std_path() {
+                let lock = fs::File::options()
+                    .read(true)
+                    .write(true)
+                    .open(&lock_path)?;
+                assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+            }
+            Ok(())
+        });
+
+        assert!(remove_backlog_item(&root, item.id).unwrap());
+        assert!(!store.root().exists());
+        assert!(!remove_backlog_item(&root, item.id).unwrap());
+        let state = crate::connectors::load_connector_state(&root, "github").unwrap();
+        assert!(state.ignored_remote_ids.contains("99"));
     }
 
     #[test]

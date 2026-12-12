@@ -54,8 +54,8 @@ mod deps {
     pub(super) use crate::doctor::{DoctorReport, run_doctor};
     pub(super) use crate::git::{GitRepo, WorktreePruneReport, discover_forgra_state_root};
     pub(super) use crate::github::{
-        GitHubBacklogSource, GitHubPrMode, GitHubRepo, GitHubSettings,
-        ignore_issue_for_backlog_source, load_github_settings, save_github_settings,
+        GitHubBacklogSource, GitHubPrMode, GitHubRepo, GitHubSettings, load_github_settings,
+        save_github_settings,
     };
     pub(super) use crate::harness_adapters::{
         ApprovalPolicy, CodexSandboxMode, CodexServiceTier, CodexServiceTierOverride,

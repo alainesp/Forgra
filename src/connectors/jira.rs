@@ -276,6 +276,7 @@ pub(super) fn jira_remote_issue(
         title: issue.title().to_owned(),
         prompt: jira_issue_prompt(owner_root, site_url, issue)?,
         source: jira_issue_source(connector_id, site_url, issue)?,
+        github: None,
     })
 }
 

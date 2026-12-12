@@ -20,18 +20,14 @@ use crate::artifacts::TaskDeliveryOptions;
 use crate::artifacts::forgra_root;
 use crate::bounded_http::{self, HttpRetryPolicy};
 use crate::connectors::{
-    CodeHostConnectorConfig, CodeHostProvider, CodeHostPullRequestLink, ConnectorAutoStartedTask,
-    ConnectorBacklogItem, ConnectorConfig, ConnectorState, ConnectorSyncReport,
-    DEFAULT_GITHUB_CONNECTOR_ID, TrackerConnectorConfig, TrackerItemSource, TrackerLastSyncStatus,
-    TrackerProvider, TrackerStartedTaskLink, load_backlog_for_sync, load_connector_config,
-    load_connector_state, sanitize_tracker_labels, save_backlog_for_sync, save_connector_config,
-    save_connector_state,
+    CodeHostConnectorConfig, CodeHostProvider, CodeHostPullRequestLink, ConnectorConfig,
+    ConnectorSyncReport, DEFAULT_GITHUB_CONNECTOR_ID, RemoteTrackerIssue, TrackerConnectorConfig,
+    TrackerItemSource, TrackerProvider, begin_issue_creation, link_created_issue,
+    load_backlog_item, load_connector_config, record_created_issue, sanitize_tracker_labels,
+    save_connector_config, sync_tracker_issues, update_connector_state,
 };
 use crate::git::run_git_at;
 use crate::remote_tracker_prompt::{RemoteIssuePrompt, remote_issue_prompt};
-use crate::runtime_config::effective_max_active_tasks;
-use crate::task_runner::TaskOptions;
-use crate::workflows::types::WorkflowInput;
 
 pub const GITHUB_API_VERSION: &str = "2026-03-10";
 const GITHUB_ACCEPT: &str = "application/vnd.github+json";
@@ -807,103 +803,19 @@ pub fn issue_prompt(owner_root: &Utf8Path, issue: &GitHubIssue) -> Result<String
     )
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct BacklogReconcileStats {
-    imported: usize,
-    updated: usize,
-    removed: usize,
-    ignored: usize,
-}
-
-fn reconcile_backlog_issues(
+fn github_remote_issue(
     base: &Utf8Path,
     connector_id: &str,
     repo: &GitHubRepo,
-    settings: &GitHubSettings,
-    connector_state: &ConnectorState,
-    issues: &[GitHubIssue],
-) -> Result<BacklogReconcileStats> {
-    let mut items = load_backlog_for_sync(base)?;
-    let open_issue_ids = issues.iter().map(|issue| issue.id).collect::<BTreeSet<_>>();
-    let repo_slug = repo.slug();
-    let before_len = items.len();
-    items.retain(|item| {
-        item.tracker_source()
-            .filter(|source| source.provider == TrackerProvider::GitHub)
-            .is_none_or(|source| {
-                source.connector_state_id() != connector_id
-                    || source.remote_id.parse::<u64>().ok().is_none_or(|issue_id| {
-                        source.connector_state_id() != connector_id
-                            || source.remote_key.is_empty()
-                            || open_issue_ids.contains(&issue_id)
-                    })
-            })
-            || item.github.as_ref().is_some_and(|source| {
-                source.repo.slug() != repo_slug || open_issue_ids.contains(&source.issue_id)
-            })
-    });
-    let mut stats = BacklogReconcileStats {
-        removed: before_len.saturating_sub(items.len()),
-        ..BacklogReconcileStats::default()
-    };
-
-    for issue in issues {
-        if connector_state
-            .ignored_remote_ids
-            .contains(&issue.id.to_string())
-        {
-            stats.ignored += 1;
-            continue;
-        }
-        let original_labels = original_issue_labels(issue);
-        let labels = sanitize_tracker_labels(&original_labels, "github-label")?;
-        let github_source = GitHubBacklogSource {
-            repo: repo.clone(),
-            issue_id: issue.id,
-            issue_number: issue.number,
-            issue_url: issue.html_url.clone(),
-            original_labels,
-            synced_at: OffsetDateTime::now_utc(),
-        };
-        let tracker_source = TrackerItemSource::from_github_backlog_source(
-            Some(connector_id.to_owned()),
-            &github_source,
-        );
-        let prompt = issue_prompt(base, issue)?;
-        if let Some(existing) = items.iter_mut().find(|item| {
-            item.tracker_source().is_some_and(|source| {
-                source.provider == TrackerProvider::GitHub
-                    && source.connector_state_id() == connector_id
-                    && source.remote_id == issue.id.to_string()
-            }) || item.github.as_ref().is_some_and(|github| {
-                github.issue_id == issue.id && github.repo.slug() == repo_slug
-            })
-        }) {
-            existing.title = issue.title.clone();
-            existing.prompt = prompt;
-            existing.workflow_id = settings.default_workflow_id.clone();
-            existing.labels = labels;
-            existing.source = Some(tracker_source);
-            existing.github = Some(github_source);
-            stats.updated += 1;
-        } else {
-            items.push(ConnectorBacklogItem {
-                id: Uuid::new_v4(),
-                created_at: OffsetDateTime::now_utc(),
-                title: issue.title.clone(),
-                prompt,
-                workflow_id: settings.default_workflow_id.clone(),
-                depends_on: Vec::new(),
-                image_attachments: Vec::new(),
-                labels,
-                source: Some(tracker_source),
-                github: Some(github_source),
-            });
-            stats.imported += 1;
-        }
-    }
-    save_backlog_for_sync(base, items)?;
-    Ok(stats)
+    issue: &GitHubIssue,
+) -> Result<RemoteTrackerIssue> {
+    let github = issue_source(repo, issue)?;
+    Ok(RemoteTrackerIssue {
+        title: issue.title.clone(),
+        prompt: issue_prompt(base, issue)?,
+        source: TrackerItemSource::from_github_task_source(Some(connector_id.to_owned()), &github),
+        github: Some(github),
+    })
 }
 
 pub fn ignore_issue_for_backlog_source(
@@ -939,11 +851,7 @@ pub fn create_issue_from_backlog_item_with_tracker(
 ) -> Result<GitHubIssueLink> {
     let settings = github_settings_from_tracker(tracker);
     let repo = settings.repo_or_infer(base)?;
-    let mut items = load_backlog_for_sync(base)?;
-    let item = items
-        .iter_mut()
-        .find(|item| item.id == backlog_id)
-        .ok_or_else(|| anyhow!("backlog item {backlog_id} was not found"))?;
+    let item = load_backlog_item(base, backlog_id)?;
     if let Some(source) = &item.github {
         return Ok(GitHubIssueLink {
             repo: source.repo.clone(),
@@ -953,6 +861,13 @@ pub fn create_issue_from_backlog_item_with_tracker(
             linked_at: source.synced_at,
         });
     }
+    if let Some(source) = &item.source {
+        bail!(
+            "backlog item {backlog_id} is already linked to {}",
+            source.url
+        );
+    }
+    let _creation = begin_issue_creation(base, connector_id)?;
     let issue = api.create_issue(
         &repo,
         &CreateGitHubIssueRequest {
@@ -961,23 +876,9 @@ pub fn create_issue_from_backlog_item_with_tracker(
             labels: settings.default_issue_create_labels.clone(),
         },
     )?;
-    let original_labels = original_issue_labels(&issue);
-    let labels = sanitize_tracker_labels(&original_labels, "github-label")?;
-    item.labels = labels;
-    let github_source = GitHubBacklogSource {
-        repo: repo.clone(),
-        issue_id: issue.id,
-        issue_number: issue.number,
-        issue_url: issue.html_url.clone(),
-        original_labels,
-        synced_at: OffsetDateTime::now_utc(),
-    };
-    item.source = Some(TrackerItemSource::from_github_backlog_source(
-        Some(connector_id.to_owned()),
-        &github_source,
-    ));
-    item.github = Some(github_source);
-    save_backlog_for_sync(base, items)?;
+    let github = issue_source(&repo, &issue)?;
+    let source = TrackerItemSource::from_github_task_source(Some(connector_id.to_owned()), &github);
+    link_created_issue(base, &item, &source, Some(github))?;
 
     let link = GitHubIssueLink {
         repo,
@@ -986,10 +887,11 @@ pub fn create_issue_from_backlog_item_with_tracker(
         issue_url: issue.html_url,
         linked_at: OffsetDateTime::now_utc(),
     };
-    let mut connector_state = load_connector_state(base, connector_id)?;
-    connector_state.created_item_links.insert(
+    record_created_issue(
+        base,
+        connector_id,
         backlog_id,
-        crate::connectors::TrackerIssueLink {
+        &crate::connectors::TrackerIssueLink {
             provider: TrackerProvider::GitHub,
             remote_id: link.issue_id.to_string(),
             remote_key: link.issue_number.to_string(),
@@ -997,8 +899,7 @@ pub fn create_issue_from_backlog_item_with_tracker(
             linked_at: link.linked_at,
             warnings: Vec::new(),
         },
-    );
-    save_connector_state(base, connector_id, &connector_state)?;
+    )?;
     Ok(link)
 }
 
@@ -1025,45 +926,13 @@ pub fn sync_github_tracker(
     }
     let settings = github_settings_from_tracker(tracker);
     let repo = settings.repo_or_infer(base)?;
-    let mut connector_state = load_connector_state(base, connector_id)?;
-    let result = sync_issues_inner(
-        base,
-        connector_id,
-        api,
-        &settings,
-        &repo,
-        &mut connector_state,
-    );
-    match result {
-        Ok(report) => {
-            connector_state.last_sync = Some(TrackerLastSyncStatus {
-                synced_at: OffsetDateTime::now_utc(),
-                provider: TrackerProvider::GitHub,
-                ok: true,
-                error: None,
-                imported: report.imported,
-                updated: report.updated,
-                removed: report.removed,
-                auto_started: report.auto_started,
-            });
-            save_connector_state(base, connector_id, &connector_state)?;
-            Ok(report)
-        }
-        Err(error) => {
-            connector_state.last_sync = Some(TrackerLastSyncStatus {
-                synced_at: OffsetDateTime::now_utc(),
-                provider: TrackerProvider::GitHub,
-                ok: false,
-                error: Some(format!("{error:#}")),
-                imported: 0,
-                updated: 0,
-                removed: 0,
-                auto_started: 0,
-            });
-            save_connector_state(base, connector_id, &connector_state)?;
-            Err(error)
-        }
-    }
+    sync_tracker_issues(base, connector_id, tracker, Some(&repo), || {
+        api.list_open_issues(&repo)?
+            .iter()
+            .filter(|issue| issue.pull_request.is_none())
+            .map(|issue| github_remote_issue(base, connector_id, &repo, issue))
+            .collect()
+    })
 }
 
 fn github_disabled_sync_report(connector_id: impl Into<String>) -> ConnectorSyncReport {
@@ -1082,157 +951,6 @@ fn github_disabled_sync_report(connector_id: impl Into<String>) -> ConnectorSync
         warnings: Vec::new(),
         status: "disabled".to_owned(),
     }
-}
-
-fn sync_issues_inner(
-    base: &Utf8Path,
-    connector_id: &str,
-    api: &dyn GitHubApi,
-    settings: &GitHubSettings,
-    repo: &GitHubRepo,
-    connector_state: &mut ConnectorState,
-) -> Result<ConnectorSyncReport> {
-    let issues = api
-        .list_open_issues(repo)?
-        .into_iter()
-        .filter(|issue| issue.pull_request.is_none())
-        .collect::<Vec<_>>();
-    let stats =
-        reconcile_backlog_issues(base, connector_id, repo, settings, connector_state, &issues)?;
-    let (auto_started_tasks, auto_start_failed) =
-        auto_start_issues(base, connector_id, settings, repo, connector_state, &issues)?;
-    let auto_started = auto_started_tasks.len();
-    Ok(ConnectorSyncReport {
-        connector_id: connector_id.to_owned(),
-        provider: TrackerProvider::GitHub,
-        enabled: true,
-        error: None,
-        imported: stats.imported,
-        updated: stats.updated,
-        removed: stats.removed,
-        ignored: stats.ignored,
-        auto_started,
-        auto_start_failed,
-        auto_started_tasks,
-        warnings: connector_state.warnings.clone(),
-        status: "ok".to_owned(),
-    })
-}
-
-fn auto_start_issues(
-    base: &Utf8Path,
-    connector_id: &str,
-    settings: &GitHubSettings,
-    repo: &GitHubRepo,
-    connector_state: &mut ConnectorState,
-    issues: &[GitHubIssue],
-) -> Result<(Vec<ConnectorAutoStartedTask>, usize)> {
-    let Some(auto_start_label) = settings.auto_start_label.as_deref() else {
-        return Ok((Vec::new(), 0));
-    };
-    let max_starts = effective_max_active_tasks(read_tui_max_active_tasks(base)?);
-    let mut started_tasks = Vec::new();
-    let mut failed = 0;
-    for issue in issues {
-        if started_tasks.len() >= max_starts {
-            break;
-        }
-        let remote_id = issue.id.to_string();
-        if connector_state.ignored_remote_ids.contains(&remote_id)
-            || connector_state.started_item_links.contains_key(&remote_id)
-        {
-            continue;
-        }
-        let original_labels = original_issue_labels(issue);
-        if !original_labels
-            .iter()
-            .any(|label| label.eq_ignore_ascii_case(auto_start_label))
-        {
-            continue;
-        }
-        let source = issue_source(repo, issue)?;
-        let tracker_source =
-            TrackerItemSource::from_github_task_source(Some(connector_id.to_owned()), &source);
-        match prepare_issue_run(
-            base,
-            connector_id,
-            settings,
-            issue,
-            source.clone(),
-            tracker_source,
-        ) {
-            Ok(started_run) => {
-                let source = TrackerItemSource::from_github_task_source(
-                    Some(connector_id.to_owned()),
-                    &source,
-                );
-                connector_state.started_item_links.insert(
-                    remote_id,
-                    TrackerStartedTaskLink {
-                        source,
-                        task_id: Some(started_run.task_id),
-                        started_at: OffsetDateTime::now_utc(),
-                        failure: None,
-                    },
-                );
-                started_tasks.push(started_run);
-            }
-            Err(error) => {
-                let error = format!("{error:#}");
-                let source = TrackerItemSource::from_github_task_source(
-                    Some(connector_id.to_owned()),
-                    &source,
-                );
-                connector_state.started_item_links.insert(
-                    remote_id,
-                    TrackerStartedTaskLink {
-                        source,
-                        task_id: None,
-                        started_at: OffsetDateTime::now_utc(),
-                        failure: Some(error),
-                    },
-                );
-                failed += 1;
-            }
-        }
-    }
-    Ok((started_tasks, failed))
-}
-
-fn prepare_issue_run(
-    base: &Utf8Path,
-    connector_id: &str,
-    settings: &GitHubSettings,
-    issue: &GitHubIssue,
-    source: GitHubTaskSource,
-    tracker_source: TrackerItemSource,
-) -> Result<ConnectorAutoStartedTask> {
-    let workflow_id = settings.default_workflow_id.clone();
-    let prompt = issue_prompt(base, issue)?;
-    let input = WorkflowInput {
-        user_prompt: prompt.clone(),
-        target: base.to_path_buf(),
-        input: None,
-        image_attachments: Vec::new(),
-    };
-    let labels = source.labels.clone();
-    let (outcome, _) = crate::launch_manifest::prepare_triggered_workflow_launch(
-        base,
-        &workflow_id,
-        input,
-        1,
-        TaskOptions::default()
-            .with_labels(labels)
-            .with_tracker_source(tracker_source)
-            .with_github_source(source),
-    )?;
-    Ok(ConnectorAutoStartedTask {
-        task_id: outcome.task_id,
-        task_dir: outcome.task_dir,
-        workflow_id,
-        prompt,
-        connector_id: connector_id.to_owned(),
-    })
 }
 
 pub struct UpsertGitHubPullRequest {
@@ -1273,21 +991,21 @@ pub fn create_or_update_pull_request(
         base: request.base_branch,
         linked_at: OffsetDateTime::now_utc(),
     };
-    let mut state = load_connector_state(base, &request.code_host_connector_id)?;
-    state.created_pr_links.insert(
-        link.task_id,
-        CodeHostPullRequestLink {
-            provider: CodeHostProvider::GitHub,
-            repo: link.repo.clone(),
-            task_id: link.task_id,
-            number: link.number,
-            url: link.url.clone(),
-            branch: link.branch.clone(),
-            base: link.base.clone(),
-            linked_at: link.linked_at,
-        },
-    );
-    save_connector_state(base, &request.code_host_connector_id, &state)?;
+    update_connector_state(base, &request.code_host_connector_id, |state| {
+        state.created_pr_links.insert(
+            link.task_id,
+            CodeHostPullRequestLink {
+                provider: CodeHostProvider::GitHub,
+                repo: link.repo.clone(),
+                task_id: link.task_id,
+                number: link.number,
+                url: link.url.clone(),
+                branch: link.branch.clone(),
+                base: link.base.clone(),
+                linked_at: link.linked_at,
+            },
+        );
+    })?;
     Ok(link)
 }
 
@@ -1301,6 +1019,9 @@ pub fn real_github_api() -> Result<SharedGitHubApi> {
 mod tests {
     use super::*;
     use crate::artifacts::read_json;
+    use crate::connectors::{
+        ConnectorBacklogItem, load_backlog_for_sync, load_connector_state, seed_backlog,
+    };
     use crate::test_support::{ENV_LOCK, temp_git_repo, temp_utf8_dir};
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -1312,6 +1033,7 @@ mod tests {
         issues: Vec<GitHubIssue>,
         created_issues: Mutex<Vec<CreateGitHubIssueRequest>>,
         pull_requests: Mutex<Vec<GitHubPullRequest>>,
+        on_create: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl GitHubApi for FakeGitHubApi {
@@ -1325,6 +1047,9 @@ mod tests {
             request: &CreateGitHubIssueRequest,
         ) -> Result<GitHubIssue> {
             self.created_issues.lock().unwrap().push(request.clone());
+            if let Some(on_create) = &self.on_create {
+                on_create();
+            }
             Ok(GitHubIssue {
                 id: 99,
                 number: 99,
@@ -2253,6 +1978,140 @@ mod tests {
     }
 
     #[test]
+    fn github_sync_records_capture_failure_after_a_success() {
+        let (_temp, root) = temp_utf8_dir();
+        let tracker = github_tracker_config("owner/repo", None);
+        let api = FakeGitHubApi::default();
+        sync_github_tracker(&root, "work", &tracker, &api).unwrap();
+        fs::write(crate::artifacts::tasks_root(&root), "not a directory").unwrap();
+
+        let error = sync_github_tracker(&root, "work", &tracker, &api).unwrap_err();
+        let status = load_connector_state(&root, "work")
+            .unwrap()
+            .last_sync
+            .unwrap();
+        assert_eq!(status.provider, TrackerProvider::GitHub);
+        assert!(!status.ok);
+        assert_eq!(status.error, Some(format!("{error:#}")));
+    }
+
+    #[test]
+    fn github_sync_during_creation_preserves_the_original_backlog_id() {
+        let (_temp, root) = temp_utf8_dir();
+        let id = Uuid::new_v4();
+        seed_backlog(&root, vec![local_backlog_item(id, "Local", "Body", "ask")]).unwrap();
+        let tracker = github_tracker_config("owner/repo", Some("ready"));
+        let mut issue: GitHubIssue = serde_json::from_value(github_issue_value(99)).unwrap();
+        issue.labels.push(GitHubLabel {
+            name: "ready".to_owned(),
+        });
+        let listing = FakeGitHubApi {
+            issues: vec![
+                issue,
+                serde_json::from_value(github_issue_value(100)).unwrap(),
+            ],
+            ..FakeGitHubApi::default()
+        };
+        let api = FakeGitHubApi {
+            on_create: Some(Box::new({
+                let root = root.clone();
+                let tracker = tracker.clone();
+                let issues = listing.issues.clone();
+                move || {
+                    let api = FakeGitHubApi {
+                        issues: issues.clone(),
+                        ..FakeGitHubApi::default()
+                    };
+                    let report = sync_github_tracker(&root, "work", &tracker, &api).unwrap();
+                    assert_eq!(report.imported, 0);
+                    assert_eq!((report.auto_started, report.auto_start_failed), (0, 0));
+                    assert!(report.warnings[0].contains("next sync"));
+                }
+            })),
+            ..FakeGitHubApi::default()
+        };
+
+        create_issue_from_backlog_item_with_tracker(&root, id, "work", &tracker, &api).unwrap();
+        let items = load_backlog_for_sync(&root).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, id);
+        assert_eq!(items[0].github.as_ref().unwrap().issue_id, 99);
+        let tracker = github_tracker_config("owner/repo", None);
+        let report = sync_github_tracker(&root, "work", &tracker, &listing).unwrap();
+        assert_eq!((report.imported, report.updated), (1, 1));
+        assert!(report.warnings.is_empty());
+        let state = load_connector_state(&root, "work").unwrap();
+        assert_eq!(state.created_item_links[&id].remote_id, "99");
+        assert!(state.last_sync.unwrap().ok);
+    }
+
+    #[test]
+    fn github_sync_respects_repository_and_connector_ownership() {
+        use crate::artifacts::ArtifactStore;
+
+        let (_temp, root) = temp_utf8_dir();
+        let tracker = github_tracker_config("owner/repo", None);
+        let api = FakeGitHubApi {
+            issues: vec![serde_json::from_value(github_issue_value(42)).unwrap()],
+            ..FakeGitHubApi::default()
+        };
+        sync_github_tracker(&root, "work", &tracker, &api).unwrap();
+        let id = load_backlog_for_sync(&root).unwrap()[0].id;
+        let store = ArtifactStore::open(&root, id).unwrap();
+        let original = fs::read(store.metadata_path()).unwrap();
+
+        let other = sync_github_tracker(&root, "other", &tracker, &api).unwrap();
+        assert_eq!((other.imported, other.updated), (1, 0));
+        let no_issues = FakeGitHubApi::default();
+        let other_repo = github_tracker_config("owner/elsewhere", None);
+        let report = sync_github_tracker(&root, "work", &other_repo, &no_issues).unwrap();
+        assert_eq!(report.removed, 0);
+        assert_eq!(fs::read(store.metadata_path()).unwrap(), original);
+
+        let report = sync_github_tracker(&root, "work", &tracker, &no_issues).unwrap();
+        assert_eq!(report.removed, 1);
+        assert!(!store.root().exists());
+        let remaining = load_backlog_for_sync(&root).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(
+            remaining[0].tracker_source().unwrap().connector_state_id(),
+            "other"
+        );
+    }
+
+    #[test]
+    fn issue_create_does_not_restore_a_started_backlog_item() {
+        use crate::artifacts::{ArtifactStore, TaskStatus};
+
+        let (_temp, root) = temp_utf8_dir();
+        let id = Uuid::new_v4();
+        seed_backlog(&root, vec![local_backlog_item(id, "Local", "Body", "ask")]).unwrap();
+        let store = ArtifactStore::open(&root, id).unwrap();
+        let api = FakeGitHubApi {
+            on_create: Some(Box::new({
+                let store = store.clone();
+                move || {
+                    let mut metadata = store.read_metadata().unwrap();
+                    metadata.set_status(TaskStatus::Queued);
+                    store.replace_metadata(&metadata).unwrap();
+                }
+            })),
+            ..FakeGitHubApi::default()
+        };
+        let tracker = github_tracker_config("owner/repo", None);
+        let result =
+            create_issue_from_backlog_item_with_tracker(&root, id, "github-work", &tracker, &api);
+        let metadata = store.read_metadata().unwrap();
+        assert_eq!(metadata.status, TaskStatus::Queued);
+        assert!(metadata.tracker_source().is_none());
+        assert!(
+            format!("{:#}", result.unwrap_err())
+                .contains("https://github.com/owner/repo/issues/99")
+        );
+        assert_eq!(api.created_issues.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn issue_create_links_local_backlog_item() {
         let (_temp, root) = temp_git_repo();
         fs::create_dir_all(forgra_root(&root)).unwrap();
@@ -2275,7 +2134,7 @@ mod tests {
         )
         .unwrap();
         let backlog_id = Uuid::new_v4();
-        save_backlog_for_sync(
+        seed_backlog(
             &root,
             vec![local_backlog_item(
                 backlog_id,
@@ -2317,7 +2176,7 @@ mod tests {
         )
         .unwrap();
         let backlog_id = Uuid::new_v4();
-        save_backlog_for_sync(
+        seed_backlog(
             &root,
             vec![local_backlog_item(
                 backlog_id,

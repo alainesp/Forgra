@@ -49,6 +49,7 @@ const REVISED_PLAN_MARKDOWN: &str =
     "## Revised Plan\n- record prompt\n- make deterministic fixture change after feedback";
 const REQUIRED_WORKFLOW_STEPS: [&str; 5] = ["plan", "implement", "checks", "review", "git"];
 const FAKE_CODEX_PLAN_QUESTION_ENV: &str = "FORGRA_FAKE_CODEX_PLAN_QUESTION";
+const FAKE_CODEX_RETRY_GATE_ENV: &str = "FORGRA_FAKE_CODEX_RETRY_GATE";
 const COVERAGE_MODE_ENV: &str = "FORGRA_TUI_PROBE_COVERAGE_MODE";
 const GENERATED_COMMIT_FILE: &str = "generated-commit.txt";
 const GENERATED_COMMIT_CONTENT: &str = "generated commit probe content\n";
@@ -1147,8 +1148,12 @@ fn run_automatic_workflow_scenario(ctx: &ProbeContext, state: &mut Report) -> Re
             .and_then(|_| write_workflow_probe_tui_config(ctx, WorkflowCheckpointMode::Automatic)),
     );
 
-    let Some(mut session) = scenario.spawn_tui(
+    let gate = ctx.out_dir.join(format!("retry-{}", Uuid::new_v4()));
+    let mut env = ctx.env.clone();
+    set_env_value(&mut env, FAKE_CODEX_RETRY_GATE_ENV, gate.clone().into());
+    let Some(mut session) = scenario.spawn_tui_with_env(
         ctx,
+        &env,
         TerminalSize {
             cols: 140,
             rows: 42,
@@ -1181,6 +1186,7 @@ fn run_automatic_workflow_scenario(ctx: &ProbeContext, state: &mut Report) -> Re
         true,
     )?;
 
+    run_codex_retry_scenario(ctx, state, &session, &gate)?;
     let completed = wait_for_prompt_run(ctx, &prompt, |metadata| {
         metadata.status == TaskStatus::Completed
     });
@@ -1211,6 +1217,65 @@ fn run_automatic_workflow_scenario(ctx: &ProbeContext, state: &mut Report) -> Re
     )?;
     request_tui_quit_and_wait_step(&mut session, &mut scenario, "quit workflow session", true);
 
+    state.scenarios.push(scenario.finish());
+    Ok(())
+}
+
+// Exercise the live Plan step of the automatic workflow. Keep the turn open
+// across both snapshots so completion cannot masquerade as recovery.
+fn run_codex_retry_scenario(
+    ctx: &ProbeContext,
+    state: &mut Report,
+    session: &PtySession,
+    gate: &Path,
+) -> Result<()> {
+    let mut scenario = ScenarioRun::new("Codex rate limit and recovery", true);
+    let timeout = ctx.timeout.min(Duration::from_secs(20));
+    wait_for_capture_step(
+        ctx,
+        state,
+        &mut scenario,
+        session,
+        "running with retry timer",
+        &["R Rate limited · 0s", "RUNNING"],
+        true,
+        timeout,
+    )?;
+    wait_for_capture_step(
+        ctx,
+        state,
+        &mut scenario,
+        session,
+        "timer advances without output",
+        &["R Rate limited · 1s", "RUNNING"],
+        true,
+        Duration::from_secs(4),
+    )?;
+    fs::write(gate.with_extension("resume"), "")?;
+    let deadline = Instant::now() + timeout;
+    while screen_text(session).contains("Rate limited") && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    capture_step(
+        ctx,
+        state,
+        &mut scenario,
+        session,
+        "reasoning resumed during Plan",
+        &["RUNNING"],
+        true,
+        Duration::ZERO,
+    )?;
+    scenario.push_result(
+        "retry indicator cleared",
+        true,
+        if screen_text(session).contains("Rate limited") {
+            Err(anyhow!("retry indicator remained after reasoning resumed"))
+        } else {
+            Ok(())
+        },
+    );
+    fs::write(gate.with_extension("finish"), "")?;
     state.scenarios.push(scenario.finish());
     Ok(())
 }

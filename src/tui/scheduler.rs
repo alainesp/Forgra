@@ -474,11 +474,11 @@ impl TuiApp {
         if !self.ensure_workspace_owner("stop queued tasks") {
             bail!("passive TUI cannot stop queued tasks");
         }
-        let Some(active) = self.active_tasks.remove(&task_key) else {
+        let Some(mut active) = self.active_tasks.remove(&task_key) else {
             bail!("task is no longer active");
         };
         if active.phase == ActiveTaskPhase::Running {
-            active.cancellation_token.cancel();
+            active.cancel();
             self.active_tasks.insert(task_key, active);
             return Ok(());
         }

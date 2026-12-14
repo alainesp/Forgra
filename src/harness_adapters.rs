@@ -105,6 +105,8 @@ mod tests {
         SleepForTimeout,
         CodexAppIdleRecovery,
         CodexAppIdleRecoveryStaleTurn,
+        CodexAppRateLimit,
+        CodexAppHeartbeatRateLimit,
         CodexAppHeartbeatActiveCompletes,
         CodexAppHeartbeatInterleavedCompleted,
         CodexAppHeartbeatTruncatedPlan,
@@ -143,6 +145,8 @@ mod tests {
                 Self::SleepForTimeout => "sleep-for-timeout",
                 Self::CodexAppIdleRecovery => "codex-app-idle-recovery",
                 Self::CodexAppIdleRecoveryStaleTurn => "codex-app-idle-recovery-stale-turn",
+                Self::CodexAppRateLimit => "codex-app-rate-limit",
+                Self::CodexAppHeartbeatRateLimit => "codex-app-heartbeat-rate-limit",
                 Self::CodexAppHeartbeatActiveCompletes => "codex-app-heartbeat-active-completes",
                 Self::CodexAppHeartbeatInterleavedCompleted => {
                     "codex-app-heartbeat-interleaved-completed"
@@ -1281,6 +1285,85 @@ mod tests {
         let records = shim.records();
         assert_eq!(records.len(), 1);
         assert_codex_app_server_record(&records[0], &cwd);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn codex_app_rate_limit_tracks_only_live_retries_until_progress_or_turn_end() {
+        check_rate_limit_turn(ShimMode::CodexAppRateLimit).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn codex_app_rate_limit_transitions_arrive_before_heartbeat_response() {
+        check_rate_limit_turn(ShimMode::CodexAppHeartbeatRateLimit).await;
+    }
+
+    async fn check_rate_limit_turn(mode: ShimMode) {
+        let shim = HarnessCliShim::new(mode);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let mut request = codex_markdown_request(&shim, HarnessRole::WorkflowPlan);
+        request.step_id = "plan".into();
+        request.execution = execution_with_event_sender(sender);
+        let heartbeat = matches!(mode, ShimMode::CodexAppHeartbeatRateLimit);
+        if heartbeat {
+            request.execution.idle_recovery.policy.idle_timeout = Duration::from_secs(2);
+        }
+        let cwd = request.cwd.clone();
+        let turn = tokio::spawn(async move { CodexAdapter.execute(request).await });
+
+        let mut order = Vec::new();
+        let mut starts = Vec::new();
+        while let Some(event) = events.recv().await {
+            match event {
+                HarnessStreamEvent::RateLimit {
+                    step_id,
+                    started_at,
+                } => {
+                    assert_eq!(step_id, "plan");
+                    if let Some(start) = started_at {
+                        starts.push(start);
+                        order.push("start");
+                    } else {
+                        order.push("clear");
+                    }
+                    // The server withholds recovery and then the thread/read
+                    // response until each live transition reaches this receiver.
+                    if heartbeat && starts.len() == 1 {
+                        let gate = if started_at.is_some() {
+                            "retry-visible"
+                        } else {
+                            "retry-cleared"
+                        };
+                        fs::write(cwd.join(gate), "").unwrap();
+                    }
+                }
+                HarnessStreamEvent::Stdout { chunk, .. } if chunk.contains("willRetry") => {
+                    order.push("quoted");
+                }
+                HarnessStreamEvent::Usage { .. } => order.push("usage"),
+                HarnessStreamEvent::Stderr { chunk, .. } if chunk.contains("resumed") => {
+                    order.push("reasoning");
+                }
+                _ => {}
+            }
+        }
+        let response = turn.await.unwrap().unwrap();
+        assert_eq!(response.request_usage.len(), 1);
+        assert!(response.stderr.contains("Rejected stale Codex"));
+        assert!(response.stderr.contains("Reconnecting... 2/5"));
+        assert!(!response.stderr.contains("idle recovery"));
+        assert_eq!(
+            order,
+            [
+                "quoted",
+                "start",
+                "usage",
+                "clear",
+                "reasoning",
+                "start",
+                "clear"
+            ]
+        );
+        assert!(starts[1] > starts[0]);
     }
 
     #[tokio::test(flavor = "current_thread")]

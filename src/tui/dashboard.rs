@@ -133,6 +133,13 @@ struct DashboardAggregateMetadata {
 struct DashboardAggregateMetadataPart {
     text: String,
     tone: DashboardAggregateMetadataTone,
+    retry: Option<DashboardRetry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DashboardRetry {
+    icon: &'static str,
+    duration: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,16 +343,24 @@ impl DashboardAggregateMetadata {
 
 impl DashboardAggregateMetadataPart {
     fn muted(text: impl Into<String>) -> Self {
-        Self {
-            text: sanitize_plain_text(&text.into()),
-            tone: DashboardAggregateMetadataTone::Muted,
-        }
+        Self::with_tone(text, DashboardAggregateMetadataTone::Muted)
     }
 
     fn with_tone(text: impl Into<String>, tone: DashboardAggregateMetadataTone) -> Self {
         Self {
             text: sanitize_plain_text(&text.into()),
             tone,
+            retry: None,
+        }
+    }
+
+    fn rate_limit(mode: IconMode, seconds: u64) -> Self {
+        let icon = retry_step_icon(mode);
+        let duration = compact_duration(seconds);
+        Self {
+            text: format!("{icon} Rate limited · {duration}"),
+            tone: DashboardAggregateMetadataTone::Warning,
+            retry: Some(DashboardRetry { icon, duration }),
         }
     }
 }
@@ -735,7 +750,7 @@ impl TuiApp {
             pricing_period: PricingPeriod::current(),
             task_generation: self.task_dashboard_projection.published_generation(),
             queue_generation: self.queue_projection.published_generation(),
-            runtime_signature: self.dashboard_runtime_signature(),
+            runtime_signature: self.dashboard_runtime_signature(Instant::now()),
             width: area.width,
             icon_mode: self.icon_mode,
         });
@@ -929,7 +944,7 @@ impl TuiApp {
         }
     }
 
-    fn dashboard_runtime_signature(&self) -> u64 {
+    fn dashboard_runtime_signature(&self, now: Instant) -> u64 {
         use std::hash::{Hash, Hasher};
 
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -957,6 +972,12 @@ impl TuiApp {
             format!("{:?}", active.phase).hash(&mut hasher);
             active.pending_live_question.is_some().hash(&mut hasher);
             active.queued_live_questions.len().hash(&mut hasher);
+            // Visible dashboard animation ticks reuse the frame within a retry second.
+            if let Some(start) = active.rate_limit_started_at {
+                now.saturating_duration_since(start)
+                    .as_secs()
+                    .hash(&mut hasher);
+            }
         }
         for item in &self.queue_items {
             item.id.hash(&mut hasher);
@@ -1614,6 +1635,7 @@ impl TuiApp {
                 let queued_active_fallback =
                     active.phase == ActiveTaskPhase::Queued && recent.is_none();
                 let section = dashboard_active_card_section(active.phase, recent);
+                let retry = self.dashboard_rate_limit_metadata(active, recent);
                 Some((
                     dashboard_active_task_sort_key(*task_key, recent),
                     DashboardCard {
@@ -1632,15 +1654,18 @@ impl TuiApp {
                         task_id: active.task_id,
                         action_selection: TaskCardSelection::Active(*task_key),
                         queued_active_fallback,
-                        aggregate_metadata: recent
-                            .map(|run| {
-                                self.dashboard_task_aggregate_metadata(
-                                    run,
-                                    now,
-                                    dashboard_active_task_idle_metadata(active, run, now),
-                                )
-                            })
-                            .unwrap_or_else(dashboard_pending_aggregate_metadata),
+                        aggregate_metadata: match recent {
+                            Some(run) => self.dashboard_task_aggregate_metadata(
+                                run,
+                                now,
+                                retry.or_else(|| {
+                                    dashboard_active_task_idle_metadata(active, run, now)
+                                }),
+                            ),
+                            None => {
+                                dashboard_aggregate_metadata("0s".into(), "$--".into(), retry, 0)
+                            }
+                        },
                         running: dashboard_active_card_running(recent),
                         done: false,
                         actions: self.dashboard_actions_for_active(
@@ -1744,7 +1769,12 @@ impl TuiApp {
                     snapshot.parent,
                     snapshot.display,
                     now,
-                    None,
+                    indexes
+                        .active_for_run(snapshot.display.metadata.id)
+                        .filter(|_| feed == DashboardTaskFeed::Dashboard)
+                        .and_then(|(_, active)| {
+                            self.dashboard_rate_limit_metadata(active, Some(snapshot.display))
+                        }),
                     indexes,
                 ),
                 running: snapshot.display.metadata.status == TaskStatus::Running,
@@ -1948,6 +1978,17 @@ impl TuiApp {
         }
         actions.push(DashboardCardAction::Cleanup);
         actions
+    }
+
+    fn dashboard_rate_limit_metadata(
+        &self,
+        active: &ActiveTask,
+        run: Option<&RecentTask>,
+    ) -> Option<DashboardAggregateMetadataPart> {
+        let start = active.rate_limit_started_at?;
+        dashboard_active_card_running(run).then(|| {
+            DashboardAggregateMetadataPart::rate_limit(self.icon_mode, start.elapsed().as_secs())
+        })
     }
 
     fn dashboard_card_aggregate_metadata(
@@ -3912,10 +3953,6 @@ impl DashboardCostSummary {
     }
 }
 
-fn dashboard_pending_aggregate_metadata() -> DashboardAggregateMetadata {
-    dashboard_aggregate_metadata("0s".to_owned(), "$--".to_owned(), None, 0)
-}
-
 fn dashboard_aggregate_metadata(
     elapsed: String,
     cost: String,
@@ -5145,24 +5182,12 @@ fn dashboard_status_line(
         ));
     }
 
-    let mut metadata_segments = vec![
-        DashboardStyledTextSegment::new("  ", metadata_style),
-        DashboardStyledTextSegment::new(
-            card.task_id
-                .map(short_task_id)
-                .unwrap_or_else(|| "--------".to_owned()),
-            metadata_style,
-        ),
-        DashboardStyledTextSegment::new("  ", metadata_style),
-    ];
-    metadata_segments.extend(
-        card.aggregate_metadata
-            .styled_segments(metadata_style, palette),
-    );
     let gap_width = 2.min(line_width.saturating_sub(status_width));
     let metadata_width = line_width
         .saturating_sub(status_width)
         .saturating_sub(gap_width);
+    let metadata_segments =
+        dashboard_status_metadata(card, metadata_width, metadata_style, palette);
     let mut metadata_spans = dashboard_truncated_styled_spans(metadata_segments, metadata_width);
     let spacer_width = line_width
         .saturating_sub(usize::from(spans_width(&metadata_spans)))
@@ -5171,6 +5196,56 @@ fn dashboard_status_line(
     metadata_spans.push(Span::styled(" ".repeat(spacer_width), metadata_style));
     metadata_spans.push(Span::styled(status, status_style));
     Line::from(metadata_spans)
+}
+
+fn dashboard_status_metadata(
+    card: &DashboardCard,
+    width: usize,
+    style: Style,
+    palette: ThemePalette,
+) -> Vec<DashboardStyledTextSegment> {
+    let id = card
+        .task_id
+        .map(short_task_id)
+        .unwrap_or_else(|| "--------".to_owned());
+    let metadata = &card.aggregate_metadata;
+    if let [elapsed, cost, activity, ..] = metadata.parts.as_slice()
+        && let Some(DashboardRetry { icon, duration }) = &activity.retry
+        && 4 + display_width(&id) + metadata.display_width() > width
+    {
+        // Drop context first. Keep the wait intact as optional fields fall away.
+        let short = format!("{icon} 429 · {duration}");
+        let timer = format!("{icon} {duration}");
+        let warning = activity.tone.style(style, palette);
+        for (prefix, indicator) in [
+            (
+                format!("  {id}  {}  {}  ", elapsed.text, cost.text),
+                &activity.text,
+            ),
+            (format!("  {id}  {}  ", elapsed.text), &activity.text),
+            (format!("  {id}  "), &activity.text),
+            (format!("  {id}  "), &short),
+            ("  ".to_owned(), &short),
+            (String::new(), &short),
+            (String::new(), &timer),
+            (String::new(), duration),
+        ] {
+            if display_width(&prefix) + display_width(indicator) <= width {
+                return vec![
+                    DashboardStyledTextSegment::new(prefix, style),
+                    DashboardStyledTextSegment::new(indicator, warning),
+                ];
+            }
+        }
+        return Vec::new();
+    }
+    let mut segments = vec![
+        DashboardStyledTextSegment::new("  ", style),
+        DashboardStyledTextSegment::new(id, style),
+        DashboardStyledTextSegment::new("  ", style),
+    ];
+    segments.extend(metadata.styled_segments(style, palette));
+    segments
 }
 
 fn dashboard_truncated_styled_spans(
@@ -6147,6 +6222,115 @@ mod tests {
         assert_eq!(
             dashboard_aggregate_metadata_text("12m".to_owned(), "$1.75".to_owned(), None, 2),
             "12m  $1.75  ctx 2"
+        );
+    }
+
+    #[test]
+    fn dashboard_rate_limit_preserves_warning_timer_and_status_at_each_width() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        let run = dashboard_test_task(&root, "plan", TaskStatus::Running);
+        insert_dashboard_test_active(&mut app, &run, ActiveTaskPhase::Running);
+        let id = short_task_id(run.metadata.id);
+        app.recent_tasks.push(run);
+        let mut card = app.dashboard_cards().remove(0);
+        let palette = app.palette;
+        let status = Style::default().fg(palette.accent);
+        for (mode, icon) in [
+            (IconMode::Unicode, "↻"),
+            (IconMode::Nerd, ""),
+            (IconMode::Ascii, "R"),
+        ] {
+            card.aggregate_metadata = dashboard_aggregate_metadata(
+                "19m14s".into(),
+                "$1.75".into(),
+                Some(DashboardAggregateMetadataPart::rate_limit(mode, 64)),
+                2,
+            );
+            let full = format!("{icon} Rate limited · 1m04s");
+            let short = format!("{icon} 429 · 1m04s");
+            for (left, indicator) in [
+                (format!("  {id}  19m14s  $1.75  {full}  ctx 2"), &full),
+                (format!("  {id}  19m14s  $1.75  {full}"), &full),
+                (format!("  {id}  19m14s  {full}"), &full),
+                (format!("  {id}  {full}"), &full),
+                (format!("  {id}  {short}"), &short),
+                (format!("  {short}"), &short),
+                (short.clone(), &short),
+            ] {
+                let expected = format!("{left}  RUNNING");
+                let width = display_width(&expected) as u16;
+                let line =
+                    dashboard_status_line(&card, width, status, palette.muted_style(), palette);
+                assert_eq!(line.to_string(), expected);
+                for span in line.spans {
+                    let color = if span.content == *indicator {
+                        palette.warning
+                    } else if span.content == "RUNNING" {
+                        palette.accent
+                    } else {
+                        palette.muted
+                    };
+                    assert_eq!(span.style.fg, Some(color), "{}", span.content);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dashboard_rate_limit_ticks_in_memory_and_suppresses_idle_until_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.side_panel_visible = false;
+        let run = dashboard_test_task(&root, "plan", TaskStatus::Running);
+        let key = insert_dashboard_test_active(&mut app, &run, ActiveTaskPhase::Running);
+        app.recent_tasks.push(run);
+        let start = Instant::now();
+        let active = app.active_tasks.get_mut(&key).unwrap();
+        active.last_activity_at = Some(OffsetDateTime::UNIX_EPOCH);
+        active.rate_limit_started_at = Some(start);
+        assert_eq!(
+            app.dashboard_runtime_signature(start),
+            app.dashboard_runtime_signature(start + Duration::from_millis(999))
+        );
+        assert_ne!(
+            app.dashboard_runtime_signature(start),
+            app.dashboard_runtime_signature(start + Duration::from_secs(1))
+        );
+        let render =
+            |app: &mut TuiApp| dashboard_buffer_text(&render_dashboard_test_buffer(app, 140, 40));
+        let first = render(&mut app);
+        assert!(first.contains("Rate limited · 0s"), "{first}");
+        assert!(!first.contains("idle "), "{first}");
+        assert!(app.next_animation_redraw_at(start).is_some());
+
+        // Advance the wait without a message or projection invalidation.
+        app.active_tasks
+            .get_mut(&key)
+            .unwrap()
+            .rate_limit_started_at = Some(Instant::now() - Duration::from_secs(364));
+        let later = render(&mut app);
+        assert!(later.contains("Rate limited · 6m04s"), "{later}");
+        app.handle_task_event(
+            key,
+            TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::RateLimit {
+                step_id: "plan".into(),
+                started_at: None,
+            }),
+        );
+        let recovered = render(&mut app);
+        assert!(!recovered.contains("Rate limited"), "{recovered}");
+        assert!(!recovered.contains("idle "), "{recovered}");
+        app.active_tasks.get_mut(&key).unwrap().last_activity_at =
+            Some(OffsetDateTime::now_utc() - time::Duration::seconds(61));
+        assert!(
+            app.dashboard_cards()[0]
+                .aggregate_metadata
+                .text()
+                .contains("idle 1m01s")
         );
     }
 

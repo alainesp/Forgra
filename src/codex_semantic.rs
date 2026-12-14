@@ -272,6 +272,29 @@ pub(crate) fn codex_item_is_agent_or_plan_output(item: &Value) -> bool {
         .is_some_and(|kind| matches!(kind, "agentMessage" | "agent_message" | "plan"))
 }
 
+pub(crate) fn codex_item_is_turn_progress(item: &Value) -> bool {
+    codex_item_is_agent_or_plan_output(item)
+        || codex_item_is_reasoning(item)
+        || codex_item_is_command(item)
+        || (item["type"] == "message" && item["role"] == "assistant")
+        || matches!(
+            codex_item_type(item),
+            Some(
+                "fileChange"
+                    | "mcpToolCall"
+                    | "dynamicToolCall"
+                    | "collabAgentToolCall"
+                    | "webSearch"
+                    | "imageView"
+                    | "imageGeneration"
+                    | "function_call"
+                    | "function_call_output"
+                    | "custom_tool_call"
+                    | "custom_tool_call_output"
+            )
+        )
+}
+
 pub(crate) fn codex_async_questions(item: &Value) -> Option<&[Value]> {
     if !matches!(
         codex_item_type(item),

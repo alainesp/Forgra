@@ -8,6 +8,7 @@ pub(super) struct ActiveTask {
     pub(super) task_id: Option<Uuid>,
     pub(super) task_dir: Option<Utf8PathBuf>,
     pub(super) last_activity_at: Option<OffsetDateTime>,
+    pub(super) rate_limit_started_at: Option<Instant>,
     pub(super) workflow_id: String,
     pub(super) prompt: Option<String>,
     pub(super) detached: bool,
@@ -302,6 +303,7 @@ impl ActiveTask {
             task_id: Some(task_id),
             task_dir: Some(task_dir),
             last_activity_at: None,
+            rate_limit_started_at: None,
             workflow_id,
             prompt,
             detached,
@@ -319,6 +321,11 @@ impl ActiveTask {
             error: None,
             suppress_step_failure_dialog_on_finish: false,
         }
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.rate_limit_started_at = None;
+        self.cancellation_token.cancel();
     }
 
     pub(super) fn append_semantic_transcript_event(

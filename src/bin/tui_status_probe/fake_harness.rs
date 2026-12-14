@@ -336,6 +336,23 @@ fn write_fake_codex_turn(
     let prompt = codex_app_turn_prompt(params);
     let has_output_schema = params.get("outputSchema").is_some();
     let native_plan = codex_app_turn_is_plan(params) && !has_output_schema;
+    if native_plan && let Some(gate) = env::var_os(super::FAKE_CODEX_RETRY_GATE_ENV) {
+        let mut retry: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/codex-rate-limit.json"
+        ))?;
+        retry["params"]["threadId"] = json!("probe-thread");
+        retry["params"]["turnId"] = json!(turn_id);
+        write_codex_app_json_line(stdout, retry)?;
+        wait_for_retry_gate(Path::new(&gate), "resume")?;
+        write_codex_app_json_line(
+            stdout,
+            json!({
+                "method": "item/reasoning/textDelta",
+                "params": {"threadId":"probe-thread","turnId":turn_id,"delta":"Resumed"}
+            }),
+        )?;
+        wait_for_retry_gate(Path::new(&gate), "finish")?;
+    }
     if native_plan && env::var_os(FAKE_CODEX_PLAN_QUESTION_ENV).is_some() {
         if turn_start_count == 1 {
             write_fake_codex_user_input_request(stdout, lines)?;
@@ -579,6 +596,18 @@ fn write_fake_codex_user_input_request(
         }
     }
     bail!("fake Codex app-server did not receive user-input response")
+}
+
+fn wait_for_retry_gate(gate: &Path, stage: &str) -> Result<()> {
+    let path = gate.with_extension(stage);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !path.exists() {
+        if std::time::Instant::now() >= deadline {
+            bail!("timed out waiting for retry probe to {stage}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Ok(())
 }
 
 fn codex_app_turn_prompt(params: &Value) -> String {

@@ -3,7 +3,7 @@ use super::super::deps::*;
 use super::super::*;
 use crate::codex_app_server::{CodexAppServerMessage, CodexAppServerRawJsonlTail};
 use crate::codex_semantic::{
-    codex_item_is_agent_or_plan_output, codex_notification_item,
+    codex_item_is_agent_or_plan_output, codex_item_is_turn_progress, codex_notification_item,
     codex_notification_transcript_event,
 };
 use crate::harness_output::{BoundedTextTail, append_bytes_lossless};
@@ -191,6 +191,43 @@ fn stale_codex_notification_diagnostic(
 
 fn codex_notification_id_for_display(id: Option<&str>) -> &str {
     id.unwrap_or("<missing>")
+}
+
+pub(super) fn is_rate_limit_retry(method: &str, params: &Value) -> bool {
+    method == "error"
+        && params["willRetry"] == true
+        && params["error"]["codexErrorInfo"]
+            .as_object()
+            .is_some_and(|info| info.values().any(|detail| detail["httpStatusCode"] == 429))
+}
+
+// Protocol activity also includes heartbeats, diagnostics and usage snapshots.
+// Only actual model/tool progress or a terminal event ends the retry wait.
+pub(super) fn ends_rate_limit_wait(method: &str, params: &Value) -> bool {
+    match method {
+        "error" => params["willRetry"] == false,
+        "item/reasoning/summaryTextDelta"
+        | "item/reasoning/textDelta"
+        | "item/agentMessage/delta"
+        | "item/plan/delta" => params["delta"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()),
+        "turn/completed"
+        | "turn/plan/updated"
+        | "turn/diff/updated"
+        | "item/reasoning/summaryPartAdded"
+        | "item/commandExecution/outputDelta"
+        | "item/commandExecution/terminalInteraction"
+        | "command/exec/outputDelta"
+        | "process/outputDelta"
+        | "item/fileChange/outputDelta"
+        | "item/fileChange/patchUpdated"
+        | "item/mcpToolCall/progress" => true,
+        "item/started" | "item/completed" | "rawResponseItem/completed" => {
+            codex_notification_item(params).is_some_and(codex_item_is_turn_progress)
+        }
+        _ => false,
+    }
 }
 
 pub(super) async fn handle_codex_notification(
@@ -451,6 +488,91 @@ pub(super) async fn append_stderr(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn rate_limit_requires_structured_retryable_http_429() {
+        let event: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/codex-rate-limit.json"
+        ))
+        .unwrap();
+        let mut params = event["params"].clone();
+        assert!(is_rate_limit_retry("error", &params));
+        assert!(!is_rate_limit_retry("warning", &params));
+        for retry in [json!(false), Value::Null, json!("true")] {
+            params["willRetry"] = retry;
+            assert!(!is_rate_limit_retry("error", &params));
+        }
+        params["willRetry"] = json!(true);
+        for info in [
+            json!("serverOverloaded"),
+            json!({"responseStreamDisconnected":{"httpStatusCode":null}}),
+            json!({"responseStreamDisconnected":{"httpStatusCode":"429"}}),
+            json!({"responseStreamDisconnected":{"httpStatusCode":503}}),
+            Value::Null,
+        ] {
+            params["error"]["codexErrorInfo"] = info;
+            assert!(!is_rate_limit_retry("error", &params));
+        }
+    }
+
+    #[test]
+    fn rate_limit_wait_only_ends_on_progress_or_termination() {
+        for method in [
+            "thread/read",
+            "thread/status/changed",
+            "thread/tokenUsage/updated",
+            "account/rateLimits/updated",
+            "warning",
+            "error",
+            "serverRequest/resolved",
+        ] {
+            assert!(!ends_rate_limit_wait(method, &json!({"willRetry":true})));
+        }
+        assert!(!ends_rate_limit_wait(
+            "item/completed",
+            &json!({"item":{"type":"contextCompaction"}})
+        ));
+        assert!(!ends_rate_limit_wait(
+            "item/plan/delta",
+            &json!({"delta":""})
+        ));
+        for role in ["assistant", "user", "developer"] {
+            assert_eq!(
+                ends_rate_limit_wait(
+                    "rawResponseItem/completed",
+                    &json!({"item":{"type":"message","role":role}})
+                ),
+                role == "assistant"
+            );
+        }
+        for method in [
+            "item/reasoning/summaryTextDelta",
+            "item/reasoning/textDelta",
+            "item/agentMessage/delta",
+            "item/plan/delta",
+            "turn/plan/updated",
+            "item/commandExecution/outputDelta",
+            "item/mcpToolCall/progress",
+            "turn/completed",
+        ] {
+            assert!(ends_rate_limit_wait(method, &json!({"delta":"work"})));
+        }
+        for kind in [
+            "agentMessage",
+            "plan",
+            "reasoning",
+            "reasoning_summary",
+            "commandExecution",
+            "fileChange",
+            "mcpToolCall",
+        ] {
+            assert!(ends_rate_limit_wait(
+                "item/started",
+                &json!({"item":{"type":kind}})
+            ));
+        }
+        assert!(ends_rate_limit_wait("error", &json!({"willRetry":false})));
+    }
 
     #[test]
     fn completed_agent_and_plan_items_update_final_message_tracking() {

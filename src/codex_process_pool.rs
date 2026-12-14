@@ -15,7 +15,7 @@ use crate::codex_app_server::{
     CODEX_APP_SERVER_SHUTDOWN_TIMEOUT, CodexAppServerClient, CodexAppServerInterleavedError,
     CodexAppServerMessage, CodexAppServerMethodTimeout, CodexAppServerRawJsonlTail,
     CodexAppServerResponseWithInterleaved, CodexAppServerStderrTail, CodexInitializeInfo,
-    codex_app_server_bounded_fatal_text,
+    PendingThreadRead, codex_app_server_bounded_fatal_text,
 };
 use crate::project_environment::ProjectCommandEnvironment;
 
@@ -178,6 +178,8 @@ enum CodexWorkerCommand {
     ThreadRead {
         thread_id: String,
         timeout: Duration,
+        pending: Option<PendingThreadRead>,
+        yield_on: fn(&CodexAppServerMessage) -> bool,
         reply: CodexWorkerReply<CodexAppServerResponseWithInterleaved>,
     },
     ThreadUnsubscribe {
@@ -551,11 +553,15 @@ impl CodexPooledClient {
         &mut self,
         thread_id: &str,
         timeout: Duration,
+        pending: Option<PendingThreadRead>,
+        yield_on: fn(&CodexAppServerMessage) -> bool,
     ) -> Result<CodexAppServerResponseWithInterleaved> {
         self.call_with_fatal_policy(
             |reply| CodexWorkerCommand::ThreadRead {
                 thread_id: thread_id.to_owned(),
                 timeout,
+                pending,
+                yield_on,
                 reply,
             },
             codex_thread_read_error_is_fatal,
@@ -889,12 +895,14 @@ impl CodexWorker {
             CodexWorkerCommand::ThreadRead {
                 thread_id,
                 timeout,
+                pending,
+                yield_on,
                 reply,
             } => {
                 let result = async {
                     self.client_mut()
                         .await?
-                        .thread_read(&thread_id, timeout)
+                        .thread_read(&thread_id, timeout, pending, yield_on)
                         .await
                 }
                 .await;
@@ -1763,7 +1771,7 @@ fn json_id(line: &str) -> Option<String> {
         assert_eq!(shim.wait_for_process_records(1).len(), 1);
 
         let error = client
-            .thread_read("thread_fake", Duration::from_millis(50))
+            .thread_read("thread_fake", Duration::from_millis(50), None, |_| false)
             .await
             .unwrap_err();
         let interleaved = error
@@ -1871,7 +1879,7 @@ fn json_id(line: &str) -> Option<String> {
         let mut client = pool.checkout_owned(owner.clone()).await.unwrap();
         client.initialize().await.unwrap();
         let response = client
-            .thread_read("thread_fake", Duration::from_secs(2))
+            .thread_read("thread_fake", Duration::from_secs(2), None, |_| false)
             .await
             .unwrap();
         let replay = response.interleaved.into_replay_messages();

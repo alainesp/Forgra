@@ -118,6 +118,42 @@ fn codex_turn_id(turn_start_count: u32) -> String {
     format!("turn_fake_{}", turn_start_count)
 }
 
+fn wait_for_rate_limit_event(gate: &str) {
+    std::io::stdout().flush().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !Path::new(gate).exists() {
+        assert!(std::time::Instant::now() < deadline, "missing {gate}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn write_rate_limit_turn(heartbeat_id: Option<&str>) {
+    let retry = include_str!("codex-rate-limit.json").trim();
+    println!("{}", retry.replace("turn_fake_1", "stale"));
+    println!("{}", retry.replace("thread_fake", "stale"));
+    println!("{}", retry.replace("429", "503"));
+    println!("{}", retry.replace("true", "false"));
+    let quoted = json_string(retry);
+    println!(r#"{{"method":"item/agentMessage/delta","params":{{"delta":{quoted}}}}}"#);
+    println!("{retry}");
+    println!(r#"{{"method":"thread/status/changed","params":{{"status":{{"type":"active"}}}}}}"#);
+    println!(r#"{{"method":"thread/tokenUsage/updated","params":{{"threadId":"thread_fake","turnId":"turn_fake_1","tokenUsage":{{"total":{{"inputTokens":12,"outputTokens":5}},"last":{{"inputTokens":12,"outputTokens":5}}}}}}}}"#);
+    println!(r#"{{"method":"warning","params":{{"message":"diagnostic"}}}}"#);
+    println!(r#"{{"method":"item/started","params":{{"turnId":"stale","item":{{"type":"reasoning"}}}}}}"#);
+    println!("{}", retry.replace("1/5", "2/5"));
+    if heartbeat_id.is_some() {
+        wait_for_rate_limit_event("retry-visible");
+    }
+    println!(r#"{{"method":"item/reasoning/textDelta","params":{{"turnId":"turn_fake_1","delta":"resumed"}}}}"#);
+    if let Some(id) = heartbeat_id {
+        wait_for_rate_limit_event("retry-cleared");
+        // Interleaved activity takes precedence over this heartbeat status.
+        write_thread_read_response(&mut std::io::stdout(), id, "idle");
+    }
+    println!("{retry}");
+    println!(r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":"turn_fake_1","status":"completed","items":[{{"type":"plan","text":"Recovered"}}]}}}}}}"#);
+}
+
 fn write_success_codex_turn(stdout: &mut std::io::Stdout, mode: &str, turn_id: &str) {
     let output = fake_codex_app_output(mode);
     let output_json = json_string(&output);
@@ -275,7 +311,9 @@ fn run_fake_codex_app_server(mode: &str) {
             )
             .unwrap();
         } else if line.contains("\"method\":\"thread/read\"") {
-            if mode == "codex-app-heartbeat-interleaved-completed" {
+            if mode == "codex-app-heartbeat-rate-limit" {
+                write_rate_limit_turn(Some(&id));
+            } else if mode == "codex-app-heartbeat-interleaved-completed" {
                 let turn_id = codex_turn_id(turn_start_count);
                 write_success_codex_turn(&mut stdout, mode, &turn_id);
                 write_thread_read_response(&mut stdout, &id, "active");
@@ -420,6 +458,10 @@ fn run_fake_codex_app_server(mode: &str) {
                 eprintln!("fake codex exited mid-turn");
                 std::process::exit(42);
             }
+            if mode == "codex-app-rate-limit" {
+                write_rate_limit_turn(None);
+                continue;
+            }
             if mode == "async-race" && turn_start_count == 2 {
                 continue;
             }
@@ -465,6 +507,7 @@ fn run_fake_codex_app_server(mode: &str) {
             }
             if (mode == "codex-app-idle-recovery"
                 || mode == "codex-app-idle-recovery-stale-turn"
+                || mode == "codex-app-heartbeat-rate-limit"
                 || mode == "codex-app-heartbeat-active-completes"
                 || mode == "codex-app-heartbeat-interleaved-completed"
                 || mode == "codex-app-heartbeat-truncated-plan"

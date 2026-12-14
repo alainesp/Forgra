@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::artifacts::TranscriptEvent;
 use crate::codex_process_pool::CodexProcessOwner;
@@ -29,6 +29,11 @@ impl Default for HarnessTerminalSize {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HarnessStreamEvent {
+    /// A live retry wait. None clears the wait without recording transcript output.
+    RateLimit {
+        step_id: String,
+        started_at: Option<Instant>,
+    },
     SemanticTranscript {
         step_id: String,
         event: TranscriptEvent,

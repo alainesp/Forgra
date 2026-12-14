@@ -397,6 +397,20 @@ impl CodexAppServerInterleavedMessages {
 pub struct CodexAppServerResponseWithInterleaved {
     pub result: Value,
     pub interleaved: CodexAppServerInterleavedMessages,
+    pub(crate) live: Option<LiveThreadReadMessage>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LiveThreadReadMessage {
+    pub message: CodexAppServerMessage,
+    pub received_at: std::time::Instant,
+    pub pending_read: Option<PendingThreadRead>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingThreadRead {
+    id: u64,
+    deadline: tokio::time::Instant,
 }
 
 #[derive(Debug)]
@@ -723,11 +737,25 @@ impl CodexAppServerClient {
         &mut self,
         thread_id: &str,
         timeout: Duration,
+        pending: Option<PendingThreadRead>,
+        yield_on: fn(&CodexAppServerMessage) -> bool,
     ) -> Result<CodexAppServerResponseWithInterleaved> {
+        if let Some(read) = pending {
+            self.abandoned_heartbeat = None;
+            return self
+                .wait_for_response(
+                    "thread/read",
+                    read.id,
+                    read.deadline,
+                    CodexAppServerRequestWaitMode::Interleaved(yield_on),
+                )
+                .await;
+        }
         self.request_with_interleaved(
             "thread/read",
             Some(json!({ "threadId": thread_id })),
             timeout,
+            yield_on,
         )
         .await
     }
@@ -749,7 +777,7 @@ impl CodexAppServerClient {
         // A server can emit requests and even completion before acknowledging
         // turn/start. Replay them on the next read, after the caller has the ID.
         let start = self
-            .request_with_interleaved("turn/start", Some(params), timeout)
+            .request_with_interleaved("turn/start", Some(params), timeout, |_| false)
             .await?;
         self.pending_messages
             .extend(start.interleaved.into_replay_messages());
@@ -795,9 +823,14 @@ impl CodexAppServerClient {
     ) -> Result<Value> {
         let id = self.next_request_id();
         self.write_request(id, method, params).await?;
-        self.wait_for_response(method, id, timeout, CodexAppServerRequestWaitMode::Plain)
-            .await
-            .map(|response| response.result)
+        self.wait_for_response(
+            method,
+            id,
+            tokio::time::Instant::now() + timeout,
+            CodexAppServerRequestWaitMode::Plain,
+        )
+        .await
+        .map(|response| response.result)
     }
 
     async fn request_with_interleaved(
@@ -805,14 +838,15 @@ impl CodexAppServerClient {
         method: &str,
         params: Option<Value>,
         timeout: Duration,
+        yield_on: fn(&CodexAppServerMessage) -> bool,
     ) -> Result<CodexAppServerResponseWithInterleaved> {
         let id = self.next_request_id();
         self.write_request(id, method, params).await?;
         self.wait_for_response(
             method,
             id,
-            timeout,
-            CodexAppServerRequestWaitMode::Interleaved,
+            tokio::time::Instant::now() + timeout,
+            CodexAppServerRequestWaitMode::Interleaved(yield_on),
         )
         .await
     }
@@ -821,17 +855,16 @@ impl CodexAppServerClient {
         &mut self,
         method: &str,
         id: u64,
-        timeout: Duration,
+        deadline: tokio::time::Instant,
         mode: CodexAppServerRequestWaitMode,
     ) -> Result<CodexAppServerResponseWithInterleaved> {
-        let deadline = tokio::time::Instant::now() + timeout;
         let mut interleaved = CodexAppServerInterleavedMessages::default();
         loop {
             let message = match self.read_message_before_deadline(method, deadline).await {
                 Ok(message) => message,
                 Err(error) => match mode {
                     CodexAppServerRequestWaitMode::Plain => return Err(error),
-                    CodexAppServerRequestWaitMode::Interleaved => {
+                    CodexAppServerRequestWaitMode::Interleaved(_) => {
                         if error
                             .downcast_ref::<CodexAppServerMethodTimeout>()
                             .is_some()
@@ -866,7 +899,7 @@ impl CodexAppServerClient {
                                     }
                                     .into())
                                 }
-                                CodexAppServerRequestWaitMode::Interleaved => {
+                                CodexAppServerRequestWaitMode::Interleaved(_) => {
                                     Err(CodexAppServerInterleavedError::failed(
                                         method,
                                         codex_app_server_bounded_fatal_text(
@@ -882,6 +915,7 @@ impl CodexAppServerClient {
                         return Ok(CodexAppServerResponseWithInterleaved {
                             result: result.unwrap_or(Value::Null),
                             interleaved,
+                            live: None,
                         });
                     }
                     _ => unreachable!("response id only matches response messages"),
@@ -891,7 +925,28 @@ impl CodexAppServerClient {
                 CodexAppServerRequestWaitMode::Plain => {
                     self.handle_plain_unmatched_message(message).await?;
                 }
-                CodexAppServerRequestWaitMode::Interleaved => {
+                CodexAppServerRequestWaitMode::Interleaved(yield_on) => {
+                    // Hand the live event to the turn after the bounded prefix.
+                    // A control event may end the turn or need the client, so
+                    // discard the late reply unless the caller resumes this read.
+                    if yield_on(&message) {
+                        let control = codex_app_server_message_is_control(&message)
+                            || interleaved
+                                .messages()
+                                .iter()
+                                .any(codex_app_server_message_is_control);
+                        let pending_read = (!control).then_some(PendingThreadRead { id, deadline });
+                        self.abandoned_heartbeat = Some(id);
+                        return Ok(CodexAppServerResponseWithInterleaved {
+                            result: Value::Null,
+                            interleaved,
+                            live: Some(LiveThreadReadMessage {
+                                message,
+                                received_at: std::time::Instant::now(),
+                                pending_read,
+                            }),
+                        });
+                    }
                     if let Err(pending) = interleaved.push(message) {
                         if method != "thread/read" {
                             bail!("Codex {method} exceeded the interleaved turn output limit");
@@ -1121,7 +1176,7 @@ impl CodexAppServerClient {
 #[derive(Clone, Copy)]
 enum CodexAppServerRequestWaitMode {
     Plain,
-    Interleaved,
+    Interleaved(fn(&CodexAppServerMessage) -> bool),
 }
 
 async fn drain_stderr(

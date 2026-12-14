@@ -2323,6 +2323,7 @@ impl TuiApp {
                 let tab_id = if let Some(active) = self.active_tasks.get_mut(&task_key) {
                     active.task_id = Some(task_id);
                     active.task_dir = Some(task_dir);
+                    active.rate_limit_started_at = None;
                     active.last_activity_at = Some(OffsetDateTime::now_utc());
                     active.tab_id
                 } else {
@@ -2363,6 +2364,7 @@ impl TuiApp {
                     });
                 let tab_id = if let Some(active) = self.active_tasks.get_mut(&task_key) {
                     active.task_id = Some(task_id);
+                    active.rate_limit_started_at = None;
                     active.last_activity_at = Some(OffsetDateTime::now_utc());
                     if active.task_dir.is_none() {
                         active.task_dir = Some(task_dir);
@@ -2383,6 +2385,24 @@ impl TuiApp {
                 self.refresh_tasks();
                 if worktree.is_some() {
                     self.refresh_project_state();
+                }
+                return;
+            }
+            TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::RateLimit {
+                step_id,
+                started_at,
+            }) => {
+                if let Some(active) = self.active_tasks.get_mut(&task_key)
+                    && active.phase == ActiveTaskPhase::Running
+                    && !active.worker_exited
+                    && !active.cancellation_token.is_cancelled()
+                    && active.semantic_transcript.accepts_step(&step_id)
+                {
+                    if let Some(start) = started_at {
+                        active.rate_limit_started_at.get_or_insert(start);
+                    } else if active.rate_limit_started_at.take().is_some() {
+                        active.last_activity_at = Some(OffsetDateTime::now_utc());
+                    }
                 }
                 return;
             }
@@ -2413,6 +2433,7 @@ impl TuiApp {
             }) => {
                 let user_question = batch.first;
                 if let Some(active) = self.active_tasks.get_mut(&task_key) {
+                    active.rate_limit_started_at = None;
                     active.last_activity_at = Some(OffsetDateTime::now_utc());
                     if let Some(task_id) = active.task_id {
                         while active
@@ -3165,9 +3186,10 @@ fn task_event_batch_bytes(event: &TaskEvent) -> usize {
         }) => step_id
             .len()
             .saturating_add(std::mem::size_of::<StepUsageMetrics>()),
-        TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::UserQuestion {
-            ..
-        })
+        TaskEvent::Harness(
+            crate::harness_adapters::HarnessStreamEvent::UserQuestion { .. }
+            | crate::harness_adapters::HarnessStreamEvent::RateLimit { .. },
+        )
         | TaskEvent::Started { .. }
         | TaskEvent::StepStarted { .. } => 0,
     }
@@ -3503,11 +3525,20 @@ mod task_event_batching_tests {
 
         event_tx.send(stdout_event("first")).unwrap();
         event_tx.send(semantic_event("second")).unwrap();
+        let retry = TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::RateLimit {
+            step_id: "plan".into(),
+            started_at: Some(Instant::now()),
+        });
+        event_tx.send(retry.clone()).unwrap();
         event_tx.send(question_event()).unwrap();
         drop(event_tx);
         handle.await.unwrap();
 
         let first = next_task_message(&mut app_rx).await;
+        assert!(matches!(
+            next_task_message(&mut app_rx).await,
+            TuiTaskMessage::Event { task_key: 7, event } if event == retry
+        ));
         let second = next_task_message(&mut app_rx).await;
         assert!(matches!(
             first,

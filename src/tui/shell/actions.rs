@@ -330,7 +330,7 @@ impl TuiApp {
             if suppress_step_failure_dialog_on_finish {
                 active.suppress_step_failure_dialog_on_finish = true;
             }
-            active.cancellation_token.cancel();
+            active.cancel();
             if let Some(status) = running_status {
                 self.status_message = Some(status.to_owned());
             }

@@ -225,9 +225,10 @@ fn task_event_message_effects(event: &TaskEvent) -> TuiMessageEffects {
             | crate::harness_adapters::HarnessStreamEvent::SemanticTranscript { .. }
             | crate::harness_adapters::HarnessStreamEvent::Usage { .. },
         ) => TuiMessageEffects::deferred_redraw(),
-        TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::UserQuestion {
-            ..
-        })
+        TaskEvent::Harness(
+            crate::harness_adapters::HarnessStreamEvent::UserQuestion { .. }
+            | crate::harness_adapters::HarnessStreamEvent::RateLimit { .. },
+        )
         | TaskEvent::Started { .. }
         | TaskEvent::StepStarted { .. } => TuiMessageEffects::redraw(),
     }
@@ -366,6 +367,7 @@ impl TuiApp {
                 if outcome.status == TaskStatus::WaitingForUser {
                     if let Some(active) = self.active_tasks.get_mut(&task_key) {
                         active.worker_exited = true;
+                        active.rate_limit_started_at = None;
                         active.task_id = Some(outcome.task_id);
                         active.task_dir = Some(outcome.task_dir.clone());
                         active.last_activity_at = Some(OffsetDateTime::now_utc());

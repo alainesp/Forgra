@@ -750,6 +750,46 @@ fn dashboard_folded_stale_subtask_parent_with_running_child_uses_child_for_activ
 }
 
 #[test]
+fn dashboard_rate_limit_uses_only_the_displayed_child_and_its_own_clock() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.side_panel_visible = false;
+    let (parent, first, second) = dashboard_subtask_group_tasks(
+        &root,
+        TaskStatus::Running,
+        TaskStatus::Running,
+        TaskStatus::Running,
+    );
+    let running = super::scheduler::ActiveTaskPhase::Running;
+    let first_key = insert_scheduler_task(&mut app, &first, running);
+    let second_key = insert_scheduler_task(&mut app, &second, running);
+    app.recent_tasks = vec![parent, first, second];
+    let start = Instant::now();
+    send_rate_limit(&mut app, second_key, "current", Some(start));
+    let hidden = render_to_text(&mut app, 180, 40);
+    assert!(!hidden.contains("Rate limited"), "{hidden}");
+    send_rate_limit(
+        &mut app,
+        first_key,
+        "done",
+        Some(start - Duration::from_secs(64)),
+    );
+    let visible = render_to_text(&mut app, 180, 40);
+    assert!(visible.contains("Rate limited · 1m04s"), "{visible}");
+    assert_eq!(visible.matches("Rate limited").count(), 1);
+    send_rate_limit(&mut app, first_key, "done", None);
+    assert!(!render_to_text(&mut app, 180, 40).contains("Rate limited"));
+    assert_eq!(
+        app.active_tasks[&second_key].rate_limit_started_at,
+        Some(start)
+    );
+    app.active_tasks.remove(&first_key);
+    app.recent_tasks[1].metadata.status = TaskStatus::Completed;
+    let switched = render_to_text(&mut app, 180, 40);
+    assert!(switched.contains("Rate limited · 0s"), "{switched}");
+}
+
+#[test]
 fn dashboard_and_archived_subtask_group_cards_sum_child_costs() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
@@ -7062,6 +7102,54 @@ fn step_started_event_refreshes_tasks_and_footer_without_log_text() {
     );
 }
 
+fn send_rate_limit(
+    app: &mut TuiApp,
+    task_key: TaskKey,
+    step_id: &str,
+    started_at: Option<Instant>,
+) {
+    let message = TuiMessage::Task(TuiTaskMessage::Event {
+        task_key,
+        event: TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::RateLimit {
+            step_id: step_id.into(),
+            started_at,
+        }),
+    });
+    assert!(message.effects().redraw);
+    app.handle_tui_message(message);
+}
+
+#[test]
+fn rate_limit_survives_tab_close_and_clears_on_step_change_and_cancel() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (key, id) = seed_detached_active_task(&mut app, &root, "first");
+    let (other, _) = seed_detached_active_task(&mut app, &root, "second");
+    app.open_or_focus_active_task_output(key);
+    app.close_active_tab();
+    assert!(app.active_tasks[&key].detached);
+    let start = Instant::now();
+    send_rate_limit(&mut app, key, "plan", Some(start));
+    send_rate_limit(&mut app, key, "plan", Some(start + Duration::from_secs(1)));
+    assert_eq!(app.active_tasks[&key].rate_limit_started_at, Some(start));
+    assert!(app.active_tasks[&other].rate_limit_started_at.is_none());
+    assert!(app.active_tasks[&key].log_tail.is_empty());
+    assert!(app.active_tasks[&key].terminal.raw_bytes().is_empty());
+    let dashboard = render_to_text(&mut app, 180, 40);
+    assert_eq!(dashboard.matches("Rate limited").count(), 1, "{dashboard}");
+    send_step_started(&mut app, key, id);
+    assert!(app.active_tasks[&key].rate_limit_started_at.is_none());
+    send_rate_limit(&mut app, key, "plan", Some(start));
+    assert!(app.active_tasks[&key].rate_limit_started_at.is_none());
+    send_rate_limit(&mut app, key, "step", Some(start));
+    send_rate_limit(&mut app, key, "plan", None);
+    assert_eq!(app.active_tasks[&key].rate_limit_started_at, Some(start));
+    app.abort_all_active_tasks();
+    send_rate_limit(&mut app, key, "step", Some(start));
+    assert!(app.active_tasks[&key].rate_limit_started_at.is_none());
+    assert!(app.active_tasks[&key].cancellation_token.is_cancelled());
+}
+
 #[test]
 fn usage_only_harness_event_resets_active_task_activity() {
     let (_temp, root) = temp_root();
@@ -7163,6 +7251,7 @@ fn waiting_task_finish_resets_activity_and_dashboard_shows_idle() {
     );
     let task_dir = task_root(&root, task_id);
 
+    send_rate_limit(&mut app, task_key, "plan", Some(Instant::now()));
     app.handle_tui_message(TuiMessage::Task(TuiTaskMessage::Finished {
         task_key,
         result: Ok(crate::task_runner::TaskOutcome {
@@ -7172,6 +7261,7 @@ fn waiting_task_finish_resets_activity_and_dashboard_shows_idle() {
         }),
     }));
 
+    assert!(app.active_tasks[&task_key].rate_limit_started_at.is_none());
     assert!(
         app.active_tasks
             .get(&task_key)
@@ -21158,6 +21248,7 @@ fn live_user_question_answer_sends_to_active_task_channel_without_resume() {
     let (task_key, _) = seed_active_task_tab(&mut app, "test");
     let task_id = uuid::Uuid::new_v4();
     let (answer_tx, mut answer_rx) = mpsc::unbounded_channel();
+    send_rate_limit(&mut app, task_key, "plan", Some(Instant::now()));
     seed_live_user_question(
         &mut app,
         task_key,
@@ -21177,6 +21268,7 @@ fn live_user_question_answer_sends_to_active_task_channel_without_resume() {
             },
         ],
     );
+    assert!(app.active_tasks[&task_key].rate_limit_started_at.is_none());
     app.handle_tui_message(TuiMessage::Task(TuiTaskMessage::Event {
         task_key,
         event: crate::task_runner::TaskEvent::Harness(

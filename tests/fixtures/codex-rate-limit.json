@@ -1,0 +1,1 @@
+{"method":"error","params":{"error":{"message":"Reconnecting... 1/5","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":429}},"additionalDetails":"exceeded retry limit, last status: 429 Too Many Requests","misalignment":null},"willRetry":true,"threadId":"thread_fake","turnId":"turn_fake_1"},"emittedAtMs":1700000000000}

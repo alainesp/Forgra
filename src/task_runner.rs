@@ -1686,11 +1686,20 @@ fn record_harness_invocation_event(
     transcript_attempt: u32,
     control: &TaskControl,
     usage_persisted: Option<&watch::Sender<()>>,
-    event: HarnessStreamEvent,
+    mut event: HarnessStreamEvent,
     stream_capture: &mut TranscriptStreamCapture,
     stream_formatter: &mut CodexJsonlDisplayFormatter,
     event_batcher: &mut HarnessStreamBatcher,
 ) -> Result<()> {
+    // Auxiliary invocations (e.g. conflict resolution) belong to the live workflow step.
+    if let HarnessStreamEvent::RateLimit { step_id, .. } = &mut event {
+        if step_id != invocation_step_id {
+            return Ok(());
+        }
+        if invocation_step_id != parent_step_id {
+            parent_step_id.clone_into(step_id);
+        }
+    }
     if record_harness_usage_event_for_invocation(
         store,
         metadata,
@@ -8635,7 +8644,9 @@ fn record_and_forward_batched_harness_events(
                     )?;
                 }
             }
-            HarnessStreamEvent::UserQuestion { .. } | HarnessStreamEvent::Usage { .. } => {}
+            HarnessStreamEvent::UserQuestion { .. }
+            | HarnessStreamEvent::RateLimit { .. }
+            | HarnessStreamEvent::Usage { .. } => {}
         }
         forward_harness_event(control, event);
     }
@@ -8730,7 +8741,8 @@ fn record_and_forward_harness_event(
                 events,
             )?;
         }
-        question @ HarnessStreamEvent::UserQuestion { .. } => {
+        immediate @ (HarnessStreamEvent::UserQuestion { .. }
+        | HarnessStreamEvent::RateLimit { .. }) => {
             flush_harness_event_formatter(
                 store,
                 control,
@@ -8748,7 +8760,7 @@ fn record_and_forward_harness_event(
                 stream_capture,
                 event_batcher,
             )?;
-            forward_harness_event(control, question);
+            forward_harness_event(control, immediate);
         }
         HarnessStreamEvent::Usage { .. } => {}
     }
@@ -12451,6 +12463,64 @@ mod tests {
                 step_id: "plan".to_owned(),
                 chunk: "onetwo".to_owned(),
             }]
+        );
+    }
+
+    #[test]
+    fn rate_limit_transitions_flush_pending_output_and_follow_the_workflow_step() {
+        let (_temp, root) = temp_utf8_dir();
+        let mut metadata = TaskMetadata::new("test", root.clone(), None, TaskKind::Workflow, 1);
+        let store = ArtifactStore::create(&root, &metadata).unwrap();
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let control = TaskControl {
+            event_sender: Some(sender),
+            ..TaskControl::default()
+        };
+        let mut formatter = CodexJsonlDisplayFormatter::for_harness(HarnessKind::Codex);
+        let mut batcher = HarnessStreamBatcher::default();
+        let mut capture = TranscriptStreamCapture::default();
+        let mut send = |event| {
+            record_harness_invocation_event(
+                &store,
+                &mut metadata,
+                "git",
+                "git_conflict_resolution",
+                1,
+                "git",
+                1,
+                &control,
+                None,
+                event,
+                &mut capture,
+                &mut formatter,
+                &mut batcher,
+            )
+            .unwrap();
+        };
+        for started_at in [Some(std::time::Instant::now()), None] {
+            let output = HarnessStreamEvent::Stderr {
+                step_id: "git_conflict_resolution".into(),
+                chunk: "pending\n".into(),
+            };
+            send(output.clone());
+            send(HarnessStreamEvent::RateLimit {
+                step_id: "git_conflict_resolution".into(),
+                started_at,
+            });
+            assert_eq!(events.try_recv().unwrap(), TaskEvent::Harness(output));
+            assert_eq!(
+                events.try_recv().unwrap(),
+                TaskEvent::Harness(HarnessStreamEvent::RateLimit {
+                    step_id: "git".into(),
+                    started_at,
+                })
+            );
+        }
+        assert_eq!(
+            crate::artifacts::visible_transcript_text(
+                &fs::read_to_string(store.transcript_path()).unwrap()
+            ),
+            "pending\npending\n"
         );
     }
 

@@ -146,6 +146,8 @@ pub(super) fn run_fake_acp(record_path: &OsStr) -> Result<()> {
                 }
                 let output = if schema.is_some() {
                     fake_json_output_for_schema(schema.as_deref())?
+                } else if plan_mode && prompt.contains("<forgra_plan>") {
+                    FakeHarnessOutput::text("<forgra_plan>Gemini ACP response</forgra_plan>")
                 } else {
                     FakeHarnessOutput::text("Gemini ACP response")
                 };
@@ -205,7 +207,7 @@ pub(super) fn run_fake_acp(record_path: &OsStr) -> Result<()> {
                     "expected the saved planning answer on resume"
                 );
                 update(
-                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Plan for README.md"}}),
+                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"<forgra_plan>Plan for README.md</forgra_plan>"}}),
                 );
                 println!(
                     "{}",

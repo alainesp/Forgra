@@ -2761,7 +2761,7 @@ impl TaskRunner {
                         &run_worktree,
                         &process_cwd,
                         &control,
-                        &options,
+                        &mut options,
                         &mut automatic_review_reworks,
                     )
                     .await
@@ -2796,6 +2796,7 @@ impl TaskRunner {
                             }
                             let message = format!("{error:#}");
                             if control.cancellation_token.is_cancelled()
+                                || error.is::<crate::harness_adapters::AmbiguousAcpPlan>()
                                 || is_user_abort_error(&message)
                             {
                                 fail_step(&store, &mut metadata, &step.id, message)?;
@@ -2904,7 +2905,7 @@ impl TaskRunner {
         run_worktree: &'a Utf8Path,
         process_cwd: &'a Utf8Path,
         control: &'a TaskControl,
-        options: &'a GraphExecutionOptions,
+        options: &'a mut GraphExecutionOptions,
         automatic_review_reworks: &'a mut u32,
     ) -> Pin<Box<dyn Future<Output = Result<StepDisposition>> + Send + 'a>> {
         Box::pin(async move {
@@ -3012,7 +3013,7 @@ impl TaskRunner {
         run_worktree: &Utf8Path,
         process_cwd: &Utf8Path,
         control: &TaskControl,
-        options: &GraphExecutionOptions,
+        options: &mut GraphExecutionOptions,
         automatic_review_reworks: &mut u32,
     ) -> Result<StepDisposition> {
         let cwd = process_cwd.to_path_buf();
@@ -3081,6 +3082,9 @@ impl TaskRunner {
         let mut preflight_before_attempt = implement_preflight_runs && !continuing_acp;
         let mut lifecycle_refresh_before_step = !implement_preflight_runs && !continuing_acp;
         let mut step_started = false;
+        let acp_plan = harness.real_kind() == HarnessKind::Antigravity
+            && step.harness_role == Some(HarnessRole::WorkflowPlan)
+            && step.artifact_format == StepArtifactFormat::Markdown;
 
         loop {
             self.stop_if_provider_rate_limited(
@@ -3238,6 +3242,17 @@ impl TaskRunner {
                 .map(|_| Arc::new(std::sync::Mutex::new(live_answer_receiver)));
             let mut stream_capture =
                 transcript_stream_capture_for_attempt(store, &step.id, attempt)?;
+            // Only an explicit Plan retry opens a fresh interview. Process and
+            // workflow retries must keep the saved session and clarification state.
+            let acp_recovery = crate::harness_adapters::AcpRecovery::for_harness(
+                harness,
+                store,
+                &step.id,
+                options.retry_step.as_deref(),
+            )?;
+            if acp_plan && options.retry_step.as_deref() == Some(&step.id) {
+                options.retry_step = None;
+            }
             let request = HarnessRequest {
                 harness,
                 harness_role: step.harness_role,
@@ -3278,12 +3293,7 @@ impl TaskRunner {
                         Some(run_worktree.to_path_buf()),
                         options.project_environment.clone(),
                     )
-                    .with_acp_recovery(crate::harness_adapters::AcpRecovery::for_harness(
-                        harness,
-                        store,
-                        &step.id,
-                        options.retry_step.as_deref(),
-                    )?)
+                    .with_acp_recovery(acp_recovery)
                     .with_prompt_snapshot(metadata.prompt_snapshot.clone()),
                 ),
             };
@@ -3353,7 +3363,10 @@ impl TaskRunner {
                     )? {
                         return Ok(disposition);
                     }
-                    if !retry_available(metadata, step, RetryCounter::Process)? {
+                    if error.is::<crate::harness_adapters::AmbiguousAcpPlan>()
+                        || (acp_plan && control.cancellation_token.is_cancelled())
+                        || !retry_available(metadata, step, RetryCounter::Process)?
+                    {
                         logs.flush_logs(store, &step.id)?;
                         append_harness_log_transcript_segments_if_not_streamed(
                             store,

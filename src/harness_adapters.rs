@@ -34,7 +34,7 @@ mod stream_display;
 mod types;
 
 pub use self::acp_workflow::AcpRecovery;
-pub(crate) use self::acp_workflow::LiveAcpPermissionRequired;
+pub(crate) use self::acp_workflow::{AmbiguousAcpPlan, LiveAcpPermissionRequired};
 pub(crate) use self::codex_app::CodexUsageTracker;
 pub(crate) use self::codex_approval::{codex_approval_command_display, codex_approval_decision};
 pub(crate) use self::codex_questions::{
@@ -79,6 +79,8 @@ mod tests {
 
     use super::deps::*;
     use super::*;
+
+    mod acp_plan;
 
     const TEST_PROMPT: &str = "test prompt";
     // Allow for process startup on loaded Windows hosts, below the hanging shim's 30s sleep.

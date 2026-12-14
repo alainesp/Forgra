@@ -2863,9 +2863,22 @@ pub(in crate::tui) fn render_user_question_dialog(
         .map(Line::from)
         .collect::<Vec<_>>();
     let max_question_lines = ordinary_question_body_line_cap(question.question_kind);
+    let acp_question = matches!(
+        question.question_kind,
+        Some(HarnessQuestionKind::AcpQuestion { .. })
+    );
+    let custom_answer = acp_question && state.as_deref().is_some_and(|s| s.editing_notes);
+    // Leave space for the selected choice and editor even with a long interview preamble.
+    let reserved = if custom_answer {
+        4 + DIALOG_TEXT_BOX_ROWS
+    } else if acp_question {
+        2
+    } else {
+        0
+    };
     let question_height = (question_lines.len().min(max_question_lines) as u16)
-        .max(1)
-        .min(inner.height);
+        .min(inner.height.saturating_sub(reserved))
+        .max(1);
     let question_area = Rect {
         x: inner.x,
         y: inner.y,
@@ -2960,11 +2973,6 @@ pub(in crate::tui) fn render_user_question_dialog(
             .map(|state| state.selected_option)
             .unwrap_or(0)
             .min(question.options.len().saturating_sub(1));
-        let acp_question = matches!(
-            question.question_kind,
-            Some(HarnessQuestionKind::AcpQuestion { .. })
-        );
-        let custom_answer = acp_question && state.as_deref().is_some_and(|s| s.editing_notes);
         let options_bottom = if custom_answer {
             content_bottom.saturating_sub(2 + DIALOG_TEXT_BOX_ROWS)
         } else {
@@ -6989,6 +6997,12 @@ impl TuiApp {
                 .filter(|draft| draft.acp_request.as_deref() == question.acp_request_token())
                 .cloned();
             let mut draft = saved.clone().unwrap_or_else(UserQuestionDraftState::new);
+            if saved.is_none()
+                && question.question_kind
+                    == Some(HarnessQuestionKind::AcpQuestion { other_index: 0 })
+            {
+                draft.editing_notes = true;
+            }
             draft.acp_request = question.acp_request_token().map(str::to_owned);
             draft.question_path.clone_from(&question.question_path);
             if saved.is_none() && blocking_review(question).is_some() {

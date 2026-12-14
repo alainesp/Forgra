@@ -731,6 +731,37 @@ fn run_fake_codex_app_server(mode: &str) {
     }
 }
 
+// Each line is a completed assistant reply, or null to exit mid-prompt.
+fn scripted_acp_plan(record_path: &Path) {
+    let script = std::fs::read_to_string(record_path.with_extension("script")).unwrap();
+    let path = record_path.with_extension("requests");
+    let previous = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut replies = script.lines().skip(previous.lines().filter(|s| s.contains("\"session/prompt\"")).count());
+    let mut requests = OpenOptions::new().create(true).append(true).open(path).unwrap();
+    for request in std::io::stdin().lock().lines() {
+        let request = request.unwrap();
+        writeln!(requests, "{request}").unwrap();
+        let id = json_id(&request);
+        let result = match json_string_field(&request, "method").as_deref() {
+            Some("initialize") => r#"{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}"#,
+            Some("session/new" | "session/resume") => r#"{"sessionId":"interview","modes":{"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}}"#,
+            Some("session/set_mode") => "{}",
+            Some("session/prompt") => {
+                let reply = replies.next().expect("unexpected automatic retry");
+                if reply == "null" {
+                    return;
+                }
+                println!(r#"{{"method":"session/update","params":{{"sessionId":"interview","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":{reply}}}}}}}}}"#);
+                println!(r#"{{"method":"session/update","params":{{"sessionId":"interview","update":{{"sessionUpdate":"usage_update","usage":{{"inputTokens":7,"outputTokens":3}}}}}}}}"#);
+                r#"{"stopReason":"end_turn"}"#
+            }
+            Some("session/cancel") => break,
+            _ => panic!("unexpected ACP message: {request}"),
+        };
+        println!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#);
+    }
+}
+
 fn replay_acp_questions(record_path: &Path) {
     let mut lines = std::io::stdin().lock().lines().map(Result::unwrap);
     let mut replies = std::fs::File::create(record_path.with_extension("replies")).unwrap();
@@ -863,7 +894,12 @@ fn main() {
         return;
     }
     if harness == "agy" && args.first().is_some_and(|arg| arg == "acp") && mode == "acp-questions" {
-        replay_acp_questions(Path::new(&record_path));
+        let path = Path::new(&record_path);
+        if path.with_extension("script").exists() {
+            scripted_acp_plan(path);
+        } else {
+            replay_acp_questions(path);
+        }
         return;
     }
 

@@ -36,6 +36,71 @@ fn show_chat_question(
     (token, receiver)
 }
 
+#[test]
+fn acp_plan_decision_scrolls_and_keeps_custom_input_visible_across_questions() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let (task_key, _) = seed_active_task_tab(&mut app, "test");
+    let (sender, mut answers) = mpsc::unbounded_channel();
+    let active = app.active_tasks.get_mut(&task_key).unwrap();
+    active.task_id = Some(uuid::Uuid::new_v4());
+    active.live_answer_sender = Some(sender);
+    let key = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+    };
+    for other_index in [2, 0] {
+        let mut question = format!(
+            "Which preview?\n\n{}End of analysis",
+            "Detailed context\n".repeat(26)
+        );
+        let token = crate::acp::tag_question_request(&mut question);
+        let options = ["Short", "Long", "Other"][2 - other_index..]
+            .iter()
+            .map(|label| UserQuestionOption {
+                label: (*label).into(),
+                ..Default::default()
+            })
+            .collect();
+        app.handle_tui_message(TuiMessage::Task(TuiTaskMessage::Event {
+            task_key,
+            event: crate::task_runner::TaskEvent::Harness(
+                crate::harness_adapters::HarnessStreamEvent::UserQuestion {
+                    step_id: "plan".into(),
+                    batch: HarnessUserQuestion {
+                        question,
+                        options,
+                        kind: HarnessQuestionKind::AcpQuestion { other_index },
+                    }
+                    .into(),
+                },
+            ),
+        }));
+        show_dashboard_for_modal(&mut app);
+        let text = render_to_text(&mut app, 80, 20);
+        assert!(
+            text.contains("Which preview?") && text.contains("PgUp/PgDn"),
+            "{text}"
+        );
+        assert!(!text.contains(&token));
+        for _ in 0..5 {
+            key(&mut app, KeyCode::PageDown);
+        }
+        assert!(render_to_text(&mut app, 80, 20).contains("End of analysis"));
+        if other_index > 0 {
+            key(&mut app, KeyCode::Char('3'));
+        }
+        assert!(render_to_text(&mut app, 80, 20).contains("Your answer"));
+        key(&mut app, KeyCode::Enter);
+        assert!(answers.try_recv().is_err());
+        app.handle_user_question_paste("custom");
+        key(&mut app, KeyCode::Enter);
+        let answer = answers.try_recv().unwrap();
+        assert_eq!(answer.answer["acpRequest"], token);
+        assert_eq!(answer.notes.as_deref(), Some("custom"));
+    }
+}
+
 #[tokio::test]
 async fn acp_question_shows_each_recorded_label_in_full_before_selection() {
     let (_temp, root) = temp_root();

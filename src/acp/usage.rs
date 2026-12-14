@@ -42,7 +42,7 @@ pub(super) struct TurnUsage {
     opening_usd: Option<f64>,
     last_observed_usd: Option<f64>,
     // Declining a steer can restore a checkpoint, but cannot disambiguate late tokens.
-    multiple_prompts: bool,
+    overlapping_prompts: bool,
     balance_prompts: Vec<u64>,
 }
 
@@ -53,13 +53,20 @@ impl TurnUsage {
             prompts: BTreeMap::new(),
             opening_usd: session.last_session_usd,
             last_observed_usd: None,
-            multiple_prompts: false,
+            overlapping_prompts: false,
             balance_prompts: Vec::new(),
         }
     }
 
-    pub(super) fn start_prompt(&mut self, id: u64, session: &Session, requested: Option<&str>) {
-        self.multiple_prompts |= !self.prompts.is_empty();
+    pub(super) fn start_prompt(
+        &mut self,
+        id: u64,
+        session: &Session,
+        requested: Option<&str>,
+        overlapping: bool,
+    ) {
+        // Sequential interview prompts can still receive untagged usage updates.
+        self.overlapping_prompts |= overlapping;
         let choice = session.current_choice("model");
         let confirmed = choice.map(|(_, label)| label);
         let mut reasons = vec![
@@ -208,7 +215,7 @@ impl TurnUsage {
         outstanding: &BTreeMap<u64, PromptKind>,
         session: &Session,
     ) {
-        let sole_prompt = !self.multiple_prompts && outstanding.len() == 1;
+        let sole_prompt = !self.overlapping_prompts && outstanding.len() == 1;
         if message.get("method").is_none() {
             if let Some(id) = message["id"]
                 .as_u64()

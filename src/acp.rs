@@ -308,6 +308,20 @@ pub(crate) trait Host {
         Ok(dialog.automatic.clone())
     }
     fn question(&mut self, request: &AcpDialog) -> Result<PendingAnswer>;
+    // Opening a session does not guarantee that a pending answer was sent.
+    fn prompt_sent(&mut self) -> Result<()> {
+        Ok(())
+    }
+    // A host may need another prompt after end_turn, without a provider RPC to reply to.
+    async fn finish_prompt(&mut self, _text: &mut String) -> Result<PromptAction> {
+        Ok(PromptAction::Complete)
+    }
+}
+
+pub(crate) enum PromptAction {
+    Complete,
+    Continue(String),
+    Pause(HarnessUserQuestion),
 }
 
 pub(crate) type PendingAnswer = Pin<Box<dyn Future<Output = Result<DialogAnswer>> + Send>>;
@@ -813,7 +827,8 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
             json!({"sessionId":session.session_id,"prompt":prompt}),
         )
         .await?;
-    usage.start_prompt(id, &session, turn.options.model.as_deref());
+    host.prompt_sent()?;
+    usage.start_prompt(id, &session, turn.options.model.as_deref(), false);
     let mut result = Outcome::default();
     let mut dialogs = VecDeque::<AcpDialog>::new();
     let mut pending: Option<(AcpDialog, PendingAnswer)> = None;
@@ -823,16 +838,16 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     let mut idle_recoveries = 0;
     let idle_timeout = host.idle_timeout();
     loop {
-        if outstanding_prompts.is_empty()
+        let finished = outstanding_prompts.is_empty()
             && pending.is_none()
             && dialogs.is_empty()
             && turn
                 .steer
                 .as_ref()
-                .is_none_or(mpsc::UnboundedReceiver::is_empty)
-        {
+                .is_none_or(mpsc::UnboundedReceiver::is_empty);
+        if finished {
+            flush_agent_text(host, pending_text)?;
             result.usage.tool_calls = calls.len() as u64;
-            return Ok(result);
         }
         if pending.is_none()
             && let Some(dialog) = dialogs.pop_front()
@@ -843,9 +858,21 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
         let event = tokio::select! {
             biased;
             _=token.cancelled()=>TurnEvent::Cancel,
+            action = host.finish_prompt(&mut result.text), if finished => match action? {
+                PromptAction::Complete => return Ok(result),
+                PromptAction::Pause(question) => {
+                    result.question = Some(question);
+                    return Ok(result);
+                }
+                PromptAction::Continue(input) => {
+                    result.text.clear();
+                    assistant_message = None;
+                    TurnEvent::Prompt(PromptKind::Primary, input)
+                }
+            },
             answer=async{pending.as_mut().expect("pending dialog").1.as_mut().await},if pending.is_some()=>TurnEvent::Answer(answer?),
             input = async { turn.steer.as_mut().expect("steer channel").recv().await },
-                if turn.steer.is_some() && pending.is_none() && dialogs.is_empty() => {
+                if !finished && turn.steer.is_some() && pending.is_none() && dialogs.is_empty() => {
                     let Some(input) = input else {
                         turn.steer = None;
                         continue;
@@ -857,8 +884,8 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     ))?;
                     TurnEvent::Prompt(PromptKind::Steer, input)
                 },
-            msg=client.read()=>TurnEvent::Message(msg?),
-            _=tokio::time::sleep(idle_timeout.unwrap_or_default()), if idle_timeout.is_some() && pending.is_none() => {
+            msg=client.read(), if !finished=>TurnEvent::Message(msg?),
+            _=tokio::time::sleep(idle_timeout.unwrap_or_default()), if !finished && idle_timeout.is_some() && pending.is_none() => {
                 let continuation = host.recover_idle(idle_recoveries)?;
                 idle_recoveries += 1;
                 TurnEvent::Prompt(PromptKind::Recovery, continuation)
@@ -869,8 +896,16 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 let params = json!({"sessionId":session.session_id, "prompt":[{"type":"text","text":input}]});
                 invalidate_balance(&turn, host, &mut session)?;
                 let id = client.start("session/prompt", params).await?;
+                if kind == PromptKind::Primary {
+                    host.prompt_sent()?;
+                }
+                usage.start_prompt(
+                    id,
+                    &session,
+                    turn.options.model.as_deref(),
+                    !outstanding_prompts.is_empty(),
+                );
                 outstanding_prompts.insert(id, kind);
-                usage.start_prompt(id, &session, turn.options.model.as_deref());
                 usage
                     .publish(&mut result, &turn, &mut session, host)
                     .await?;

@@ -19,8 +19,6 @@ const FOCUS_LOST_REPORT: &[u8] = b"\x1b[O";
 #[cfg(any(windows, test))]
 const FOCUS_GAINED_REPORT: &[u8] = b"\x1b[I";
 #[cfg(any(windows, test))]
-const KEYPAD_ENTER_PREFIX: &[u8] = b"\x1b[57414";
-#[cfg(any(windows, test))]
 const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
 #[cfg(any(windows, test))]
 const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
@@ -642,23 +640,64 @@ enum VtReport {
     Unrecognized,
 }
 
+// Kitty CSI u keypad codes, matching Crossterm's Unix functional key mapping.
+#[cfg(any(windows, test))]
+const KEYPAD_CODES: &[(&[u8], KeyCode)] = &[
+    (b"57399", KeyCode::Char('0')),
+    (b"57400", KeyCode::Char('1')),
+    (b"57401", KeyCode::Char('2')),
+    (b"57402", KeyCode::Char('3')),
+    (b"57403", KeyCode::Char('4')),
+    (b"57404", KeyCode::Char('5')),
+    (b"57405", KeyCode::Char('6')),
+    (b"57406", KeyCode::Char('7')),
+    (b"57407", KeyCode::Char('8')),
+    (b"57408", KeyCode::Char('9')),
+    (b"57409", KeyCode::Char('.')),
+    (b"57410", KeyCode::Char('/')),
+    (b"57411", KeyCode::Char('*')),
+    (b"57412", KeyCode::Char('-')),
+    (b"57413", KeyCode::Char('+')),
+    (b"57414", KeyCode::Enter),
+    (b"57415", KeyCode::Char('=')),
+    (b"57416", KeyCode::Char(',')),
+    (b"57417", KeyCode::Left),
+    (b"57418", KeyCode::Right),
+    (b"57419", KeyCode::Up),
+    (b"57420", KeyCode::Down),
+    (b"57421", KeyCode::PageUp),
+    (b"57422", KeyCode::PageDown),
+    (b"57423", KeyCode::Home),
+    (b"57424", KeyCode::End),
+    (b"57425", KeyCode::Insert),
+    (b"57426", KeyCode::Delete),
+    (b"57427", KeyCode::KeypadBegin),
+];
+
 #[cfg(any(windows, test))]
 fn decode_vt_report(pending: &[u8], native_modifiers: KeyModifiers) -> VtReport {
     match pending {
         FOCUS_LOST_REPORT => return VtReport::Complete(Event::FocusLost),
         FOCUS_GAINED_REPORT => return VtReport::Complete(Event::FocusGained),
+        b"\x1b" | b"\x1b[" => return VtReport::Partial,
         _ => {}
     }
-    if [FOCUS_LOST_REPORT, FOCUS_GAINED_REPORT, KEYPAD_ENTER_PREFIX]
-        .iter()
-        .any(|report| report.starts_with(pending))
-    {
-        return VtReport::Partial;
-    }
-
-    let Some(suffix) = pending.strip_prefix(KEYPAD_ENTER_PREFIX) else {
+    let Some(report) = pending.strip_prefix(b"\x1b[") else {
         return VtReport::Unrecognized;
     };
+    for &(digits, key) in KEYPAD_CODES {
+        if digits.starts_with(report) {
+            return VtReport::Partial;
+        }
+        if let Some(suffix) = report.strip_prefix(digits) {
+            return decode_keypad_suffix(key, suffix, native_modifiers);
+        }
+    }
+    VtReport::Unrecognized
+}
+
+#[cfg(any(windows, test))]
+fn decode_keypad_suffix(key: KeyCode, suffix: &[u8], native_modifiers: KeyModifiers) -> VtReport {
     // Kitty CSI u encodes modifiers as a one-based bitmask, defaulting to 1.
     let mask = match suffix {
         b"u" => 0,
@@ -674,7 +713,7 @@ fn decode_vt_report(pending: &[u8], native_modifiers: KeyModifiers) -> VtReport 
         }
         _ => return VtReport::Unrecognized,
     };
-    // Caps Lock and Num Lock are state flags and do not modify Enter.
+    // Ignore the Caps Lock and Num Lock state bits when building shortcuts.
     let mut modifiers = native_modifiers;
     for (bit, modifier) in [
         (1, KeyModifiers::SHIFT),
@@ -688,7 +727,7 @@ fn decode_vt_report(pending: &[u8], native_modifiers: KeyModifiers) -> VtReport 
             modifiers |= modifier;
         }
     }
-    VtReport::Complete(Event::Key(KeyEvent::new(KeyCode::Enter, modifiers)))
+    VtReport::Complete(Event::Key(KeyEvent::new(key, modifiers)))
 }
 
 #[cfg(any(windows, test))]
@@ -1777,6 +1816,88 @@ mod terminal_mode_tests {
     }
 
     #[test]
+    fn windows_vt_keypad_reports_decode_once_with_or_without_num_lock() {
+        let keys = "0123456789./*-+".chars().map(KeyCode::Char).chain([
+            KeyCode::Enter,
+            KeyCode::Char('='),
+            KeyCode::Char(','),
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::Insert,
+            KeyCode::Delete,
+            KeyCode::KeypadBegin,
+        ]);
+        let mut converter = WindowsVtInputConverter::new();
+        for (code, key) in (57399..).zip(keys) {
+            for suffix in ["u", ";1u", ";129u"] {
+                let report = format!("\x1b[{code}{suffix}");
+                let mut events = Vec::new();
+                for unit in report.encode_utf16() {
+                    events.extend(converter.parse_utf16_unit(unit, KeyModifiers::NONE, true));
+                }
+                assert_eq!(
+                    events,
+                    [Event::Key(KeyEvent::new(key, KeyModifiers::NONE))],
+                    "{report:?}"
+                );
+            }
+        }
+        assert!(converter.flush().is_empty());
+    }
+
+    #[test]
+    fn windows_vt_keypad_reports_preserve_modifiers_and_order_across_reads() {
+        let mut converter = WindowsVtInputConverter::new();
+        assert!(converter.parse_bytes(b"\x1b[5739", true).is_empty());
+        // 198 encodes Shift + Control with both locks set. Alt comes from Windows.
+        let mut events = converter.parse_bytes(b"9u\x1b[57417;198", true);
+        events.extend(converter.parse_utf16_unit('u' as u16, KeyModifiers::ALT, true));
+        events.extend(converter.parse_bytes(b"\x1b[57413;57u\x1b[57427u", false));
+        events.extend(converter.flush());
+        assert_eq!(
+            events,
+            [
+                Event::Key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE)),
+                Event::Key(KeyEvent::new(
+                    KeyCode::Left,
+                    KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT,
+                )),
+                Event::Key(KeyEvent::new(
+                    KeyCode::Char('+'),
+                    KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
+                )),
+                Event::Key(KeyEvent::new(KeyCode::KeypadBegin, KeyModifiers::NONE)),
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_vt_keypad_leaves_ordinary_input_and_other_sequences_to_termwiz() {
+        for input in [
+            "57400u+123\r",
+            "\x1b[5~\x1b[A",
+            "\x1b[57398u",
+            "\x1b[57428u",
+            "\x1b[57400;257u",
+            "\x1b[57400~",
+        ] {
+            let mut converter = WindowsVtInputConverter::new();
+            let mut termwiz = WindowsVtInputConverter::new();
+            assert_eq!(
+                converter.parse_bytes(input.as_bytes(), false),
+                termwiz.parse_termwiz_bytes(input.as_bytes(), false, KeyModifiers::NONE),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
     fn windows_vt_keypad_enter_decodes_once_across_console_records() {
         for (report, native, expected) in [
             ("\x1b[57414u", KeyModifiers::NONE, KeyModifiers::NONE),
@@ -1800,14 +1921,14 @@ mod terminal_mode_tests {
     }
 
     #[test]
-    fn windows_vt_keypad_enter_inside_paste_stays_text() {
+    fn windows_vt_keypad_reports_inside_paste_stay_text() {
         let mut converter = WindowsVtInputConverter::new();
         let mut events = converter.parse_bytes(b"\x1b[200~\x1b[574", true);
-        events.extend(converter.parse_bytes(b"14u\x1b[201~\x1b[57414u", false));
+        events.extend(converter.parse_bytes(b"00;129u\x1b[57414u\x1b[201~\x1b[57414u", false));
         assert_eq!(
             events,
             [
-                Event::Paste("\x1b[57414u".to_owned()),
+                Event::Paste("\x1b[57400;129u\x1b[57414u".to_owned()),
                 Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
             ]
         );

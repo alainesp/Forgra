@@ -23307,6 +23307,8 @@ fn windows_vt_keypad_enter_accepts_the_highlighted_question_option() {
         ("", "\x1b[57414u", 0),
         ("\x1b[B", "\r", 1),
         ("\x1b[B", "\x1b[57414;129u", 1),
+        ("\x1b[57420u", "\x1b[57414u", 1),
+        ("", "\x1b[57402;129u", 2),
         ("\x1b[B\x1b[B\x1b[B", "\r", 3),
         ("\x1b[B\x1b[B\x1b[B", "\x1b[57414u", 3),
         ("", "4", 3),
@@ -36899,6 +36901,24 @@ async fn large_composer_paste_collapses_until_plain_enter_submits_full_prompt() 
     );
     assert_eq!(app.composer.prompt, "");
     active.cancellation_token.cancel();
+}
+
+#[test]
+fn windows_vt_keypad_types_arithmetic_into_prompt() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let mut converter = WindowsVtInputConverter::new();
+    let mut events = Vec::new();
+    for code in [57400, 57401, 57402, 57413, 57403, 57404, 57409, 57405] {
+        for unit in format!("\x1b[{code};129u").encode_utf16() {
+            events.extend(converter.parse_utf16_unit(unit, KeyModifiers::NONE, true));
+        }
+    }
+    events.extend(converter.flush());
+    assert_eq!(events.len(), 8);
+    handle_terminal_event_batch_direct(&mut app, &app_tx, &log_tx, events, Instant::now()).unwrap();
+
+    assert_eq!(app.composer.prompt, "123+45.6");
 }
 
 #[tokio::test(flavor = "current_thread")]

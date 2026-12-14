@@ -1,3 +1,4 @@
+use super::live_usage::{LiveSegment, LiveUsageHandle};
 use super::{Host, Outcome, PromptKind, Session, Turn, invalidate_balance, save_session};
 use crate::artifacts::{RequestUsageRecord, StepUsageMetrics};
 use anyhow::Result;
@@ -24,6 +25,149 @@ struct PromptUsage {
     cache_write_input_tokens: u64,
 }
 
+struct LiveTracker {
+    handle: LiveUsageHandle,
+    arguments: BTreeMap<String, ToolContribution>,
+    results: BTreeMap<String, ToolContribution>,
+}
+
+struct ToolContribution {
+    prompt: u64,
+    segment: usize,
+    count: u64,
+}
+
+impl ToolContribution {
+    // A result can arrive under a different model (or prompt) than its arguments.
+    // Replayed snapshots must still replace the original contribution in place.
+    fn replace(
+        contributions: &mut BTreeMap<String, Self>,
+        id: &str,
+        count: u64,
+        prompt: u64,
+        prompts: &mut BTreeMap<u64, Vec<LiveSegment>>,
+        counter: impl FnOnce(&mut LiveSegment) -> &mut u64,
+    ) {
+        if count == 0 && !contributions.contains_key(id) {
+            return;
+        }
+        let prior = contributions.entry(id.to_owned()).or_insert_with(|| Self {
+            prompt,
+            segment: prompts[&prompt].len() - 1,
+            count: 0,
+        });
+        let segments = prompts.get_mut(&prior.prompt).expect("tracked prompt");
+        let total = counter(&mut segments[prior.segment]);
+        *total = total.saturating_sub(prior.count).saturating_add(count);
+        prior.count = count;
+    }
+}
+
+fn chars(text: &str) -> u64 {
+    text.chars().count() as u64
+}
+
+fn raw_chars(value: &Value) -> u64 {
+    match value {
+        Value::Null => 0,
+        Value::String(text) => chars(text),
+        Value::Array(items) => items.iter().map(raw_chars).sum(),
+        _ if matches!(
+            value["type"].as_str(),
+            Some(
+                "image"
+                    | "audio"
+                    | "thinking"
+                    | "redacted_thinking"
+                    | "reasoning"
+                    | "thought"
+                    | "agent_thought_chunk"
+            )
+        ) =>
+        {
+            0
+        }
+        _ if value["type"] == "text" => value["text"].as_str().map_or(0, chars),
+        _ if value["type"] == "diff" => raw_chars(&value["oldText"]) + raw_chars(&value["newText"]),
+        _ if value["type"] == "content"
+            || value["content"].is_array()
+            || value["content"].is_object() =>
+        {
+            raw_chars(&value["content"])
+        }
+        // Only serialize flat JSON. Nested values may contain media or reasoning.
+        Value::Object(fields) if fields.values().any(|v| v.is_object() || v.is_array()) => {
+            fields.values().map(raw_chars).sum()
+        }
+        _ => chars(&value.to_string()),
+    }
+}
+
+fn tool_result_chars(state: &Value) -> u64 {
+    if !state["rawOutput"].is_null() {
+        return raw_chars(&state["rawOutput"]);
+    }
+    state["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| {
+            if matches!(item["type"].as_str(), Some("text" | "diff")) {
+                raw_chars(item)
+            } else {
+                let content = &item["content"];
+                if content["type"].is_null() || content["type"] == "text" {
+                    content["text"].as_str().map_or(0, chars)
+                } else {
+                    0
+                }
+            }
+        })
+        .sum()
+}
+
+// An untagged chunk during recovery belongs to the turn only once. Prefer the
+// newest outstanding prompt for text, without guessing for provider balances.
+fn text_prompt(update: &Value, outstanding: &BTreeMap<u64, PromptKind>) -> Option<u64> {
+    match update.get("promptId") {
+        Some(id) => id.as_u64().filter(|id| outstanding.contains_key(id)),
+        None => outstanding.keys().next_back().copied(),
+    }
+}
+
+fn confirm_model(segments: &mut Vec<LiveSegment>, id: &str, label: &str) {
+    let active = segments.last().expect("initial live segment");
+    let matches = [active.model.as_deref(), active.model_id.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|existing| existing == id || existing == label);
+    // A later report can echo just the display name. Keep a known catalog ID.
+    if matches && !active.assumed && id == label {
+        return;
+    }
+    if !matches
+        && !active.assumed
+        && (active.input_tokens.is_some()
+            || active.output_tokens.is_some()
+            || active.cached_input_tokens > 0
+            || active.cache_write_input_tokens.is_some()
+            || active.input_chars > 0
+            || active.output_chars > 0)
+    {
+        segments.push(LiveSegment::default());
+    }
+    let active = segments.last_mut().expect("initial live segment");
+    active.model = Some(label.to_owned());
+    active.model_id = (id != label).then(|| id.to_owned());
+    active.assumed = false;
+}
+
+fn add_delta(total: &mut Option<u64>, delta: Option<u64>) {
+    if let Some(delta) = delta {
+        *total = Some(total.unwrap_or_default().saturating_add(delta));
+    }
+}
+
 // Keep missing counters distinct from explicit zeroes. A snapshot can advance
 // one counter while replaying an older value for another.
 fn reconcile_counter(total: &mut u64, reported: &Value, regressed: &mut bool) -> Option<u64> {
@@ -37,6 +181,7 @@ fn reconcile_counter(total: &mut u64, reported: &Value, regressed: &mut bool) ->
 /// ACP prompt replies are aggregates. Steering and idle recovery can overlap, but all
 /// their replies and the cumulative session charge belong to one Forgra turn.
 pub(super) struct TurnUsage {
+    live: Option<LiveTracker>,
     turn_id: String,
     prompts: BTreeMap<u64, PromptUsage>,
     opening_usd: Option<f64>,
@@ -47,8 +192,13 @@ pub(super) struct TurnUsage {
 }
 
 impl TurnUsage {
-    pub(super) fn new(session: &Session) -> Self {
+    pub(super) fn new(session: &Session, live: Option<LiveUsageHandle>) -> Self {
         Self {
+            live: live.map(|handle| LiveTracker {
+                handle,
+                arguments: BTreeMap::new(),
+                results: BTreeMap::new(),
+            }),
             turn_id: uuid::Uuid::new_v4().to_string(),
             prompts: BTreeMap::new(),
             opening_usd: session.last_session_usd,
@@ -64,11 +214,29 @@ impl TurnUsage {
         session: &Session,
         requested: Option<&str>,
         overlapping: bool,
+        text: &str,
     ) {
         // Sequential interview prompts can still receive untagged usage updates.
         self.overlapping_prompts |= overlapping;
         let choice = session.current_choice("model");
         let confirmed = choice.map(|(_, label)| label);
+        if let Some(live) = &self.live {
+            let mut snapshot = live.handle.lock();
+            let segment = LiveSegment {
+                model: confirmed
+                    .or(requested)
+                    .or(snapshot.requested_model.as_deref())
+                    .map(str::to_owned),
+                model_id: choice
+                    .filter(|(id, label)| id != label)
+                    .map(|(id, _)| id.to_owned()),
+                assumed: confirmed.is_none(),
+                input_chars: chars(text),
+                ..Default::default()
+            };
+            snapshot.prompts.insert(id, vec![segment]);
+            snapshot.reported_usd = None;
+        }
         let mut reasons = vec![
             "request_boundaries_unknown".into(),
             "input_tokens_missing".into(),
@@ -114,6 +282,86 @@ impl TurnUsage {
                 .all(|record| record.usage().is_empty())
         }) {
             self.prompts.remove(&id);
+            if let Some(live) = &mut self.live {
+                live.handle.lock().prompts.remove(&id);
+                live.arguments.retain(|_, tool| tool.prompt != id);
+                live.results.retain(|_, tool| tool.prompt != id);
+            }
+        }
+    }
+
+    pub(super) fn observe_text(
+        &self,
+        update: &Value,
+        outstanding: &BTreeMap<u64, PromptKind>,
+        text: &str,
+    ) {
+        if let Some(live) = &self.live
+            && matches!(update["content"]["type"].as_str(), None | Some("text"))
+            && let Some(id) = text_prompt(update, outstanding)
+            && let Some(segment) = live
+                .handle
+                .lock()
+                .prompts
+                .get_mut(&id)
+                .and_then(|s| s.last_mut())
+        {
+            segment.output_chars = segment.output_chars.saturating_add(chars(text));
+        }
+    }
+
+    pub(super) fn observe_tool(
+        &mut self,
+        update: &Value,
+        outstanding: &BTreeMap<u64, PromptKind>,
+        id: &str,
+        state: &Value,
+    ) {
+        let Some(live) = &mut self.live else { return };
+        let Some(prompt) = text_prompt(update, outstanding) else {
+            return;
+        };
+        let arguments = (!update["rawInput"].is_null()).then(|| raw_chars(&state["rawInput"]));
+        let result = (!update["rawOutput"].is_null() || !update["content"].is_null())
+            .then(|| tool_result_chars(state));
+        if arguments.is_none() && result.is_none() {
+            return;
+        }
+        let mut snapshot = live.handle.lock();
+        if let Some(arguments) = arguments {
+            ToolContribution::replace(
+                &mut live.arguments,
+                id,
+                arguments,
+                prompt,
+                &mut snapshot.prompts,
+                |s| &mut s.output_chars,
+            );
+        }
+        if let Some(result) = result {
+            ToolContribution::replace(
+                &mut live.results,
+                id,
+                result,
+                prompt,
+                &mut snapshot.prompts,
+                |s| &mut s.input_chars,
+            );
+        }
+    }
+
+    pub(super) fn observe_model(
+        &self,
+        update: &Value,
+        outstanding: &BTreeMap<u64, PromptKind>,
+        session: &Session,
+    ) {
+        if let Some(live) = &self.live
+            && let Some(prompt) = text_prompt(update, outstanding)
+            && let Some((id, label)) = session.current_choice("model")
+            && let Some(segments) = live.handle.lock().prompts.get_mut(&prompt)
+        {
+            confirm_model(segments, id, label);
         }
     }
 
@@ -151,8 +399,10 @@ impl TurnUsage {
                 "requested_model_assumed" | "observed_model_missing"
             )
         });
-        let selected = if let Some(model) = usage["model"].as_str() {
-            let label = session.option_label("model", model).unwrap_or(model);
+        let reported = usage["model"]
+            .as_str()
+            .map(|model| (model, session.option_label("model", model).unwrap_or(model)));
+        let selected = if let Some((model, label)) = reported {
             let matches = [active.model.as_deref(), active.model_id.as_deref()]
                 .into_iter()
                 .flatten()
@@ -163,6 +413,20 @@ impl TurnUsage {
         } else {
             None
         };
+        if let Some(live) = &self.live
+            && let Some(segments) = live.handle.lock().prompts.get_mut(&id)
+        {
+            if let Some((model, label)) = reported {
+                confirm_model(segments, model, label);
+            }
+            let segment = segments.last_mut().expect("initial live segment");
+            add_delta(&mut segment.input_tokens, input);
+            add_delta(&mut segment.output_tokens, output);
+            add_delta(&mut segment.cache_write_input_tokens, writes);
+            segment.cached_input_tokens = segment
+                .cached_input_tokens
+                .saturating_add(cached.unwrap_or_default());
+        }
         if selected.is_some() && !unconfirmed && !active.usage().is_empty() {
             prompt.segments.push(RequestUsageRecord {
                 thread_id: active.thread_id.clone(),
@@ -284,6 +548,10 @@ impl TurnUsage {
                 .zip(self.opening_usd)
                 .filter(|(total, baseline)| total > baseline || *total == 0.0)
                 .and_then(|(total, baseline)| Number::from_f64(total - baseline));
+            if let Some(live) = &self.live {
+                live.handle.lock().reported_usd =
+                    first.reported_turn_usd.as_ref().and_then(Number::as_f64);
+            }
         }
         if session.last_session_usd != balance {
             invalidate_balance(turn, host, session)?;

@@ -55,6 +55,8 @@ use self::codex_app::*;
 use self::common::*;
 #[cfg(test)]
 use self::pty::*;
+#[cfg(all(test, feature = "tui-harness-tests"))]
+pub(crate) use tests::streaming_acp_shim;
 
 #[cfg(test)]
 mod tests {
@@ -271,6 +273,17 @@ mod tests {
         _env_guard: PathEnvGuard,
         _temp: TempDir,
         record_path: PathBuf,
+    }
+
+    #[cfg(feature = "tui-harness-tests")]
+    pub(crate) fn streaming_acp_shim() -> impl Sized {
+        let shim = HarnessCliShim::new(ShimMode::AcpQuestions);
+        fs::write(
+            shim.record_path.with_extension("stream"),
+            "x".repeat(32_000),
+        )
+        .unwrap();
+        shim
     }
 
     impl HarnessCliShim {

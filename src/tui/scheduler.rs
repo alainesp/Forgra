@@ -765,6 +765,7 @@ impl TuiApp {
             active.live_answer_sender = Some(live_answer_sender);
         }
         let control = TaskControl {
+            live_acp_usage: Some(self.live_acp_usage.clone()),
             cancellation_token: token,
             event_sender: Some(event_tx),
             live_answer_receiver: Some(Arc::new(tokio::sync::Mutex::new(live_answer_receiver))),

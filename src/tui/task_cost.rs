@@ -89,6 +89,7 @@ pub(in crate::tui) struct UsageCostResult {
     priced_requests: usize,
     missing_token_counts: bool,
     pub(in crate::tui) reported_usd: bool,
+    pub(in crate::tui) text_estimated: bool,
 }
 
 impl UsageCostResult {
@@ -103,12 +104,20 @@ impl UsageCostResult {
     fn merge(&mut self, other: Self) {
         self.amount_usd += other.amount_usd;
         self.reported_usd |= other.reported_usd;
+        self.text_estimated |= other.text_estimated;
         self.missing_token_counts |= other.missing_token_counts;
         self.priced_requests = self.priced_requests.saturating_add(other.priced_requests);
         self.unpriced_usage
             .saturating_add_assign(other.unpriced_usage);
         for reason in other.incomplete_reasons {
             self.add_incomplete_reason(reason);
+        }
+    }
+
+    pub(in crate::tui) fn merge_invocation(&mut self, other: Option<Self>) {
+        self.missing_token_counts |= other.as_ref().and_then(Self::amount).is_none();
+        if let Some(cost) = other {
+            self.merge(cost);
         }
     }
 
@@ -126,6 +135,9 @@ impl UsageCostResult {
 
     pub(in crate::tui) fn price_sources(&self) -> Vec<&'static str> {
         let mut sources = Vec::new();
+        if self.text_estimated {
+            sources.push("≈ estimates missing usage at one token per four Unicode characters. The final cost may change or disappear.");
+        }
         if self.reported_usd {
             sources.push("USD reported by agy");
         }
@@ -141,15 +153,110 @@ impl UsageCostResult {
     }
 
     pub(in crate::tui) fn text(&self) -> Option<String> {
-        let mut text = format_usd_estimate(self.amount()?);
-        if self.is_incomplete() {
-            text.insert(0, '~');
-        }
-        if self.is_partial() {
-            text.push('+');
-        }
-        Some(text)
+        Some(format_cost(
+            self.amount()?,
+            self.text_estimated,
+            self.is_incomplete(),
+            self.is_partial(),
+        ))
     }
+}
+
+pub(in crate::tui) fn format_cost(
+    usd: f64,
+    text_estimated: bool,
+    incomplete: bool,
+    partial: bool,
+) -> String {
+    let mut text = format_usd_estimate(usd);
+    if text_estimated {
+        text.insert(0, '≈');
+    } else if incomplete {
+        text.insert(0, '~');
+    }
+    if partial {
+        text.push('+');
+    }
+    text
+}
+
+fn live_tokens(reported: Option<u64>, chars: u64, covered: &mut bool) -> u64 {
+    if let Some(tokens) = reported {
+        *covered = true;
+        tokens
+    } else if *covered {
+        0
+    } else {
+        chars.div_ceil(4)
+    }
+}
+
+/// Price a single running ACP invocation. A reported charge covers all prompts,
+/// so the choice between USD and token pricing must be made for the whole turn.
+pub(in crate::tui) fn estimate_live_acp_cost(
+    snapshot: &crate::acp::live_usage::LiveUsage,
+    period: PricingPeriod,
+) -> UsageCostResult {
+    let mut total = UsageCostResult::default();
+    let mut complete = true;
+    for segments in snapshot.prompts.values() {
+        // Each reported delta accounts for all text since the preceding
+        // report of that counter, even across a change of model.
+        let mut input_covered = false;
+        let mut output_covered = false;
+        for segment in segments.iter().rev() {
+            let mut record = RequestUsageRecord {
+                model: segment.model.clone(),
+                model_id: segment.model_id.clone(),
+                input_tokens: live_tokens(
+                    segment.input_tokens,
+                    segment.input_chars,
+                    &mut input_covered,
+                ),
+                output_tokens: live_tokens(
+                    segment.output_tokens,
+                    segment.output_chars,
+                    &mut output_covered,
+                ),
+                cached_input_tokens: segment.cached_input_tokens,
+                cache_write_input_tokens: segment.cache_write_input_tokens,
+                incomplete_reasons: vec!["request_boundaries_unknown".into()],
+                ..Default::default()
+            };
+            if segment.input_tokens.is_none()
+                && segment.output_tokens.is_none()
+                && record.usage().is_empty()
+            {
+                continue;
+            }
+            if segment.assumed && segment.model.is_some() {
+                record
+                    .incomplete_reasons
+                    .push("requested_model_assumed".into());
+            }
+            let mut cost =
+                estimate_request_cost(&record, Provider::Antigravity, None, None, period);
+            complete &=
+                input_covered && output_covered && cost.amount().is_some() && !cost.is_partial();
+            cost.text_estimated = cost.amount().is_some()
+                && ((!input_covered && record.input_tokens > 0)
+                    || (!output_covered && record.output_tokens > 0));
+            total.merge(cost);
+        }
+    }
+    if (!complete || total.amount().is_none())
+        && let Some(usd) = snapshot
+            .reported_usd
+            .filter(|usd| usd.is_finite() && *usd > 0.0)
+    {
+        return UsageCostResult {
+            amount_usd: usd,
+            priced_requests: 1,
+            reported_usd: true,
+            ..Default::default()
+        };
+    }
+    total
 }
 
 pub(in crate::tui) fn estimate_step_cost_text(step: &StepTaskMetadata) -> Option<String> {
@@ -1088,6 +1195,132 @@ mod tests {
         assert_eq!(estimate(&r, Provider::Google).amount(), None);
         r.provider = Some("vertex".into());
         assert_eq!(estimate(&r, Provider::Antigravity).amount(), None);
+    }
+
+    #[test]
+    fn live_acp_prices_only_missing_counts_and_reconciles_the_whole_charge() {
+        use crate::acp::live_usage::{LiveSegment, LiveUsage};
+        let mut segment = LiveSegment {
+            model: Some("Gemini 4 Neon".into()),
+            input_chars: 159_997,
+            output_chars: 39_999,
+            ..Default::default()
+        };
+        let price = |segment: &LiveSegment, reported_usd| {
+            estimate_live_acp_cost(
+                &LiveUsage {
+                    prompts: [(1, vec![segment.clone()])].into(),
+                    reported_usd,
+                    ..Default::default()
+                },
+                PricingPeriod::Verified,
+            )
+        };
+        assert_eq!(price(&segment, Some(0.0)).text().as_deref(), Some("≈$0.27"));
+        segment.input_tokens = Some(0);
+        assert_cost(price(&segment, None).amount(), 0.15);
+        segment.input_tokens = None;
+        segment.output_tokens = Some(0);
+        assert_eq!(price(&segment, None).text().as_deref(), Some("≈$0.12"));
+        segment.cached_input_tokens = 20_000;
+        assert_cost(price(&segment, None).amount(), 0.063);
+        segment.cache_write_input_tokens = Some(10_000);
+        let partial = price(&segment, None);
+        assert_cost(partial.amount(), 0.033);
+        assert_eq!(partial.text().as_deref(), Some("≈$0.03+"));
+        assert_eq!(price(&segment, Some(0.02)).text().as_deref(), Some("$0.02"));
+        segment.input_tokens = Some(40_000);
+        assert!(price(&segment, Some(0.02)).reported_usd);
+        segment.cache_write_input_tokens = Some(0);
+        assert_eq!(
+            price(&segment, Some(0.02)).text().as_deref(),
+            Some("~$0.06")
+        );
+        segment.input_tokens = Some(0);
+        segment.cached_input_tokens = 0;
+        assert_eq!(
+            price(&segment, Some(0.02)).text().as_deref(),
+            Some("~$0.00")
+        );
+        segment.model = Some("Orchestrator".into());
+        segment.input_tokens = None;
+        assert_eq!(price(&segment, Some(0.0)).amount(), None);
+        assert_eq!(price(&segment, Some(0.04)).text().as_deref(), Some("$0.04"));
+        segment.model_id = Some("gemini-4-neon".into());
+        segment.input_chars = 1;
+        assert_eq!(price(&segment, None).text().as_deref(), Some("≈<$0.01"));
+    }
+
+    #[test]
+    fn live_acp_cumulative_reports_cover_earlier_text_but_not_later_models() {
+        use crate::acp::live_usage::{LiveSegment, LiveUsage};
+        let first = LiveSegment {
+            model: Some("gemini-4-neon".into()),
+            input_chars: 160_000,
+            output_chars: 40_000,
+            ..Default::default()
+        };
+        let next = LiveSegment {
+            model: Some("gemini-4-argon".into()),
+            output_chars: 40_000,
+            ..Default::default()
+        };
+        let mut snapshot = LiveUsage {
+            prompts: [(1, vec![first, next])].into(),
+            ..Default::default()
+        };
+        let price = |snapshot: &LiveUsage| {
+            estimate_live_acp_cost(snapshot, PricingPeriod::Verified)
+                .text()
+                .unwrap()
+        };
+        assert_eq!(price(&snapshot), "≈$0.37");
+        snapshot.prompts.get_mut(&1).unwrap()[1].input_tokens = Some(0);
+        assert_eq!(price(&snapshot), "≈$0.25");
+        snapshot.prompts.get_mut(&1).unwrap()[1].output_tokens = Some(10_000);
+        snapshot.reported_usd = Some(0.02);
+        assert_eq!(price(&snapshot), "~$0.10");
+
+        snapshot.reported_usd = None;
+        let parts = snapshot.prompts.get_mut(&1).unwrap();
+        parts[0].input_tokens = Some(0);
+        parts[0].output_tokens = Some(0);
+        parts[1].input_tokens = None;
+        parts[1].output_tokens = None;
+        assert_eq!(price(&snapshot), "≈$0.10");
+    }
+
+    #[test]
+    fn live_acp_charge_covers_multiple_prompts_and_models_once() {
+        use crate::acp::live_usage::{LiveSegment, LiveUsage};
+        let reported = LiveSegment {
+            model: Some("Gemini 4 Neon".into()),
+            input_tokens: Some(40_000),
+            output_tokens: Some(0),
+            ..Default::default()
+        };
+        let estimated = LiveSegment {
+            model: Some("gemini-4-argon".into()),
+            output_chars: 40_000,
+            ..Default::default()
+        };
+        let unknown = LiveSegment {
+            model: Some("unknown".into()),
+            input_chars: 4,
+            ..Default::default()
+        };
+        let mut snapshot = LiveUsage {
+            prompts: [(3, vec![reported, estimated]), (5, vec![unknown])].into(),
+            ..Default::default()
+        };
+        let price = |snapshot: &LiveUsage| {
+            estimate_live_acp_cost(snapshot, PricingPeriod::Verified)
+                .text()
+                .unwrap()
+        };
+        assert_eq!(price(&snapshot), "≈$0.22+");
+        snapshot.reported_usd = Some(0.01);
+        assert_eq!(price(&snapshot), "$0.01");
     }
 
     #[test]

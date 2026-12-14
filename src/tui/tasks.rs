@@ -669,10 +669,16 @@ impl TuiApp {
                         .step_executions
                         .iter()
                         .find(|e| e.execution_dir == *label)
-                    && let Some(details) = run
-                        .metadata
-                        .step(&execution.step_id)
-                        .and_then(step_cost_details)
+                    && let Some(details) = self
+                        .live_step_costs
+                        .get(&run.metadata.id)
+                        .and_then(|steps| steps.get(&execution.step_id))
+                        .map(step_cost_result_details)
+                        .or_else(|| {
+                            run.metadata
+                                .step(&execution.step_id)
+                                .and_then(step_cost_details)
+                        })
                 {
                     text = format!("{details}\n\n{text}");
                 }
@@ -2479,6 +2485,7 @@ impl TuiApp {
                 self.recent_task_cache = snapshot.recent_cache.clone();
                 self.dashboard_audit_cache = snapshot.audit_cache.clone();
                 self.dashboard_task_projections = snapshot.dashboard.clone();
+                self.refresh_live_costs();
                 self.task_dashboard_projection.publish_now(snapshot);
                 self.dashboard_frame_cache.clear();
                 self.refresh_chart_cache();

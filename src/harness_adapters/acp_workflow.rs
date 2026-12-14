@@ -485,6 +485,10 @@ fn fingerprint(dialog: &AcpDialog, request: &HarnessRequest) -> Option<String> {
 }
 
 impl Host for WorkflowHost<'_> {
+    fn live_usage(&self) -> Option<acp::live_usage::LiveUsageHandle> {
+        self.request.execution.output.live_acp_usage.clone()
+    }
+
     fn idle_timeout(&self) -> Option<Duration> {
         let policy = self.request.execution.idle_recovery.policy;
         policy.enabled().then_some(policy.idle_timeout)

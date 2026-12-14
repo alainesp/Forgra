@@ -764,15 +764,20 @@ fn scripted_acp_plan(record_path: &Path) {
 
 fn replay_acp_questions(record_path: &Path) {
     let mut lines = std::io::stdin().lock().lines().map(Result::unwrap);
+    let stream = std::fs::read_to_string(record_path.with_extension("stream")).ok();
     let mut replies = std::fs::File::create(record_path.with_extension("replies")).unwrap();
     while let Some(request) = lines.next() {
         let id = json_id(&request);
         let result = match json_string_field(&request, "method").as_deref() {
             Some("initialize") => r#"{"protocolVersion":1,"agentCapabilities":{}}"#,
+            Some("session/new") if stream.is_some() => r#"{"sessionId":"plan","configOptions":[{"id":"model","currentValue":"gemini-4-neon"}]}"#,
             Some("session/new") => r#"{"sessionId":"plan","modes":{"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}}"#,
             Some("session/set_mode") => "{}",
             Some("session/prompt") => {
-                for form in include_str!("antigravity-plan-questions.jsonl").lines() {
+                for (index, form) in include_str!("antigravity-plan-questions.jsonl").lines().enumerate() {
+                    if let (1, Some(text)) = (index, &stream) {
+                        println!(r#"{{"method":"session/update","params":{{"sessionId":"plan","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{text}"}}}}}}}}"#);
+                    }
                     println!("{form}");
                     writeln!(replies, "{}", lines.next().expect("ACP form reply")).unwrap();
                 }

@@ -1970,6 +1970,19 @@ impl TuiApp {
     }
 
     fn dashboard_task_cost_summary(&self, run: &RecentTask) -> DashboardCostSummary {
+        if let Some(live) = self.live_step_costs.get(&run.metadata.id)
+            && let Some(projection) = self.dashboard_task_projection(run)
+        {
+            let mut summary = DashboardCostSummary::default();
+            for (id, step) in &projection.steps {
+                if let Some(cost) = live.get(id) {
+                    summary.add_cost_result(cost.clone());
+                } else {
+                    summary.merge(DashboardCostSummary::from_projection(&step.cost));
+                }
+            }
+            return summary;
+        }
         self.dashboard_task_projection(run)
             .map(|projection| DashboardCostSummary::from_projection(&projection.cost))
             .unwrap_or_else(|| dashboard_task_cost_summary(run))
@@ -2013,7 +2026,11 @@ impl TuiApp {
 
     fn dashboard_step_summaries_for_task(&self, run: &RecentTask) -> Vec<DashboardStepSummary> {
         let projection = self.dashboard_task_projection(run);
-        dashboard_step_summaries_for_task_with_projection(run, projection)
+        dashboard_step_summaries_for_task_with_projection(
+            run,
+            projection,
+            self.live_step_costs.get(&run.metadata.id),
+        )
     }
 
     fn dashboard_subtask_group_cost_summary(
@@ -3842,6 +3859,7 @@ struct DashboardCostSummary {
     priceable_count: usize,
     has_unpriceable_attempt: bool,
     incomplete: bool,
+    text_estimated: bool,
 }
 
 impl DashboardCostSummary {
@@ -3851,6 +3869,7 @@ impl DashboardCostSummary {
             priceable_count: projection.priceable_attempts,
             has_unpriceable_attempt: projection.unpriceable_attempts > 0,
             incomplete: projection.incomplete,
+            text_estimated: false,
         }
     }
 
@@ -3865,6 +3884,7 @@ impl DashboardCostSummary {
         }
         self.has_unpriceable_attempt |= result.is_partial() || result.amount().is_none();
         self.incomplete |= result.is_incomplete();
+        self.text_estimated |= result.text_estimated;
     }
 
     fn add_unpriceable_attempt(&mut self) {
@@ -3876,20 +3896,19 @@ impl DashboardCostSummary {
         self.priceable_count = self.priceable_count.saturating_add(other.priceable_count);
         self.has_unpriceable_attempt |= other.has_unpriceable_attempt;
         self.incomplete |= other.incomplete;
+        self.text_estimated |= other.text_estimated;
     }
 
     fn text(self) -> String {
         if self.priceable_count == 0 {
             return "$--".to_owned();
         }
-        let mut text = format_usd_estimate(self.total_usd);
-        if self.incomplete {
-            text.insert(0, '~');
-        }
-        if self.has_unpriceable_attempt {
-            text.push('+');
-        }
-        text
+        format_cost(
+            self.total_usd,
+            self.text_estimated,
+            self.incomplete,
+            self.has_unpriceable_attempt,
+        )
     }
 }
 
@@ -4245,6 +4264,7 @@ pub(super) fn compact_name_part(text: &str, max_chars: usize) -> String {
 fn dashboard_step_summaries_for_task_with_projection(
     run: &RecentTask,
     projection: Option<&DashboardTaskProjection>,
+    live: Option<&BTreeMap<String, UsageCostResult>>,
 ) -> Vec<DashboardStepSummary> {
     let now = OffsetDateTime::now_utc();
     let missing_completed_at = if run.metadata.status == TaskStatus::Running {
@@ -4265,10 +4285,17 @@ fn dashboard_step_summaries_for_task_with_projection(
                 |step| DashboardStepSummary {
                     label: compact_name_part(&step.id, STEP_LABEL_CAP),
                     timer: dashboard_step_timer(step, missing_completed_at),
-                    cost: projection
-                        .and_then(|projection| projection.steps.get(&step.id))
-                        .filter(|step| step.cost.priceable_attempts > 0)
-                        .map(|step| DashboardCostSummary::from_projection(&step.cost).text())
+                    cost: live
+                        .and_then(|steps| steps.get(&step.id))
+                        .map(|cost| cost.text().unwrap_or_else(|| "$--".into()))
+                        .or_else(|| {
+                            projection
+                                .and_then(|projection| projection.steps.get(&step.id))
+                                .filter(|step| step.cost.priceable_attempts > 0)
+                                .map(|step| {
+                                    DashboardCostSummary::from_projection(&step.cost).text()
+                                })
+                        })
                         .or_else(|| estimate_step_cost_text(step))
                         .or_else(|| {
                             let harness = step

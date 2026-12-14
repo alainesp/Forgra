@@ -334,7 +334,12 @@ fn pooled_worktree_lease_owner_for_path(worktree: &Utf8Path) -> Option<Uuid> {
 pub(in crate::tui::tasks) fn step_cost_details(
     step: &crate::artifacts::StepTaskMetadata,
 ) -> Option<String> {
-    let cost = estimate_step_cost_result(step)?;
+    estimate_step_cost_result(step)
+        .as_ref()
+        .map(step_cost_result_details)
+}
+
+pub(in crate::tui::tasks) fn step_cost_result_details(cost: &UsageCostResult) -> String {
     let mut lines = vec![format!(
         "Step cost: {}",
         cost.text().unwrap_or_else(|| "$--".into())
@@ -360,7 +365,7 @@ pub(in crate::tui::tasks) fn step_cost_details(
             usage_summary_label(cost.unpriced_usage)
         ));
     }
-    Some(lines.join("\n"))
+    lines.join("\n")
 }
 
 fn step_harness_invocation_summary_text(step: &crate::artifacts::StepTaskMetadata) -> String {

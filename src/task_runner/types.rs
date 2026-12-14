@@ -90,6 +90,7 @@ pub enum TaskEvent {
 
 #[derive(Debug, Clone, Default)]
 pub struct TaskControl {
+    pub(crate) live_acp_usage: Option<crate::acp::live_usage::LiveUsageStore>,
     pub cancellation_token: CancellationToken,
     pub event_sender: Option<mpsc::UnboundedSender<TaskEvent>>,
     pub live_answer_receiver: Option<Arc<TokioMutex<mpsc::UnboundedReceiver<HarnessLiveAnswer>>>>,

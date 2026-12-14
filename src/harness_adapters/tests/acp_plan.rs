@@ -1,4 +1,5 @@
 use super::*;
+use crate::acp::live_usage::LiveUsageStore;
 use crate::artifacts::{ArtifactStore, StepStatus, StepUserAnswerKind, TaskStatus, read_json};
 use crate::task_runner::{
     StepHarnessOverride, TaskControl, TaskEvent, TaskOptions, TaskRunner, answer_user_step,
@@ -111,7 +112,9 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
     )?;
     let (events, mut dialogs) = mpsc::unbounded_channel();
     let (answers, receiver) = mpsc::unbounded_channel();
+    let live = LiveUsageStore::default();
     let control = TaskControl {
+        live_acp_usage: Some(live.clone()),
         event_sender: Some(events),
         live_answer_receiver: Some(Arc::new(tokio::sync::Mutex::new(receiver))),
         ..Default::default()
@@ -125,6 +128,32 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
             };
             let q = batch.first;
             assert_eq!(pending(&store)?.question, q.question);
+            let snapshots = live.snapshots();
+            let (key, snapshot) = snapshots.first_key_value().unwrap();
+            assert_eq!(key.task, store.task_id());
+            assert_eq!(key.step, "plan");
+            assert_eq!(
+                key.execution,
+                store
+                    .read_metadata()?
+                    .latest_step_execution("plan")
+                    .unwrap()
+                    .sequence
+            );
+            let sent = requests(&shim, "session/prompt");
+            assert_eq!(snapshot.prompts.len(), sent.len());
+            for request in sent {
+                let segments = &snapshot.prompts[&request["id"].as_u64().unwrap()];
+                assert_eq!(
+                    segments[0].input_chars,
+                    request["params"]["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .chars()
+                        .count() as u64
+                );
+                assert_eq!(segments[0].input_tokens, Some(7));
+            }
             assert_eq!(store.step_user_answers("plan")?.len(), tokens.len());
             let token = crate::acp::question_request_token(&q.question)
                 .unwrap()
@@ -167,6 +196,7 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
     })
     .await?;
     let tokens = tokens?;
+    assert!(live.snapshots().is_empty());
     assert_eq!(outcome?.status, TaskStatus::WaitingForUser);
     assert_eq!(tokens.len(), 2);
     let answers = store.step_user_answers("plan")?;
@@ -216,7 +246,9 @@ async fn acp_plan_restart_uses_saved_session_and_rejects_stale_other() -> Result
     let id = store.task_id();
     let (events, mut dialogs) = mpsc::unbounded_channel();
     let (_answers, receiver) = mpsc::unbounded_channel();
+    let live = LiveUsageStore::default();
     let control = TaskControl {
+        live_acp_usage: Some(live.clone()),
         event_sender: Some(events),
         live_answer_receiver: Some(Arc::new(tokio::sync::Mutex::new(receiver))),
         ..Default::default()
@@ -228,19 +260,31 @@ async fn acp_plan_restart_uses_saved_session_and_rejects_stale_other() -> Result
         _ = async {
             while let Some(event) = dialogs.recv().await {
                 if let TaskEvent::Harness(HarnessStreamEvent::UserQuestion { .. }) = event {
+                    assert_eq!(live.snapshots().len(), 1);
                     return;
                 }
             }
             panic!("missing dialog")
         } => {}
     }
+    assert!(live.snapshots().is_empty());
     let q = pending(&store)?;
     let token = crate::acp::question_request_token(&q.question).unwrap();
     let other = crate::acp::encode_dialog_selection(
         json!({"index":4, "notes":"Custom preview", "acpRequest":token}),
     );
     answer_user_step(&target, id, "plan", other.clone())?;
-    runner.resume(&target, id).await?;
+    runner
+        .resume_controlled(
+            &target,
+            id,
+            TaskControl {
+                live_acp_usage: Some(live.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(live.snapshots().is_empty());
     let next = pending(&store)?;
     assert_ne!(q.question, next.question);
     assert!(answer_user_step(&target, id, "plan", other).is_err());
@@ -443,7 +487,9 @@ async fn acp_plan_cancel_while_waiting_does_not_submit_or_restart() -> Result<()
     let (events, mut dialogs) = mpsc::unbounded_channel();
     let (_answers, receiver) = mpsc::unbounded_channel();
     let cancel = CancellationToken::new();
+    let live = LiveUsageStore::default();
     let control = TaskControl {
+        live_acp_usage: Some(live.clone()),
         cancellation_token: cancel.clone(),
         event_sender: Some(events),
         live_answer_receiver: Some(Arc::new(tokio::sync::Mutex::new(receiver))),
@@ -454,6 +500,7 @@ async fn acp_plan_cancel_while_waiting_does_not_submit_or_restart() -> Result<()
             while let Some(event) = dialogs.recv().await {
                 if let TaskEvent::Harness(HarnessStreamEvent::UserQuestion { .. }) = event {
                     pending(&store).unwrap();
+                    assert_eq!(live.snapshots().len(), 1);
                     cancel.cancel();
                     break;
                 }
@@ -462,6 +509,7 @@ async fn acp_plan_cancel_while_waiting_does_not_submit_or_restart() -> Result<()
     })
     .await?;
     assert_eq!(outcome?.status, TaskStatus::Stopped);
+    assert!(live.snapshots().is_empty());
     assert_eq!(requests(&shim, "session/cancel").len(), 1);
     assert_eq!(requests(&shim, "session/prompt").len(), 1);
     assert!(store.step_user_answers("plan")?.is_empty());

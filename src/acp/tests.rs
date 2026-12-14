@@ -23,6 +23,7 @@ fn wires() -> (Wire, Wire) {
 fn test_host() -> (TestHost, mpsc::UnboundedReceiver<(Value, ReplySender)>) {
     let (questions, rx) = mpsc::unbounded_channel();
     let host = TestHost {
+        live: None,
         idle_timeout: None,
         opened: false,
         snapshots: vec![],
@@ -55,6 +56,7 @@ fn test_turn<'a>(
 
 type ReplySender = oneshot::Sender<Value>;
 struct TestHost {
+    live: Option<live_usage::LiveUsageHandle>,
     idle_timeout: Option<Duration>,
     opened: bool,
     snapshots: Vec<Vec<RequestUsageRecord>>,
@@ -63,6 +65,10 @@ struct TestHost {
     questions: mpsc::UnboundedSender<(Value, ReplySender)>,
 }
 impl Host for TestHost {
+    fn live_usage(&self) -> Option<live_usage::LiveUsageHandle> {
+        self.live.clone()
+    }
+
     fn idle_timeout(&self) -> Option<Duration> {
         self.idle_timeout
     }
@@ -838,11 +844,206 @@ async fn form_preserves_ids_choice_values_types_and_optional_omissions() {
 }
 
 #[tokio::test]
+async fn live_usage_counts_unicode_and_merged_tools_without_changing_saved_reports() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (mut client, mut server) = wires();
+    let (mut host, mut questions) = test_host();
+    let store = live_usage::LiveUsageStore::default();
+    let key = live_usage::InvocationKey {
+        task: uuid::Uuid::new_v4(),
+        step: "ask".into(),
+        execution: 1,
+        invocation: 1,
+    };
+    let registration = store.register(key.clone(), Some("Gemini 4 Argon".into()));
+    host.live = Some(registration.handle.clone());
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        prompt: "字符😀ab",
+        ..test_turn(&root, &env, &opts)
+    };
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let prompt = server.read().await.unwrap();
+        let id = prompt["id"].as_u64().unwrap();
+        let segments = || store.snapshots()[&key].prompts[&id].clone();
+        assert_eq!(segments()[0].model.as_deref(), Some("Gemini 4 Argon"));
+        assert_eq!(segments()[0].input_chars, 5);
+        for chunk in ["α", "😀", "字", "x"] {
+            update(&mut server, json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":chunk}})).await;
+        }
+        let tool = json!({"sessionUpdate":"tool_call","toolCallId":"a","rawInput":"一二三","title":"ignore"});
+        let output = json!({"sessionUpdate":"tool_call_update","toolCallId":"a","rawOutput":"🔧abc","content":[{"type":"content","content":{"type":"text","text":"duplicate"}}]});
+        for message in [
+            json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"private"}}),
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"image","data":"ignore"}}),
+            tool.clone(),
+            tool,
+            output.clone(),
+            output,
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed"}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"a","rawInput":"短","rawOutput":"b"}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"b","content":[
+                {"type":"diff","path":"skip","oldText":"old","newText":"new"},
+                {"type":"content","content":{"type":"image","data":"skip"}},
+                {"type":"content","content":{"type":"text","text":"!"}}
+            ]}),
+            json!({"sessionUpdate":"config_option_update","configOptions":[{"id":"model","currentValue":"gemini-4-neon"}]}),
+            json!({"sessionUpdate":"usage_update","used":800000,"size":900000,"cost":{"currency":"credits","amount":99}}),
+        ] {
+            update(&mut server, message).await;
+        }
+        permission(&mut server, 70).await;
+        let (_, answer) = questions.recv().await.unwrap();
+        let first = &segments()[0];
+        assert_eq!((first.input_chars, first.output_chars), (13, 5));
+        assert_eq!(first.model.as_deref(), Some("gemini-4-neon"));
+        assert!(!first.assumed);
+        assert_eq!(first.input_tokens, None);
+        assert_eq!(store.snapshots()[&key].reported_usd, None);
+        answer.send(json!({})).unwrap();
+        server.read().await.unwrap();
+        update(&mut server, json!({"sessionUpdate":"usage_update","usage":{"model":"gemini-4-neon","inputTokens":50,"outputTokens":0}})).await;
+        update(&mut server, json!({"sessionUpdate":"usage_update","usage":{"model":"gemini-4-argon","inputTokens":51},"cost":{"currency":"USD","amount":0.12}})).await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"AB"}}),
+        )
+        .await;
+        permission(&mut server, 71).await;
+        let (_, answer) = questions.recv().await.unwrap();
+        let parts = segments();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            (parts[0].input_tokens, parts[0].output_tokens),
+            (Some(50), Some(0))
+        );
+        assert_eq!(
+            (parts[1].input_tokens, parts[1].output_tokens),
+            (Some(1), None)
+        );
+        assert_eq!(parts[1].output_chars, 2);
+        assert_eq!(store.snapshots()[&key].reported_usd, Some(0.12));
+        answer.send(json!({})).unwrap();
+        server.read().await.unwrap();
+        finish(&mut server, &prompt, Value::Null).await;
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    let result = result.unwrap();
+    assert_eq!(result.usage.tokens_read, 51);
+    assert_eq!(result.usage.tokens_written, 0);
+    assert_eq!(result.request_usage[1].output_tokens, 0);
+    assert!(
+        result.request_usage[1]
+            .incomplete_reasons
+            .iter()
+            .any(|r| r == "output_tokens_missing")
+    );
+    drop(registration);
+    assert!(store.snapshots().is_empty());
+}
+
+#[tokio::test]
+async fn live_usage_keeps_permission_arguments_and_later_results_on_their_own_models() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (mut client, mut server) = wires();
+    let (mut host, mut questions) = test_host();
+    let live = live_usage::LiveUsageHandle::default();
+    host.live = Some(live.clone());
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = test_turn(&root, &env, &opts);
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let prompt = server.read().await.unwrap();
+        let id = prompt["id"].as_u64().unwrap();
+        let segments = || live.lock().prompts[&id].clone();
+        let arguments = json!({"CommandLine":"cargo check -p crate-1"});
+        let argument_chars = arguments.to_string().chars().count() as u64;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"usage_update","usage":{
+                "model":"gemini-4-neon","inputTokens":0,"outputTokens":0
+            }}),
+        )
+        .await;
+        server
+            .send(json!({
+                "id":60,"method":"session/request_permission","params":{
+                    "sessionId":"s",
+                    "toolCall":{"toolCallId":"a","kind":"execute","rawInput":arguments},
+                    "options":[{"name":"Allow once","optionId":"ok","kind":"allow_once"}]
+                }
+            }))
+            .await
+            .unwrap();
+        let (_, answer) = questions.recv().await.unwrap();
+        assert_eq!(segments()[0].output_chars, argument_chars);
+        answer.send(json!({})).unwrap();
+        server.read().await.unwrap();
+
+        update(
+            &mut server,
+            json!({"sessionUpdate":"config_option_update","configOptions":[
+                {"id":"model","currentValue":"gemini-4-argon"}
+            ]}),
+        )
+        .await;
+        let hidden = "x".repeat(40_000);
+        let result = json!({"sessionUpdate":"tool_call_update","toolCallId":"a","rawOutput":[
+            {"type":"content","content":{"type":"image","data":hidden}},
+            {"blocks":[{"type":"content","content":{"type":"reasoning","text":hidden}}]},
+            {"type":"content","content":{"type":"text","text":"visible!"}}
+        ]});
+        for message in [
+            result.clone(),
+            json!({"sessionUpdate":"tool_call","toolCallId":"a","rawInput":arguments}),
+            result,
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed"}),
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":hidden}}),
+        ] {
+            update(&mut server, message).await;
+        }
+        permission(&mut server, 61).await;
+        let (_, answer) = questions.recv().await.unwrap();
+        let parts = segments();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].input_chars, 5);
+        assert_eq!(parts[0].output_chars, argument_chars);
+        assert_eq!(parts[0].input_tokens, Some(0));
+        assert_eq!(parts[0].output_tokens, Some(0));
+        assert_eq!(parts[1].model.as_deref(), Some("gemini-4-argon"));
+        assert_eq!(parts[1].input_chars, 8);
+        assert_eq!(parts[1].output_chars, 40_000);
+        assert_eq!(parts[1].input_tokens, None);
+        assert_eq!(parts[1].output_tokens, None);
+        answer.send(json!({})).unwrap();
+        server.read().await.unwrap();
+        finish(&mut server, &prompt, Value::Null).await;
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    let result = result.unwrap();
+    assert_eq!(result.usage.tool_calls, 1);
+    assert_eq!(result.usage.tokens_read, 0);
+    assert_eq!(result.usage.tokens_written, 0);
+    assert_eq!(result.request_usage.len(), 1);
+}
+
+#[tokio::test]
 async fn acp_idle_recovers_once_after_user_answer_then_reports_stall() {
     let (mut client, mut server) = wires();
     let (_temp, root) = crate::test_support::temp_utf8_dir();
     let (mut host, mut rx) = test_host();
     let idle = Duration::from_millis(80);
+    let live = live_usage::LiveUsageHandle::default();
+    host.live = Some(live.clone());
     host.idle_timeout = Some(idle);
     let turn = Turn {
         cwd: &root,
@@ -862,12 +1063,21 @@ async fn acp_idle_recovers_once_after_user_answer_then_reports_stall() {
         let _ = server.read().await.unwrap();
         permission(&mut server, 82).await;
         let (_, answer) = rx.recv().await.unwrap();
+        assert_eq!(live.lock().prompts.len(), 1);
         assert!(tokio::time::timeout(idle * 2, server.read()).await.is_err());
         answer.send(json!({"choice":1})).unwrap();
         assert_eq!(server.read().await.unwrap()["id"], 82);
         assert_eq!(
             server.read().await.unwrap()["params"]["prompt"][0]["text"],
             "continue"
+        );
+        let prompts = live.lock().prompts.clone();
+        assert_eq!(
+            prompts
+                .values()
+                .map(|s| s[0].input_chars)
+                .collect::<Vec<_>>(),
+            [5, 8]
         );
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {

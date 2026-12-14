@@ -1,4 +1,5 @@
 use super::*;
+use crate::acp::live_usage::InvocationKey;
 use crate::task_delivery::final_patch_path_is_real;
 #[cfg(test)]
 use std::cell::Cell;
@@ -177,12 +178,8 @@ pub(in crate::tui) struct DashboardCostProjection {
 }
 
 impl DashboardCostProjection {
-    fn add_invocation(
-        &mut self,
-        invocation: &crate::artifacts::HarnessInvocationAudit,
-        period: PricingPeriod,
-    ) {
-        match estimate_harness_invocations_cost_result(std::slice::from_ref(invocation), period) {
+    fn add_invocation(&mut self, cost: Option<&UsageCostResult>) {
+        match cost {
             Some(result) => {
                 if let Some(cost) = result.amount() {
                     self.known_usd += cost;
@@ -220,8 +217,18 @@ impl DashboardCostProjection {
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct DashboardStepProjection {
     pub(in crate::tui) cost: DashboardCostProjection,
+    // Keep the boundaries of active tasks in the audit cache. The sampled
+    // overlay is never put into this cache or into task metadata.
+    active_execution: Option<u32>,
+    invocations: BTreeMap<InvocationKey, DashboardInvocationCost>,
     historical_acp_aggregates: Vec<RequestUsageRecord>,
     pub(in crate::tui) context_window_compactions: u64,
+}
+
+#[derive(Debug, Clone)]
+struct DashboardInvocationCost {
+    running_acp: bool,
+    cost: Option<UsageCostResult>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -410,6 +417,10 @@ fn load_dashboard_task_projection(
     {
         projection.blocked_recovery = actionable_blocked_task_recovery(&store, &task.metadata);
     }
+    let active = matches!(
+        task.metadata.status,
+        TaskStatus::Running | TaskStatus::WaitingForUser
+    );
     let mut loaded_steps = BTreeSet::new();
     for (execution, signature) in task
         .metadata
@@ -445,7 +456,21 @@ fn load_dashboard_task_projection(
                         .or_else(|| invocation.requested_model.clone()),
                 );
             }
-            step.cost.add_invocation(invocation, period);
+            let cost =
+                estimate_harness_invocations_cost_result(std::slice::from_ref(invocation), period);
+            step.cost.add_invocation(cost.as_ref());
+            if active {
+                let key = InvocationKey {
+                    task: task.metadata.id,
+                    step: execution.step_id.clone(),
+                    execution: execution.sequence,
+                    invocation: invocation.invocation_index,
+                };
+                let running_acp = invocation.harness.real_kind() == HarnessKind::Antigravity
+                    && invocation.status == crate::artifacts::HarnessInvocationStatus::Running;
+                step.invocations
+                    .insert(key, DashboardInvocationCost { running_acp, cost });
+            }
             step.context_window_compactions = step
                 .context_window_compactions
                 .saturating_add(invocation.usage.context_window_compactions);
@@ -456,6 +481,18 @@ fn load_dashboard_task_projection(
             .steps
             .entry(step_metadata.id.clone())
             .or_default();
+        if active
+            && matches!(
+                step_metadata.status,
+                crate::artifacts::StepStatus::Running
+                    | crate::artifacts::StepStatus::WaitingForUser
+            )
+        {
+            step.active_execution = task
+                .metadata
+                .latest_step_execution(&step_metadata.id)
+                .map(|execution| execution.sequence);
+        }
         if !loaded_steps.contains(&step_metadata.id) {
             step.context_window_compactions = step_metadata.usage.context_window_compactions;
             if (step_metadata.attempts > 0 && step_metadata.harness.is_some())
@@ -483,6 +520,66 @@ fn load_dashboard_task_projection(
             .saturating_add(step.context_window_compactions);
     }
     projection
+}
+
+impl TuiApp {
+    pub(super) fn refresh_active_task_dashboard(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        self.refresh_live_costs();
+        // A periodic poll does not supersede an in-flight read. Even a worker
+        // slower than the polling interval must be able to publish its result.
+        if !self.task_dashboard_projection.loading {
+            self.invalidate_task_dashboard_projection(Some(app_tx));
+        }
+    }
+
+    /// Sample at the active-task cadence and when a new set of audit boundaries
+    /// is published. Rebuild from reported prices so estimates can fall or vanish.
+    pub(super) fn refresh_live_costs(&mut self) {
+        let snapshots = self.live_acp_usage.snapshots();
+        let mut costs = BTreeMap::<Uuid, BTreeMap<String, UsageCostResult>>::new();
+        let period = PricingPeriod::current();
+        for (key, snapshot) in &snapshots {
+            let Some(step) = self
+                .dashboard_task_projections
+                .get(&key.task)
+                .and_then(|task| task.steps.get(&key.step))
+            else {
+                continue;
+            };
+            // StepStarted publishes the execution before its first audit exists.
+            // A runner registration can fill that gap, but cannot override a
+            // terminal audit or move an estimate across attempts.
+            if step.active_execution != Some(key.execution)
+                || step.invocations.get(key).is_some_and(|i| !i.running_acp)
+            {
+                continue;
+            }
+            let total = costs
+                .entry(key.task)
+                .or_default()
+                .entry(key.step.clone())
+                .or_insert_with(|| {
+                    let mut total = UsageCostResult::default();
+                    for (audited, invocation) in &step.invocations {
+                        if !invocation.running_acp
+                            || audited.execution != key.execution
+                            || !snapshots.contains_key(audited)
+                        {
+                            total.merge_invocation(invocation.cost.clone());
+                        }
+                    }
+                    total
+                });
+            total.merge_invocation(Some(estimate_live_acp_cost(snapshot, period)));
+        }
+        if costs != self.live_step_costs {
+            self.live_step_costs = costs;
+            self.dashboard_frame_cache.clear();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -755,6 +852,7 @@ impl TuiApp {
                     self.recent_task_cache = snapshot.recent_cache.clone();
                     self.dashboard_audit_cache = snapshot.audit_cache.clone();
                     self.dashboard_task_projections = snapshot.dashboard.clone();
+                    self.refresh_live_costs();
                     for (tab_id, entries) in &snapshot.tab_output_entries {
                         if let Some(MainTab {
                             kind: MainTabKind::Task(tab),

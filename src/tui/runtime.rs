@@ -1248,7 +1248,7 @@ async fn run_loop(
                 redraw.request(RedrawRequest::StateRefresh);
             }
             if !app.active_tasks.is_empty() && now >= next_active_task_refresh {
-                app.invalidate_task_dashboard_projection(Some(&app_tx));
+                app.refresh_active_task_dashboard(&app_tx);
                 next_active_task_refresh = now + ACTIVE_TASK_REFRESH_INTERVAL;
                 redraw.request(RedrawRequest::StateRefresh);
                 check_work_queues = true;

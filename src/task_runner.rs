@@ -1612,6 +1612,28 @@ fn update_harness_invocation_audit_usage(
     persist_harness_invocation_audit(store, metadata, parent_step_id, &invocations, &audit)
 }
 
+fn register_live_acp_usage(
+    control: &TaskControl,
+    metadata: &TaskMetadata,
+    parent_step_id: &str,
+    invocation_index: u32,
+    request: &mut HarnessRequest,
+) -> Option<crate::acp::live_usage::LiveRegistration> {
+    let store = control.live_acp_usage.as_ref()?;
+    if request.harness.real_kind() != HarnessKind::Antigravity {
+        return None;
+    }
+    let key = crate::acp::live_usage::InvocationKey {
+        task: metadata.id,
+        step: parent_step_id.to_owned(),
+        execution: metadata.latest_step_execution(parent_step_id)?.sequence,
+        invocation: invocation_index,
+    };
+    let registration = store.register(key, request.options.model.clone());
+    request.execution.output.live_acp_usage = Some(registration.handle.clone());
+    Some(registration)
+}
+
 fn track_acp_usage_persistence(request: &mut HarnessRequest) -> Option<watch::Sender<()>> {
     (request.harness.real_kind() == HarnessKind::Antigravity).then(|| {
         let (sender, receiver) = watch::channel(());
@@ -4019,6 +4041,8 @@ impl TaskRunner {
         let request_harness = request.harness;
         let worktree = request.execution.workspace.workspace_writable_root.clone();
         let invocation_index = begin_harness_invocation_audit(store, metadata, &step.id, &request)?;
+        let _live_usage =
+            register_live_acp_usage(control, metadata, &step.id, invocation_index, &mut request);
         let idle_recovery_notes = request.execution.idle_recovery_notes_handle();
         let mut stream_formatter = CodexJsonlDisplayFormatter::for_harness(request.harness);
         let usage_persisted = track_acp_usage_persistence(&mut request);
@@ -5062,6 +5086,13 @@ impl TaskRunner {
         let worktree = request.execution.workspace.workspace_writable_root.clone();
         let invocation_index =
             begin_harness_invocation_audit(store, metadata, parent_step_id, &request)?;
+        let _live_usage = register_live_acp_usage(
+            control,
+            metadata,
+            parent_step_id,
+            invocation_index,
+            &mut request,
+        );
         let idle_recovery_notes = request.execution.idle_recovery_notes_handle();
         let mut stream_formatter = CodexJsonlDisplayFormatter::for_harness(request.harness);
         let usage_persisted = track_acp_usage_persistence(&mut request);

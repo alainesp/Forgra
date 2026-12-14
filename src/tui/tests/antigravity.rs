@@ -6,6 +6,254 @@ use crate::tui::task_cost::{PricingPeriod, estimate_interactive_turn_cost};
 const NEON: &str = "Gemini 4 Neon";
 const ARGON: &str = "Gemini 4 Argon";
 
+#[tokio::test]
+async fn dashboard_live_acp_cost_tracks_held_workflow_across_detach_and_final_reply() {
+    let (_temp, root) = crate::test_support::temp_git_repo();
+    let mut app = test_app(root.clone());
+    let _shim = crate::harness_adapters::streaming_acp_shim();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (projection_tx, mut projections) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    app.launch_start_run(
+        "ask".into(),
+        WorkflowInput {
+            target: root.clone(),
+            user_prompt: "Ask about the plan".into(),
+            input: None,
+            image_attachments: vec![],
+        },
+        None,
+        TaskOptions::with_step_harness_overrides([(
+            "ask".into(),
+            StepHarnessOverride {
+                harness: Some(HarnessKind::Antigravity),
+                ..Default::default()
+            },
+        )]),
+        &tx,
+        &logs,
+    );
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let (&key, active) = app.active_tasks.first_key_value().unwrap();
+    let id = active.task_id.unwrap();
+    let store = ArtifactStore::open(&root, id).unwrap();
+    let mut prices = Vec::new();
+    tokio::time::timeout(Duration::from_secs(90), async {
+        // The fake provider waits for a reply both immediately after submission
+        // and after a 32,000-character chunk without a newline or usage event.
+        while app.active_tasks.contains_key(&key) {
+            let message = rx.recv().await.unwrap();
+            if !matches!(
+                message,
+                TuiMessage::Task(TuiTaskMessage::Event {
+                    event: TaskEvent::Harness(
+                        crate::harness_adapters::HarnessStreamEvent::UserQuestion { .. }
+                    ),
+                    ..
+                })
+            ) {
+                app.handle_tui_message(message);
+                continue;
+            }
+            // Sample before dispatching the question, which would otherwise
+            // synchronously reload the invocation audit and mask a missed tick.
+            app.refresh_active_task_dashboard(&projection_tx);
+            let cost = &app.live_step_costs[&id]["ask"];
+            let text = cost.text().unwrap();
+            prices.push(cost.amount().unwrap());
+            assert!(text.starts_with('≈'), "{text}");
+            if prices.len() == 1 {
+                app.open_active_task_tab();
+                app.close_active_pane();
+                assert!(app.active_tasks[&key].detached);
+                show_dashboard_for_modal(&mut app);
+            }
+            let frame = render_to_text(&mut app, 160, 34);
+            assert!(frame.matches(&text).count() >= 2, "{frame}");
+            // Hold publication across another tick as on a slow filesystem.
+            let generation = app.task_dashboard_projection.requested_generation();
+            app.refresh_active_task_dashboard(&projection_tx);
+            app.handle_tui_message(projections.recv().await.unwrap());
+            assert_eq!(
+                app.task_dashboard_projection.published_generation(),
+                generation
+            );
+            assert_eq!(app.live_step_costs[&id]["ask"].text().unwrap(), text);
+            app.handle_tui_message(message);
+            let active = app.active_tasks.get_mut(&key).unwrap();
+            let question = active.pending_live_question.take().unwrap();
+            let sender = active.live_answer_sender.clone().unwrap();
+            assert_eq!(
+                app.charts
+                    .cached_aggregation()
+                    .unwrap()
+                    .totals
+                    .known_cost_usd,
+                0.0
+            );
+            assert!(
+                limit_window_dollar_estimate(
+                    &app.recent_tasks,
+                    &app.interactive_sessions,
+                    HarnessKind::Antigravity,
+                    LimitWindowObservation {
+                        kind: LimitWindowKind::FiveHour,
+                        used_percent: 10.0,
+                        resets_at_epoch_secs: None,
+                        observed_at: OffsetDateTime::now_utc(),
+                    },
+                    PricingPeriod::Verified,
+                )
+                .is_none()
+            );
+            let audit = store.read_harness_invocations("ask").unwrap();
+            assert!(audit[0].request_usage.is_empty());
+            assert!(audit[0].usage.is_empty());
+            let mut answer =
+                crate::user_questions::user_question_answer_payload(0, &question.options[0], None);
+            answer["acpRequest"] =
+                json!(crate::acp::question_request_token(&question.question).unwrap());
+            sender
+                .send(HarnessLiveAnswer {
+                    selected_index: 0,
+                    answer,
+                    notes: None,
+                })
+                .unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(prices.len(), 2, "{:?}", app.error_message);
+    assert!((prices[1] - prices[0] - 0.12).abs() < 1e-9);
+    assert!(app.live_acp_usage.snapshots().is_empty());
+    assert!(app.live_step_costs.is_empty());
+    let metadata = store.read_metadata().unwrap();
+    assert_eq!(metadata.status, TaskStatus::Completed);
+    let step = metadata.step("ask").unwrap();
+    assert_eq!(step.usage.tokens_read, 0);
+    assert_eq!(step.usage.tokens_written, 0);
+    assert!(crate::tui::task_cost::estimate_step_cost_text(step).is_none());
+    app.completion_result_dialogs.clear();
+    let frame = render_to_text(&mut app, 160, 34);
+    assert!(frame.contains("$--") && !frame.contains('≈'), "{frame}");
+}
+
+#[test]
+fn dashboard_live_acp_replaces_only_matching_git_invocations_and_sums_children() {
+    use crate::acp::live_usage::{InvocationKey, LiveSegment};
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (_, mut first, mut second) = dashboard_subtask_group_tasks(
+        &root,
+        TaskStatus::Running,
+        TaskStatus::Running,
+        TaskStatus::Running,
+    );
+    let live = app.live_acp_usage.clone();
+    let register = |task: &RecentTask, step: &str, invocation, input_chars| {
+        let key = InvocationKey {
+            task: task.metadata.id,
+            step: step.into(),
+            execution: task.metadata.latest_step_execution(step).unwrap().sequence,
+            invocation,
+        };
+        let entry = live.register(key.clone(), None);
+        entry.handle.lock().prompts.insert(
+            1,
+            vec![LiveSegment {
+                model: Some(NEON.into()),
+                input_chars,
+                ..Default::default()
+            }],
+        );
+        (key, entry)
+    };
+    let audit = |index, status, tokens_read| {
+        let mut audit = dashboard_harness_invocation_audit(
+            "git_commit_message",
+            index,
+            status,
+            NEON,
+            StepUsageMetrics {
+                tokens_read,
+                ..Default::default()
+            },
+        );
+        audit.harness = HarnessKind::Antigravity;
+        audit.actual = None;
+        audit
+    };
+    for (task, step, audits) in [
+        (&mut first, "done", vec![]),
+        (
+            &mut second,
+            "current",
+            vec![
+                audit(1, HarnessInvocationStatus::Failed, 40_000),
+                audit(2, HarnessInvocationStatus::Running, 20_000),
+                audit(3, HarnessInvocationStatus::Running, 10_000),
+            ],
+        ),
+    ] {
+        task.metadata.steps[0].harness = None;
+        record_test_step_executions(&mut task.metadata);
+        let store = ArtifactStore::open(&root, task.metadata.id).unwrap();
+        store.replace_metadata(&task.metadata).unwrap();
+        store.write_prompt(step, "commit message").unwrap();
+        if !audits.is_empty() {
+            store.write_harness_invocations(step, &audits).unwrap();
+        }
+    }
+    // StepStarted has published the first execution, but the first child's
+    // invocation audit is still absent from the dashboard projection.
+    app.refresh_tasks();
+    ArtifactStore::open(&root, first.metadata.id)
+        .unwrap()
+        .write_harness_invocations("done", &[audit(1, HarnessInvocationStatus::Running, 0)])
+        .unwrap();
+    let (_, _first) = register(&first, "done", 1, 160_000);
+    let (key, current) = register(&second, "current", 2, 320_000);
+    let (_, _old) = register(&second, "current", 1, 4_000_000);
+    app.refresh_live_costs();
+    // The first child costs $0.12. The second includes a failed $0.12,
+    // a replacement $0.24 and an independent reported $0.03.
+    let frame = render_to_text(&mut app, 160, 32);
+    assert!(frame.contains("≈$0.51"), "{frame}");
+    app.refresh_tasks();
+    let frame = render_to_text(&mut app, 160, 32);
+    assert!(frame.contains("≈$0.51"), "{frame}");
+    assert_eq!(
+        app.live_step_costs[&key.task]["current"].text().unwrap(),
+        "≈$0.39"
+    );
+    let stale = app.live_acp_usage.register(
+        InvocationKey {
+            execution: key.execution + 1,
+            ..key.clone()
+        },
+        None,
+    );
+    stale.handle.lock().prompts = current.handle.lock().prompts.clone();
+    let retry = app.live_acp_usage.register(key.clone(), None);
+    retry.handle.lock().prompts = current.handle.lock().prompts.clone();
+    retry.handle.lock().prompts.get_mut(&1).unwrap()[0].input_chars = 160_000;
+    current.handle.lock().prompts.clear();
+    drop(current);
+    app.refresh_live_costs();
+    let frame = render_to_text(&mut app, 160, 32);
+    assert!(frame.contains("≈$0.39"), "{frame}");
+    let details = render_first_step_folder(&mut app, key.task);
+    assert!(
+        details.contains("Step cost: ≈$0.27") && details.contains("one token per four"),
+        "{details}"
+    );
+    drop(retry);
+    app.refresh_live_costs();
+    assert!(!app.live_step_costs.contains_key(&key.task));
+    assert!((app.dashboard_task_projections[&key.task].cost.known_usd - 0.21).abs() < 1e-9);
+}
+
 fn open_question_chat(app: &mut TuiApp, root: &Utf8Path) -> u64 {
     clear_startup_tab(app);
     let mut tab = codex_session_stub("Antigravity chat");

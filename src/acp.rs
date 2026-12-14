@@ -1,5 +1,6 @@
 //! Bidirectional ACP v1 connection owned by one Forgra turn.
 mod dialog;
+pub(crate) mod live_usage;
 mod usage;
 pub(crate) use dialog::{
     AcpDialog, DialogAnswer, dialog_selection, encode_dialog_selection, validate_form_answer,
@@ -290,6 +291,9 @@ impl Session {
 }
 
 pub(crate) trait Host {
+    fn live_usage(&self) -> Option<live_usage::LiveUsageHandle> {
+        None
+    }
     fn idle_timeout(&self) -> Option<Duration> {
         None
     }
@@ -819,7 +823,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
         prompt
             .push(json!({"type":"image","mimeType":image.mime_type,"data":STANDARD.encode(bytes)}));
     }
-    let mut usage = TurnUsage::new(&session);
+    let mut usage = TurnUsage::new(&session, host.live_usage());
     invalidate_balance(&turn, host, &mut session)?;
     let id = client
         .start(
@@ -827,8 +831,14 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
             json!({"sessionId":session.session_id,"prompt":prompt}),
         )
         .await?;
+    usage.start_prompt(
+        id,
+        &session,
+        turn.options.model.as_deref(),
+        false,
+        turn.prompt,
+    );
     host.prompt_sent()?;
-    usage.start_prompt(id, &session, turn.options.model.as_deref(), false);
     let mut result = Outcome::default();
     let mut dialogs = VecDeque::<AcpDialog>::new();
     let mut pending: Option<(AcpDialog, PendingAnswer)> = None;
@@ -896,15 +906,16 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 let params = json!({"sessionId":session.session_id, "prompt":[{"type":"text","text":input}]});
                 invalidate_balance(&turn, host, &mut session)?;
                 let id = client.start("session/prompt", params).await?;
-                if kind == PromptKind::Primary {
-                    host.prompt_sent()?;
-                }
                 usage.start_prompt(
                     id,
                     &session,
                     turn.options.model.as_deref(),
                     !outstanding_prompts.is_empty(),
+                    &input,
                 );
+                if kind == PromptKind::Primary {
+                    host.prompt_sent()?;
+                }
                 outstanding_prompts.insert(id, kind);
                 usage
                     .publish(&mut result, &turn, &mut session, host)
@@ -980,13 +991,19 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 }
                 if msg.get("id").is_some() {
                     if method == "session/request_permission"
-                        && let Some(known) = params["toolCall"]["toolCallId"]
-                            .as_str()
-                            .and_then(|id| calls.get(id))
+                        && let Some(id) = params["toolCall"]["toolCallId"].as_str()
                     {
-                        let mut action = known.clone();
-                        merge_tool_update(&mut action, &params["toolCall"]);
-                        msg["params"]["toolCall"] = action;
+                        // Some providers only send arguments with the permission
+                        // request. Keep it out of the transcript and tool-call tally.
+                        let tool = &params["toolCall"];
+                        if let Some(known) = calls.get(id) {
+                            let mut action = known.clone();
+                            merge_tool_update(&mut action, tool);
+                            usage.observe_tool(tool, &outstanding_prompts, id, &action);
+                            msg["params"]["toolCall"] = action;
+                        } else {
+                            usage.observe_tool(tool, &outstanding_prompts, id, tool);
+                        }
                     }
                     match AcpDialog::new(&msg, turn.options, turn.read_only, turn.cwd) {
                         Ok(Some(dialog)) => {
@@ -1012,6 +1029,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                                 .and_then(Value::as_str)
                                 .filter(|s| !s.is_empty())
                             {
+                                usage.observe_text(u, &outstanding_prompts, s);
                                 let message_id = u["messageId"].as_str();
                                 if message_id
                                     .is_some_and(|id| assistant_message.as_deref() != Some(id))
@@ -1032,8 +1050,11 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                                 result.text.clear();
                                 assistant_message = None;
                             }
-                            if let Some(event) = tool_event(&mut calls, u) {
-                                host.event(event)?;
+                            if let Some(id) = u["toolCallId"].as_str() {
+                                let state = calls.entry(id.to_owned()).or_insert_with(|| json!({}));
+                                merge_tool_update(state, u);
+                                usage.observe_tool(u, &outstanding_prompts, id, state);
+                                host.event(tool_event(id, state))?;
                             }
                         }
                         Some("usage_update") => {
@@ -1047,6 +1068,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                         }
                         Some("config_option_update") => {
                             session.config = u["configOptions"].clone();
+                            usage.observe_model(u, &outstanding_prompts, &session);
                             save_session(&turn, host, &session)?;
                         }
                         _ => {}
@@ -1083,10 +1105,7 @@ fn merge_tool_update(state: &mut Value, update: &Value) {
     }
 }
 
-fn tool_event(calls: &mut BTreeMap<String, Value>, update: &Value) -> Option<TranscriptEvent> {
-    let id = update["toolCallId"].as_str()?;
-    let state = calls.entry(id.to_owned()).or_insert_with(|| json!({}));
-    merge_tool_update(state, update);
+fn tool_event(id: &str, state: &Value) -> TranscriptEvent {
     let mut body = String::new();
     for content in state["content"].as_array().into_iter().flatten() {
         if content["type"] == "diff" {
@@ -1109,7 +1128,7 @@ fn tool_event(calls: &mut BTreeMap<String, Value>, update: &Value) -> Option<Tra
     if body.is_empty() && !state["rawOutput"].is_null() {
         body = state["rawOutput"].to_string();
     }
-    Some(TranscriptEvent::ToolOutput {
+    TranscriptEvent::ToolOutput {
         method: Some("acp/tool".into()),
         name: state["title"]
             .as_str()
@@ -1118,7 +1137,7 @@ fn tool_event(calls: &mut BTreeMap<String, Value>, update: &Value) -> Option<Tra
         item_id: Some(id.to_owned()),
         command: None,
         status: state["status"].as_str().map(str::to_owned),
-    })
+    }
 }
 
 #[cfg(test)]

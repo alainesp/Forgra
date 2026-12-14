@@ -1,0 +1,94 @@
+//! The owning TUI samples these counters. Only the runner owns a registration,
+//! so an adapter left with a cloned handle cannot revive a finished invocation.
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct InvocationKey {
+    pub task: Uuid,
+    pub step: String,
+    pub execution: u32,
+    pub invocation: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LiveUsageStore(Arc<Mutex<BTreeMap<InvocationKey, LiveUsageHandle>>>);
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LiveUsageHandle(Arc<Mutex<LiveUsage>>);
+
+pub(crate) struct LiveRegistration {
+    store: LiveUsageStore,
+    key: InvocationKey,
+    pub handle: LiveUsageHandle,
+}
+
+impl LiveUsageStore {
+    pub fn register(
+        &self,
+        key: InvocationKey,
+        requested_model: Option<String>,
+    ) -> LiveRegistration {
+        let handle = LiveUsageHandle(Arc::new(Mutex::new(LiveUsage {
+            requested_model,
+            ..Default::default()
+        })));
+        self.0.lock().unwrap().insert(key.clone(), handle.clone());
+        LiveRegistration {
+            store: self.clone(),
+            key,
+            handle,
+        }
+    }
+
+    pub fn snapshots(&self) -> BTreeMap<InvocationKey, LiveUsage> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(key, handle)| {
+                let usage = handle.lock();
+                (!usage.prompts.is_empty()).then(|| (key.clone(), usage.clone()))
+            })
+            .collect()
+    }
+}
+
+impl Drop for LiveRegistration {
+    fn drop(&mut self) {
+        let mut entries = self.store.0.lock().unwrap();
+        if entries
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(&current.0, &self.handle.0))
+        {
+            entries.remove(&self.key);
+        }
+    }
+}
+
+impl LiveUsageHandle {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, LiveUsage> {
+        self.0.lock().unwrap()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LiveUsage {
+    pub requested_model: Option<String>,
+    pub prompts: BTreeMap<u64, Vec<LiveSegment>>,
+    pub reported_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LiveSegment {
+    pub model: Option<String>,
+    pub model_id: Option<String>,
+    pub assumed: bool,
+    pub input_chars: u64,
+    pub output_chars: u64,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cached_input_tokens: u64,
+    pub cache_write_input_tokens: Option<u64>,
+}

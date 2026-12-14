@@ -45,8 +45,8 @@ use crate::git::{
 use crate::harness_adapters::{
     CodexJsonlDisplayFormatter, CodexServiceTierOverride, HarnessAdapterMap, HarnessExecution,
     HarnessExecutionControl, HarnessExecutionOutput, HarnessExecutionWorkspace, HarnessLiveAnswer,
-    HarnessOptions, HarnessOutput, HarnessQuestionKind, HarnessRequest, HarnessResponse,
-    HarnessStreamEvent, HarnessUserQuestion,
+    HarnessOptions, HarnessOutput, HarnessQuestionBatch, HarnessQuestionKind, HarnessRequest,
+    HarnessResponse, HarnessStreamEvent,
 };
 use crate::harness_catalog::{HarnessCatalog, load_tui_model_catalog};
 use crate::harness_config::{
@@ -3017,7 +3017,8 @@ impl TaskRunner {
     ) -> Result<StepDisposition> {
         let cwd = process_cwd.to_path_buf();
         let (base_prompt, rework_at) = render_lifecycle_prompt(step, graph, store)?;
-        let (base_prompt, answer_index) = prompt_with_user_answers(base_prompt, store, step, 0)?;
+        let (base_prompt, mut answer_index) =
+            prompt_with_user_answers(base_prompt, store, step, 0)?;
         let step_meta = metadata
             .step(&step.id)
             .context("missing harness step metadata")?;
@@ -3386,6 +3387,21 @@ impl TaskRunner {
                         TranscriptStreamKind::Stderr,
                         &error_note,
                     )?;
+                    if harness.real_kind() == HarnessKind::Codex {
+                        // Malformed JSON and a failed continuation can also take
+                        // the process retry path before local schema validation.
+                        let (prompt, last) = prompt_with_user_answers(
+                            repair_base.clone(),
+                            store,
+                            step,
+                            answer_index,
+                        )?;
+                        if last > answer_index {
+                            answer_index = last;
+                            retry_input.repair_answer_index = last;
+                            retry_input.repair_prompt = Some(prompt);
+                        }
+                    }
                     retry_input.process_error = bounded_non_empty_prompt_note(Some(&error_note));
                     record_retry_attempt(
                         store,
@@ -3498,6 +3514,12 @@ impl TaskRunner {
                     };
                     if compact && let Some(note) = preflight_note {
                         let _ = write!(prompt, "\n\nImplementation preflight note:\n{note}");
+                    }
+                    if harness.real_kind() == HarnessKind::Codex {
+                        // A repair starts a new thread. Include answers recorded during
+                        // this invocation, which were absent from its opening prompt.
+                        (prompt, answer_index) =
+                            prompt_with_user_answers(prompt, store, step, answer_index)?;
                     }
                     let repair_prompt = retry_prompt_for_invalid_output(
                         store,
@@ -4092,7 +4114,7 @@ impl TaskRunner {
                 }
                 _ = control.cancellation_token.cancelled(), if pending_live_question.is_some() => {
                     if let Some(pending) = pending_live_question.take()
-                        && !pending.question.kind.is_acp()
+                        && !pending.batch.first.kind.is_acp()
                     {
                         live_answer_sender.take();
                     }
@@ -4100,11 +4122,7 @@ impl TaskRunner {
                 }
                 live_answer = receive_live_harness_answer(control), if pending_live_question.is_some() => {
                     let answer = live_answer?;
-                    let matches = pending_live_question.as_ref().is_some_and(|pending| {
-                        !pending.question.kind.is_acp()
-                            || crate::acp::question_request_token(&pending.question.question)
-                                .is_some_and(|id| answer.answer["acpRequest"] == id)
-                    });
+                    let matches = pending_live_question.as_ref().is_some_and(|pending| pending.matches_answer(&answer));
                     if !matches {
                         continue;
                     }
@@ -4112,15 +4130,13 @@ impl TaskRunner {
                     let sender = live_answer_sender
                         .as_ref()
                         .ok_or_else(|| anyhow!("live harness answer receiver closed"))?;
-                    complete_live_harness_question(
+                    pending_live_question = complete_live_harness_question(
                         store,
                         metadata,
-                        &pending.step,
                         control,
-                        pending.resolver_invocation.as_deref(),
+                        pending,
                         &step.id,
                         attempt,
-                        &pending.question,
                         answer,
                         stream_capture,
                         sender,
@@ -4173,24 +4189,9 @@ impl TaskRunner {
                     )? {
                         continue;
                     }
-                    if let HarnessStreamEvent::UserQuestion {
-                        step_id,
-                        user_question,
-                    } = &event
+                    if let HarnessStreamEvent::UserQuestion { step_id, batch } = &event
+                        && *step_id == step.id
                     {
-                        if step_id != &step.id {
-                            record_and_forward_harness_event(
-                                store,
-                                control,
-                                &step.id,
-                                attempt,
-                                event,
-                                stream_capture,
-                                &mut stream_formatter,
-                                &mut event_batcher,
-                            )?;
-                            continue;
-                        }
                         let pending = start_live_harness_question(
                             store,
                             metadata,
@@ -4199,7 +4200,7 @@ impl TaskRunner {
                             None,
                             &step.id,
                             attempt,
-                            user_question,
+                            batch.clone(),
                             stream_capture,
                             &mut stream_formatter,
                             &mut event_batcher,
@@ -4645,8 +4646,6 @@ impl TaskRunner {
                                 step,
                                 question,
                                 UserQuestionPresentation::Question,
-                                None,
-                                Vec::new(),
                             );
                         }
                         store.write_logs(&step.id, &logs.stdout, &logs.stderr)?;
@@ -4701,8 +4700,6 @@ impl TaskRunner {
                             UserQuestionPresentation::GitConflictResolution {
                                 step: step.id.clone(),
                             },
-                            None,
-                            Vec::new(),
                         );
                     }
                     break;
@@ -5160,7 +5157,7 @@ impl TaskRunner {
                 }
                 _ = control.cancellation_token.cancelled(), if pending_live_question.is_some() => {
                     if let Some(pending) = pending_live_question.take()
-                        && !pending.question.kind.is_acp()
+                        && !pending.batch.first.kind.is_acp()
                     {
                         live_sender.take();
                     }
@@ -5168,11 +5165,7 @@ impl TaskRunner {
                 }
                 live_answer = receive_live_harness_answer(control), if pending_live_question.is_some() => {
                     let answer = live_answer?;
-                    let matches = pending_live_question.as_ref().is_some_and(|pending| {
-                        !pending.question.kind.is_acp()
-                            || crate::acp::question_request_token(&pending.question.question)
-                                .is_some_and(|id| answer.answer["acpRequest"] == id)
-                    });
+                    let matches = pending_live_question.as_ref().is_some_and(|pending| pending.matches_answer(&answer));
                     if !matches {
                         continue;
                     }
@@ -5180,15 +5173,13 @@ impl TaskRunner {
                     let sender = live_sender
                         .as_ref()
                         .ok_or_else(|| anyhow!("live harness answer receiver closed"))?;
-                    complete_live_harness_question(
+                    pending_live_question = complete_live_harness_question(
                         store,
                         metadata,
-                        &pending.step,
                         control,
-                        pending.resolver_invocation.as_deref(),
+                        pending,
                         transcript_step_id,
                         transcript_attempt,
-                        &pending.question,
                         answer,
                         stream_capture,
                         sender,
@@ -5230,7 +5221,7 @@ impl TaskRunner {
                         events_open = false;
                         continue;
                     };
-                    if let HarnessStreamEvent::UserQuestion { user_question, .. } = &event && request_harness.real_kind() == HarnessKind::Antigravity {
+                    if let HarnessStreamEvent::UserQuestion { batch, .. } = &event && request_harness.real_kind() == HarnessKind::Antigravity {
                         let step = metadata.graph.as_ref().and_then(|graph| graph.step(parent_step_id)).context("Missing parent step for ACP question")?.clone();
                         let pending = start_live_harness_question(
                             store,
@@ -5240,7 +5231,7 @@ impl TaskRunner {
                             (invocation_step_id != step.id).then_some(invocation_step_id.as_str()),
                             transcript_step_id,
                             transcript_attempt,
-                            user_question,
+                            batch.clone(),
                             stream_capture,
                             &mut stream_formatter,
                             &mut event_batcher,
@@ -5699,8 +5690,6 @@ impl TaskRunner {
             step,
             question.prompt.clone(),
             question.presentation.clone(),
-            None,
-            Vec::new(),
         )
     }
 }
@@ -5962,15 +5951,7 @@ fn queue_checkpoint(
     question: &str,
     presentation: UserQuestionPresentation,
 ) -> Result<StepDisposition> {
-    queue_user_question(
-        store,
-        metadata,
-        step,
-        question.to_owned(),
-        presentation,
-        None,
-        Vec::new(),
-    )
+    queue_user_question(store, metadata, step, question.to_owned(), presentation)
 }
 
 fn queue_failure_checkpoint(
@@ -5993,6 +5974,7 @@ fn queue_failure_checkpoint(
         question_kind: None,
         resolver_invocation: None,
         options: Vec::new(),
+        remaining: Default::default(),
         output_schema: step.output_schema.clone(),
     };
     let question_path = store.write_question(&step.id, &queued)?;
@@ -6026,18 +6008,21 @@ fn queue_harness_user_question(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
     step: &Step,
-    user_question: HarnessUserQuestion,
+    batch: HarnessQuestionBatch,
     invocation: &str,
 ) -> Result<StepDisposition> {
-    queue_user_question(
-        store,
-        metadata,
-        step,
-        user_question.question,
-        UserQuestionPresentation::Question,
-        Some((user_question.kind, invocation)),
-        user_question.options,
-    )
+    let queued = QueuedUserQuestion {
+        task_id: metadata.id,
+        step_id: step.id.clone(),
+        question: batch.first.question,
+        presentation: UserQuestionPresentation::Question,
+        question_kind: Some(batch.first.kind),
+        resolver_invocation: (invocation != step.id).then(|| invocation.to_owned()),
+        options: batch.first.options,
+        remaining: batch.remaining,
+        output_schema: step.output_schema.clone(),
+    };
+    persist_user_question(store, metadata, step, queued)
 }
 
 fn queue_user_question(
@@ -6046,20 +6031,27 @@ fn queue_user_question(
     step: &Step,
     question: String,
     presentation: UserQuestionPresentation,
-    harness_question: Option<(HarnessQuestionKind, &str)>,
-    options: Vec<UserQuestionOption>,
 ) -> Result<StepDisposition> {
     let queued = QueuedUserQuestion {
         task_id: metadata.id,
         step_id: step.id.clone(),
         question,
         presentation,
-        question_kind: harness_question.map(|(kind, _)| kind),
-        resolver_invocation: harness_question
-            .and_then(|(_, id)| (id != step.id).then(|| id.to_owned())),
-        options,
+        question_kind: None,
+        resolver_invocation: None,
+        options: Vec::new(),
+        remaining: Default::default(),
         output_schema: step.output_schema.clone(),
     };
+    persist_user_question(store, metadata, step, queued)
+}
+
+fn persist_user_question(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    step: &Step,
+    queued: QueuedUserQuestion,
+) -> Result<StepDisposition> {
     let question_path = store.write_question(&step.id, &queued)?;
     metadata.update_step(&step.id, |step_meta| {
         step_meta.mark_waiting_for_user();
@@ -6072,7 +6064,34 @@ fn queue_user_question(
 struct PendingLiveHarnessQuestion {
     step: Step,
     resolver_invocation: Option<String>,
-    question: HarnessUserQuestion,
+    batch: HarnessQuestionBatch,
+}
+
+impl PendingLiveHarnessQuestion {
+    fn matches_answer(&self, answer: &HarnessLiveAnswer) -> bool {
+        let question = &self.batch.first;
+        !question.kind.is_acp()
+            || crate::acp::question_request_token(&question.question)
+                .is_some_and(|id| answer.answer["acpRequest"] == id)
+    }
+
+    fn persist(
+        &self,
+        store: &ArtifactStore,
+        metadata: &mut TaskMetadata,
+    ) -> Result<HarnessStreamEvent> {
+        queue_harness_user_question(
+            store,
+            metadata,
+            &self.step,
+            self.batch.clone(),
+            self.resolver_invocation.as_deref().unwrap_or(&self.step.id),
+        )?;
+        Ok(HarnessStreamEvent::UserQuestion {
+            step_id: self.step.id.clone(),
+            batch: self.batch.first.clone().into(),
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6084,7 +6103,7 @@ fn start_live_harness_question(
     resolver_invocation: Option<&str>,
     transcript_step: &str,
     attempt: u32,
-    question: &HarnessUserQuestion,
+    batch: HarnessQuestionBatch,
     capture: &mut TranscriptStreamCapture,
     formatter: &mut CodexJsonlDisplayFormatter,
     batcher: &mut HarnessStreamBatcher,
@@ -6092,49 +6111,39 @@ fn start_live_harness_question(
     if control.live_answer_receiver.is_none() {
         bail!("harness requested live user input, but this task has no live answer channel");
     }
-    begin_live_harness_question(
-        store,
-        metadata,
-        step,
-        question.question.clone(),
-        question.options.clone(),
-        question.kind,
-        resolver_invocation,
-    )?;
+    let pending = PendingLiveHarnessQuestion {
+        step: step.clone(),
+        resolver_invocation: resolver_invocation.map(str::to_owned),
+        batch,
+    };
+    let event = pending.persist(store, metadata)?;
     record_and_forward_harness_event(
         store,
         control,
         transcript_step,
         attempt,
-        HarnessStreamEvent::UserQuestion {
-            step_id: step.id.clone(),
-            user_question: question.clone(),
-        },
+        event,
         capture,
         formatter,
         batcher,
     )?;
-    Ok(PendingLiveHarnessQuestion {
-        step: step.clone(),
-        resolver_invocation: resolver_invocation.map(str::to_owned),
-        question: question.clone(),
-    })
+    Ok(pending)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn complete_live_harness_question(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
-    step: &Step,
     control: &TaskControl,
-    resolver_invocation: Option<&str>,
+    mut pending: PendingLiveHarnessQuestion,
     transcript_step: &str,
     attempt: u32,
-    question: &HarnessUserQuestion,
     answer: HarnessLiveAnswer,
     capture: &mut TranscriptStreamCapture,
     sender: &std::sync::mpsc::Sender<HarnessLiveAnswer>,
-) -> Result<()> {
+) -> Result<Option<PendingLiveHarnessQuestion>> {
+    let step = &pending.step;
+    let question = &pending.batch.first;
     append_live_harness_answer_transcript(
         store,
         control,
@@ -6145,66 +6154,38 @@ fn complete_live_harness_question(
         &question.options,
     )?;
     let kind = answer_kind_for_harness_question(question.kind);
-    finish_live_harness_question(
-        store,
-        metadata,
-        step,
+    let kind = if pending.resolver_invocation.is_some() && kind == StepUserAnswerKind::Clarification
+    {
+        StepUserAnswerKind::ResolverClarification
+    } else {
+        kind
+    };
+    store.append_step_user_answer_with_kind(
+        &step.id,
         &question.question,
         answer.answer.clone(),
-        if resolver_invocation.is_some() && kind == StepUserAnswerKind::Clarification {
-            StepUserAnswerKind::ResolverClarification
-        } else {
-            kind
-        },
+        kind,
     )?;
+    let next = if let Some(first) = pending.batch.remaining.pop_front() {
+        // Advance the durable pointer before exposing the next dialog or
+        // acknowledging the answer to the adapter. Stay waiting throughout.
+        pending.batch.first = first;
+        forward_harness_event(control, pending.persist(store, metadata)?);
+        Some(pending)
+    } else {
+        store.remove_question(&step.id)?;
+        metadata.update_step(&step.id, |step_meta| {
+            step_meta.status = StepStatus::Running;
+            step_meta.error = None;
+            step_meta.pending_question = None;
+        })?;
+        store.set_task_status(metadata, TaskStatus::Running)?;
+        None
+    };
     sender
         .send(answer)
-        .map_err(|_| anyhow!("live harness answer receiver closed"))
-}
-
-fn begin_live_harness_question(
-    store: &ArtifactStore,
-    metadata: &mut TaskMetadata,
-    step: &Step,
-    question: String,
-    options: Vec<UserQuestionOption>,
-    kind: HarnessQuestionKind,
-    resolver_invocation: Option<&str>,
-) -> Result<()> {
-    let queued = QueuedUserQuestion {
-        task_id: metadata.id,
-        step_id: step.id.clone(),
-        question,
-        presentation: UserQuestionPresentation::Question,
-        question_kind: Some(kind),
-        resolver_invocation: resolver_invocation.map(str::to_owned),
-        options,
-        output_schema: step.output_schema.clone(),
-    };
-    let question_path = store.write_question(&step.id, &queued)?;
-    metadata.update_step(&step.id, |step_meta| {
-        step_meta.mark_waiting_for_user();
-        step_meta.pending_question = Some(question_path);
-    })?;
-    store.set_task_status(metadata, TaskStatus::WaitingForUser)
-}
-
-fn finish_live_harness_question(
-    store: &ArtifactStore,
-    metadata: &mut TaskMetadata,
-    step: &Step,
-    question: &str,
-    answer: Value,
-    kind: StepUserAnswerKind,
-) -> Result<()> {
-    store.append_step_user_answer_with_kind(&step.id, question, answer, kind)?;
-    store.remove_question(&step.id)?;
-    metadata.update_step(&step.id, |step_meta| {
-        step_meta.status = StepStatus::Running;
-        step_meta.error = None;
-        step_meta.pending_question = None;
-    })?;
-    store.set_task_status(metadata, TaskStatus::Running)
+        .map_err(|_| anyhow!("live harness answer receiver closed"))?;
+    Ok(next)
 }
 
 struct HarnessAnswerQuoteSource<'a> {
@@ -8705,10 +8686,7 @@ fn record_and_forward_harness_event(
                 events,
             )?;
         }
-        HarnessStreamEvent::UserQuestion {
-            step_id,
-            user_question,
-        } => {
+        question @ HarnessStreamEvent::UserQuestion { .. } => {
             flush_harness_event_formatter(
                 store,
                 control,
@@ -8726,13 +8704,7 @@ fn record_and_forward_harness_event(
                 stream_capture,
                 event_batcher,
             )?;
-            forward_harness_event(
-                control,
-                HarnessStreamEvent::UserQuestion {
-                    step_id,
-                    user_question,
-                },
-            );
+            forward_harness_event(control, question);
         }
         HarnessStreamEvent::Usage { .. } => {}
     }
@@ -8946,9 +8918,30 @@ pub fn answer_user_step(
     step_id: &str,
     answer: Value,
 ) -> Result<TaskOutcome> {
+    answer_user_step_if_current(base, task_id, step_id, None, answer)?
+        .context("no current question")
+}
+
+/// A stale dialog is a normal race with another client. Check the numbered
+/// path under the same lock that serializes recording and promoting answers.
+pub(crate) fn answer_user_step_if_current(
+    base: &Utf8Path,
+    task_id: Uuid,
+    step_id: &str,
+    expected_question: Option<&str>,
+    answer: Value,
+) -> Result<Option<TaskOutcome>> {
     let store = ArtifactStore::find_from(base, task_id)?;
     let _lock = store.acquire_execution_lock()?;
     let mut metadata = store.read_metadata()?;
+    if expected_question.is_some()
+        && metadata
+            .step(step_id)
+            .and_then(|step| step.pending_question.as_deref())
+            != expected_question
+    {
+        return Ok(None);
+    }
     reconcile_queued_user_question(&store, &mut metadata)?;
     if metadata.status != TaskStatus::WaitingForUser {
         bail!(
@@ -8972,7 +8965,7 @@ pub fn answer_user_step(
             step_meta.status
         );
     }
-    let queued = read_queued_user_question(&store, step_id)?;
+    let mut queued = read_queued_user_question(&store, step_id)?;
     let answer = crate::harness_adapters::AcpRecovery::validate_step_answer(
         &store,
         step_id,
@@ -9026,6 +9019,13 @@ pub fn answer_user_step(
                 &answer,
                 &queued.options,
             )?;
+            if let Some(next) = queued.remaining.pop_front() {
+                queued.question = next.question;
+                queued.options = next.options;
+                queued.question_kind = Some(next.kind);
+                persist_user_question(&store, &mut metadata, step, queued)?;
+                return Ok(Some(TaskOutcome::from_store(&store, &metadata)));
+            }
             metadata.update_step(&step.id, |step_meta| {
                 step_meta.status = StepStatus::Running;
                 step_meta.error = None;
@@ -9036,7 +9036,7 @@ pub fn answer_user_step(
         }
     }
     store.set_task_status(&mut metadata, TaskStatus::Stopped)?;
-    Ok(TaskOutcome::from_store(&store, &metadata))
+    Ok(Some(TaskOutcome::from_store(&store, &metadata)))
 }
 
 pub fn accept_plan_approval(base: &Utf8Path, task_id: Uuid, step_id: &str) -> Result<TaskOutcome> {
@@ -11485,7 +11485,7 @@ mod tests {
     use crate::artifacts::{forgra_root, set_before_persist_fault_hook, worktree_pool_root};
     use crate::harness_adapters::{
         ApprovalPolicy, CodexSandboxMode, FakeAction, FakeEffect, FakeHarnessAdapter,
-        HarnessAdapter,
+        HarnessAdapter, HarnessUserQuestion,
     };
     use crate::harness_config::config_path;
     use crate::harness_output::HARNESS_OUTPUT_TAIL_CAP;
@@ -12445,11 +12445,12 @@ mod tests {
             1,
             HarnessStreamEvent::UserQuestion {
                 step_id: "plan".to_owned(),
-                user_question: HarnessUserQuestion {
+                batch: HarnessUserQuestion {
                     question: "Continue?".to_owned(),
                     options: Vec::new(),
                     kind: HarnessQuestionKind::Clarification,
-                },
+                }
+                .into(),
             },
             &mut stream_capture,
             &mut formatter,
@@ -12468,11 +12469,12 @@ mod tests {
             event_receiver.try_recv().unwrap(),
             TaskEvent::Harness(HarnessStreamEvent::UserQuestion {
                 step_id: "plan".to_owned(),
-                user_question: HarnessUserQuestion {
+                batch: HarnessUserQuestion {
                     question: "Continue?".to_owned(),
                     options: Vec::new(),
                     kind: HarnessQuestionKind::Clarification,
-                },
+                }
+                .into(),
             })
         );
         assert_eq!(
@@ -16214,7 +16216,7 @@ mod tests {
             sender
                 .send(HarnessStreamEvent::UserQuestion {
                     step_id: request.step_id.clone(),
-                    user_question: HarnessUserQuestion {
+                    batch: HarnessUserQuestion {
                         question: "Live choice?".to_owned(),
                         options: vec![
                             UserQuestionOption {
@@ -16229,7 +16231,8 @@ mod tests {
                             },
                         ],
                         kind: HarnessQuestionKind::Clarification,
-                    },
+                    }
+                    .into(),
                 })
                 .expect("user question receiver");
 
@@ -16400,15 +16403,18 @@ mod tests {
             stderr: String::new(),
             final_prompt: None,
             output: None,
-            user_question: Some(HarnessUserQuestion {
-                question: question.to_owned(),
-                options: vec![UserQuestionOption {
-                    label: "Use latest".to_owned(),
-                    description: "Resume against the latest local commit.".to_owned(),
-                    recommended: true,
-                }],
-                kind: HarnessQuestionKind::Clarification,
-            }),
+            user_question: Some(
+                HarnessUserQuestion {
+                    question: question.to_owned(),
+                    options: vec![UserQuestionOption {
+                        label: "Use latest".to_owned(),
+                        description: "Resume against the latest local commit.".to_owned(),
+                        recommended: true,
+                    }],
+                    kind: HarnessQuestionKind::Clarification,
+                }
+                .into(),
+            ),
             actual_invocation: None,
             usage: crate::artifacts::StepUsageMetrics::default(),
             request_usage: Vec::new(),
@@ -20573,6 +20579,7 @@ exit 1
                     question_kind: None,
                     resolver_invocation: None,
                     options: Vec::new(),
+                    remaining: Default::default(),
                     output_schema: step.output_schema.clone(),
                 },
             )
@@ -20628,6 +20635,7 @@ exit 1
                     question_kind: None,
                     resolver_invocation: None,
                     options: Vec::new(),
+                    remaining: Default::default(),
                     output_schema: step.output_schema.clone(),
                 },
             )
@@ -24621,11 +24629,12 @@ exit 1
                 sender
                     .send(HarnessStreamEvent::UserQuestion {
                         step_id: request.step_id.clone(),
-                        user_question: HarnessUserQuestion {
+                        batch: HarnessUserQuestion {
                             question: "[acp:1] Allow command?".to_owned(),
                             options: vec![],
                             kind: HarnessQuestionKind::AcpPermission,
-                        },
+                        }
+                        .into(),
                     })
                     .expect("question receiver");
                 self.asked.notify_one();

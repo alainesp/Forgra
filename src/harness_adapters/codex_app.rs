@@ -9,7 +9,7 @@ mod requests;
 mod turn;
 mod usage;
 
-use messages::{append_stdout, final_turn_text, parse_codex_app_json_output};
+use messages::{append_stdout, parse_codex_app_json_output};
 use turn::{CodexAppServerTurnResult, CodexTurnOutcome, codex_wall_deadline};
 pub(crate) use usage::CodexUsageTracker;
 
@@ -39,7 +39,7 @@ pub(super) async fn run_codex_app_server(mut request: HarnessRequest) -> Result<
     let mut stderr = BoundedTextTail::default();
     request.prompt =
         super::common::prompt_with_attachment_manifest(&request, request.prompt.clone())?;
-    let original_prompt = params::prompt_for_codex_app_server_log(&request)?;
+    let mut original_prompt = params::prompt_for_codex_app_server_log(&request)?;
     let deadline = codex_wall_deadline(request.timeout);
     let mut idle_recoveries = 0;
     let mut retained_usage = (StepUsageMetrics::default(), Vec::new());
@@ -47,13 +47,12 @@ pub(super) async fn run_codex_app_server(mut request: HarnessRequest) -> Result<
     loop {
         let CodexAppServerTurnResult {
             outcome,
-            final_message_text,
             actual_invocation,
             usage,
             request_usage,
         } = turn::run_codex_app_server_turn(
             &mut request,
-            &original_prompt,
+            &mut original_prompt,
             &mut stdout,
             &mut stderr,
             &mut idle_recoveries,
@@ -62,8 +61,8 @@ pub(super) async fn run_codex_app_server(mut request: HarnessRequest) -> Result<
         )
         .await?;
 
-        let turn = match outcome {
-            CodexTurnOutcome::Completed(turn) => turn,
+        let text = match outcome {
+            CodexTurnOutcome::Completed(text) => text,
             CodexTurnOutcome::UserQuestion(user_question) => {
                 return Ok(HarnessResponse {
                     stdout: stdout.into_string(),
@@ -81,9 +80,6 @@ pub(super) async fn run_codex_app_server(mut request: HarnessRequest) -> Result<
                 continue;
             }
         };
-        let text = final_turn_text(&turn)
-            .or(final_message_text)
-            .unwrap_or_default();
         if stdout.as_str().trim().is_empty() && !text.trim().is_empty() {
             append_stdout(&request, &mut stdout, &text).await?;
             if !stdout.as_str().ends_with('\n') {

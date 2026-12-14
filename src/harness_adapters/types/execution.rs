@@ -43,7 +43,7 @@ pub enum HarnessStreamEvent {
     },
     UserQuestion {
         step_id: String,
-        user_question: HarnessUserQuestion,
+        batch: super::HarnessQuestionBatch,
     },
     Usage {
         step_id: String,
@@ -84,7 +84,7 @@ pub struct HarnessLiveAnswer {
 
 pub type HarnessLiveAnswerReceiver = Arc<Mutex<std::sync::mpsc::Receiver<HarnessLiveAnswer>>>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessUserQuestion {
     pub question: String,
     pub options: Vec<UserQuestionOption>,

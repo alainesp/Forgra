@@ -196,6 +196,11 @@ enum CodexWorkerCommand {
         timeout: Duration,
         reply: CodexWorkerReply<Value>,
     },
+    BeginTurnInterrupt {
+        thread_id: String,
+        turn_id: String,
+        reply: CodexWorkerReply<u64>,
+    },
     ReadMessage {
         timeout: Duration,
         reply: CodexWorkerReply<Option<CodexAppServerMessage>>,
@@ -595,6 +600,19 @@ impl CodexPooledClient {
         .await
     }
 
+    pub(crate) async fn begin_turn_interrupt(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<u64> {
+        self.call(|reply| CodexWorkerCommand::BeginTurnInterrupt {
+            thread_id: thread_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            reply,
+        })
+        .await
+    }
+
     pub(crate) async fn read_message(
         &mut self,
         timeout: Duration,
@@ -915,6 +933,20 @@ impl CodexWorker {
                     self.client_mut()
                         .await?
                         .turn_interrupt(&thread_id, &turn_id, timeout)
+                        .await
+                }
+                .await;
+                send_worker_reply(reply, result);
+            }
+            CodexWorkerCommand::BeginTurnInterrupt {
+                thread_id,
+                turn_id,
+                reply,
+            } => {
+                let result = async {
+                    self.client_mut()
+                        .await?
+                        .begin_turn_interrupt(&thread_id, &turn_id)
                         .await
                 }
                 .await;

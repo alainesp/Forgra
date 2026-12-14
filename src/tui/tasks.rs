@@ -2403,8 +2403,9 @@ impl TuiApp {
             }) => chunk,
             TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::UserQuestion {
                 step_id,
-                user_question,
+                batch,
             }) => {
+                let user_question = batch.first;
                 if let Some(active) = self.active_tasks.get_mut(&task_key) {
                     active.last_activity_at = Some(OffsetDateTime::now_utc());
                     if let Some(task_id) = active.task_id {
@@ -3388,11 +3389,12 @@ mod task_event_batching_tests {
     fn question_event() -> TaskEvent {
         TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::UserQuestion {
             step_id: "plan".to_owned(),
-            user_question: crate::harness_adapters::HarnessUserQuestion {
+            batch: crate::harness_adapters::HarnessUserQuestion {
                 question: "continue?".to_owned(),
                 options: Vec::new(),
                 kind: HarnessQuestionKind::Clarification,
-            },
+            }
+            .into(),
         })
     }
 

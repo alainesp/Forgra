@@ -12,9 +12,9 @@ pub const OUTPUT_CONTRACT_VERSION: u32 = 2;
 const REJECTED_OUTPUT_END_LIMIT: usize = 16 * 1024;
 
 #[derive(Debug, thiserror::Error)]
-#[error("harness requested user input: {}", question.question)]
+#[error("harness requested user input: {}", question.first.question)]
 pub(crate) struct PendingHarnessQuestion {
-    pub(crate) question: crate::harness_adapters::HarnessUserQuestion,
+    pub(crate) question: crate::harness_adapters::HarnessQuestionBatch,
     pub(crate) invocation: String,
 }
 

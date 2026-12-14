@@ -303,7 +303,7 @@ pub(super) fn ensure_turn_succeeded(turn: &Value) -> Result<()> {
     }
 }
 
-pub(super) fn final_turn_text(turn: &Value) -> Option<String> {
+fn final_turn_text(turn: &Value) -> Option<String> {
     turn.get("items")?
         .as_array()?
         .iter()
@@ -317,11 +317,18 @@ pub(super) fn final_turn_text(turn: &Value) -> Option<String> {
 
 #[derive(Default)]
 pub(super) struct CodexFinalMessageTracker {
+    last_output: StreamedItem,
+    plan: StreamedItem,
+    completed_plan: Option<String>,
+}
+
+#[derive(Default)]
+struct StreamedItem {
     item_key: Option<String>,
     text: String,
 }
 
-impl CodexFinalMessageTracker {
+impl StreamedItem {
     fn push_delta(&mut self, method: &str, params: &Value, delta: &str) {
         let item_key = params
             .get("itemId")
@@ -335,10 +342,38 @@ impl CodexFinalMessageTracker {
         }
         self.text.push_str(delta);
     }
+}
 
-    pub(super) fn text(&self) -> Option<String> {
-        let text = self.text.trim();
-        (!text.is_empty()).then(|| text.to_owned())
+fn native_plan_text(item: &Value) -> Option<&str> {
+    (item["type"] == "plan")
+        .then(|| item["text"].as_str())?
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+impl CodexFinalMessageTracker {
+    fn push_delta(&mut self, method: &str, params: &Value, delta: &str) {
+        if method == "item/plan/delta" {
+            self.plan.push_delta(method, params, delta);
+        }
+        self.last_output.push_delta(method, params, delta);
+    }
+
+    pub(super) fn finish(&self, turn: &Value, native_plan: bool) -> String {
+        if native_plan {
+            // The summary may contain only the last assistant message, even
+            // when a complete native plan was delivered earlier in the turn.
+            return turn["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .rev()
+                .find_map(native_plan_text)
+                .or(self.completed_plan.as_deref())
+                .unwrap_or(self.plan.text.trim())
+                .to_owned();
+        }
+        final_turn_text(turn).unwrap_or_else(|| self.last_output.text.trim().to_owned())
     }
 
     fn set_completed_item(&mut self, item: &Value) {
@@ -346,7 +381,10 @@ impl CodexFinalMessageTracker {
             return;
         };
         if codex_item_is_agent_or_plan_output(item) {
-            self.text = text.to_owned();
+            self.last_output.text = text.to_owned();
+        }
+        if let Some(plan) = native_plan_text(item) {
+            self.completed_plan = Some(plan.to_owned());
         }
     }
 }
@@ -424,7 +462,10 @@ mod tests {
                 "text": format!("completed {item_type}")
             }));
 
-            assert_eq!(tracker.text(), Some(format!("completed {item_type}")));
+            assert_eq!(
+                tracker.finish(&Value::Null, false),
+                format!("completed {item_type}")
+            );
         }
     }
 

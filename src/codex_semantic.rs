@@ -272,6 +272,20 @@ pub(crate) fn codex_item_is_agent_or_plan_output(item: &Value) -> bool {
         .is_some_and(|kind| matches!(kind, "agentMessage" | "agent_message" | "plan"))
 }
 
+pub(crate) fn codex_async_questions(item: &Value) -> Option<&[Value]> {
+    if !matches!(
+        codex_item_type(item),
+        Some("agentMessage" | "agent_message")
+    ) || item["delivery"] != "async"
+    {
+        return None;
+    }
+    item["questions"]
+        .as_array()
+        .filter(|qs| !qs.is_empty())
+        .map(Vec::as_slice)
+}
+
 fn codex_item_is_reasoning(item: &Value) -> bool {
     codex_normalized_item_kind(item).is_some_and(|normalized| {
         matches!(

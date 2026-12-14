@@ -1318,6 +1318,7 @@ impl TuiApp {
         }
         Some(UserQuestionDialog {
             key,
+            question_path: None,
             task_id: Uuid::nil(),
             step_id: codex_session_question_step_id(tab_id, turn_generation),
             question: pending.question.clone(),

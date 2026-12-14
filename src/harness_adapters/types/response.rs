@@ -33,13 +33,29 @@ impl HarnessOutput {
     }
 }
 
+/// The first unanswered question and the rest of the same batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessQuestionBatch {
+    pub first: HarnessUserQuestion,
+    pub remaining: std::collections::VecDeque<HarnessUserQuestion>,
+}
+
+impl From<HarnessUserQuestion> for HarnessQuestionBatch {
+    fn from(first: HarnessUserQuestion) -> Self {
+        Self {
+            first,
+            remaining: Default::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HarnessResponse {
     pub stdout: String,
     pub stderr: String,
     pub final_prompt: Option<String>,
     pub output: Option<HarnessOutput>,
-    pub user_question: Option<HarnessUserQuestion>,
+    pub user_question: Option<HarnessQuestionBatch>,
     pub actual_invocation: Option<HarnessInvocationActual>,
     pub usage: StepUsageMetrics,
     pub request_usage: Vec<RequestUsageRecord>,

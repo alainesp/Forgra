@@ -879,9 +879,7 @@ fn queue_show_text_includes_recovery_lines_but_json_stays_persisted() {
         pooled_worktree_path: Some("pool/rehearsal".into()),
         resolved_patch_path: Some(".forgra/queue/resolved.patch".into()),
         failure_reason: Some("resolver failed".to_owned()),
-        pending_question: None,
-        question_answer: None,
-        direct_target: None,
+        ..Default::default()
     });
     item.ai_conflict_recovery_conflicted_paths =
         vec!["README.md".to_owned(), "README.md".to_owned()];

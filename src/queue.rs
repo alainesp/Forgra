@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::time::{Duration, Instant};
@@ -40,7 +40,7 @@ use crate::github::{
 };
 use crate::harness_adapters::{
     HarnessAdapterMap, HarnessExecution, HarnessExecutionControl, HarnessExecutionOutput,
-    HarnessExecutionWorkspace, HarnessRequest,
+    HarnessExecutionWorkspace, HarnessRequest, HarnessUserQuestion,
 };
 use crate::harness_catalog::{HarnessCatalog, load_tui_model_catalog};
 use crate::harness_config::{
@@ -616,10 +616,24 @@ pub struct QueueConflictResolutionMetadata {
     pub failure_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_question: Option<String>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub remaining_questions: VecDeque<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_answers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_answer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_target: Option<DirectTargetConflict>,
+}
+
+fn conflict_question_text(question: &HarnessUserQuestion) -> String {
+    let choices = question
+        .options
+        .iter()
+        .map(|o| format!("{} ({})", o.label, o.description))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{}\n{choices}", question.question)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1202,6 +1216,8 @@ impl QueueStore {
         if let Some(mut metadata) = direct {
             // An explicit retry follows the manual resolution path.
             metadata.pending_question = None;
+            metadata.remaining_questions.clear();
+            metadata.prior_answers.clear();
             metadata.question_answer = None;
             item.conflict_resolution = Some(metadata);
         }
@@ -1259,22 +1275,34 @@ impl QueueStore {
             .conflict_resolution
             .take()
             .ok_or_else(|| anyhow!("queue item {id} has no conflict-resolution state"))?;
-        if conflict.pending_question.is_none() {
-            bail!("queue item {id} has no pending conflict question");
-        }
+        let question = conflict
+            .pending_question
+            .take()
+            .ok_or_else(|| anyhow!("queue item {id} has no pending conflict question"))?;
         crate::harness_adapters::AcpRecovery::record_queue_answer(
             &self.logs_dir().join(format!("{id}-acp.json")),
-            conflict
-                .pending_question
-                .as_deref()
-                .expect("checked pending question"),
+            &question,
             answer,
         )?;
-        conflict.question_answer = Some(answer.to_owned());
-        conflict.pending_question = None;
-        item.ai_conflict_recovery_attempted = false;
-        item.error = None;
-        item.reset_to_pending();
+        if let Some(next) = conflict.remaining_questions.pop_front() {
+            conflict
+                .prior_answers
+                .push(format!("{question}\nAnswer: {answer}"));
+            conflict.pending_question = Some(next.clone());
+            item.error = Some(next);
+            item.touch();
+        } else {
+            conflict.question_answer = Some(if conflict.prior_answers.is_empty() {
+                answer.to_owned()
+            } else {
+                conflict
+                    .prior_answers
+                    .push(format!("{question}\nAnswer: {answer}"));
+                std::mem::take(&mut conflict.prior_answers).join("\n\n")
+            });
+            item.ai_conflict_recovery_attempted = false;
+            item.reset_to_pending();
+        }
         item.conflict_resolution = Some(conflict);
         self.write_item(&item)?;
         self.append_log(id, format!("conflict question answered: {answer}"))?;
@@ -4966,9 +4994,7 @@ impl QueueExecutor {
                 pooled_worktree_path: Some(rehearsal_worktree.clone()),
                 resolved_patch_path: None,
                 failure_reason: None,
-                pending_question: None,
-                question_answer: None,
-                direct_target: None,
+                ..Default::default()
             });
             self.store.write_item(item)?;
             self.set_phase(item, QueuePhase::ResolvingConflicts)?;
@@ -5431,16 +5457,14 @@ impl QueueExecutor {
                 if let Some(q) =
                     error.downcast_ref::<crate::structured_output::PendingHarnessQuestion>()
                 {
-                    let choices = q
-                        .question
-                        .options
-                        .iter()
-                        .map(|o| format!("{} ({})", o.label, o.description))
-                        .collect::<Vec<_>>()
-                        .join(", ");
                     self.wait_for_conflict_answer(
                         item,
-                        &format!("{}\n{choices}", q.question.question),
+                        conflict_question_text(&q.question.first),
+                        q.question
+                            .remaining
+                            .iter()
+                            .map(conflict_question_text)
+                            .collect(),
                     )?;
                     bail!("AI conflict recovery is waiting for a user answer");
                 }
@@ -5471,7 +5495,7 @@ impl QueueExecutor {
                     .expect("validated intent ambiguity question")
                     .trim()
                     .to_owned();
-                self.wait_for_conflict_answer(item, &question)?;
+                self.wait_for_conflict_answer(item, question, VecDeque::new())?;
                 bail!("AI conflict recovery is waiting for a user answer");
             }
             let failure = format!(
@@ -5489,15 +5513,24 @@ impl QueueExecutor {
         Ok(())
     }
 
-    fn wait_for_conflict_answer(&self, item: &mut QueueItem, question: &str) -> Result<()> {
-        if let Some(metadata) = item.conflict_resolution.as_mut() {
-            metadata.pending_question = Some(question.into());
-            metadata.question_answer = None;
-            metadata.failure_reason = None;
-        }
+    fn wait_for_conflict_answer(
+        &self,
+        item: &mut QueueItem,
+        question: String,
+        remaining: VecDeque<String>,
+    ) -> Result<()> {
+        let metadata = item
+            .conflict_resolution
+            .as_mut()
+            .context("missing conflict-resolution state")?;
+        metadata.pending_question = Some(question.clone());
+        metadata.remaining_questions = remaining;
+        metadata.prior_answers.clear();
+        metadata.question_answer = None;
+        metadata.failure_reason = None;
         item.status = QueueItemStatus::WaitingForUser;
         item.phase = QueuePhase::WaitingForUser;
-        item.error = Some(question.into());
+        item.error = Some(question.clone());
         self.store.append_log(
             item.id,
             format!("AI conflict recovery is waiting for user: {question}"),
@@ -10597,13 +10630,17 @@ mod tests {
         )
         .unwrap();
 
+        let question = |text: &str| HarnessUserQuestion {
+            kind: crate::harness_adapters::HarnessQuestionKind::CodexAppServerUserInput,
+            question: text.to_owned(),
+            options: vec![],
+        };
         let fake = Arc::new(FakeHarnessAdapter::with_actions([(
             "queue_conflict_resolution".to_owned(),
             vec![
-                FakeAction::ask_user(crate::harness_adapters::HarnessUserQuestion {
-                    kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
-                    question: "Keep the remote wording?".into(),
-                    options: vec![],
+                FakeAction::ask_user(crate::harness_adapters::HarnessQuestionBatch {
+                    first: question("Keep the remote wording?"),
+                    remaining: [question("Which title?")].into(),
                 }),
                 FakeAction::json_with_effects(
                     resolved_response("resolved remote rebase"),
@@ -10629,8 +10666,23 @@ mod tests {
             queue.read_item(pause.id).unwrap().status,
             QueueItemStatus::WaitingForUser
         );
-        queue
+        let second = queue
             .answer_conflict_question(pause.id, "Keep the remote wording.")
+            .unwrap();
+        assert_eq!(second.status, QueueItemStatus::WaitingForUser);
+        assert_eq!(second.phase, QueuePhase::WaitingForUser);
+        assert_eq!(second.error.as_deref().unwrap().trim(), "Which title?");
+        assert!(
+            second
+                .conflict_resolution
+                .unwrap()
+                .question_answer
+                .is_none()
+        );
+        assert!(executor.drain().await.unwrap().blocked.is_some());
+        assert_eq!(fake.requests().len(), 1);
+        QueueStore::new(root.clone())
+            .answer_conflict_question(pause.id, "Use the local title.")
             .unwrap();
         let report = executor.drain().await.unwrap();
 
@@ -10652,6 +10704,8 @@ mod tests {
         let requests = fake.requests();
         assert_eq!(requests.len(), 2);
         assert!(requests[1].prompt.contains("Keep the remote wording."));
+        assert!(requests[1].prompt.contains("Which title?"));
+        assert!(requests[1].prompt.contains("Use the local title."));
         assert_eq!(requests[0].cwd, root);
         assert!(requests[0].prompt.contains("remote sync rebase"));
     }
@@ -12500,9 +12554,7 @@ mod tests {
             pooled_worktree_path: None,
             resolved_patch_path: None,
             failure_reason: None,
-            pending_question: None,
-            question_answer: None,
-            direct_target: None,
+            ..Default::default()
         });
         executor.store.write_item(&item).unwrap();
         let context = QueueConflictResolutionContext {
@@ -12782,9 +12834,7 @@ mod tests {
             pooled_worktree_path: Some(resolver_worktree.clone()),
             resolved_patch_path: None,
             failure_reason: Some("conflicts remain after AI resolution attempt".to_owned()),
-            pending_question: None,
-            question_answer: None,
-            direct_target: None,
+            ..Default::default()
         });
         queue_store.write_item(&item).unwrap();
         assert_eq!(
@@ -12904,9 +12954,7 @@ mod tests {
             pooled_worktree_path: Some(stale_worktree.clone()),
             resolved_patch_path: None,
             failure_reason: Some("conflicts remain after AI resolution attempt".to_owned()),
-            pending_question: None,
-            question_answer: None,
-            direct_target: None,
+            ..Default::default()
         });
         queue_store.write_item(&item).unwrap();
         assert_pool_slot_leased_to(

@@ -51,10 +51,12 @@ After observation, encode the smallest deterministic protocol fixture and focuse
 
 - All Forgra-owned Codex workflow and TUI launches use `codex app-server --stdio`. There is no alternate Codex CLI fallback.
 - Messages are newline-delimited JSON-RPC 2.0. Responses, notifications, and server requests may interleave. Unknown notifications are retained as raw JSONL and ignored; unsupported server requests receive an explicit unsupported-method error.
-- Plan steps use native plan collaboration mode and save completed turn text as the plan artifact.
+- Markdown `WorkflowPlan` steps use native Plan collaboration mode. Only a nonempty native `plan` item can supply the artifact. A completed plan from the turn or an item notification takes precedence over `item/plan/delta` text. Assistant messages, tool output, and progress updates cannot supply a missing plan. A missing plan goes through Markdown repair, and an exhausted repair leaves Implement waiting for a valid plan.
 - Structured steps send `outputSchema` and still pass local schema validation plus normal repair retry. Stream formatting never becomes the validation or extraction source.
 - `serviceTier` follows the app-server request contract exactly: Codex default is omitted on a fresh thread, Standard is explicit JSON `null`, and Fast is `"fast"`. Forgra does not retry or fall back when the app-server rejects a tier.
-- `item/tool/requestUserInput` batches become one Forgra live question and are answered once with every requested question ID.
+- Blocking `item/tool/requestUserInput` batches use one Ask User dialog per question and receive one response with every requested question ID.
+- Codex also sends `agentMessage` items with `delivery: "async"` and a structured `questions` array. The workflow adapter checks item start, item completion, and the turn summary. It prompts once per question in each distinct thread, turn, and item, recommends the first suggested option, and accepts custom answers in notes.
+- For a live async question, Forgra interrupts the originating turn and continues processing usage and completion events. A normal completion racing the interrupt still requires answers. A question seen only in the summary needs no interrupt. After the answers are saved, a new turn on the same thread receives the questions and answers. Earlier drafts and late events from that turn cannot become the new plan.
 - Supported approvals include current command-execution, file-change, and permission requests. App-server launches request on-demand user-reviewed approvals; Forgra answers according to the resolved profile policy. Unsupported request methods receive the normal JSON-RPC unsupported-method response.
 - `ask_user` surfaces approval. `auto` approves direct read-only inspection, `cargo fmt --check`, and request-scoped writes that stay inside the workspace without sensitive paths or existing symlink ancestors. Build/test/package scripts, network, broad/session grants, full access, or ambiguous writes ask; escaping, dangerous, or sensitive requests are rejected. `full_access` approves supported requests.
 - Context compaction is counted only from exact completion signals: `thread/compacted`, completed `contextCompaction` items, and completed `context_compaction` raw response items. Deduplicate by thread plus turn and emit one semantic `Context compacted` notice.
@@ -84,19 +86,21 @@ TUI and CLI resume/retry must restore step harness, model, effort, Codex service
 
 Invocation audits, step summaries, interactive turns, and terminal recovery records store optional per-request usage alongside aggregate counters. These fields are additive and default when older JSON is loaded; historical files are neither rewritten nor reconstructed from logs.
 
-Answering a harness question persists the answer beside the owning execution and freezes that execution's prompt, logs, transcript, audit, question, and any partial output as prior evidence. The reset step continues in a later execution whose prompt includes a `User answers to harness questions` section.
+Forgra records numbered questions and answers beside the owning execution. Before the first live dialog opens, the pending question file already contains the rest of the batch. Each answer advances the numbered file while the task stays in `waiting_for_user`. The TUI checks that file's identity under the execution lock so a stale dialog cannot answer a later question.
+
+Without a live answer channel, or if the interrupt fails, Forgra saves the batch for recovery. Live continuations, resumed steps and Codex repairs use the frozen `callsite.task.question_answers` template. Resume also uses the stored graph and task options. Queue conflict recovery stores its own pending batch and retries the resolver only after all answers are available.
 
 ## Fake and probe expectations
 
-The probe fake models the observed app-server boundary, including:
+The probe fake models the observed app-server protocol.
 
-- `initialize`, account/rate-limit/model/config reads, thread start/resume/unsubscribe, and turn start/interrupt;
-- interleaved turn notifications, completion, user-input requests, and approval requests;
-- schema-matching JSON for structured steps and Markdown text completion;
-- implementation-only fixture mutation;
-- captured argv, thread/turn parameters, collaboration mode, sandbox, approval policy, model, effort, service tier, and prompt excerpts; and
-- cumulative and per-request token-usage notifications across multiple turns, including cache-write telemetry; and
-- response-shape validation for command, file-change, permission, and question answers.
+- It handles `initialize`, account, rate-limit, model and config reads, thread start, resume and unsubscribe, and turn start and interrupt.
+- It interleaves turn notifications, completion, blocking and async questions, and approval requests.
+- It returns schema-matching JSON for structured steps, native plan items for Markdown Plan steps, and assistant text for ordinary Markdown.
+- Only the implementation fixture changes files.
+- It records argv, thread and turn parameters, collaboration mode, sandbox, approval policy, model, effort, service tier, and prompt excerpts.
+- It reports cumulative and per-request usage across turns, including cache writes.
+- It validates response shapes for command, file-change, permission, and question answers.
 
 Run broad validation with:
 

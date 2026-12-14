@@ -6,7 +6,132 @@ use super::messages::append_stderr;
 use super::params::codex_workspace_root;
 use crate::codex_process_pool::CodexPooledClient;
 use crate::harness_output::BoundedTextTail;
+use crate::user_questions::{NONE_OF_THE_ABOVE_LABEL, USER_QUESTION_NOTES_DESCRIPTION};
 use serde_json::json;
+
+/// Scoped to the current thread and turn, after the stale-notification check.
+/// Codex repeats the same item at start, completion and in the turn summary.
+#[derive(Default)]
+pub(super) struct AsyncQuestions {
+    seen: std::collections::BTreeSet<String>,
+    questions: VecDeque<HarnessUserQuestion>,
+}
+
+impl AsyncQuestions {
+    pub(super) fn observe(
+        &mut self,
+        request: &HarnessRequest,
+        method: &str,
+        params: &Value,
+    ) -> Result<()> {
+        match method {
+            "item/started" | "item/completed" => {
+                if let Some(item) = crate::codex_semantic::codex_notification_item(params) {
+                    self.observe_item(request, item)?;
+                }
+            }
+            "turn/completed" => {
+                for item in params["turn"]["items"].as_array().into_iter().flatten() {
+                    self.observe_item(request, item)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn observe_item(&mut self, request: &HarnessRequest, item: &Value) -> Result<()> {
+        let Some(questions) = crate::codex_semantic::codex_async_questions(item) else {
+            // Ordinary asynchronous assistant messages do not request input.
+            return Ok(());
+        };
+        let id = item["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .context("Codex async question missing item id")?;
+        if !self.seen.insert(id.to_owned()) {
+            return Ok(());
+        }
+        for question in questions {
+            let title = question["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .context("Codex async question missing title")?;
+            let mut options = Vec::new();
+            for option in question["options"].as_array().into_iter().flatten() {
+                let label = option
+                    .as_str()
+                    .context("invalid Codex async question option")?;
+                options.push(UserQuestionOption {
+                    label: label.to_owned(),
+                    description: String::new(),
+                    recommended: options.is_empty(),
+                });
+            }
+            options.push(UserQuestionOption {
+                label: NONE_OF_THE_ABOVE_LABEL.to_owned(),
+                description: USER_QUESTION_NOTES_DESCRIPTION.to_owned(),
+                recommended: false,
+            });
+            self.questions.push_back(HarnessUserQuestion {
+                question: title.to_owned(),
+                options,
+                kind: HarnessQuestionKind::CodexAppServerUserInput,
+            });
+        }
+        super::messages::emit_semantic_transcript_event(
+            request,
+            crate::codex_semantic::codex_request_transcript_event("request_user_input_async", item),
+        );
+        Ok(())
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        !self.questions.is_empty()
+    }
+
+    pub(super) fn into_batch(mut self) -> Option<HarnessQuestionBatch> {
+        Some(HarnessQuestionBatch {
+            first: self.questions.pop_front()?,
+            remaining: self.questions,
+        })
+    }
+}
+
+pub(super) async fn answer_async_questions(
+    request: &HarnessRequest,
+    original_prompt: &str,
+    batch: HarnessQuestionBatch,
+) -> Result<String> {
+    if let Some((sender, _)) = request.execution.live_question_channels() {
+        // The task runner persists the entire batch, then presents one dialog
+        // per answer. No later question depends on another event arriving.
+        sender
+            .send(HarnessStreamEvent::UserQuestion {
+                step_id: request.step_id.clone(),
+                batch: batch.clone(),
+            })
+            .map_err(|_| {
+                anyhow!("live harness event channel closed while sending Codex questions")
+            })?;
+    }
+    let mut answers = Vec::new();
+    for question in std::iter::once(batch.first).chain(batch.remaining) {
+        let live = wait_for_adapter_live_answer(request)
+            .await?
+            .context("missing live answer channel for Codex async questions")?;
+        let answer = codex_live_answer_text(&live, &question.options);
+        answers.push(json!({"question": question.question, "answer": answer}));
+    }
+    crate::prompt_catalog::PromptCatalog::load_for_target(&request.cwd)?.render(
+        "callsite.task.question_answers",
+        request.execution.workspace.prompt_snapshot.as_deref(),
+        &crate::prompt_catalog::PromptValues::new()
+            .with("prompt", original_prompt)
+            .with("question_answers", serde_json::to_string_pretty(&answers)?),
+    )
+}
 
 pub(super) async fn handle_codex_server_request(
     client: &mut CodexPooledClient,
@@ -90,11 +215,11 @@ async fn ask_codex_approval(
         sender
             .send(HarnessStreamEvent::UserQuestion {
                 step_id: request.step_id.clone(),
-                user_question: HarnessUserQuestion {
+                batch: HarnessUserQuestion {
                     question: question.clone(),
                     options: options.clone(),
                     kind: HarnessQuestionKind::CodexAppServerApproval,
-                },
+                }.into(),
             })
             .map_err(|_| {
                 anyhow!(
@@ -159,11 +284,11 @@ async fn ask_codex_question(
         sender
             .send(HarnessStreamEvent::UserQuestion {
                 step_id: request.step_id.clone(),
-                user_question: HarnessUserQuestion {
+                batch: HarnessUserQuestion {
                     question: question.clone(),
                     options: options.clone(),
                     kind,
-                },
+                }.into(),
             })
             .map_err(|_| {
                 anyhow!(

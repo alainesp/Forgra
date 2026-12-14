@@ -643,6 +643,7 @@ pub(in crate::tui) enum VisibleModalDialog {
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct UserQuestionDialog {
     pub(in crate::tui) key: UserQuestionKey,
+    pub(in crate::tui) question_path: Option<String>,
     pub(in crate::tui) task_id: Uuid,
     pub(in crate::tui) step_id: String,
     pub(in crate::tui) question: String,
@@ -834,6 +835,7 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) onboarding_body_hit: Option<OnboardingBodyHit>,
     pub(in crate::tui) user_question_option_hits: Vec<UserQuestionOptionHit>,
     pub(in crate::tui) displayed_acp_request: Option<String>,
+    pub(in crate::tui) displayed_question_path: Option<String>,
     pub(in crate::tui) git_diff_control_hits: Vec<GitDiffControlHit>,
     pub(in crate::tui) git_diff_rail_hits: Vec<GitDiffRailHit>,
     pub(in crate::tui) git_diff_rail_marker_hits: Vec<GitDiffRailMarkerHit>,

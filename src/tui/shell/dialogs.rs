@@ -3546,6 +3546,7 @@ fn live_user_question_dialog_for(app: &TuiApp, task_key: TaskKey) -> Option<User
     }
     Some(UserQuestionDialog {
         key: UserQuestionKey::question(task_id, question.step_id.clone()),
+        question_path: None,
         task_id,
         step_id: question.step_id.clone(),
         question: question.question.clone(),
@@ -6977,16 +6978,19 @@ impl TuiApp {
         let key = user_question_key(question);
         let reset = !matches!(
             self.user_question_state.as_ref(),
-            Some(state) if state.key == key && state.acp_request.as_deref() == question.acp_request_token()
+            Some(state) if state.key == key && state.question_path == question.question_path
+                && state.acp_request.as_deref() == question.acp_request_token()
         );
         if reset {
             let saved = self
                 .saved_user_question_drafts
                 .get(&key)
+                .filter(|draft| draft.question_path == question.question_path)
                 .filter(|draft| draft.acp_request.as_deref() == question.acp_request_token())
                 .cloned();
             let mut draft = saved.clone().unwrap_or_else(UserQuestionDraftState::new);
             draft.acp_request = question.acp_request_token().map(str::to_owned);
+            draft.question_path.clone_from(&question.question_path);
             if saved.is_none() && blocking_review(question).is_some() {
                 draft.review_filter = ReviewFindingFilter::MustFix;
             }
@@ -7467,6 +7471,7 @@ impl TuiApp {
             let pending = session.pending_question.as_ref()?;
             Some(UserQuestionDialog {
                 key: UserQuestionKey::codex_session(tab.id, turn_generation),
+                question_path: None,
                 task_id: Uuid::nil(),
                 step_id: format!("codex-session-{}-{}", tab.id, turn_generation),
                 question: pending.question.clone(),
@@ -7787,6 +7792,7 @@ impl TuiApp {
         };
         Some(UserQuestionDialog {
             key: UserQuestionKey::new(run.metadata.id, step_id.to_owned(), &presentation),
+            question_path: run.metadata.step(step_id)?.pending_question.clone(),
             task_id: run.metadata.id,
             step_id: step_id.to_owned(),
             question,
@@ -8401,6 +8407,9 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<()> {
+        if !self.question_matches_display(question) {
+            return Ok(());
+        }
         let Some(option) = question.options.get(index) else {
             return Ok(());
         };
@@ -8418,6 +8427,7 @@ impl TuiApp {
         {
             self.pending_user_question_submission = Some(PendingUserQuestionSubmission {
                 key: question.key.clone(),
+                question_path: question.question_path.clone(),
                 selected_option: index,
                 deadline: Instant::now() + USER_QUESTION_SUBMISSION_FEEDBACK,
             });
@@ -8445,9 +8455,9 @@ impl TuiApp {
         let Some(pending) = self.pending_user_question_submission.as_ref() else {
             return false;
         };
-        let still_current = self
-            .pending_user_question_dialog()
-            .is_some_and(|question| question.key == pending.key);
+        let still_current = self.pending_user_question_dialog().is_some_and(|question| {
+            question.key == pending.key && question.question_path == pending.question_path
+        });
         if still_current {
             return false;
         }
@@ -8655,6 +8665,19 @@ impl TuiApp {
         Ok(())
     }
 
+    fn question_matches_display(&mut self, question: &UserQuestionDialog) -> bool {
+        if self.layout.displayed_acp_request.as_deref() != question.acp_request_token()
+            || (self.layout.displayed_question_path.is_some()
+                && self.layout.displayed_question_path != question.question_path)
+        {
+            self.user_question_state = None;
+            self.status_message =
+                Some("The request changed. Review the current question before answering.".into());
+            return false;
+        }
+        true
+    }
+
     fn answer_user_question_option(
         &mut self,
         question: &UserQuestionDialog,
@@ -8679,10 +8702,7 @@ impl TuiApp {
         }
         let key_id = user_question_key(question);
         let mut answer_payload = user_question_answer_payload(index, option, notes.as_deref());
-        if self.layout.displayed_acp_request.as_deref() != question.acp_request_token() {
-            self.user_question_state = None;
-            self.status_message =
-                Some("The request changed. Review the current question before answering.".into());
+        if !self.question_matches_display(question) {
             return Ok(());
         }
         if let Some(token) = &self.layout.displayed_acp_request {
@@ -8760,18 +8780,28 @@ impl TuiApp {
         {
             answer_payload = crate::acp::encode_dialog_selection(answer_payload);
         }
-        answer_user_step(
+        let Some(outcome) = answer_user_step_if_current(
             &self.state_dir,
             question.task_id,
             &question.step_id,
+            question.question_path.as_deref(),
             answer_payload,
-        )?;
+        )?
+        else {
+            self.user_question_state = None;
+            self.refresh_tasks();
+            self.status_message =
+                Some("The question changed. Review the current question before answering.".into());
+            return Ok(());
+        };
         self.dismissed_user_questions.remove(&key_id);
         self.release_protected_user_question(&key_id);
         self.user_question_state = None;
         self.saved_user_question_drafts.remove(&key_id);
         self.refresh_tasks();
-        self.launch_resume_task(question.task_id, app_tx)?;
+        if outcome.status != TaskStatus::WaitingForUser {
+            self.launch_resume_task(question.task_id, app_tx)?;
+        }
         self.sync_modal_dialog_reveal_override();
         Ok(())
     }

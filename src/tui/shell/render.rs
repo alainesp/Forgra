@@ -197,6 +197,9 @@ impl TuiApp {
             self.layout.approval_body_hit = hits.approval_body;
             self.layout.user_question_option_hits = hits.option_hits;
             self.layout.displayed_acp_request = question.acp_request_token().map(str::to_owned);
+            self.layout
+                .displayed_question_path
+                .clone_from(&question.question_path);
             if let Some(hit) = self.layout.approval_body_hit.as_ref() {
                 self.sync_dialog_body_selection_geometry(
                     selection_target,
@@ -304,6 +307,9 @@ impl TuiApp {
             self.layout.approval_body_hit = hits.approval_body;
             self.layout.user_question_option_hits = hits.option_hits;
             self.layout.displayed_acp_request = question.acp_request_token().map(str::to_owned);
+            self.layout
+                .displayed_question_path
+                .clone_from(&question.question_path);
             if let Some(hit) = self.layout.approval_body_hit.as_ref() {
                 self.sync_dialog_body_selection_geometry(
                     selection_target,

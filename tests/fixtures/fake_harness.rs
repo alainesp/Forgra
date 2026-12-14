@@ -161,6 +161,39 @@ fn write_success_codex_turn(stdout: &mut std::io::Stdout, mode: &str, turn_id: &
     .unwrap();
 }
 
+const ASYNC_ITEM: &str = r#"{"type":"agentMessage","id":"call_1","phase":"final_answer","delivery":"async","text":"Which greeting?\n- Hello\n- Welcome\n\nWhat punctuation?","questions":[{"title":"Which greeting?","options":["Hello","Welcome"]},{"title":"What punctuation?","options":null}]}"#;
+
+fn write_async_plan_turn(mode: &str, number: u32, request: &str, interrupted: bool) {
+    if number == 1 {
+        if mode == "async-summary" {
+            println!(r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":"turn_fake_1","status":"completed","itemsView":"summary","items":[{{"type":"agentMessage","id":"only","delivery":"async","questions":[{{"title":"Summary only?","options":["Yes","No"]}}]}}]}}}}}}"#);
+            return;
+        }
+        for event in ["item/started", "item/completed"] {
+            println!(r#"{{"method":"{event}","params":{{"threadId":"thread_fake","turnId":"turn_fake_1","item":{ASYNC_ITEM}}}}}"#);
+        }
+        println!(r#"{{"method":"thread/tokenUsage/updated","params":{{"threadId":"thread_fake","turnId":"turn_fake_1","tokenUsage":{{"total":{{"inputTokens":10,"outputTokens":3}},"last":{{"inputTokens":10,"outputTokens":3}}}}}}}}"#);
+        println!(r##"{{"method":"item/completed","params":{{"threadId":"thread_fake","turnId":"turn_fake_1","item":{{"id":"p1","type":"plan","text":"# Obsolete"}}}}}}"##);
+        if mode == "async-race" {
+            println!(r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":"turn_fake_1","itemsView":"summary","items":[{ASYNC_ITEM}],"status":"completed"}}}}}}"#);
+        }
+        return;
+    }
+    assert_eq!(number, 2);
+    assert!(interrupted);
+    for expected in [r#""threadId":"thread_fake""#, r#""mode":"plan""#, "Which greeting?", "Welcome", "What punctuation?", "Two dots"] {
+        assert!(request.contains(expected), "missing {expected} in continuation");
+    }
+    println!(r#"{{"method":"item/completed","params":{{"threadId":"other","turnId":"turn_fake_2","item":{ASYNC_ITEM}}}}}"#);
+    println!(r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":"turn_fake_1","status":"completed","items":[{ASYNC_ITEM}]}}}}}}"#);
+    println!(r##"{{"method":"item/plan/delta","params":{{"turnId":"turn_fake_2","itemId":"p2","delta":"# Partial"}}}}"##);
+    if mode != "async-race" {
+        println!(r##"{{"method":"item/completed","params":{{"turnId":"turn_fake_2","item":{{"id":"p2","type":"plan","text":"# Welcome.."}}}}}}"##);
+    }
+    println!(r#"{{"method":"thread/tokenUsage/updated","params":{{"threadId":"thread_fake","turnId":"turn_fake_2","tokenUsage":{{"total":{{"inputTokens":24,"outputTokens":7}},"last":{{"inputTokens":14,"outputTokens":4}}}}}}}}"#);
+    println!(r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":"turn_fake_2","status":"completed","itemsView":"summary","items":[{{"type":"agentMessage","text":"Assistant summary"}}]}}}}}}"#);
+}
+
 fn run_fake_codex_app_server(mode: &str) {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -217,6 +250,9 @@ fn run_fake_codex_app_server(mode: &str) {
         } else if line.contains("\"method\":\"thread/start\"")
             || line.contains("\"method\":\"thread/resume\"")
         {
+            if mode == "async-repair" {
+                turn_start_count = 0;
+            }
             if mode == "codex-app-service-tier-error" && line.contains("\"serviceTier\":\"fast\"") {
                 writeln!(
                     stdout,
@@ -289,6 +325,8 @@ fn run_fake_codex_app_server(mode: &str) {
                 )
                 .unwrap();
                 write_thread_read_response(&mut stdout, &id, "active");
+            } else if mode == "codex-app-heartbeat-timeout-async" {
+                println!(r#"{{"method":"item/started","params":{{"threadId":"thread_fake","turnId":"turn_fake_1","item":{ASYNC_ITEM}}}}}"#);
             } else if mode == "codex-app-heartbeat-timeout-user-input" {
                 pending_user_input = true;
                 writeln!(
@@ -362,6 +400,11 @@ fn run_fake_codex_app_server(mode: &str) {
                 )
                 .unwrap();
             }
+            if mode == "async-race" && turn_start_count == 2 {
+                // Even completion can precede the turn/start response.
+                println!(r#"{{"id":"early","method":"item/tool/requestUserInput","params":{{"threadId":"thread_fake","turnId":"turn_fake_2","questions":[{{"id":"check","question":"Ready?","options":[{{"label":"Yes"}}]}}]}}}}"#);
+                write_async_plan_turn(mode, turn_start_count, &line, interrupted);
+            }
             let requested_effort = requested_reasoning_effort(&line);
             let requested_effort_json = json_string(&requested_effort);
             writeln!(
@@ -377,6 +420,49 @@ fn run_fake_codex_app_server(mode: &str) {
                 eprintln!("fake codex exited mid-turn");
                 std::process::exit(42);
             }
+            if mode == "async-race" && turn_start_count == 2 {
+                continue;
+            }
+            if mode == "async-repair" {
+                if !line.contains("\"outputSchema\"") {
+                    println!(r#"{{"method":"turn/completed","params":{{"turn":{{"id":{turn_id_json},"status":"completed","items":[{{"type":"plan","text":"Add a greeting"}}]}}}}}}"#);
+                } else if turn_start_count == 2 {
+                    assert!(line.contains("Welcome") && line.contains("Two dots"));
+                    write_success_codex_turn(&mut stdout, mode, &turn_id);
+                } else if line.contains("User answers to harness questions") {
+                    assert!(line.contains("Welcome") && line.contains("Two dots"));
+                    std::fs::write("greeting.txt", "Welcome..").unwrap();
+                    let output = json_string(r#"{"summary":"Added greeting","validation_summary":"Verified","changed_files":[]}"#);
+                    println!(r#"{{"method":"turn/completed","params":{{"turn":{{"id":{turn_id_json},"status":"completed","items":[{{"type":"agentMessage","text":{output}}}]}}}}}}"#);
+                } else {
+                    println!(r#"{{"method":"turn/completed","params":{{"turn":{{"id":{turn_id_json},"status":"completed","items":[{ASYNC_ITEM}]}}}}}}"#);
+                }
+                continue;
+            }
+            if mode == "async-workflow" && line.contains("\"outputSchema\"") {
+                assert!(line.contains("Use Welcome with two dots"));
+                assert!(!line.contains("Obsolete"));
+                std::fs::write("greeting.txt", "Welcome..").unwrap();
+                let output = json_string(r#"{"summary":"Added greeting","validation_summary":"Verified","changed_files":[]}"#);
+                println!(r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":{turn_id_json},"status":"completed","items":[{{"type":"agentMessage","text":{output}}}]}}}}}}"#);
+                continue;
+            }
+            if mode == "async-workflow" && line.contains("User answers to harness questions") {
+                for expected in ["Which greeting?", "Welcome", "What punctuation?", "Two dots"] {
+                    assert!(line.contains(expected));
+                }
+                if line.contains("non-empty Markdown artifact") {
+                    println!(r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":{turn_id_json},"status":"completed","items":[{{"type":"plan","text":"Use Welcome with two dots"}},{{"type":"agentMessage","text":"Summary"}}]}}}}}}"#);
+                } else {
+                    write_success_codex_turn(&mut stdout, mode, &turn_id);
+                }
+                continue;
+            }
+            if mode.starts_with("async-") {
+                write_async_plan_turn(mode, turn_start_count, &line, interrupted);
+                stdout.flush().unwrap();
+                continue;
+            }
             if (mode == "codex-app-idle-recovery"
                 || mode == "codex-app-idle-recovery-stale-turn"
                 || mode == "codex-app-heartbeat-active-completes"
@@ -385,6 +471,7 @@ fn run_fake_codex_app_server(mode: &str) {
                 || mode == "codex-app-heartbeat-interleaved-user-input"
                 || mode == "codex-app-heartbeat-interleaved-approval"
                 || mode == "codex-app-heartbeat-timeout-user-input"
+                || mode == "codex-app-heartbeat-timeout-async"
                 || mode == "codex-app-heartbeat-timeout-approval"
                 || mode == "codex-app-heartbeat-read-error"
                 || mode == "codex-app-heartbeat-system-error-restart")
@@ -628,7 +715,15 @@ fn run_fake_codex_app_server(mode: &str) {
         } else if line.contains("\"method\":\"turn/interrupt\"") {
             interrupted = true;
             eprintln!("turn interrupt received");
-            writeln!(stdout, "{{\"id\":{},\"result\":{{}}}}", id).unwrap();
+            if mode == "async-race" {
+                println!(r#"{{"id":{id},"error":{{"code":-32600,"message":"turn already completed"}}}}"#);
+            } else {
+                writeln!(stdout, "{{\"id\":{},\"result\":{{}}}}", id).unwrap();
+                if mode == "async-interrupt" || mode == "async-workflow" {
+                    assert!(line.contains("turn_fake_1"));
+                    println!(r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":"turn_fake_1","items":[{ASYNC_ITEM}],"status":"interrupted"}}}}}}"#);
+                }
+            }
         } else if line.contains("\"method\":\"thread/unsubscribe\"") {
             writeln!(stdout, "{{\"id\":{},\"result\":{{}}}}", id).unwrap();
         }

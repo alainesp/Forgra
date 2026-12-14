@@ -13,7 +13,7 @@ pub struct FakeAction {
 enum FakeOutcome {
     Json(Value),
     Text(String),
-    AskUser(HarnessUserQuestion),
+    AskUser(HarnessQuestionBatch),
     Stream {
         stdout: Vec<String>,
         stderr: Vec<String>,
@@ -61,8 +61,8 @@ impl FakeAction {
         Self::new(FakeOutcome::Text(text))
     }
 
-    pub fn ask_user(question: HarnessUserQuestion) -> Self {
-        Self::new(FakeOutcome::AskUser(question))
+    pub fn ask_user(question: impl Into<HarnessQuestionBatch>) -> Self {
+        Self::new(FakeOutcome::AskUser(question.into()))
     }
 
     pub fn stream(stdout: Vec<String>, stderr: Vec<String>, response: Value) -> Self {
@@ -241,7 +241,7 @@ async fn fake_response(
         FakeOutcome::Json(value) => fake_json_response(request, final_prompt, value).await,
         FakeOutcome::Text(text) => fake_text_response(request, final_prompt, text).await,
         FakeOutcome::AskUser(user_question) => {
-            let stdout = format!("Question: {}\n", user_question.question);
+            let stdout = format!("Question: {}\n", user_question.first.question);
             emit_fake_output(request, &stdout, "").await?;
             Ok(build_fake_response(
                 final_prompt,
@@ -329,7 +329,7 @@ fn build_fake_response(
     stdout: String,
     stderr: String,
     output: Option<HarnessOutput>,
-    user_question: Option<HarnessUserQuestion>,
+    user_question: Option<HarnessQuestionBatch>,
 ) -> HarnessResponse {
     HarnessResponse {
         stdout,

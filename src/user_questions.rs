@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::artifacts::{
     ArtifactStore, StepStatus, StepTaskMetadata, TaskMetadata, TaskStatus, read_json,
 };
-use crate::harness_adapters::HarnessQuestionKind;
+use crate::harness_adapters::{HarnessQuestionKind, HarnessUserQuestion};
 use crate::workflows::types::{Step, UserQuestionOption, UserQuestionPresentation};
 
 pub(crate) const NONE_OF_THE_ABOVE_LABEL: &str = "None of the above";
@@ -25,6 +25,8 @@ pub(crate) struct QueuedUserQuestion {
     pub(crate) resolver_invocation: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) options: Vec<UserQuestionOption>,
+    #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
+    pub(crate) remaining: std::collections::VecDeque<HarnessUserQuestion>,
     pub(crate) output_schema: Value,
 }
 

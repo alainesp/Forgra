@@ -1603,6 +1603,22 @@ fn run_codex_plan_question_workflow_scenario(ctx: &ProbeContext, state: &mut Rep
         ctx.timeout.min(Duration::from_secs(20)),
     )?;
     session.send(b"\r")?;
+    wait_for_capture_step(
+        ctx,
+        state,
+        &mut scenario,
+        &session,
+        "Async question follows blocking question",
+        &[
+            "Confirm discard?",
+            "> 1. * Ask first",
+            "Discard immediately",
+            "None of the above",
+        ],
+        true,
+        ctx.timeout.min(Duration::from_secs(20)),
+    )?;
+    session.send(b"\r")?;
     let plan_wait = wait_for_prompt_run(ctx, &prompt, |metadata| {
         metadata.status == TaskStatus::WaitingForUser
             && metadata.step("plan").is_some_and(|step| {
@@ -4005,8 +4021,8 @@ fn assert_completed_workflow(
 fn assert_plan_question_answer_recorded(metadata: &TaskMetadata) -> Result<()> {
     let store = ArtifactStore::open(&metadata.target, metadata.id)?;
     let answers = store.step_user_answers("plan")?;
-    if answers.len() != 1 {
-        bail!("expected one recorded plan answer, got {}", answers.len());
+    if answers.len() != 2 || answers[1].answer["answer"] != "Ask first" {
+        bail!("expected both blocking and async plan answers, got {answers:?}");
     }
     let answer = &answers[0].answer;
     if answer["index"] != 2 || answer["answer"] != "Discard changes" {

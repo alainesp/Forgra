@@ -518,8 +518,12 @@ fn codex_app_server_recoverable_request_method(method: &str) -> bool {
 fn codex_app_server_message_is_control(message: &CodexAppServerMessage) -> bool {
     match message {
         CodexAppServerMessage::Request { .. } => true,
-        CodexAppServerMessage::Notification { method, .. } => {
-            matches!(method.as_str(), "turn/completed")
+        CodexAppServerMessage::Notification { method, params, .. } => {
+            method == "turn/completed"
+                || (matches!(method.as_str(), "item/started" | "item/completed")
+                    && codex_notification_item(params)
+                        .and_then(crate::codex_semantic::codex_async_questions)
+                        .is_some())
         }
         CodexAppServerMessage::Response { .. } | CodexAppServerMessage::Invalid { .. } => false,
     }
@@ -543,7 +547,7 @@ pub(crate) struct CodexAppServerClient {
     process_tree: AsyncProcessTree,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
-    pending_message: Option<Box<CodexAppServerMessage>>,
+    pending_messages: VecDeque<CodexAppServerMessage>,
     abandoned_heartbeat: Option<u64>,
     stderr_task: Option<JoinHandle<Result<()>>>,
     stderr_buffer: Arc<Mutex<CodexAppServerStderrBuffer>>,
@@ -609,7 +613,7 @@ impl CodexAppServerClient {
             process_tree,
             stdin,
             lines: BufReader::new(stdout).lines(),
-            pending_message: None,
+            pending_messages: VecDeque::new(),
             abandoned_heartbeat: None,
             stderr_task: Some(stderr_task),
             stderr_buffer,
@@ -742,7 +746,14 @@ impl CodexAppServerClient {
     }
 
     pub(crate) async fn turn_start(&mut self, params: Value, timeout: Duration) -> Result<Value> {
-        self.request("turn/start", Some(params), timeout).await
+        // A server can emit requests and even completion before acknowledging
+        // turn/start. Replay them on the next read, after the caller has the ID.
+        let start = self
+            .request_with_interleaved("turn/start", Some(params), timeout)
+            .await?;
+        self.pending_messages
+            .extend(start.interleaved.into_replay_messages());
+        Ok(start.result)
     }
 
     pub(crate) async fn turn_interrupt(
@@ -757,6 +768,23 @@ impl CodexAppServerClient {
             timeout,
         )
         .await
+    }
+
+    // The workflow must still consume notifications (including usage and the
+    // terminal turn) that can precede the interrupt acknowledgement.
+    pub(crate) async fn begin_turn_interrupt(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<u64> {
+        let id = self.next_request_id();
+        self.write_request(
+            id,
+            "turn/interrupt",
+            Some(json!({ "threadId": thread_id, "turnId": turn_id })),
+        )
+        .await?;
+        Ok(id)
     }
 
     async fn request(
@@ -865,7 +893,10 @@ impl CodexAppServerClient {
                 }
                 CodexAppServerRequestWaitMode::Interleaved => {
                     if let Err(pending) = interleaved.push(message) {
-                        self.pending_message = Some(pending);
+                        if method != "thread/read" {
+                            bail!("Codex {method} exceeded the interleaved turn output limit");
+                        }
+                        self.pending_messages.push_front(*pending);
                         self.abandoned_heartbeat = Some(id);
                         let reason = "yielding thread/read to stream Codex turn output";
                         if interleaved.is_empty() {
@@ -924,8 +955,8 @@ impl CodexAppServerClient {
     }
 
     pub(crate) async fn read_message(&mut self) -> Result<CodexAppServerMessage> {
-        if let Some(message) = self.pending_message.take() {
-            return Ok(*message);
+        if let Some(message) = self.pending_messages.pop_front() {
+            return Ok(message);
         }
         loop {
             let message = self.read_next_message().await?;
@@ -1538,13 +1569,14 @@ mod tests {
         };
         for raw in [
             r#"{"id":1,"method":"future/request"}"#,
+            r#"{"method":"item/started","params":{"item":{"type":"agentMessage","delivery":"async","questions":[{"title":"Choice?"}]}}}"#,
             r#"{"method":"turn/completed"}"#,
         ] {
             messages
                 .push(CodexAppServerMessage::parse_raw_json_rpc(raw.to_owned()))
                 .unwrap();
         }
-        assert_eq!(messages.messages().len(), 2);
+        assert_eq!(messages.messages().len(), 3);
         assert!(messages.dropped.is_empty());
     }
 

@@ -527,6 +527,7 @@ impl DialogTextEditState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct UserQuestionDraftState {
     pub(super) acp_request: Option<String>,
+    pub(super) question_path: Option<String>,
     pub(super) selected_option: usize,
     pub(super) approval_body_scroll: usize,
     pub(super) editing_notes: bool,
@@ -556,6 +557,7 @@ impl UserQuestionDraftState {
             selected_option: 0,
             approval_body_scroll: 0,
             acp_request: None,
+            question_path: None,
             editing_notes: false,
             notes: DialogTextEditState::new(),
             review_filter: ReviewFindingFilter::All,
@@ -583,6 +585,7 @@ impl UserQuestionUiState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PendingUserQuestionSubmission {
     pub(super) key: UserQuestionKey,
+    pub(super) question_path: Option<String>,
     pub(super) selected_option: usize,
     pub(super) deadline: Instant,
 }

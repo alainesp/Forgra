@@ -335,8 +335,35 @@ fn write_fake_codex_turn(
     let params = request.get("params").unwrap_or(&Value::Null);
     let prompt = codex_app_turn_prompt(params);
     let has_output_schema = params.get("outputSchema").is_some();
-    if !has_output_schema && env::var_os(FAKE_CODEX_PLAN_QUESTION_ENV).is_some() {
-        write_fake_codex_user_input_request(stdout, lines)?;
+    let native_plan = codex_app_turn_is_plan(params) && !has_output_schema;
+    if native_plan && env::var_os(FAKE_CODEX_PLAN_QUESTION_ENV).is_some() {
+        if turn_start_count == 1 {
+            write_fake_codex_user_input_request(stdout, lines)?;
+            let item = json!({
+                "type": "agentMessage", "id": "async-1", "delivery": "async",
+                "text": "Confirm discard?", "questions": [{
+                    "title": "Confirm discard?", "options": ["Ask first", "Discard immediately"]
+                }]
+            });
+            for method in ["item/started", "item/completed"] {
+                write_codex_app_json_line(
+                    stdout,
+                    json!({
+                        "method": method, "params": {"threadId":"probe-thread","turnId":turn_id,"item":item}
+                    }),
+                )?;
+            }
+            return write_codex_app_json_line(
+                stdout,
+                json!({
+                    "method":"turn/completed","params":{"threadId":"probe-thread",
+                        "turn":{"id":turn_id,"items":[item],"itemsView":"summary","status":"completed"}}
+                }),
+            );
+        }
+        if !prompt.contains("Confirm discard?") || !prompt.contains("Ask first") {
+            bail!("expected the async question and answer in the Plan continuation");
+        }
     }
     let schema_title = params
         .get("outputSchema")
@@ -377,7 +404,7 @@ fn write_fake_codex_turn(
             stdout,
             json!({
                 "jsonrpc": "2.0",
-                "method": "item/agentMessage/delta",
+                "method": if native_plan { "item/plan/delta" } else { "item/agentMessage/delta" },
                 "params": {
                     "threadId": "probe-thread",
                     "turnId": turn_id,
@@ -424,7 +451,7 @@ fn write_fake_codex_turn(
                 "turn": {
                     "id": turn_id,
                     "items": [{
-                        "type": "agentMessage",
+                        "type": if native_plan { "plan" } else { "agentMessage" },
                         "id": "probe-item",
                         "text": text
                     }],

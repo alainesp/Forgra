@@ -499,7 +499,7 @@ impl Host for WorkflowHost<'_> {
                         let sender = sender.clone();
                         let event = HarnessStreamEvent::UserQuestion {
                             step_id: step.clone(),
-                            user_question: q,
+                            batch: q.into(),
                         };
                         async move {
                             if let Some(path) = &path {
@@ -671,7 +671,7 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
         stderr: String::new(),
         final_prompt: Some(prompt),
         output,
-        user_question: result.question,
+        user_question: result.question.map(Into::into),
         actual_invocation: host.session.as_ref().map(|s| {
             crate::artifacts::HarnessInvocationActual {
                 thread_id: Some(s.session_id.clone()),

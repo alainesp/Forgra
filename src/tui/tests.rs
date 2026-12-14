@@ -9199,7 +9199,7 @@ fn live_codex_user_question_uses_first_line_as_title() {
         event: crate::task_runner::TaskEvent::Harness(
             crate::harness_adapters::HarnessStreamEvent::UserQuestion {
                 step_id: "plan".to_owned(),
-                user_question: HarnessUserQuestion {
+                batch: HarnessUserQuestion {
                     question: "Question 1/1\nFor staged rows, choose how to proceed.".to_owned(),
                     options: vec![UserQuestionOption {
                         label: "Proceed".to_owned(),
@@ -9207,7 +9207,8 @@ fn live_codex_user_question_uses_first_line_as_title() {
                         recommended: true,
                     }],
                     kind: HarnessQuestionKind::CodexAppServerUserInput,
-                },
+                }
+                .into(),
             },
         ),
     }));
@@ -9238,7 +9239,7 @@ fn live_codex_approval_uses_first_line_as_title() {
         event: crate::task_runner::TaskEvent::Harness(
             crate::harness_adapters::HarnessStreamEvent::UserQuestion {
                 step_id: "plan".to_owned(),
-                user_question: HarnessUserQuestion {
+                batch: HarnessUserQuestion {
                     question: "Approve Codex command execution?\nNeed network".to_owned(),
                     options: vec![UserQuestionOption {
                         label: "Approve".to_owned(),
@@ -9246,7 +9247,8 @@ fn live_codex_approval_uses_first_line_as_title() {
                         recommended: true,
                     }],
                     kind: HarnessQuestionKind::CodexAppServerApproval,
-                },
+                }
+                .into(),
             },
         ),
     }));
@@ -13479,7 +13481,7 @@ fn same_step_live_question_waits_behind_visible_live_question() {
         event: crate::task_runner::TaskEvent::Harness(
             crate::harness_adapters::HarnessStreamEvent::UserQuestion {
                 step_id: "plan".to_owned(),
-                user_question: HarnessUserQuestion {
+                batch: HarnessUserQuestion {
                     question: "Second question?".to_owned(),
                     options: vec![UserQuestionOption {
                         label: "Second answer".to_owned(),
@@ -13487,7 +13489,8 @@ fn same_step_live_question_waits_behind_visible_live_question() {
                         recommended: true,
                     }],
                     kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
-                },
+                }
+                .into(),
             },
         ),
     }));
@@ -13545,7 +13548,7 @@ fn dismissed_live_question_promotes_queued_live_question() {
         event: crate::task_runner::TaskEvent::Harness(
             crate::harness_adapters::HarnessStreamEvent::UserQuestion {
                 step_id: "plan".to_owned(),
-                user_question: HarnessUserQuestion {
+                batch: HarnessUserQuestion {
                     question: "Second question?".to_owned(),
                     options: vec![UserQuestionOption {
                         label: "Second answer".to_owned(),
@@ -13553,7 +13556,8 @@ fn dismissed_live_question_promotes_queued_live_question() {
                         recommended: true,
                     }],
                     kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
-                },
+                }
+                .into(),
             },
         ),
     }));
@@ -21178,7 +21182,7 @@ fn live_user_question_answer_sends_to_active_task_channel_without_resume() {
         event: crate::task_runner::TaskEvent::Harness(
             crate::harness_adapters::HarnessStreamEvent::UserQuestion {
                 step_id: "review".to_owned(),
-                user_question: HarnessUserQuestion {
+                batch: HarnessUserQuestion {
                     question: "Choose next.".to_owned(),
                     options: vec![UserQuestionOption {
                         label: "Continue".to_owned(),
@@ -21186,7 +21190,8 @@ fn live_user_question_answer_sends_to_active_task_channel_without_resume() {
                         recommended: true,
                     }],
                     kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
-                },
+                }
+                .into(),
             },
         ),
     }));
@@ -21320,6 +21325,82 @@ fn persisted_user_question_notes_are_saved_and_resume_is_queued_synchronously() 
             .values()
             .any(|active| active.task_id == Some(metadata.id))
     );
+}
+
+#[test]
+fn persisted_codex_question_rejects_delayed_answer_after_cli_advances_batch() {
+    for refresh in [false, true] {
+        let (_temp, root) = temp_root();
+        let run = waiting_question_task_with_id(
+            &root,
+            None,
+            "persisted Codex batch",
+            "ask",
+            "Choose an option.",
+            UserQuestionPresentation::Question,
+            OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+        );
+        let id = run.metadata.id;
+        let store = ArtifactStore::find_from(&root, id).unwrap();
+        let mut metadata = store.read_metadata().unwrap();
+        let step = Step::ask_user::<serde_json::Value>("ask", "Choose an option.", vec![]).unwrap();
+        metadata.graph = Some(
+            WorkflowGraph::builder()
+                .steps([step])
+                .final_step("ask")
+                .build()
+                .unwrap(),
+        );
+        store.replace_metadata(&metadata).unwrap();
+        let options = json!([
+            {"label":"First","recommended":true},
+            {"label":"Second","recommended":false}
+        ]);
+        // Identical question text and options still describe distinct decisions.
+        store
+            .write_question(
+                "ask",
+                &json!({
+                    "task_id": id,
+                    "step_id": "ask",
+                    "question": "Choose an option.",
+                    "presentation": UserQuestionPresentation::Question,
+                    "question_kind": "codex_app_server_user_input",
+                    "options": options,
+                    "remaining": [{
+                        "question":"Choose an option.",
+                        "kind":"codex_app_server_user_input",
+                        "options": options
+                    }],
+                    "output_schema": {}
+                }),
+            )
+            .unwrap();
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+        render_to_text(&mut app, 100, 30);
+        app.handle_user_question_key(
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        let deadline = app.pending_user_question_submission_deadline().unwrap();
+        crate::task_runner::answer_user_step(&root, id, "ask", json!({"answer":"First"})).unwrap();
+        if refresh {
+            app.refresh_tasks();
+            render_to_text(&mut app, 100, 30);
+        }
+        app.service_pending_user_question_submission(deadline, &app_tx, &log_tx)
+            .unwrap();
+        assert!(app.pending_user_question_submission.is_none());
+        assert_eq!(store.step_user_answers("ask").unwrap().len(), 1);
+        assert_eq!(
+            store.read_metadata().unwrap().status,
+            TaskStatus::WaitingForUser
+        );
+        assert!(app.pending_user_question_dialog().is_some());
+        assert!(app.active_tasks.is_empty());
+    }
 }
 
 #[test]
@@ -22188,7 +22269,7 @@ fn promoted_queued_user_question_accepts_input_immediately() {
         event: crate::task_runner::TaskEvent::Harness(
             crate::harness_adapters::HarnessStreamEvent::UserQuestion {
                 step_id: "review".to_owned(),
-                user_question: HarnessUserQuestion {
+                batch: HarnessUserQuestion {
                     question: "Second question?".to_owned(),
                     options: vec![UserQuestionOption {
                         label: "Second answer".to_owned(),
@@ -22196,7 +22277,8 @@ fn promoted_queued_user_question_accepts_input_immediately() {
                         recommended: true,
                     }],
                     kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
-                },
+                }
+                .into(),
             },
         ),
     }));
@@ -22265,7 +22347,7 @@ fn live_user_question_repeated_same_step_reopens_dialog() {
         event: crate::task_runner::TaskEvent::Harness(
             crate::harness_adapters::HarnessStreamEvent::UserQuestion {
                 step_id: "plan".to_owned(),
-                user_question: HarnessUserQuestion {
+                batch: HarnessUserQuestion {
                     question: "Second question?".to_owned(),
                     options: vec![UserQuestionOption {
                         label: "Second answer".to_owned(),
@@ -22273,7 +22355,8 @@ fn live_user_question_repeated_same_step_reopens_dialog() {
                         recommended: true,
                     }],
                     kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
-                },
+                }
+                .into(),
             },
         ),
     }));
@@ -22324,7 +22407,7 @@ fn dismissed_live_question_same_step_is_replaced_by_next_live_question() {
         event: crate::task_runner::TaskEvent::Harness(
             crate::harness_adapters::HarnessStreamEvent::UserQuestion {
                 step_id: "plan".to_owned(),
-                user_question: HarnessUserQuestion {
+                batch: HarnessUserQuestion {
                     question: "Second question?".to_owned(),
                     options: vec![UserQuestionOption {
                         label: "Second answer".to_owned(),
@@ -22332,7 +22415,8 @@ fn dismissed_live_question_same_step_is_replaced_by_next_live_question() {
                         recommended: true,
                     }],
                     kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
-                },
+                }
+                .into(),
             },
         ),
     }));
@@ -22388,7 +22472,7 @@ fn dismissed_live_question_different_step_does_not_hide_next_live_question() {
         event: crate::task_runner::TaskEvent::Harness(
             crate::harness_adapters::HarnessStreamEvent::UserQuestion {
                 step_id: "review".to_owned(),
-                user_question: HarnessUserQuestion {
+                batch: HarnessUserQuestion {
                     question: "Review question?".to_owned(),
                     options: vec![UserQuestionOption {
                         label: "Review answer".to_owned(),
@@ -22396,7 +22480,8 @@ fn dismissed_live_question_different_step_does_not_hide_next_live_question() {
                         recommended: true,
                     }],
                     kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
-                },
+                }
+                .into(),
             },
         ),
     }));
@@ -49743,9 +49828,7 @@ fn queue_tab_renders_recovery_lines_and_row_hitbox_height() {
         pooled_worktree_path: Some("pool/rehearsal".into()),
         resolved_patch_path: Some(".forgra/queue/resolved.patch".into()),
         failure_reason: Some("queue check failed".to_owned()),
-        pending_question: None,
-        question_answer: None,
-        direct_target: None,
+        ..Default::default()
     });
     item.ai_conflict_recovery_conflicted_paths = vec!["README.md".to_owned()];
     store.write_item(&item).unwrap();
@@ -59692,11 +59775,12 @@ fn seed_live_user_question(
         event: crate::task_runner::TaskEvent::Harness(
             crate::harness_adapters::HarnessStreamEvent::UserQuestion {
                 step_id: "plan".to_owned(),
-                user_question: HarnessUserQuestion {
+                batch: HarnessUserQuestion {
                     question: question.to_owned(),
                     options,
                     kind: crate::harness_adapters::HarnessQuestionKind::CodexUpdate,
-                },
+                }
+                .into(),
             },
         ),
     }));

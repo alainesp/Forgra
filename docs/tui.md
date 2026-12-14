@@ -68,7 +68,9 @@ In a fresh workspace, the workflow Git menu shows `Commit to: current branch`, `
 
 General Settings exposes `git`, `git_conflict_resolution`, `ask`, `plan`, `implement`, and `review` role profiles with harness, model, effort, Speed, and supported approval pickers. Speed is shown only for Codex profiles and offers Inherit (Codex default), Standard, and Fast. Fast is disabled with a capability explanation for catalog-known unsupported models but remains selectable when capability is unknown. Editing Ask persists `roles.ask` and its profile through the same trust synchronization used by the other roles. An untrusted Codex Full Access selection is shown as ignored until explicitly reselected and trusted.
 
-The Codex Git role defaults to `gpt-6.2-sol` with `high` effort for workflow Git steps, queue-generated commit messages, and the Git panel. Other Codex roles prefer `gpt-6.3-astra`. Conflict resolution, Ask, Plan, and Review default to `xhigh` effort, and Implement defaults to `high`.
+Codex prefers `gpt-6.3-astra` for general workflow steps and new interactive chats. Implement and the Default chat preset use `high` effort by default. Conflict resolution, Ask, Plan, and Review use `xhigh`, as do the Plan and Review chat presets.
+
+The Git role prefers `gpt-6.2-sol` with `high` effort for workflow Git steps, queue-generated commit messages, and the Git panel. [Onboarding](#onboarding-and-validation) uses `gpt-6.2-sol` with `high` effort for Codex check suggestions even when the Plan profile specifies a different model or effort.
 
 The workflow composer uses the selected target’s Git root for its profile and model catalog. An unset model takes the role’s preferred model when the catalog lists it or is empty. If a populated catalog omits it, Forgra uses the advertised default, then the first model if none is marked. With an empty catalog, the Git model pickers in Settings and the workflow composer offer both Sol and Astra.
 

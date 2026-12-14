@@ -3037,6 +3037,13 @@ impl QueueExecutor {
     }
 
     pub async fn drain(&self) -> Result<QueueDrainReport> {
+        self.drain_while(|| true).await
+    }
+
+    pub(crate) async fn drain_while(
+        &self,
+        can_start: impl Fn() -> bool,
+    ) -> Result<QueueDrainReport> {
         self.store.ensure()?;
         let acquired_lock = match QueueDrainLock::acquire(&self.store)? {
             QueueDrainLockAttempt::Acquired(acquired) => acquired,
@@ -3077,6 +3084,11 @@ impl QueueExecutor {
                 QueueDrainDecision::Empty => return Ok(report),
             };
 
+            // Check at the claim boundary, after queue I/O. An item already
+            // running must always finish, even if the caller defers new work.
+            if !can_start() {
+                return Ok(report);
+            }
             self.mark_running(&mut item)?;
             #[cfg(test)]
             if let Some(hook) = &self.before_execute_item {
@@ -8702,6 +8714,47 @@ mod tests {
         assert_eq!(
             store.read_item(pending_id).unwrap().status,
             QueueItemStatus::Pending
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_rechecks_permission_before_starting_newly_enqueued_item() {
+        use std::sync::atomic::AtomicBool;
+
+        let (_temp, root) = temp_git_repo();
+        let store = QueueStore::new(root.clone());
+        let first = enqueue_git_command(&root, vec!["status".to_owned()], false).unwrap();
+        let available = Arc::new(AtomicBool::new(true));
+        let gate = available.clone();
+        let executor = QueueExecutor::new(root.clone(), HarnessAdapterMap::new())
+            .with_before_execute_item(move |item| {
+                if item.id == first {
+                    gate.store(false, Ordering::Release);
+                    enqueue_git_command(&root, vec!["status".to_owned()], false).unwrap();
+                }
+            });
+        let can_start = || available.load(Ordering::Acquire);
+        let report = executor.drain_while(can_start).await.unwrap();
+        assert_eq!(report.processed, 1);
+        assert_eq!(
+            store.read_item(first).unwrap().status,
+            QueueItemStatus::Succeeded
+        );
+        let pending = store
+            .list_items()
+            .unwrap()
+            .into_iter()
+            .find(|item| item.id != first)
+            .unwrap();
+        assert_eq!(pending.status, QueueItemStatus::Pending);
+        assert!(pending.started_at.is_none());
+        assert_eq!(executor.drain_while(can_start).await.unwrap().processed, 0);
+
+        available.store(true, Ordering::Release);
+        assert_eq!(executor.drain_while(can_start).await.unwrap().processed, 1);
+        assert_eq!(
+            store.read_item(pending.id).unwrap().status,
+            QueueItemStatus::Succeeded
         );
     }
 

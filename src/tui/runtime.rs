@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(any(windows, test))]
+mod redraw_recovery;
+
 const TERMINAL_INPUT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub(in crate::tui) const COMPOSER_PASTE_ENTER_GUARD: Duration = Duration::from_millis(150);
 const RUNNING_ANIMATION_REDRAW_INTERVAL: Duration = Duration::from_millis(250);
@@ -1139,6 +1142,24 @@ async fn run_loop(
             }
         };
         if !skip_terminal_io && redraw.take_request() {
+            #[cfg(windows)]
+            if let Err(error) = draw_windows_frame(terminal, app, false) {
+                let outcome = redraw_recovery::recover(
+                    error,
+                    app,
+                    &app_tx,
+                    &mut app_rx,
+                    &mut composer_paste_enter_guard,
+                    |app| draw_windows_frame(terminal, app, true),
+                    || terminal_events.discard_unseen_input(),
+                )
+                .await?;
+                if outcome == redraw_recovery::Outcome::Quit {
+                    return Ok(RunLoopExit::Normal);
+                }
+                check_work_queues = true;
+            }
+            #[cfg(not(windows))]
             if let Err(error) = draw_tui_frame(terminal, app) {
                 let error = anyhow::Error::from(error);
                 #[cfg(unix)]

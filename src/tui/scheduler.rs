@@ -98,6 +98,9 @@ impl TuiApp {
     }
 
     fn try_start_hydrated_queued_tasks(&mut self, app_tx: &mpsc::UnboundedSender<TuiMessage>) {
+        if self.display_unavailable() {
+            return;
+        }
         if let Err(error) = self.refresh_dependency_waiting_tasks() {
             self.error_message = Some(format!("{error:#}"));
         }

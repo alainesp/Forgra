@@ -3086,7 +3086,7 @@ impl TuiApp {
         if !self.ensure_workspace_owner("run the queue") {
             return;
         }
-        if self.queue_worker_active {
+        if self.queue_worker_active || self.display_unavailable() {
             return;
         }
         if self.queue_paused {
@@ -3099,6 +3099,7 @@ impl TuiApp {
             return;
         }
         self.queue_worker_active = true;
+        let display_unavailable = self.display_unavailable.clone();
         let base = self.state_dir.clone();
         let options = QueueExecutorOptions {
             remote_push_after_task_delivery: self.remote_push_after_task_delivery,
@@ -3108,7 +3109,7 @@ impl TuiApp {
         tokio::spawn(async move {
             let result = QueueExecutor::new(base, HarnessAdapterMap::real())
                 .with_options(options)
-                .drain()
+                .drain_while(|| !display_unavailable.load(std::sync::atomic::Ordering::Acquire))
                 .await
                 .map_err(|error| format!("{error:#}"));
             let _ = tx.send(TuiMessage::QueueFinished { result });

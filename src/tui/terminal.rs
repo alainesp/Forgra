@@ -119,9 +119,25 @@ mod windows_terminal_mode {
     use super::*;
     use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Console::{
-        GetConsoleMode, GetStdHandle, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
-        SetConsoleMode,
+        CONSOLE_SCREEN_BUFFER_INFO, GetConsoleMode, GetConsoleScreenBufferInfo, GetStdHandle,
+        STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
     };
+
+    pub(super) fn viewport() -> Result<Rect> {
+        // Crossterm's size() opens CONOUT$ on every call. Borrow stdout instead.
+        let handle = console_handle(STD_OUTPUT_HANDLE)?;
+        let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
+        if unsafe { GetConsoleScreenBufferInfo(handle, &mut info) } == 0 {
+            return Err(io::Error::last_os_error()).context("GetConsoleScreenBufferInfo");
+        }
+        let window = info.srWindow;
+        Ok(Rect::new(
+            0,
+            0,
+            (i32::from(window.Right) - i32::from(window.Left) + 1) as u16,
+            (i32::from(window.Bottom) - i32::from(window.Top) + 1) as u16,
+        ))
+    }
 
     pub(super) fn input_mode() -> Result<u32> {
         console_mode(STD_INPUT_HANDLE).context("get console input mode")
@@ -280,6 +296,7 @@ pub(in crate::tui) struct WindowsVtInputConverter {
     pending_vt_report: Vec<u8>,
     bracketed_paste_active: bool,
     bracketed_paste_marker_match: usize,
+    discarding_paste: bool,
 }
 
 #[cfg(any(windows, test))]
@@ -299,6 +316,7 @@ impl WindowsVtInputConverter {
             pending_vt_report: Vec::new(),
             bracketed_paste_active: false,
             bracketed_paste_marker_match: 0,
+            discarding_paste: false,
         }
     }
 
@@ -354,6 +372,37 @@ impl WindowsVtInputConverter {
         events
     }
 
+    fn discard_pending(&mut self) {
+        // The SGR probe can still hold ESC or ESC [ from either paste marker.
+        for byte in std::mem::take(&mut self.pending_sgr_mouse_report) {
+            self.update_bracketed_paste_state(byte);
+        }
+        *self = Self {
+            bracketed_paste_active: self.bracketed_paste_active,
+            bracketed_paste_marker_match: self.bracketed_paste_marker_match,
+            discarding_paste: self.bracketed_paste_active || self.bracketed_paste_marker_match != 0,
+            ..Self::new()
+        };
+    }
+
+    // Scan stale input without buffering its text in the termwiz parser.
+    // Focus reports share the ESC [ prefix with the paste start marker.
+    fn discard_byte(&mut self, byte: u8) -> Option<Event> {
+        let focus = if !self.bracketed_paste_active && self.bracketed_paste_marker_match == 2 {
+            match byte {
+                b'I' => Some(Event::FocusGained),
+                b'O' => Some(Event::FocusLost),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        self.update_bracketed_paste_state(byte);
+        self.discarding_paste =
+            self.bracketed_paste_active || self.bracketed_paste_marker_match != 0;
+        focus
+    }
+
     #[cfg(windows)]
     fn clear_pending_utf16_surrogate(&mut self) {
         self.pending_utf16_surrogate = None;
@@ -393,7 +442,20 @@ impl WindowsVtInputConverter {
 
         for &byte in bytes {
             let in_bracketed_paste = self.bracketed_paste_active;
-            self.update_bracketed_paste_state(byte);
+            // A new ESC outside a paste starts a fresh report, even if the
+            // discarded input ended with a partial start marker.
+            if self.discarding_paste && (in_bracketed_paste || byte != b'\x1b') {
+                if let Some(focus) = self.discard_byte(byte) {
+                    events.push(focus);
+                    continue;
+                }
+                if in_bracketed_paste || self.discarding_paste {
+                    continue;
+                }
+            } else {
+                self.discarding_paste = false;
+                self.update_bracketed_paste_state(byte);
+            }
 
             if in_bracketed_paste {
                 termwiz_bytes.push(byte);
@@ -474,7 +536,7 @@ impl WindowsVtInputConverter {
     }
 
     fn reset_inactive_bracketed_paste_marker(&mut self) {
-        if !self.bracketed_paste_active {
+        if !self.bracketed_paste_active && !self.discarding_paste {
             self.bracketed_paste_marker_match = 0;
         }
     }
@@ -764,6 +826,7 @@ fn usize_to_terminal_coord(value: usize) -> u16 {
     value.min(u16::MAX as usize) as u16
 }
 
+#[cfg(any(not(windows), all(test, feature = "tui-harness-tests")))]
 pub(super) fn draw_tui_frame<B>(
     terminal: &mut Terminal<B>,
     app: &mut TuiApp,
@@ -777,6 +840,49 @@ where
         terminal.set_cursor_position(target)?;
         terminal.show_cursor()?;
         terminal.backend_mut().flush()?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn draw_windows_frame(
+    terminal: &mut TuiTerminal,
+    app: &mut TuiApp,
+    repaint: bool,
+) -> Result<()> {
+    draw_console_frame(terminal, app, repaint, windows_terminal_mode::viewport)
+}
+
+#[cfg(any(windows, all(test, feature = "tui-harness-tests")))]
+pub(super) fn draw_console_frame<B: ratatui::backend::Backend<Error = io::Error>>(
+    terminal: &mut Terminal<B>,
+    app: &mut TuiApp,
+    repaint: bool,
+    viewport: impl FnOnce() -> Result<Rect>,
+) -> Result<()> {
+    terminal
+        .hide_cursor()
+        .context("hide cursor before redraw")?;
+    let area = viewport().context("measure console viewport")?;
+    // Use Ratatui's manual draw path to avoid a second size query. A failed
+    // flush may have swapped buffers already, or left a partial frame in either.
+    if repaint || area != terminal.get_frame().area() {
+        terminal.resize(area).context("resize and clear console")?;
+        terminal.current_buffer_mut().reset();
+    }
+    app.render(&mut terminal.get_frame());
+    terminal
+        .apply_buffer()
+        .context("draw and flush console frame")?;
+    if let Some(target) = app.cursor_target() {
+        terminal
+            .set_cursor_position(target)
+            .context("position console cursor")?;
+        terminal.show_cursor().context("show console cursor")?;
+        terminal
+            .backend_mut()
+            .flush()
+            .context("flush console cursor")?;
     }
     Ok(())
 }
@@ -797,6 +903,10 @@ impl TerminalEventReader {
         Ok(Self {
             inner: windows_terminal_events::WindowsTerminalEventReader::new()?,
         })
+    }
+
+    pub(super) fn discard_unseen_input(&mut self) -> Result<()> {
+        self.inner.discard_unseen_input()
     }
 
     fn poll(&mut self, timeout: Duration) -> Result<bool> {
@@ -912,6 +1022,59 @@ mod windows_terminal_events {
             }
         }
 
+        pub(super) fn discard_unseen_input(&mut self) -> Result<()> {
+            self.discard_pending();
+            // Drain a snapshot so continuous input cannot stall recovery. A
+            // blind flush would also lose focus changes and paste boundaries.
+            let mut remaining = self.available_records()?;
+            while remaining > 0 {
+                let records = self.read_records(remaining.min(128))?;
+                if records.is_empty() {
+                    break;
+                }
+                remaining -= records.len() as DWORD;
+                for record in records {
+                    self.discard_record(&record);
+                }
+            }
+            Ok(())
+        }
+
+        fn discard_pending(&mut self) {
+            self.converter.discard_pending();
+            self.flush_deadline = None;
+            self.native_mouse = NativeMouseButtons::default();
+            let focus = self
+                .pending
+                .drain(..)
+                .rfind(|event| matches!(event, Event::FocusGained | Event::FocusLost));
+            self.pending.extend(focus);
+        }
+
+        fn discard_record(&mut self, record: &INPUT_RECORD) {
+            let focus = match record.EventType {
+                FOCUS_EVENT => Some(focus_event(record)),
+                KEY_EVENT => {
+                    let key = unsafe { record.Event.KeyEvent() };
+                    let unit = unsafe { *key.uChar.UnicodeChar() };
+                    if key.bKeyDown == 0 || unit == 0 {
+                        return;
+                    }
+                    let byte = u8::try_from(unit).unwrap_or(0);
+                    let mut focus = None;
+                    for _ in 0..key.wRepeatCount.max(1) {
+                        focus = self.converter.discard_byte(byte).or(focus);
+                    }
+                    focus
+                }
+                _ => None,
+            };
+            if let Some(focus) = focus {
+                self.pending.clear();
+                self.pending.push_back(focus);
+            }
+        }
+
         pub(super) fn poll(&mut self, timeout: Duration) -> Result<bool> {
             if !self.pending.is_empty() {
                 return Ok(true);
@@ -1002,14 +1165,7 @@ mod windows_terminal_events {
                         windows_resize_coord(resize.dwSize.Y),
                     ));
                 }
-                FOCUS_EVENT => {
-                    let focus = unsafe { record.Event.FocusEvent() };
-                    events.push(if focus.bSetFocus != FALSE {
-                        Event::FocusGained
-                    } else {
-                        Event::FocusLost
-                    });
-                }
+                FOCUS_EVENT => events.push(focus_event(record)),
                 _ => {}
             }
             Ok(())
@@ -1033,7 +1189,9 @@ mod windows_terminal_events {
             }
 
             self.converter.clear_pending_utf16_surrogate();
-            if let Some(event) = native_key_event(key) {
+            if !self.converter.bracketed_paste_active
+                && let Some(event) = native_key_event(key)
+            {
                 events.extend(std::iter::repeat_n(
                     Event::Key(event),
                     repeat_count as usize,
@@ -1134,6 +1292,14 @@ mod windows_terminal_events {
             } else {
                 None
             }
+        }
+    }
+
+    fn focus_event(record: &INPUT_RECORD) -> Event {
+        if unsafe { record.Event.FocusEvent() }.bSetFocus != FALSE {
+            Event::FocusGained
+        } else {
+            Event::FocusLost
         }
     }
 
@@ -1241,6 +1407,57 @@ mod windows_terminal_events {
                 unsafe { *key.uChar.UnicodeChar_mut() = unit };
                 reader.convert_key_record(&key, events);
             }
+        }
+
+        fn discard_keys(reader: &mut WindowsTerminalEventReader, text: &str) {
+            let mut record: INPUT_RECORD = unsafe { std::mem::zeroed() };
+            record.EventType = KEY_EVENT;
+            for unit in text.encode_utf16() {
+                let key = unsafe { record.Event.KeyEvent_mut() };
+                key.bKeyDown = 1;
+                unsafe { *key.uChar.UnicodeChar_mut() = unit };
+                reader.discard_record(&record);
+            }
+        }
+
+        #[test]
+        fn redraw_recovery_keeps_latest_native_or_vt_focus_without_actions() {
+            let mut reader = idle_reader();
+            reader.pending.push_back(Event::Key(KeyCode::Enter.into()));
+            reader.discard_pending();
+            discard_keys(&mut reader, "y\r\x1b[O");
+            assert_eq!(reader.pending, [Event::FocusLost]);
+
+            let mut focus: INPUT_RECORD = unsafe { std::mem::zeroed() };
+            focus.EventType = FOCUS_EVENT;
+            unsafe { focus.Event.FocusEvent_mut() }.bSetFocus = 1;
+            reader.discard_record(&focus);
+            reader.discard_pending();
+            discard_keys(&mut reader, "\x1b[200~\x1b[O\r\x1b[201~");
+            assert_eq!(reader.pending, [Event::FocusGained]);
+            assert!(reader.poll(Duration::ZERO).unwrap());
+
+            discard_keys(&mut reader, "\x1b[");
+            reader.discard_pending();
+            discard_keys(&mut reader, "O\r");
+            assert_eq!(reader.pending, [Event::FocusLost]);
+        }
+
+        #[test]
+        fn redraw_recovery_discards_native_enter_until_paste_ends() {
+            let mut reader = idle_reader();
+            let mut events = Vec::new();
+            send_keys(&mut reader, "\x1b[200~text", &mut events);
+            reader.discard_pending();
+            discard_keys(&mut reader, "more text");
+            let mut enter: KEY_EVENT_RECORD = unsafe { std::mem::zeroed() };
+            enter.bKeyDown = 1;
+            enter.wVirtualKeyCode = winuser::VK_RETURN as u16;
+            reader.convert_key_record(&enter, &mut events);
+            send_keys(&mut reader, "y\r\x1b[201~", &mut events);
+            assert!(events.is_empty());
+            reader.convert_key_record(&enter, &mut events);
+            assert_eq!(events, [Event::Key(KeyCode::Enter.into())]);
         }
 
         #[test]
@@ -1486,6 +1703,55 @@ mod terminal_mode_tests {
         let events = converter.parse_bytes(b"second\x1b[201~", false);
 
         assert_eq!(events, vec![Event::Paste("first\nsecond".to_owned())]);
+    }
+
+    #[test]
+    fn windows_vt_redraw_recovery_discards_paste_across_marker_splits() {
+        let paste = b"\x1b[200~y\r\x1b[I\x1b[57414u\x1b[201~";
+        for split in 1..=paste.len() {
+            let mut converter = WindowsVtInputConverter::new();
+            for &byte in &paste[..split] {
+                converter.parse_utf16_unit(byte.into(), KeyModifiers::NONE, true);
+            }
+            converter.discard_pending();
+            assert!(converter.flush().is_empty());
+            let mut events = converter.parse_bytes(&paste[split..], false);
+            events.extend(converter.parse_bytes(b"x\x1b[200~fresh\x1b[201~", false));
+            assert_eq!(
+                events,
+                [
+                    Event::Key(KeyCode::Char('x').into()),
+                    Event::Paste("fresh".into())
+                ],
+                "split at byte {split}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_vt_redraw_recovery_accepts_fresh_input_after_stale_escape() {
+        let mut converter = WindowsVtInputConverter::new();
+        converter.parse_utf16_unit(0x1b, KeyModifiers::NONE, true);
+        converter.discard_pending();
+        assert_eq!(
+            converter.parse_bytes(b"\x1b[200~fresh\x1b[201~", false),
+            [Event::Paste("fresh".into())]
+        );
+    }
+
+    #[test]
+    fn windows_vt_redraw_recovery_tracks_pastes_started_during_discard() {
+        let mut converter = WindowsVtInputConverter::new();
+        for chunk in [b"\x1b[20".as_slice(), b"0~\x1b[O\r", b"\x1b[20"] {
+            converter.discard_pending();
+            for &byte in chunk {
+                assert!(converter.discard_byte(byte).is_none());
+            }
+        }
+        assert_eq!(
+            converter.parse_bytes(b"1~x", false),
+            [Event::Key(KeyCode::Char('x').into())]
+        );
     }
 
     #[test]

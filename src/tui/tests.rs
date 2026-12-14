@@ -3,9 +3,8 @@ mod antigravity_limits;
 mod banked_reset;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::convert::Infallible;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -26478,6 +26477,58 @@ fn scheduler_limit_risk_waiting_state_renders_in_ui() {
     assert!(
         dashboard_text.contains("WAITING FOR LIMIT CONFIRMATION"),
         "{dashboard_text}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn redraw_recovery_defers_workflow_and_delivery_starts() {
+    use super::scheduler::ActiveTaskPhase;
+    let (_temp, root) = temp_root();
+    let (mut app, tx, _) = test_app_with_channels(root.clone());
+    let candidate = queued_recent_task(&root, "ask", OffsetDateTime::UNIX_EPOCH);
+    write_resume_manifest(&candidate);
+    app.recent_tasks = vec![candidate.clone()];
+    let key = insert_scheduler_task(&mut app, &candidate, ActiveTaskPhase::Queued);
+    app.queue_items = vec![test_queue_item("pending")];
+    app.set_display_unavailable(true);
+    app.try_start_queued_tasks(&tx);
+    app.start_queue_worker_if_needed(&tx);
+    assert_eq!(app.active_tasks[&key].phase, ActiveTaskPhase::Queued);
+    assert!(!app.queue_worker_active);
+
+    app.set_display_unavailable(false);
+    app.try_start_queued_tasks(&tx);
+    app.start_queue_worker_if_needed(&tx);
+    assert_eq!(app.active_tasks[&key].phase, ActiveTaskPhase::Running);
+    assert!(app.queue_worker_active);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn redraw_recovery_stops_an_already_spawned_worker_before_its_first_claim() {
+    let (_temp, root) = temp_git_root();
+    let id = enqueue_git_command(&root, vec!["status".to_owned()], false).unwrap();
+    let mut app = test_app(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let store = QueueStore::new(root);
+    app.start_queue_worker_if_needed(&tx);
+    assert!(app.queue_worker_active);
+    // This runtime won't poll the spawned worker until we yield below.
+    app.set_display_unavailable(true);
+    app.handle_tui_message(rx.recv().await.unwrap());
+    assert!(!app.queue_worker_active);
+    assert_ne!(app.status_message.as_deref(), Some("queue drained"));
+    assert_eq!(
+        store.read_item(id).unwrap().status,
+        QueueItemStatus::Pending
+    );
+
+    app.set_display_unavailable(false);
+    app.start_queue_worker_if_needed(&tx);
+    assert!(app.queue_worker_active);
+    app.handle_tui_message(rx.recv().await.unwrap());
+    assert_eq!(
+        store.read_item(id).unwrap().status,
+        QueueItemStatus::Succeeded
     );
 }
 
@@ -59916,6 +59967,7 @@ enum RecordingBackendCall {
 struct RecordingBackend {
     inner: TestBackend,
     calls: Vec<RecordingBackendCall>,
+    fail_next: Option<RecordingBackendCall>,
 }
 
 impl RecordingBackend {
@@ -59923,6 +59975,7 @@ impl RecordingBackend {
         Self {
             inner: TestBackend::new(width, height),
             calls: Vec::new(),
+            fail_next: None,
         }
     }
 
@@ -59933,31 +59986,40 @@ impl RecordingBackend {
     fn clear_calls(&mut self) {
         self.calls.clear();
     }
+
+    fn record(&mut self, call: RecordingBackendCall) -> io::Result<()> {
+        self.calls.push(call);
+        if self.fail_next == Some(call) {
+            self.fail_next = None;
+            return Err(io::Error::from_raw_os_error(1450));
+        }
+        Ok(())
+    }
 }
 
 impl Backend for RecordingBackend {
-    type Error = Infallible;
+    type Error = io::Error;
 
     fn draw<'a, I>(&mut self, content: I) -> std::result::Result<(), Self::Error>
     where
         I: Iterator<Item = (u16, u16, &'a Cell)>,
     {
-        self.calls.push(RecordingBackendCall::Draw);
-        self.inner.draw(content)
+        self.record(RecordingBackendCall::Draw)?;
+        self.inner.draw(content).map_err(io::Error::other)
     }
 
     fn hide_cursor(&mut self) -> std::result::Result<(), Self::Error> {
-        self.calls.push(RecordingBackendCall::HideCursor);
-        self.inner.hide_cursor()
+        self.record(RecordingBackendCall::HideCursor)?;
+        self.inner.hide_cursor().map_err(io::Error::other)
     }
 
     fn show_cursor(&mut self) -> std::result::Result<(), Self::Error> {
-        self.calls.push(RecordingBackendCall::ShowCursor);
-        self.inner.show_cursor()
+        self.record(RecordingBackendCall::ShowCursor)?;
+        self.inner.show_cursor().map_err(io::Error::other)
     }
 
     fn get_cursor_position(&mut self) -> std::result::Result<Position, Self::Error> {
-        self.inner.get_cursor_position()
+        self.inner.get_cursor_position().map_err(io::Error::other)
     }
 
     fn set_cursor_position<P: Into<Position>>(
@@ -59965,32 +60027,90 @@ impl Backend for RecordingBackend {
         position: P,
     ) -> std::result::Result<(), Self::Error> {
         let position = position.into();
-        self.calls.push(RecordingBackendCall::SetCursorPosition(
+        self.record(RecordingBackendCall::SetCursorPosition(
             position.x, position.y,
-        ));
-        self.inner.set_cursor_position(position)
+        ))?;
+        self.inner
+            .set_cursor_position(position)
+            .map_err(io::Error::other)
     }
 
     fn clear(&mut self) -> std::result::Result<(), Self::Error> {
-        self.inner.clear()
+        self.inner.clear().map_err(io::Error::other)
     }
 
     fn clear_region(&mut self, clear_type: ClearType) -> std::result::Result<(), Self::Error> {
-        self.inner.clear_region(clear_type)
+        self.inner
+            .clear_region(clear_type)
+            .map_err(io::Error::other)
     }
 
     fn size(&self) -> std::result::Result<Size, Self::Error> {
-        self.inner.size()
+        self.inner.size().map_err(io::Error::other)
     }
 
     fn window_size(&mut self) -> std::result::Result<WindowSize, Self::Error> {
-        self.inner.window_size()
+        self.inner.window_size().map_err(io::Error::other)
     }
 
     fn flush(&mut self) -> std::result::Result<(), Self::Error> {
-        self.calls.push(RecordingBackendCall::Flush);
-        self.inner.flush()
+        self.record(RecordingBackendCall::Flush)?;
+        self.inner.flush().map_err(io::Error::other)
     }
+}
+
+#[test]
+fn redraw_recovery_restores_frame_and_cursor_after_console_failures() {
+    use super::terminal::draw_console_frame;
+    use RecordingBackendCall::*;
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.terminal_focused = true;
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Prompt;
+    app.composer.caret_epoch = Instant::now() + Duration::from_secs(60);
+    let mut terminal = Terminal::new(RecordingBackend::new(100, 24)).unwrap();
+    let viewport = || Ok(Rect::new(0, 0, 100, 24));
+    draw_console_frame(&mut terminal, &mut app, false, viewport).unwrap();
+    let expected = terminal.backend().inner.buffer().clone();
+    let cursor = app.cursor_target().unwrap();
+
+    for (failure, operation) in [
+        (None, "measure console viewport"),
+        (Some(HideCursor), "hide cursor"),
+        (Some(Draw), "draw and flush"),
+        (Some(Flush), "draw and flush"),
+        (
+            Some(SetCursorPosition(cursor.x, cursor.y)),
+            "position console cursor",
+        ),
+        (Some(ShowCursor), "show console cursor"),
+    ] {
+        terminal.backend_mut().fail_next = failure;
+        let error = draw_console_frame(&mut terminal, &mut app, false, || {
+            if failure.is_none() {
+                return Err(io::Error::from_raw_os_error(1450).into());
+            }
+            viewport()
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains(operation), "{error:#}");
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+            Some(1450)
+        );
+        // Simulate lost output even when Ratatui already swapped its buffers.
+        terminal.backend_mut().clear().unwrap();
+        draw_console_frame(&mut terminal, &mut app, true, viewport).unwrap();
+        let backend = &terminal.backend().inner;
+        backend.assert_buffer(&expected);
+        assert!(backend.cursor_visible());
+        assert_eq!(backend.cursor_position(), cursor);
+    }
+    terminal.backend_mut().inner.resize(86, 20);
+    let smaller = Rect::new(0, 0, 86, 20);
+    draw_console_frame(&mut terminal, &mut app, false, || Ok(smaller)).unwrap();
+    assert_eq!(terminal.get_frame().area(), smaller);
 }
 
 #[test]

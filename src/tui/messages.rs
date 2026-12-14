@@ -293,7 +293,7 @@ impl TuiApp {
                         } else if reworked_count > 0 {
                             self.status_message =
                                 Some(format!("queue reworked {reworked_count} task(s)"));
-                        } else {
+                        } else if !self.display_unavailable() {
                             self.status_message = Some("queue drained".to_owned());
                         }
                     }

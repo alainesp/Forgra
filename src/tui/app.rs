@@ -1,5 +1,6 @@
 use super::dashboard::DashboardFrameCache;
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct TuiApp {
     pub(super) workflows: Vec<WorkflowSummary>,
@@ -145,6 +146,7 @@ pub struct TuiApp {
     pub(super) queue_paused: bool,
     pub(super) selected_queue_item: usize,
     pub(super) queue_worker_active: bool,
+    pub(super) display_unavailable: Arc<AtomicBool>,
     pub(super) selected_workflow: usize,
     pub(super) target_input: String,
     pub(super) workflow_target_git_root: Option<Utf8PathBuf>,
@@ -472,6 +474,7 @@ impl TuiApp {
             queue_paused,
             selected_queue_item: 0,
             queue_worker_active: false,
+            display_unavailable: Arc::default(),
             selected_workflow: 0,
             target_input,
             doctor_report: None,
@@ -506,6 +509,16 @@ impl TuiApp {
 }
 
 impl TuiApp {
+    pub(super) fn display_unavailable(&self) -> bool {
+        self.display_unavailable.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn set_display_unavailable(&self, unavailable: bool) {
+        self.display_unavailable
+            .store(unavailable, Ordering::Release);
+    }
+
     pub(in crate::tui) fn reset_cursor_target(&mut self) {
         self.cursor_target = None;
     }

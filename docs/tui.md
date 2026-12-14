@@ -45,6 +45,12 @@ Semantic transcript command events use a compact two-row presentation in saved p
 
 Crash reports are redacted Markdown under `.forgra/crashes/`; process logs are under `.forgra/logs/`. Reports from the last seven days produce a non-blocking startup warning and appear in Doctor with explicit deletion actions. Ordinary startup, task cleanup, and owner replacement do not hide or delete them.
 
+On Windows, if a redraw fails with error 1450 (insufficient system resources), Forgra retries after 50 ms and doubles the delay up to one second. Running workflows, onboarding checks, interactive sessions, and terminal processes continue. An active delivery can finish, but the queue waits for a successful full repaint before starting the next item. New workflows also wait for that repaint.
+
+Forgra keeps track of terminal focus while discarding keyboard, mouse, and paste input entered against the stale screen. If a bracketed paste crosses the repaint, Forgra discards the rest of the paste through its end marker. Wait for the display to recover before entering commands.
+
+If redraws keep failing for at least five seconds and no workers or live sessions remain, Forgra restores the terminal and reports the failure. Queued tasks and tasks whose workers exited while waiting for an answer remain resumable. The process log records the failed operation, retry timing, live worker count, and available Windows memory and handle statistics.
+
 ## Configuration boundaries
 
 Keep the four configuration/state files separate:

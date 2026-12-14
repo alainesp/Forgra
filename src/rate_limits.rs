@@ -404,6 +404,16 @@ impl CodexResetCredits {
         }
     }
 
+    pub(crate) fn is_known_empty(&self) -> bool {
+        match self.reported_available {
+            Some(count) => count == 0,
+            None => self
+                .credits
+                .as_ref()
+                .is_some_and(|credits| credits.iter().all(CodexResetCredit::is_unavailable)),
+        }
+    }
+
     fn displayable_credits(&self) -> impl Iterator<Item = &CodexResetCredit> {
         self.credits.iter().flatten().filter(|row| {
             row.status
@@ -734,6 +744,49 @@ mod tests {
 
     fn available_credit(id: &str, expiry: Value) -> Value {
         json!({"id": id, "status": "available", "resetType": "codexRateLimits", "expiresAt": expiry})
+    }
+
+    #[test]
+    fn reset_credits_known_empty_from_zero_count_or_unavailable_list() {
+        for payload in [
+            json!({"availableCount": 0}),
+            json!({"availableCount": 0, "credits": [available_credit("a", json!(1))]}),
+            json!({"credits": []}),
+            json!({"credits": [
+                {"status": "redeemed"}, {"status": "redeeming"},
+                {"status": "expired"}, {"status": "unavailable"}
+            ]}),
+            json!({"availableCount": "bad", "credits": []}),
+            json!({"availableCount": -1, "credits": [{"status": "expired"}]}),
+        ] {
+            assert!(
+                CodexResetCredits::from_payload(&payload).is_known_empty(),
+                "{payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_credits_positive_or_uncertain_balances_are_not_known_empty() {
+        for payload in [
+            json!({"availableCount": 1, "credits": []}),
+            json!({"availableCount": 2, "credits": [{"status": "redeemed"}]}),
+            json!({}),
+            json!({"availableCount": "0"}),
+            json!({"availableCount": 0.5, "credits": [{}]}),
+            json!({"credits": null}),
+            json!({"credits": {}}),
+            json!({"credits": [null]}),
+            json!({"credits": [{"status": "redeemed"}, {}]}),
+            json!({"credits": [{"status": "unknown"}]}),
+            json!({"credits": [{"expiresAt": 1}]}),
+            json!({"credits": [available_credit("past", json!(1))]}),
+        ] {
+            assert!(
+                !CodexResetCredits::from_payload(&payload).is_known_empty(),
+                "{payload}"
+            );
+        }
     }
 
     fn banked_reset_choice(

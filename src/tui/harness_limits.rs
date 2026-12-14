@@ -4,8 +4,8 @@ use crate::codex_app_server::{CodexAppServerMethodRejected, CodexAppServerMethod
 use crate::codex_process_pool::CodexProcessPool;
 use crate::project_environment::ProjectCommandEnvironment;
 use crate::rate_limits::{
-    CODEX_FIVE_HOUR_WINDOW_MINS, CODEX_LIMITS_TIMEOUT, CODEX_WEEKLY_WINDOW_MINS, CreditExpiry,
-    ProviderRateLimitDetails, SelectedResetCredit, parse_codex_rate_limit_payload,
+    CODEX_FIVE_HOUR_WINDOW_MINS, CODEX_LIMITS_TIMEOUT, CODEX_WEEKLY_WINDOW_MINS, CodexResetCredits,
+    CreditExpiry, ProviderRateLimitDetails, SelectedResetCredit, parse_codex_rate_limit_payload,
     read_codex_rate_limits,
 };
 pub(super) use antigravity::AntigravityLimits;
@@ -174,7 +174,7 @@ pub(super) fn harness_limits_footer_spans_at(
 
 pub(super) enum HarnessLimitsDetailRow {
     Text(String),
-    ResetCredits,
+    ResetCredits { known_empty: bool },
 }
 
 impl HarnessLimitsDetailRow {
@@ -183,7 +183,10 @@ impl HarnessLimitsDetailRow {
             .fg(palette.accent)
             .add_modifier(Modifier::BOLD);
         match self {
-            Self::ResetCredits => Line::from(vec![
+            Self::ResetCredits { known_empty: true } => {
+                Line::from(Span::styled("No Reset Credits", heading))
+            }
+            Self::ResetCredits { known_empty: false } => Line::from(vec![
                 Span::styled("Reset Credits", heading),
                 Span::raw("  "),
                 Span::styled(BANKED_RESET_BUTTON, button_style),
@@ -263,7 +266,7 @@ fn harness_limits_detail_rows_at(
         .iter()
         .any(|entry| entry.harness == HarnessKind::Codex)
     {
-        lines.push(HarnessLimitsDetailRow::ResetCredits);
+        lines.push(HarnessLimitsDetailRow::ResetCredits { known_empty: false });
     }
     lines
 }
@@ -275,7 +278,7 @@ fn harness_limit_detail_rows_for_entry(
     use HarnessLimitsDetailRow::{ResetCredits, Text};
 
     let mut lines = vec![Text(harness_limit_detail_header(entry.harness).to_owned())];
-    match &entry.status {
+    let reset_credits = match &entry.status {
         HarnessLimitStatus::CodexUsage(limits) => {
             for window in codex_usage_windows(limits) {
                 lines.push(Text(format!(
@@ -288,15 +291,20 @@ fn harness_limit_detail_rows_for_entry(
             if limits.is_reached() {
                 lines.push(Text("  Rate Limit Reached".to_owned()));
             }
+            Some(&limits.reset_credits)
         }
         HarnessLimitStatus::Error { message } => {
             lines.push(Text(format!("  error: {message}")));
+            None
         }
-    }
+    };
     if entry.harness == HarnessKind::Codex {
-        lines.push(ResetCredits);
-        if let HarnessLimitStatus::CodexUsage(limits) = &entry.status {
-            for expiry in limits.reset_credits.expiries_at_epoch_secs() {
+        let known_empty = reset_credits.is_some_and(CodexResetCredits::is_known_empty);
+        lines.push(ResetCredits { known_empty });
+        if let Some(credits) = reset_credits
+            && !known_empty
+        {
+            for expiry in credits.expiries_at_epoch_secs() {
                 lines.push(Text(format!(
                     "  expires {} ({})",
                     reset_credit_expiry_date_text(expiry),

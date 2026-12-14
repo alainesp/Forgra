@@ -24474,15 +24474,31 @@ fn harness_limits_detail_lines_show_reset_credit_expiry() {
 }
 
 #[test]
-fn harness_limits_detail_lines_use_the_same_heading_for_every_balance() {
+fn harness_limits_detail_lines_hide_the_reset_button_only_for_known_empty_balances() {
     let now = time::macros::datetime!(2026-07-08 12:00 UTC).unix_timestamp();
-    for count in [Some(2), Some(0), None] {
+    let with_button = "Reset Credits  [ Use banked reset ]";
+    for (credits, expected) in [
+        (json!({"availableCount": 0}), "No Reset Credits"),
+        (json!({"credits": []}), "No Reset Credits"),
+        (
+            json!({"credits": [{"status": "redeemed"}]}),
+            "No Reset Credits",
+        ),
+        (json!({"availableCount": 2, "credits": []}), with_button),
+        (json!({"credits": [{}]}), with_button),
+        (json!({}), with_button),
+    ] {
+        let limits = parse_codex_rate_limit_payload(&json!({
+            "rateLimits": {"secondary": {"windowDurationMins": 10080, "usedPercent": 34}},
+            "rateLimitResetCredits": credits,
+        }))
+        .unwrap();
         let entries = [HarnessLimitEntry {
             harness: HarnessKind::Codex,
-            status: codex_usage_status_with_reset_credits(12.0, 34.0, None, None, false, count),
+            status: HarnessLimitStatus::CodexUsage(limits),
         }];
         let lines = harness_limits_detail_lines_at(&entries, false, None, None, now);
-        assert_eq!(lines.last().unwrap(), "Reset Credits  [ Use banked reset ]");
+        assert_eq!(lines.last().unwrap(), expected, "{credits}");
         assert!(
             !lines
                 .iter()

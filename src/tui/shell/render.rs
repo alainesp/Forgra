@@ -1720,11 +1720,16 @@ impl TuiApp {
                     .detail_rows(OffsetDateTime::now_utc().unix_timestamp()),
             );
         }
-        let button_index = detail
+        let reset_index = detail
             .iter()
-            .position(|line| matches!(line, HarnessLimitsDetailRow::ResetCredits));
-        let enabled = self.banked_reset_choice().is_ok();
-        let button_style = if enabled {
+            .position(|row| matches!(row, HarnessLimitsDetailRow::ResetCredits { .. }));
+        let button_index = reset_index.filter(|&index| {
+            matches!(
+                detail[index],
+                HarnessLimitsDetailRow::ResetCredits { known_empty: false }
+            ) && self.banked_reset_choice().is_ok()
+        });
+        let button_style = if button_index.is_some() {
             self.palette.selection_style()
         } else {
             self.palette.muted_style()
@@ -1733,7 +1738,7 @@ impl TuiApp {
             .into_iter()
             .map(|line| line.into_line(self.palette, button_style))
             .collect();
-        if let Some(index) = button_index
+        if let Some(index) = reset_index
             && let Some(message) = &self.banked_reset_message
         {
             lines.insert(index + 1, Line::from(format!("  {message}")));
@@ -1744,7 +1749,7 @@ impl TuiApp {
         let mut button_cells = Vec::new();
         for (index, line) in lines.iter().enumerate() {
             for row in soft_wrap_line(line, content_width) {
-                if Some(index) == button_index && enabled {
+                if Some(index) == button_index {
                     let mut x = 0;
                     for span in &row.spans {
                         let width = span.width() as u16;

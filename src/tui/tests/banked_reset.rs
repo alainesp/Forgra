@@ -1,5 +1,93 @@
 use super::*;
 
+#[test]
+fn harness_limits_banked_reset_tracks_balance_in_both_dialogs() {
+    let refresh = |app: &mut TuiApp, count: Option<u64>| {
+        let generation = app.begin_harness_limits_refresh();
+        // Keep the same dated credit even when the reported count drops to zero.
+        let limits = parse_codex_rate_limit_payload(&json!({
+            "rateLimits": {"secondary": {"windowDurationMins": 10080, "usedPercent": 95}},
+            "rateLimitResetCredits": {"availableCount": count, "credits": [{
+                "id": "first", "status": "available", "resetType": "codexRateLimits",
+                "expiresAt": 4102444800_i64
+            }]}
+        }))
+        .unwrap();
+        app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::HarnessLimits(
+            generation,
+            HarnessLimitsRefresh {
+                entries: Some(vec![HarnessLimitEntry {
+                    harness: HarnessKind::Codex,
+                    status: HarnessLimitStatus::CodexUsage(limits),
+                }]),
+                warning: None,
+            },
+        )));
+    };
+    for (view, outcome) in [
+        (LimitsView::Codex, "Reset applied."),
+        (LimitsView::Overview, "Reset request rejected."),
+    ] {
+        let (_temp, root) = temp_root();
+        let (mut app, tx, logs) = test_app_with_channels(root);
+        let enter = |app: &mut TuiApp| {
+            app.handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &tx,
+                &logs,
+            )
+            .unwrap();
+        };
+        app.open_limits_view(Rect::default(), view);
+        refresh(&mut app, None);
+        let button_row = "Reset Credits  [ Use banked reset ]";
+        let buffer = render_to_buffer(&mut app, 100, 30);
+        assert_eq!(
+            buffer_fragment_style(&buffer, button_row, BANKED_RESET_BUTTON),
+            (app.palette.muted, Modifier::empty())
+        );
+        assert!(app.layout.banked_reset_hits.is_empty());
+        enter(&mut app);
+        assert!(!app.confirming_banked_reset());
+
+        refresh(&mut app, Some(1));
+        let text = render_to_text(&mut app, 100, 30);
+        assert!(text.contains(button_row) && text.contains("  expires "));
+        assert_eq!(app.layout.banked_reset_hits.len(), 1);
+        app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::BankedResetOutcome(
+            outcome.to_owned(),
+        )));
+        refresh(&mut app, Some(0));
+        let buffer = render_to_buffer(&mut app, 100, 30);
+        let heading = "No Reset Credits";
+        let style = buffer_fragment_style(&buffer, heading, heading);
+        let codex_style = buffer_fragment_style(&buffer, "Codex Usage", "Codex Usage");
+        assert_eq!(style, codex_style);
+        assert_eq!(style.0, app.palette.accent);
+        assert!(style.1.contains(Modifier::BOLD));
+        let row = row_containing(&buffer, heading).unwrap();
+        assert_eq!(row_containing(&buffer, outcome), Some(row + 1));
+        let text = buffer_to_text(&buffer);
+        assert!(!text.contains("Use banked reset"));
+        assert!(!text.contains("  expires "));
+        assert!(app.layout.banked_reset_hits.is_empty());
+        enter(&mut app);
+        assert!(!app.confirming_banked_reset());
+
+        refresh(&mut app, Some(1));
+        let buffer = render_to_buffer(&mut app, 100, 30);
+        let (x, y) = buffer_fragment_position(&buffer, button_row, BANKED_RESET_BUTTON);
+        let button = Rect::new(x, y, BANKED_RESET_BUTTON.len() as u16, 1);
+        assert_eq!(app.layout.banked_reset_hits, [button]);
+        assert_button_focused(&buffer, &app, button);
+        enter(&mut app);
+        assert!(render_to_text(&mut app, 100, 30).contains("Use one banked reset?"));
+        refresh(&mut app, Some(0));
+        assert!(render_to_text(&mut app, 100, 30).contains("Use one banked reset?"));
+        assert!(app.confirming_banked_reset());
+    }
+}
+
 #[tokio::test]
 async fn harness_limits_banked_reset_confirms_rechecks_and_refreshes() {
     let (_temp, root) = temp_root();
@@ -143,7 +231,9 @@ async fn harness_limits_banked_reset_confirms_rechecks_and_refreshes() {
         "Cancel is initially focused"
     );
 
-    for changed in [snapshot(94, "first"), snapshot(95, "new")] {
+    let mut empty = initial.clone();
+    empty["rateLimitResetCredits"] = json!({"availableCount": 0, "credits": []});
+    for changed in [snapshot(94, "first"), snapshot(95, "new"), empty] {
         seed(&mut app);
         key(&mut app, KeyCode::Enter);
         assert!(app.confirming_banked_reset());
@@ -170,7 +260,7 @@ async fn harness_limits_banked_reset_confirms_rechecks_and_refreshes() {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
     };
-    assert_eq!(requests().len(), 2);
+    assert_eq!(requests().len(), 3);
     let mut keys = BTreeSet::new();
     for (outcome, expected) in [
         ("reset", "Reset applied"),

@@ -1605,6 +1605,9 @@ fn static_definitions() -> Vec<PromptDefinition> {
         if PLAN_PROMPT_MEMBER_IDS.contains(&id) {
             referenced.insert("input_json".to_owned());
         }
+        if id == "workflow.plan_implement_review.implement" {
+            referenced.insert("check_commands".to_owned());
+        }
         if COMMIT_MESSAGE_PROMPT_MEMBER_IDS.contains(&id) {
             referenced.insert("commit_context".to_owned());
         }
@@ -1668,12 +1671,7 @@ Return a non-empty Markdown answer."#,
         "Workflows",
         r#"{{plan}}
 
-{{#if check_commands}}## Checks
-Run focused tests for the changes you make. Forgra will run the following commands in the Checks step. Leave exact duplicates to that step.
-
-{{check_commands}}
-
-{{/if}}## Output Contract
+## Output Contract
 Return exactly one JSON object with no Markdown fences or surrounding prose: {"summary":"...","validation_summary":"...","changed_files":["path/from/repository/root"],"file_line_stats":null,"patch_artifact":null}. `summary` and `validation_summary` are non-empty strings; `changed_files` contains unique repository-relative paths (or is empty); `file_line_stats` and `patch_artifact` stay null for Forgra to replace from the worktree diff."#,
         PromptRiskLevel::Elevated,
         &["plan"],
@@ -2681,8 +2679,8 @@ mod tests {
     fn compiled_prompt_default_size_records_the_simplification() {
         const BASELINE_CHARACTERS: usize = 28_091;
         const BASELINE_WORDS: usize = 3_684;
-        const SIMPLIFIED_CHARACTERS: usize = 17_126;
-        const SIMPLIFIED_WORDS: usize = 2_168;
+        const SIMPLIFIED_CHARACTERS: usize = 16_926;
+        const SIMPLIFIED_WORDS: usize = 2_140;
 
         let definitions = compiled_definitions().unwrap();
         let characters = definitions
@@ -3925,15 +3923,17 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. `su
                 .map(str::to_owned)
                 .collect()
         );
+        assert_eq!(implement.recommended_variables, ["plan"]);
+        let plan = PromptValues::new().with("plan", "Approved plan");
+        let prompt = catalog.render(implement_id, None, &plan).unwrap();
+        let with_checks = plan.with("check_commands", "- cargo test");
         assert_eq!(
-            catalog
-                .render(
-                    implement_id,
-                    None,
-                    &PromptValues::new().with("plan", "{{plan}}")
-                )
-                .unwrap(),
-            r#"{{plan}}
+            catalog.render(implement_id, None, &with_checks).unwrap(),
+            prompt
+        );
+        assert_eq!(
+            prompt,
+            r#"Approved plan
 
 ## Output Contract
 Return exactly one JSON object with no Markdown fences or surrounding prose: {"summary":"...","validation_summary":"...","changed_files":["path/from/repository/root"],"file_line_stats":null,"patch_artifact":null}. `summary` and `validation_summary` are non-empty strings; `changed_files` contains unique repository-relative paths (or is empty); `file_line_stats` and `patch_artifact` stay null for Forgra to replace from the worktree diff."#

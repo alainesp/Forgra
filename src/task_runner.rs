@@ -21999,8 +21999,24 @@ exit 1
     }
 
     #[test]
-    fn implementation_prompt_lists_only_scheduled_redacted_checks() {
+    fn custom_and_frozen_implementation_prompts_list_only_scheduled_redacted_checks() {
+        const REDACTED_COMMANDS: &str = concat!(
+            "- cargo nextest run\n",
+            "- verify 'two words' --token '[REDACTED]' '--password=[REDACTED]'\n",
+            "- powershell -Command 'verify --token [REDACTED]'"
+        );
         let (_temp, target) = temp_git_repo();
+        let mut catalog = PromptCatalog::load_for_target(&target).unwrap();
+        let id = "workflow.plan_implement_review.implement";
+        let custom = "{{plan}}\n\nScheduled commands\n{{check_commands}}";
+        let warnings = catalog.validate_draft(id, custom).unwrap();
+        catalog
+            .save_override(
+                id,
+                custom.into(),
+                crate::prompt_catalog::warning_acknowledgments(custom, &warnings),
+            )
+            .unwrap();
         let runner = fake_builtin_runner(Arc::new(FakeHarnessAdapter::new()));
         let configured = TaskOptions::with_run_check_commands([(
             "checks".into(),
@@ -22020,11 +22036,11 @@ exit 1
                 ],
             ],
         )]);
-        for (options, scheduled) in [
-            (configured, true),
+        for (options, commands) in [
+            (configured, REDACTED_COMMANDS),
             (
                 TaskOptions::with_run_check_commands([("checks".into(), vec![])]),
-                false,
+                "",
             ),
         ] {
             let prepared = runner
@@ -22042,41 +22058,32 @@ exit 1
             let mut metadata = store.read_metadata().unwrap();
             let graph = metadata.graph.as_ref().unwrap();
             let implement = graph.step("implement").unwrap();
-            let prompt = render_prompt(implement, graph, &store).unwrap();
-            assert_eq!(prompt.contains("## Checks\n"), scheduled);
             assert_eq!(
-                prompt.contains(concat!(
-                    "- cargo nextest run\n",
-                    "- verify 'two words' --token '[REDACTED]' '--password=[REDACTED]'\n",
-                    "- powershell -Command 'verify --token [REDACTED]'"
-                )),
-                scheduled
+                render_prompt(implement, graph, &store).unwrap(),
+                format!("Approved plan\n\nScheduled commands\n{commands}")
             );
-            for secret in [
-                "secret-value",
-                "first-fragment",
-                "trailing-fragment",
-                "embedded-fragment",
-                "with spaces",
-            ] {
-                assert!(!prompt.contains(secret));
-            }
 
-            if scheduled {
+            let snapshot = metadata.prompt_snapshot.as_mut().unwrap();
+            snapshot.templates.get_mut(id).unwrap().template = concat!(
+                "{{plan}}\n\n{{#if check_commands}}## Checks\n",
+                "{{check_commands}}\n\n{{/if}}Original output contract"
+            )
+            .into();
+            store.replace_metadata(&metadata).unwrap();
+            let checks = if commands.is_empty() {
+                String::new()
+            } else {
+                format!("## Checks\n{commands}\n\n")
+            };
+            assert_eq!(
+                render_prompt(implement, graph, &store).unwrap(),
+                format!("Approved plan\n\n{checks}Original output contract")
+            );
+
+            if !commands.is_empty() {
                 let mut completed = store.read_metadata().unwrap();
                 completed.step_mut("checks").unwrap().status = StepStatus::Completed;
                 store.replace_metadata(&completed).unwrap();
-                let retry_prompt = render_prompt(implement, graph, &store).unwrap();
-                assert!(!retry_prompt.contains("## Checks\n"));
-                assert!(!retry_prompt.contains("cargo nextest run"));
-
-                let snapshot = metadata.prompt_snapshot.as_mut().unwrap();
-                snapshot
-                    .templates
-                    .get_mut(&implement.prompt_catalog_id)
-                    .unwrap()
-                    .template = "{{plan}}\n\nOriginal output contract".into();
-                store.replace_metadata(&metadata).unwrap();
                 assert_eq!(
                     render_prompt(implement, graph, &store).unwrap(),
                     "Approved plan\n\nOriginal output contract"
@@ -24190,6 +24197,8 @@ exit 1
             .default_template
             .split_once("## Output Contract\n")
             .unwrap();
+        let initial = &requests[1].prompt;
+        assert!(initial.starts_with(&format!("{PLAN}\n\n## Output Contract\n{contract}")));
         for attempt in [2, 3] {
             let saved = fs::read_to_string(archived_attempt_file(
                 &store,

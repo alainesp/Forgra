@@ -1651,42 +1651,42 @@ mod tests {
             &config,
             &catalog,
             HarnessRole::ConflictResolution,
-            Some("gpt-6.2-astra"),
+            Some("gpt-6.3-astra"),
             Some("xhigh"),
         );
         assert_effective_role(
             &config,
             &catalog,
             HarnessRole::LegacyTriage,
-            Some("gpt-6.2-astra"),
+            Some("gpt-6.3-astra"),
             Some("medium"),
         );
         assert_effective_role(
             &config,
             &catalog,
             HarnessRole::WorkflowAsk,
-            Some("gpt-6.2-astra"),
+            Some("gpt-6.3-astra"),
             Some("xhigh"),
         );
         assert_effective_role(
             &config,
             &catalog,
             HarnessRole::WorkflowPlan,
-            Some("gpt-6.2-astra"),
+            Some("gpt-6.3-astra"),
             Some("xhigh"),
         );
         assert_effective_role(
             &config,
             &catalog,
             HarnessRole::WorkflowImplement,
-            Some("gpt-6.2-astra"),
+            Some("gpt-6.3-astra"),
             Some("high"),
         );
         assert_effective_role(
             &config,
             &catalog,
             HarnessRole::WorkflowReview,
-            Some("gpt-6.2-astra"),
+            Some("gpt-6.3-astra"),
             Some("xhigh"),
         );
     }

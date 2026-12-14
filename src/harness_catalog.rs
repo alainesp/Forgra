@@ -39,7 +39,7 @@ const MODEL_DEFAULT_EFFORT_KEYS: &[&str] = &[
     "default_reasoning_level",
 ];
 const ANTIGRAVITY_CATALOG_ARGS: &[&str] = &["models"];
-pub const CODEX_FALLBACK_MODEL: &str = "gpt-6.2-astra";
+pub const CODEX_FALLBACK_MODEL: &str = "gpt-6.3-astra";
 const CODEX_GIT_FALLBACK_MODEL: &str = "gpt-6.2-sol";
 pub(crate) const ANTIGRAVITY_DEFAULT_MODEL: &str = "Gemini 4 Neon";
 pub(crate) const ANTIGRAVITY_DEFAULT_EFFORT: &str = "High";
@@ -1394,7 +1394,7 @@ mod tests {
 
     #[test]
     fn codex_default_model_prefers_the_role_model_over_the_advertised_default() {
-        let mut advertised_default = HarnessModel::plain("gpt-6-astra");
+        let mut advertised_default = HarnessModel::plain("gpt-6.2-astra");
         advertised_default.is_default = true;
         let catalog = HarnessCatalog {
             harnesses: BTreeMap::from([(
@@ -1402,7 +1402,7 @@ mod tests {
                 HarnessCatalogEntry {
                     models: vec![
                         advertised_default,
-                        HarnessModel::plain("gpt-6.2-astra"),
+                        HarnessModel::plain("gpt-6.3-astra"),
                         HarnessModel::plain("gpt-6.2-sol"),
                     ],
                     fallback_efforts: Vec::new(),
@@ -1414,7 +1414,7 @@ mod tests {
         let resolver = Some(HarnessRole::ConflictResolution);
         assert_eq!(
             catalog.default_model_for_harness(HarnessKind::Codex, resolver),
-            Some("gpt-6.2-astra".to_owned())
+            Some("gpt-6.3-astra".to_owned())
         );
         assert_eq!(
             catalog.default_model_for_harness(HarnessKind::Codex, Some(HarnessRole::Git)),
@@ -1424,39 +1424,32 @@ mod tests {
 
     #[test]
     fn codex_default_model_uses_catalog_default_then_first_when_preferred_is_absent() {
-        let first = HarnessModel::plain("gpt-first");
-        let mut advertised_default = HarnessModel::plain("gpt-6-astra");
-        advertised_default.is_default = true;
-        let mut catalog = HarnessCatalog {
-            harnesses: BTreeMap::from([(
-                HarnessKind::Codex,
-                HarnessCatalogEntry {
-                    models: vec![
-                        first,
-                        advertised_default,
-                        HarnessModel::plain("gpt-6.2-astra"),
-                    ],
-                    fallback_efforts: Vec::new(),
+        for (role, astra) in [
+            (None, "gpt-6.2-astra"),
+            (Some(HarnessRole::WorkflowPlan), "gpt-6.2-astra"),
+            (Some(HarnessRole::Git), "gpt-6.3-astra"),
+        ] {
+            for (marked, expected) in [(true, "gpt-default"), (false, "gpt-first")] {
+                let entry = HarnessCatalogEntry {
+                    models: codex_models_from_value(&serde_json::json!([
+                        {"id": "gpt-first"},
+                        {"id": "gpt-default", "isDefault": marked},
+                        {"id": astra}
+                    ])),
                     ..Default::default()
-                },
-            )]),
-        };
-
-        assert_eq!(
-            catalog.default_model_for_harness(HarnessKind::Codex, Some(HarnessRole::Git)),
-            Some("gpt-6-astra".to_owned())
-        );
-
-        catalog
-            .harnesses
-            .get_mut(&HarnessKind::Codex)
-            .unwrap()
-            .models[1]
-            .is_default = false;
-        assert_eq!(
-            catalog.default_model_for_harness(HarnessKind::Codex, Some(HarnessRole::Git)),
-            Some("gpt-first".to_owned())
-        );
+                };
+                let catalog = HarnessCatalog {
+                    harnesses: BTreeMap::from([(HarnessKind::Codex, entry)]),
+                };
+                assert_eq!(
+                    catalog
+                        .default_model_for_harness(HarnessKind::Codex, role)
+                        .as_deref(),
+                    Some(expected),
+                    "role: {role:?}, marked: {marked}"
+                );
+            }
+        }
     }
 
     #[test]

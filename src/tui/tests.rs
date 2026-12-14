@@ -35510,7 +35510,7 @@ fn settings_clicking_different_cell_switches_open_popover() {
             .iter()
             .map(|entry| entry.value.as_str())
             .collect::<Vec<_>>(),
-        ["gpt-6.2-sol", "gpt-6.2-astra"]
+        ["gpt-6.2-sol", "gpt-6.3-astra"]
     );
 }
 
@@ -44332,7 +44332,7 @@ fn workflow_composer_renders_mermaid_preview_with_compact_labels() {
         layout
             .layout
             .source
-            .contains("Codex / gpt-6.2-astra / xhigh")
+            .contains("Codex / gpt-6.3-astra / xhigh")
     );
     assert!(layout.layout.source.contains("S2[\""));
     assert!(layout.layout.source.contains("CHECKS"));
@@ -44425,8 +44425,8 @@ fn workflow_composer_preview_uses_tight_labels_when_full_does_not_fit() {
     assert_eq!(app.composer.workflow_preview_scroll_x, 0);
 
     let strip_text = composer_workflow_preview_strip_text(&app, &text);
-    assert!(strip_text.contains("Codex/gpt-6.2-astra/xhigh"));
-    assert!(!strip_text.contains("Codex / gpt-6.2-astra / xhigh"));
+    assert!(strip_text.contains("Codex/gpt-6.3-astra/xhigh"));
+    assert!(!strip_text.contains("Codex / gpt-6.3-astra / xhigh"));
     for step_title in ["PLAN", "IMPLEMENT", "CHECKS", "REVIEW", "GIT"] {
         assert!(strip_text.contains(step_title), "missing {step_title}");
     }
@@ -44446,7 +44446,7 @@ fn workflow_composer_preview_uses_tight_labels_when_full_does_not_fit() {
     ));
     let menu = render_to_text(&mut app, terminal_width, 30);
     assert!(!menu.contains("Harness: Codex"));
-    assert!(!menu.contains("Model: gpt-6.2-astra"));
+    assert!(!menu.contains("Model: gpt-6.3-astra"));
     assert!(!menu.contains("Effort: xhigh"));
     assert!(menu.contains("Skill:"));
 }
@@ -44481,9 +44481,9 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
     assert_eq!(app.composer.workflow_preview_scroll_x, 0);
 
     let strip_text = composer_workflow_preview_strip_text(&app, &text);
-    assert!(strip_text.contains("gpt-6.2-astra/xhigh"));
-    assert!(!strip_text.contains("Codex/gpt-6.2-astra/xhigh"));
-    assert!(!strip_text.contains("Codex / gpt-6.2-astra / xhigh"));
+    assert!(strip_text.contains("gpt-6.3-astra/xhigh"));
+    assert!(!strip_text.contains("Codex/gpt-6.3-astra/xhigh"));
+    assert!(!strip_text.contains("Codex / gpt-6.3-astra / xhigh"));
     assert!(
         !app.layout
             .composer_workflow_field_hits
@@ -44499,7 +44499,7 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
     ));
     let text = render_to_text(&mut app, terminal_width, 30);
     assert!(text.contains("Harness: Codex"));
-    assert!(!text.contains("Model: gpt-6.2-astra"));
+    assert!(!text.contains("Model: gpt-6.3-astra"));
     assert!(!text.contains("Effort: xhigh"));
     assert!(text.contains("Approval: Ask the User"));
     assert!(text.contains("Skill:"));
@@ -44510,7 +44510,7 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
     });
     let wide = render_to_text(&mut app, 260, 30);
     assert!(!wide.contains("Harness: Codex"));
-    assert!(!wide.contains("Model: gpt-6.2-astra"));
+    assert!(!wide.contains("Model: gpt-6.3-astra"));
     assert!(!wide.contains("Effort: xhigh"));
     assert!(wide.contains("Skill:"));
     assert!(matches!(
@@ -44526,7 +44526,7 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
 
     let narrow = render_to_text(&mut app, terminal_width, 30);
     assert!(narrow.contains("Harness: Codex"));
-    assert!(!narrow.contains("Model: gpt-6.2-astra"));
+    assert!(!narrow.contains("Model: gpt-6.3-astra"));
     assert!(!narrow.contains("Effort: xhigh"));
     popover_hit(&app, |kind| {
         matches!(kind, PopoverHitKind::ComposerWorkflowTitleMenuEntry(1))
@@ -44592,7 +44592,7 @@ fn workflow_composer_title_menu_treats_partial_field_hits_as_visible() {
         app.composer_workflow_title_menu_entries_for_step_id("plan")
     );
     assert!(entries.contains("Harness: Codex"), "{entries}");
-    assert!(!entries.contains("Model: gpt-6.2-astra"), "{entries}");
+    assert!(!entries.contains("Model: gpt-6.3-astra"), "{entries}");
     assert!(entries.contains("Effort: xhigh"), "{entries}");
     assert!(entries.contains("Skill:"), "{entries}");
 }
@@ -45062,7 +45062,7 @@ fn workflow_composer_nodes_center_titles_without_checkbox_markers() {
         );
         assert_eq!(
             buffer_row_text(&buffer, model.area.y, model.area.x, model.area.width),
-            "gpt-6.2-astra"
+            "gpt-6.3-astra"
         );
         assert_eq!(
             buffer_row_text(&buffer, effort.area.y, effort.area.x, effort.area.width),
@@ -45205,10 +45205,10 @@ fn workflow_composer_step_fields_open_popovers() {
             ref step_id,
             ref value,
             selected_entry: Some(0),
-        }) if step_id == "plan" && value == "gpt-6.2-astra"
+        }) if step_id == "plan" && value == "gpt-6.3-astra"
     ));
     let picker = render_to_text(&mut app, 260, 24);
-    assert!(picker.contains("gpt-6.2-astra"));
+    assert!(picker.contains("gpt-6.3-astra"));
 
     render_to_text(&mut app, 260, 24);
     let effort = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Effort);
@@ -45263,7 +45263,7 @@ fn workflow_composer_step_fields_open_popovers() {
             .iter()
             .map(|entry| entry.value.as_str())
             .collect::<Vec<_>>(),
-        ["gpt-6.2-sol", "gpt-6.2-astra"]
+        ["gpt-6.2-sol", "gpt-6.3-astra"]
     );
 
     app.composer.popover = None;
@@ -45489,7 +45489,7 @@ fn settings_shared_codex_profile_keeps_git_defaults_when_editing_review_approval
     assert_eq!(git_effective.model.as_deref(), Some("gpt-6.2-sol"));
     assert_eq!(git_effective.effort.as_deref(), Some("high"));
     let review_effective = app.effective_role_profile(HarnessRole::WorkflowReview);
-    assert_eq!(review_effective.model.as_deref(), Some("gpt-6.2-astra"));
+    assert_eq!(review_effective.model.as_deref(), Some("gpt-6.3-astra"));
     assert_eq!(review_effective.effort.as_deref(), Some("xhigh"));
 }
 
@@ -45759,7 +45759,7 @@ fn workflow_composer_step_title_menu_hides_visible_profile_fields_and_keeps_othe
     assert!(!text.contains("Reset automation"));
     assert!(!text.contains("Strategy:"));
     assert!(!text.contains("Harness: Codex"));
-    assert!(!text.contains("Model: gpt-6.2-astra"));
+    assert!(!text.contains("Model: gpt-6.3-astra"));
     assert!(!text.contains("Effort: xhigh"));
     assert!(text.contains("Approval: Ask the User"));
     assert!(text.contains("Skill:"));
@@ -46476,7 +46476,7 @@ fn interactive_composer_header_keeps_model_and_effort() {
     let lines = text.lines().collect::<Vec<_>>();
     let header_line = lines[composer.y as usize];
 
-    assert!(header_line.contains("Interactive: Codex / Default / gpt-6.2-astra / high"));
+    assert!(header_line.contains("Interactive: Codex / Default / gpt-6.3-astra / high"));
     assert!(!header_line.contains("[Interactive]"));
     assert!(!header_line.contains("Model:"));
     assert!(!header_line.contains("Effort:"));
@@ -46493,7 +46493,7 @@ fn interactive_composer_model_chip_uses_discovered_default_without_args() {
             HarnessCatalogEntry {
                 models: vec![
                     HarnessModel {
-                        value: "gpt-side".to_owned(),
+                        value: "gpt-6.2-astra".to_owned(),
                         display: None,
                         is_default: false,
                         context_window_tokens: None,
@@ -46548,14 +46548,14 @@ fn interactive_composer_default_chips_fall_back_to_default_text() {
     let lines = text.lines().collect::<Vec<_>>();
     let header_line = lines[composer.y as usize];
 
-    assert!(header_line.contains("Interactive: Codex / Default / gpt-6.2-astra / high"));
+    assert!(header_line.contains("Interactive: Codex / Default / gpt-6.3-astra / high"));
     assert_eq!(
         app.composer.active_target_config().harness_options(),
         HarnessOptions::default()
     );
     let options =
         app.interactive_harness_options(InteractiveHarness::Codex, InteractivePreset::Default);
-    assert_eq!(options.model.as_deref(), Some("gpt-6.2-astra"));
+    assert_eq!(options.model.as_deref(), Some("gpt-6.3-astra"));
     assert_eq!(options.effort.as_deref(), Some("high"));
 }
 
@@ -46569,7 +46569,7 @@ fn interactive_composer_codex_presets_use_role_default_efforts() {
     let plan_text = render_to_text(&mut app, 120, 20);
     let composer = app.layout.composer.unwrap();
     let plan_header = plan_text.lines().nth(composer.y as usize).unwrap();
-    assert!(plan_header.contains("Interactive: Codex / Plan / gpt-6.2-astra / xhigh"));
+    assert!(plan_header.contains("Interactive: Codex / Plan / gpt-6.3-astra / xhigh"));
     let plan_options =
         app.interactive_harness_options(InteractiveHarness::Codex, InteractivePreset::Plan);
     assert_eq!(plan_options.effort.as_deref(), Some("xhigh"));
@@ -46578,7 +46578,7 @@ fn interactive_composer_codex_presets_use_role_default_efforts() {
     let review_text = render_to_text(&mut app, 120, 20);
     let composer = app.layout.composer.unwrap();
     let review_header = review_text.lines().nth(composer.y as usize).unwrap();
-    assert!(review_header.contains("Interactive: Codex / Review / gpt-6.2-astra / xhigh"));
+    assert!(review_header.contains("Interactive: Codex / Review / gpt-6.3-astra / xhigh"));
     let review_options =
         app.interactive_harness_options(InteractiveHarness::Codex, InteractivePreset::Review);
     assert_eq!(review_options.effort.as_deref(), Some("xhigh"));

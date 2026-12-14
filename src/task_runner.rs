@@ -26195,7 +26195,7 @@ exit 1
         let git = metadata.step("git").unwrap();
         let requests = fake.requests();
         for (role, model, effort) in [
-            (HarnessRole::ConflictResolution, "gpt-6.2-astra", "xhigh"),
+            (HarnessRole::ConflictResolution, "gpt-6.3-astra", "xhigh"),
             (HarnessRole::Git, "gpt-6.2-sol", "high"),
         ] {
             let request = requests

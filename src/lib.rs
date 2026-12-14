@@ -25,6 +25,7 @@ pub mod harness_catalog;
 pub mod harness_config;
 pub(crate) mod harness_output;
 pub(crate) mod id_validation;
+mod json_object;
 pub(crate) mod labels;
 pub(crate) mod launch_manifest;
 pub(crate) mod line_diff;

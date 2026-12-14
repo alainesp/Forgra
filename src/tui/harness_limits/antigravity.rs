@@ -58,7 +58,12 @@ impl QuotaWindow {
         let remaining = if bucket.disabled {
             QuotaBalance::Status("disabled")
         } else if let Some(fraction) = bucket.remaining_fraction {
-            QuotaBalance::Numeric(format!("{:.0}%", (fraction * 100.0).clamp(0.0, 100.0)))
+            let percent = (fraction * 100.0).clamp(0.0, 100.0).round_ties_even() as u8;
+            QuotaBalance::Numeric(if percent == 0 && fraction > 0.0 {
+                "<1%".into()
+            } else {
+                format!("{percent}%")
+            })
         } else if let Some(amount) = bucket.remaining_amount {
             QuotaBalance::Numeric(amount.to_string())
         } else {
@@ -96,45 +101,47 @@ impl QuotaSample {
         }
     }
 
-    fn group_for(&self, model: &str) -> Option<&str> {
+    fn group_for(model: &str) -> Option<&'static str> {
         let name = model.to_ascii_lowercase();
         let words: Vec<_> = name.split(|c: char| !c.is_ascii_alphanumeric()).collect();
-        let group = if words.contains(&"argon") || name == "gemini-pro-orchestrator-g1-pro" {
-            "gemini-argon-wtu"
+        if words.contains(&"argon") || name == "gemini-pro-orchestrator-g1-pro" {
+            Some("gemini-argon-wtu")
         } else if words.contains(&"gemini")
             || (words.contains(&"orchestrator") && words.contains(&"neon"))
         {
-            "gemini"
+            Some("gemini")
         } else if words.contains(&"claude") || words.contains(&"gpt") {
-            "3p"
+            Some("3p")
         } else {
-            return None;
-        };
-        self.groups
-            .get_key_value(group)
-            .map(|(key, _)| key.as_str())
+            None
+        }
     }
 
-    fn selected_groups<'a>(&'a self, models: &'a [Option<String>]) -> (Vec<&'a str>, Vec<&'a str>) {
+    fn selected_groups<'a>(
+        &'a self,
+        models: &'a [Option<String>],
+    ) -> (Vec<&'a str>, Vec<Option<&'a str>>) {
         let mut groups = Vec::new();
         let mut unknown = Vec::new();
         for model in models {
             let provider = self.model.as_ref();
-            let id = model.as_deref().or_else(|| provider?.id.as_deref());
+            let id = model
+                .as_deref()
+                .or_else(|| provider?.id.as_deref())
+                .filter(|s| !s.trim().is_empty());
             let display = model
                 .as_deref()
-                .or_else(|| provider?.display_name.as_deref());
+                .or_else(|| provider?.display_name.as_deref())
+                .filter(|s| !s.trim().is_empty());
             if let Some(group) = display
-                .and_then(|name| self.group_for(name))
-                .or_else(|| id.and_then(|id| self.group_for(id)))
+                .and_then(Self::group_for)
+                .or_else(|| id.and_then(Self::group_for))
             {
                 if !groups.contains(&group) {
                     groups.push(group);
                 }
             } else {
-                let name = id
-                    .or(display)
-                    .unwrap_or("provider default (model not reported)");
+                let name = id.or(display);
                 if !unknown.contains(&name) {
                     unknown.push(name);
                 }
@@ -277,7 +284,10 @@ impl AntigravityLimits {
                     "3p" => "Agy 3P".to_owned(),
                     _ => format!("Agy {}", group_heading(group)),
                 };
-                for (window, bucket) in &sample.groups[group] {
+                let Some(windows) = sample.groups.get(group) else {
+                    return format!("{text} unavailable");
+                };
+                for (window, bucket) in windows {
                     let label = if window == "weekly" { "wk" } else { window };
                     text.push_str(&format!(" {label} {}", bucket.balance(now).text()));
                 }
@@ -305,11 +315,20 @@ impl AntigravityLimits {
                 "Refreshed"
             };
             lines.push(format!("{label}: {age}"));
-            let (_, unknown) = sample.selected_groups(&self.models);
+            let (groups, unknown) = sample.selected_groups(&self.models);
+            for group in groups {
+                if !sample.groups.contains_key(group) {
+                    lines.push(format!(
+                        "agy did not report the {} quota group.",
+                        group_heading(group)
+                    ));
+                }
+            }
             for model in unknown {
-                lines.push(format!(
-                    "Unmatched model: {model}. Showing all reported groups."
-                ));
+                lines.push(match model {
+                    Some(name) => format!("Unmatched model: {name}. Showing all reported groups."),
+                    None => "agy did not report the default model. Showing all groups.".into(),
+                });
             }
             let (window_width, balance_width) = sample.column_widths(now);
             for (group, windows) in &sample.groups {
@@ -556,17 +575,13 @@ impl TuiApp {
         if !self.agy_limits.begin_refresh(direct, now) {
             return false;
         }
-        let root = self.state_dir.clone();
+        let launch_dir = self.base_dir.clone();
         let tx = tx.clone();
         let shutdown = shutdown.clone();
         tokio::spawn(async move {
-            let result = tokio::task::spawn_blocking(move || {
-                crate::antigravity_limits::collect(&root, &shutdown)
-            })
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|r| r)
-            .map_err(|e| format!("{e:#}"));
+            let result = crate::antigravity_limits::collect(&launch_dir, &shutdown)
+                .await
+                .map_err(|error| error.to_string());
             let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::AntigravityLimits(
                 result,
             )));
@@ -578,6 +593,138 @@ impl TuiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn antigravity_limits_distinguish_zero_and_small_balances_and_prefer_fractions() {
+        for (fields, expected) in [
+            (json!({}), "unavailable"),
+            (json!({"remaining_amount": 12.5}), "12.5"),
+            (json!({"remaining_amount": 0}), "0"),
+            (
+                json!({"remaining_fraction": 0, "remaining_amount": 5}),
+                "0%",
+            ),
+            (json!({"remaining_fraction": 0.001}), "<1%"),
+            (json!({"remaining_fraction": 0.006}), "1%"),
+            (json!({"remaining_fraction": -0.02}), "0%"),
+            (json!({"remaining_fraction": 1.12}), "100%"),
+            (
+                json!({"remaining_fraction": 0.75, "disabled": true}),
+                "disabled",
+            ),
+        ] {
+            let window = QuotaWindow::new(serde_json::from_value(fields).unwrap(), 100);
+            assert_eq!(window.balance(100).text(), expected);
+        }
+    }
+
+    #[test]
+    fn antigravity_limits_reset_hints_use_absolute_then_valid_relative_seconds() {
+        for (timestamp, seconds, expected) in [
+            (json!("1970-01-01T00:02:00Z"), json!(60), Some(120)),
+            (json!("invalid"), json!(60), Some(160)),
+            (json!(123), json!(60), Some(160)),
+            (json!(null), json!(0), Some(100)),
+            (json!(null), json!(-1), None),
+            (json!("invalid"), json!("invalid"), None),
+            (json!("invalid"), json!(i64::MAX), None),
+        ] {
+            let bucket: Bucket = serde_json::from_value(json!({
+                "reset_time": timestamp,
+                "reset_in_seconds": seconds,
+                "remaining_amount": 42
+            }))
+            .unwrap();
+            let window = QuotaWindow::new(bucket, 100);
+            assert_eq!(window.resets_at, expected);
+            if let Some(reset) = expected {
+                assert_eq!(window.balance(reset - 1).text(), "42");
+                assert_eq!(window.balance(reset).text(), "reset");
+            } else {
+                assert_eq!(window.balance(500).text(), "42");
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_limits_missing_groups_stay_in_selection_order_and_failures_keep_the_sample() {
+        let mut limits = AntigravityLimits::default();
+        let set_models = |limits: &mut AntigravityLimits, models: &[&str]| {
+            limits.models = models.iter().map(|s| Some(s.to_string())).collect();
+        };
+        let details = |limits: &AntigravityLimits| {
+            limits
+                .detail_rows(200)
+                .into_iter()
+                .filter_map(|row| match row {
+                    HarnessLimitsDetailRow::Text(line) => Some(line),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let sample = serde_json::from_value(json!({"quota": {
+            "gemini-5h": {"remaining_fraction": 0.001},
+            "3p-weekly": {"remaining_amount": 12}
+        }}))
+        .unwrap();
+        limits.finish(Ok(sample), 100);
+        limits.models.push(None);
+        assert_eq!(limits.footer_entries(100), ["Agy 3P wk 12", "Agy 5h <1%"]);
+        assert!(details(&limits).contains("did not report the default model"));
+        set_models(
+            &mut limits,
+            &["Orchestrator (Argon)", "GPT", "Claude", "Gemini", "Argon"],
+        );
+        assert_eq!(
+            limits.footer_entries(100),
+            ["Agy Argon unavailable", "Agy 3P wk 12", "Agy 5h <1%"]
+        );
+        set_models(&mut limits, &["Argon"]);
+        assert_eq!(limits.footer_entries(100), ["Agy Argon unavailable"]);
+        let text = details(&limits);
+        assert!(text.contains("did not report the Argon quota group"));
+        assert!(text.contains("\nGemini\n") && text.contains("\n3rdParty\n"));
+        assert!(!text.contains("Unmatched"));
+        set_models(&mut limits, &["Gemini", "future", "Argon", "future"]);
+        assert_eq!(
+            limits.footer_entries(100),
+            ["Agy 5h <1%", "Agy 3P wk 12", "Agy Argon unavailable"]
+        );
+        assert_eq!(
+            details(&limits).matches("Unmatched model: future").count(),
+            1
+        );
+        limits.finish(Err("Invalid agy usage response.".into()), 150);
+        assert_eq!(
+            limits.footer_entries(200),
+            [
+                "Agy 5h <1% stale",
+                "Agy 3P wk 12 stale",
+                "Agy Argon unavailable"
+            ]
+        );
+        assert!(details(&limits).contains("Stale balances"));
+        let fewer = serde_json::from_value(json!({"quota": {
+            "gemini-argon-wtu-weekly": {"disabled": true}
+        }}))
+        .unwrap();
+        limits.finish(Ok(fewer), 200);
+        set_models(&mut limits, &["Gemini", "Claude", "GPT", "Argon"]);
+        assert_eq!(
+            limits.footer_entries(200),
+            [
+                "Agy unavailable",
+                "Agy 3P unavailable",
+                "Agy Argon wk disabled"
+            ]
+        );
+        let text = details(&limits);
+        assert!(text.contains("did not report the Gemini quota group"));
+        assert!(text.contains("did not report the 3rdParty quota group"));
+        assert!(!text.contains("Stale") && !text.contains("warning"));
+    }
 
     #[test]
     fn antigravity_limits_coalesce_dialog_and_cadence_refreshes() {

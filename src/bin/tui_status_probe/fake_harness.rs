@@ -626,6 +626,10 @@ pub(super) fn fake_harness_output(
     if harness == "agy" && args == ["models"] {
         return Ok(FakeHarnessOutput::text(fake_antigravity_models()));
     }
+    if harness == "agy" && args == ["usage", "--json"] {
+        let usage = include_str!("../../../tests/fixtures/agy_usage.json");
+        return FakeHarnessOutput::json(serde_json::from_str(usage)?, false);
+    }
 
     let joined = fake_harness_prompt_text(args, stdin);
     let lower = joined.to_ascii_lowercase();

@@ -92,10 +92,23 @@ fn antigravity_limits_follow_acp_session_model_while_followup_runs() {
     assert!(models_footer(&mut app, 100).is_empty());
 }
 
-#[test]
-fn antigravity_limits_use_selected_workflow_target_git_root() {
+#[tokio::test]
+async fn workflow_targets_keep_the_probe_launch_directory() {
+    let Some(record) = crate::antigravity_limits::tests::fake_quota_record(
+        "tui::tests::antigravity_limits::workflow_targets_keep_the_probe_launch_directory",
+    ) else {
+        return;
+    };
     let (_temp, root) = crate::test_support::temp_git_repo();
-    let mut app = test_app(root.clone());
+    let launch = root.join("launch");
+    fs::create_dir_all(&launch).unwrap();
+    crate::harness_config::update_role_profile(&root, HarnessRole::WorkflowAsk, |profile| {
+        profile.harness = HarnessKind::Antigravity;
+        profile.model = Some("Gemini 4 Neon".into());
+    })
+    .unwrap();
+    let mut app = test_app(launch.clone());
+    assert_ne!(app.base_dir, app.state_dir);
     let nested = root.join("nested");
     let subdir = nested.join("src");
     fs::create_dir_all(&subdir).unwrap();
@@ -107,17 +120,48 @@ fn antigravity_limits_use_selected_workflow_target_git_root() {
     .unwrap();
     app.composer.workflow_id = "ask".into();
     app.composer.mode = ComposerMode::Workflow;
-    app.agy_limits.finish(Ok(snapshot()), 100);
-    for (path, expected) in [(subdir, vec!["Agy Argon wk 93%"]), (root, vec![])] {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let shutdown = CancellationToken::new();
+    for (path, scenario, expected) in [
+        (&root, "success", "Agy 5h 82% wk 64%"),
+        (&subdir, "unsupported", "Agy Argon wk 93%"),
+        (&subdir, "empty", "Agy Argon wk 93% stale"),
+        (&subdir, "no-buckets", "Agy Argon wk 93% stale"),
+        (&subdir, "malformed", "Agy Argon wk 93% stale"),
+        (&subdir, "positional-group", "Agy Argon wk 93% stale"),
+        (&subdir, "success", "Agy Argon unavailable"),
+        (&root, "success", "Agy 5h 82% wk 64%"),
+    ] {
         app.explorer.replace_rows(vec![ExplorerRow {
             name: path.to_string(),
-            path,
+            path: path.clone(),
             depth: 0,
             is_dir: true,
             expanded: false,
         }]);
         app.set_target_from_selected_explorer();
-        assert_eq!(models_footer(&mut app, 100), expected);
+        app.sync_antigravity_models();
+        fs::write(record.with_extension("scenario"), scenario).unwrap();
+        let due = Instant::now() + HARNESS_LIMITS_REFRESH_INTERVAL;
+        assert!(app.service_antigravity_limits(&tx, due, &shutdown));
+        assert!(!app.service_antigravity_limits(&tx, due, &shutdown));
+        let Some(TuiMessage::Refresh(TuiRefreshMessage::AntigravityLimits(result))) =
+            rx.recv().await
+        else {
+            panic!("expected Antigravity quota refresh");
+        };
+        app.agy_limits.finish(result, 100);
+        assert_eq!(models_footer(&mut app, 100), [expected], "{scenario}");
+    }
+    let records = fs::read_to_string(record).unwrap();
+    assert_eq!(records.lines().count(), 9);
+    for line in records.lines() {
+        let call: serde_json::Value = serde_json::from_str(line).unwrap();
+        let cwd = call["cwd"].as_str().unwrap();
+        assert_eq!(
+            fs::canonicalize(cwd).unwrap(),
+            fs::canonicalize(&launch).unwrap()
+        );
     }
 }
 
@@ -463,6 +507,23 @@ fn antigravity_limits_click_targets_overflow_and_keyboard_palette() {
             key(&mut app, KeyCode::Esc);
         }
     }
+    // An unavailable selection still counts in the narrow footer and opens the dialog.
+    let mut sample = snapshot();
+    sample.quota.remove("gemini-argon-wtu-weekly");
+    app.agy_limits
+        .finish(Ok(sample), OffsetDateTime::now_utc().unix_timestamp());
+    let mut chat = InteractiveSessionRecord::new(
+        InteractiveHarness::Antigravity,
+        "Chat".into(),
+        app.base_dir.clone(),
+        None,
+        vec![],
+        vec![],
+        1,
+    );
+    chat.push_running_turn(Some("Orchestrator (Argon)".into()), None);
+    app.interactive_sessions.push(chat);
+    assert!(render_to_text(&mut app, 150, 14).contains("Agy Argon unavailable"));
     app.footer_config.fields = vec![FooterField::HarnessLimits];
     app.footer_config.right_fields = vec![FooterField::WorkspacePath];
     let text = render_to_text(&mut app, 24, 14);
@@ -483,6 +544,7 @@ fn antigravity_limits_click_targets_overflow_and_keyboard_palette() {
         app.harness_limits_overlay.as_ref().unwrap().view,
         LimitsView::Antigravity
     );
+    assert!(render_to_text(&mut app, 120, 42).contains("did not report the Argon quota group"));
     key(&mut app, KeyCode::Esc);
     app.footer_config.fields.clear();
     app.footer_config.right_fields.clear();

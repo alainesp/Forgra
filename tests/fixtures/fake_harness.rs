@@ -754,6 +754,63 @@ fn replay_acp_questions(record_path: &Path) {
     }
 }
 
+fn agy_quota_probe(args: &[String], record: &Path) {
+    let scenario = std::fs::read_to_string(record.with_extension("scenario")).unwrap();
+    if args == ["quota-child"] {
+        let lock = std::fs::File::create(record.with_extension("lock")).unwrap();
+        lock.lock().unwrap();
+        std::fs::write(record.with_extension("ready"), []).unwrap();
+        thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    if args.first().is_some_and(|arg| arg == "--settings") {
+        assert!(Path::new(&args[1]).is_file());
+        let output = std::path::PathBuf::from(env::var_os("FORGRA_AGY_QUOTA_OUTPUT").unwrap());
+        if scenario != "slow-fallback" {
+            let pending = output.with_extension("tmp");
+            let sample = r#"{"quota":{"gemini-argon-wtu-weekly":{"remaining_fraction":0.93}}}"#;
+            std::fs::write(&pending, sample).unwrap();
+            std::fs::rename(pending, output).unwrap();
+        }
+        thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    assert_eq!(args, ["usage", "--json"]);
+    assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+    match scenario.as_str() {
+        "success" => return print!("{}", include_str!("agy_usage.json")),
+        "malformed" => return print!("private response"),
+        "empty" => return,
+        "positional-group" => {
+            return print!(
+                "{}",
+                r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[[[{"id":"gemini-5h","remaining_fraction":1}]]]}}}"#
+            )
+        }
+        "no-buckets" => {
+            return print!(
+                "{}",
+                r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}"#
+            )
+        }
+        "unsupported" => eprintln!("Error: unknown command 'usage'."),
+        "flag" => println!("flag provided but not defined: -json"),
+        "slow-fallback" => {
+            thread::sleep(Duration::from_millis(1000));
+            eprintln!("unknown flag: --json, see agy --help");
+        }
+        "hang" => {
+            eprintln!("unknown flag: --json");
+            std::process::Command::new(env::current_exe().unwrap())
+                .arg("quota-child")
+                .status()
+                .unwrap();
+        }
+        error => eprintln!("{error} private@example.com"),
+    }
+    std::process::exit(2);
+}
+
 fn main() {
     let harness = harness_name();
     let record_path =
@@ -797,6 +854,10 @@ fn main() {
     record_invocation(&mut record, &harness, &cwd, &args_json, stdin_record);
     drop(record);
 
+    if harness == "agy" && mode == "agy-quota" {
+        agy_quota_probe(&args, Path::new(&record_path));
+        return;
+    }
     if is_codex_app_server {
         run_fake_codex_app_server(&mode);
         return;

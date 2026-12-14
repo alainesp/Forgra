@@ -1,0 +1,56 @@
+{
+  "conversation_id": "probe-conversation",
+  "status": "SUCCESS",
+  "response": "Usage",
+  "duration_seconds": 0.1,
+  "num_turns": 0,
+  "usage": {},
+  "command": {
+    "name": "usage",
+    "data": {
+      "description": "Quota remaining",
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "description": "Gemini",
+          "buckets": [
+            {
+              "id": "gemini-weekly",
+              "name": "Weekly",
+              "window": "weekly",
+              "remaining_fraction": 0.64,
+              "reset_time": "2099-12-31T16:00:00Z"
+            },
+            {
+              "id": "gemini-5h",
+              "name": "Five hours",
+              "window": "5h",
+              "remaining_fraction": 0.82,
+              "reset_time": "2099-12-28T16:00:00Z"
+            }
+          ]
+        },
+        {
+          "name": "Claude and GPT models",
+          "description": "Third-party models",
+          "buckets": [
+            {
+              "id": "3p-weekly",
+              "name": "Weekly",
+              "window": "weekly",
+              "remaining_fraction": 0.39,
+              "reset_time": "2099-12-31T16:00:00Z"
+            },
+            {
+              "id": "3p-5h",
+              "name": "Five hours",
+              "window": "5h",
+              "remaining_fraction": 0.15,
+              "reset_time": "2099-12-28T16:00:00Z"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

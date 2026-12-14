@@ -10,6 +10,7 @@ use url::Url;
 
 use crate::artifacts::{TaskDeliveryOptions, forgra_root, write_json};
 use crate::harness_adapters::{ApprovalPolicy, CodexServiceTierOverride};
+use crate::json_object::JsonObject;
 use crate::labels::normalize_label;
 use crate::skills::validate_skill_name;
 use crate::task_options::StepSkillOverride;
@@ -540,6 +541,8 @@ struct RawTaskConfig {
     dashboard_max_age_hours: Option<usize>,
 }
 
+// Only named settings in JSON objects may enable automatic push, including by
+// omitting the preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(from = "Option<JsonObject<RawGitPreferences>>")]
 pub(crate) struct GitConfig {
@@ -616,34 +619,6 @@ where
 
 pub(crate) fn parse_and_validate_strict(text: &str) -> Result<ValidatedTuiDocument> {
     validate_raw_document(serde_json::from_str::<JsonObject<_>>(text)?.0)
-}
-
-#[derive(Deserialize)]
-#[serde(bound(deserialize = "T: Deserialize<'de>"))]
-struct JsonObject<T>(#[serde(deserialize_with = "deserialize_object")] T);
-
-// Serde structs also accept positional arrays. Only named settings in JSON objects
-// may enable automatic push, including by omitting the preference.
-fn deserialize_object<'de, T, D>(deserializer: D) -> Result<T, D::Error>
-where
-    T: Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    struct Object<T>(std::marker::PhantomData<T>);
-
-    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
-        type Value = T;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a JSON object")
-        }
-
-        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
-            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
-        }
-    }
-
-    deserializer.deserialize_map(Object(std::marker::PhantomData))
 }
 
 fn validate_raw_document(raw: RawTuiConfig) -> Result<ValidatedTuiDocument> {

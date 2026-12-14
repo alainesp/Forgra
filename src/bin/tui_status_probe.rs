@@ -5517,6 +5517,21 @@ mod tests {
     }
 
     #[test]
+    fn fake_harness_returns_antigravity_usage_without_a_model_or_argon() {
+        let output = fake_harness_output("agy", &strings(["usage", "--json"]), "").unwrap();
+        assert!(!output.mutate);
+        let response = output.value().unwrap();
+        assert_eq!(response["status"], "SUCCESS");
+        assert_eq!(response["command"]["name"], "usage");
+        let data = &response["command"]["data"];
+        assert!(data.get("model").is_none());
+        let groups = data["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["buckets"][0]["id"], "gemini-weekly");
+        assert_eq!(groups[1]["buckets"][1]["id"], "3p-5h");
+    }
+
+    #[test]
     fn fake_harness_versions_and_model_catalogs_are_harness_specific() {
         let codex_version = fake_harness_output("codex", &strings(["--version"]), "").unwrap();
         assert!(codex_version.stdout.contains("codex-cli"));

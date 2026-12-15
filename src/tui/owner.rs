@@ -9,29 +9,6 @@ const TUI_OWNER_INFO_FILE: &str = "tui-owner.json";
 const PASSIVE_TUI_WARNING: &str =
     "This TUI is passive because another Forgra TUI owns this workspace.";
 
-pub(crate) fn tui_workspace_lock_is_held(base: &Utf8Path) -> Result<bool> {
-    let lock_path = forgra_root(base).join(TUI_OWNER_LOCK_FILE);
-    if !lock_path.exists() {
-        return Ok(false);
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .with_context(|| format!("opening TUI owner lock {lock_path}"))?;
-    match file.try_lock() {
-        Ok(()) => {
-            file.unlock()
-                .with_context(|| format!("unlocking TUI owner lock {lock_path}"))?;
-            Ok(false)
-        }
-        Err(TryLockError::WouldBlock) => Ok(true),
-        Err(TryLockError::Error(error)) => {
-            Err(error).with_context(|| format!("locking TUI owner lock {lock_path}"))
-        }
-    }
-}
-
 #[derive(Debug)]
 pub(super) struct TuiOwnerLock {
     _file: File,

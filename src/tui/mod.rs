@@ -201,7 +201,6 @@ use self::output_buffer::*;
 #[allow(unused_imports)]
 use self::owner::TuiOwnerInfo;
 use self::owner::TuiOwnerLock;
-pub(crate) use self::owner::tui_workspace_lock_is_held;
 use self::panes::*;
 use self::process::*;
 use self::projections::*;

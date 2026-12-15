@@ -40,7 +40,9 @@ The built-in Checks tool starts with an empty command list and a 30-minute timeo
 - [Onboarding](tui.md#onboarding-and-validation) saves `workflow_overrides.plan_implement_review.checks.commands` in `.forgra/tui.json` for the TUI composer. It separately saves [delivery checks](worktrees.md#delivery-phases) as `queue.checks` in `.forgra/config.json`.
 - CLI `task create` and `task run` use default `TaskOptions` plus dependencies and labels. Their workflow Checks batch stays empty even after onboarding. Queue checks still apply at delivery.
 - [Tracker auto-start and automation](../src/launch_manifest.rs) take the workspace delivery settings but also skip the composer's step overrides.
-- Start, resume and retry reuse the task's saved options. Changing queue configuration alone leaves prepared tasks unchanged. See [checks migration](cli.md#workflows-and-tasks) for explicit replacement.
+- Changing `queue.checks` affects delivery. Starting, resuming, or retrying an existing task uses its saved workflow check commands.
+
+To change workflow checks, select `plan_implement_review` in the [TUI composer](tui.md#composer-workflows) and click the **Checks** title. Select a command to edit it or choose **Add command**. Press `Enter` to save each command. Use the delete icon to remove a command. Launch a fresh task from the composer to run the revised checks.
 
 New `plan_implement_review` graphs save `format_edited_rust_files` on Implement. After a valid Implement response, including during rework, the runner looks for `cargo fmt --check` or `cargo fmt -- --check` in the Checks step. It honors `--all`, `-p` or `--package`, and worktree-contained `--manifest-path` selectors. Saved graphs without the setting default to `false`.
 

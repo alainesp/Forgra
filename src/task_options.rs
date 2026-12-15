@@ -188,15 +188,6 @@ impl TaskOptions {
         self.run_check_commands.get(step_id).map(Vec::as_slice)
     }
 
-    pub(crate) fn replace_run_check_commands_for_steps(
-        &mut self,
-        commands: impl IntoIterator<Item = (String, Vec<Vec<String>>)>,
-    ) {
-        for (step_id, commands) in commands {
-            self.run_check_commands.insert(step_id, commands);
-        }
-    }
-
     pub fn role_override(&self, role: HarnessRole) -> Option<&HarnessProfile> {
         self.role_overrides.get(&role)
     }

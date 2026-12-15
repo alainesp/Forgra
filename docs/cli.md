@@ -65,7 +65,6 @@ For Antigravity, doctor checks that `agy acp --help` succeeds. This capability c
 | `forgra task resume <task_id>` | Resumes incomplete, waiting, stopped, or actionable blocked work. **Run**, then possibly **Enqueue**. | Restores runtime options. A still-waiting resume does not refresh the retained worktree until executable work is reachable. |
 | `forgra task answer <task_id> <step_id>` | Records one decision. **Local**. Checkpoint acceptance or rejection also triggers **Run**, then possibly **Enqueue**. | Choose one answer form below. Use `task show` to identify the pending step. |
 | `forgra task retry-step <task_id> <step_id>` | Retries the requested step and continues unfinished work. **Run**, then possibly **Enqueue**. | Keeps earlier attempts and saved overrides. Retrying blocked failed Checks can restart Implement and its descendants. |
-| `forgra task checks migrate --all-unfinished --from-queue-config --reset --requeue` | Audits unfinished workflow tasks and migrates their snapshotted check commands. **Inspect** by default, **Local** with `--apply`. | Refuses while a workflow task has an active execution owner (including dependency polling), reports stale `Running` metadata, or the TUI owns the workspace. Apply preserves implementation state, retains prior execution artifacts, resets check descendants, writes a durable resume launch, synchronizes subtask parents, requeues changed tasks, and appends old/new commands plus reset actions to task history. `--json` reports scanned, updated, reset, requeued, and skipped counts. |
 | `forgra task label add <task_id> <labels>...` | Adds normalized labels. **Local.** | Deduplicates case-insensitively and keeps the first spelling. |
 | `forgra task label remove <task_id> <labels>...` | Removes matching labels. **Local.** | Matches case-insensitively. |
 | `forgra task label set <task_id> <labels>...` | Replaces all labels. **Local.** | Requires at least one label. Use clear to remove all. |
@@ -76,6 +75,8 @@ For Antigravity, doctor checks that `agy acp --help` succeeds. This capability c
 | `forgra ask <prompt>` | Runs the public read-only `ask` workflow and prints the latest `ask` execution's `output.md`. **Run.** | Target defaults to the current directory but must resolve to git. Before completion it prints task status. JSON includes `task_id`, `status`, `task_dir` and nullable `answer` and `artifact`. |
 
 Both `task create` and `task run` accept `--input-file <path>` for additional JSON, repeated `--label` and `--depends-on` flags, and `--jobs` (default `1`). Run `task start` from the task’s repository. See [execution order](workflows.md#task-lifecycle).
+
+Existing tasks keep their saved workflow checks on start, resume, and retry. Changing `queue.checks` affects [delivery](worktrees.md#delivery-phases). To run different workflow checks, edit the **Checks** commands in the [TUI composer](workflows.md#built-in-workflows) and launch a fresh task there.
 
 ### Answering a waiting task
 

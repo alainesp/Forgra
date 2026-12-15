@@ -117,10 +117,6 @@ enum TaskCommand {
     Resume(TaskIdJsonArgs),
     Answer(AnswerArgs),
     RetryStep(RetryStepArgs),
-    Checks {
-        #[command(subcommand)]
-        command: TaskChecksCommand,
-    },
     Label {
         #[command(subcommand)]
         command: LabelCommand,
@@ -131,11 +127,6 @@ enum TaskCommand {
         #[command(subcommand)]
         command: TaskPrCommand,
     },
-}
-
-#[derive(Debug, Subcommand)]
-enum TaskChecksCommand {
-    Migrate(TaskChecksMigrateArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -337,22 +328,6 @@ struct RetryStepArgs {
     #[arg(value_name = "TASK_ID")]
     task_id: Uuid,
     step_id: String,
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Debug, Args)]
-struct TaskChecksMigrateArgs {
-    #[arg(long, required = true)]
-    all_unfinished: bool,
-    #[arg(long, required = true)]
-    from_queue_config: bool,
-    #[arg(long, required = true)]
-    reset: bool,
-    #[arg(long, required = true)]
-    requeue: bool,
-    #[arg(long)]
-    apply: bool,
     #[arg(long)]
     json: bool,
 }
@@ -606,7 +581,6 @@ async fn run_task_command(command: TaskCommand) -> Result<()> {
                 .await?;
             print_outcome(args.json, &outcome)
         }
-        TaskCommand::Checks { command } => run_task_checks_command(command),
         TaskCommand::Label { command } => run_label_command(command),
         TaskCommand::Cleanup(args) => {
             let base = current_state_base()?;
@@ -626,33 +600,6 @@ async fn run_task_command(command: TaskCommand) -> Result<()> {
             })
         }
         TaskCommand::Pr { command } => run_task_pr_command(command),
-    }
-}
-
-fn run_task_checks_command(command: TaskChecksCommand) -> Result<()> {
-    let base = current_state_base()?;
-    match command {
-        TaskChecksCommand::Migrate(args) => {
-            debug_assert!(args.all_unfinished);
-            debug_assert!(args.from_queue_config);
-            debug_assert!(args.reset);
-            debug_assert!(args.requeue);
-            let report = crate::task_checks::migrate_all_unfinished_checks_from_queue_config(
-                &base,
-                crate::task_checks::TaskChecksMigrationOptions { apply: args.apply },
-            )?;
-            print_value_or_text(args.json, &report, || {
-                format!(
-                    "task checks migration {}: scanned {}, updated {}, reset {}, requeued {}, skipped {}",
-                    if report.applied { "applied" } else { "dry-run" },
-                    report.scanned,
-                    report.updated,
-                    report.reset,
-                    report.requeued,
-                    report.skipped
-                )
-            })
-        }
     }
 }
 
@@ -1684,8 +1631,8 @@ mod tests {
     }
 
     #[test]
-    fn task_checks_migrate_requires_audited_batch_flags_and_parses_apply_json() {
-        let cli = Cli::parse_from([
+    fn removed_task_checks_command_is_unknown() {
+        let args = [
             "forgra",
             "task",
             "checks",
@@ -1694,30 +1641,19 @@ mod tests {
             "--from-queue-config",
             "--reset",
             "--requeue",
-            "--apply",
-            "--json",
-        ]);
-        match cli.command.unwrap() {
-            Command::Task {
-                command:
-                    TaskCommand::Checks {
-                        command: TaskChecksCommand::Migrate(args),
-                    },
-            } => {
-                assert!(args.all_unfinished);
-                assert!(args.from_queue_config);
-                assert!(args.reset);
-                assert!(args.requeue);
-                assert!(args.apply);
-                assert!(args.json);
-            }
-            other => panic!("expected task checks migrate command, got {other:?}"),
+        ];
+        for extra in [vec![], vec!["--apply", "--json"]] {
+            let error = Cli::try_parse_from(args.into_iter().chain(extra))
+                .expect_err("removed task checks command should be rejected");
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
         }
 
-        assert!(
-            Cli::try_parse_from(["forgra", "task", "checks", "migrate", "--all-unfinished",])
-                .is_err()
-        );
+        let help = Cli::command()
+            .try_get_matches_from(["forgra", "task", "--help"])
+            .expect_err("task help exits after rendering")
+            .to_string();
+        assert!(help.contains("retry-step"));
+        assert!(!help.contains("checks"));
     }
 
     #[test]

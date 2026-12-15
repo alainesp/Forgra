@@ -506,14 +506,6 @@ impl ArtifactStore {
         self.with_locked_metadata(|_| self.persist_metadata(metadata))
     }
 
-    pub(crate) fn replace_metadata_and_sync_parent_subtask(
-        &self,
-        metadata: &TaskMetadata,
-    ) -> Result<()> {
-        self.replace_metadata(metadata)?;
-        self.sync_parent_subtask(metadata)
-    }
-
     pub(crate) fn try_acquire_execution_lock(&self) -> Result<Option<TaskExecutionLock>> {
         let path = self.root.join(EXECUTION_LOCK_FILE);
         let file = OpenOptions::new()

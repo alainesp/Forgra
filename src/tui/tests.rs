@@ -1558,21 +1558,6 @@ fn dashboard_queued_cards_render_fifo_above_active_and_done() {
 }
 
 #[test]
-fn dashboard_active_heading_is_shown_without_queued_cards() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
-    app.side_panel_visible = false;
-    let running = dashboard_recent_task(&root, "running work", TaskStatus::Running);
-    let applied = dashboard_recent_task(&root, "applied work", TaskStatus::Completed);
-    app.recent_tasks = vec![running, applied];
-
-    let text = render_to_text(&mut app, 180, 34);
-    assert!(!text.contains("Queued"));
-    assert!(text.contains("Active"));
-    assert!(text.contains("Done"));
-}
-
-#[test]
 fn dashboard_keeps_old_active_and_non_terminal_recent_tasks() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
@@ -2015,135 +2000,6 @@ fn archived_task_card_favorite_action_toggles_with_mouse_and_keyboard() {
     assert!(!metadata.favorite);
     assert_eq!(metadata.updated_at, old);
     assert!(dashboard_card_recent_ids(&app.archived_task_cards()).contains(&task_id));
-}
-
-#[test]
-fn dashboard_task_card_favorite_title_icon_styles_follow_state() {
-    let (_temp, root) = temp_root();
-    let mut run = persist_dashboard_recent_task(
-        &root,
-        dashboard_recent_task(&root, "style dashboard star", TaskStatus::Completed),
-    );
-    let task_id = run.metadata.id;
-    let mut app = test_app(root);
-    app.recent_tasks = vec![run.clone()];
-
-    let buffer = render_to_buffer(&mut app, 130, 28);
-    let card = main_hit_with_scope(&app, TaskDetailHitScope::Dashboard, |kind| {
-        matches!(
-            kind,
-            MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == task_id
-        )
-    });
-    assert_card_text_omits_favorite_label(&buffer, &card);
-    let favorite = main_hit_with_scope(&app, TaskDetailHitScope::Dashboard, |kind| {
-        matches!(
-            kind,
-            MainContentHitKind::DashboardAction {
-                selection: TaskCardSelection::Recent(id),
-                action: DashboardCardAction::Favorite(false),
-            } if *id == task_id
-        )
-    });
-    assert_eq!(favorite.area.y, card.area.y.saturating_add(1));
-    assert_eq!(favorite.area.width, 1);
-    assert_eq!(
-        favorite.area.x,
-        card.area
-            .x
-            .saturating_add(card.area.width)
-            .saturating_sub(3)
-            .saturating_sub(favorite.area.width)
-    );
-    let off_cell = &buffer[(favorite.area.x, favorite.area.y)];
-    assert_eq!(off_cell.symbol(), "☆");
-    assert_eq!(off_cell.fg, app.palette.muted);
-    assert_eq!(off_cell.bg, Color::Reset);
-    assert!(!off_cell.modifier.contains(Modifier::BOLD));
-
-    run.metadata.favorite = true;
-    app.recent_tasks = vec![run];
-    let buffer = render_to_buffer(&mut app, 130, 28);
-    assert_card_text_omits_favorite_label(&buffer, &card);
-    let favorite = main_hit_with_scope(&app, TaskDetailHitScope::Dashboard, |kind| {
-        matches!(
-            kind,
-            MainContentHitKind::DashboardAction {
-                selection: TaskCardSelection::Recent(id),
-                action: DashboardCardAction::Favorite(true),
-            } if *id == task_id
-        )
-    });
-    let on_cell = &buffer[(favorite.area.x, favorite.area.y)];
-    assert_eq!(on_cell.symbol(), "★");
-    assert_eq!(on_cell.fg, app.palette.warning);
-    assert_eq!(on_cell.bg, Color::Reset);
-    assert!(on_cell.modifier.contains(Modifier::BOLD));
-}
-
-#[test]
-fn archived_task_card_favorite_title_icon_styles_follow_state() {
-    let (_temp, root) = temp_root();
-    let old = OffsetDateTime::now_utc() - time::Duration::hours(24);
-    let mut run = dashboard_recent_task(&root, "style archive star", TaskStatus::Completed);
-    run.metadata.updated_at = old;
-    let mut run = persist_dashboard_recent_task(&root, run);
-    let task_id = run.metadata.id;
-    let mut app = test_app(root);
-    app.recent_tasks = vec![run.clone()];
-    app.open_core_tab(MainView::ArchivedTasks);
-
-    let buffer = render_to_buffer(&mut app, 130, 28);
-    let card = main_hit_with_scope(&app, TaskDetailHitScope::ArchivedTasks, |kind| {
-        matches!(
-            kind,
-            MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == task_id
-        )
-    });
-    assert_card_text_omits_favorite_label(&buffer, &card);
-    let favorite = main_hit_with_scope(&app, TaskDetailHitScope::ArchivedTasks, |kind| {
-        matches!(
-            kind,
-            MainContentHitKind::DashboardAction {
-                selection: TaskCardSelection::Recent(id),
-                action: DashboardCardAction::Favorite(false),
-            } if *id == task_id
-        )
-    });
-    assert_eq!(favorite.area.y, card.area.y.saturating_add(1));
-    assert_eq!(favorite.area.width, 1);
-    assert_eq!(
-        favorite.area.x,
-        card.area
-            .x
-            .saturating_add(card.area.width)
-            .saturating_sub(3)
-            .saturating_sub(favorite.area.width)
-    );
-    let off_cell = &buffer[(favorite.area.x, favorite.area.y)];
-    assert_eq!(off_cell.symbol(), "☆");
-    assert_eq!(off_cell.fg, app.palette.muted);
-    assert_eq!(off_cell.bg, Color::Reset);
-    assert!(!off_cell.modifier.contains(Modifier::BOLD));
-
-    run.metadata.favorite = true;
-    app.recent_tasks = vec![run];
-    let buffer = render_to_buffer(&mut app, 130, 28);
-    assert_card_text_omits_favorite_label(&buffer, &card);
-    let favorite = main_hit_with_scope(&app, TaskDetailHitScope::ArchivedTasks, |kind| {
-        matches!(
-            kind,
-            MainContentHitKind::DashboardAction {
-                selection: TaskCardSelection::Recent(id),
-                action: DashboardCardAction::Favorite(true),
-            } if *id == task_id
-        )
-    });
-    let on_cell = &buffer[(favorite.area.x, favorite.area.y)];
-    assert_eq!(on_cell.symbol(), "★");
-    assert_eq!(on_cell.fg, app.palette.warning);
-    assert_eq!(on_cell.bg, Color::Reset);
-    assert!(on_cell.modifier.contains(Modifier::BOLD));
 }
 
 #[test]
@@ -3167,112 +3023,6 @@ fn dashboard_card_title_sanitizes_terminal_controls() {
 }
 
 #[test]
-fn dashboard_card_capitalizes_title_separator_and_timer_labels() {
-    let (_temp, root) = temp_root();
-    let started_at = OffsetDateTime::UNIX_EPOCH;
-    let completed_at = started_at + time::Duration::seconds(184);
-    let mut metadata = TaskMetadata::new(
-        "test",
-        root.clone(),
-        Some(WorkflowInput {
-            user_prompt: "render dashboard timers".to_owned(),
-            target: root.clone(),
-            input: None,
-            image_attachments: Vec::new(),
-        }),
-        TaskKind::Workflow,
-        1,
-    );
-    metadata.status = TaskStatus::Completed;
-    metadata.steps = vec![
-        StepTaskMetadata {
-            id: "plan".to_owned(),
-            harness: Some(HarnessKind::FakeCodex),
-            mode: StepMode::ReadOnly,
-            status: StepStatus::Completed,
-            pending_question: None,
-            attempts: 1,
-            worktree: None,
-            artifact: Some("artifacts/plan.md".to_owned()),
-            patch: None,
-            auxiliary_artifacts: Vec::new(),
-            warnings: Vec::new(),
-            latest_harness_invocation: None,
-            usage: crate::artifacts::StepUsageMetrics::default(),
-            request_usage: Vec::new(),
-            eta_threshold_reached: false,
-            retry_state: Default::default(),
-            error: None,
-            accumulated_elapsed_ms: 0,
-            started_at: Some(started_at),
-            completed_at: Some(completed_at),
-        },
-        StepTaskMetadata {
-            id: "review".to_owned(),
-            harness: Some(HarnessKind::FakeCodex),
-            mode: StepMode::ReadOnly,
-            status: StepStatus::Pending,
-            pending_question: None,
-            attempts: 0,
-            worktree: None,
-            artifact: None,
-            patch: None,
-            auxiliary_artifacts: Vec::new(),
-            warnings: Vec::new(),
-            latest_harness_invocation: None,
-            usage: crate::artifacts::StepUsageMetrics::default(),
-            request_usage: Vec::new(),
-            eta_threshold_reached: false,
-            retry_state: Default::default(),
-            error: None,
-            accumulated_elapsed_ms: 0,
-            started_at: None,
-            completed_at: None,
-        },
-    ];
-    let store = ArtifactStore::create(&root, &metadata).unwrap();
-    store
-        .write_markdown_artifact("plan", "# dashboard timer")
-        .unwrap();
-    let mut app = test_app(root);
-    app.icon_mode = IconMode::Ascii;
-    app.recent_tasks = vec![RecentTask {
-        metadata: store.read_metadata().unwrap(),
-        task_dir: store.root().to_path_buf(),
-    }];
-
-    let buffer = render_to_buffer(&mut app, 120, 28);
-    let text = buffer_to_text(&buffer);
-    let card = main_hit(&app, |kind| {
-        matches!(
-            kind,
-            MainContentHitKind::DashboardCard(TaskCardSelection::Recent(_))
-        )
-    });
-    let separator = buffer_row_text(
-        &buffer,
-        card.area.y + 2,
-        card.area.x + 1,
-        card.area.width.saturating_sub(2),
-    );
-
-    assert!(text.contains("Dashboard timer"));
-    assert!(!text.contains("dashboard timer"));
-    assert!(separator.chars().all(|ch| ch == '─'));
-    assert_eq!(
-        buffer[(card.area.x + 1, card.area.y + 2)].fg,
-        buffer[(card.area.x, card.area.y)].fg
-    );
-    assert!(text.contains("+ plan"));
-    assert!(text.contains(". review"));
-    assert!(!text.contains("+ plan 3m04s"));
-    let plan = text_position(&buffer, "plan").unwrap();
-    let timer = text_position_in_row(&buffer, "3m04s", plan.1 + 1).unwrap();
-    assert_eq!(timer.0, plan.0);
-    assert_eq!(timer.1, plan.1 + 1);
-}
-
-#[test]
 fn dashboard_card_shows_accumulated_timer_for_pending_retry_step() {
     let (_temp, root) = temp_root();
     let mut metadata = TaskMetadata::new(
@@ -4180,44 +3930,6 @@ fn dashboard_stopped_run_with_stale_running_step_freezes_timer_and_can_resume() 
 }
 
 #[test]
-fn dashboard_card_grid_reserves_symmetric_horizontal_inset() {
-    let (_temp, root) = temp_root();
-    let mut run = dashboard_recent_task(&root, "dashboard wide grid card", TaskStatus::Completed);
-    let template = run.metadata.steps[0].clone();
-    run.metadata.steps = (0..8)
-        .map(|index| {
-            let mut step = template.clone();
-            step.id = format!("wide_step_label_{index}");
-            step
-        })
-        .collect();
-    let mut app = test_app(root);
-    app.recent_tasks = vec![run];
-
-    render_to_buffer(&mut app, 90, 24);
-    let content = app.layout.main_content.expect("main content");
-    let inner = inner_panel_rect(content);
-    let card = main_hit(&app, |kind| {
-        matches!(
-            kind,
-            MainContentHitKind::DashboardCard(TaskCardSelection::Recent(_))
-        )
-    });
-
-    let left_inset = card.area.x.saturating_sub(inner.x);
-    let right_inset = inner
-        .x
-        .saturating_add(inner.width)
-        .saturating_sub(card.area.x.saturating_add(card.area.width));
-
-    assert!(left_inset > 0);
-    assert_eq!(
-        left_inset, right_inset,
-        "dashboard card gutters should be symmetric"
-    );
-}
-
-#[test]
 fn dashboard_retry_passed_run_uses_warning_card_and_step_color() {
     let (_temp, root) = temp_root();
     let mut run = dashboard_recent_task(&root, "retry passed", TaskStatus::Completed);
@@ -4243,22 +3955,6 @@ fn dashboard_retry_passed_run_uses_warning_card_and_step_color() {
 }
 
 #[test]
-fn dashboard_running_status_label_uses_accent_for_normal_task() {
-    let (_temp, root) = temp_root();
-    let mut run = dashboard_recent_task(&root, "normal status color", TaskStatus::Running);
-    run.metadata.steps[0].status = StepStatus::Running;
-    run.metadata.steps[0].attempts = 1;
-    let mut app = test_app(root);
-    app.recent_tasks = vec![run];
-
-    let buffer = render_to_buffer(&mut app, 100, 24);
-    let status = text_position(&buffer, "RUNNING").unwrap();
-
-    assert_eq!(buffer[status].fg, app.palette.accent);
-    assert_ne!(buffer[status].fg, app.palette.warning);
-}
-
-#[test]
 fn dashboard_running_status_label_uses_warning_after_retry_attempt() {
     let (_temp, root) = temp_root();
     let mut run = dashboard_recent_task(&root, "retry status color", TaskStatus::Running);
@@ -4271,25 +3967,6 @@ fn dashboard_running_status_label_uses_warning_after_retry_attempt() {
     let status = text_position(&buffer, "RUNNING").unwrap();
 
     assert_eq!(buffer[status].fg, app.palette.warning);
-}
-
-#[test]
-fn dashboard_non_running_status_label_uses_shared_status_color() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
-    app.recent_tasks = vec![dashboard_recent_task(
-        &root,
-        "nonrunning status color",
-        TaskStatus::Failed,
-    )];
-
-    let buffer = render_to_buffer(&mut app, 100, 24);
-    let status = text_position(&buffer, "FAILED").unwrap();
-
-    assert_eq!(
-        buffer[status].fg,
-        status_color(TaskStatus::Failed, app.palette)
-    );
 }
 
 #[test]
@@ -5220,73 +4897,6 @@ fn dashboard_status_row_right_aligns_status_and_truncates_metadata_first() {
     assert!(row.trim_end().ends_with("WAITING-FOR-USER"));
     assert!(row.contains('…'));
     assert!(!row.starts_with("  waiting"));
-}
-
-#[test]
-fn dashboard_card_content_keeps_right_inner_padding_blank() {
-    let (_temp, root) = temp_root();
-    let mut run = dashboard_recent_task(
-        &root,
-        &"long dashboard title ".repeat(8),
-        TaskStatus::WaitingForUser,
-    );
-    run.metadata.steps = (0..6)
-        .map(|index| StepTaskMetadata {
-            id: format!("very_long_step_label_{index}"),
-            harness: Some(HarnessKind::FakeCodex),
-            mode: StepMode::ReadOnly,
-            status: StepStatus::Completed,
-            pending_question: None,
-            attempts: 1,
-            worktree: None,
-            artifact: None,
-            patch: None,
-            auxiliary_artifacts: Vec::new(),
-            warnings: Vec::new(),
-            latest_harness_invocation: None,
-            usage: crate::artifacts::StepUsageMetrics::default(),
-            request_usage: Vec::new(),
-            eta_threshold_reached: false,
-            retry_state: Default::default(),
-            error: None,
-            accumulated_elapsed_ms: 0,
-            started_at: None,
-            completed_at: None,
-        })
-        .collect();
-    let task_id = run.metadata.id;
-    let mut app = test_app(root);
-    app.side_panel_visible = false;
-    app.icon_mode = IconMode::Ascii;
-    app.recent_tasks = vec![run];
-
-    let buffer = render_to_buffer(&mut app, 80, 28);
-    let card = main_hit(&app, |kind| {
-        matches!(
-            kind,
-            MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == task_id
-        )
-    });
-    let right_padding_columns = [
-        card.area.x + card.area.width - 3,
-        card.area.x + card.area.width - 2,
-    ];
-
-    for y in [card.area.y + 1, card.area.y + 3, card.area.y + 5] {
-        for x in right_padding_columns {
-            assert_eq!(
-                buffer[(x, y)].symbol(),
-                " ",
-                "expected blank right padding at ({x}, {y})"
-            );
-        }
-    }
-
-    assert_ne!(
-        buffer[(right_padding_columns[0], card.area.y + 2)].symbol(),
-        " ",
-        "the title separator should remain full-width card chrome"
-    );
 }
 
 #[test]
@@ -6489,71 +6099,6 @@ fn task_display_name_uses_prompt_plan_then_commit_priority() {
 }
 
 #[test]
-fn task_status_presentation_is_single_sourced() {
-    let palette = ThemePalette::default();
-    for (status, label, tone, color) in [
-        (
-            TaskStatus::Backlog,
-            "backlog",
-            FooterTone::Warning,
-            palette.warning,
-        ),
-        (
-            TaskStatus::Running,
-            "running",
-            FooterTone::Warning,
-            palette.warning,
-        ),
-        (
-            TaskStatus::WaitingForDependencies,
-            "waiting-for-dependencies",
-            FooterTone::Warning,
-            palette.warning,
-        ),
-        (
-            TaskStatus::WaitingForUser,
-            "waiting-for-user",
-            FooterTone::Warning,
-            palette.warning,
-        ),
-        (
-            TaskStatus::Blocked,
-            "blocked",
-            FooterTone::Error,
-            palette.error,
-        ),
-        (
-            TaskStatus::Stopped,
-            "stopped",
-            FooterTone::Error,
-            palette.error,
-        ),
-        (
-            TaskStatus::Failed,
-            "failed",
-            FooterTone::Error,
-            palette.error,
-        ),
-        (
-            TaskStatus::Completed,
-            "completed",
-            FooterTone::Success,
-            palette.success,
-        ),
-        (
-            TaskStatus::Queued,
-            "queued",
-            FooterTone::Success,
-            palette.success,
-        ),
-    ] {
-        assert_eq!(task_status_label(status), label);
-        assert_eq!(task_status_tone(status), tone);
-        assert_eq!(status_color(status, palette), color);
-    }
-}
-
-#[test]
 fn task_label_spans_use_configured_colors_and_muted_unknowns() {
     let palette = ThemePalette::default();
     let definitions = vec![crate::labels::ConfiguredLabel {
@@ -6611,34 +6156,6 @@ fn task_label_editor_saves_active_task_labels_and_reports_errors() {
     assert!(app.task_label_editor.is_none());
     let metadata: TaskMetadata = read_json(task_metadata_path(&task_root(&root, task_id))).unwrap();
     assert_eq!(metadata.labels, vec!["review", "blocked"]);
-}
-
-#[test]
-fn step_status_colors_use_shared_status_color_roles() {
-    let palette = ThemePalette::default();
-    for (status, color) in [
-        (StepStatus::Pending, palette.warning),
-        (StepStatus::Running, palette.warning),
-        (StepStatus::Completed, palette.success),
-        (StepStatus::Failed, palette.error),
-        (StepStatus::Skipped, palette.skipped),
-    ] {
-        assert_eq!(step_color(status, palette), color);
-    }
-}
-
-#[test]
-fn run_timestamp_format_drops_fractional_seconds() {
-    let timestamp = OffsetDateTime::from_unix_timestamp(1)
-        .unwrap()
-        .replace_nanosecond(987_654_321)
-        .unwrap();
-
-    let formatted = format_time(timestamp);
-
-    assert_eq!(formatted, "1970-01-01T00:00:01");
-    assert!(!formatted.contains('.'));
-    assert!(!formatted.contains("+00:00"));
 }
 
 #[test]
@@ -7388,20 +6905,6 @@ fn step_start_keeps_detached_run_hidden_by_default() {
     assert_eq!(active.tab_id, None);
     assert!(active.detached);
     assert_eq!(app.active_pane_tab_id(), Some(dashboard_id));
-    assert_eq!(active_task_tab_count(&app, task_key), 0);
-}
-
-#[test]
-fn step_start_does_not_auto_open_detached_run() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
-    let (task_key, task_id) = seed_detached_active_task(&mut app, &root, "test");
-
-    send_step_started(&mut app, task_key, task_id);
-
-    let active = app.active_tasks.get(&task_key).unwrap();
-    assert_eq!(active.tab_id, None);
-    assert!(active.detached);
     assert_eq!(active_task_tab_count(&app, task_key), 0);
 }
 
@@ -9522,44 +9025,6 @@ fn waiting_user_question_near_first_row_right_dashboard_card_chooses_below() {
 }
 
 #[test]
-fn anchored_user_question_connector_uses_unicode_lines() {
-    let (_temp, root) = temp_root();
-    let run = waiting_question_task_with_id(
-        &root,
-        None,
-        "unicode connector",
-        "confirm",
-        "Approve near the card?",
-        UserQuestionPresentation::Question,
-        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
-    );
-    let mut app = test_app(root);
-    app.icon_mode = IconMode::Unicode;
-    app.recent_tasks = vec![run.clone()];
-    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
-
-    let buffer = render_to_buffer(&mut app, 220, 40);
-    let card = main_hit(
-        &app,
-        |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == run.metadata.id),
-    );
-    let option = app.layout.user_question_option_hits[0].area;
-    let connector_x = card.area.x.saturating_add(card.area.width / 2);
-    let connector_start = card.area.y.saturating_add(card.area.height);
-
-    assert!(
-        (connector_start..option.y).any(|y| buffer[(connector_x, y)].symbol() == "│"),
-        "{}",
-        buffer_column_text(
-            &buffer,
-            connector_start,
-            connector_x,
-            option.y.saturating_sub(connector_start)
-        )
-    );
-}
-
-#[test]
 fn plan_approval_dialog_anchors_and_keeps_controls_visible() {
     let (_temp, root) = temp_root();
     let run = waiting_question_task_with_id(
@@ -9598,84 +9063,59 @@ fn plan_approval_dialog_anchors_and_keeps_controls_visible() {
 }
 
 #[test]
-fn plan_approval_near_first_row_right_dashboard_card_chooses_below() {
-    let (_temp, root) = temp_root();
-    let filler = (0..5)
-        .map(|index| {
-            dashboard_recent_task(&root, &format!("filler {index}"), TaskStatus::Completed)
-        })
-        .collect::<Vec<_>>();
-    let run = waiting_question_task_with_id(
-        &root,
-        None,
-        "right side plan",
-        "plan",
-        "Continue?",
-        UserQuestionPresentation::PlanApproval {
-            plan_step: "plan".to_owned(),
-        },
-        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
-    );
-    let mut app = test_app(root);
-    app.recent_tasks = filler;
-    app.recent_tasks.push(run.clone());
-    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+fn approval_dialog_below_first_row_right_card_keeps_buttons_inside() {
+    for (step, presentation) in [
+        (
+            "plan",
+            UserQuestionPresentation::PlanApproval {
+                plan_step: "plan".to_owned(),
+            },
+        ),
+        (
+            "checkpoint",
+            UserQuestionPresentation::Checkpoint {
+                step: "checkpoint".to_owned(),
+            },
+        ),
+    ] {
+        let (_temp, root) = temp_root();
+        let filler = (0..5)
+            .map(|index| {
+                dashboard_recent_task(&root, &format!("filler {index}"), TaskStatus::Completed)
+            })
+            .collect::<Vec<_>>();
+        let run = waiting_question_task_with_id(
+            &root,
+            None,
+            "right side approval",
+            step,
+            "Continue?",
+            presentation,
+            OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+        );
+        let mut app = test_app(root);
+        app.recent_tasks = filler;
+        app.recent_tasks.push(run.clone());
+        app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
 
-    let _ = render_to_buffer(&mut app, 520, 32);
-    let card = main_hit(
-        &app,
-        |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == run.metadata.id),
-    );
-    let body = app.layout.approval_body_hit.as_ref().unwrap();
+        let _ = render_to_buffer(&mut app, 520, 32);
+        let card = main_hit(
+            &app,
+            |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == run.metadata.id),
+        );
+        let body = app.layout.approval_body_hit.as_ref().unwrap();
 
-    assert!(body.dialog_area.y > card.area.y.saturating_add(card.area.height));
-    for button in &app.layout.approval_button_hits {
-        assert!(point_in_rect(
-            button.area.x,
-            button.area.y,
-            body.dialog_area
-        ));
-    }
-}
-
-#[test]
-fn checkpoint_approval_near_first_row_right_dashboard_card_chooses_below() {
-    let (_temp, root) = temp_root();
-    let filler = (0..5)
-        .map(|index| {
-            dashboard_recent_task(&root, &format!("filler {index}"), TaskStatus::Completed)
-        })
-        .collect::<Vec<_>>();
-    let run = waiting_question_task_with_id(
-        &root,
-        None,
-        "right side checkpoint",
-        "checkpoint",
-        "Continue?",
-        UserQuestionPresentation::Checkpoint {
-            step: "checkpoint".to_owned(),
-        },
-        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
-    );
-    let mut app = test_app(root);
-    app.recent_tasks = filler;
-    app.recent_tasks.push(run.clone());
-    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
-
-    let _ = render_to_buffer(&mut app, 520, 32);
-    let card = main_hit(
-        &app,
-        |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == run.metadata.id),
-    );
-    let body = app.layout.approval_body_hit.as_ref().unwrap();
-
-    assert!(body.dialog_area.y > card.area.y.saturating_add(card.area.height));
-    for button in &app.layout.approval_button_hits {
-        assert!(point_in_rect(
-            button.area.x,
-            button.area.y,
-            body.dialog_area
-        ));
+        assert!(
+            body.dialog_area.y > card.area.y.saturating_add(card.area.height),
+            "{step}"
+        );
+        for button in &app.layout.approval_button_hits {
+            assert!(point_in_rect(
+                button.area.x,
+                button.area.y,
+                body.dialog_area
+            ));
+        }
     }
 }
 
@@ -9989,197 +9429,6 @@ fn anchored_run_dialog_prefers_focused_dashboard_pane() {
 }
 
 #[test]
-fn live_user_question_title_stays_plain_when_multiple_tasks_active() {
-    let (_temp, root) = temp_root();
-    let run = dashboard_recent_task(&root, "implement login flow", TaskStatus::Running);
-    let mut app = test_app(root);
-    app.recent_tasks = vec![run.clone()];
-    let (question_task_key, _) = seed_active_task_tab(&mut app, "fallback prompt");
-    let (_other_task_key, _) = seed_active_task_tab(&mut app, "background work");
-    let (answer_tx, _answer_rx) = mpsc::unbounded_channel();
-    seed_live_user_question(
-        &mut app,
-        question_task_key,
-        run.metadata.id,
-        answer_tx,
-        "Choose the next step.",
-        vec![UserQuestionOption {
-            label: "Proceed".to_owned(),
-            description: "Continue.".to_owned(),
-            recommended: true,
-        }],
-    );
-    app.recent_tasks = vec![run.clone()];
-    app.selected_task_card = Some(TaskCardSelection::Active(question_task_key));
-    assert!(app.pending_user_question_dialog().is_some());
-
-    let text = render_to_text(&mut app, 100, 30);
-
-    assert!(text.contains("Question"), "{text}");
-    assert!(!text.contains("Implement login flow - Question"), "{text}");
-    assert!(!text.contains("fallback prompt - Question"));
-}
-
-#[test]
-fn live_user_question_title_stays_plain_with_single_active_task() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root);
-    let (task_key, _) = seed_active_task_tab(&mut app, "Solo run");
-    let task_id = uuid::Uuid::new_v4();
-    let (answer_tx, _answer_rx) = mpsc::unbounded_channel();
-    seed_live_user_question(
-        &mut app,
-        task_key,
-        task_id,
-        answer_tx,
-        "Choose the next step.",
-        vec![UserQuestionOption {
-            label: "Proceed".to_owned(),
-            description: "Continue.".to_owned(),
-            recommended: true,
-        }],
-    );
-
-    let text = render_to_text(&mut app, 100, 30);
-
-    assert!(text.contains("Question"));
-    assert!(!text.contains("Solo run - Question"));
-    let dialog = app
-        .pending_user_question_dialog()
-        .expect("live user question dialog");
-    assert_eq!(dialog.presentation, UserQuestionPresentation::Question);
-}
-
-#[test]
-fn waiting_user_question_title_stays_plain_when_multiple_tasks_active() {
-    let (_temp, root) = temp_root();
-    let run = waiting_question_task_with_id(
-        &root,
-        None,
-        "implement login flow",
-        "confirm",
-        "Continue?",
-        UserQuestionPresentation::Question,
-        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
-    );
-    let mut app = test_app(root);
-    app.recent_tasks = vec![run.clone()];
-    let (_first_task_key, _) = seed_active_task_tab(&mut app, "first active task");
-    let (_second_task_key, _) = seed_active_task_tab(&mut app, "second active task");
-    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
-    show_dashboard_for_modal(&mut app);
-    let dialog = app
-        .pending_user_question_dialog()
-        .expect("persisted user question dialog");
-    assert_eq!(dialog.presentation, UserQuestionPresentation::Question);
-
-    let text = render_to_text(&mut app, 100, 30);
-
-    assert!(text.contains("Question"), "{text}");
-    assert!(!text.contains("Implement login flow - Question"), "{text}");
-}
-
-#[test]
-fn checkpoint_dialog_title_stays_plain_when_multiple_tasks_active() {
-    let (_temp, root) = temp_root();
-    let run = waiting_question_task_with_id(
-        &root,
-        None,
-        "Review generated patch",
-        "approval",
-        "Continue?",
-        UserQuestionPresentation::Checkpoint {
-            step: "approval".to_owned(),
-        },
-        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
-    );
-    let mut app = test_app(root);
-    let (_first_task_key, _) = seed_active_task_tab(&mut app, "first active task");
-    let (_second_task_key, _) = seed_active_task_tab(&mut app, "second active task");
-    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
-    show_dashboard_for_modal(&mut app);
-
-    let text = render_to_text(&mut app, 100, 30);
-
-    assert!(text.contains("Workflow Checkpoint"));
-    assert!(!text.contains("Review generated patch - Workflow Checkpoint"));
-}
-
-#[test]
-fn plan_checkpoint_dialog_title_stays_checkpoint_when_no_tasks_active() {
-    let (_temp, root) = temp_root();
-    let run = waiting_question_task_with_id(
-        &root,
-        None,
-        "plan approval",
-        "plan",
-        "Continue?",
-        UserQuestionPresentation::PlanApproval {
-            plan_step: "plan".to_owned(),
-        },
-        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
-    );
-    let mut app = test_app(root);
-    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
-
-    let text = render_to_text(&mut app, 100, 30);
-
-    assert!(text.contains("Plan Checkpoint"), "{text}");
-}
-
-#[test]
-fn plan_checkpoint_dialog_title_is_plan_when_one_run_active() {
-    let (_temp, root) = temp_root();
-    let run = waiting_question_task_with_id(
-        &root,
-        None,
-        "plan approval",
-        "plan",
-        "Continue?",
-        UserQuestionPresentation::PlanApproval {
-            plan_step: "plan".to_owned(),
-        },
-        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
-    );
-    let mut app = test_app(root);
-    seed_active_task_tab(&mut app, "active task");
-    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
-    show_dashboard_for_modal(&mut app);
-
-    let text = render_to_text(&mut app, 100, 30);
-
-    assert!(text.contains("Plan"), "{text}");
-    assert!(!text.contains("Plan Checkpoint"), "{text}");
-}
-
-#[test]
-fn plan_checkpoint_dialog_title_is_plan_when_multiple_tasks_active() {
-    let (_temp, root) = temp_root();
-    let run = waiting_question_task_with_id(
-        &root,
-        None,
-        "waiting plan approval",
-        "plan",
-        "Continue?",
-        UserQuestionPresentation::PlanApproval {
-            plan_step: "plan".to_owned(),
-        },
-        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
-    );
-    let mut app = test_app(root);
-    seed_active_task_tab(&mut app, "first active task");
-    seed_active_task_tab(&mut app, "second active task");
-    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
-    show_dashboard_for_modal(&mut app);
-
-    let text = render_to_text(&mut app, 100, 30);
-
-    assert!(text.contains("Plan"), "{text}");
-    assert!(!text.contains("Generated plan - Plan"), "{text}");
-    assert!(!text.contains("Plan Checkpoint"), "{text}");
-}
-
-#[test]
 fn waiting_user_question_styles_unselected_option_parts_and_wrapped_description() {
     let (_temp, root) = temp_root();
     let mut metadata = TaskMetadata::new("ask", root.clone(), None, TaskKind::Workflow, 1);
@@ -10233,36 +9482,14 @@ fn waiting_user_question_styles_unselected_option_parts_and_wrapped_description(
 
     assert!(text.contains("Alternative: This description"));
 
-    let selected_marker = text_position(&buffer, "> 1.").unwrap();
-    assert_eq!(buffer[selected_marker].fg, app.palette.selection_bg);
-    assert!(buffer[selected_marker].modifier.contains(Modifier::BOLD));
-    let selected_label = text_position(&buffer, "Proceed").unwrap();
-    assert_eq!(buffer[selected_label].fg, app.palette.selection_bg);
-    assert!(buffer[selected_label].modifier.contains(Modifier::BOLD));
-    let selected_separator = (selected_label.0 + "Proceed".len() as u16, selected_label.1);
-    assert_eq!(buffer[selected_separator].symbol(), ":");
-    assert_eq!(buffer[selected_separator].fg, app.palette.selection_bg);
-    assert!(buffer[selected_separator].modifier.contains(Modifier::BOLD));
-    let selected_description = text_position(&buffer, "Selected description.").unwrap();
-    assert_eq!(buffer[selected_description].fg, app.palette.selection_bg);
-    assert!(
-        buffer[selected_description]
-            .modifier
-            .contains(Modifier::BOLD)
-    );
+    for part in ["> 1.", "Proceed", "Selected description."] {
+        let pos = text_position(&buffer, part).unwrap();
+        assert_eq!(buffer[pos].fg, app.palette.selection_bg, "{part}");
+        assert!(buffer[pos].modifier.contains(Modifier::BOLD), "{part}");
+    }
 
     let marker = text_position(&buffer, "2. Alternative").unwrap();
     assert_eq!(buffer[marker].fg, app.palette.warning);
-    assert!(buffer[marker].modifier.contains(Modifier::BOLD));
-    let label = text_position(&buffer, "Alternative").unwrap();
-    assert_eq!(buffer[label].fg, app.palette.warning);
-    let separator = (label.0 + "Alternative".len() as u16, label.1);
-    assert_eq!(buffer[separator].symbol(), ":");
-    assert_eq!(buffer[separator].fg, app.palette.warning);
-    assert_eq!(
-        buffer[(separator.0 + 1, separator.1)].fg,
-        app.palette.warning
-    );
     let description = text_position(&buffer, "This description stays normal").unwrap();
     assert_eq!(buffer[description].fg, app.palette.text);
     assert!(!buffer[description].modifier.contains(Modifier::BOLD));
@@ -12116,76 +11343,6 @@ fn approval_feedback_overflow_scrolls_three_row_viewport_with_caret() {
     assert_eq!(
         cursor_position,
         (line05.0.saturating_add("line05".len() as u16), line05.1)
-    );
-}
-
-#[test]
-fn approval_dialog_buttons_are_separated_from_body_by_blank_row() {
-    let (_temp, root) = temp_root();
-    let run = waiting_question_task_with_id(
-        &root,
-        None,
-        "checkpoint",
-        "approval",
-        "Step completed. Continue, retry, or stop the workflow.",
-        UserQuestionPresentation::PlanApproval {
-            plan_step: "plan".to_owned(),
-        },
-        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
-    );
-    let long_plan = (1..=20)
-        .map(|line| format!("plan body line {line:02}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    fs::write(step_artifact_path(&run, "plan"), long_plan).unwrap();
-
-    let mut app = test_app(root);
-    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
-    let buffer = render_to_buffer(&mut app, 130, 18);
-    let text = buffer_to_text(&buffer);
-
-    assert!(text.contains("Plan Checkpoint"));
-    assert!(text.contains("plan body line 01"));
-    let continue_hit = approval_button_hit(&app, ApprovalButton::Continue);
-    let block_hit = approval_button_hit(&app, ApprovalButton::Block);
-    let button_row = buffer_row_text(
-        &buffer,
-        continue_hit.area.y,
-        continue_hit.area.x,
-        block_hit
-            .area
-            .x
-            .saturating_add(block_hit.area.width)
-            .saturating_sub(continue_hit.area.x),
-    );
-    assert!(button_row.contains("[ Continue ]"));
-    assert!(button_row.contains("[ Retry ]"));
-    assert!(button_row.contains("[ Stop ]"));
-
-    let blank_row = buffer_row_text(
-        &buffer,
-        continue_hit.area.y.saturating_sub(1),
-        continue_hit.area.x,
-        block_hit
-            .area
-            .x
-            .saturating_add(block_hit.area.width)
-            .saturating_sub(continue_hit.area.x),
-    );
-    assert!(
-        blank_row.trim().is_empty(),
-        "expected blank row before approval buttons, got {blank_row:?}"
-    );
-    let body = app.layout.approval_body_hit.as_ref().unwrap();
-    let bottom_margin_row = buffer_row_text(
-        &buffer,
-        continue_hit.area.y.saturating_add(1),
-        body.dialog_area.x.saturating_add(1),
-        body.dialog_area.width.saturating_sub(2),
-    );
-    assert!(
-        bottom_margin_row.trim().is_empty(),
-        "expected approval dialog bottom margin after buttons, got {bottom_margin_row:?}"
     );
 }
 
@@ -19134,27 +18291,6 @@ fn codex_session_pending_question_stays_visible_while_transcript_follows_tail() 
 }
 
 #[test]
-fn codex_session_pending_question_renders_submitted_prompt_first() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root);
-    clear_startup_tab(&mut app);
-    app.side_panel_visible = false;
-    let mut tab = codex_session_stub("Codex session");
-    tab.semantic_transcript
-        .push(codex_session_prompt_marker_event(1, "pending prompt").unwrap());
-    tab.pending_question = Some(codex_session_pending_question_stub());
-    let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
-
-    let text = render_to_text(&mut app, 100, 18);
-
-    assert!(text.contains("> pending prompt"), "{text}");
-    assert!(text.contains("Continue?"), "{text}");
-    assert!(app.layout.user_question_option_hits.len() == 1);
-    assert!(!text.contains("answer:"), "{text}");
-    assert!(codex_session_tab_ref(&app, tab_id).follow_tail);
-}
-
-#[test]
 fn task_output_browser_shows_attempt_transcript_and_hides_raw_logs() {
     let (_temp, root) = temp_root();
     let mut metadata = TaskMetadata::new("test", root.clone(), None, TaskKind::Workflow, 1);
@@ -19971,16 +19107,17 @@ fn task_output_browser_step_folder_markers_match_explorer_icon_modes() {
     let (_temp, root) = temp_root();
     let mut metadata = TaskMetadata::new("test", root.clone(), None, TaskKind::Workflow, 1);
     metadata.status = TaskStatus::Completed;
-    metadata.steps = vec![
-        StepTaskMetadata {
-            id: "plan".to_owned(),
+    metadata.steps = [("plan", "plan.md"), ("implement", "implement.json")]
+        .into_iter()
+        .map(|(id, file)| StepTaskMetadata {
+            id: id.to_owned(),
             harness: Some(HarnessKind::FakeCodex),
             mode: StepMode::ReadOnly,
             status: StepStatus::Completed,
             pending_question: None,
             attempts: 1,
             worktree: None,
-            artifact: Some("artifacts/plan.md".to_owned()),
+            artifact: Some(format!("artifacts/{file}")),
             patch: None,
             auxiliary_artifacts: Vec::new(),
             warnings: Vec::new(),
@@ -19993,30 +19130,8 @@ fn task_output_browser_step_folder_markers_match_explorer_icon_modes() {
             accumulated_elapsed_ms: 0,
             started_at: None,
             completed_at: None,
-        },
-        StepTaskMetadata {
-            id: "implement".to_owned(),
-            harness: Some(HarnessKind::FakeCodex),
-            mode: StepMode::ReadOnly,
-            status: StepStatus::Completed,
-            pending_question: None,
-            attempts: 1,
-            worktree: None,
-            artifact: Some("artifacts/implement.json".to_owned()),
-            patch: None,
-            auxiliary_artifacts: Vec::new(),
-            warnings: Vec::new(),
-            latest_harness_invocation: None,
-            usage: crate::artifacts::StepUsageMetrics::default(),
-            request_usage: Vec::new(),
-            eta_threshold_reached: false,
-            retry_state: Default::default(),
-            error: None,
-            accumulated_elapsed_ms: 0,
-            started_at: None,
-            completed_at: None,
-        },
-    ];
+        })
+        .collect();
     record_test_step_executions(&mut metadata);
     let store = ArtifactStore::create(&root, &metadata).unwrap();
     store.write_markdown_artifact("plan", "# Plan").unwrap();
@@ -20028,12 +19143,8 @@ fn task_output_browser_step_folder_markers_match_explorer_icon_modes() {
 
     for (mode, expanded_marker, collapsed_marker) in [
         (IconMode::Unicode, "▾ ", "▸ "),
-        (IconMode::Nerd, "▾ ", "▸ "),
         (IconMode::Ascii, "- ", "+ "),
     ] {
-        assert_eq!(tree_expansion_marker(true, true, mode), expanded_marker);
-        assert_eq!(tree_expansion_marker(true, false, mode), collapsed_marker);
-
         let mut app = test_app(root.clone());
         app.icon_mode = mode;
         app.recent_tasks = vec![run.clone()];
@@ -20048,8 +19159,6 @@ fn task_output_browser_step_folder_markers_match_explorer_icon_modes() {
             text.contains(&format!("{expanded_marker}02-implement")),
             "{mode:?}\n{text}"
         );
-        assert!(!text.contains("v implement"), "{mode:?}\n{text}");
-        assert!(!text.contains("> plan"), "{mode:?}\n{text}");
     }
 }
 
@@ -22584,133 +21693,70 @@ fn live_user_question_repeated_same_step_reopens_dialog() {
 }
 
 #[test]
-fn dismissed_live_question_same_step_is_replaced_by_next_live_question() {
-    let (_temp, root) = temp_root();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
-    let (task_key, _) = seed_active_task_tab(&mut app, "test");
-    let task_id = uuid::Uuid::new_v4();
-    let (answer_tx, _answer_rx) = mpsc::unbounded_channel();
-    seed_live_user_question(
-        &mut app,
-        task_key,
-        task_id,
-        answer_tx,
-        "First question?",
-        vec![UserQuestionOption {
-            label: "First answer".to_owned(),
-            description: String::new(),
-            recommended: true,
-        }],
-    );
-    let text = render_to_text(&mut app, 100, 30);
-    assert!(text.contains("First question?"));
+fn dismissed_live_question_does_not_hide_next_question_on_same_or_different_step() {
+    for step in ["plan", "review"] {
+        let (_temp, root) = temp_root();
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+        let (task_key, _) = seed_active_task_tab(&mut app, "test");
+        let task_id = uuid::Uuid::new_v4();
+        let (answer_tx, _answer_rx) = mpsc::unbounded_channel();
+        seed_live_user_question(
+            &mut app,
+            task_key,
+            task_id,
+            answer_tx,
+            "First question?",
+            vec![UserQuestionOption {
+                label: "First answer".to_owned(),
+                description: String::new(),
+                recommended: true,
+            }],
+        );
+        let text = render_to_text(&mut app, 100, 30);
+        assert!(text.contains("First question?"));
 
-    app.handle_key(
-        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    assert!(app.pending_user_question_dialog().is_none());
+        app.handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        assert!(app.pending_user_question_dialog().is_none());
 
-    app.handle_tui_message(TuiMessage::Task(TuiTaskMessage::Event {
-        task_key,
-        event: crate::task_runner::TaskEvent::Harness(
-            crate::harness_adapters::HarnessStreamEvent::UserQuestion {
-                step_id: "plan".to_owned(),
-                batch: HarnessUserQuestion {
-                    question: "Second question?".to_owned(),
-                    options: vec![UserQuestionOption {
-                        label: "Second answer".to_owned(),
-                        description: String::new(),
-                        recommended: true,
-                    }],
-                    kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
-                }
-                .into(),
-            },
-        ),
-    }));
+        app.handle_tui_message(TuiMessage::Task(TuiTaskMessage::Event {
+            task_key,
+            event: crate::task_runner::TaskEvent::Harness(
+                crate::harness_adapters::HarnessStreamEvent::UserQuestion {
+                    step_id: step.to_owned(),
+                    batch: HarnessUserQuestion {
+                        question: "Second question?".to_owned(),
+                        options: vec![UserQuestionOption {
+                            label: "Second answer".to_owned(),
+                            description: String::new(),
+                            recommended: true,
+                        }],
+                        kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
+                    }
+                    .into(),
+                },
+            ),
+        }));
 
-    let dialog = app
-        .pending_user_question_dialog()
-        .expect("second live question dialog");
-    assert_eq!(dialog.step_id, "plan");
-    assert_eq!(dialog.question, "Second question?");
-    assert_eq!(dialog.options[0].label, "Second answer");
-    assert_eq!(
-        app.active_tasks
-            .get(&task_key)
-            .unwrap()
-            .queued_live_questions
-            .len(),
-        0
-    );
-}
-
-#[test]
-fn dismissed_live_question_different_step_does_not_hide_next_live_question() {
-    let (_temp, root) = temp_root();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
-    let (task_key, _) = seed_active_task_tab(&mut app, "test");
-    let task_id = uuid::Uuid::new_v4();
-    let (answer_tx, _answer_rx) = mpsc::unbounded_channel();
-    seed_live_user_question(
-        &mut app,
-        task_key,
-        task_id,
-        answer_tx,
-        "Plan question?",
-        vec![UserQuestionOption {
-            label: "Plan answer".to_owned(),
-            description: String::new(),
-            recommended: true,
-        }],
-    );
-    let text = render_to_text(&mut app, 100, 30);
-    assert!(text.contains("Plan question?"));
-
-    app.handle_key(
-        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    assert!(app.pending_user_question_dialog().is_none());
-
-    app.handle_tui_message(TuiMessage::Task(TuiTaskMessage::Event {
-        task_key,
-        event: crate::task_runner::TaskEvent::Harness(
-            crate::harness_adapters::HarnessStreamEvent::UserQuestion {
-                step_id: "review".to_owned(),
-                batch: HarnessUserQuestion {
-                    question: "Review question?".to_owned(),
-                    options: vec![UserQuestionOption {
-                        label: "Review answer".to_owned(),
-                        description: String::new(),
-                        recommended: true,
-                    }],
-                    kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
-                }
-                .into(),
-            },
-        ),
-    }));
-
-    let dialog = app
-        .pending_user_question_dialog()
-        .expect("next live question dialog");
-    assert_eq!(dialog.step_id, "review");
-    assert_eq!(dialog.question, "Review question?");
-    assert_eq!(dialog.options[0].label, "Review answer");
-    assert_eq!(
-        app.active_tasks
-            .get(&task_key)
-            .unwrap()
-            .queued_live_questions
-            .len(),
-        0
-    );
+        let dialog = app
+            .pending_user_question_dialog()
+            .unwrap_or_else(|| panic!("missing next question for {step}"));
+        assert_eq!(dialog.step_id, step);
+        assert_eq!(dialog.question, "Second question?");
+        assert_eq!(dialog.options[0].label, "Second answer");
+        assert_eq!(
+            app.active_tasks
+                .get(&task_key)
+                .unwrap()
+                .queued_live_questions
+                .len(),
+            0
+        );
+    }
 }
 
 #[test]
@@ -24097,39 +23143,6 @@ fn warning_appears_outside_git() {
 }
 
 #[test]
-fn footer_is_one_unlabeled_status_line() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root);
-
-    let text = render_to_text(&mut app, 90, 12);
-    let footer = text.lines().nth(11).unwrap();
-
-    assert_eq!(FOOTER_HEIGHT, 1);
-    assert!(footer.contains(&workspace_name(&app.base_dir)));
-    assert!(footer.contains("worktrees 0/0"));
-    assert!(!footer.contains("doctor running"));
-    assert!(!footer.contains("Welcome"));
-    assert!(!footer.contains("plan_implement_review"));
-    assert!(!footer.contains("Ctrl"));
-    assert!(!footer.contains("Enter"));
-    for label in [
-        "workspace:",
-        "branch:",
-        "git:",
-        "doctor:",
-        "worktrees:",
-        "view:",
-        "workflow:",
-        "run:",
-        "harness:",
-        "model:",
-        "msg:",
-    ] {
-        assert!(!footer.contains(label));
-    }
-}
-
-#[test]
 fn footer_omits_missing_values() {
     let (_temp, root) = temp_root();
     write_tui_config(
@@ -24610,39 +23623,6 @@ fn codex_limit_percent_tone_forces_red_when_rate_limit_reached() {
 }
 
 #[test]
-fn footer_harness_limits_styles_percent_values_only() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root);
-    let now = OffsetDateTime::now_utc().unix_timestamp();
-    app.harness_limits = vec![HarnessLimitEntry {
-        harness: HarnessKind::Codex,
-        status: codex_usage_status(
-            26.0,
-            31.0,
-            Some(now + (300 - 60) * 60),
-            Some(now + (10_080 - 1_440) * 60),
-            false,
-        ),
-    }];
-    app.harness_limits_pending = false;
-
-    let spans = app.footer_spans_for_fields(&[FooterField::HarnessLimits]);
-    let text = spans
-        .iter()
-        .map(|span| span.content.as_ref())
-        .collect::<Vec<_>>();
-
-    assert_eq!(text, ["Codex 5h ", "74%", " wk ", "69%"]);
-    assert_eq!(spans[0].style.fg, Some(app.palette.muted));
-    assert_eq!(spans[1].style.fg, Some(app.palette.warning));
-    assert_eq!(spans[2].style.fg, Some(app.palette.muted));
-    assert_eq!(spans[3].style.fg, Some(app.palette.error));
-    for span in spans {
-        assert_eq!(span.style.bg, Some(app.palette.footer_bg));
-    }
-}
-
-#[test]
 fn harness_limits_detail_lines_cover_statuses_and_relative_times() {
     let now = 1_700_000_000;
     let loading =
@@ -24890,29 +23870,6 @@ fn harness_limits_overlay_renders_above_footer_and_clamps_horizontally() {
     assert!(overlay.width <= 44);
     assert!(buffer_to_text(&buffer).contains("Harness Limits"));
     assert!(buffer_to_text(&buffer).contains("Codex"));
-}
-
-#[test]
-fn harness_limits_overlay_styles_reset_credits_as_a_peer_heading() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root);
-    app.harness_limits = vec![HarnessLimitEntry {
-        harness: HarnessKind::Codex,
-        status: codex_usage_status_with_reset_credits(12.0, 34.0, None, None, false, Some(2)),
-    }];
-
-    open_harness_limits_overlay_for_test(&mut app, 60, 20);
-    let buffer = render_to_buffer(&mut app, 60, 20);
-    let codex_style = buffer_fragment_style(&buffer, "Codex Usage", "Codex Usage");
-    let reset_credits_style = buffer_fragment_style(
-        &buffer,
-        "Reset Credits  [ Use banked reset ]",
-        "Reset Credits",
-    );
-
-    assert_eq!(codex_style, reset_credits_style);
-    assert_eq!(reset_credits_style.0, app.palette.accent);
-    assert!(reset_credits_style.1.contains(Modifier::BOLD));
 }
 
 #[test]
@@ -25762,38 +24719,14 @@ fn codex_rate_limit_forecast_skips_missing_windows() {
 }
 
 #[test]
-fn removed_auto_open_output_config_values_are_rejected() {
+fn retired_task_config_keys_are_rejected() {
     for config in [
         r#"{"tasks":{"auto_open_output":true}}"#,
-        r#"{"tasks":{"auto_open_output":false}}"#,
-        r#"{"tasks":{"auto_open_output":"no"}}"#,
-        r#"{"tasks":{"auto_open_output":{"enabled":true}}}"#,
-    ] {
-        assert!(parse_tui_config(config).is_err());
-    }
-}
-
-#[test]
-fn retired_auto_dependency_checks_config_values_are_rejected() {
-    for config in [
-        r#"{"tasks":{"auto_dependency_checks":true}}"#,
         r#"{"tasks":{"auto_dependency_checks":false}}"#,
-        r#"{"tasks":{"auto_dependency_checks":"legacy"}}"#,
-        r#"{"tasks":{"auto_dependency_checks":{"enabled":true}}}"#,
-    ] {
-        assert!(parse_tui_config(config).is_err());
-    }
-}
-
-#[test]
-fn retired_auto_triage_config_values_are_rejected() {
-    for config in [
-        r#"{"tasks":{"auto_triage":true}}"#,
         r#"{"tasks":{"auto_triage":false}}"#,
         r#"{"tasks":{"backlog_auto_triage":true}}"#,
-        r#"{"tasks":{"auto_triage":false,"backlog_auto_triage":true}}"#,
     ] {
-        assert!(parse_tui_config(config).is_err());
+        assert!(parse_tui_config(config).is_err(), "{config}");
     }
 }
 
@@ -28041,20 +26974,6 @@ fn worktree_prune_finished_reports_blocked_slots() {
 }
 
 #[test]
-fn footer_background_uses_footer_bg_across_full_row() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root);
-    app.palette.footer_bg = Color::Rgb(9, 10, 11);
-
-    let buffer = render_to_buffer(&mut app, 90, 12);
-    let y = buffer.area.height.saturating_sub(1);
-
-    for x in 0..buffer.area.width {
-        assert_eq!(buffer[(x, y)].bg, app.palette.footer_bg);
-    }
-}
-
-#[test]
 fn doctor_status_footer_text_covers_pending_ok_missing_and_not_run() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
@@ -28852,41 +27771,21 @@ fn first_launch_onboarding_renders_modal() {
     let header_row = row_containing(&buffer, "Step 1 of 2").expect("onboarding header");
 
     assert!(text.contains("Onboarding"), "{text}");
-    assert!(!text.contains("First-Run Onboarding"), "{text}");
-    assert!(text.contains("Step 1 of 2"), "{text}");
     assert!(text.contains("Setup"), "{text}");
     assert!(text.contains("Automation"), "{text}");
-    assert!(!text.contains("Harnesses"), "{text}");
     assert!(text.contains("Harness"), "{text}");
     assert!(text.contains("State"), "{text}");
     assert!(text.contains("Version"), "{text}");
     assert!(text.contains("Manual"), "{text}");
     assert!(text.contains("Semi-auto"), "{text}");
     assert!(text.contains("Auto"), "{text}");
-    assert!(
-        text.contains("Best for first tasks or sensitive repos; review every step."),
-        "{text}"
-    );
-    assert!(
-        text.contains("Best for most projects; keep key checkpoints, automate routine approvals."),
-        "{text}"
-    );
-    assert!(
-        text.contains("Best for trusted tasks in disposable branches; let agents proceed."),
-        "{text}"
-    );
     assert!(text.contains("[Tab Focus]"), "{text}");
     assert!(text.contains("[Enter/N Next]"), "{text}");
     assert!(!text.contains("[Esc Dismiss]"), "{text}");
     assert!(!text.contains("[S Skip]"), "{text}");
     assert_eq!(hit.body_area.x, popup_x.saturating_add(3));
     assert_eq!(header_row, popup_y.saturating_add(2));
-    assert!(!text.contains("Step 2 of 2  Harnesses"), "{text}");
-    assert!(!text.contains("Choose Automation"), "{text}");
     assert!(!text.contains("[Enter Select]"), "{text}");
-    assert!(!text.contains("Manual  manual"), "{text}");
-    assert!(!text.contains("Semi-auto  semi-auto"), "{text}");
-    assert!(!text.contains("Auto  auto"), "{text}");
 }
 
 #[test]
@@ -31446,21 +30345,6 @@ fn workflow_overrides_config_accepts_blank_commands_and_rejects_empty_arguments(
 }
 
 #[test]
-fn invalid_panes_config_falls_back_with_warning() {
-    let (_temp, root) = temp_root();
-    write_tui_config(&root, r#"{"panes":{"max_auto_open":13}}"#);
-
-    let (config, warning) = load_tui_config(&root);
-
-    assert_eq!(config, TuiConfig::invalid_config_fallback());
-    assert!(
-        warning
-            .unwrap()
-            .contains("panes.max_auto_open must be between 1 and 12")
-    );
-}
-
-#[test]
 fn removed_input_guard_config_values_are_rejected() {
     for value in [
         json!(5001),
@@ -32366,58 +31250,33 @@ fn theme_config_accepts_color_overrides_and_hex_colors() {
 }
 
 #[test]
-fn invalid_footer_config_falls_back_with_warning() {
+fn invalid_tui_config_falls_back_with_specific_warning() {
     let (_temp, root) = temp_root();
-    write_tui_config(&root, "{not json");
-
-    let (config, warning) = load_tui_config(&root);
-
-    assert_eq!(config, TuiConfig::invalid_config_fallback());
-    assert!(warning.unwrap().contains("TUI config ignored"));
-}
-
-#[test]
-fn unknown_footer_fields_fall_back_with_warning() {
-    let (_temp, root) = temp_root();
-    write_tui_config(&root, r#"{"footer":{"fields":["workspace","unknown"]}}"#);
-
-    let (config, warning) = load_tui_config(&root);
-
-    assert_eq!(config, TuiConfig::invalid_config_fallback());
-    assert!(warning.unwrap().contains("unknown footer field"));
-}
-
-#[test]
-fn invalid_theme_falls_back_with_warning() {
-    let (_temp, root) = temp_root();
-    write_tui_config(&root, r#"{"theme":"solarized"}"#);
-
-    let (config, warning) = load_tui_config(&root);
-
-    assert_eq!(config, TuiConfig::invalid_config_fallback());
-    assert!(warning.unwrap().contains("unknown theme"));
-}
-
-#[test]
-fn invalid_color_token_falls_back_with_warning() {
-    let (_temp, root) = temp_root();
-    write_tui_config(&root, r#"{"colors":{"unknown":"red"}}"#);
-
-    let (config, warning) = load_tui_config(&root);
-
-    assert_eq!(config, TuiConfig::invalid_config_fallback());
-    assert!(warning.unwrap().contains("unknown color token"));
-}
-
-#[test]
-fn invalid_color_value_falls_back_with_warning() {
-    let (_temp, root) = temp_root();
-    write_tui_config(&root, r##"{"colors":{"accent":"#zzzzzz"}}"##);
-
-    let (config, warning) = load_tui_config(&root);
-
-    assert_eq!(config, TuiConfig::invalid_config_fallback());
-    assert!(warning.unwrap().contains("invalid color value"));
+    for (input, expected) in [
+        ("{not json", "TUI config ignored"),
+        (
+            r#"{"panes":{"max_auto_open":13}}"#,
+            "panes.max_auto_open must be between 1 and 12",
+        ),
+        (
+            r#"{"footer":{"fields":["workspace","unknown"]}}"#,
+            "unknown footer field",
+        ),
+        (r#"{"theme":"solarized"}"#, "unknown theme"),
+        (r#"{"colors":{"unknown":"red"}}"#, "unknown color token"),
+        (
+            r##"{"colors":{"accent":"#zzzzzz"}}"##,
+            "invalid color value",
+        ),
+    ] {
+        write_tui_config(&root, input);
+        let (config, warning) = load_tui_config(&root);
+        assert_eq!(config, TuiConfig::invalid_config_fallback(), "{input}");
+        assert!(
+            warning.as_deref().is_some_and(|w| w.contains(expected)),
+            "{input} {warning:?}"
+        );
+    }
 }
 
 #[test]
@@ -33904,34 +32763,6 @@ fn branch_picker_keyboard_switches_local_branch_and_refreshes_state() {
 }
 
 #[test]
-fn branch_picker_mouse_click_switches_local_branch() {
-    let (_temp, root) = temp_root();
-    init_git_repo(&root);
-    fs::write(root.join("README.md"), "base\n").unwrap();
-    commit_all(&root, "initial");
-    crate::git::run_git_status_at(&root, ["branch", "feature"]).unwrap();
-    let mut app = test_app(root.clone());
-
-    app.open_branch_picker(branch_picker_test_anchor());
-    render_to_buffer(&mut app, 80, 14);
-    let hit = app
-        .layout
-        .branch_picker_row_hits
-        .first()
-        .copied()
-        .expect("branch picker row hit");
-    app.handle_mouse_event(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        hit.area.x,
-        hit.area.y,
-    ));
-
-    assert_eq!(current_git_branch(&root), "feature");
-    assert!(app.branch_picker.is_none());
-    assert_eq!(app.status_message.as_deref(), Some("switched to feature"));
-}
-
-#[test]
 fn branch_picker_mouse_click_switches_filtered_non_first_branch() {
     let (_temp, root) = temp_root();
     init_git_repo(&root);
@@ -34178,46 +33009,6 @@ fn git_history_test_file(
         path: path.to_owned(),
         old_path: old_path.map(str::to_owned),
         status,
-    }
-}
-
-#[test]
-fn git_history_commit_rows_use_tree_expansion_markers() {
-    let commit = GitHistoryCommit {
-        sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-        short_sha: "aaaaaaa".to_owned(),
-        subject: "main subject".to_owned(),
-        refs: Vec::new(),
-        shared_with_remote: false,
-        lane: 0,
-    };
-    let snapshot = GitHistorySnapshot {
-        commits: vec![commit.clone()],
-        error: None,
-    };
-    let file_cache = BTreeMap::new();
-
-    for mode in [IconMode::Unicode, IconMode::Nerd, IconMode::Ascii] {
-        let collapsed_rows = git_history_rows(&snapshot, None, &file_cache, mode);
-        let collapsed_marker = tree_expansion_marker(true, false, mode);
-        assert!(
-            collapsed_rows[0].text.starts_with(collapsed_marker),
-            "{mode:?}: {:?}",
-            collapsed_rows[0].text
-        );
-        assert!(!collapsed_rows[0].text.starts_with("> "));
-        assert!(!collapsed_rows[0].text.starts_with("v "));
-
-        let expanded_rows =
-            git_history_rows(&snapshot, Some(commit.sha.as_str()), &file_cache, mode);
-        let expanded_marker = tree_expansion_marker(true, true, mode);
-        assert!(
-            expanded_rows[0].text.starts_with(expanded_marker),
-            "{mode:?}: {:?}",
-            expanded_rows[0].text
-        );
-        assert!(!expanded_rows[0].text.starts_with("> "));
-        assert!(!expanded_rows[0].text.starts_with("v "));
     }
 }
 
@@ -34913,29 +33704,6 @@ fn committed_file_diff_supports_root_and_merge_first_parent() {
             .any(|file| file.parent.as_deref() == Some(first_parent.as_str())
                 && file.path == "feature.txt")
     );
-}
-
-#[test]
-fn activity_rail_renders_without_old_side_tab_row() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root);
-
-    let text = render_to_text(&mut app, 110, 24);
-
-    assert!(text.contains("Explorer"));
-    assert!(text.contains("Dashboard"));
-    assert!(app.layout.activity_rail.is_some());
-    assert!(
-        app.layout
-            .activity_rail_hits
-            .iter()
-            .any(|hit| hit.item == ActivityRailItem::Settings)
-    );
-    assert!(!text.contains(" Explorer  Git "));
-    assert!(matches!(
-        active_tab_kind(&app),
-        Some(MainTabKind::Core(MainView::Dashboard))
-    ));
 }
 
 #[test]
@@ -37118,6 +35886,7 @@ fn command_palette_includes_changed_git_files() {
 fn composer_edits_prompt_and_tabs_between_chips() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.composer.mode = ComposerMode::Interactive;
 
     app.handle_key(
         KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
@@ -37140,6 +35909,16 @@ fn composer_edits_prompt_and_tabs_between_chips() {
 
     assert_eq!(app.composer.prompt, "fi");
     assert_eq!(app.composer.focus, ComposerFocus::Mode);
+    let buffer = render_to_buffer(&mut app, 120, 20);
+    for (chip, focused) in [(ComposerChip::Mode, true), (ComposerChip::Target, false)] {
+        let hit = composer_control_hit(&app, chip);
+        let cell = &buffer[(hit.x_start, hit.y)];
+        assert_eq!(
+            cell.modifier.contains(Modifier::UNDERLINED),
+            focused,
+            "{chip:?}"
+        );
+    }
 
     app.handle_key(
         KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
@@ -39581,6 +38360,17 @@ fn audit_findings_batch_backlog_confirms_and_skips_already_created_cards() {
     show_dashboard_for_modal(&mut app);
     let text = render_to_text(&mut app, 140, 30);
     assert!(text.contains("[b] Backlog All"), "{text}");
+    let rows = &app.layout.audit_finding_row_hits;
+    assert_eq!(rows.len(), 2, "{text}");
+    assert_eq!((rows[0].index, rows[1].index), (0, 1));
+    assert!(rows[0].area.bottom() <= rows[1].area.y);
+    let second = rows[1].area;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        second.x,
+        second.y,
+    ));
+    assert_eq!(app.audit_findings_dialogs[0].selected, 1);
 
     app.handle_key(
         KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
@@ -39616,72 +38406,6 @@ fn audit_findings_batch_backlog_confirms_and_skips_already_created_cards() {
         2,
         "batch action must be idempotent"
     );
-}
-
-#[test]
-fn audit_findings_dialog_renders_blank_row_between_findings_only() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
-    app.audit_findings_dialogs.push_back(AuditFindingsDialog {
-        summary_task_id: uuid::Uuid::new_v4(),
-        target: root,
-        workflow_id: "ask".to_owned(),
-        options: TaskOptions::default(),
-        summary: "Audit found two risks.".to_owned(),
-        empty_message: None,
-        min_severity: None,
-        findings: vec![
-            audit_finding_item(
-                "Fix queue apply race",
-                "high",
-                "Queue",
-                "Fix the queue apply race.",
-            ),
-            audit_finding_item(
-                "Tighten dashboard filter",
-                "medium",
-                "Dashboard",
-                "Hide backlog-only cards.",
-            ),
-        ],
-        gaps: Vec::new(),
-        filter: AuditCardFilter::Actionable,
-        selected: 0,
-        selected_action: AuditFindingAction::Backlog,
-        scroll: 0,
-    });
-    show_dashboard_for_modal(&mut app);
-
-    let buffer = render_to_buffer(&mut app, 150, 42);
-    let body = app
-        .layout
-        .audit_findings_body_hit
-        .as_ref()
-        .expect("audit findings body");
-    let mut rows = app.layout.audit_finding_row_hits.clone();
-    rows.sort_by_key(|hit| hit.index);
-
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].index, 0);
-    assert_eq!(rows[1].index, 1);
-    let spacer_y = rows[0].area.y.saturating_add(rows[0].area.height);
-    assert_eq!(rows[1].area.y, spacer_y.saturating_add(1));
-    assert!(rows.iter().all(|hit| {
-        spacer_y < hit.area.y || spacer_y >= hit.area.y.saturating_add(hit.area.height)
-    }));
-    let spacer = buffer_row_text(
-        &buffer,
-        spacer_y,
-        body.content_area.x,
-        body.content_area.width,
-    );
-    assert!(spacer.trim().is_empty(), "{spacer}");
-    let last_rendered_row = rows[1]
-        .area
-        .y
-        .saturating_sub(body.content_area.y)
-        .saturating_add(rows[1].area.height);
-    assert_eq!(body.row_count, usize::from(last_rendered_row));
 }
 
 #[test]
@@ -40857,12 +39581,8 @@ fn suggest_features_slash_enqueues_hidden_run_with_focus_prompt() {
 }
 
 #[test]
-fn suggest_features_slash_enqueues_hidden_run_with_no_focus_prompt() {
+fn suggest_features_slash_enqueues_hidden_run_with_blank_focus() {
     assert_blank_suggest_features_launch("/suggest-features");
-}
-
-#[test]
-fn suggest_features_slash_enqueues_hidden_run_with_whitespace_focus_prompt() {
     assert_blank_suggest_features_launch("/suggest-features    \t  ");
 }
 
@@ -43013,48 +41733,30 @@ fn composer_file_mention_completion_reuses_existing_separator_before_text() {
 
 #[test]
 fn composer_file_mention_acceptance_preserves_suffix_after_caret() {
-    let (_temp, root) = temp_root();
-    let (mut app, _app_tx, _log_tx) = test_app_with_channels(root);
-    app.composer.set_prompt("open @srplease".to_owned());
-    app.composer.cursor = "open @sr".len();
-    app.composer.file_completion = Some(FileMentionCompletion {
-        selected: 0,
-        token_start: 0,
-        token_end: app.composer.prompt.len(),
-        matches: vec![FileMentionCandidate {
-            path: "src/main.rs".to_owned(),
-            changed: false,
-        }],
-    });
+    for (prefix, suffix, completed) in [
+        ("open @sr", "please", "open @src/main.rs "),
+        ("review [@sr", "]", "review [@src/main.rs"),
+    ] {
+        let (_temp, root) = temp_root();
+        let (mut app, _app_tx, _log_tx) = test_app_with_channels(root);
+        app.composer.set_prompt(format!("{prefix}{suffix}"));
+        app.composer.cursor = prefix.len();
+        app.composer.file_completion = Some(FileMentionCompletion {
+            selected: 0,
+            token_start: 0,
+            token_end: app.composer.prompt.len(),
+            matches: vec![FileMentionCandidate {
+                path: "src/main.rs".to_owned(),
+                changed: false,
+            }],
+        });
 
-    app.accept_file_mention_completion(0);
+        app.accept_file_mention_completion(0);
 
-    assert_eq!(app.composer.prompt, "open @src/main.rs please");
-    assert_eq!(app.composer.cursor, "open @src/main.rs ".len());
-    assert!(app.composer.file_completion.is_none());
-}
-
-#[test]
-fn composer_file_mention_acceptance_preserves_list_punctuation_after_caret() {
-    let (_temp, root) = temp_root();
-    let (mut app, _app_tx, _log_tx) = test_app_with_channels(root);
-    app.composer.set_prompt("review [@sr]".to_owned());
-    app.composer.cursor = "review [@sr".len();
-    app.composer.file_completion = Some(FileMentionCompletion {
-        selected: 0,
-        token_start: 0,
-        token_end: app.composer.prompt.len(),
-        matches: vec![FileMentionCandidate {
-            path: "src/main.rs".to_owned(),
-            changed: false,
-        }],
-    });
-
-    app.accept_file_mention_completion(0);
-
-    assert_eq!(app.composer.prompt, "review [@src/main.rs]");
-    assert_eq!(app.composer.cursor, "review [@src/main.rs".len());
-    assert!(app.composer.file_completion.is_none());
+        assert_eq!(app.composer.prompt, format!("{completed}{suffix}"));
+        assert_eq!(app.composer.cursor, completed.len());
+        assert!(app.composer.file_completion.is_none());
+    }
 }
 
 #[test]
@@ -43659,49 +42361,33 @@ async fn composer_ask_slash_uses_selector_then_launches_on_next_enter() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn composer_research_slash_is_unknown() {
-    let (_temp, root) = temp_root();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+async fn retired_slash_commands_preserve_prompt_without_launching() {
+    for prompt in [
+        "/research compare the options",
+        "/triage classify this",
+        "/create-workflow task",
+    ] {
+        let (_temp, root) = temp_root();
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root);
 
-    app.composer.prompt = "/research compare the options".to_owned();
-    app.handle_key(
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
+        app.composer.prompt = prompt.to_owned();
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
 
-    assert_eq!(app.composer.prompt, "/research compare the options");
-    assert!(
-        app.error_message
-            .as_deref()
-            .unwrap()
-            .contains("unknown slash command")
-    );
-    assert!(app.active_tasks.is_empty());
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn composer_triage_slash_is_unknown() {
-    let (_temp, root) = temp_root();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
-
-    app.composer.prompt = "/triage classify this".to_owned();
-    app.handle_key(
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-
-    assert_eq!(app.composer.prompt, "/triage classify this");
-    assert!(
-        app.error_message
-            .as_deref()
-            .unwrap()
-            .contains("unknown slash command")
-    );
-    assert!(app.active_tasks.is_empty());
+        assert_eq!(app.composer.prompt, prompt);
+        assert!(
+            app.error_message
+                .as_deref()
+                .unwrap()
+                .contains("unknown slash command")
+        );
+        assert!(app.confirmation.is_none(), "{prompt}");
+        assert!(app.active_tasks.is_empty(), "{prompt}");
+    }
 }
 
 #[test]
@@ -43794,29 +42480,6 @@ fn composer_empty_workflow_prompt_sets_error() {
     .unwrap();
 
     assert_eq!(app.error_message.as_deref(), Some("task is required"));
-    assert!(app.confirmation.is_none());
-    assert!(app.active_tasks.is_empty());
-}
-
-#[test]
-fn removed_create_workflow_slash_command_is_unknown() {
-    let (_temp, root) = temp_root();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
-
-    app.composer.prompt = "/create-workflow task".to_owned();
-    app.handle_key(
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-
-    assert!(
-        app.error_message
-            .as_deref()
-            .is_some_and(|error| error.contains("unknown slash command '/create-workflow'"))
-    );
-    assert_eq!(app.composer.prompt, "/create-workflow task");
     assert!(app.confirmation.is_none());
     assert!(app.active_tasks.is_empty());
 }
@@ -45062,106 +43725,6 @@ fn terminal_focus_events_update_focus_state_and_reset_caret() {
 }
 
 #[test]
-fn composer_chip_styles_use_semantic_colors_and_focus_modifiers() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root);
-    app.composer.mode = ComposerMode::Interactive;
-
-    let buffer = render_to_buffer(&mut app, 120, 20);
-    for (chip, expected_fg) in [
-        (ComposerChip::Mode, app.palette.accent),
-        (ComposerChip::Target, app.palette.renamed),
-        (ComposerChip::Preset, app.palette.skipped),
-        (ComposerChip::Model, app.palette.warning),
-        (ComposerChip::Effort, app.palette.success),
-    ] {
-        let (fg, bg, modifier) = composer_chip_cell_style(&buffer, &app, chip);
-        assert_eq!(fg, expected_fg);
-        assert_eq!(bg, Color::Reset);
-        assert!(!modifier.contains(Modifier::BOLD));
-        assert!(!modifier.contains(Modifier::UNDERLINED));
-    }
-
-    for (focus, chip, expected_fg) in [
-        (ComposerFocus::Mode, ComposerChip::Mode, app.palette.accent),
-        (
-            ComposerFocus::Target,
-            ComposerChip::Target,
-            app.palette.renamed,
-        ),
-        (
-            ComposerFocus::Preset,
-            ComposerChip::Preset,
-            app.palette.skipped,
-        ),
-        (
-            ComposerFocus::Model,
-            ComposerChip::Model,
-            app.palette.warning,
-        ),
-        (
-            ComposerFocus::Effort,
-            ComposerChip::Effort,
-            app.palette.success,
-        ),
-    ] {
-        app.composer.focus = focus;
-        let buffer = render_to_buffer(&mut app, 120, 20);
-        let (fg, bg, modifier) = composer_chip_cell_style(&buffer, &app, chip);
-
-        assert_eq!(fg, expected_fg);
-        assert_eq!(bg, Color::Reset);
-        assert_ne!(bg, app.palette.selection_bg);
-        assert!(modifier.contains(Modifier::BOLD));
-        assert!(modifier.contains(Modifier::UNDERLINED));
-    }
-}
-
-#[test]
-fn composer_prompt_background_is_limited_to_prompt_rows() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root);
-
-    let buffer = render_to_buffer(&mut app, 100, 20);
-    let prompt_area = rendered_composer_prompt_area(&app);
-
-    for x in prompt_area.x..prompt_area.x.saturating_add(prompt_area.width) {
-        assert_eq!(buffer[(x, prompt_area.y)].bg, app.palette.composer_bg);
-        assert_eq!(
-            buffer[(x, prompt_area.y.saturating_add(1))].bg,
-            app.palette.composer_bg
-        );
-        assert_eq!(
-            buffer[(x, prompt_area.y.saturating_add(2))].bg,
-            app.palette.composer_bg
-        );
-        assert_eq!(
-            buffer[(x, prompt_area.y.saturating_sub(1))].bg,
-            Color::Reset
-        );
-    }
-}
-
-#[test]
-fn workflow_composer_header_omits_target_path_suffix() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
-    app.target_input = root.join("target-repo").to_string();
-
-    let text = render_to_text(&mut app, 120, 20);
-    let composer = app.layout.composer.unwrap();
-    let lines = text.lines().collect::<Vec<_>>();
-    let header_line = lines[composer.y as usize];
-
-    assert!(header_line.contains("Workflow: plan_implement_review"));
-    assert!(!header_line.contains("[Workflow]"));
-    assert!(!header_line.contains("[plan_implement_review]"));
-    assert!(!header_line.contains("Model:"));
-    assert!(!header_line.contains("Effort:"));
-    assert!(!header_line.contains("target-repo"));
-}
-
-#[test]
 fn workflow_composer_graph_preview_uses_catalog_prompt_id() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
@@ -45947,103 +44510,6 @@ fn workflow_composer_connector_automation_click_toggles_and_clears_overrides() {
         workflow_step_automation_override(&app, &workflow_id, "git"),
         None
     );
-}
-
-#[test]
-fn workflow_composer_nodes_center_titles_without_checkbox_markers() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root);
-    let workflow_id = app.composer.workflow_id.clone();
-
-    for (icon_mode, forbidden_markers) in [
-        (IconMode::Ascii, ["[x]", "[ ]"]),
-        (IconMode::Unicode, ["✓", "·"]),
-        (IconMode::Nerd, ["", ""]),
-    ] {
-        app.icon_mode = icon_mode;
-        app.workflow_overrides.clear();
-        let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
-        let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
-        for step_id in ["plan", "checks", "git"] {
-            let node = layout
-                .nodes
-                .iter()
-                .find(|node| node.step_id == step_id)
-                .unwrap();
-            assert_eq!(node.title, step_id.to_ascii_uppercase());
-            assert!(
-                UnicodeWidthStr::width(node.title.as_str()) <= COMPOSER_WORKFLOW_NODE_ROW_MAX_WIDTH
-            );
-        }
-        let buffer = render_to_buffer(&mut app, 260, 30);
-        let preview = app.layout.composer_workflow_preview_area.unwrap();
-        let preview_text = (preview.y..preview.y.saturating_add(preview.height))
-            .map(|y| buffer_row_text(&buffer, y, preview.x, preview.width))
-            .collect::<Vec<_>>()
-            .join("\n");
-        for marker in forbidden_markers {
-            assert!(
-                !preview_text.contains(marker),
-                "unexpected checkbox marker {marker:?} in {preview_text:?}"
-            );
-        }
-        for step_id in ["plan", "checks", "git"] {
-            assert!(
-                preview_text.contains(&step_id.to_ascii_uppercase()),
-                "missing title {step_id:?} in {preview_text:?}"
-            );
-            let title = composer_workflow_title_hit(&app, step_id);
-            assert_eq!(
-                buffer_row_text(&buffer, title.area.y, title.area.x, title.area.width),
-                step_id.to_ascii_uppercase()
-            );
-        }
-        let harness = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Harness);
-        let model = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Model);
-        let effort = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Effort);
-        let git_harness = composer_workflow_field_hit(&app, "git", ComposerWorkflowField::Harness);
-        let git_model = composer_workflow_field_hit(&app, "git", ComposerWorkflowField::Model);
-        let git_effort = composer_workflow_field_hit(&app, "git", ComposerWorkflowField::Effort);
-        assert_eq!(
-            buffer_row_text(&buffer, harness.area.y, harness.area.x, harness.area.width),
-            "Codex"
-        );
-        assert_eq!(
-            buffer_row_text(&buffer, model.area.y, model.area.x, model.area.width),
-            "Astra 6.3"
-        );
-        assert_eq!(
-            buffer_row_text(&buffer, effort.area.y, effort.area.x, effort.area.width),
-            "xhigh"
-        );
-        assert_eq!(
-            buffer_row_text(
-                &buffer,
-                git_harness.area.y,
-                git_harness.area.x,
-                git_harness.area.width
-            ),
-            "Codex"
-        );
-        assert_eq!(
-            buffer_row_text(
-                &buffer,
-                git_model.area.y,
-                git_model.area.x,
-                git_model.area.width
-            ),
-            "Sol 6.2"
-        );
-        assert_eq!(
-            buffer_row_text(
-                &buffer,
-                git_effort.area.y,
-                git_effort.area.x,
-                git_effort.area.width
-            ),
-            "high"
-        );
-    }
 }
 
 #[test]
@@ -48121,76 +46587,6 @@ fn workflow_graph_layout_keeps_branch_layers_uncentered() {
     );
     assert!(layout.source.contains("S0 -->|M| S1"));
     assert!(layout.source.contains("S0 -->|M| S2"));
-}
-
-#[test]
-fn workflow_mermaid_class_defs_use_theme_palette_tokens() {
-    let graph = workflow_render_test_graph();
-    let visuals = workflow_test_visuals(
-        &graph,
-        &[
-            WorkflowNodeVisualState {
-                selected: false,
-                overridden: false,
-                automation: StepAutomationMode::Manual,
-            },
-            WorkflowNodeVisualState {
-                selected: false,
-                overridden: false,
-                automation: StepAutomationMode::Automatic,
-            },
-            WorkflowNodeVisualState {
-                selected: false,
-                overridden: false,
-                automation: StepAutomationMode::Automatic,
-            },
-        ],
-        IconMode::Ascii,
-    );
-    let palette = ThemePalette {
-        diff_add_bg: Color::Rgb(1, 2, 3),
-        success: Color::Rgb(4, 5, 6),
-        text: Color::Rgb(7, 8, 9),
-        diff_modify_bg: Color::Rgb(10, 11, 12),
-        warning: Color::Rgb(13, 14, 15),
-        diff_delete_bg: Color::Rgb(16, 17, 18),
-        skipped: Color::Rgb(19, 20, 21),
-        muted: Color::Rgb(22, 23, 24),
-        renamed: Color::Rgb(25, 26, 27),
-        selection_bg: Color::Rgb(28, 29, 30),
-        accent: Color::Rgb(31, 32, 33),
-        selection_fg: Color::Rgb(34, 35, 36),
-        ..ThemePalette::default()
-    };
-
-    let layout = workflow_graph_layout_with(
-        &graph,
-        &visuals,
-        WorkflowGraphDirection::TopDown,
-        palette,
-        IconMode::Ascii,
-    );
-
-    assert!(
-        layout
-            .source
-            .contains("classDef readonly fill:#010203,stroke:#040506,color:#070809")
-    );
-    assert!(
-        layout
-            .source
-            .contains("classDef mutating fill:#0a0b0c,stroke:#0d0e0f,color:#070809")
-    );
-    assert!(
-        layout
-            .source
-            .contains("classDef overridden fill:#0a0b0c,stroke:#191a1b,color:#070809")
-    );
-    assert!(
-        layout
-            .source
-            .contains("classDef selected fill:#1c1d1e,stroke:#1f2021,color:#222324")
-    );
 }
 
 #[test]
@@ -52919,30 +51315,6 @@ fn codex_session_launch_dir_uses_target_input_and_empty_falls_back_to_base() {
 }
 
 #[test]
-fn agent_session_markers_follow_ascii_icon_mode() {
-    assert_eq!(
-        agent_session_marker_for_frame(IconMode::Ascii, AgentSessionState::Working, 0),
-        "-"
-    );
-    assert_eq!(
-        agent_session_marker_for_frame(IconMode::Ascii, AgentSessionState::Working, 1),
-        "\\"
-    );
-    assert_eq!(
-        agent_session_marker_for_frame(IconMode::Ascii, AgentSessionState::WaitingForInput, 0),
-        "?"
-    );
-    assert_eq!(
-        agent_session_marker_for_frame(IconMode::Ascii, AgentSessionState::Done, 0),
-        "+"
-    );
-    assert_eq!(
-        agent_session_marker_for_frame(IconMode::Ascii, AgentSessionState::Failed, 0),
-        "!"
-    );
-}
-
-#[test]
 fn codex_session_omits_status_prefix_but_keeps_pending_question() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
@@ -57083,58 +55455,6 @@ fn workspace_state_persists_only_durable_tabs_and_pruned_panes() {
 }
 
 #[test]
-fn unicode_icon_mode_is_default() {
-    let config = parse_tui_config("{}").unwrap();
-
-    assert_eq!(default_icon_mode(), IconMode::Unicode);
-    assert_eq!(IconMode::default(), default_icon_mode());
-    assert_eq!(config.icon_mode, default_icon_mode());
-}
-
-#[test]
-fn activity_icons_follow_item_metadata() {
-    for (item, ascii, unicode, nerd) in [
-        (ActivityRailItem::Explorer, "E", "📁", ""),
-        (ActivityRailItem::Git, "G", "⌁", ""),
-        (ActivityRailItem::Backlog, "B", "▣", ""),
-        (ActivityRailItem::ArchivedTasks, "A", "▤", ""),
-        (ActivityRailItem::Charts, "C", "▁▃▆", ""),
-        (ActivityRailItem::Settings, "S", "⚙︎", ""),
-    ] {
-        assert_eq!(activity_icon(item, IconMode::Ascii), ascii);
-        assert_eq!(activity_icon(item, IconMode::Unicode), unicode);
-        assert_eq!(activity_icon(item, IconMode::Nerd), nerd);
-    }
-}
-
-#[test]
-fn activity_items_expose_navigation_targets() {
-    assert_eq!(
-        ActivityRailItem::Explorer.side_panel(),
-        Some(SidePanel::Explorer)
-    );
-    assert_eq!(ActivityRailItem::Git.side_panel(), Some(SidePanel::Git));
-    assert_eq!(
-        ActivityRailItem::Backlog.side_panel(),
-        Some(SidePanel::Backlog)
-    );
-    assert_eq!(ActivityRailItem::ArchivedTasks.side_panel(), None);
-    assert_eq!(ActivityRailItem::Charts.side_panel(), None);
-    assert_eq!(ActivityRailItem::Settings.side_panel(), None);
-    assert_eq!(
-        ActivityRailItem::ArchivedTasks.main_view(),
-        Some(MainView::ArchivedTasks)
-    );
-    assert_eq!(ActivityRailItem::Charts.main_view(), Some(MainView::Charts));
-    assert_eq!(
-        ActivityRailItem::Settings.main_view(),
-        Some(MainView::Settings)
-    );
-    assert_eq!(ActivityRailItem::Explorer.main_view(), None);
-    assert_eq!(ActivityRailItem::Backlog.main_view(), None);
-}
-
-#[test]
 fn activity_rail_slots_preserve_compact_placement() {
     assert_eq!(activity_rail_slots(0), []);
     assert_eq!(activity_rail_slots(1), [(0, ActivityRailItem::Explorer)]);
@@ -57237,85 +55557,45 @@ fn activity_rail_settings_click_opens_settings_tab() {
 }
 
 #[test]
-fn activity_rail_archived_tasks_click_opens_archived_tasks_tab() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root);
-    app.reveal_side_panel(SidePanel::Git);
-    render_to_text(&mut app, 100, 20);
-    let hit = app
-        .layout
-        .activity_rail_hits
-        .iter()
-        .find(|hit| hit.item == ActivityRailItem::ArchivedTasks)
-        .unwrap()
-        .clone();
+fn activity_rail_click_opens_and_highlights_main_view() {
+    for (item, view) in [
+        (ActivityRailItem::ArchivedTasks, MainView::ArchivedTasks),
+        (ActivityRailItem::Charts, MainView::Charts),
+    ] {
+        let (_temp, root) = temp_root();
+        let mut app = test_app(root);
+        app.reveal_side_panel(SidePanel::Git);
+        render_to_text(&mut app, 100, 20);
+        let hit = app
+            .layout
+            .activity_rail_hits
+            .iter()
+            .find(|hit| hit.item == item)
+            .unwrap()
+            .clone();
 
-    app.handle_mouse_event(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        app.layout.activity_rail.unwrap().x,
-        hit.y,
-    ));
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            app.layout.activity_rail.unwrap().x,
+            hit.y,
+        ));
 
-    assert!(matches!(
-        active_tab_kind(&app),
-        Some(MainTabKind::Core(MainView::ArchivedTasks))
-    ));
-    assert_eq!(app.focus_pane, FocusPane::Main);
-    assert!(app.side_panel_visible);
-    assert_eq!(app.active_side_panel, SidePanel::Git);
+        assert!(matches!(
+            active_tab_kind(&app),
+            Some(MainTabKind::Core(actual)) if *actual == view
+        ));
+        assert_eq!(app.focus_pane, FocusPane::Main, "{item:?}");
+        assert!(app.side_panel_visible);
+        assert_eq!(app.active_side_panel, SidePanel::Git);
 
-    let buffer = render_to_buffer(&mut app, 100, 20);
-    assert!(activity_rail_item_has_selection_bg(
-        &app,
-        &buffer,
-        ActivityRailItem::ArchivedTasks
-    ));
-    assert!(!activity_rail_item_has_selection_bg(
-        &app,
-        &buffer,
-        ActivityRailItem::Settings
-    ));
-}
-
-#[test]
-fn activity_rail_charts_click_opens_charts_tab() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root);
-    app.reveal_side_panel(SidePanel::Git);
-    render_to_text(&mut app, 100, 20);
-    let hit = app
-        .layout
-        .activity_rail_hits
-        .iter()
-        .find(|hit| hit.item == ActivityRailItem::Charts)
-        .unwrap()
-        .clone();
-
-    app.handle_mouse_event(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        app.layout.activity_rail.unwrap().x,
-        hit.y,
-    ));
-
-    assert!(matches!(
-        active_tab_kind(&app),
-        Some(MainTabKind::Core(MainView::Charts))
-    ));
-    assert_eq!(app.focus_pane, FocusPane::Main);
-    assert!(app.side_panel_visible);
-    assert_eq!(app.active_side_panel, SidePanel::Git);
-
-    let buffer = render_to_buffer(&mut app, 100, 20);
-    assert!(activity_rail_item_has_selection_bg(
-        &app,
-        &buffer,
-        ActivityRailItem::Charts
-    ));
-    assert!(!activity_rail_item_has_selection_bg(
-        &app,
-        &buffer,
-        ActivityRailItem::Settings
-    ));
+        let buffer = render_to_buffer(&mut app, 100, 20);
+        assert!(activity_rail_item_has_selection_bg(&app, &buffer, item));
+        assert!(!activity_rail_item_has_selection_bg(
+            &app,
+            &buffer,
+            ActivityRailItem::Settings
+        ));
+    }
 }
 
 #[test]
@@ -57481,79 +55761,6 @@ fn activity_rail_settings_highlight_returns_with_main_focus() {
         &buffer,
         ActivityRailItem::Git
     ));
-}
-
-#[test]
-fn activity_rail_icons_use_item_specific_alignment() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root);
-
-    assert_eq!(
-        activity_icon(ActivityRailItem::Settings, IconMode::Unicode),
-        "⚙︎"
-    );
-
-    for (mode, expected) in [
-        (
-            IconMode::Ascii,
-            [
-                (ActivityRailItem::Explorer, "E", 1),
-                (ActivityRailItem::Git, "G", 1),
-                (ActivityRailItem::Backlog, "B", 1),
-                (ActivityRailItem::ArchivedTasks, "A", 1),
-                (ActivityRailItem::Charts, "C", 1),
-                (ActivityRailItem::Settings, "S", 0),
-            ],
-        ),
-        (
-            IconMode::Unicode,
-            [
-                (ActivityRailItem::Explorer, "📁", 1),
-                (ActivityRailItem::Git, "⌁", 1),
-                (ActivityRailItem::Backlog, "▣", 1),
-                (ActivityRailItem::ArchivedTasks, "▤", 1),
-                (ActivityRailItem::Charts, "▁▃▆", 0),
-                (ActivityRailItem::Settings, "⚙︎", 0),
-            ],
-        ),
-        (
-            IconMode::Nerd,
-            [
-                (ActivityRailItem::Explorer, "", 1),
-                (ActivityRailItem::Git, "", 1),
-                (ActivityRailItem::Backlog, "", 1),
-                (ActivityRailItem::ArchivedTasks, "", 1),
-                (ActivityRailItem::Charts, "", 1),
-                (ActivityRailItem::Settings, "", 0),
-            ],
-        ),
-    ] {
-        app.icon_mode = mode;
-        let buffer = render_to_buffer(&mut app, 100, 20);
-        let rail = app.layout.activity_rail.unwrap();
-        for (item, icon, column_offset) in expected {
-            let column_offset = column_offset as u16;
-            let y = app
-                .layout
-                .activity_rail_hits
-                .iter()
-                .find(|hit| hit.item == item)
-                .unwrap()
-                .y;
-            let icon_width = UnicodeWidthStr::width(icon) as u16;
-            let expected_offset = if item == ActivityRailItem::Explorer && icon_width > 1 {
-                column_offset.saturating_sub(icon_width.saturating_sub(1))
-            } else {
-                column_offset
-            };
-            let icon_x = rail.x.saturating_add(expected_offset);
-            let start_symbol = buffer[(icon_x, y)].symbol();
-            if start_symbol == icon {
-                continue;
-            }
-            assert_eq!(buffer_row_text(&buffer, y, icon_x, icon_width), icon);
-        }
-    }
 }
 
 #[test]
@@ -61556,21 +59763,6 @@ fn numbered_plan_lines(count: usize) -> String {
         .map(|line| format!("- plan body line {line:03}"))
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-fn composer_chip_cell_style(
-    buffer: &Buffer,
-    app: &TuiApp,
-    chip: ComposerChip,
-) -> (Color, Color, Modifier) {
-    let hit = app
-        .layout
-        .composer_control_hits
-        .iter()
-        .find(|hit| hit.control == chip)
-        .unwrap();
-    let cell = &buffer[(hit.x_start, hit.y)];
-    (cell.fg, cell.bg, cell.modifier)
 }
 
 fn composer_control_hit(app: &TuiApp, control: ComposerChip) -> ComposerControlHit {

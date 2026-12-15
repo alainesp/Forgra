@@ -8012,7 +8012,7 @@ mod tests {
     }
 
     #[test]
-    fn enqueue_task_commit_rejects_child_subtask_run() {
+    fn enqueue_rejects_child_subtask_for_commit_and_pr() {
         let (_temp, root) = temp_git_repo();
         let mut metadata = TaskMetadata::new("workflow", root.clone(), None, TaskKind::Workflow, 1);
         metadata.status = TaskStatus::Completed;
@@ -8025,37 +8025,19 @@ mod tests {
         });
         ArtifactStore::create(&root, &metadata).unwrap();
 
-        let error = enqueue_task_commit(&root, metadata.id, crate::artifacts::FINAL_PATCH_SELECTOR)
-            .unwrap_err();
+        let step = crate::artifacts::FINAL_PATCH_SELECTOR;
+        let commit = enqueue_task_commit(&root, metadata.id, step).unwrap_err();
+        assert!(format!("{commit:#}").contains("child subtask patches"));
 
-        assert!(format!("{error:#}").contains("child subtask patches"));
-        assert!(QueueStore::new(root).list_items().unwrap().is_empty());
-    }
-
-    #[test]
-    fn enqueue_task_pr_rejects_child_subtask_run() {
-        let (_temp, root) = temp_git_repo();
-        let mut metadata = TaskMetadata::new("workflow", root.clone(), None, TaskKind::Workflow, 1);
-        metadata.status = TaskStatus::Completed;
-        metadata.parent_subtask = Some(crate::artifacts::TaskParentSubtask {
-            parent_task_id: Uuid::new_v4(),
-            index: 1,
-            total: 2,
-            title: "child".to_owned(),
-            previous_sibling_id: None,
-        });
-        ArtifactStore::create(&root, &metadata).unwrap();
-
-        let error = enqueue_task_pr(
+        let pr = enqueue_task_pr(
             &root,
             metadata.id,
-            crate::artifacts::FINAL_PATCH_SELECTOR,
+            step,
             Some("forgra/subtask-child".to_owned()),
             Some("main".to_owned()),
         )
         .unwrap_err();
-
-        assert!(format!("{error:#}").contains("child subtask patches"));
+        assert!(format!("{pr:#}").contains("child subtask patches"));
         assert!(QueueStore::new(root).list_items().unwrap().is_empty());
     }
 
@@ -8312,75 +8294,47 @@ mod tests {
 
     #[tokio::test]
     async fn stale_task_delivery_for_missing_task_is_blocked() {
-        let (_temp, root) = temp_git_repo();
-        let task_id = Uuid::new_v4();
-        let queue_store = QueueStore::new(root.clone());
-        let item = QueueItem::new(
-            QueueItemKind::TaskDelivery {
-                task_id,
-                step: crate::artifacts::FINAL_PATCH_SELECTOR.to_owned(),
-                destination: QueueTaskDeliveryDestination::CurrentBranch { push: None },
+        for destination in [
+            QueueTaskDeliveryDestination::CurrentBranch { push: None },
+            QueueTaskDeliveryDestination::PullRequest {
+                branch: Some("forgra/missing-task".to_owned()),
+                base_branch: Some("main".to_owned()),
             },
-            QueueItemSource::Task { task_id },
-        );
-        let item_id = item.id;
-        queue_store.write_item(&item).unwrap();
-
-        let report = QueueExecutor::new(root.clone(), HarnessAdapterMap::new())
-            .drain()
-            .await
-            .unwrap();
-
-        assert_eq!(report.processed, 1);
-        let blocked = report.blocked.expect("missing task blocks delivery");
-        assert_eq!(blocked.id, item_id);
-        assert_eq!(blocked.status, QueueItemStatus::Blocked);
-        assert!(
-            blocked
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("missing"))
-        );
-        let stored = queue_store.read_item(item_id).unwrap();
-        assert_eq!(stored.status, QueueItemStatus::Blocked);
-    }
-
-    #[tokio::test]
-    async fn stale_task_pr_delivery_for_missing_task_is_blocked() {
-        let (_temp, root) = temp_git_repo();
-        let task_id = Uuid::new_v4();
-        let queue_store = QueueStore::new(root.clone());
-        let item = QueueItem::new(
-            QueueItemKind::TaskDelivery {
-                task_id,
-                step: crate::artifacts::FINAL_PATCH_SELECTOR.to_owned(),
-                destination: QueueTaskDeliveryDestination::PullRequest {
-                    branch: Some("forgra/missing-task".to_owned()),
-                    base_branch: Some("main".to_owned()),
+        ] {
+            let (_temp, root) = temp_git_repo();
+            let task_id = Uuid::new_v4();
+            let queue_store = QueueStore::new(root.clone());
+            let item = QueueItem::new(
+                QueueItemKind::TaskDelivery {
+                    task_id,
+                    step: crate::artifacts::FINAL_PATCH_SELECTOR.to_owned(),
+                    destination: destination.clone(),
                 },
-            },
-            QueueItemSource::Task { task_id },
-        );
-        let item_id = item.id;
-        queue_store.write_item(&item).unwrap();
+                QueueItemSource::Task { task_id },
+            );
+            let item_id = item.id;
+            queue_store.write_item(&item).unwrap();
 
-        let report = QueueExecutor::new(root.clone(), HarnessAdapterMap::new())
-            .drain()
-            .await
-            .unwrap();
+            let report = QueueExecutor::new(root.clone(), HarnessAdapterMap::new())
+                .drain()
+                .await
+                .unwrap();
 
-        assert_eq!(report.processed, 1);
-        let blocked = report.blocked.expect("missing task blocks PR delivery");
-        assert_eq!(blocked.id, item_id);
-        assert_eq!(blocked.status, QueueItemStatus::Blocked);
-        assert!(
-            blocked
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("missing"))
-        );
-        let stored = queue_store.read_item(item_id).unwrap();
-        assert_eq!(stored.status, QueueItemStatus::Blocked);
+            assert_eq!(report.processed, 1, "{destination:?}");
+            let blocked = report
+                .blocked
+                .unwrap_or_else(|| panic!("missing task should block {destination:?}"));
+            assert_eq!(blocked.id, item_id);
+            assert_eq!(blocked.status, QueueItemStatus::Blocked);
+            assert!(
+                blocked
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("missing"))
+            );
+            let stored = queue_store.read_item(item_id).unwrap();
+            assert_eq!(stored.status, QueueItemStatus::Blocked);
+        }
     }
 
     #[test]

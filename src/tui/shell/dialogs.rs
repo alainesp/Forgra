@@ -2435,51 +2435,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn anchored_popup_rect_chooses_candidate_closest_to_screen_center() {
+    fn anchored_popup_rect_prefers_center_and_clamps_at_edges() {
         let area = Rect::new(0, 0, 100, 40);
-        let anchor = Rect::new(70, 15, 10, 4);
-        let popup = Rect::new(40, 17, 20, 6);
-
-        let actual = anchored_popup_rect(area, anchor, popup).expect("anchored popup");
-
-        assert_eq!(actual.x, 48);
-        assert_eq!(actual.y, 14);
-    }
-
-    #[test]
-    fn anchored_popup_rect_top_left_prefers_below_toward_vertical_center() {
-        let area = Rect::new(0, 0, 100, 40);
-        let anchor = Rect::new(5, 3, 10, 4);
-        let popup = Rect::new(40, 2, 20, 6);
-
-        let actual = anchored_popup_rect(area, anchor, popup).expect("anchored popup");
-
-        assert_eq!(actual.x, 0);
-        assert_eq!(actual.y, 9);
-    }
-
-    #[test]
-    fn anchored_popup_rect_top_right_prefers_below_toward_vertical_center() {
-        let area = Rect::new(0, 0, 100, 40);
-        let anchor = Rect::new(85, 3, 10, 4);
-        let popup = Rect::new(40, 2, 20, 6);
-
-        let actual = anchored_popup_rect(area, anchor, popup).expect("anchored popup");
-
-        assert_eq!(actual.x, 80);
-        assert_eq!(actual.y, 9);
-    }
-
-    #[test]
-    fn anchored_popup_rect_bottom_card_prefers_above_toward_vertical_center() {
-        let area = Rect::new(0, 0, 100, 40);
-        let anchor = Rect::new(45, 32, 10, 4);
-        let popup = Rect::new(40, 2, 20, 6);
-
-        let actual = anchored_popup_rect(area, anchor, popup).expect("anchored popup");
-
-        assert_eq!(actual.x, 40);
-        assert_eq!(actual.y, 24);
+        for (x, y, popup_y, expected) in [
+            (70, 15, 17, (48, 14)),
+            (5, 3, 2, (0, 9)),
+            (85, 3, 2, (80, 9)),
+            (45, 32, 2, (40, 24)),
+        ] {
+            let anchor = Rect::new(x, y, 10, 4);
+            let popup = Rect::new(40, popup_y, 20, 6);
+            let actual = anchored_popup_rect(area, anchor, popup).expect("anchored popup");
+            assert_eq!((actual.x, actual.y), expected, "{anchor:?}");
+        }
     }
 
     #[test]

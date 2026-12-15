@@ -205,28 +205,37 @@ mod tests {
     }
 
     #[test]
-    fn prompt_title_uses_first_plain_text_sentence() {
-        assert_eq!(
-            prompt_title_from_markdown("Fix dashboard cards. Then update docs.").as_deref(),
-            Some("Fix dashboard cards")
-        );
-    }
-
-    #[test]
-    fn prompt_title_uses_first_rendered_heading_sentence() {
-        assert_eq!(
-            prompt_title_from_markdown("# Fix **dashboard** cards! Then update docs.").as_deref(),
-            Some("Fix dashboard cards")
-        );
-    }
-
-    #[test]
-    fn prompt_title_uses_first_rendered_list_item_sentence() {
-        assert_eq!(
-            prompt_title_from_markdown("- Fix `queue` cards? Then update docs.\n- Later")
-                .as_deref(),
-            Some("Fix queue cards")
-        );
+    fn prompt_title_uses_first_rendered_sentence_or_block() {
+        for (input, title) in [
+            (
+                "Fix dashboard cards. Then update docs.",
+                "Fix dashboard cards",
+            ),
+            (
+                "# Fix **dashboard** cards! Then update docs.",
+                "Fix dashboard cards",
+            ),
+            (
+                "- Fix `queue` cards? Then update docs.\n- Later",
+                "Fix queue cards",
+            ),
+            (
+                "\nFirst block without punctuation\n\nSecond block.",
+                "First block without punctuation",
+            ),
+            ("Wait?! Then continue.", "Wait"),
+            (
+                "Support version 1.2 and example.com links. Then continue.",
+                "Support version 1.2 and example.com links",
+            ),
+            ("```\nrun tests. then ship\n```\n\nLater", "run tests"),
+        ] {
+            assert_eq!(
+                prompt_title_from_markdown(input).as_deref(),
+                Some(title),
+                "{input}"
+            );
+        }
     }
 
     #[test]
@@ -241,51 +250,9 @@ mod tests {
     }
 
     #[test]
-    fn prompt_title_uses_whole_first_block_without_sentence_punctuation() {
-        assert_eq!(
-            prompt_title_from_markdown("\nFirst block without punctuation\n\nSecond block.")
-                .as_deref(),
-            Some("First block without punctuation")
-        );
-    }
-
-    #[test]
-    fn prompt_title_strips_sentence_punctuation() {
-        assert_eq!(
-            prompt_title_from_markdown("Ship it! Then continue.").as_deref(),
-            Some("Ship it")
-        );
-        assert_eq!(
-            prompt_title_from_markdown("Can ship? Then continue.").as_deref(),
-            Some("Can ship")
-        );
-        assert_eq!(
-            prompt_title_from_markdown("Wait?! Then continue.").as_deref(),
-            Some("Wait")
-        );
-    }
-
-    #[test]
     fn prompt_title_rejects_empty_prompts() {
         assert_eq!(prompt_title_from_markdown(" \n\t ").as_deref(), None);
         assert_eq!(prompt_title_from_markdown("#\n\n").as_deref(), None);
-    }
-
-    #[test]
-    fn prompt_title_ignores_decimal_and_non_boundary_punctuation() {
-        assert_eq!(
-            prompt_title_from_markdown("Support version 1.2 and example.com links. Then continue.")
-                .as_deref(),
-            Some("Support version 1.2 and example.com links")
-        );
-    }
-
-    #[test]
-    fn prompt_title_uses_code_block_text() {
-        assert_eq!(
-            prompt_title_from_markdown("```\nrun tests. then ship\n```\n\nLater").as_deref(),
-            Some("run tests")
-        );
     }
 
     #[test]

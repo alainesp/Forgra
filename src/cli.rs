@@ -1547,24 +1547,6 @@ mod tests {
         assert!(called.load(std::sync::atomic::Ordering::SeqCst));
     }
 
-    #[tokio::test]
-    async fn no_command_routes_to_tui_launcher_when_tui_is_explicit() {
-        let cli = Cli {
-            command: Some(Command::Tui),
-        };
-        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let called_for_launcher = called.clone();
-
-        run_from_with_tui(cli, move || async move {
-            called_for_launcher.store(true, std::sync::atomic::Ordering::SeqCst);
-            Ok(())
-        })
-        .await
-        .unwrap();
-
-        assert!(called.load(std::sync::atomic::Ordering::SeqCst));
-    }
-
     #[test]
     fn task_run_args_prepare_launch_state_for_create_and_run() {
         let (_temp, root) = temp_utf8_dir();

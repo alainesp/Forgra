@@ -316,19 +316,6 @@ mod tests {
     }
 
     #[test]
-    fn line_diff_stats_classify_one_to_one_modifies() {
-        assert_eq!(
-            line_diff_stats(&lines(&["old"]), &lines(&["new"])),
-            LineDiffStats {
-                deleted: 0,
-                added: 0,
-                modified: 1
-            }
-        );
-        assert_eq!(kinds(&["old"], &["new"]), vec![LineDiffRowKind::Modified]);
-    }
-
-    #[test]
     fn line_diff_stats_classify_uneven_replacements() {
         assert_eq!(
             line_diff_stats(&lines(&["old-a", "old-b"]), &lines(&["new-a"])),

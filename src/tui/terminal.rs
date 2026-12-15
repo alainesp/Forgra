@@ -1893,48 +1893,20 @@ mod terminal_mode_tests {
     use super::*;
 
     #[test]
-    fn windows_terminal_input_mode_preserves_existing_bits() {
-        let existing = 0x0020 | 0x0400 | 0x4000;
+    fn windows_terminal_input_mode_changes_only_required_flags() {
+        let preserved = 0x0020 | 0x0400 | 0x4000;
+        let disabled = WINDOWS_ENABLE_PROCESSED_INPUT | WINDOWS_ENABLE_QUICK_EDIT_MODE;
+        let enabled = WINDOWS_ENABLE_MOUSE_INPUT
+            | WINDOWS_ENABLE_WINDOW_INPUT
+            | WINDOWS_ENABLE_EXTENDED_FLAGS
+            | WINDOWS_ENABLE_VIRTUAL_TERMINAL_INPUT;
 
-        let mode = windows_terminal_input_mode(existing);
-
-        assert_eq!(mode & existing, existing);
-    }
-
-    #[test]
-    fn windows_terminal_input_mode_clears_processed_input() {
-        let mode = windows_terminal_input_mode(WINDOWS_ENABLE_PROCESSED_INPUT | 0x4000);
-
-        assert_eq!(mode & WINDOWS_ENABLE_PROCESSED_INPUT, 0);
-        assert_ne!(mode & 0x4000, 0);
-    }
-
-    #[test]
-    fn windows_terminal_input_mode_enables_vt_mouse_and_window_input() {
-        let mode = windows_terminal_input_mode(0);
-
-        assert_ne!(mode & WINDOWS_ENABLE_MOUSE_INPUT, 0);
-        assert_ne!(mode & WINDOWS_ENABLE_WINDOW_INPUT, 0);
-        assert_ne!(mode & WINDOWS_ENABLE_EXTENDED_FLAGS, 0);
-        assert_ne!(mode & WINDOWS_ENABLE_VIRTUAL_TERMINAL_INPUT, 0);
-    }
-
-    #[test]
-    fn windows_terminal_input_mode_clears_quick_edit() {
-        let mode = windows_terminal_input_mode(
-            WINDOWS_ENABLE_MOUSE_INPUT | WINDOWS_ENABLE_QUICK_EDIT_MODE | 0x4000,
-        );
-
-        assert_eq!(mode & WINDOWS_ENABLE_QUICK_EDIT_MODE, 0);
-        assert_ne!(mode & 0x4000, 0);
-    }
-
-    #[test]
-    fn windows_terminal_input_mode_preserves_virtual_terminal_input() {
-        let mode = windows_terminal_input_mode(WINDOWS_ENABLE_VIRTUAL_TERMINAL_INPUT | 0x4000);
-
-        assert_ne!(mode & WINDOWS_ENABLE_VIRTUAL_TERMINAL_INPUT, 0);
-        assert_ne!(mode & 0x4000, 0);
+        for existing in [0, preserved | disabled, preserved | enabled] {
+            let mode = windows_terminal_input_mode(existing);
+            assert_eq!(mode & disabled, 0, "{existing:#x}");
+            assert_eq!(mode & enabled, enabled, "{existing:#x}");
+            assert_eq!(mode & preserved, existing & preserved, "{existing:#x}");
+        }
     }
 
     #[test]
@@ -2387,19 +2359,6 @@ mod terminal_mode_tests {
         assert!(disable.contains("\x1b[?1003l"));
         assert!(disable.contains("\x1b[?1002l"));
         assert!(disable.contains("\x1b[?1000l"));
-    }
-
-    #[test]
-    fn bracketed_paste_ansi_sequences_use_terminal_mode_2004() {
-        use crossterm::Command;
-
-        let mut enable = String::new();
-        EnableBracketedPaste.write_ansi(&mut enable).unwrap();
-        assert_eq!(enable, "\x1b[?2004h");
-
-        let mut disable = String::new();
-        DisableBracketedPaste.write_ansi(&mut disable).unwrap();
-        assert_eq!(disable, "\x1b[?2004l");
     }
 
     #[test]

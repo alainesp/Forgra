@@ -1128,7 +1128,7 @@ fn is_not_found_error(error: &anyhow::Error) -> bool {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use std::fs;
 
     use anyhow::bail;
@@ -1142,7 +1142,8 @@ pub(super) mod tests {
 
     use super::*;
 
-    pub(in crate::git) fn worktree_step_ids_are_validated_before_path_use() {
+    #[test]
+    fn worktree_step_ids_are_validated_before_path_use() {
         let (_temp, repo) = temp_git_repo();
 
         for step_id in [
@@ -1200,7 +1201,8 @@ pub(super) mod tests {
         assert!(!repo.root.join(FORGRA_DIR).exists());
     }
 
-    pub(in crate::git) fn pooled_worktree_reuse_resets_to_head_and_preserves_ignored_files() {
+    #[test]
+    fn pooled_worktree_reuse_resets_to_head_and_preserves_ignored_files() {
         let (_temp, repo) = temp_git_repo();
         fs::write(repo.root.join(".gitignore"), "cache/\n").unwrap();
         test_support::commit_all(&repo.root, "ignore cache");
@@ -1242,8 +1244,8 @@ pub(super) mod tests {
         );
     }
 
-    pub(in crate::git) fn pooled_worktree_acquire_prefers_newest_idle_slot_and_preserves_ignored_files()
-     {
+    #[test]
+    fn pooled_worktree_acquire_prefers_newest_idle_slot_and_preserves_ignored_files() {
         let (_temp, repo) = temp_git_repo();
         fs::write(repo.root.join(".gitignore"), "cache/\n").unwrap();
         test_support::commit_all(&repo.root, "ignore cache");
@@ -1316,7 +1318,9 @@ pub(super) mod tests {
         );
     }
 
-    pub(in crate::git) fn pooled_worktree_creates_new_slots_for_leases_and_retains_idle_slots() {
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[test]
+    fn pooled_worktree_creates_new_slots_for_leases_and_retains_idle_slots() {
         let (_temp, repo) = temp_git_repo();
         let retained_run = Uuid::new_v4();
         let retained = repo
@@ -1367,7 +1371,8 @@ pub(super) mod tests {
         assert_eq!(idle_dirs, 6);
     }
 
-    pub(in crate::git) fn release_pooled_worktree_by_owner_scans_metadata_and_orphan_leases() {
+    #[test]
+    fn release_pooled_worktree_by_owner_scans_metadata_and_orphan_leases() {
         let (_temp, repo) = temp_git_repo();
         let task_id = Uuid::new_v4();
         let step_id = "queue_conflict_resolution_item";
@@ -1415,7 +1420,8 @@ pub(super) mod tests {
         );
     }
 
-    pub(in crate::git) fn malformed_idle_lease_quarantines_and_allows_slot_reuse() {
+    #[test]
+    fn malformed_idle_lease_quarantines_and_allows_slot_reuse() {
         let (_temp, repo) = temp_git_repo();
         let first_run = Uuid::new_v4();
         let first = repo
@@ -1450,8 +1456,8 @@ pub(super) mod tests {
             .unwrap();
     }
 
-    pub(in crate::git) fn worktree_inventory_quarantines_bad_lease_and_reports_idle_metadata_slot()
-    {
+    #[test]
+    fn worktree_inventory_quarantines_bad_lease_and_reports_idle_metadata_slot() {
         let (_temp, repo) = temp_git_repo();
         let task_id = Uuid::new_v4();
         let idle = repo.acquire_pooled_worktree(task_id, "implement").unwrap();
@@ -1474,7 +1480,9 @@ pub(super) mod tests {
         assert_eq!(corrupt_quarantine_entry_count(&repo), 1);
     }
 
-    pub(in crate::git) fn worktree_inventory_classifies_pooled_slots_and_sizes_idle_slots() {
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[test]
+    fn worktree_inventory_classifies_pooled_slots_and_sizes_idle_slots() {
         let (_temp, repo) = temp_git_repo();
         let active_task = Uuid::new_v4();
         let waiting_task = Uuid::new_v4();
@@ -1522,7 +1530,9 @@ pub(super) mod tests {
         );
     }
 
-    pub(in crate::git) fn prune_idle_pooled_worktrees_removes_only_idle_slots() {
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[test]
+    fn prune_idle_pooled_worktrees_removes_only_idle_slots() {
         let (_temp, repo) = temp_git_repo();
         let active_task = Uuid::new_v4();
         let waiting_task = Uuid::new_v4();
@@ -1577,7 +1587,8 @@ pub(super) mod tests {
         );
     }
 
-    pub(in crate::git) fn prune_quarantines_bad_lease_then_prunes_recovered_idle_slot() {
+    #[test]
+    fn prune_quarantines_bad_lease_then_prunes_recovered_idle_slot() {
         let (_temp, repo) = temp_git_repo();
         let task_id = Uuid::new_v4();
         let idle = repo.acquire_pooled_worktree(task_id, "implement").unwrap();
@@ -1598,7 +1609,8 @@ pub(super) mod tests {
         assert_eq!(corrupt_quarantine_entry_count(&repo), 1);
     }
 
-    pub(in crate::git) fn release_by_owner_quarantines_unreadable_orphan_lease_and_returns_true() {
+    #[test]
+    fn release_by_owner_quarantines_unreadable_orphan_lease_and_returns_true() {
         let (_temp, repo) = temp_git_repo();
         fs::create_dir_all(repo.pool_root()).unwrap();
         fs::write(repo.pool_slot_lease_path("orphan-slot"), [0xff]).unwrap();
@@ -1611,7 +1623,8 @@ pub(super) mod tests {
         assert_eq!(corrupt_quarantine_entry_count(&repo), 1);
     }
 
-    pub(in crate::git) fn prune_idle_pooled_worktrees_reports_failures_and_continues() {
+    #[test]
+    fn prune_idle_pooled_worktrees_reports_failures_and_continues() {
         let (_temp, repo) = temp_git_repo();
         let mut idle_slots = Vec::new();
         for index in 0..3 {
@@ -1659,7 +1672,8 @@ pub(super) mod tests {
         );
     }
 
-    pub(in crate::git) fn prune_idle_pooled_slot_skips_stale_candidate_after_concurrent_acquire() {
+    #[test]
+    fn prune_idle_pooled_slot_skips_stale_candidate_after_concurrent_acquire() {
         let (_temp, repo) = temp_git_repo();
         let idle_task = Uuid::new_v4();
         let idle = repo
@@ -1698,7 +1712,8 @@ pub(super) mod tests {
         );
     }
 
-    pub(in crate::git) fn worktree_cleanup_and_pool_helpers_cover_edge_cases() {
+    #[test]
+    fn worktree_cleanup_and_pool_helpers_cover_edge_cases() {
         let (_repo_temp, repo) = temp_git_repo();
         let existing_run = Uuid::new_v4();
         let existing_path = worktree_root(&repo.root, existing_run, "implement");
@@ -1734,8 +1749,8 @@ pub(super) mod tests {
         assert!(!repo.pool_slot_lease_path("manual").exists());
     }
 
-    pub(in crate::git) fn lease_fault_before_persist_leaves_no_final_lease_and_allows_later_claim()
-    {
+    #[test]
+    fn lease_fault_before_persist_leaves_no_final_lease_and_allows_later_claim() {
         let (_temp, repo) = temp_git_repo();
         fs::create_dir_all(repo.pool_root()).unwrap();
         let owner = WorktreeLeaseOwner {
@@ -1762,7 +1777,8 @@ pub(super) mod tests {
         assert_eq!(repo.read_slot_lease_owner(slot_id).unwrap(), owner);
     }
 
-    pub(in crate::git) fn corrupt_quarantine_directory_is_not_counted_as_pooled_slot() {
+    #[test]
+    fn corrupt_quarantine_directory_is_not_counted_as_pooled_slot() {
         let (_temp, repo) = temp_git_repo();
         fs::create_dir_all(repo.pool_root().join(CORRUPT_JSON_QUARANTINE_DIR)).unwrap();
 
@@ -1772,7 +1788,8 @@ pub(super) mod tests {
         assert_eq!(inventory.counts, WorktreeCounts::default());
     }
 
-    pub(in crate::git) fn pool_helpers_cover_absent_root_wrong_owner_and_lease_errors() {
+    #[test]
+    fn pool_helpers_cover_absent_root_wrong_owner_and_lease_errors() {
         let (_temp, root) = test_support::temp_utf8_dir();
         let repo = GitRepo { root };
         ensure_parent_dir(Utf8Path::new("")).unwrap();

@@ -677,37 +677,23 @@ mod tests {
     }
 
     #[test]
-    fn codex_parser_detects_five_hour_window_at_limit() {
-        let payload = codex_payload(100.0, 9.0);
-
-        let parsed = parse_codex_rate_limit_payload(&payload).unwrap();
-        assert!(!parsed.explicit_reached);
-        assert!(parsed.is_reached());
-        assert!(matches!(
-            codex_rate_limit_check_from_payload(&payload),
-            ProviderRateLimitCheck::Reached(details)
-                if details.windows.iter().any(|window| {
-                    window.duration_mins == CODEX_FIVE_HOUR_WINDOW_MINS
-                        && window.used_percent >= 100.0
-                })
-        ));
-    }
-
-    #[test]
-    fn codex_parser_detects_weekly_window_at_limit() {
-        let payload = codex_payload(10.0, 101.0);
-
-        let parsed = parse_codex_rate_limit_payload(&payload).unwrap();
-        assert!(!parsed.explicit_reached);
-        assert!(parsed.is_reached());
-        assert!(matches!(
-            codex_rate_limit_check_from_payload(&payload),
-            ProviderRateLimitCheck::Reached(details)
-                if details.windows.iter().any(|window| {
-                    window.duration_mins == CODEX_WEEKLY_WINDOW_MINS
-                        && window.used_percent >= 100.0
-                })
-        ));
+    fn codex_parser_detects_either_window_at_limit() {
+        for (payload, duration) in [
+            (codex_payload(100.0, 9.0), CODEX_FIVE_HOUR_WINDOW_MINS),
+            (codex_payload(10.0, 101.0), CODEX_WEEKLY_WINDOW_MINS),
+        ] {
+            let parsed = parse_codex_rate_limit_payload(&payload).unwrap();
+            assert!(!parsed.explicit_reached);
+            assert!(parsed.is_reached(), "{duration}");
+            assert!(matches!(
+                codex_rate_limit_check_from_payload(&payload),
+                ProviderRateLimitCheck::Reached(details)
+                    if details.windows.iter().any(|window| {
+                        window.duration_mins == duration
+                            && window.used_percent >= 100.0
+                    })
+            ));
+        }
     }
 
     #[test]

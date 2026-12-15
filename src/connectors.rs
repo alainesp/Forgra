@@ -1564,61 +1564,34 @@ mod tests {
     }
 
     #[test]
-    fn linear_label_sanitization_preserves_distinct_provider_labels() {
-        let issue = linear_issue(
-            "issue-1",
-            "ENG-1",
-            "Fix sync",
-            "Body",
-            &["Customer Request", "Needs Review", "type=bug,ui", "###"],
-        );
-
-        let source = linear_issue_source("linear-main", &issue).unwrap();
-        assert_eq!(
-            source.original_labels,
-            vec!["Customer Request", "Needs Review", "type=bug,ui", "###"]
-        );
-        assert_eq!(
-            source.labels,
-            vec![
-                "Customer-Request",
-                "Needs-Review",
-                "type-bug-ui",
-                "linear-label"
-            ]
-        );
-    }
-
-    #[test]
-    fn jira_label_sanitization_uses_jira_fallback() {
-        let issue = jira_issue(
+    fn provider_sources_preserve_original_labels_and_use_provider_fallbacks() {
+        let labels = ["Customer Request", "Needs Review", "type=bug,ui", "###"];
+        let linear = linear_issue("issue-1", "ENG-1", "Fix sync", "Body", &labels);
+        let jira = jira_issue(
             "10001",
             "FGR-1",
             "Fix sync",
             None,
-            vec![
-                "Customer Request".to_owned(),
-                "Needs Review".to_owned(),
-                "type=bug,ui".to_owned(),
-                "###".to_owned(),
-            ],
+            labels.map(str::to_owned).to_vec(),
         );
 
-        let source =
-            jira_issue_source("jira-main", "https://example.atlassian.net", &issue).unwrap();
-        assert_eq!(
-            source.original_labels,
-            vec!["Customer Request", "Needs Review", "type=bug,ui", "###"]
-        );
-        assert_eq!(
-            source.labels,
-            vec![
-                "Customer-Request",
-                "Needs-Review",
-                "type-bug-ui",
-                "jira-label"
-            ]
-        );
+        for (source, fallback) in [
+            (
+                linear_issue_source("linear-main", &linear).unwrap(),
+                "linear-label",
+            ),
+            (
+                jira_issue_source("jira-main", "https://example.atlassian.net", &jira).unwrap(),
+                "jira-label",
+            ),
+        ] {
+            assert_eq!(source.original_labels, labels, "{fallback}");
+            assert_eq!(
+                source.labels,
+                ["Customer-Request", "Needs-Review", "type-bug-ui", fallback],
+                "{fallback}"
+            );
+        }
     }
 
     #[test]

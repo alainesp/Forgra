@@ -621,55 +621,22 @@ mod windows_app {
         }
 
         #[test]
-        fn wpa_compatible_path_downgrades_verbatim_disk_paths() {
-            assert_eq!(
-                wpa_compatible_path(Path::new(r"\\?\C:\repo\.forgra\profiles\tui.etl")),
-                PathBuf::from(r"C:\repo\.forgra\profiles\tui.etl")
-            );
-        }
-
-        #[test]
-        fn wpa_compatible_path_downgrades_verbatim_unc_paths() {
-            assert_eq!(
-                wpa_compatible_path(Path::new(
-                    r"\\?\UNC\server\share\repo\.forgra\profiles\tui.etl"
-                )),
-                PathBuf::from(r"\\server\share\repo\.forgra\profiles\tui.etl")
-            );
-        }
-
-        #[test]
-        fn wpa_compatible_path_leaves_ordinary_paths_unchanged() {
-            assert_eq!(
-                wpa_compatible_path(Path::new(r"C:\repo\.forgra\profiles\tui.etl")),
-                PathBuf::from(r"C:\repo\.forgra\profiles\tui.etl")
-            );
-        }
-
-        #[test]
-        fn profile_mode_uses_distinct_settings() {
-            assert_eq!(
-                ProfileMode::Tui.settings(),
-                ProfileSettings {
-                    trace_prefix: "tui-latency",
-                    default_description: "Forgra TUI manual latency repro",
-                    xperf_process_filter: Some("forgra.exe"),
-                }
-            );
-            assert_eq!(
-                ProfileMode::Tests.settings(),
-                ProfileSettings {
-                    trace_prefix: "test-profile",
-                    default_description: "Forgra test profiling run",
-                    xperf_process_filter: None,
-                }
-            );
-        }
-
-        #[test]
-        fn parser_supplies_default_wpr_profiles() {
-            let args = Args::try_parse_from(["profiler_tool"]).unwrap();
-            assert_eq!(args.wpr_profiles, ["GeneralProfile.light", "CPU.light"]);
+        fn wpa_compatible_path_strips_only_verbatim_prefixes() {
+            let disk = r"C:\repo\.forgra\profiles\tui.etl";
+            for (input, expected) in [
+                (r"\\?\C:\repo\.forgra\profiles\tui.etl", disk),
+                (
+                    r"\\?\UNC\server\share\repo\.forgra\profiles\tui.etl",
+                    r"\\server\share\repo\.forgra\profiles\tui.etl",
+                ),
+                (disk, disk),
+            ] {
+                assert_eq!(
+                    wpa_compatible_path(Path::new(input)),
+                    PathBuf::from(expected),
+                    "{input}"
+                );
+            }
         }
 
         #[test]

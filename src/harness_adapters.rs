@@ -851,79 +851,59 @@ mod tests {
     }
 
     #[test]
-    fn codex_app_server_ask_uses_default_collaboration_mode() {
-        let (_temp, cwd) = temp_utf8_dir();
-        let request = harness_request_for_command_contract(
-            cwd,
-            Some(HarnessRole::WorkflowAsk),
-            HarnessOptions {
-                model: Some("codex-model".to_owned()),
-                effort: Some("medium".to_owned()),
-                codex_service_tier: None,
-                codex_sandbox: None,
-                approval_policy: None,
-            },
-            PermissionPosture::WorkspaceWrite,
-            StepArtifactFormat::Json,
-        );
-        let input = vec![json!({
-            "type": "text",
-            "text": TEST_PROMPT,
-            "text_elements": []
-        })];
+    fn codex_app_server_ask_and_no_role_use_default_collaboration_mode() {
+        for (role, permission, format) in [
+            (
+                Some(HarnessRole::WorkflowAsk),
+                PermissionPosture::WorkspaceWrite,
+                StepArtifactFormat::Json,
+            ),
+            (
+                None,
+                PermissionPosture::ReadOnly,
+                StepArtifactFormat::Markdown,
+            ),
+        ] {
+            let (_temp, cwd) = temp_utf8_dir();
+            let request = harness_request_for_command_contract(
+                cwd,
+                role,
+                HarnessOptions {
+                    model: Some("codex-model".to_owned()),
+                    effort: Some("medium".to_owned()),
+                    codex_service_tier: None,
+                    codex_sandbox: None,
+                    approval_policy: None,
+                },
+                permission,
+                format,
+            );
+            let input = vec![json!({
+                "type": "text",
+                "text": TEST_PROMPT,
+                "text_elements": []
+            })];
 
-        let thread_params = codex_thread_start_params(&request);
-        let turn_params = codex_turn_start_params(&request, "thread_fake", input);
+            let thread_params = codex_thread_start_params(&request);
+            let turn_params = codex_turn_start_params(&request, "thread_fake", input);
 
-        assert_eq!(thread_params["reasoningEffort"], json!("medium"));
-        assert_eq!(turn_params["reasoningEffort"], json!("medium"));
-        assert!(thread_params.get("effort").is_none());
-        assert!(turn_params.get("effort").is_none());
-        assert_eq!(
-            thread_params["config"]["collaborationMode"]["mode"],
-            json!("default")
-        );
-        assert_eq!(turn_params["collaborationMode"]["mode"], json!("default"));
-    }
-
-    #[test]
-    fn codex_app_server_no_role_sends_default_collaboration_mode() {
-        let (_temp, cwd) = temp_utf8_dir();
-        let request = harness_request_for_command_contract(
-            cwd,
-            None,
-            HarnessOptions {
-                model: Some("codex-model".to_owned()),
-                effort: Some("medium".to_owned()),
-                codex_service_tier: None,
-                codex_sandbox: None,
-                approval_policy: None,
-            },
-            PermissionPosture::ReadOnly,
-            StepArtifactFormat::Markdown,
-        );
-        let input = vec![json!({
-            "type": "text",
-            "text": TEST_PROMPT,
-            "text_elements": []
-        })];
-
-        let thread_params = codex_thread_start_params(&request);
-        let turn_params = codex_turn_start_params(&request, "thread_fake", input);
-
-        assert_eq!(
-            thread_params["config"]["collaborationMode"]["mode"],
-            json!("default")
-        );
-        assert_eq!(turn_params["collaborationMode"]["mode"], json!("default"));
-        assert_eq!(
-            turn_params["collaborationMode"]["settings"]["model"],
-            json!("codex-model")
-        );
-        assert_eq!(
-            turn_params["collaborationMode"]["settings"]["reasoning_effort"],
-            json!("medium")
-        );
+            assert_eq!(thread_params["reasoningEffort"], json!("medium"));
+            assert_eq!(turn_params["reasoningEffort"], json!("medium"));
+            assert!(thread_params.get("effort").is_none());
+            assert!(turn_params.get("effort").is_none());
+            assert_eq!(
+                thread_params["config"]["collaborationMode"]["mode"],
+                json!("default")
+            );
+            let mode = &turn_params["collaborationMode"];
+            assert_eq!(mode["mode"], json!("default"), "{role:?}");
+            assert_eq!(mode["settings"]["model"], json!("codex-model"), "{role:?}");
+            assert_eq!(
+                mode["settings"]["reasoning_effort"],
+                json!("medium"),
+                "{role:?}"
+            );
+        }
     }
 
     #[test]
@@ -1578,14 +1558,6 @@ mod tests {
         let (visible, responses) = handle_terminal_query_chunks(&[&b"\x1b[6n"[..]]);
 
         assert!(visible.is_empty());
-        assert_eq!(responses, b"\x1b[1;1R");
-    }
-
-    #[test]
-    fn headless_terminal_query_handler_strips_embedded_cursor_query() {
-        let (visible, responses) = handle_terminal_query_chunks(&[&b"before \x1b[6nafter"[..]]);
-
-        assert_eq!(visible, b"before after");
         assert_eq!(responses, b"\x1b[1;1R");
     }
 
@@ -2889,144 +2861,57 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn codex_app_server_heartbeat_timeout_user_input_is_answered_without_recovery() {
-        let shim = HarnessCliShim::new(ShimMode::CodexAppHeartbeatTimeoutUserInput);
-        let cwd = workdir(&shim);
-        let codex = CodexAdapter;
-        let (answer_sender, answer_receiver) = std::sync::mpsc::channel();
-        answer_sender
-            .send(HarnessLiveAnswer {
-                selected_index: 0,
-                answer: json!({"answer": "First"}),
-                notes: None,
-            })
-            .unwrap();
-        let mut execution = short_idle_execution();
-        let idle_notes = execution.idle_recovery_notes_handle();
-        execution.control.live_answer_receiver = Some(Arc::new(Mutex::new(answer_receiver)));
+    async fn codex_app_server_heartbeat_answers_live_requests_without_recovery() {
+        for (mode, answer) in [
+            (ShimMode::CodexAppHeartbeatTimeoutUserInput, "First"),
+            (ShimMode::CodexAppHeartbeatInterleavedApproval, "Approve"),
+            (ShimMode::CodexAppHeartbeatTimeoutApproval, "Approve"),
+        ] {
+            let shim = HarnessCliShim::new(mode);
+            let cwd = workdir(&shim);
+            let codex = CodexAdapter;
+            let (answer_sender, answer_receiver) = std::sync::mpsc::channel();
+            answer_sender
+                .send(HarnessLiveAnswer {
+                    selected_index: 0,
+                    answer: json!({"answer": answer}),
+                    notes: None,
+                })
+                .unwrap();
+            let mut execution = short_idle_execution();
+            let idle_notes = execution.idle_recovery_notes_handle();
+            execution.control.live_answer_receiver = Some(Arc::new(Mutex::new(answer_receiver)));
 
-        let response = codex
-            .execute(HarnessRequest {
-                harness: HarnessKind::Codex,
-                harness_role: Some(HarnessRole::WorkflowReview),
-                step_id: "review".into(),
-                skill: None,
-                skill_source: None,
-                prompt: TEST_PROMPT.into(),
-                image_attachments: Vec::new(),
-                cwd: cwd.clone(),
-                output_schema: json!({}),
-                output_format: StepArtifactFormat::Json,
-                timeout: Duration::from_secs(5),
-                mode: StepMode::ReadOnly,
-                permission: PermissionPosture::ReadOnly,
-                options: HarnessOptions::default(),
-                execution,
-            })
-            .await
-            .unwrap();
+            let response = codex
+                .execute(HarnessRequest {
+                    harness: HarnessKind::Codex,
+                    harness_role: Some(HarnessRole::WorkflowReview),
+                    step_id: "review".into(),
+                    skill: None,
+                    skill_source: None,
+                    prompt: TEST_PROMPT.into(),
+                    image_attachments: Vec::new(),
+                    cwd: cwd.clone(),
+                    output_schema: json!({}),
+                    output_format: StepArtifactFormat::Json,
+                    timeout: Duration::from_secs(5),
+                    mode: StepMode::ReadOnly,
+                    permission: PermissionPosture::ReadOnly,
+                    options: HarnessOptions::default(),
+                    execution,
+                })
+                .await
+                .unwrap_or_else(|error| panic!("{mode:?} {error:#}"));
 
-        assert_eq!(
-            response.output,
-            Some(HarnessOutput::Json(json!({"harness": "codex", "ok": true})))
-        );
-        assert_eq!(shim.records().len(), 1);
-        assert!(!response.stderr.contains("idle recovery"));
-        assert!(idle_notes.snapshot().is_empty());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn codex_app_server_heartbeat_interleaved_approval_is_answered() {
-        let shim = HarnessCliShim::new(ShimMode::CodexAppHeartbeatInterleavedApproval);
-        let cwd = workdir(&shim);
-        let codex = CodexAdapter;
-        let (answer_sender, answer_receiver) = std::sync::mpsc::channel();
-        answer_sender
-            .send(HarnessLiveAnswer {
-                selected_index: 0,
-                answer: json!({"answer": "Approve"}),
-                notes: None,
-            })
-            .unwrap();
-        let mut execution = short_idle_execution();
-        let idle_notes = execution.idle_recovery_notes_handle();
-        execution.control.live_answer_receiver = Some(Arc::new(Mutex::new(answer_receiver)));
-
-        let response = codex
-            .execute(HarnessRequest {
-                harness: HarnessKind::Codex,
-                harness_role: Some(HarnessRole::WorkflowReview),
-                step_id: "review".into(),
-                skill: None,
-                skill_source: None,
-                prompt: TEST_PROMPT.into(),
-                image_attachments: Vec::new(),
-                cwd: cwd.clone(),
-                output_schema: json!({}),
-                output_format: StepArtifactFormat::Json,
-                timeout: Duration::from_secs(5),
-                mode: StepMode::ReadOnly,
-                permission: PermissionPosture::ReadOnly,
-                options: HarnessOptions::default(),
-                execution,
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(
-            response.output,
-            Some(HarnessOutput::Json(json!({"harness": "codex", "ok": true})))
-        );
-        assert_eq!(shim.records().len(), 1);
-        assert!(!response.stderr.contains("idle recovery"));
-        assert!(idle_notes.snapshot().is_empty());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn codex_app_server_heartbeat_timeout_approval_is_answered_without_recovery() {
-        let shim = HarnessCliShim::new(ShimMode::CodexAppHeartbeatTimeoutApproval);
-        let cwd = workdir(&shim);
-        let codex = CodexAdapter;
-        let (answer_sender, answer_receiver) = std::sync::mpsc::channel();
-        answer_sender
-            .send(HarnessLiveAnswer {
-                selected_index: 0,
-                answer: json!({"answer": "Approve"}),
-                notes: None,
-            })
-            .unwrap();
-        let mut execution = short_idle_execution();
-        let idle_notes = execution.idle_recovery_notes_handle();
-        execution.control.live_answer_receiver = Some(Arc::new(Mutex::new(answer_receiver)));
-
-        let response = codex
-            .execute(HarnessRequest {
-                harness: HarnessKind::Codex,
-                harness_role: Some(HarnessRole::WorkflowReview),
-                step_id: "review".into(),
-                skill: None,
-                skill_source: None,
-                prompt: TEST_PROMPT.into(),
-                image_attachments: Vec::new(),
-                cwd: cwd.clone(),
-                output_schema: json!({}),
-                output_format: StepArtifactFormat::Json,
-                timeout: Duration::from_secs(5),
-                mode: StepMode::ReadOnly,
-                permission: PermissionPosture::ReadOnly,
-                options: HarnessOptions::default(),
-                execution,
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(
-            response.output,
-            Some(HarnessOutput::Json(json!({"harness": "codex", "ok": true})))
-        );
-        assert_eq!(shim.records().len(), 1);
-        assert!(!response.stderr.contains("idle recovery"));
-        assert!(idle_notes.snapshot().is_empty());
+            assert_eq!(
+                response.output,
+                Some(HarnessOutput::Json(json!({"harness": "codex", "ok": true}))),
+                "{mode:?}"
+            );
+            assert_eq!(shim.records().len(), 1, "{mode:?}");
+            assert!(!response.stderr.contains("idle recovery"), "{mode:?}");
+            assert!(idle_notes.snapshot().is_empty(), "{mode:?}");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

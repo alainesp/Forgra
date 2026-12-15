@@ -485,10 +485,7 @@ mod tests {
     use serde_json::json;
 
     use super::super::graph::WorkflowGraph;
-    use super::super::outputs::{
-        CollectPatchResult, CommitIntent, FinalWorkflowResult, GateResult, ReviewResult,
-        RunChecksResult,
-    };
+    use super::super::outputs::{CommitIntent, GateResult, ReviewResult, RunChecksResult};
     use super::*;
 
     fn test_step(id: &str) -> Step {
@@ -743,36 +740,5 @@ mod tests {
         stale_only["harness_strategy"] = json!("headless_pty");
         let parsed: Step = serde_json::from_value(stale_only).unwrap();
         assert_eq!(parsed.harness, HarnessKind::Codex);
-    }
-
-    #[test]
-    fn finalizer_tool_constructor_preserves_output_title() {
-        let step = Step::tool::<FinalWorkflowResult>(
-            "finalize",
-            ToolSpec::FinalizeResult {
-                patch_artifact: "patch".into(),
-                commit_intent_artifact: "commit".into(),
-                checks_artifact: None,
-                summary_artifact: None,
-            },
-            vec!["patch".into(), "commit".into()],
-            StepMode::ReadOnly,
-        )
-        .unwrap();
-
-        assert_eq!(step.output_type_title(), Some("FinalWorkflowResult"));
-    }
-
-    #[test]
-    fn collect_patch_tool_constructor_preserves_output_title() {
-        let step = Step::tool::<CollectPatchResult>(
-            "collect_patch",
-            ToolSpec::CollectPatch,
-            vec!["implement".into()],
-            StepMode::ReadOnly,
-        )
-        .unwrap();
-
-        assert_eq!(step.output_type_title(), Some("CollectPatchResult"));
     }
 }

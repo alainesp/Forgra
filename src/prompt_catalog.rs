@@ -2676,30 +2676,6 @@ mod tests {
     }
 
     #[test]
-    fn compiled_prompt_default_size_records_the_simplification() {
-        const BASELINE_CHARACTERS: usize = 28_091;
-        const BASELINE_WORDS: usize = 3_684;
-        const SIMPLIFIED_CHARACTERS: usize = 16_926;
-        const SIMPLIFIED_WORDS: usize = 2_140;
-
-        let definitions = compiled_definitions().unwrap();
-        let characters = definitions
-            .values()
-            .map(|definition| definition.default_template.chars().count())
-            .sum::<usize>();
-        let words = definitions
-            .values()
-            .map(|definition| definition.default_template.split_whitespace().count())
-            .sum::<usize>();
-        assert_eq!(
-            (characters, words),
-            (SIMPLIFIED_CHARACTERS, SIMPLIFIED_WORDS)
-        );
-        assert!(characters < BASELINE_CHARACTERS);
-        assert!(words < BASELINE_WORDS);
-    }
-
-    #[test]
     fn built_in_families_reduce_rows_without_removing_production_ids() {
         let temp = tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();

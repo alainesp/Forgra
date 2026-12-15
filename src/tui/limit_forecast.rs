@@ -1151,7 +1151,7 @@ mod tests {
     }
 
     #[test]
-    fn limit_dollar_estimate_includes_workflow_and_interactive_codex_costs() {
+    fn limit_dollar_estimate_adds_only_completed_codex_turns() {
         let now = OffsetDateTime::UNIX_EPOCH + time::Duration::hours(10);
         let reset = (now + time::Duration::hours(1)).unix_timestamp();
         let mut workflow_step = priced_step("plan", 10, StepStatus::Completed);
@@ -1162,102 +1162,55 @@ mod tests {
             now,
             vec![workflow_step],
         ))];
-        let sessions = vec![interactive_session(
-            InteractiveHarness::Codex,
-            now,
-            vec![interactive_turn(
-                0,
+        for (harness, status, expected) in [
+            (
+                InteractiveHarness::Codex,
                 InteractiveSessionTurnStatus::Completed,
-                Some("gpt-5.3-codex"),
-                2,
-                now - time::Duration::minutes(30),
-            )],
-        )];
-
-        let estimates = estimate_limit_dollars(
-            &tasks,
-            &sessions,
-            &[codex_limit(50.0, 0.0, Some(reset), None)],
-            now,
-        );
-
-        assert_eq!(estimates.len(), 1);
-        assert_eq!(estimates[0].windows.len(), 1);
-        let five_hour = estimates[0].windows[0];
-        assert_close(five_hour.full_limit_usd, 42.0);
-        assert_close(five_hour.remaining_usd, 21.0);
-    }
-
-    #[test]
-    fn limit_dollar_estimate_excludes_pending_interactive_turns() {
-        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::hours(10);
-        let reset = (now + time::Duration::hours(1)).unix_timestamp();
-        let mut workflow_step = priced_step("plan", 10, StepStatus::Completed);
-        workflow_step.completed_at = Some(now - time::Duration::hours(1));
-        let tasks = vec![recent(metadata(
-            "wf",
-            TaskStatus::Completed,
-            now,
-            vec![workflow_step],
-        ))];
-        let sessions = vec![interactive_session(
-            InteractiveHarness::Codex,
-            now,
-            vec![interactive_turn(
-                0,
+                42.0,
+            ),
+            (
+                InteractiveHarness::Codex,
                 InteractiveSessionTurnStatus::Pending,
-                Some("gpt-5.3-codex"),
-                10,
-                now - time::Duration::minutes(30),
-            )],
-        )];
-
-        let estimates = estimate_limit_dollars(
-            &tasks,
-            &sessions,
-            &[codex_limit(50.0, 0.0, Some(reset), None)],
-            now,
-        );
-
-        let five_hour = estimates[0].windows[0];
-        assert_close(five_hour.full_limit_usd, 35.0);
-        assert_close(five_hour.remaining_usd, 17.5);
-    }
-
-    #[test]
-    fn limit_dollar_estimate_excludes_non_codex_interactive_turns() {
-        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::hours(10);
-        let reset = (now + time::Duration::hours(1)).unix_timestamp();
-        let mut workflow_step = priced_step("plan", 10, StepStatus::Completed);
-        workflow_step.completed_at = Some(now - time::Duration::hours(1));
-        let tasks = vec![recent(metadata(
-            "wf",
-            TaskStatus::Completed,
-            now,
-            vec![workflow_step],
-        ))];
-        let sessions = vec![interactive_session(
-            InteractiveHarness::Antigravity,
-            now,
-            vec![interactive_turn(
-                0,
+                35.0,
+            ),
+            (
+                InteractiveHarness::Antigravity,
                 InteractiveSessionTurnStatus::Completed,
-                Some("gpt-5.3-codex"),
-                10,
-                now - time::Duration::minutes(30),
-            )],
-        )];
+                35.0,
+            ),
+        ] {
+            let sessions = vec![interactive_session(
+                harness,
+                now,
+                vec![interactive_turn(
+                    0,
+                    status,
+                    Some("gpt-5.3-codex"),
+                    2,
+                    now - time::Duration::minutes(30),
+                )],
+            )];
 
-        let estimates = estimate_limit_dollars(
-            &tasks,
-            &sessions,
-            &[codex_limit(50.0, 0.0, Some(reset), None)],
-            now,
-        );
+            let estimates = estimate_limit_dollars(
+                &tasks,
+                &sessions,
+                &[codex_limit(50.0, 0.0, Some(reset), None)],
+                now,
+            );
 
-        let five_hour = estimates[0].windows[0];
-        assert_close(five_hour.full_limit_usd, 35.0);
-        assert_close(five_hour.remaining_usd, 17.5);
+            assert_eq!(estimates.len(), 1, "{harness:?} {status:?}");
+            assert_eq!(estimates[0].windows.len(), 1, "{harness:?} {status:?}");
+            let five_hour = estimates[0].windows[0];
+            for (field, actual, amount) in [
+                ("full", five_hour.full_limit_usd, expected),
+                ("remaining", five_hour.remaining_usd, expected / 2.0),
+            ] {
+                assert!(
+                    (actual - amount).abs() < 0.000_001,
+                    "{harness:?} {status:?} {field}: expected {amount}, got {actual}"
+                );
+            }
+        }
     }
 
     #[test]

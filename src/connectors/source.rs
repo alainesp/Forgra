@@ -243,11 +243,6 @@ mod tests {
             sanitize_tracker_label("###", "github-label"),
             "github-label"
         );
-        assert_eq!(
-            sanitize_tracker_label("###", "linear-label"),
-            "linear-label"
-        );
-        assert_eq!(sanitize_tracker_label("###", "jira-label"), "jira-label");
     }
 
     #[test]

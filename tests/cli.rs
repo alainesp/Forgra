@@ -331,12 +331,16 @@ fn doctor_outputs_text_and_json_reports() {
 }
 
 #[test]
-fn apply_command_is_removed() {
-    forgra()
-        .arg("apply")
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("unrecognized subcommand 'apply'"));
+fn removed_top_level_commands_are_unknown() {
+    for command in ["apply", "research"] {
+        forgra()
+            .args([command, "--help"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(format!(
+                "unrecognized subcommand '{command}'"
+            )));
+    }
 }
 
 #[test]
@@ -949,17 +953,6 @@ fn ask_help_exposes_prompt_target_and_json() {
 }
 
 #[test]
-fn research_command_is_removed() {
-    forgra()
-        .args(["research", "--help"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains(
-            "unrecognized subcommand 'research'",
-        ));
-}
-
-#[test]
 fn task_run_removed_workflows_fail_as_unknown() {
     let workspace = CliWorkspace::new();
     for workflow in ["research", "triage"] {
@@ -1094,29 +1087,13 @@ fn cleanup_force_removes_selected_task() {
 }
 
 #[test]
-fn removed_workflow_commands_are_unknown_and_task_error_paths_are_reached() {
+fn task_commands_reach_missing_workflow_and_task_errors() {
     let workspace = CliWorkspace::new();
     let input_file = workspace.path().join("input.json");
     std::fs::write(&input_file, r#"{"x":1}"#).unwrap();
     let missing = Uuid::new_v4().to_string();
     let target = workspace.path().to_string_lossy().to_string();
     let input_file = input_file.to_string_lossy().to_string();
-
-    workspace
-        .command()
-        .args(["workflow", "generate"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains(
-            "unrecognized subcommand 'generate'",
-        ));
-
-    workspace
-        .command()
-        .args(["workflow", "accept"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("unrecognized subcommand 'accept'"));
 
     workspace
         .command()

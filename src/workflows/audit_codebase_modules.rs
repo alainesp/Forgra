@@ -113,56 +113,30 @@ mod tests {
     }
 
     #[test]
-    fn graph_rejects_missing_max_modules() {
-        let error = AuditCodebaseModulesWorkflow
-            .graph(&WorkflowInput {
-                user_prompt: "focus queue apply".to_owned(),
-                target: Utf8PathBuf::from("."),
-                input: None,
-                image_attachments: Vec::new(),
-            })
-            .unwrap_err();
-
-        assert!(
-            error
-                .to_string()
-                .contains("input.audit_codebase.max_modules")
-        );
-    }
-
-    #[test]
-    fn graph_rejects_zero_max_modules() {
-        let error = AuditCodebaseModulesWorkflow
-            .graph(&WorkflowInput {
-                user_prompt: "focus queue apply".to_owned(),
-                target: Utf8PathBuf::from("."),
-                input: Some(serde_json::json!({
-                    "audit_codebase": {
-                        "max_modules": 0
-                    }
-                })),
-                image_attachments: Vec::new(),
-            })
-            .unwrap_err();
-
-        assert!(error.to_string().contains("greater than zero"));
-    }
-
-    #[test]
-    fn graph_rejects_non_integer_max_modules() {
-        let error = AuditCodebaseModulesWorkflow
-            .graph(&WorkflowInput {
-                user_prompt: "focus queue apply".to_owned(),
-                target: Utf8PathBuf::from("."),
-                input: Some(serde_json::json!({
-                    "audit_codebase": {
-                        "max_modules": 1.5
-                    }
-                })),
-                image_attachments: Vec::new(),
-            })
-            .unwrap_err();
-
-        assert!(error.to_string().contains("positive integer"));
+    fn graph_requires_positive_integer_max_modules() {
+        for (input, expected) in [
+            (None, "input.audit_codebase.max_modules"),
+            (
+                Some(serde_json::json!({"audit_codebase":{"max_modules":0}})),
+                "greater than zero",
+            ),
+            (
+                Some(serde_json::json!({"audit_codebase":{"max_modules":1.5}})),
+                "positive integer",
+            ),
+        ] {
+            let error = AuditCodebaseModulesWorkflow
+                .graph(&WorkflowInput {
+                    user_prompt: "focus queue apply".to_owned(),
+                    target: Utf8PathBuf::from("."),
+                    input,
+                    image_attachments: Vec::new(),
+                })
+                .unwrap_err();
+            assert!(
+                error.to_string().contains(expected),
+                "expected {expected}, got {error}"
+            );
+        }
     }
 }

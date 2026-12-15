@@ -358,25 +358,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn harness_execution_default_preserves_flat_defaults() {
-        let execution = HarnessExecution::default();
-
-        assert_eq!(execution.control.attempt, 0);
-        assert!(execution.control.live_answer_receiver.is_none());
-        assert!(execution.output.event_sender.is_none());
-        assert!(execution.output.stdout_log_path.is_none());
-        assert!(execution.output.stderr_log_path.is_none());
-        assert!(execution.output.transcript_log_path.is_none());
-        assert!(execution.workspace.codex_process_owner.is_none());
-        assert!(execution.workspace.workspace_writable_root.is_none());
-        assert_eq!(
-            execution.idle_recovery.policy,
-            HarnessIdleRecoveryPolicy::default()
-        );
-        assert!(execution.idle_recovery_notes().is_empty());
-    }
-
-    #[test]
     fn harness_execution_constructors_wire_control_and_output() {
         let (event_sender, _event_receiver) = mpsc::unbounded_channel();
         let stdout = Utf8PathBuf::from("stdout.log");

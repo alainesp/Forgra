@@ -1534,23 +1534,6 @@ impl TuiApp {
         .collect()
     }
 
-    #[cfg(test)]
-    pub(in crate::tui) fn footer_spans_for_fields(
-        &self,
-        fields: &[FooterField],
-    ) -> Vec<Span<'static>> {
-        let agy = self
-            .agy_limits
-            .footer_entries(OffsetDateTime::now_utc().unix_timestamp());
-        let fields = self.footer_rendered_fields(
-            fields,
-            u16::MAX,
-            &agy,
-            self.agy_limits.minimum_footer_width(&agy),
-        );
-        self.footer_spans_from_rendered_fields(&fields)
-    }
-
     fn footer_rendered_fields(
         &self,
         fields: &[FooterField],

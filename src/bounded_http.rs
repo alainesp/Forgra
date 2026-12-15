@@ -926,71 +926,59 @@ mod tests {
     }
 
     #[test]
-    fn mutation_transient_failure_is_not_retried() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let server_attempts = Arc::clone(&attempts);
-        thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            read_request(&mut stream);
-            server_attempts.fetch_add(1, Ordering::SeqCst);
-            stream
-                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\n\r\nretry")
-                .unwrap();
-        });
-
+    fn mutation_is_not_retried_on_server_error_or_rate_limit() {
         let config = test_http_config();
-        let client = blocking_client_builder_with_config(config).build().unwrap();
-        let error = send_text_with_config(
-            || {
-                client
-                    .post(&url)
-                    .json(&serde_json::json!({ "name": "new" }))
-            },
-            "test create",
-            HttpRetryPolicy::Mutation,
-            config,
-        )
-        .unwrap_err();
+        let client = blocking_client_builder_with_config(config)
+            .no_proxy()
+            .build()
+            .unwrap();
+        for status in [
+            "500 Internal Server Error",
+            "429 Too Many Requests\r\nRetry-After: 1",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let timeout = Duration::from_secs(2);
+                let deadline = Instant::now() + timeout;
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "no POST received for {status}");
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(e) => panic!("accept failed for {status}: {e}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(timeout)).unwrap();
+                stream.set_write_timeout(Some(timeout)).unwrap();
+                read_request(&mut stream);
+                let response = format!("HTTP/1.1 {status}\r\nContent-Length: 5\r\n\r\nretry");
+                stream.write_all(response.as_bytes()).unwrap();
+            });
 
-        assert!(format!("{error:#}").contains("test create"));
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn mutation_429_is_not_retried() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let server_attempts = Arc::clone(&attempts);
-        thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            read_request(&mut stream);
-            server_attempts.fetch_add(1, Ordering::SeqCst);
-            stream
-                .write_all(
-                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 5\r\n\r\nretry",
-                )
-                .unwrap();
-        });
-
-        let config = test_http_config();
-        let client = blocking_client_builder_with_config(config).build().unwrap();
-        let error = send_text_with_config(
-            || {
-                client
-                    .post(&url)
-                    .json(&serde_json::json!({ "name": "new" }))
-            },
-            "test create",
-            HttpRetryPolicy::Mutation,
-            config,
-        )
-        .unwrap_err();
-
-        drop(error);
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            let mut attempts = 0;
+            let error = send_text_with_config(
+                || {
+                    attempts += 1;
+                    client.post(&url)
+                },
+                "test create",
+                HttpRetryPolicy::Mutation,
+                config,
+            )
+            .unwrap_err();
+            server.join().unwrap();
+            assert_eq!(attempts, 1, "{status}");
+            let response = error
+                .downcast_ref::<HttpStatusError>()
+                .unwrap_or_else(|| panic!("{status}: {error:#}"));
+            assert_eq!(response.label, "test create", "{status}");
+            assert!(status.starts_with(response.status.as_str()), "{status}");
+        }
     }
 
     fn test_http_config() -> BoundedHttpConfig {

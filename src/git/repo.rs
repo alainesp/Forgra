@@ -293,7 +293,7 @@ pub(super) fn ensure_parent_dir(path: &Utf8Path) -> Result<()> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use std::fs;
     use std::io;
 
@@ -307,7 +307,8 @@ pub(super) mod tests {
 
     use super::*;
 
-    pub(in crate::git) fn forgra_state_root_resolves_normal_nested_git_directory_to_repo_root() {
+    #[test]
+    fn forgra_state_root_resolves_normal_nested_git_directory_to_repo_root() {
         let (_temp, repo) = temp_git_repo();
         let nested = repo.root.join("crates/app");
         fs::create_dir_all(&nested).unwrap();
@@ -317,7 +318,8 @@ pub(super) mod tests {
         assert_same_path(&state_root, &repo.root);
     }
 
-    pub(in crate::git) fn forgra_state_root_returns_none_for_non_git_directory() {
+    #[test]
+    fn forgra_state_root_returns_none_for_non_git_directory() {
         let (temp, root) = test_support::temp_utf8_dir();
         let non_git = root.join("plain");
         fs::create_dir_all(&non_git).unwrap();
@@ -326,7 +328,8 @@ pub(super) mod tests {
         drop(temp);
     }
 
-    pub(in crate::git) fn forgra_state_root_resolves_managed_worktree_ancestry_to_owner() {
+    #[test]
+    fn forgra_state_root_resolves_managed_worktree_ancestry_to_owner() {
         let (_temp, repo) = temp_git_repo();
         let worktree = repo
             .acquire_pooled_worktree(Uuid::new_v4(), "implement")
@@ -339,8 +342,8 @@ pub(super) mod tests {
         assert_same_path(&state_root, &repo.root);
     }
 
-    pub(in crate::git) fn forgra_state_root_resolves_nested_git_repo_inside_managed_worktree_to_repo_root()
-     {
+    #[test]
+    fn forgra_state_root_resolves_nested_git_repo_inside_managed_worktree_to_repo_root() {
         let (_temp, repo) = temp_git_repo();
         let worktree = repo
             .acquire_pooled_worktree(Uuid::new_v4(), "implement")
@@ -356,7 +359,8 @@ pub(super) mod tests {
         assert_same_path(&state_root, &nested_repo);
     }
 
-    pub(in crate::git) fn forgra_state_root_accepts_linked_worktree_owner_common_dir() {
+    #[test]
+    fn forgra_state_root_accepts_linked_worktree_owner_common_dir() {
         let (_temp, container) = test_support::temp_utf8_dir();
         let main = container.join("main");
         fs::create_dir_all(&main).unwrap();
@@ -389,8 +393,8 @@ pub(super) mod tests {
         assert_same_path(&state_root, &linked_owner);
     }
 
-    pub(in crate::git) fn forgra_state_root_falls_back_to_stale_managed_ancestry_without_git_metadata()
-     {
+    #[test]
+    fn forgra_state_root_falls_back_to_stale_managed_ancestry_without_git_metadata() {
         let (_temp, owner) = test_support::temp_utf8_dir();
         let nested = owner
             .join(FORGRA_DIR)
@@ -405,7 +409,8 @@ pub(super) mod tests {
         assert_same_path(&state_root, &owner);
     }
 
-    pub(in crate::git) fn forgra_state_root_errors_when_ancestry_and_common_dir_owners_conflict() {
+    #[test]
+    fn forgra_state_root_errors_when_ancestry_and_common_dir_owners_conflict() {
         let (_temp, owner) = test_support::temp_utf8_dir();
         let nested_repo = owner
             .join(FORGRA_DIR)
@@ -422,7 +427,8 @@ pub(super) mod tests {
         assert!(error.contains("conflicts with git common-dir owner"));
     }
 
-    pub(in crate::git) fn repo_status_staging_and_discovery_helpers_are_stable() {
+    #[test]
+    fn repo_status_staging_and_discovery_helpers_are_stable() {
         let temp = tempfile::tempdir().unwrap();
         let non_git =
             crate::artifacts::utf8_path_buf(temp.path().join("plain"), "plain temp").unwrap();
@@ -468,7 +474,8 @@ pub(super) mod tests {
         assert!(repo.is_clean().unwrap());
     }
 
-    pub(in crate::git) fn discover_output_error_mapping_is_stable() {
+    #[test]
+    fn discover_output_error_mapping_is_stable() {
         let missing_git = discover_from_output_result(
             Utf8Path::new("."),
             Err(io::Error::new(io::ErrorKind::NotFound, "missing").into()),

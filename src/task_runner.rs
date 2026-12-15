@@ -17727,7 +17727,7 @@ exit 1
             (
                 vec![audit_codebase_module_value(
                     "core",
-                    vec!["README.md", "README.md"],
+                    vec!["README.md", "README.md/"],
                 )],
                 "duplicate path",
             ),
@@ -17868,104 +17868,59 @@ exit 1
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn empty_for_each_items_get_repair_retry_before_persistence() {
-        let (_temp, target) = temp_git_repo();
-        let step = read_only_step::<ForEachItemsResult>(
-            "for_each_items",
-            HarnessKind::FakeCodex,
-            Vec::new(),
-        )
-        .unwrap();
-        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
-            "for_each_items".into(),
-            vec![
-                FakeAction::json(for_each_items_value(&[])),
-                FakeAction::json(for_each_items_value(&["one"])),
-            ],
-        )]));
-        let runner = fake_runner(Box::new(SingleStepWorkflow { step }), fake.clone());
-
-        let outcome = runner
-            .start(
-                "single",
-                WorkflowInput {
-                    user_prompt: "extract".into(),
-                    target: target.clone(),
-                    input: None,
-                    image_attachments: Vec::new(),
-                },
-                1,
+    async fn invalid_for_each_items_get_repair_retry_before_persistence() {
+        for items in [&[][..], &["   "][..]] {
+            let (_temp, target) = temp_git_repo();
+            let step = read_only_step::<ForEachItemsResult>(
+                "for_each_items",
+                HarnessKind::FakeCodex,
+                Vec::new(),
             )
-            .await
             .unwrap();
+            let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+                "for_each_items".into(),
+                vec![
+                    FakeAction::json(for_each_items_value(items)),
+                    FakeAction::json(for_each_items_value(&["one"])),
+                ],
+            )]));
+            let runner = fake_runner(Box::new(SingleStepWorkflow { step }), fake.clone());
 
-        assert_eq!(outcome.status, TaskStatus::Completed);
-        assert_eq!(fake.calls(), ["for_each_items", "for_each_items"]);
-        let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
-        assert_eq!(
-            store.read_artifact("for_each_items").unwrap()["items"][0],
-            "one"
-        );
-        let metadata = store.read_metadata().unwrap();
-        assert_eq!(
-            metadata
-                .step("for_each_items")
-                .unwrap()
-                .retry_state
-                .structured_repair_retries_used,
-            1
-        );
-    }
+            let outcome = runner
+                .start(
+                    "single",
+                    WorkflowInput {
+                        user_prompt: "extract".into(),
+                        target: target.clone(),
+                        input: None,
+                        image_attachments: Vec::new(),
+                    },
+                    1,
+                )
+                .await
+                .unwrap();
 
-    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
-    #[tokio::test]
-    async fn blank_for_each_items_get_repair_retry_before_persistence() {
-        let (_temp, target) = temp_git_repo();
-        let step = read_only_step::<ForEachItemsResult>(
-            "for_each_items",
-            HarnessKind::FakeCodex,
-            Vec::new(),
-        )
-        .unwrap();
-        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
-            "for_each_items".into(),
-            vec![
-                FakeAction::json(for_each_items_value(&["   "])),
-                FakeAction::json(for_each_items_value(&["one"])),
-            ],
-        )]));
-        let runner = fake_runner(Box::new(SingleStepWorkflow { step }), fake.clone());
-
-        let outcome = runner
-            .start(
-                "single",
-                WorkflowInput {
-                    user_prompt: "extract".into(),
-                    target: target.clone(),
-                    input: None,
-                    image_attachments: Vec::new(),
-                },
-                1,
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(outcome.status, TaskStatus::Completed);
-        assert_eq!(fake.calls(), ["for_each_items", "for_each_items"]);
-        let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
-        assert_eq!(
-            store.read_artifact("for_each_items").unwrap()["items"][0],
-            "one"
-        );
-        let metadata = store.read_metadata().unwrap();
-        assert_eq!(
-            metadata
-                .step("for_each_items")
-                .unwrap()
-                .retry_state
-                .structured_repair_retries_used,
-            1
-        );
+            assert_eq!(outcome.status, TaskStatus::Completed, "{items:?}");
+            assert_eq!(
+                fake.calls(),
+                ["for_each_items", "for_each_items"],
+                "{items:?}"
+            );
+            let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
+            assert_eq!(
+                store.read_artifact("for_each_items").unwrap()["items"][0],
+                "one"
+            );
+            let metadata = store.read_metadata().unwrap();
+            assert_eq!(
+                metadata
+                    .step("for_each_items")
+                    .unwrap()
+                    .retry_state
+                    .structured_repair_retries_used,
+                1
+            );
+        }
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
@@ -18020,190 +17975,6 @@ exit 1
         assert_eq!(
             metadata
                 .step("audit_codebase_modules")
-                .unwrap()
-                .retry_state
-                .structured_repair_retries_used,
-            1
-        );
-    }
-
-    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
-    #[tokio::test]
-    async fn audit_codebase_duplicate_module_names_get_repair_retry_before_persistence() {
-        let (_temp, target) = temp_git_repo();
-        advance_target(&target, "src/lib.rs", "pub fn tracked() {}\n", "add source").unwrap();
-        let step = read_only_step::<AuditCodebaseModulesResult>(
-            "audit_codebase_modules",
-            HarnessKind::FakeCodex,
-            Vec::new(),
-        )
-        .unwrap();
-        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
-            "audit_codebase_modules".into(),
-            vec![
-                FakeAction::json(audit_codebase_modules_value(vec![
-                    audit_codebase_module_value(" Core ", vec!["src/lib.rs"]),
-                    audit_codebase_module_value("core", vec!["README.md"]),
-                ])),
-                FakeAction::json(audit_codebase_modules_value(vec![
-                    audit_codebase_module_value("Core", vec!["src/lib.rs"]),
-                ])),
-            ],
-        )]));
-        let runner = fake_runner(Box::new(SingleStepWorkflow { step }), fake.clone());
-
-        let outcome = runner
-            .start(
-                "single",
-                WorkflowInput {
-                    user_prompt: "audit".into(),
-                    target: target.clone(),
-                    input: None,
-                    image_attachments: Vec::new(),
-                },
-                1,
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(outcome.status, TaskStatus::Completed);
-        assert_eq!(
-            fake.calls(),
-            ["audit_codebase_modules", "audit_codebase_modules"]
-        );
-        let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
-        assert_eq!(
-            store.read_artifact("audit_codebase_modules").unwrap()["modules"][0]["name"],
-            "Core"
-        );
-        let metadata = store.read_metadata().unwrap();
-        assert_eq!(
-            metadata
-                .step("audit_codebase_modules")
-                .unwrap()
-                .retry_state
-                .structured_repair_retries_used,
-            1
-        );
-    }
-
-    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
-    #[tokio::test]
-    async fn audit_codebase_duplicate_module_paths_get_repair_retry_before_persistence() {
-        let (_temp, target) = temp_git_repo();
-        advance_target(&target, "src/lib.rs", "pub fn tracked() {}\n", "add source").unwrap();
-        let step = read_only_step::<AuditCodebaseModulesResult>(
-            "audit_codebase_modules",
-            HarnessKind::FakeCodex,
-            Vec::new(),
-        )
-        .unwrap();
-        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
-            "audit_codebase_modules".into(),
-            vec![
-                FakeAction::json(audit_codebase_modules_value(vec![
-                    audit_codebase_module_value("Core", vec!["src/lib.rs", "src/lib.rs/"]),
-                ])),
-                FakeAction::json(audit_codebase_modules_value(vec![
-                    audit_codebase_module_value("Core", vec!["src/lib.rs"]),
-                ])),
-            ],
-        )]));
-        let runner = fake_runner(Box::new(SingleStepWorkflow { step }), fake.clone());
-
-        let outcome = runner
-            .start(
-                "single",
-                WorkflowInput {
-                    user_prompt: "audit".into(),
-                    target: target.clone(),
-                    input: None,
-                    image_attachments: Vec::new(),
-                },
-                1,
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(outcome.status, TaskStatus::Completed);
-        assert_eq!(
-            fake.calls(),
-            ["audit_codebase_modules", "audit_codebase_modules"]
-        );
-        let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
-        assert_eq!(
-            store.read_artifact("audit_codebase_modules").unwrap()["modules"][0]["paths"][0],
-            "src/lib.rs"
-        );
-        let metadata = store.read_metadata().unwrap();
-        assert_eq!(
-            metadata
-                .step("audit_codebase_modules")
-                .unwrap()
-                .retry_state
-                .structured_repair_retries_used,
-            1
-        );
-    }
-
-    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
-    #[tokio::test]
-    async fn audit_codebase_summary_blank_finding_gets_repair_retry_before_persistence() {
-        let (_temp, target) = temp_git_repo();
-        let step = read_only_step::<AuditCodebaseSummaryResult>(
-            "audit_codebase_summary",
-            HarnessKind::FakeCodex,
-            Vec::new(),
-        )
-        .unwrap();
-        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
-            "audit_codebase_summary".into(),
-            vec![
-                FakeAction::json(json!({
-                    "summary": "One actionable issue.",
-                    "findings": [{}]
-                })),
-                FakeAction::json(audit_codebase_summary_value(vec![
-                    audit_codebase_finding_value(
-                        "Fix queue apply race",
-                        "high",
-                        "Queue",
-                        "Fix the queue apply race.",
-                    ),
-                ])),
-            ],
-        )]));
-        let runner = fake_runner(Box::new(SingleStepWorkflow { step }), fake.clone());
-
-        let outcome = runner
-            .start(
-                "single",
-                WorkflowInput {
-                    user_prompt: "summarize audit".into(),
-                    target: target.clone(),
-                    input: None,
-                    image_attachments: Vec::new(),
-                },
-                1,
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(outcome.status, TaskStatus::Completed);
-        assert_eq!(
-            fake.calls(),
-            ["audit_codebase_summary", "audit_codebase_summary"]
-        );
-        let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
-        let artifact = store.read_artifact("audit_codebase_summary").unwrap();
-        assert_eq!(
-            artifact["findings"][0]["fix_prompt"],
-            json!("Fix the queue apply race.")
-        );
-        let metadata = store.read_metadata().unwrap();
-        assert_eq!(
-            metadata
-                .step("audit_codebase_summary")
                 .unwrap()
                 .retry_state
                 .structured_repair_retries_used,

@@ -613,7 +613,7 @@ fn decode_git_c_style_escaped_bytes(input: &[u8]) -> String {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use std::collections::BTreeSet;
     use std::fs;
 
@@ -651,7 +651,8 @@ pub(super) mod tests {
         );
     }
 
-    pub(in crate::git) fn decodes_git_c_style_quoted_paths_bytewise() {
+    #[test]
+    fn decodes_git_c_style_quoted_paths_bytewise() {
         assert_eq!(
             decode_git_c_style_quoted_path(r#""tabs\tquotes\"slash\\controls\a\b\f\n\r\v""#),
             "tabs\tquotes\"slash\\controls\u{7}\u{8}\u{c}\n\r\u{b}"
@@ -670,7 +671,8 @@ pub(super) mod tests {
         );
     }
 
-    pub(in crate::git) fn patch_touched_paths_decode_quoted_headers_and_preserve_backslashes() {
+    #[test]
+    fn patch_touched_paths_decode_quoted_headers_and_preserve_backslashes() {
         let paths = GitRepo::patch_touched_paths_from_text(
             "diff --git \"a/tab\\tquote\\\"slash\\\\control\\001\" \"b/tab\\tquote\\\"slash\\\\control\\001\"\n\
              --- \"a/tab\\tquote\\\"slash\\\\control\\001\"\n\
@@ -682,7 +684,8 @@ pub(super) mod tests {
         );
     }
 
-    pub(in crate::git) fn patch_touched_paths_parse_unquoted_spaces_and_b_prefix_text() {
+    #[test]
+    fn patch_touched_paths_parse_unquoted_spaces_and_b_prefix_text() {
         let paths = GitRepo::patch_touched_paths_from_text(
             "diff --git a/dir/a b/file name.txt b/dir/a b/file name.txt\n\
              --- a/dir/a b/file name.txt\n\
@@ -691,7 +694,8 @@ pub(super) mod tests {
         assert_eq!(paths, BTreeSet::from(["dir/a b/file name.txt".to_owned()]));
     }
 
-    pub(in crate::git) fn patch_touched_paths_include_rename_and_copy_old_and_new_paths() {
+    #[test]
+    fn patch_touched_paths_include_rename_and_copy_old_and_new_paths() {
         let paths = GitRepo::patch_touched_paths_from_text(
             "diff --git a/old name.txt b/new name.txt\n\
              similarity index 100%\n\
@@ -712,7 +716,8 @@ pub(super) mod tests {
         );
     }
 
-    pub(in crate::git) fn git_path_helpers_handle_spaced_and_non_ascii_filenames() {
+    #[test]
+    fn git_path_helpers_handle_spaced_and_non_ascii_filenames() {
         let (_temp, repo) = temp_git_repo();
         let path = "dir/spaced caf\u{e9}.txt";
         fs::create_dir_all(repo.root.join("dir")).unwrap();
@@ -743,7 +748,8 @@ pub(super) mod tests {
         );
     }
 
-    pub(in crate::git) fn creates_worktree_generates_patch_and_applies_explicitly() {
+    #[test]
+    fn creates_worktree_generates_patch_and_applies_explicitly() {
         let (_temp, repo) = temp_git_repo();
         let task_id = Uuid::new_v4();
         let worktree = repo.create_worktree(task_id, "implement").unwrap();
@@ -768,7 +774,8 @@ pub(super) mod tests {
         );
     }
 
-    pub(in crate::git) fn patch_capture_includes_untracked_nonignored_files() {
+    #[test]
+    fn patch_capture_includes_untracked_nonignored_files() {
         let (_temp, repo) = temp_git_repo();
         fs::write(repo.root.join(".gitignore"), "ignored.dat\n").unwrap();
         test_support::commit_all(&repo.root, "ignore runtime file");
@@ -804,7 +811,8 @@ pub(super) mod tests {
         assert!(!repo.root.join("ignored.dat").exists());
     }
 
-    pub(in crate::git) fn non_mutating_patch_capture_includes_untracked_without_changing_index() {
+    #[test]
+    fn non_mutating_patch_capture_includes_untracked_without_changing_index() {
         let (_temp, repo) = temp_git_repo();
         fs::write(repo.root.join(".gitignore"), "ignored.dat\n").unwrap();
         test_support::commit_all(&repo.root, "ignore runtime file");
@@ -837,7 +845,8 @@ pub(super) mod tests {
         assert!(after_status.contains("?? new.txt"));
     }
 
-    pub(in crate::git) fn untracked_path_capture_budget_accepts_limit_and_rejects_one_above() {
+    #[test]
+    fn untracked_path_capture_budget_accepts_limit_and_rejects_one_above() {
         let (_at_limit_temp, at_limit_repo) = temp_git_repo();
         write_untracked_paths_with_measured_size(
             &at_limit_repo.root,
@@ -868,7 +877,8 @@ pub(super) mod tests {
         assert_eq!(after_index, before_index, "index must not be mutated");
     }
 
-    pub(in crate::git) fn apply_rejects_dirty_target_before_conflict() {
+    #[test]
+    fn apply_rejects_dirty_target_before_conflict() {
         let (_temp, repo) = temp_git_repo();
         let patch_path = repo.root.join("patch.diff");
         fs::write(&patch_path, "diff --git a/README.md b/README.md\n").unwrap();
@@ -878,7 +888,8 @@ pub(super) mod tests {
         assert!(err.contains("uncommitted changes"));
     }
 
-    pub(in crate::git) fn patch_helpers_report_missing_files_and_clean_conflicts() {
+    #[test]
+    fn patch_helpers_report_missing_files_and_clean_conflicts() {
         let (_temp, repo) = temp_git_repo();
         assert!(repo.conflicted_paths().unwrap().is_empty());
         let missing_patch = repo.root.join("missing.patch");
@@ -898,7 +909,8 @@ pub(super) mod tests {
     }
 
     #[cfg(windows)]
-    pub(in crate::git) fn reset_worktree_removes_long_windows_paths_without_persisting_config() {
+    #[test]
+    fn reset_worktree_removes_long_windows_paths_without_persisting_config() {
         let (_temp, repo) = temp_git_repo();
         let mut long_directory = repo.root.join("long-path-reset");
         let mut segment = 0_u8;

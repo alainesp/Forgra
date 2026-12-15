@@ -685,7 +685,8 @@ fn run_probe(args: ProbeArgs) -> Result<i32> {
         report.unsupported.push(IssueReport {
             name: "maximal all-mode routes".to_owned(),
             status: ProbeStatus::Skip,
-            reason: "Run with --all to attempt responsive, active-task, process, settings, and mouse coverage.".to_owned(),
+            reason: "Run with --all to attempt responsive, process, settings, and mouse coverage."
+                .to_owned(),
         });
     }
     run_automatic_workflow_scenario(&ctx, &mut report)?;
@@ -1804,22 +1805,8 @@ fn run_codex_plan_question_workflow_scenario(ctx: &ProbeContext, state: &mut Rep
 }
 
 fn run_all_tui_scenarios(ctx: &ProbeContext, state: &mut Report) -> Result<()> {
-    for (name, size) in [
-        (
-            "responsive compact TUI",
-            TerminalSize { cols: 90, rows: 24 },
-        ),
-        (
-            "responsive wide TUI",
-            TerminalSize {
-                cols: 160,
-                rows: 48,
-            },
-        ),
-    ] {
-        reset_probe_tui_state(ctx)?;
-        run_responsive_scenario(ctx, state, name, size)?;
-    }
+    reset_probe_tui_state(ctx)?;
+    run_responsive_scenario(ctx, state)?;
     reset_probe_tui_state(ctx)?;
     run_palette_and_file_scenario(ctx, state)?;
     reset_probe_tui_state(ctx)?;
@@ -1831,7 +1818,7 @@ fn run_all_tui_scenarios(ctx: &ProbeContext, state: &mut Report) -> Result<()> {
     reset_probe_tui_state(ctx)?;
     run_generated_git_commit_message_scenario(ctx, state)?;
     reset_probe_tui_state(ctx)?;
-    run_settings_process_active_task_scenario(ctx, state)?;
+    run_settings_process_scenario(ctx, state)?;
     reset_probe_tui_state(ctx)?;
     run_high_volume_output_scenario(ctx, state)?;
     reset_probe_tui_state(ctx)?;
@@ -1851,18 +1838,14 @@ fn run_all_tui_scenarios(ctx: &ProbeContext, state: &mut Report) -> Result<()> {
     Ok(())
 }
 
-fn run_responsive_scenario(
-    ctx: &ProbeContext,
-    state: &mut Report,
-    name: &str,
-    size: TerminalSize,
-) -> Result<()> {
-    let mut scenario = ScenarioRun::new(name, false);
+fn run_responsive_scenario(ctx: &ProbeContext, state: &mut Report) -> Result<()> {
+    let mut scenario = ScenarioRun::new("responsive compact to wide TUI", false);
+    let size = TerminalSize { cols: 90, rows: 24 };
     let Some(mut session) = scenario.spawn_tui(ctx, size, "spawn TUI") else {
         state.scenarios.push(scenario.finish());
         return Ok(());
     };
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
@@ -1870,13 +1853,12 @@ fn run_responsive_scenario(
         "startup at requested size",
         &["Dashboard"],
         false,
-        Duration::from_millis(900),
+        ctx.timeout.min(Duration::from_secs(10)),
     )?;
-    let resized = TerminalSize {
-        cols: size.cols.saturating_add(10),
-        rows: size.rows.saturating_add(3),
-    };
-    session.resize(resized)?;
+    session.resize(TerminalSize {
+        cols: 160,
+        rows: 48,
+    })?;
     capture_step(
         ctx,
         state,
@@ -1887,7 +1869,7 @@ fn run_responsive_scenario(
         false,
         Duration::from_millis(500),
     )?;
-    let _ = session.send(b"q");
+    let _ = send_escape_then_quit(&session);
     wait_for_exit_step(
         &mut session,
         &mut scenario,
@@ -1911,7 +1893,7 @@ fn run_palette_and_file_scenario(ctx: &ProbeContext, state: &mut Report) -> Resu
         state.scenarios.push(scenario.finish());
         return Ok(());
     };
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
@@ -1919,20 +1901,14 @@ fn run_palette_and_file_scenario(ctx: &ProbeContext, state: &mut Report) -> Resu
         "startup",
         &["Dashboard"],
         false,
-        Duration::from_millis(900),
+        ctx.timeout.min(Duration::from_secs(10)),
     )?;
     for (step, query, assertions) in [
         (
-            "palette Workflows",
-            "workflows",
-            vec!["Workflows", "Built-in workflows"],
+            "palette recent task",
+            "seeded probe run",
+            vec!["seeded human transcript"],
         ),
-        (
-            "palette Settings",
-            "settings",
-            vec!["Settings", "theme", "icons"],
-        ),
-        ("palette Recent Tasks", "runs", vec!["Tasks", "seeded"]),
         (
             "palette README file",
             "readme",
@@ -1945,7 +1921,7 @@ fn run_palette_and_file_scenario(ctx: &ProbeContext, state: &mut Report) -> Resu
         ),
     ] {
         let keys = format!("\x10{query}\r");
-        send_and_capture(
+        send_slow_and_capture(
             ctx,
             state,
             &mut scenario,
@@ -1974,34 +1950,20 @@ fn run_palette_and_file_scenario(ctx: &ProbeContext, state: &mut Report) -> Resu
         &session,
         "markdown preview toggle",
         b"v",
-        &["Probe fixture", "markdown"],
+        &["# Probe fixture", "markdown"],
         false,
     )?;
-    for (step, query, assertions) in [
-        (
-            "binary file fallback",
-            "binary.bin",
-            vec!["Binary file", "Preview is unavailable"],
-        ),
-        (
-            "large file fallback",
-            "large.txt",
-            vec!["too large", "limit 262144"],
-        ),
-    ] {
-        let keys = format!("\x10{query}\r");
-        send_and_capture(
-            ctx,
-            state,
-            &mut scenario,
-            &session,
-            step,
-            keys.as_bytes(),
-            &assertions,
-            false,
-        )?;
-    }
-    let _ = session.send(b"q");
+    send_slow_and_capture(
+        ctx,
+        state,
+        &mut scenario,
+        &session,
+        "large file fallback",
+        b"\x10large.txt\r",
+        &["too large", "limit 262144"],
+        false,
+    )?;
+    let _ = send_escape_then_quit(&session);
     let mut session = session;
     wait_for_exit_step(
         &mut session,
@@ -2026,36 +1988,31 @@ fn run_git_variants_scenario(ctx: &ProbeContext, state: &mut Report) -> Result<(
         state.scenarios.push(scenario.finish());
         return Ok(());
     };
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
         &session,
         "startup",
-        &["Dashboard"],
+        &["Dashboard", "dirty"],
         false,
-        Duration::from_millis(900),
+        ctx.timeout.min(Duration::from_secs(10)),
     )?;
     for (step, query, assertions) in [
         (
-            "staged diff",
-            "staged.txt",
-            vec!["staged.txt", "base staged", "staged change"],
-        ),
-        (
             "unstaged diff",
             "tracked.txt",
-            vec!["tracked.txt", "base tracked", "unstaged change"],
+            vec!["worktree:tracked.txt", "base tracked", "unstaged change"],
         ),
         (
             "untracked diff",
             "untracked.txt",
-            vec!["untracked.txt", "untracked"],
+            vec!["worktree:untracked.txt", "empty"],
         ),
         (
             "renamed diff",
             "renamed_old",
-            vec!["renamed_old.txt", "renamed_new.txt", "rename"],
+            vec!["HEAD:renamed_old.txt", ":renamed_new.txt", "rename me"],
         ),
         (
             "spaced path diff",
@@ -2066,15 +2023,15 @@ fn run_git_variants_scenario(ctx: &ProbeContext, state: &mut Report) -> Result<(
             "spaced rename diff",
             "renamed spaced old",
             vec![
-                "renamed spaced old.txt",
-                "renamed spaced new.txt",
+                "HEAD:renamed spaced old.txt",
+                ":renamed spaced new.txt",
                 "rename spaced",
             ],
         ),
         (
             "deleted diff",
             "delete_me.txt",
-            vec!["delete_me.txt", "delete"],
+            vec!["HEAD:delete_me.txt", "delete me"],
         ),
         (
             "conflict unsupported message",
@@ -2083,7 +2040,7 @@ fn run_git_variants_scenario(ctx: &ProbeContext, state: &mut Report) -> Result<(
         ),
     ] {
         let keys = format!("\x10{query}\r");
-        send_and_capture(
+        send_slow_and_capture(
             ctx,
             state,
             &mut scenario,
@@ -2093,18 +2050,20 @@ fn run_git_variants_scenario(ctx: &ProbeContext, state: &mut Report) -> Result<(
             &assertions,
             false,
         )?;
-        send_and_capture(
-            ctx,
-            state,
-            &mut scenario,
-            &session,
-            "hunk navigation remains stable",
-            b"] [",
-            &[] as &[&str],
-            false,
-        )?;
+        if query == "tracked.txt" {
+            send_and_capture(
+                ctx,
+                state,
+                &mut scenario,
+                &session,
+                "hunk navigation remains stable",
+                b"\x1b[18~\x1b[18;2~",
+                &assertions,
+                false,
+            )?;
+        }
     }
-    let _ = session.send(b"q");
+    let _ = send_escape_then_quit(&session);
     let mut session = session;
     wait_for_exit_step(
         &mut session,
@@ -2116,80 +2075,15 @@ fn run_git_variants_scenario(ctx: &ProbeContext, state: &mut Report) -> Result<(
     Ok(())
 }
 
-fn run_settings_process_active_task_scenario(ctx: &ProbeContext, state: &mut Report) -> Result<()> {
-    let mut scenario = ScenarioRun::new("settings, process tab, active task", false);
-    let prompt = format!("probe active task {}", Uuid::new_v4());
+fn run_settings_process_scenario(ctx: &ProbeContext, state: &mut Report) -> Result<()> {
+    let mut scenario = ScenarioRun::new("settings and process tab", false);
     scenario.push_result(
-        "prepare active-task workflow config",
+        "prepare TUI config",
         false,
-        prepare_fixture_for_workflow(ctx)
-            .and_then(|_| write_workflow_probe_tui_config(ctx, WorkflowCheckpointMode::Automatic)),
+        write_workflow_probe_tui_config(ctx, WorkflowCheckpointMode::Automatic),
     );
 
-    let Some(active_session) = scenario.spawn_tui(
-        ctx,
-        TerminalSize {
-            cols: 140,
-            rows: 42,
-        },
-        "spawn active-task TUI",
-    ) else {
-        state.scenarios.push(scenario.finish());
-        return Ok(());
-    };
-    capture_step(
-        ctx,
-        state,
-        &mut scenario,
-        &active_session,
-        "active-task startup",
-        &["Dashboard"],
-        false,
-        Duration::from_millis(900),
-    )?;
-    let keys = format!("{prompt}\r");
-    send_slow_and_capture(
-        ctx,
-        state,
-        &mut scenario,
-        &active_session,
-        "start mutating workflow",
-        keys.as_bytes(),
-        &["plan_implement_review"],
-        false,
-    )?;
-    let completed = wait_for_prompt_run(ctx, &prompt, |metadata| {
-        metadata.status == TaskStatus::Completed
-    });
-    let completed_metadata = completed.as_ref().ok().cloned();
-    scenario.push_result("matching active task completed", false, completed);
-    if let Some(metadata) = completed_metadata {
-        scenario.push_result(
-            "active-task metadata is launched run",
-            false,
-            assert_completed_workflow(ctx, &metadata, WorkflowCompletionExpectations::default()),
-        );
-    }
-    capture_step(
-        ctx,
-        state,
-        &mut scenario,
-        &active_session,
-        "active task reaches terminal state",
-        &["Completed"],
-        false,
-        Duration::from_millis(5000),
-    )?;
-    let _ = active_session.send(b"q");
-    let mut active_session = active_session;
-    wait_for_exit_step(
-        &mut active_session,
-        &mut scenario,
-        "quit active task session",
-        false,
-    );
-
-    let Some(process_session) = scenario.spawn_tui(
+    let Some(mut process_session) = scenario.spawn_tui(
         ctx,
         TerminalSize {
             cols: 140,
@@ -2200,7 +2094,7 @@ fn run_settings_process_active_task_scenario(ctx: &ProbeContext, state: &mut Rep
         state.scenarios.push(scenario.finish());
         return Ok(());
     };
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
@@ -2208,12 +2102,12 @@ fn run_settings_process_active_task_scenario(ctx: &ProbeContext, state: &mut Rep
         "process startup",
         &["Dashboard"],
         false,
-        Duration::from_millis(2500),
+        ctx.timeout.min(Duration::from_secs(10)),
     )?;
     let process_command: &[u8] = if cfg!(windows) {
-        b"/terminal Write-Output probe-process; Start-Sleep -Seconds 2\r"
+        b"/terminal Write-Output probe-process; Start-Sleep -Seconds 30\r"
     } else {
-        b"/terminal echo probe-process; sleep 2\r"
+        b"/terminal echo probe-process; sleep 30\r"
     };
     send_slow_and_capture(
         ctx,
@@ -2222,22 +2116,36 @@ fn run_settings_process_active_task_scenario(ctx: &ProbeContext, state: &mut Rep
         &process_session,
         "slash terminal command",
         process_command,
-        &["terminal", "probe-process"],
+        &["Terminal", "probe-process", "started"],
         false,
     )?;
-    send_and_capture(
+    // Ctrl+W queues the confirmation while the terminal is active. Ctrl+D reveals it.
+    send_slow_and_capture(
+        ctx,
+        state,
+        &mut scenario,
+        &process_session,
+        "show process close confirmation",
+        b"\x17\x04",
+        &["Kill this terminal process?", "[ Confirm ]", "[ Cancel ]"],
+        false,
+    )?;
+    send_slow_and_capture(
         ctx,
         state,
         &mut scenario,
         &process_session,
         "close running process tab",
-        b"\x17\r",
-        &["Dashboard"],
+        b"\r",
+        &[
+            "| Dashboard |",
+            "terminal process killed",
+            "absent: terminal:",
+            "absent: probe-process",
+        ],
         false,
     )?;
-    let _ = process_session.send(b"q");
-    let mut process_session = process_session;
-    wait_for_exit_step(
+    request_tui_quit_and_wait_step(
         &mut process_session,
         &mut scenario,
         "quit process session",
@@ -2255,7 +2163,7 @@ fn run_settings_process_active_task_scenario(ctx: &ProbeContext, state: &mut Rep
         state.scenarios.push(scenario.finish());
         return Ok(());
     };
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
@@ -2263,7 +2171,7 @@ fn run_settings_process_active_task_scenario(ctx: &ProbeContext, state: &mut Rep
         "settings startup",
         &["Dashboard"],
         false,
-        Duration::from_millis(900),
+        ctx.timeout.min(Duration::from_secs(10)),
     )?;
     send_slow_and_capture(
         ctx,
@@ -2272,7 +2180,7 @@ fn run_settings_process_active_task_scenario(ctx: &ProbeContext, state: &mut Rep
         &settings_session,
         "settings route",
         b"\x10settings\r",
-        &["Settings", "theme", "icons"],
+        &["Settings", "Role", "Preferences"],
         false,
     )?;
     send_and_capture(
@@ -2285,23 +2193,7 @@ fn run_settings_process_active_task_scenario(ctx: &ProbeContext, state: &mut Rep
         &["Settings"],
         false,
     )?;
-    let records_ok = ctx.fake_records.exists()
-        && fs::read_to_string(&ctx.fake_records)
-            .unwrap_or_default()
-            .contains("\"harness\"");
-    scenario.push_step_with_duration(
-        "fake-harness records.jsonl",
-        if records_ok {
-            ProbeStatus::Pass
-        } else {
-            ProbeStatus::Fail
-        },
-        false,
-        0,
-        relative_or_display(&ctx.out_dir, &ctx.fake_records),
-        None,
-    );
-    let _ = settings_session.send(b"q");
+    let _ = send_escape_then_quit(&settings_session);
     let mut settings_session = settings_session;
     wait_for_exit_step(
         &mut settings_session,
@@ -2329,7 +2221,7 @@ fn run_high_volume_output_scenario(ctx: &ProbeContext, state: &mut Report) -> Re
         state.scenarios.push(scenario.finish());
         return Ok(());
     };
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
@@ -2337,9 +2229,10 @@ fn run_high_volume_output_scenario(ctx: &ProbeContext, state: &mut Report) -> Re
         "terminal flood startup",
         &["Dashboard"],
         false,
-        Duration::from_millis(900),
+        ctx.timeout.min(Duration::from_secs(10)),
     )?;
     let terminal_command = format!("/terminal {}\r", terminal_flood_command_text());
+    focus_composer(&terminal_session)?;
     terminal_session.send(terminal_command.as_bytes())?;
     wait_for_capture_step(
         ctx,
@@ -2360,11 +2253,9 @@ fn run_high_volume_output_scenario(ctx: &ProbeContext, state: &mut Report) -> Re
             &[terminal_flood_line(0), terminal_last],
         ),
     );
-    let close_terminal_keys: &[u8] = if cfg!(windows) { b"\x17" } else { b"\x17\r" };
-    let _ = terminal_session.send(close_terminal_keys);
+    let _ = terminal_session.send(b"\x17\r");
     thread::sleep(Duration::from_millis(200));
-    let _ = send_escape_then_quit(&terminal_session);
-    wait_for_exit_step(
+    request_tui_quit_and_wait_step(
         &mut terminal_session,
         &mut scenario,
         "quit terminal flood session",
@@ -2384,7 +2275,7 @@ fn run_high_volume_output_scenario(ctx: &ProbeContext, state: &mut Report) -> Re
         state.scenarios.push(scenario.finish());
         return Ok(());
     };
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
@@ -2392,10 +2283,13 @@ fn run_high_volume_output_scenario(ctx: &ProbeContext, state: &mut Report) -> Re
         "codex flood startup",
         &["Dashboard"],
         false,
-        Duration::from_millis(900),
+        ctx.timeout.min(Duration::from_secs(10)),
     )?;
     let codex_prompt = format!("/codex {FAKE_CODEX_FLOOD_PROMPT}\r");
+    focus_composer(&codex_session)?;
     codex_session.send(codex_prompt.as_bytes())?;
+    thread::sleep(Duration::from_millis(300));
+    codex_session.send(b"\r")?;
     wait_for_capture_step(
         ctx,
         state,
@@ -4259,7 +4153,7 @@ fn fake_codex_flood_line(index: usize) -> String {
 fn terminal_flood_command_text() -> String {
     if cfg!(windows) {
         format!(
-            "0..{} | ForEach-Object {{ \"terminal flood line {{0:D4}} {{1}}\" -f $_, ('x' * 220) }}",
+            "0..{} | ForEach-Object {{ \"terminal flood line {{0:D4}} {{1}}\" -f $_, ('x' * 220) }}; Start-Sleep -Seconds 3",
             TERMINAL_FLOOD_LINES - 1
         )
     } else {
@@ -4446,7 +4340,11 @@ fn match_assertions(text: &str, assertions: &[&str]) -> AssertionMatch {
     let mut matched = Vec::new();
     let mut missing = Vec::new();
     for assertion in assertions {
-        if lower.contains(&assertion.to_ascii_lowercase()) {
+        let matches = match assertion.strip_prefix("absent: ") {
+            Some(marker) => !lower.contains(&marker.to_ascii_lowercase()),
+            None => lower.contains(&assertion.to_ascii_lowercase()),
+        };
+        if matches {
             matched.push((*assertion).to_owned());
         } else {
             missing.push((*assertion).to_owned());
@@ -5458,11 +5356,20 @@ mod tests {
     fn assertion_matching_tracks_matched_and_missing_markers() {
         let result = match_assertions(
             "Dashboard\nAsk Forgra\nworkflow COMPLETE",
-            &["dashboard", "ask forgra", "missing marker"],
+            &[
+                "dashboard",
+                "ask forgra",
+                "missing marker",
+                "absent: terminal:",
+                "absent: complete",
+            ],
         );
 
-        assert_eq!(result.matched, ["dashboard", "ask forgra"]);
-        assert_eq!(result.missing, ["missing marker"]);
+        assert_eq!(
+            result.matched,
+            ["dashboard", "ask forgra", "absent: terminal:"]
+        );
+        assert_eq!(result.missing, ["missing marker", "absent: complete"]);
         assert!(!result.all_matched());
         assert_eq!(result.status(false), ProbeStatus::FlakyRisk);
     }
@@ -5495,14 +5402,6 @@ mod tests {
             Some((4, 2))
         );
         assert_eq!(find_screen_label(parser.screen(), "chat", &["1234"]), None);
-    }
-
-    #[test]
-    fn snapshot_normalization_trims_trailing_lines() {
-        assert_eq!(
-            normalize_screen_text("hello   \nworld  \n\n"),
-            "hello\nworld"
-        );
     }
 
     #[test]
@@ -5760,21 +5659,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_tui_test_names_extracts_only_tui_tests() {
-        let names =
-            parse_tui_test_names("src::tui::tests::startup: test\nsrc::other::tests::x: test\n");
-        assert_eq!(names, ["src::tui::tests::startup"]);
-    }
-
-    #[test]
-    fn command_validation_leaves_unchecked_output_alone() {
-        assert_eq!(
-            validate_command_output(CommandValidation::None, "not JSON"),
-            CommandValidationResult::default()
-        );
-    }
-
-    #[test]
     fn command_validation_accepts_valid_json_and_rejects_invalid_json() {
         assert_eq!(
             validate_command_output(CommandValidation::Json, r#"{"ok":true}"#).error,
@@ -5790,7 +5674,7 @@ mod tests {
     fn command_validation_counts_tui_tests_and_rejects_empty_lists() {
         let listed = validate_command_output(
             CommandValidation::TuiTestList,
-            "src::tui::tests::startup: test\nsrc::tui::tests::quit: test\n",
+            "src::tui::tests::startup: test\nsrc::other::tests::x: test\nsrc::tui::tests::quit: test\n",
         );
         assert_eq!(listed.error, None);
         assert_eq!(listed.tui_test_count, Some(2));

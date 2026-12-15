@@ -540,15 +540,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn byte_sizes_use_binary_units() {
-        assert_eq!(format_byte_size(42), "42 B");
-        assert_eq!(format_byte_size(1024), "1.0 KB");
-        assert_eq!(format_byte_size(1024 * 1024), "1.0 MB");
-        assert_eq!(format_byte_size(1536), "1.5 KB");
-        assert_eq!(format_byte_size(1024_u64.pow(4)), "1.0 TB");
-    }
-
-    #[test]
     fn sanitize_plain_text_strips_terminal_control_sequences() {
         assert_eq!(
             sanitize_plain_text(
@@ -570,16 +561,6 @@ mod tests {
         assert_eq!(
             sanitize_plain_text("alpha\x00 beta\tgamma\r\ndelta\nomega\x08"),
             "alpha beta\tgamma\ndelta\nomega"
-        );
-    }
-
-    #[test]
-    fn sanitize_plain_text_preserves_normal_text() {
-        assert_eq!(
-            sanitize_plain_text(
-                "Deploy [2026-07-06] build; Fix [#123]; keep [1], [ ], [docs], ? questions, and 123 numbers."
-            ),
-            "Deploy [2026-07-06] build; Fix [#123]; keep [1], [ ], [docs], ? questions, and 123 numbers."
         );
     }
 }

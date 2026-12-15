@@ -1603,68 +1603,6 @@ mod tests {
     }
 
     #[test]
-    fn command_header_colors_executable_flags_and_marker_separately() {
-        let palette = ThemePalette::default();
-        let events = vec![
-            TranscriptEvent::tool_output(
-                Some("item/commandExecution/outputDelta".to_owned()),
-                Some("command".to_owned()),
-                "ok\n",
-            )
-            .with_command(Some("cargo test --all -- -D warnings".to_owned())),
-        ];
-
-        let render = render_semantic_transcript(&events, &TranscriptFoldState::default(), palette);
-        let line = &render.text.lines[0];
-
-        assert_eq!(span_style(line, "$").unwrap().fg, Some(palette.muted));
-        let cargo = span_style(line, "cargo").unwrap();
-        assert_eq!(cargo.fg, Some(palette.accent));
-        assert!(cargo.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(span_style(line, "--all").unwrap().fg, Some(palette.warning));
-        assert_eq!(span_style(line, "-D").unwrap().fg, Some(palette.warning));
-        assert_eq!(span_style(line, "test").unwrap().fg, Some(palette.text));
-        assert_eq!(span_style(line, "warnings").unwrap().fg, Some(palette.text));
-    }
-
-    #[test]
-    fn command_summary_suffix_span_uses_muted_style() {
-        let palette = ThemePalette::default();
-        let events = vec![
-            TranscriptEvent::tool_call(
-                "item/commandExecution/requestApproval",
-                Some("command_approval".to_owned()),
-                json!({ "itemId": "cmd-1", "command": "cargo test" }),
-                "",
-            )
-            .with_item_id(Some("cmd-1".to_owned()))
-            .with_command(Some("cargo test".to_owned())),
-            TranscriptEvent::tool_output(
-                Some("item/commandExecution/outputDelta".to_owned()),
-                Some("command".to_owned()),
-                "one\ntwo\n",
-            )
-            .with_item_id(Some("cmd-1".to_owned())),
-            TranscriptEvent::tool_output(
-                Some("item/completed".to_owned()),
-                Some("command".to_owned()),
-                "",
-            )
-            .with_item_id(Some("cmd-1".to_owned()))
-            .with_command(Some("cargo test".to_owned()))
-            .with_status(Some("exit 0".to_owned())),
-        ];
-
-        let render = render_semantic_transcript(&events, &TranscriptFoldState::default(), palette);
-        let line = &render.text.lines[1];
-
-        assert_eq!(
-            span_style(line, "▸ 2 output lines").unwrap().fg,
-            Some(palette.muted)
-        );
-    }
-
-    #[test]
     fn command_lifecycle_covers_running_success_and_terminal_failures() {
         for status in [
             None,

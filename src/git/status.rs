@@ -224,7 +224,7 @@ pub(super) fn parse_git_name_status_z_paths(output: &[u8]) -> BTreeSet<String> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use std::collections::BTreeSet;
     use std::fs;
 
@@ -232,7 +232,8 @@ pub(super) mod tests {
 
     use super::*;
 
-    pub(in crate::git) fn parses_nul_status_and_name_status_paths() {
+    #[test]
+    fn parses_nul_status_and_name_status_paths() {
         let status = b"## main...origin/main\0 M spaced name.txt\0R  new name.txt\0old name.txt\0";
         let entries = parse_git_status_porcelain_z(status);
         assert_eq!(entries.len(), 2);
@@ -283,7 +284,8 @@ pub(super) mod tests {
         );
     }
 
-    pub(in crate::git) fn selected_path_normalization_rejects_unsafe_paths_and_directories() {
+    #[test]
+    fn selected_path_normalization_rejects_unsafe_paths_and_directories() {
         let (_temp, repo) = temp_git_repo();
         fs::create_dir_all(repo.root.join("dir")).unwrap();
         let absolute = if cfg!(windows) {
@@ -328,7 +330,8 @@ pub(super) mod tests {
     }
 
     #[cfg(unix)]
-    pub(in crate::git) fn literal_path_staging_handles_pathspec_looking_filenames() {
+    #[test]
+    fn literal_path_staging_handles_pathspec_looking_filenames() {
         let (_temp, repo) = temp_git_repo();
         let magic = ":(glob)*.txt";
         fs::write(repo.root.join(magic), "magic\n").unwrap();

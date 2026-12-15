@@ -95,31 +95,32 @@ mod tests {
     }
 
     #[test]
-    fn workflow_input_schema_accepts_full_input() {
+    fn workflow_input_schema_requires_positive_image_dimensions() {
         let schema = workflow_input_schema();
-
-        validate_json(
-            &json!({
-                "user_prompt": "Implement the request",
-                "target": "C:/repo",
-                "input": {
-                    "mode": "focused",
-                    "paths": ["src/lib.rs"]
-                },
-                "image_attachments": [
-                    {
-                        "name": "diagram.png",
-                        "path": "attachments/diagram.png",
-                        "mime_type": "image/png",
-                        "width": 640,
-                        "height": 480,
-                        "size_bytes": 12345
-                    }
-                ]
-            }),
-            &schema,
-        )
-        .expect("full workflow input should be valid");
+        let input = json!({
+            "user_prompt": "Implement the request",
+            "target": "C:/repo",
+            "input": {
+                "mode": "focused",
+                "paths": ["src/lib.rs"]
+            },
+            "image_attachments": [
+                {
+                    "name": "diagram.png",
+                    "path": "attachments/diagram.png",
+                    "mime_type": "image/png",
+                    "width": 640,
+                    "height": 480,
+                    "size_bytes": 12345
+                }
+            ]
+        });
+        validate_json(&input, &schema).expect("full workflow input should be valid");
+        for dimension in ["width", "height"] {
+            let mut invalid = input.clone();
+            invalid["image_attachments"][0][dimension] = json!(0);
+            assert!(validate_json(&invalid, &schema).is_err(), "{dimension}");
+        }
     }
 
     #[test]
@@ -130,47 +131,6 @@ mod tests {
             validate_json(
                 &json!({
                     "user_prompt": "Implement the request"
-                }),
-                &schema
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn workflow_input_schema_rejects_zero_image_dimensions() {
-        let schema = workflow_input_schema();
-        let valid_attachment = json!({
-            "name": "diagram.png",
-            "path": "attachments/diagram.png",
-            "mime_type": "image/png",
-            "width": 640,
-            "height": 480,
-            "size_bytes": 12345
-        });
-
-        let mut zero_width = valid_attachment.clone();
-        zero_width["width"] = json!(0);
-        assert!(
-            validate_json(
-                &json!({
-                    "user_prompt": "Implement the request",
-                    "target": ".",
-                    "image_attachments": [zero_width]
-                }),
-                &schema
-            )
-            .is_err()
-        );
-
-        let mut zero_height = valid_attachment;
-        zero_height["height"] = json!(0);
-        assert!(
-            validate_json(
-                &json!({
-                    "user_prompt": "Implement the request",
-                    "target": ".",
-                    "image_attachments": [zero_height]
                 }),
                 &schema
             )

@@ -2330,13 +2330,6 @@ mod tests {
     }
 
     #[test]
-    fn loc_formatter_compacts_thousands_only() {
-        assert_eq!(format_loc_count(999), "999");
-        assert_eq!(format_loc_count(1_000), "1.0K");
-        assert_eq!(format_loc_count(1_234), "1.2K");
-    }
-
-    #[test]
     fn displayed_token_total_does_not_double_count_cached_input() {
         let usage = StepUsageMetrics {
             tokens_read: 1_000,

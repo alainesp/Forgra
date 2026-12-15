@@ -1389,115 +1389,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daily_schedule_overlap_retry_skip_preserves_due_without_consuming() {
+    async fn calendar_overlap_retry_skip_preserves_due_without_consuming() {
         let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
         let due_at = now
             .date()
             .with_time(Time::from_hms(21, 0, 0).unwrap())
             .assume_utc();
-        let last_fired_at = due_at - Duration::days(1);
-        let previous_fire_key = "schedule:nightly:previous";
-        let expected_fire_key = format!("schedule:nightly:{}", format_datetime(due_at));
-
-        let result = run_overlap_retry_skip_case(
-            AutomationTriggerConfig::Schedule {
-                every: None,
-                daily_at: Some("21:00".to_owned()),
-                weekly_at: None,
-            },
-            now,
-            Some(seeded_schedule_state(
-                due_at,
-                previous_fire_key,
-                last_fired_at,
-            )),
-        )
-        .await;
-
-        assert_overlap_retry_skip_report(&result, &expected_fire_key);
-        assert_eq!(result.rule_state.next_due, Some(due_at));
-        assert_eq!(
-            result.rule_state.fired_keys,
-            BTreeSet::from([previous_fire_key.to_owned()])
-        );
-        assert!(!result.rule_state.fired_keys.contains(&expected_fire_key));
-        assert_eq!(
-            result.rule_state.last_fire_key.as_deref(),
-            Some(previous_fire_key)
-        );
-        assert_eq!(result.rule_state.last_fired_at, Some(last_fired_at));
-        assert_eq!(
-            result.rule_state.last_error.as_deref(),
-            Some("previous error")
-        );
-        assert_eq!(result.status_rule.next_due, Some(due_at));
-        assert_eq!(
-            result.status_rule.last_fire_key.as_deref(),
-            Some(previous_fire_key)
-        );
-        assert_eq!(result.status_rule.last_fired_at, Some(last_fired_at));
-        assert_eq!(
-            result.status_rule.last_error.as_deref(),
-            Some("previous error")
-        );
-        assert_eq!(result.status_rule.fired_key_count, 1);
-    }
-
-    #[tokio::test]
-    async fn weekly_schedule_overlap_retry_skip_preserves_due_without_consuming() {
-        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
-        let due_at = now
-            .date()
-            .with_time(Time::from_hms(21, 0, 0).unwrap())
-            .assume_utc();
-        let last_fired_at = due_at - Duration::weeks(1);
-        let previous_fire_key = "schedule:nightly:previous";
-        let expected_fire_key = format!("schedule:nightly:{}", format_datetime(due_at));
-
-        let result = run_overlap_retry_skip_case(
-            AutomationTriggerConfig::Schedule {
-                every: None,
-                daily_at: None,
-                weekly_at: Some(WeeklyAtConfig::Parts {
+        for (interval, daily_at, weekly_at) in [
+            (Duration::days(1), Some("21:00".to_owned()), None),
+            (
+                Duration::weeks(1),
+                None,
+                Some(WeeklyAtConfig::Parts {
                     weekday: "tuesday".to_owned(),
                     time: "21:00".to_owned(),
                 }),
-            },
-            now,
-            Some(seeded_schedule_state(
-                due_at,
-                previous_fire_key,
-                last_fired_at,
-            )),
-        )
-        .await;
+            ),
+        ] {
+            let last_fired_at = due_at - interval;
+            let previous_fire_key = "schedule:nightly:previous";
+            let expected_fire_key = format!("schedule:nightly:{}", format_datetime(due_at));
 
-        assert_overlap_retry_skip_report(&result, &expected_fire_key);
-        assert_eq!(result.rule_state.next_due, Some(due_at));
-        assert_eq!(
-            result.rule_state.fired_keys,
-            BTreeSet::from([previous_fire_key.to_owned()])
-        );
-        assert!(!result.rule_state.fired_keys.contains(&expected_fire_key));
-        assert_eq!(
-            result.rule_state.last_fire_key.as_deref(),
-            Some(previous_fire_key)
-        );
-        assert_eq!(result.rule_state.last_fired_at, Some(last_fired_at));
-        assert_eq!(
-            result.rule_state.last_error.as_deref(),
-            Some("previous error")
-        );
-        assert_eq!(result.status_rule.next_due, Some(due_at));
-        assert_eq!(
-            result.status_rule.last_fire_key.as_deref(),
-            Some(previous_fire_key)
-        );
-        assert_eq!(result.status_rule.last_fired_at, Some(last_fired_at));
-        assert_eq!(
-            result.status_rule.last_error.as_deref(),
-            Some("previous error")
-        );
-        assert_eq!(result.status_rule.fired_key_count, 1);
+            let result = run_overlap_retry_skip_case(
+                AutomationTriggerConfig::Schedule {
+                    every: None,
+                    daily_at,
+                    weekly_at,
+                },
+                now,
+                Some(seeded_schedule_state(
+                    due_at,
+                    previous_fire_key,
+                    last_fired_at,
+                )),
+            )
+            .await;
+
+            assert_overlap_retry_skip_report(&result, &expected_fire_key);
+            assert_eq!(result.rule_state.next_due, Some(due_at), "{interval:?}");
+            assert_eq!(
+                result.rule_state.fired_keys,
+                BTreeSet::from([previous_fire_key.to_owned()])
+            );
+            assert_eq!(
+                result.rule_state.last_fire_key.as_deref(),
+                Some(previous_fire_key)
+            );
+            assert_eq!(result.rule_state.last_fired_at, Some(last_fired_at));
+            assert_eq!(
+                result.rule_state.last_error.as_deref(),
+                Some("previous error")
+            );
+            assert_eq!(result.status_rule.next_due, Some(due_at));
+            assert_eq!(
+                result.status_rule.last_fire_key.as_deref(),
+                Some(previous_fire_key)
+            );
+            assert_eq!(result.status_rule.last_fired_at, Some(last_fired_at));
+            assert_eq!(
+                result.status_rule.last_error.as_deref(),
+                Some("previous error")
+            );
+            assert_eq!(result.status_rule.fired_key_count, 1);
+        }
     }
 }

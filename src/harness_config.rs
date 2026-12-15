@@ -1227,27 +1227,6 @@ mod tests {
     }
 
     #[test]
-    fn unknown_config_keys_are_rejected_recursively() {
-        let error = parse_forgra_config(
-            r#"{
-                "unknown": true,
-                "harness_profiles": {
-                    "reviewer": {
-                        "harness": "antigravity",
-                        "model": "Gemini 4 Neon",
-                        "unknown": "ignored"
-                    }
-                },
-                "roles": {
-                    "review": "reviewer"
-                }
-            }"#,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("unknown field `unknown`"));
-    }
-
-    #[test]
     fn unknown_forgra_config_keys_are_rejected_at_each_nesting_level() {
         let base = json!({
             "harnesses": {"enabled": ["codex"]},

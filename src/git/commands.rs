@@ -253,10 +253,11 @@ pub(crate) fn run_git_status_at<const N: usize>(cwd: &Utf8Path, args: [&str; N])
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::*;
 
-    pub(in crate::git) fn git_command_long_paths_override_is_windows_only() {
+    #[test]
+    fn git_command_long_paths_override_is_windows_only() {
         let cwd = Utf8Path::new("repository");
 
         let windows_args = git_command_for_platform(cwd, true)

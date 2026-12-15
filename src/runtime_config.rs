@@ -96,14 +96,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_max_active_tasks_is_nonzero() {
-        assert!(default_max_active_tasks() >= 1);
-    }
-
-    #[test]
     fn effective_max_active_tasks_uses_configured_or_default() {
         assert_eq!(effective_max_active_tasks(Some(3)), 3);
         assert_eq!(effective_max_active_tasks(None), default_max_active_tasks());
+        assert!(effective_max_active_tasks(None) > 0);
     }
 
     #[test]

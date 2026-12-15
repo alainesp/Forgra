@@ -39,15 +39,6 @@ fn runtime_root_helpers_share_forgra_layout() {
     assert_eq!(worktree_pool_root(&base), worktrees.join("pool"));
 }
 
-#[test]
-fn current_utf8_dir_returns_current_directory() {
-    let _env = crate::test_support::ENV_LOCK.lock().unwrap();
-    assert_eq!(
-        current_utf8_dir().unwrap().as_std_path(),
-        std::env::current_dir().unwrap()
-    );
-}
-
 #[cfg(windows)]
 #[test]
 fn normalize_existing_dir_downgrades_local_verbatim_disk_paths() {

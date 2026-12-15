@@ -131,18 +131,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn real_registration_serves_fake_harness_request() {
-        let mut map = HarnessAdapterMap::new();
-        let (calls, adapter) = recording_adapter("real");
-        map.insert(HarnessKind::Codex, adapter);
+    async fn real_registration_preserves_original_fake_harness_request() {
+        for (real, fake) in [
+            (HarnessKind::Codex, HarnessKind::FakeCodex),
+            (HarnessKind::Antigravity, HarnessKind::FakeAntigravity),
+        ] {
+            let mut map = HarnessAdapterMap::new();
+            let (calls, adapter) = recording_adapter("real");
+            map.insert(real, adapter);
 
-        let response = map.execute(request(HarnessKind::FakeCodex)).await.unwrap();
+            let response = map.execute(request(fake)).await.unwrap();
 
-        assert_eq!(response.stdout, "real");
-        assert_eq!(
-            *calls.lock().expect("recording adapter calls lock"),
-            vec![HarnessKind::FakeCodex]
-        );
+            assert_eq!(response.stdout, "real", "{fake:?}");
+            assert_eq!(
+                *calls.lock().expect("recording adapter calls lock"),
+                vec![fake]
+            );
+        }
     }
 
     #[tokio::test]
@@ -183,22 +188,6 @@ mod tests {
         assert_eq!(
             *second_calls.lock().expect("second adapter calls lock"),
             vec![HarnessKind::Codex]
-        );
-    }
-
-    #[tokio::test]
-    async fn original_request_harness_is_preserved_inside_adapter() {
-        let mut map = HarnessAdapterMap::new();
-        let (calls, adapter) = recording_adapter("real");
-        map.insert(HarnessKind::Antigravity, adapter);
-
-        map.execute(request(HarnessKind::FakeAntigravity))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            *calls.lock().expect("recording adapter calls lock"),
-            vec![HarnessKind::FakeAntigravity]
         );
     }
 }

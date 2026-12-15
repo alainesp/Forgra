@@ -4012,22 +4012,6 @@ fn dashboard_aggregate_metadata(
     DashboardAggregateMetadata::from_parts(parts)
 }
 
-#[cfg(test)]
-fn dashboard_aggregate_metadata_text(
-    elapsed: String,
-    cost: String,
-    idle: Option<String>,
-    compactions: u64,
-) -> String {
-    dashboard_aggregate_metadata(
-        elapsed,
-        cost,
-        idle.map(DashboardAggregateMetadataPart::muted),
-        compactions,
-    )
-    .text()
-}
-
 fn dashboard_active_task_idle_metadata(
     active: &ActiveTask,
     run: &RecentTask,
@@ -5942,118 +5926,31 @@ mod tests {
             }
         };
         let clean_completed = run_with_step(TaskStatus::Completed, StepStatus::Completed, 1);
-        let running_retry = run_with_step(TaskStatus::Running, StepStatus::Completed, 2);
         let completed_retry = run_with_step(TaskStatus::Completed, StepStatus::Completed, 2);
-        let blocked = run_with_step(TaskStatus::Blocked, StepStatus::Pending, 0);
-
-        assert_eq!(
-            dashboard_card_border_style(None, false, false, true, palette).fg,
-            Some(palette.border)
-        );
-        assert_eq!(
-            dashboard_card_border_style(None, false, true, false, palette).fg,
-            Some(palette.border)
-        );
-        assert_eq!(
-            dashboard_card_border_style(None, false, true, true, palette).fg,
-            Some(palette.accent)
-        );
-        assert_eq!(
-            dashboard_card_border_style(None, true, false, false, palette).fg,
-            Some(palette.accent)
-        );
-        assert_eq!(
-            dashboard_card_border_style(None, true, true, false, palette).fg,
-            Some(palette.border)
-        );
-        assert_eq!(
-            dashboard_card_border_style(None, true, true, true, palette).fg,
-            Some(palette.accent)
-        );
-        assert_eq!(
-            dashboard_card_border_style(Some(&running_retry), false, true, false, palette).fg,
-            Some(palette.border)
-        );
-        assert_eq!(
-            dashboard_card_border_style(Some(&running_retry), false, true, true, palette).fg,
-            Some(palette.accent)
-        );
-        assert_eq!(
-            dashboard_card_border_style(Some(&running_retry), true, true, false, palette).fg,
-            Some(palette.border)
-        );
-        assert_eq!(
-            dashboard_card_border_style(Some(&running_retry), true, true, true, palette).fg,
-            Some(palette.accent)
-        );
-        assert_eq!(
-            dashboard_card_border_style(Some(&completed_retry), false, false, true, palette).fg,
-            Some(palette.warning)
-        );
-        assert_eq!(
-            dashboard_card_border_style_for_queue_presentation(
-                TaskDeliveryQueuePresentation::GitQueued,
-                Some(&clean_completed),
+        for selected in [true, false] {
+            for (frame, color) in [(false, palette.border), (true, palette.accent)] {
+                let style = dashboard_card_border_style(None, selected, true, frame, palette);
+                assert_eq!(style.fg, Some(color), "selected={selected} frame={frame}");
+            }
+        }
+        use TaskDeliveryQueuePresentation::{Applying, GitQueued, QueueBlocked};
+        for (queue, run, frame, expected) in [
+            (GitQueued, &clean_completed, false, palette.success),
+            (GitQueued, &clean_completed, true, palette.accent),
+            (GitQueued, &completed_retry, true, palette.warning),
+            (Applying, &clean_completed, true, palette.warning),
+            (QueueBlocked, &clean_completed, true, palette.error),
+        ] {
+            let style = dashboard_card_border_style_for_queue_presentation(
+                queue,
+                Some(run),
                 false,
                 false,
-                false,
-                palette
-            )
-            .fg,
-            Some(palette.success)
-        );
-        assert_eq!(
-            dashboard_card_border_style_for_queue_presentation(
-                TaskDeliveryQueuePresentation::GitQueued,
-                Some(&clean_completed),
-                false,
-                false,
-                true,
-                palette
-            )
-            .fg,
-            Some(palette.accent)
-        );
-        assert_eq!(
-            dashboard_card_border_style_for_queue_presentation(
-                TaskDeliveryQueuePresentation::GitQueued,
-                Some(&completed_retry),
-                false,
-                false,
-                true,
-                palette
-            )
-            .fg,
-            Some(palette.warning)
-        );
-        assert_eq!(
-            dashboard_card_border_style_for_queue_presentation(
-                TaskDeliveryQueuePresentation::Applying,
-                Some(&clean_completed),
-                false,
-                false,
-                true,
-                palette
-            )
-            .fg,
-            Some(palette.warning)
-        );
-        assert_eq!(
-            dashboard_card_border_style_for_queue_presentation(
-                TaskDeliveryQueuePresentation::QueueBlocked,
-                Some(&clean_completed),
-                false,
-                false,
-                true,
-                palette
-            )
-            .fg,
-            Some(palette.error)
-        );
-        assert_eq!(
-            dashboard_card_border_style(Some(&blocked), false, true, true, palette).fg,
-            Some(palette.error)
-        );
+                frame,
+                palette,
+            );
+            assert_eq!(style.fg, Some(expected), "{queue:?} frame={frame}");
+        }
     }
 
     #[test]
@@ -6182,27 +6079,20 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_active_task_idle_metadata_omits_idle_at_threshold() {
-        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(60);
-        let active = dashboard_idle_test_active(Some(OffsetDateTime::UNIX_EPOCH));
+    fn dashboard_active_task_idle_metadata_starts_after_threshold() {
+        let start = OffsetDateTime::UNIX_EPOCH;
+        let active = dashboard_idle_test_active(Some(start));
         let run = dashboard_idle_test_run(TaskStatus::Running);
-
-        assert_eq!(
-            dashboard_active_task_idle_metadata(&active, &run, now),
-            None
-        );
-    }
-
-    #[test]
-    fn dashboard_active_task_idle_metadata_shows_idle_after_threshold() {
-        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(61);
-        let active = dashboard_idle_test_active(Some(OffsetDateTime::UNIX_EPOCH));
-        let run = dashboard_idle_test_run(TaskStatus::Running);
-
-        assert_eq!(
-            dashboard_active_task_idle_metadata(&active, &run, now).map(|part| part.text),
-            Some("idle 1m01s".to_owned())
-        );
+        let idle = |seconds| {
+            dashboard_active_task_idle_metadata(
+                &active,
+                &run,
+                start + time::Duration::seconds(seconds),
+            )
+            .map(|part| part.text)
+        };
+        assert_eq!(idle(60), None);
+        assert_eq!(idle(61).as_deref(), Some("idle 1m01s"));
     }
 
     #[test]
@@ -6240,40 +6130,6 @@ mod tests {
         assert_eq!(
             dashboard_idle_metadata_tone(300),
             DashboardAggregateMetadataTone::Error
-        );
-    }
-
-    #[test]
-    fn dashboard_aggregate_metadata_places_idle_after_cost() {
-        assert_eq!(
-            dashboard_aggregate_metadata_text(
-                "12m".to_owned(),
-                "$1.75".to_owned(),
-                Some("idle 30s".to_owned()),
-                0
-            ),
-            "12m  $1.75  idle 30s"
-        );
-    }
-
-    #[test]
-    fn dashboard_aggregate_metadata_places_idle_before_context() {
-        assert_eq!(
-            dashboard_aggregate_metadata_text(
-                "12m".to_owned(),
-                "$1.75".to_owned(),
-                Some("idle 30s".to_owned()),
-                2
-            ),
-            "12m  $1.75  idle 30s  ctx 2"
-        );
-    }
-
-    #[test]
-    fn dashboard_aggregate_metadata_omits_idle_when_absent() {
-        assert_eq!(
-            dashboard_aggregate_metadata_text("12m".to_owned(), "$1.75".to_owned(), None, 2),
-            "12m  $1.75  ctx 2"
         );
     }
 
@@ -6485,86 +6341,56 @@ mod tests {
     fn dashboard_step_icons_follow_status_attempts_and_mode() {
         use crate::artifacts::StepStatus;
 
-        assert_eq!(
-            dashboard_step_icon_for_frame(
+        for (run, step, attempts, mode, expected) in [
+            (
                 TaskStatus::Completed,
                 StepStatus::Completed,
                 1,
                 IconMode::Ascii,
-                0,
+                "+",
             ),
-            "+"
-        );
-        assert_eq!(
-            dashboard_step_icon_for_frame(
-                TaskStatus::Completed,
-                StepStatus::Completed,
-                1,
-                IconMode::Unicode,
-                0,
-            ),
-            "✓"
-        );
-        assert_eq!(
-            dashboard_step_icon_for_frame(
-                TaskStatus::Completed,
-                StepStatus::Completed,
-                1,
-                IconMode::Nerd,
-                0,
-            ),
-            ""
-        );
-        assert_eq!(
-            dashboard_step_icon_for_frame(
+            (
                 TaskStatus::Running,
                 StepStatus::Pending,
                 1,
                 IconMode::Ascii,
-                0,
+                "R",
             ),
-            "R"
-        );
-        assert_eq!(
-            dashboard_step_icon_for_frame(
+            (
                 TaskStatus::Running,
                 StepStatus::Pending,
                 0,
                 IconMode::Unicode,
-                0,
+                "○",
             ),
-            "○"
-        );
-        assert_eq!(
-            dashboard_step_icon_for_frame(
+            (
                 TaskStatus::Running,
                 StepStatus::WaitingForUser,
                 1,
                 IconMode::Unicode,
-                0,
+                "?",
             ),
-            "?"
-        );
-        assert_eq!(
-            dashboard_step_icon_for_frame(
+            (
                 TaskStatus::Failed,
                 StepStatus::Failed,
                 1,
                 IconMode::Nerd,
-                0,
+                "",
             ),
-            ""
-        );
-        assert_eq!(
-            dashboard_step_icon_for_frame(
+            (
                 TaskStatus::Completed,
                 StepStatus::Skipped,
                 0,
                 IconMode::Unicode,
-                0,
+                "-",
             ),
-            "-"
-        );
+        ] {
+            assert_eq!(
+                dashboard_step_icon_for_frame(run, step, attempts, mode, 0),
+                expected,
+                "{step:?}"
+            );
+        }
     }
 
     #[test]

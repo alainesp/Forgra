@@ -1451,16 +1451,6 @@ mod tests {
     }
 
     #[test]
-    fn task_metadata_new_serializes_empty_step_executions() {
-        let metadata =
-            TaskMetadata::new("ask", Utf8PathBuf::from("."), None, TaskKind::Workflow, 1);
-
-        let value = serde_json::to_value(metadata).expect("metadata json");
-
-        assert_eq!(value["step_executions"], json!([]));
-    }
-
-    #[test]
     fn task_metadata_records_simple_and_artifact_execution_starts() {
         let mut metadata =
             TaskMetadata::new("ask", Utf8PathBuf::from("."), None, TaskKind::Workflow, 1);

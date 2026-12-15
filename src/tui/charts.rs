@@ -212,7 +212,6 @@ struct ChartFilterMeta {
     kind: ChartsFilterKind,
     set_filter: Option<ChartsSetFilterKind>,
     title: &'static str,
-    hit_width: u16,
 }
 
 const CHART_FILTER_ROW_1: [ChartFilterMeta; 3] = [
@@ -220,19 +219,16 @@ const CHART_FILTER_ROW_1: [ChartFilterMeta; 3] = [
         kind: ChartsFilterKind::Time,
         set_filter: None,
         title: "Time",
-        hit_width: 16,
     },
     ChartFilterMeta {
         kind: ChartsFilterKind::Workflow,
         set_filter: Some(ChartsSetFilterKind::Workflow),
         title: "Workflow",
-        hit_width: 24,
     },
     ChartFilterMeta {
         kind: ChartsFilterKind::Status,
         set_filter: Some(ChartsSetFilterKind::Status),
         title: "Status",
-        hit_width: 22,
     },
 ];
 const CHART_FILTER_ROW_2: [ChartFilterMeta; 2] = [
@@ -240,13 +236,11 @@ const CHART_FILTER_ROW_2: [ChartFilterMeta; 2] = [
         kind: ChartsFilterKind::Harness,
         set_filter: Some(ChartsSetFilterKind::Harness),
         title: "Harness",
-        hit_width: 24,
     },
     ChartFilterMeta {
         kind: ChartsFilterKind::Model,
         set_filter: Some(ChartsSetFilterKind::Model),
         title: "Model",
-        hit_width: 32,
     },
 ];
 const CHART_FILTER_ROWS: [&[ChartFilterMeta]; 2] = [&CHART_FILTER_ROW_1, &CHART_FILTER_ROW_2];
@@ -285,12 +279,12 @@ impl ChartsSetFilterKind {
         self.filter_kind().title()
     }
 
-    fn options(self, options: ChartFilterOptions) -> Vec<String> {
+    fn options(self, options: &ChartFilterOptions) -> &[String] {
         match self {
-            Self::Workflow => options.workflows,
-            Self::Status => options.statuses,
-            Self::Harness => options.harnesses,
-            Self::Model => options.models,
+            Self::Workflow => &options.workflows,
+            Self::Status => &options.statuses,
+            Self::Harness => &options.harnesses,
+            Self::Model => &options.models,
         }
     }
 
@@ -395,6 +389,8 @@ pub(super) struct ChartsState {
     source_loc: Option<SourceLocStatus>,
     task_loc_cache: BTreeMap<Uuid, ChartTaskLocCacheEntry>,
     filter_options: ChartFilterOptions,
+    model_labels: Vec<String>,
+    model_summary: String,
     task_signature: Vec<ChartTaskRevisionKey>,
     task_revision: u64,
     aggregate_cache: Option<ChartsAggregateCache>,
@@ -410,6 +406,8 @@ impl ChartsState {
             source_loc: None,
             task_loc_cache: BTreeMap::new(),
             filter_options: ChartFilterOptions::default(),
+            model_labels: Vec::new(),
+            model_summary: String::new(),
             task_signature: Vec::new(),
             task_revision: 0,
             aggregate_cache: None,
@@ -424,10 +422,21 @@ impl ChartsState {
             self.task_signature = task_signature;
         }
         self.filter_options = chart_filter_options(chart_tasks);
-        self.refresh_aggregation(chart_tasks, now);
+        self.refresh_filters(chart_tasks, now);
     }
 
     pub(super) fn refresh_filters(&mut self, chart_tasks: &[RecentTask], now: OffsetDateTime) {
+        // A saved filter can outlive its last task. Include it in collision detection
+        // without adding rows to the picker or changing which IDs match.
+        let options = &self.filter_options.models;
+        let selected = &self.filters.models;
+        let mut labels = model_labels(options.iter().chain(selected).map(String::as_str));
+        self.model_summary = match &labels[options.len()..] {
+            [label] => label.clone(),
+            _ => selection_summary(selected),
+        };
+        labels.truncate(options.len());
+        self.model_labels = labels;
         self.refresh_aggregation(chart_tasks, now);
     }
 
@@ -439,10 +448,6 @@ impl ChartsState {
         self.aggregate_cache.as_ref().is_some_and(|cache| {
             cache.filters == self.filters && cache.task_revision == self.task_revision
         })
-    }
-
-    fn cached_filter_options(&self) -> ChartFilterOptions {
-        self.filter_options.clone()
     }
 
     pub(super) fn warm_source_loc(&mut self, base_dir: &Utf8Path) {
@@ -1373,8 +1378,22 @@ impl TuiApp {
             .enumerate()
             .map(|(row_index, row)| {
                 let mut spans = Vec::new();
+                let mut x = inner.x;
+                let y = inner.y.saturating_add(row_index as u16);
                 for meta in *row {
-                    spans.extend(self.filter_segment(meta));
+                    let segment = self.filter_segment(meta);
+                    let width = spans_width(&segment).min(inner.right().saturating_sub(x));
+                    if width > 0 && y < inner.bottom() {
+                        self.layout.main_content_hits.push(MainContentHit {
+                            pane_id,
+                            tab_id,
+                            scope: TaskDetailHitScope::Dashboard,
+                            area: Rect::new(x, y, width, 1),
+                            kind: MainContentHitKind::ChartsFilter(meta.kind),
+                        });
+                    }
+                    x += width;
+                    spans.extend(segment);
                 }
                 if row_index == 1 {
                     spans.push(Span::styled(
@@ -1386,7 +1405,6 @@ impl TuiApp {
             })
             .collect::<Vec<_>>();
         frame.render_widget(Paragraph::new(rows).block(block), area);
-        self.push_chart_filter_hits(inner, pane_id, tab_id);
     }
 
     fn filter_segment(&self, meta: &ChartFilterMeta) -> Vec<Span<'static>> {
@@ -1409,42 +1427,9 @@ impl TuiApp {
 
     fn chart_filter_value(&self, kind: ChartsFilterKind) -> String {
         match kind.as_set_filter() {
+            Some(ChartsSetFilterKind::Model) => self.charts.model_summary.clone(),
             Some(set_filter) => selection_summary(set_filter.selection(&self.charts.filters)),
             None => self.charts.filters.time.label().to_owned(),
-        }
-    }
-
-    fn push_chart_filter_hits(&mut self, inner: Rect, pane_id: u64, tab_id: u64) {
-        if inner.width == 0 || inner.height == 0 {
-            return;
-        }
-        for (row_index, row) in CHART_FILTER_ROWS.iter().enumerate() {
-            let y = inner.y.saturating_add(row_index as u16);
-            if y >= inner.y.saturating_add(inner.height) {
-                break;
-            }
-            let mut x = inner.x;
-            for meta in *row {
-                if x >= inner.x.saturating_add(inner.width) {
-                    break;
-                }
-                let width = meta
-                    .hit_width
-                    .min(inner.x.saturating_add(inner.width).saturating_sub(x));
-                self.layout.main_content_hits.push(MainContentHit {
-                    pane_id,
-                    tab_id,
-                    scope: TaskDetailHitScope::Dashboard,
-                    area: Rect {
-                        x,
-                        y,
-                        width,
-                        height: 1,
-                    },
-                    kind: MainContentHitKind::ChartsFilter(meta.kind),
-                });
-                x = x.saturating_add(width);
-            }
         }
     }
 
@@ -1760,10 +1745,15 @@ impl TuiApp {
         let Some(picker) = self.charts.picker.clone() else {
             return;
         };
-        let options = self.chart_picker_options(picker.filter);
+        let options = picker.filter.options(&self.charts.filter_options);
+        let labels = if picker.filter == ChartsSetFilterKind::Model {
+            &self.charts.model_labels
+        } else {
+            options
+        };
         let title = picker.filter.title();
         let height = (options.len() as u16).saturating_add(2).clamp(4, 18);
-        let width = options
+        let width = labels
             .iter()
             .map(|value| display_width(value))
             .max()
@@ -1785,17 +1775,17 @@ impl TuiApp {
         } else {
             options
                 .iter()
-                .map(|value| {
+                .zip(labels)
+                .map(|(value, label)| {
                     let marker = if selected_set.is_empty() || selected_set.contains(value) {
                         "[x]"
                     } else {
                         "[ ]"
                     };
-                    ListItem::new(format!("{marker} {value}"))
+                    ListItem::new(format!("{marker} {label}"))
                 })
                 .collect::<Vec<_>>()
         };
-        self.push_popover_row_hits(popup, options.len(), PopoverHitKind::ChartsPickerEntry);
         frame.render_stateful_widget(
             List::new(items)
                 .block(panel_block(title, self.palette))
@@ -1803,6 +1793,12 @@ impl TuiApp {
                 .highlight_symbol("> "),
             popup,
             &mut state,
+        );
+        self.push_popover_row_hits_from(
+            popup,
+            state.offset()..options.len(),
+            0,
+            PopoverHitKind::ChartsPickerEntry,
         );
     }
 
@@ -1917,7 +1913,7 @@ impl TuiApp {
     }
 
     fn chart_picker_options(&self, kind: ChartsSetFilterKind) -> Vec<String> {
-        kind.options(self.charts.cached_filter_options())
+        kind.options(&self.charts.filter_options).to_vec()
     }
 
     fn toggle_chart_filter_value(&mut self, kind: ChartsSetFilterKind, value: &str) {

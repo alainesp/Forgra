@@ -44,6 +44,14 @@ const CODEX_GIT_FALLBACK_MODEL: &str = "gpt-6.2-sol";
 pub(crate) const ANTIGRAVITY_DEFAULT_MODEL: &str = "Gemini 4 Neon";
 pub(crate) const ANTIGRAVITY_DEFAULT_EFFORT: &str = "High";
 
+#[derive(Debug, thiserror::Error)]
+#[error("{harness} model '{model}' {capabilities} and cannot receive image attachments")]
+pub(crate) struct UnsupportedImageInput {
+    harness: &'static str,
+    pub(crate) model: String,
+    capabilities: &'static str,
+}
+
 pub(crate) fn is_antigravity_default_model(value: &str) -> bool {
     value.eq_ignore_ascii_case(ANTIGRAVITY_DEFAULT_MODEL)
         || value.eq_ignore_ascii_case("gemini-4-neon")
@@ -341,11 +349,11 @@ impl HarnessCatalog {
             } else {
                 "does not advertise image input"
             };
-            bail!(
-                "{} model '{}' {capabilities} and cannot receive image attachments",
-                harness.real_kind().display_name(),
-                model.value
-            );
+            bail!(UnsupportedImageInput {
+                harness: harness.real_kind().display_name(),
+                model: model.value,
+                capabilities,
+            });
         }
         Ok(())
     }

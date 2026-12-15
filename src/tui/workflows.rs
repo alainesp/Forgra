@@ -530,17 +530,15 @@ impl TuiApp {
     ) -> Vec<PickerEntry> {
         let profiles = self.workflow_preview_profiles(workflow_id);
         let profile = profiles.display_profile(step);
-        let mut entries = model_picker_entries(
+        let saved = profile
+            .model
+            .filter(|_| profile.harness.real_kind() == HarnessKind::Antigravity);
+        model_picker_entries(
             &profiles.catalog,
             profile.harness,
             step_harness_profile_role(step),
-        );
-        if profile.harness.real_kind() == HarnessKind::Antigravity
-            && let Some(saved) = profile.model
-        {
-            super::composer::push_composer_picker_entry(&mut entries, saved);
-        }
-        entries
+            saved,
+        )
     }
 
     pub(super) fn workflow_effort_entries_for_step(
@@ -1265,7 +1263,7 @@ fn composer_workflow_harness_detail_row(
         ),
         (
             ComposerWorkflowDetailField::Model,
-            profile.model.as_deref().unwrap_or(default).to_owned(),
+            model_label(profile.model.as_deref().unwrap_or(default)),
         ),
         (
             ComposerWorkflowDetailField::Effort,
@@ -1330,7 +1328,7 @@ fn workflow_node_detail_row(step: &Step, profile: Option<&HarnessProfile>) -> St
             format!(
                 "{} / {} / {}",
                 profile.harness.display_name(),
-                profile.model.as_deref().unwrap_or(""),
+                model_label(profile.model.as_deref().unwrap_or("")),
                 profile.effort.as_deref().unwrap_or("")
             )
         }

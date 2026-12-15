@@ -390,11 +390,11 @@ fn step_harness_invocation_summary_text(step: &crate::artifacts::StepTaskMetadat
     if let Some(role) = summary.role {
         requested.push(format!("role {role:?}"));
     }
-    if let Some(model) = summary.requested_model.as_deref() {
-        requested.push(format!("model {model}"));
-    } else {
-        requested.push("model default".to_owned());
-    }
+    let models = model_labels([
+        summary.requested_model.as_deref().unwrap_or("default"),
+        summary.actual_model.as_deref().unwrap_or_default(),
+    ]);
+    requested.push(format!("model {}", models[0]));
     if let Some(effort) = summary.requested_effort.as_deref() {
         requested.push(format!("effort {effort}"));
     }
@@ -410,8 +410,8 @@ fn step_harness_invocation_summary_text(step: &crate::artifacts::StepTaskMetadat
     lines.push(format!("requested: {}", requested.join(", ")));
 
     let mut actual = Vec::new();
-    if let Some(model) = summary.actual_model.as_deref() {
-        actual.push(format!("model {model}"));
+    if summary.actual_model.is_some() {
+        actual.push(format!("model {}", models[1]));
     }
     if let Some(effort) = summary.actual_effort.as_deref() {
         actual.push(format!("effort {effort}"));

@@ -174,51 +174,16 @@ impl TuiApp {
         area: Rect,
         render: EditorPopoverRender<'_>,
     ) {
-        let effective_selected = render
-            .selected_entry
-            .or_else(|| matching_picker_entry(render.value, render.entries));
-        let show_value_line = effective_selected.is_none() && !render.value.trim().is_empty();
-        let mut lines = Vec::new();
-        if show_value_line {
-            lines.push(Line::from(Span::styled(
-                render.value.to_owned(),
-                self.palette.muted_style(),
-            )));
-        }
-        for (index, entry) in render.entries.iter().enumerate() {
-            let style = if Some(index) == effective_selected {
-                self.palette.selection_style()
-            } else {
-                self.palette.muted_style()
-            };
-            lines.push(Line::from(Span::styled(entry.label.clone(), style)));
-        }
-        let height = (lines.len() as u16).saturating_add(2).clamp(5, 14);
-        let width = render
-            .entries
-            .iter()
-            .map(|entry| display_width(&entry.label).min(usize::from(u16::MAX)) as u16)
-            .chain(std::iter::once(
-                display_width(render.value).min(usize::from(u16::MAX)) as u16,
-            ))
-            .max()
-            .unwrap_or(20)
-            .saturating_add(12)
-            .clamp(32, 76);
-        let popup = self.settings_popover_rect(width, height, area);
-        self.push_popover_row_hits_from(
-            popup,
-            render.entries.len(),
-            u16::from(show_value_line),
-            render.hit_kind,
-        );
-        frame.render_widget(Clear, popup);
-        frame.render_widget(
-            Paragraph::new(lines)
-                .block(panel_block(render.title, self.palette))
-                .wrap(Wrap { trim: false }),
-            popup,
-        );
+        self.render_editor_popover(frame, render, |app, labels, height| {
+            let width = labels
+                .iter()
+                .map(|label| display_width(label))
+                .max()
+                .unwrap_or(20)
+                .saturating_add(12)
+                .clamp(32, 76) as u16;
+            app.settings_popover_rect(width, height, area)
+        });
     }
 
     pub(in crate::tui) fn settings_popover_rect(

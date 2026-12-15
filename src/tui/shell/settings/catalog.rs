@@ -220,13 +220,6 @@ pub(in crate::tui) fn preference_row_style(selected: bool, palette: ThemePalette
     }
 }
 
-pub(in crate::tui) fn model_picker_entry(model: HarnessModel) -> PickerEntry {
-    PickerEntry {
-        label: model.value.clone(),
-        value: model.value,
-    }
-}
-
 fn automatic_acp_entry(harness: HarnessKind) -> Option<PickerEntry> {
     (harness.real_kind() == HarnessKind::Antigravity).then(|| PickerEntry {
         label: "Automatic".to_owned(),
@@ -238,20 +231,40 @@ pub(in crate::tui) fn model_picker_entries(
     catalog: &HarnessCatalog,
     harness: HarnessKind,
     role: Option<HarnessRole>,
+    presets: impl IntoIterator<Item = String>,
 ) -> Vec<PickerEntry> {
     picker_entries_for_models(
         harness,
         catalog.selectable_models_for_harness(harness, role),
+        presets,
     )
 }
 
 pub(in crate::tui) fn picker_entries_for_models(
     harness: HarnessKind,
     models: Vec<HarnessModel>,
+    presets: impl IntoIterator<Item = String>,
 ) -> Vec<PickerEntry> {
-    automatic_acp_entry(harness)
+    let mut values: Vec<_> = models.into_iter().map(|model| model.value).collect();
+    for preset in presets {
+        push_picker_value(&mut values, preset);
+    }
+    let automatic = automatic_acp_entry(harness);
+    // Reserve the action's label while keeping its empty selection value.
+    let labels = model_labels(
+        values
+            .iter()
+            .map(String::as_str)
+            .chain(automatic.iter().map(|entry| entry.label.as_str())),
+    );
+    automatic
         .into_iter()
-        .chain(models.into_iter().map(model_picker_entry))
+        .chain(
+            values
+                .into_iter()
+                .zip(labels)
+                .map(|(value, label)| PickerEntry { value, label }),
+        )
         .collect()
 }
 

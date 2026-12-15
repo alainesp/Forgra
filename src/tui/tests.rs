@@ -19836,7 +19836,16 @@ fn task_detail_shows_latest_harness_invocation_summary_and_audit_artifact() {
     };
 
     let detail = selected_step_artifact_text_for(&run, 0);
-    assert!(detail.contains("model gpt-5.5"));
+    assert_eq!(detail.matches("model 5.5").count(), 2);
+    let mut conflicting = run.clone();
+    conflicting.metadata.steps[0]
+        .latest_harness_invocation
+        .as_mut()
+        .unwrap()
+        .actual_model = Some("GPT 5.5".into());
+    let compared = selected_step_artifact_text_for(&conflicting, 0);
+    assert!(compared.contains("model gpt-5.5"));
+    assert!(compared.contains("actual: model GPT 5.5"));
     assert!(detail.contains("effort xhigh"));
     assert!(detail.contains("thread: thread-1"));
     assert!(detail.contains("turn: turn-1"));
@@ -35561,7 +35570,7 @@ fn settings_antigravity_switch_previews_neon_high_and_leaves_overrides_unset() {
     let text = render_to_text(&mut app, 160, 32);
     let row = text
         .lines()
-        .find(|line| line.contains("Antigravity") && line.contains("Gemini 4 Neon"))
+        .find(|line| line.contains("Antigravity") && line.contains("Neon"))
         .unwrap();
     assert!(row.contains("High"), "{row}");
     assert_eq!(
@@ -35758,6 +35767,26 @@ fn settings_clicking_different_cell_switches_open_popover() {
             .collect::<Vec<_>>(),
         ["gpt-6.2-sol", "gpt-6.3-astra"]
     );
+    let popup = render_to_text(&mut app, 160, 32);
+    assert!(popup.contains("Astra 6.3"));
+    assert!(!popup.contains("gpt-6.3-astra"));
+    let astra = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::SettingsModelEntry(1))
+    });
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            astra.area.x,
+            astra.area.y,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(forgra_config_path(&app.state_dir)).unwrap())
+            .unwrap();
+    assert_eq!(saved["harness_profiles"]["git"]["model"], "gpt-6.3-astra");
 }
 
 #[test]
@@ -35882,8 +35911,8 @@ fn settings_editor_popovers_are_unlabeled_and_highlight_matching_values() {
 }
 
 #[test]
-fn model_picker_entry_uses_model_value_as_label() {
-    let entry = model_picker_entry(HarnessModel {
+fn model_picker_labels_preserve_values_and_check_presets_for_collisions() {
+    let model = HarnessModel {
         value: "gpt-5.5".to_owned(),
         display: Some("GPT 5.5".to_owned()),
         is_default: false,
@@ -35892,14 +35921,45 @@ fn model_picker_entry_uses_model_value_as_label() {
         efforts: vec![],
         default_effort: None,
         codex_fast: CodexFastCapability::Unknown,
-    });
-
+    };
+    let entries = picker_entries_for_models(HarnessKind::Codex, vec![model.clone()], []);
     assert_eq!(
-        entry,
-        PickerEntry {
-            label: "gpt-5.5".to_owned(),
+        entries,
+        [PickerEntry {
+            label: "5.5".to_owned(),
             value: "gpt-5.5".to_owned(),
-        }
+        }]
+    );
+    let entries = picker_entries_for_models(
+        HarnessKind::Codex,
+        vec![model],
+        ["GPT 5.5".into(), "gpt-6.3-astra".into(), "gpt-5.5".into()],
+    );
+    assert_eq!(
+        entries.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(),
+        ["gpt-5.5", "GPT 5.5", "Astra 6.3"]
+    );
+    assert_eq!(matching_picker_entry("Astra 6.3", &entries), None);
+    assert_eq!(matching_picker_entry("gpt-6.3-astra", &entries), Some(2));
+}
+
+#[test]
+fn model_picker_reserves_automatic_for_clearing_the_override() {
+    let entries = picker_entries_for_models(
+        HarnessKind::Antigravity,
+        vec![],
+        ["Gemini 4 Automatic".into(), "Gemini 4 Neon".into()],
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| (entry.label.as_str(), entry.value.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("Automatic", ""),
+            ("Gemini 4 Automatic", "Gemini 4 Automatic"),
+            ("Neon", "Gemini 4 Neon"),
+        ]
     );
 }
 
@@ -36387,6 +36447,170 @@ fn charts_limit_estimates_are_global_dollar_only_kpis() {
 
     assert!(row_text.contains("Limits  Codex 5h ~$3.50 wk ~$7.00"));
     assert!(!row_text.contains('%'), "{row_text}");
+}
+
+#[test]
+fn charts_model_labels_select_and_filter_by_original_id() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let mut run = dashboard_recent_task(&root, "wf", TaskStatus::Completed);
+    let step = |id, model, tokens_read| {
+        dashboard_priced_step(
+            id,
+            Some(HarnessKind::Codex),
+            model,
+            StepUsageMetrics {
+                tokens_read,
+                ..Default::default()
+            },
+        )
+    };
+    run.metadata.steps = vec![
+        step("plan", "GPT 5.5", 1),
+        step("implement", "gpt-5.5", 2),
+        step("review", "gpt-6.3-astra", 4),
+    ];
+    app.recent_tasks = vec![run];
+    app.refresh_chart_cache();
+    app.open_core_tab(MainView::Charts);
+    app.activate_charts_filter(ChartsFilterKind::Model);
+    let text = render_to_text(&mut app, 110, 40);
+    for label in ["GPT 5.5", "gpt-5.5", "Astra 6.3"] {
+        assert!(text.contains(&format!("[x] {label}")), "{text}");
+    }
+    assert!(!text.contains("gpt-6.3-astra"));
+    let astra = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::ChartsPickerEntry(2))
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        astra.area.x,
+        astra.area.y,
+    ));
+    app.charts.picker = None;
+    assert!(render_to_text(&mut app, 110, 40).contains("Model Astra 6.3"));
+    assert!(
+        load_tui_state(&root)
+            .0
+            .charts
+            .models
+            .contains("gpt-6.3-astra")
+    );
+    assert_eq!(
+        app.charts
+            .cached_aggregation()
+            .unwrap()
+            .totals
+            .usage
+            .tokens_read,
+        4
+    );
+
+    app.activate_charts_filter(ChartsFilterKind::Model);
+    app.toggle_chart_picker_row(2);
+    app.toggle_chart_picker_row(1);
+    app.charts.picker = None;
+    assert!(render_to_text(&mut app, 110, 40).contains("Model gpt-5.5"));
+    assert_eq!(
+        app.charts
+            .cached_aggregation()
+            .unwrap()
+            .totals
+            .usage
+            .tokens_read,
+        2
+    );
+}
+
+#[test]
+fn charts_model_summary_clicks_follow_rendered_filter_widths() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.charts.filters.models.insert("gpt-5.5".into());
+    app.refresh_chart_cache();
+    app.open_core_tab(MainView::Charts);
+    let buffer = render_to_buffer(&mut app, 110, 40);
+    let (x, y) = text_position(&buffer, "Model 5.5").unwrap();
+    for column in [x, x + 8] {
+        app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), column, y));
+        assert_eq!(
+            app.charts.picker.take().unwrap().filter,
+            ChartsSetFilterKind::Model
+        );
+    }
+    let (x, y) = text_position(&buffer, "Harness All").unwrap();
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x + 10, y));
+    assert_eq!(
+        app.charts.picker.unwrap().filter,
+        ChartsSetFilterKind::Harness
+    );
+}
+
+#[test]
+fn charts_model_picker_includes_missing_saved_ids_only_for_collision_detection() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.charts.filters.models.insert("GPT 5.5".into());
+    app.persist_tui_state();
+    drop(app);
+
+    let mut app = test_app(root.clone());
+    let mut run = dashboard_recent_task(&root, "wf", TaskStatus::Completed);
+    run.metadata.steps = vec![dashboard_priced_step(
+        "plan",
+        Some(HarnessKind::Codex),
+        "gpt-5.5",
+        StepUsageMetrics {
+            tokens_read: 7,
+            ..Default::default()
+        },
+    )];
+    app.recent_tasks = vec![run];
+    app.refresh_chart_cache();
+    app.open_core_tab(MainView::Charts);
+    app.activate_charts_filter(ChartsFilterKind::Model);
+    let text = render_to_text(&mut app, 110, 40);
+    assert!(text.contains("Model GPT 5.5"), "{text}");
+    assert!(text.contains("[ ] gpt-5.5"), "{text}");
+    assert!(!text.contains("[x] GPT 5.5"), "{text}");
+    let usage = |app: &TuiApp| app.charts.cached_aggregation().unwrap().totals.usage;
+    assert_eq!(usage(&app).tokens_read, 0);
+
+    app.handle_charts_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+    let text = render_to_text(&mut app, 110, 40);
+    assert!(text.contains("[x] 5.5"), "{text}");
+    assert_eq!(usage(&app).tokens_read, 7);
+}
+
+#[test]
+fn charts_model_picker_clicks_follow_keyboard_scrolling() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let mut run = dashboard_recent_task(&root, "wf", TaskStatus::Completed);
+    run.metadata.steps = (10..30)
+        .map(|minor| {
+            dashboard_priced_step(
+                &format!("step-{minor}"),
+                Some(HarnessKind::Codex),
+                &format!("gpt-7.{minor}-astra"),
+                StepUsageMetrics::default(),
+            )
+        })
+        .collect();
+    app.recent_tasks = vec![run];
+    app.refresh_chart_cache();
+    app.open_core_tab(MainView::Charts);
+    app.activate_charts_filter(ChartsFilterKind::Model);
+    for _ in 0..19 {
+        app.handle_charts_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    let buffer = render_to_buffer(&mut app, 70, 15);
+    let (x, y) = text_position(&buffer, "Astra 7.28").unwrap();
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    assert_eq!(
+        app.charts.filters.models,
+        BTreeSet::from(["gpt-7.28-astra".into()])
+    );
 }
 
 #[test]
@@ -44809,18 +45033,13 @@ fn workflow_composer_renders_mermaid_preview_with_compact_labels() {
     assert!(layout.layout.source.contains("flowchart LR"));
     assert!(layout.layout.source.contains("S0[\""));
     assert!(layout.layout.source.contains("PLAN"));
-    assert!(
-        layout
-            .layout
-            .source
-            .contains("Codex / gpt-6.3-astra / xhigh")
-    );
+    assert!(layout.layout.source.contains("Codex / Astra 6.3 / xhigh"));
     assert!(layout.layout.source.contains("S2[\""));
     assert!(layout.layout.source.contains("CHECKS"));
     assert!(layout.layout.source.contains("run checks"));
     assert!(layout.layout.source.contains("S4[\""));
     assert!(layout.layout.source.contains("GIT"));
-    assert_eq!(git_node.detail, "Codex / gpt-6.2-sol / high");
+    assert_eq!(git_node.detail, "Codex / Sol 6.2 / high");
     assert_eq!(
         git_node
             .detail_segments
@@ -44906,8 +45125,8 @@ fn workflow_composer_preview_uses_tight_labels_when_full_does_not_fit() {
     assert_eq!(app.composer.workflow_preview_scroll_x, 0);
 
     let strip_text = composer_workflow_preview_strip_text(&app, &text);
-    assert!(strip_text.contains("Codex/gpt-6.3-astra/xhigh"));
-    assert!(!strip_text.contains("Codex / gpt-6.3-astra / xhigh"));
+    assert!(strip_text.contains("Codex/Astra 6.3/xhigh"));
+    assert!(!strip_text.contains("Codex / Astra 6.3 / xhigh"));
     for step_title in ["PLAN", "IMPLEMENT", "CHECKS", "REVIEW", "GIT"] {
         assert!(strip_text.contains(step_title), "missing {step_title}");
     }
@@ -44927,7 +45146,7 @@ fn workflow_composer_preview_uses_tight_labels_when_full_does_not_fit() {
     ));
     let menu = render_to_text(&mut app, terminal_width, 30);
     assert!(!menu.contains("Harness: Codex"));
-    assert!(!menu.contains("Model: gpt-6.3-astra"));
+    assert!(!menu.contains("Model: Astra 6.3"));
     assert!(!menu.contains("Effort: xhigh"));
     assert!(menu.contains("Skill:"));
 }
@@ -44962,9 +45181,9 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
     assert_eq!(app.composer.workflow_preview_scroll_x, 0);
 
     let strip_text = composer_workflow_preview_strip_text(&app, &text);
-    assert!(strip_text.contains("gpt-6.3-astra/xhigh"));
-    assert!(!strip_text.contains("Codex/gpt-6.3-astra/xhigh"));
-    assert!(!strip_text.contains("Codex / gpt-6.3-astra / xhigh"));
+    assert!(strip_text.contains("Astra 6.3/xhigh"));
+    assert!(!strip_text.contains("Codex/Astra 6.3/xhigh"));
+    assert!(!strip_text.contains("Codex / Astra 6.3 / xhigh"));
     assert!(
         !app.layout
             .composer_workflow_field_hits
@@ -44980,7 +45199,7 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
     ));
     let text = render_to_text(&mut app, terminal_width, 30);
     assert!(text.contains("Harness: Codex"));
-    assert!(!text.contains("Model: gpt-6.3-astra"));
+    assert!(!text.contains("Model: Astra 6.3"));
     assert!(!text.contains("Effort: xhigh"));
     assert!(text.contains("Approval: Ask the User"));
     assert!(text.contains("Skill:"));
@@ -44991,7 +45210,7 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
     });
     let wide = render_to_text(&mut app, 260, 30);
     assert!(!wide.contains("Harness: Codex"));
-    assert!(!wide.contains("Model: gpt-6.3-astra"));
+    assert!(!wide.contains("Model: Astra 6.3"));
     assert!(!wide.contains("Effort: xhigh"));
     assert!(wide.contains("Skill:"));
     assert!(matches!(
@@ -45007,7 +45226,7 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
 
     let narrow = render_to_text(&mut app, terminal_width, 30);
     assert!(narrow.contains("Harness: Codex"));
-    assert!(!narrow.contains("Model: gpt-6.3-astra"));
+    assert!(!narrow.contains("Model: Astra 6.3"));
     assert!(!narrow.contains("Effort: xhigh"));
     popover_hit(&app, |kind| {
         matches!(kind, PopoverHitKind::ComposerWorkflowTitleMenuEntry(1))
@@ -45073,7 +45292,7 @@ fn workflow_composer_title_menu_treats_partial_field_hits_as_visible() {
         app.composer_workflow_title_menu_entries_for_step_id("plan")
     );
     assert!(entries.contains("Harness: Codex"), "{entries}");
-    assert!(!entries.contains("Model: gpt-6.3-astra"), "{entries}");
+    assert!(!entries.contains("Model: Astra 6.3"), "{entries}");
     assert!(entries.contains("Effort: xhigh"), "{entries}");
     assert!(entries.contains("Skill:"), "{entries}");
 }
@@ -45154,18 +45373,13 @@ fn workflow_composer_git_node_uses_antigravity_diagram_label() {
         .find(|node| node.step_id == "git")
         .unwrap();
 
-    assert_eq!(git_node.detail, "AGY / Gemini 3.5 Flash / Medium");
-    assert!(
-        layout
-            .layout
-            .source
-            .contains("AGY / Gemini 3.5 Flash / Medium")
-    );
+    assert_eq!(git_node.detail, "AGY / Flash 3.5 / Medium");
+    assert!(layout.layout.source.contains("AGY / Flash 3.5 / Medium"));
     assert!(
         !layout
             .layout
             .source
-            .contains("Antigravity / Gemini 3.5 Flash / Medium")
+            .contains("Antigravity / Flash 3.5 / Medium")
     );
 }
 
@@ -45543,7 +45757,7 @@ fn workflow_composer_nodes_center_titles_without_checkbox_markers() {
         );
         assert_eq!(
             buffer_row_text(&buffer, model.area.y, model.area.x, model.area.width),
-            "gpt-6.3-astra"
+            "Astra 6.3"
         );
         assert_eq!(
             buffer_row_text(&buffer, effort.area.y, effort.area.x, effort.area.width),
@@ -45565,7 +45779,7 @@ fn workflow_composer_nodes_center_titles_without_checkbox_markers() {
                 git_model.area.x,
                 git_model.area.width
             ),
-            "gpt-6.2-sol"
+            "Sol 6.2"
         );
         assert_eq!(
             buffer_row_text(
@@ -45689,7 +45903,7 @@ fn workflow_composer_step_fields_open_popovers() {
         }) if step_id == "plan" && value == "gpt-6.3-astra"
     ));
     let picker = render_to_text(&mut app, 260, 24);
-    assert!(picker.contains("gpt-6.3-astra"));
+    assert!(picker.contains("Astra 6.3"));
 
     render_to_text(&mut app, 260, 24);
     let effort = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Effort);
@@ -46032,7 +46246,7 @@ fn workflow_composer_harness_selection_clears_stale_model_for_acp() {
     );
     assert_eq!(
         buffer_row_text(&buffer, model.area.y, model.area.x, model.area.width),
-        "Gemini 4 Neon"
+        "Neon"
     );
     assert_eq!(
         buffer_row_text(&buffer, effort.area.y, effort.area.x, effort.area.width),
@@ -46082,7 +46296,7 @@ fn workflow_composer_diagram_picker_mouse_clicks_commit_and_close() {
     );
     assert_eq!(
         buffer_row_text(&buffer, model.area.y, model.area.x, model.area.width),
-        "Gemini 4 Neon"
+        "Neon"
     );
     assert_eq!(
         buffer_row_text(&buffer, effort.area.y, effort.area.x, effort.area.width),
@@ -46096,7 +46310,7 @@ fn workflow_composer_diagram_picker_mouse_clicks_commit_and_close() {
         .iter()
         .position(|entry| entry.value == "Gemini 3.1 Pro")
         .unwrap();
-    let model_value = model_entries[model_index].value.clone();
+    assert_eq!(model_entries[model_index].label, "Pro 3.1");
 
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
@@ -46121,13 +46335,13 @@ fn workflow_composer_diagram_picker_mouse_clicks_commit_and_close() {
             .get(&workflow_id)
             .and_then(|steps| steps.get("plan"))
             .and_then(|override_config| override_config.model.as_deref()),
-        Some(model_value.as_str())
+        Some("Gemini 3.1 Pro")
     );
     let buffer = render_to_buffer(&mut app, 260, 30);
     let model = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Model);
     assert_eq!(
         buffer_row_text(&buffer, model.area.y, model.area.x, model.area.width).trim_end(),
-        model_value
+        "Pro 3.1"
     );
 
     let effort_entries = app.workflow_effort_entries_for_step(&workflow_id, step);
@@ -46240,7 +46454,7 @@ fn workflow_composer_step_title_menu_hides_visible_profile_fields_and_keeps_othe
     assert!(!text.contains("Reset automation"));
     assert!(!text.contains("Strategy:"));
     assert!(!text.contains("Harness: Codex"));
-    assert!(!text.contains("Model: gpt-6.3-astra"));
+    assert!(!text.contains("Model: Astra 6.3"));
     assert!(!text.contains("Effort: xhigh"));
     assert!(text.contains("Approval: Ask the User"));
     assert!(text.contains("Skill:"));
@@ -46630,7 +46844,7 @@ fn workflow_composer_git_title_menu_toggles_delivery_options() {
     let entries = app.composer_workflow_title_menu_entries_for_step_id("git");
     let entries = format!("{entries:?}");
     assert!(entries.contains("Harness: Codex"), "{entries}");
-    assert!(entries.contains("Model: gpt-6.2-sol"), "{entries}");
+    assert!(entries.contains("Model: Sol 6.2"), "{entries}");
     assert!(entries.contains("Effort: high"), "{entries}");
     assert!(entries.contains("Approval: Ask the User"), "{entries}");
     assert!(entries.contains("Commit to: current branch"), "{entries}");
@@ -46957,7 +47171,7 @@ fn interactive_composer_header_keeps_model_and_effort() {
     let lines = text.lines().collect::<Vec<_>>();
     let header_line = lines[composer.y as usize];
 
-    assert!(header_line.contains("Interactive: Codex / Default / gpt-6.3-astra / high"));
+    assert!(header_line.contains("Interactive: Codex / Default / Astra 6.3 / high"));
     assert!(!header_line.contains("[Interactive]"));
     assert!(!header_line.contains("Model:"));
     assert!(!header_line.contains("Effort:"));
@@ -47029,7 +47243,7 @@ fn interactive_composer_default_chips_fall_back_to_default_text() {
     let lines = text.lines().collect::<Vec<_>>();
     let header_line = lines[composer.y as usize];
 
-    assert!(header_line.contains("Interactive: Codex / Default / gpt-6.3-astra / high"));
+    assert!(header_line.contains("Interactive: Codex / Default / Astra 6.3 / high"));
     assert_eq!(
         app.composer.active_target_config().harness_options(),
         HarnessOptions::default()
@@ -47050,7 +47264,7 @@ fn interactive_composer_codex_presets_use_role_default_efforts() {
     let plan_text = render_to_text(&mut app, 120, 20);
     let composer = app.layout.composer.unwrap();
     let plan_header = plan_text.lines().nth(composer.y as usize).unwrap();
-    assert!(plan_header.contains("Interactive: Codex / Plan / gpt-6.3-astra / xhigh"));
+    assert!(plan_header.contains("Interactive: Codex / Plan / Astra 6.3 / xhigh"));
     let plan_options =
         app.interactive_harness_options(InteractiveHarness::Codex, InteractivePreset::Plan);
     assert_eq!(plan_options.effort.as_deref(), Some("xhigh"));
@@ -47059,7 +47273,7 @@ fn interactive_composer_codex_presets_use_role_default_efforts() {
     let review_text = render_to_text(&mut app, 120, 20);
     let composer = app.layout.composer.unwrap();
     let review_header = review_text.lines().nth(composer.y as usize).unwrap();
-    assert!(review_header.contains("Interactive: Codex / Review / gpt-6.3-astra / xhigh"));
+    assert!(review_header.contains("Interactive: Codex / Review / Astra 6.3 / xhigh"));
     let review_options =
         app.interactive_harness_options(InteractiveHarness::Codex, InteractivePreset::Review);
     assert_eq!(review_options.effort.as_deref(), Some("xhigh"));
@@ -47084,7 +47298,7 @@ fn interactive_composer_switch_to_antigravity_previews_neon_high_without_pinning
     let header_line = lines[composer.y as usize];
 
     assert!(
-        header_line.contains("Interactive: Antigravity / Default / Gemini 4 Neon / High"),
+        header_line.contains("Interactive: Antigravity / Default / Neon / High"),
         "{header_line}"
     );
     let options = app
@@ -47137,7 +47351,7 @@ fn antigravity_automatic_pickers_preserve_inherited_chat_and_step_choices() {
     app.composer.mode = ComposerMode::Interactive;
     app.composer.interactive_harness = InteractiveHarness::Antigravity;
     app.focus_pane = FocusPane::Composer;
-    assert!(render_to_text(&mut app, 200, 30).contains("Gemini 3.5 Flash / Medium"));
+    assert!(render_to_text(&mut app, 200, 30).contains("Flash 3.5 / Medium"));
     for focus in [ComposerFocus::Model, ComposerFocus::Effort] {
         app.composer.focus = focus;
         app.handle_key(enter, &app_tx, &log_tx).unwrap();
@@ -47192,7 +47406,7 @@ fn antigravity_chat_previews_role_overrides_and_resumes_with_the_session_selecti
         .interactive_harness_options(InteractiveHarness::Antigravity, InteractivePreset::Default);
     assert_eq!(options.model.as_deref(), Some("Gemini 3.5 Flash"));
     assert_eq!(options.effort.as_deref(), Some("Low"));
-    assert!(render_to_text(&mut app, 160, 30).contains("Gemini 3.5 Flash / Low"));
+    assert!(render_to_text(&mut app, 160, 30).contains("Flash 3.5 / Low"));
 
     let mut session = codex_session_stub("Reopened ACP chat");
     session.harness = InteractiveHarness::Antigravity;
@@ -47238,7 +47452,7 @@ fn antigravity_chat_previews_role_overrides_and_resumes_with_the_session_selecti
         selected_preset: Some(2),
     });
     app.handle_composer_popover_key(enter);
-    assert!(render_to_text(&mut app, 160, 30).contains("Gemini 4 Argon / Medium"));
+    assert!(render_to_text(&mut app, 160, 30).contains("Argon / Medium"));
     app.composer.focus = ComposerFocus::Effort;
     app.handle_key(enter, &app_tx, &log_tx).unwrap();
     let text = render_to_text(&mut app, 160, 30);
@@ -48363,7 +48577,7 @@ fn composer_model_combo_accepts_custom_text_and_presets() {
             model: None,
             effort: None,
             codex_service_tier: None,
-            model_presets: vec!["preset-a".to_owned(), "preset-b".to_owned()],
+            model_presets: vec!["gpt-6.2-sol".to_owned(), "preset-b".to_owned()],
         },
     );
     render_to_text(&mut app, 100, 20);
@@ -48397,14 +48611,27 @@ fn composer_model_combo_accepts_custom_text_and_presets() {
     );
     assert_eq!(popup.y.saturating_add(popup.height), hit.y);
     let text = render_to_text(&mut app, 100, 20);
-    assert!(text.contains("preset-a"));
+    assert!(text.contains("Sol 6.2"));
 
-    for key in "custom"
+    for ch in "gpt-6.2-sol".chars() {
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let buffer = render_to_buffer(&mut app, 100, 20);
+    let literal = text_position(&buffer, "gpt-6.2-sol").unwrap();
+    assert_eq!(buffer[literal].bg, app.palette.selection_bg);
+    for _ in "gpt-6.2-sol".chars() {
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    }
+
+    for key in "Sol 6.2"
         .chars()
         .map(|ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
     {
         app.handle_key(key, &app_tx, &log_tx).unwrap();
     }
+    let typed = render_to_text(&mut app, 100, 20);
+    assert!(typed.contains("Sol 6.2"));
+    assert!(typed.contains("gpt-6.2-sol"));
     app.handle_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &app_tx,
@@ -48416,7 +48643,7 @@ fn composer_model_combo_accepts_custom_text_and_presets() {
             .targets
             .get(&InteractiveHarness::Codex)
             .and_then(|target| target.model.as_deref()),
-        Some("custom")
+        Some("Sol 6.2")
     );
 
     app.handle_key(
@@ -48448,8 +48675,42 @@ fn composer_model_combo_accepts_custom_text_and_presets() {
             .targets
             .get(&InteractiveHarness::Codex)
             .and_then(|target| target.model.as_deref()),
-        Some("preset-a")
+        Some("gpt-6.2-sol")
     );
+}
+
+#[test]
+fn composer_model_editor_scrolls_to_the_literal_suffix_and_keeps_rows_clickable() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.composer.mode = ComposerMode::Interactive;
+    let prefix = "custom-".repeat(14);
+    let preset = format!("{prefix}preset");
+    app.composer
+        .targets
+        .entry(InteractiveHarness::Codex)
+        .or_default()
+        .model_presets = vec![preset.clone()];
+    app.composer.popover = Some(ComposerPopover::Model {
+        value: prefix,
+        selected_preset: None,
+    });
+    for ch in "typed".chars() {
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    for width in [120, 40] {
+        let buffer = render_to_buffer(&mut app, width, 20);
+        let (_, typed_y) = text_position(&buffer, "custom-typed").unwrap();
+        let (_, preset_y) = text_position(&buffer, "custom-preset").unwrap();
+        assert!(preset_y > typed_y);
+    }
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    let buffer = render_to_buffer(&mut app, 40, 20);
+    assert!(text_position(&buffer, "custom-type").is_some());
+    assert!(text_position(&buffer, "custom-typed").is_none());
+    let (x, y) = text_position(&buffer, "custom-preset").unwrap();
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    assert_eq!(app.composer.active_target_config().model, Some(preset));
 }
 
 #[test]
@@ -48878,7 +49139,7 @@ fn interactive_image_submit_checks_antigravity_default_after_paste() {
         app.error_message
             .as_deref()
             .unwrap()
-            .contains("Antigravity model 'Gemini 4 Neon'")
+            .contains("Antigravity model 'Neon'")
     );
     assert_eq!(app.composer.image_attachments.len(), 1);
 }

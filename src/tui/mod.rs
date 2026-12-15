@@ -150,6 +150,7 @@ mod interactive_sessions;
 mod limit_forecast;
 mod markdown;
 mod messages;
+mod model_labels;
 mod onboarding;
 mod output_buffer;
 mod owner;
@@ -193,6 +194,7 @@ use self::interactive_sessions::*;
 use self::limit_forecast::*;
 use self::markdown::*;
 use self::messages::*;
+use self::model_labels::{model_label, model_labels};
 use self::onboarding::*;
 use self::output_buffer::*;
 #[cfg(test)]

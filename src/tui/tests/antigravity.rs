@@ -723,7 +723,7 @@ fn antigravity_open_chat_switches_using_the_pending_models_efforts() {
     app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
     app.composer.mode = ComposerMode::Interactive;
     app.composer.interactive_harness = InteractiveHarness::Antigravity;
-    assert!(render_to_text(&mut app, 160, 30).contains("Gemini 4 Neon / XHigh"));
+    assert!(render_to_text(&mut app, 160, 30).contains("Neon / XHigh"));
     check_effort_picker(
         &mut app,
         &["Automatic", "Low", "Medium", "High", "XHigh"],

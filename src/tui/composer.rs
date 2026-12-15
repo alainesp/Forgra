@@ -1299,11 +1299,7 @@ impl TuiApp {
                     &mut x,
                     y,
                     ComposerChip::Model,
-                    target_config
-                        .model
-                        .as_deref()
-                        .unwrap_or(unspecified)
-                        .to_owned(),
+                    model_label(target_config.model.as_deref().unwrap_or(unspecified)),
                 );
                 self.push_composer_header_separator(&mut spans, &mut x);
                 self.push_composer_control(
@@ -2166,42 +2162,10 @@ impl TuiApp {
         chip: ComposerChip,
         render: EditorPopoverRender<'_>,
     ) {
-        let effective_selected = render
-            .selected_entry
-            .or_else(|| matching_picker_entry(render.value, render.entries));
-        let show_value_line = effective_selected.is_none() && !render.value.trim().is_empty();
-        let lines = composer_editor_popover_lines(
-            render.value,
-            render.entries,
-            effective_selected,
-            show_value_line,
-            self.palette,
-        );
-        let height = (lines.len() as u16).saturating_add(2).clamp(5, 14);
-        let width = self.composer_popover_width(
-            chip,
-            render
-                .entries
-                .iter()
-                .map(|entry| entry.label.as_str())
-                .chain(std::iter::once(render.value)),
-            32,
-            76,
-        );
-        let popup = self.composer_dropdown_rect(chip, width, height, area);
-        self.push_popover_row_hits_from(
-            popup,
-            render.entries.len(),
-            u16::from(show_value_line),
-            render.hit_kind,
-        );
-        frame.render_widget(Clear, popup);
-        frame.render_widget(
-            Paragraph::new(lines)
-                .block(panel_block(render.title, self.palette))
-                .wrap(Wrap { trim: false }),
-            popup,
-        );
+        self.render_editor_popover(frame, render, |app, labels, height| {
+            let width = app.composer_popover_width(chip, labels.iter().copied(), 32, 76);
+            app.composer_dropdown_rect(chip, width, height, area)
+        });
     }
 
     fn render_composer_workflow_list_popover(
@@ -2250,43 +2214,11 @@ impl TuiApp {
         field: ComposerWorkflowField,
         render: EditorPopoverRender<'_>,
     ) {
-        let effective_selected = render
-            .selected_entry
-            .or_else(|| matching_picker_entry(render.value, render.entries));
-        let show_value_line = effective_selected.is_none() && !render.value.trim().is_empty();
-        let lines = composer_editor_popover_lines(
-            render.value,
-            render.entries,
-            effective_selected,
-            show_value_line,
-            self.palette,
-        );
-        let height = (lines.len() as u16).saturating_add(2).clamp(5, 14);
-        let width = self.composer_workflow_popover_width(
-            step_id,
-            field,
-            render
-                .entries
-                .iter()
-                .map(|entry| entry.label.as_str())
-                .chain(std::iter::once(render.value)),
-            32,
-            76,
-        );
-        let popup = self.composer_workflow_dropdown_rect(step_id, field, width, height, area);
-        self.push_popover_row_hits_from(
-            popup,
-            render.entries.len(),
-            u16::from(show_value_line),
-            render.hit_kind,
-        );
-        frame.render_widget(Clear, popup);
-        frame.render_widget(
-            Paragraph::new(lines)
-                .block(panel_block(render.title, self.palette))
-                .wrap(Wrap { trim: false }),
-            popup,
-        );
+        self.render_editor_popover(frame, render, |app, labels, height| {
+            let width =
+                app.composer_workflow_popover_width(step_id, field, labels.iter().copied(), 32, 76);
+            app.composer_workflow_dropdown_rect(step_id, field, width, height, area)
+        });
     }
 
     fn render_composer_workflow_title_menu_popover(
@@ -2665,7 +2597,10 @@ impl TuiApp {
                 ComposerWorkflowField::Model,
             ) {
                 entries.push(ComposerWorkflowTitleMenuEntry {
-                    label: format!("Model: {}", profile.model.as_deref().unwrap_or("")),
+                    label: format!(
+                        "Model: {}",
+                        model_label(profile.model.as_deref().unwrap_or(""))
+                    ),
                     action: ComposerWorkflowTitleMenuAction::EditModel,
                     trailing_action: None,
                 });
@@ -6453,7 +6388,7 @@ impl TuiApp {
         if !self.composer.image_attachments.is_empty()
             && let Err(error) = self.model_catalog.validate_image_input(harness, model)
         {
-            self.error_message = Some(error.to_string());
+            self.error_message = Some(image_input_message(error));
             return false;
         }
         true
@@ -6469,7 +6404,7 @@ impl TuiApp {
             && let Err(error) =
                 crate::task_runner::validate_workflow_image_input(target, graph, options)
         {
-            self.error_message = Some(format!("{error:#}"));
+            self.error_message = Some(image_input_message(error));
             return false;
         }
         true
@@ -6503,26 +6438,23 @@ impl TuiApp {
         let target_config = self.composer.active_target_config();
         if harness == InteractiveHarness::Antigravity {
             let catalog = self.composer_antigravity_catalog();
-            let mut entries =
-                picker_entries_for_models(harness.harness_kind(), catalog.models.clone());
-            if self.focused_acp_settings().is_none() {
-                for preset in target_config.model_presets {
-                    if let (Some(name), _) = catalog.antigravity_selection(Some(&preset), None) {
-                        push_composer_picker_entry(&mut entries, name);
-                    }
-                }
-            }
-            return entries;
+            let presets = target_config
+                .model_presets
+                .iter()
+                .filter(|_| self.focused_acp_settings().is_none())
+                .filter_map(|preset| catalog.antigravity_selection(Some(preset), None).0);
+            return picker_entries_for_models(
+                harness.harness_kind(),
+                catalog.models.clone(),
+                presets,
+            );
         }
-        let mut entries = model_picker_entries(
+        model_picker_entries(
             &self.model_catalog,
             harness.harness_kind(),
             Some(interactive_preset_role(self.composer.interactive_preset)),
-        );
-        for preset in target_config.model_presets {
-            push_composer_picker_entry(&mut entries, preset);
-        }
-        entries
+            target_config.model_presets,
+        )
     }
 
     fn effective_composer_target_config(
@@ -6961,17 +6893,11 @@ fn composer_preset_entries() -> Vec<String> {
         .collect()
 }
 
-pub(super) fn push_composer_picker_entry(entries: &mut Vec<PickerEntry>, value: String) {
-    let Some(value) = normalized_optional_value(Some(&value)) else {
-        return;
-    };
-    if entries.iter().any(|entry| entry.value == value) {
-        return;
+fn image_input_message(mut error: anyhow::Error) -> String {
+    if let Some(input) = error.downcast_mut::<crate::harness_catalog::UnsupportedImageInput>() {
+        input.model = model_label(&input.model);
     }
-    entries.push(PickerEntry {
-        label: value.clone(),
-        value,
-    });
+    format!("{error:#}")
 }
 
 fn normalize_audit_codebase_modules(
@@ -7884,31 +7810,6 @@ fn composer_workflow_title_text_range(title: &str) -> Option<(usize, usize)> {
         cursor = next;
     }
     start.map(|start| (start, end))
-}
-
-fn composer_editor_popover_lines(
-    value: &str,
-    entries: &[PickerEntry],
-    effective_selected: Option<usize>,
-    show_value_line: bool,
-    palette: ThemePalette,
-) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    if show_value_line {
-        lines.push(Line::from(Span::styled(
-            value.to_owned(),
-            palette.muted_style(),
-        )));
-    }
-    for (index, entry) in entries.iter().enumerate() {
-        let style = if Some(index) == effective_selected {
-            palette.selection_style()
-        } else {
-            palette.muted_style()
-        };
-        lines.push(Line::from(Span::styled(entry.label.clone(), style)));
-    }
-    lines
 }
 
 fn composer_workflow_title_menu_lines(

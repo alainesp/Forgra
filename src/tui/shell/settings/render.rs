@@ -91,7 +91,7 @@ impl TuiApp {
                         self.palette,
                     ),
                     settings_cell(
-                        profile.model.as_deref().unwrap_or(unspecified).to_owned(),
+                        model_label(profile.model.as_deref().unwrap_or(unspecified)),
                         selected && self.settings.selected_column == SettingsColumn::Model,
                         self.palette,
                     ),

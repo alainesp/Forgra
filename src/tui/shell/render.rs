@@ -1353,28 +1353,86 @@ impl TuiApp {
         frame.render_widget(paragraph, area);
     }
 
+    pub(in crate::tui) fn render_editor_popover(
+        &mut self,
+        frame: &mut Frame<'_>,
+        render: EditorPopoverRender<'_>,
+        place: impl FnOnce(&Self, &[&str], u16) -> Rect,
+    ) {
+        let selected = render
+            .selected_entry
+            .or_else(|| matching_picker_entry(render.value, render.entries));
+        let typed = (render.selected_entry.is_none() && !render.value.trim().is_empty())
+            .then_some(render.value);
+        let input_row = typed.filter(|_| selected.is_none());
+        let labels: Vec<_> = input_row
+            .into_iter()
+            .chain(render.entries.iter().enumerate().map(|(index, entry)| {
+                // Keep a typed match literal in its highlighted row. A different
+                // entry with the same short label must show its full ID too.
+                if typed.is_some() && selected == Some(index) {
+                    render.value
+                } else if typed == Some(entry.label.as_str()) && !entry.value.is_empty() {
+                    entry.value.as_str()
+                } else {
+                    entry.label.as_str()
+                }
+            }))
+            .collect();
+        let height = labels.len().saturating_add(2).clamp(5, 14) as u16;
+        let popup = place(self, &labels, height);
+        let width = usize::from(inner_panel_rect(popup).width);
+        let rows = labels.into_iter().map(|label| {
+            let line = Line::from(label);
+            // Edits append at the end. Scroll overflowing rows to the suffix
+            // while keeping each entry on exactly one clickable row.
+            if line.width() > width {
+                line.right_aligned()
+            } else {
+                line
+            }
+        });
+        let mut state = ListState::default().with_selected(selected);
+        frame.render_widget(Clear, popup);
+        frame.render_stateful_widget(
+            List::new(rows)
+                .style(self.palette.muted_style())
+                .highlight_style(self.palette.selection_style())
+                .block(panel_block(render.title, self.palette)),
+            popup,
+            &mut state,
+        );
+        // The literal input row is visible only when no entry is selected.
+        self.push_popover_row_hits_from(
+            popup,
+            state.offset()..render.entries.len(),
+            u16::from(input_row.is_some()),
+            render.hit_kind,
+        );
+    }
+
     pub(in crate::tui) fn push_popover_row_hits(
         &mut self,
         area: Rect,
         len: usize,
         hit_kind: fn(usize) -> PopoverHitKind,
     ) {
-        self.push_popover_row_hits_from(area, len, 0, hit_kind);
+        self.push_popover_row_hits_from(area, 0..len, 0, hit_kind);
     }
 
     pub(in crate::tui) fn push_popover_row_hits_from(
         &mut self,
         area: Rect,
-        len: usize,
+        indices: std::ops::Range<usize>,
         row_offset: u16,
         hit_kind: fn(usize) -> PopoverHitKind,
     ) {
         let inner = inner_panel_rect(area);
-        for index in 0..len {
+        for (row, index) in indices.enumerate() {
             let y = inner
                 .y
                 .saturating_add(row_offset)
-                .saturating_add(index as u16);
+                .saturating_add(row as u16);
             if y >= inner.y.saturating_add(inner.height) {
                 break;
             }

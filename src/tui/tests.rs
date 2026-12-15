@@ -3220,7 +3220,7 @@ fn task_detail_and_cost_views_price_saved_gpt_63_astra_usage() {
     assert_eq!(projected.known_usd, 0.80);
     let totals = &app.charts.cached_aggregation().unwrap().totals;
     assert_eq!(totals.known_cost_usd, 0.80);
-    let history = vec![run.clone(); 5];
+    let history = forecast_history_samples(run);
     let mut candidate = run.metadata.clone();
     candidate.steps[0].status = StepStatus::Pending;
     let bands = estimate_candidate_task_cost_bands(&history, &candidate, OffsetDateTime::now_utc());
@@ -3272,7 +3272,7 @@ fn acp_historical_retries_match_in_charts_forecasts_and_task_output() {
     let projected = &app.dashboard_task_projections[&metadata.id].cost;
     assert_eq!(projected.known_usd, 0.12);
     assert_eq!(projected.unpriced_usage.tokens_read, 40_000);
-    let history = vec![app.recent_task(metadata.id).unwrap().clone(); 5];
+    let history = forecast_history_samples(app.recent_task(metadata.id).unwrap());
     metadata.steps[0].status = StepStatus::Pending;
     let bands = estimate_candidate_task_cost_bands(&history, &metadata, now);
     assert_eq!(bands[0].band.mean_usd, 0.12);
@@ -3283,6 +3283,15 @@ fn acp_historical_retries_match_in_charts_forecasts_and_task_output() {
             && frame.contains("Assumed the requested model"),
         "{frame}"
     );
+}
+
+fn forecast_history_samples(run: &RecentTask) -> Vec<RecentTask> {
+    // Forecasts deduplicate repeated snapshots of the same task.
+    let mut history = vec![run.clone(); 5];
+    for sample in &mut history {
+        sample.metadata.id = uuid::Uuid::new_v4();
+    }
+    history
 }
 
 fn render_first_step_folder(app: &mut TuiApp, task_id: uuid::Uuid) -> String {
@@ -10308,6 +10317,57 @@ fn conflict_resolution_dialog_continue_resumes_and_block_blocks() {
     );
 }
 
+#[tokio::test]
+async fn failed_ask_plan_only_offers_retry_and_stop() {
+    let (_temp, root) = temp_git_root();
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+        "plan".into(),
+        vec![FakeAction::fail("planning failed".into()); 2],
+    )]));
+    let mut adapters = HarnessAdapterMap::new();
+    adapters.insert(HarnessKind::Codex, fake);
+    let runner = TaskRunner::new(crate::workflows::built_in_registry().unwrap(), adapters);
+    let waiting = runner
+        .start(
+            "ask",
+            WorkflowInput {
+                user_prompt: "Explain the project".into(),
+                target: root.clone(),
+                input: None,
+                image_attachments: vec![],
+            },
+            1,
+        )
+        .await
+        .unwrap();
+    let store = ArtifactStore::open(&root, waiting.task_id).unwrap();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.max_active_tasks = 0;
+    app.selected_task_card = Some(TaskCardSelection::Recent(waiting.task_id));
+    render_to_buffer(&mut app, 100, 30);
+    assert_eq!(
+        app.layout
+            .approval_button_hits
+            .iter()
+            .map(|hit| hit.button)
+            .collect::<Vec<_>>(),
+        [ApprovalButton::Retry, ApprovalButton::Block]
+    );
+    for key in ['a', 'c'] {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        assert!(app.error_message.is_none());
+        assert_eq!(
+            store.read_metadata().unwrap().status,
+            TaskStatus::WaitingForUser
+        );
+    }
+}
+
 #[test]
 fn failure_checkpoint_dialog_continue_retry_with_feedback_and_block_dispatch() {
     let (_continue_temp, continue_root) = temp_root();
@@ -10626,7 +10686,12 @@ fn approval_dialog_normalizes_persisted_block_action_prompt_to_stop() {
         let mut app = test_app(root);
         app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
 
-        let text = render_to_text(&mut app, 100, 30);
+        let buffer = render_to_buffer(&mut app, 100, 30);
+        let area = app.layout.approval_body_hit.as_ref().unwrap().text_area;
+        let text = buffer_area_text(&buffer, area)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
 
         assert!(text.contains(display_action), "{text}");
         assert!(!text.contains(legacy_action), "{text}");
@@ -14551,12 +14616,36 @@ fn step_failure_dialog_reason_wraps_at_word_boundaries() {
     }
 }
 
-#[test]
-fn completed_ask_run_enqueues_and_renders_markdown_result_dialog() {
-    let (_temp, root) = temp_root();
+#[tokio::test]
+async fn completed_ask_run_enqueues_and_renders_markdown_result_dialog() {
+    let (_temp, root) = temp_git_root();
     let mut app = test_app(root.clone());
     let answer = "# Result Heading\n\n- markdown bullet\n- second point";
-    let (task_id, task_dir) = write_completed_ask_task(&root, "ask", "Explain the diff", answer);
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan".into(),
+            vec![FakeAction::text("# Read the diff".into())],
+        ),
+        ("ask".into(), vec![FakeAction::text(answer.into())]),
+    ]));
+    let mut adapters = HarnessAdapterMap::new();
+    adapters.insert(HarnessKind::Codex, fake);
+    let runner = TaskRunner::new(crate::workflows::built_in_registry().unwrap(), adapters);
+    let outcome = runner
+        .start(
+            "ask",
+            WorkflowInput {
+                user_prompt: "Explain the diff".into(),
+                target: root.clone(),
+                input: None,
+                image_attachments: vec![],
+            },
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, TaskStatus::Completed);
+    let (task_id, task_dir) = (outcome.task_id, outcome.task_dir);
     let task_key = seed_active_task_for_finished_task(&mut app, task_id, task_dir.clone());
 
     finish_task_ok(&mut app, task_key, task_id, task_dir, TaskStatus::Completed);
@@ -40490,6 +40579,24 @@ fn restored_audit_codebase_extractor_preserves_request_and_stays_quiet() {
     );
 }
 
+fn assert_direct_audit_child(child: &TaskMetadata) {
+    assert_eq!(child.workflow_id, "ask");
+    let graph = child.graph.as_ref().unwrap();
+    assert_eq!(graph.steps().len(), 1);
+    let ask = graph.step("ask").unwrap();
+    assert!(ask.required_artifacts.is_empty());
+    assert_eq!(ask.prompt_catalog_id, "workflow.ask.audit");
+    assert_eq!(ask.harness_role, Some(HarnessRole::WorkflowAsk));
+    assert!(
+        child
+            .prompt_snapshot
+            .as_ref()
+            .unwrap()
+            .templates
+            .contains_key("workflow.ask.audit")
+    );
+}
+
 #[test]
 fn completed_audit_codebase_extractor_creates_normal_tasks_and_summary() {
     let (_temp, root) = temp_git_root();
@@ -40567,6 +40674,9 @@ fn completed_audit_codebase_extractor_creates_normal_tasks_and_summary() {
             .to_owned()
     });
     assert_eq!(child_tasks.len(), 11);
+    for child in &child_tasks {
+        assert_direct_audit_child(child);
+    }
     assert!(
         child_tasks
             .iter()
@@ -40780,6 +40890,9 @@ fn completed_deep_audit_codebase_extractor_creates_refiners_and_pairs_audits() {
     assert_eq!(inventory_tasks.len(), 1);
     assert_eq!(refiner_tasks.len(), 7);
     assert_eq!(audit_tasks.len(), 7);
+    for (child, _) in inventory_tasks.iter().chain(&audit_tasks) {
+        assert_direct_audit_child(child);
+    }
     assert!(refiner_tasks.iter().all(|(metadata, _)| {
         metadata.workflow_id == crate::workflows::AUDIT_CODEBASE_PROMPT_WORKFLOW_ID
             && metadata.parent_subtask.is_none()
@@ -41132,6 +41245,9 @@ fn for_each_literal_default_parallel_creates_non_serial_item_tasks_immediately()
         .iter()
         .map(|active| read_active_task_metadata(active))
         .collect::<Vec<_>>();
+    for task in &metadata {
+        assert!(crate::task_runner::is_required_ask_plan(task, "plan"));
+    }
     for (index, (metadata, item)) in metadata.iter().zip(["alpha", "beta", "gamma"]).enumerate() {
         let expected_prompt = format!("Review {item}");
         assert_eq!(metadata.status, TaskStatus::Queued);

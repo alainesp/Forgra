@@ -3640,6 +3640,11 @@ fn blocked_checkpoint_question(
             "Checkpoint was stopped. Continue to accept the artifact, retry it, or keep the task blocked."
                 .to_owned()
         }
+        UserQuestionPresentation::Failure { .. }
+            if crate::task_runner::is_required_ask_plan(&run.metadata, step_id) =>
+        {
+            "Ask requires a valid plan. Retry Plan or keep the task blocked.".to_owned()
+        }
         UserQuestionPresentation::Failure { .. } => format!(
             "Step failed: {block_reason}\nContinue to skip it, retry it, or keep the task blocked."
         ),
@@ -4206,7 +4211,7 @@ fn approval_dialog_title_line(
                 Span::styled(label.to_owned(), style),
             ])
         }
-        Some(CheckpointBody::Text(_)) | None => {
+        Some(CheckpointBody::Text(_) | CheckpointBody::RequiredPlanFailure(_)) | None => {
             let title = user_question_presentation_label(&question.presentation, has_active_tasks);
             Line::from(title)
         }
@@ -4289,7 +4294,7 @@ fn approval_dialog_body(
             }
             SelectableDialogBody::from_exact_text(Text::from(lines), body_width as usize)
         }
-        Some(CheckpointBody::Text(body)) => {
+        Some(CheckpointBody::Text(body) | CheckpointBody::RequiredPlanFailure(body)) => {
             if matches!(
                 question.presentation,
                 UserQuestionPresentation::ReviewApproval { .. }
@@ -4955,6 +4960,12 @@ fn approval_dialog_buttons_for_question(
             | UserQuestionPresentation::GitConflictResolution { .. }
     ) {
         return None;
+    }
+    if matches!(
+        question.checkpoint_body,
+        Some(CheckpointBody::RequiredPlanFailure(_))
+    ) {
+        return Some(&[ApprovalButton::Retry, ApprovalButton::Block]);
     }
     match (
         approval_question_supports_view_diffs(question),
@@ -7864,11 +7875,14 @@ impl TuiApp {
             }
             UserQuestionPresentation::Failure { step } => {
                 let display_question = approval_question_display_text(&question);
-                Some(CheckpointBody::Text(failure_checkpoint_body_text(
-                    run,
-                    step,
-                    display_question.as_ref(),
-                )))
+                let body = failure_checkpoint_body_text(run, step, display_question.as_ref());
+                Some(
+                    if crate::task_runner::is_required_ask_plan(&run.metadata, step) {
+                        CheckpointBody::RequiredPlanFailure(body)
+                    } else {
+                        CheckpointBody::Text(body)
+                    },
+                )
             }
             UserQuestionPresentation::GitConflictResolution { step } => {
                 let artifact_path = run
@@ -8736,6 +8750,12 @@ impl TuiApp {
         let key_id = user_question_key(question);
         match button {
             ApprovalButton::Continue => {
+                if matches!(
+                    question.checkpoint_body,
+                    Some(CheckpointBody::RequiredPlanFailure(_))
+                ) {
+                    return Ok(());
+                }
                 let blocking_override = blocking_review(question).is_some();
                 let result = if blocking_override {
                     override_blocking_review_approval(

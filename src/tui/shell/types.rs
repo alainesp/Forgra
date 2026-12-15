@@ -666,6 +666,7 @@ impl UserQuestionDialog {
 #[derive(Debug, Clone)]
 pub(in crate::tui) enum CheckpointBody {
     Text(String),
+    RequiredPlanFailure(String),
     Implementation(ImplementationResult),
     Review(crate::task_runner::ReviewCheckpoint),
     GitConflictResolution(GitConflictResolutionCheckpoint),

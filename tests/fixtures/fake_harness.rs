@@ -481,6 +481,11 @@ fn run_fake_codex_app_server(mode: &str) {
             if mode == "async-race" && turn_start_count == 2 {
                 continue;
             }
+            // Mixed-harness Ask runs Codex Plan before the scripted ACP questions.
+            if mode == "acp-questions" {
+                println!(r#"{{"method":"turn/completed","params":{{"turn":{{"id":{turn_id_json},"status":"completed","items":[{{"type":"plan","text":"Ask about the plan"}}]}}}}}}"#);
+                continue;
+            }
             if mode == "async-repair" {
                 if !line.contains("\"outputSchema\"") {
                     println!(r#"{{"method":"turn/completed","params":{{"turn":{{"id":{turn_id_json},"status":"completed","items":[{{"type":"plan","text":"Add a greeting"}}]}}}}}}"#);

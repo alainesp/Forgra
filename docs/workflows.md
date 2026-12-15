@@ -32,7 +32,7 @@ Graph construction rejects empty graphs, invalid or duplicate IDs, missing artif
 
 | ID | Shape and result |
 | --- | --- |
-| `ask` | One read-only Markdown step using the dedicated `ask` role. By default it writes `output.md` and completes automatically. A manual step override, including the TUI Manual preset, adds a generic completion checkpoint after the answer is saved. |
+| `ask` | Plan interviews the user as needed and writes `plan.md`. Ask investigates the repository and writes the answer to `output.md`. Both steps are read-only and advance automatically by default. |
 | `plan_implement_review` | `plan` -> `implement` -> `tests` -> `review` -> `git`. Plan writes `plan.md`. Plan, Implement, and Review have manual checkpoints by default. Implement edits the worktree, then Tests and Review inspect it. Git replays the patch onto the current target `HEAD` and produces commit-message JSON. |
 
 The verification step is now **Tests**. This rename breaks Rust source compatibility. Use `ToolSpec::RunTests`, `RunTestsResult`, `TestCommandResult`, `run_test_commands`, `tests_step`, `tests_artifact` and `test_summary`. Test commands include formatting, linting and builds. Implement captures edits without running a formatter.
@@ -52,7 +52,11 @@ After validating an Implement response, Forgra captures the patch, changed files
 
 If the Tests step includes `cargo fmt --check`, it runs against the edits as submitted. A formatting failure follows the usual test-failure recovery path. Automatic rework can send the failure back to Implement to correct the edits before the Tests step runs again.
 
-Newly prepared Ask tasks use the built-in `workflow.ask.ask` template unless a project override in `.forgra/prompts.json` takes precedence. The template places the user's text verbatim under `## User Prompt`, followed by `## Constraints` (read only, no repository edits) and `## Output Contract` (a non-empty Markdown answer). Resumed and retried tasks use the template frozen at preparation.
+New Ask tasks from the CLI, TUI, `/for-each`, trackers and automation use the same two steps. Plan uses `roles.plan` and the exact `workflow.plan_implement_review.plan` interview prompt, including project overrides. Its Markdown supplies the task title. Both steps receive attached images. A manual Plan checkpoint allows approval or revision with feedback. A manual Ask checkpoint opens after the answer is saved.
+
+The `workflow.ask.ask` template receives the latest completed `plan.md` as `{{plan}}`. The legacy `{{user_prompt}}` placeholder also receives the plan. Forgra does not append the original question. Each value is limited to 65,536 characters with a truncation notice. If a project override omits both placeholders, Forgra warns and uses the built-in answer template without changing `.forgra/prompts.json`.
+
+Preparation freezes the prompts and graph. Saved one-step Ask tasks still use their original request and frozen prompt. Generated `/audit-codebase` inventory and audit children, including deep audits, keep the `ask` ID and run a single direct Ask step using the separately editable `workflow.ask.audit` template.
 
 The Plan step and the interactive Plan preset share a default template. It places the user's request under `## User Prompt` and the guidance for asking questions under `## Interview Instructions`.
 
@@ -72,9 +76,9 @@ The hidden workflows remain ordinary validated workflow graphs. Deep-audit promp
 
 Harness profiles in `.forgra/config.json` can select `codex` or `antigravity`. The parser accepts `agy` as an Antigravity alias but writes and displays `antigravity`.
 
-The public Ask workflow has a standalone `roles.ask` mapping. When that mapping is absent, Ask uses its own Codex profile with `xhigh` reasoning and `ask_user` approval; it never falls back to `roles.plan`. Explicit Ask profiles, task role overrides, and step overrides follow the normal precedence. A trusted Ask profile with `approval_policy: "full_access"` gives Codex the effective `danger-full-access` sandbox and automatically approves supported command, file-change, and permission requests. Repository trust gates an untrusted Full Access profile back to Ask the User and records the role warning. Model user-input questions remain interactive.
+The answer step has a standalone `roles.ask` mapping. When that mapping is absent, Ask uses its own Codex profile with `xhigh` reasoning and `ask_user` approval; it never falls back to `roles.plan`. Explicit Ask profiles, task role overrides, and step overrides follow the normal precedence. A trusted Ask profile with `approval_policy: "full_access"` gives Codex the effective `danger-full-access` sandbox and automatically approves supported command, file-change, and permission requests. Repository trust gates an untrusted Full Access profile back to Ask the User and records the role warning. Model user-input questions remain interactive.
 
-- Codex workflow steps always use `codex app-server --stdio`; Ask uses the default collaboration mode rather than Plan mode.
+- Codex workflow steps always use `codex app-server --stdio`; the Ask workflow uses Plan mode for the interview and default collaboration mode for the answer.
 - Every Antigravity role runs through `agy acp`. Markdown planning steps select the session’s plan mode and follow the [Antigravity Plan interview](#antigravity-plan-interview) rules. Forgra validates artifacts locally and captures implementation patches from Git.
 - With `model` and `effort` unset, a new Antigravity session selects Gemini 4 Neon and then High from the choices agy advertises. If Neon lacks High, Forgra keeps Neon's current effort. If agy omits Neon, it keeps the session's model and effort. A role or step can override either field. Unavailable explicit choices report an error before the prompt runs. When a step resumes, Forgra restores the session's saved model and effort before sending the next prompt.
 - Install a CLI with ACP v1 support and use a personal Google Account for `agy acp --login`. With Full Access, fresh and resumed steps run `agy acp --dangerously-skip-permissions`. With Auto or Ask the User, read-only steps run with `--sandbox`. Read-only instructions and the runner’s file-change checks apply under every policy. [Antigravity ACP guide](https://antigravity.google/docs/ide/extensions/acp/)
@@ -86,7 +90,7 @@ The public Ask workflow has a standalone `roles.ask` mapping. When that mapping 
 
 `TaskOptions` can override a single task's step harness, model, effort, Codex sandbox, automation mode, skill, tests, and role profile. It also carries dependencies, labels, serial/subtask state, tracker source, images, and delivery settings. The durable options snapshot is restored for start, resume, retry, checkpoint answers, and harness-question answers. Effective invocation metadata records runtime overrides.
 
-Only newly compiled Ask graphs carry `harness_role: "ask"`. Existing task graphs that persisted the former Plan profile-selector retain their lookup-only behavior, including stripped inherited approval/sandbox policy; loading configuration or task state does not migrate or reinterpret them.
+Current Ask answer steps carry `harness_role: "ask"`. Existing task graphs that persisted the former Plan profile-selector retain their lookup-only behavior, including stripped inherited approval/sandbox policy; loading configuration or task state does not migrate or reinterpret them.
 
 The registry excludes `triage`, `__auto_learn` and `__subtask_planner`. Historical planner tasks may resume from their embedded graph and render `workflow.__subtask_planner.plan_subtasks` only from their persisted prompt snapshot. The current prompt catalog has no active definition for that ID, so old configured overrides are inert orphan entries. Planner completion has no review or group-creation follow-up.
 
@@ -108,7 +112,7 @@ Only a complete, nonempty response wrapped in `<forgra_plan>` and `</forgra_plan
 
 An unclear, empty, or malformed reply gets one clarification prompt in the same session. This limit survives process restarts. A user answer resets the allowance. Two consecutive unclear replies fail Plan and stop the task without automatic retries. The transcript and worktree remain available, and Implement stays pending. Use `forgra task retry-step <task-id> plan` to start a fresh interview.
 
-These rules apply when Plan executes, including explicit retries. The [interview tests](../src/harness_adapters/tests/acp_plan.rs) cover cancellation, process retries and session restoration. Resume retains previously completed plans. Ask, interactive chats, Codex, and JSON extraction keep their existing output contracts.
+These rules apply when Plan executes, including explicit retries. The [interview tests](../src/harness_adapters/tests/acp_plan.rs) cover cancellation, process retries and session restoration. Resume retains previously completed plans. The Ask answer step, interactive chats, Codex, and JSON extraction keep their existing output contracts.
 
 ### Upgrading a workspace that used opencode or claude
 
@@ -216,11 +220,11 @@ Lifecycle revision, review/test rework, retry feedback, clarification answers, a
 
 Manual checkpoints are attached to completed steps, after the artifact is durable. Plan, review, tests/failure, conflict-resolution, and generic checkpoints use distinct presentations but the same durable question mechanism. A blocking automatic Review can send work back to Implement once per review step. Another blocking result opens a checkpoint. Automatic test rework allows one automatic rework per review-rework cycle (capped at three per task), and failed-tests checkpoints warn when configured delivery queue tests include the same failing command.
 
-- CLI checkpoint `--accept` resumes after a successful decision. It skips a failed step. A blocking review refuses plain acceptance. Choose rework or explicitly override in the TUI, which records a delivery warning.
+- CLI checkpoint `--accept` resumes after a successful decision. It normally skips a failed step. Ask requires a non-empty plan, so after Plan exhausts its retries, choose retry or stop. Forgra rejects `--accept` for this failure. A blocking review refuses plain acceptance. Choose rework or explicitly override in the TUI, which records a delivery warning.
 - CLI `--reject [feedback]` or `--reject-file <path>` resumes after resetting Plan, a generic step or a failed step for retry. Rejection of Review or failed Tests records rework and resets Implement and its descendants. Conflict checkpoints reject this action.
 - `--dismiss` leaves the task blocked.
 - CLI `--answer-json` and `--answer-file` record ask-user or harness input without resuming. Answer any remaining questions, then run `forgra task resume <task_id>`. Live TUI dialogs can return answers to the waiting worker directly.
-- `task retry-step` normally resets only the requested step and visits it and unfinished steps with the saved options. Other completed or skipped steps stay terminal. For a blocked failed test, retrying Tests or its implementation can instead start test rework from Implement. An explicit git-step retry replays the latest durable `original.patch`, including after a completed task released its pooled worktree, before applying the normal stale-HEAD, conflict, path-scope, test, and delivery safeguards.
+- `task retry-step` normally resets only the requested step and visits it and unfinished steps with the saved options. In Ask, retrying Plan also resets Ask and regenerates the answer. Retrying Ask alone reuses the latest completed plan. Earlier executions stay on disk. For a blocked failed test, retrying Tests or its implementation can instead start test rework from Implement. An explicit git-step retry replays the latest durable `original.patch`, including after a completed task released its pooled worktree, before applying the normal stale-HEAD, conflict, path-scope, test, and delivery safeguards.
 
 Continuing from a failed step marks that step skipped. Downstream model prompts render a visible `Step skipped; no artifact produced.` marker for a skipped required artifact instead of opening a nonexistent file; a missing artifact from any completed or otherwise non-skipped prerequisite remains an error.
 

@@ -157,6 +157,24 @@ fn acp_full_access_plan_grants_ten_commands_and_pauses_only_for_the_planning_que
 }
 
 #[test]
+fn ask_runs_plan_then_answers_and_returns_only_the_latest_answer_artifact() {
+    let ws = Workspace::new();
+    let answer = ws.run(&["ask", "Explain the repository", "--json"], None);
+    assert_eq!(answer["status"], "completed", "{answer}");
+    assert_eq!(answer["answer"], "Gemini ACP response");
+    assert_eq!(answer["artifact"], "02-ask/output.md");
+    let dir = Path::new(answer["task_dir"].as_str().unwrap());
+    assert!(dir.join("01-plan/plan.md").exists());
+    let id = answer["task_id"].as_str().unwrap();
+    let retry = ws.run(&["task", "retry-step", id, "plan", "--json"], None);
+    assert_eq!(retry["status"], "completed", "{retry}");
+    assert!(retry.get("answer").is_none());
+    assert!(dir.join("03-plan/plan.md").exists());
+    assert!(dir.join("04-ask/output.md").exists());
+    assert!(dir.join("02-ask/output.md").exists());
+}
+
+#[test]
 fn acp_permission_survives_restart_and_changed_action_needs_a_fresh_answer() {
     let ws = Workspace::new();
     let first = ws.run(
@@ -183,6 +201,7 @@ fn acp_permission_survives_restart_and_changed_action_needs_a_fresh_answer() {
     assert_eq!(reports[0]["model"], "Gemini Probe");
     assert!(metadata["steps"][0]["usage"].is_null());
     let step = metadata["steps"][0]["id"].as_str().unwrap();
+    assert_eq!(step, "plan");
     let answer = [
         "task",
         "answer",
@@ -198,6 +217,7 @@ fn acp_permission_survives_restart_and_changed_action_needs_a_fresh_answer() {
     assert_eq!(ws.run(&answer, None)["status"], "stopped");
     let finished = ws.run(&["task", "resume", id, "--json"], Some("Cargo.toml"));
     assert_eq!(finished["status"], "completed", "{finished}");
+    assert!(finished.get("answer").is_none());
     let metadata: Value =
         serde_json::from_slice(&fs::read(dir.join("task.json")).unwrap()).unwrap();
     let reports = metadata["steps"][0]["request_usage"].as_array().unwrap();

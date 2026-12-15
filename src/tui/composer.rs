@@ -5808,12 +5808,10 @@ impl TuiApp {
         };
         let inventory_options = batch.request.options.clone().with_serial(false);
         let inventory_outcome = TaskRunner::new(built_in_registry()?, HarnessAdapterMap::real())
-            .prepare_start_with_storage_base(
-                "ask",
+            .prepare_audit_child(
                 inventory_input.clone(),
-                1,
                 inventory_options.clone(),
-                Some(&self.state_dir),
+                &self.state_dir,
             )?;
         child_task_refs.push(AuditCodebaseTaskRef {
             task_id: inventory_outcome.task_id,
@@ -5941,13 +5939,7 @@ impl TuiApp {
                     .with_depends_on(depends_on)
                     .with_serial(false);
                 let outcome = TaskRunner::new(built_in_registry()?, HarnessAdapterMap::real())
-                    .prepare_start_with_storage_base(
-                        "ask",
-                        input.clone(),
-                        1,
-                        options.clone(),
-                        Some(&self.state_dir),
-                    )?;
+                    .prepare_audit_child(input.clone(), options.clone(), &self.state_dir)?;
                 child_task_refs.push(AuditCodebaseTaskRef {
                     task_id: outcome.task_id,
                     title: title.clone(),

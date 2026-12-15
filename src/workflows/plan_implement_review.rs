@@ -32,7 +32,7 @@ impl Workflow for PlanImplementReviewWorkflow {
     fn graph(&self, _input: &WorkflowInput) -> Result<WorkflowGraph> {
         WorkflowGraph::builder()
             .steps([
-                plan_step(),
+                super::helpers::plan_step(StepAutomationMode::Manual)?,
                 implement_step(),
                 tests_step(),
                 review_step(),
@@ -41,21 +41,6 @@ impl Workflow for PlanImplementReviewWorkflow {
             .final_step(GIT_STEP)
             .build()
     }
-}
-
-fn plan_step() -> Step {
-    static_step(Step::harness_markdown(
-        PLAN_STEP,
-        HarnessKind::Codex,
-        "workflow.plan_implement_review.plan",
-        Vec::new(),
-        StepMode::ReadOnly,
-        HARNESS_STEP_TIMEOUT,
-        PermissionPosture::ReadOnly,
-    ))
-    .with_description("Create the implementation plan for approval")
-    .with_harness_role(HarnessRole::WorkflowPlan)
-    .with_automation(StepAutomationMode::Manual)
 }
 
 fn implement_step() -> Step {

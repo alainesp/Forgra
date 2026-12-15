@@ -20,6 +20,7 @@ const PROMPT_CATEGORY_ORDER: &[&str] = &[
 
 const WORKFLOW_PROMPT_ORDER: &[&str] = &[
     "workflow.ask.ask",
+    "workflow.ask.audit",
     "workflow.plan_implement_review.plan",
     "workflow.plan_implement_review.implement",
     "workflow.plan_implement_review.review_v3",
@@ -2679,7 +2680,7 @@ mod tests {
 
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.open_prompt_settings();
-        assert_eq!(app.filtered_prompt_entries().len(), 29);
+        assert_eq!(app.filtered_prompt_entries().len(), 30);
         app.settings.prompts.filter = "shared.plan".to_owned();
         app.load_selected_prompt_draft(0).unwrap();
         assert!(app.settings.prompts.source_mixed);

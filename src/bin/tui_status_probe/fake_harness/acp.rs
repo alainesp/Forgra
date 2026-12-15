@@ -127,7 +127,11 @@ pub(super) fn run_fake_acp(record_path: &OsStr) -> Result<()> {
                     update(
                         json!({"sessionUpdate":"tool_call_update","toolCallId":"write","status":"completed","content":[{"type":"diff","path":"result.txt","oldText":"old","newText":"new"}]}),
                     );
-                    if !partial_edit && !resolving_conflict && !commit_message_permission {
+                    if !plan_mode
+                        && !partial_edit
+                        && !resolving_conflict
+                        && !commit_message_permission
+                    {
                         update(
                             json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial answer\n"}}),
                         );
@@ -187,6 +191,8 @@ pub(super) fn run_fake_acp(record_path: &OsStr) -> Result<()> {
                         "commit message permission declined"
                     );
                     fake_json_value_for_schema(Some("CommitMessage")).to_string()
+                } else if plan_mode {
+                    "<forgra_plan>Inspect the selected file</forgra_plan>".to_owned()
                 } else {
                     "finished".to_owned()
                 };

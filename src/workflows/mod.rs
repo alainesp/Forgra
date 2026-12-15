@@ -13,6 +13,7 @@ use crate::registry::WorkflowRegistry;
 use self::types::Workflow;
 
 pub use self::ask::ASK_WORKFLOW_ID;
+pub(crate) use self::ask::audit_graph;
 pub use self::audit_codebase_modules::{
     AUDIT_CODEBASE_MODULES_STEP_ID, AUDIT_CODEBASE_MODULES_WORKFLOW_ID,
 };

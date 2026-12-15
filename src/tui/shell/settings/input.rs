@@ -193,20 +193,40 @@ impl TuiApp {
                 let role = self.selected_settings_role();
                 let profile = self.effective_role_profile(role);
                 let entries = self.harness_picker_entries(profile.harness);
+                let count = entries.len() + usize::from(role == HarnessRole::Fast);
                 match key.code {
                     KeyCode::Esc => {}
                     KeyCode::Down | KeyCode::Tab => {
-                        selected = next_index(selected, entries.len());
+                        selected = next_index(selected, count);
                         self.settings.popover = Some(SettingsPopover::Harness { selected });
                     }
                     KeyCode::Up | KeyCode::BackTab => {
-                        selected = previous_index(selected, entries.len());
+                        selected = previous_index(selected, count);
                         self.settings.popover = Some(SettingsPopover::Harness { selected });
                     }
                     KeyCode::Enter => {
                         if !self.ensure_workspace_owner("update settings profile") {
                             self.settings.popover = Some(SettingsPopover::Harness { selected });
                             return;
+                        }
+                        if role == HarnessRole::Fast {
+                            let enabled = selected < entries.len();
+                            if enabled != self.forgra_config.implement_eta.enabled {
+                                if let Err(error) = crate::harness_config::set_implement_eta_enabled(
+                                    &self.state_dir,
+                                    enabled,
+                                ) {
+                                    self.status_message =
+                                        Some(format!("Could not save Fast setting: {error}"));
+                                    return;
+                                }
+                                self.invalidate_pending_project_refresh();
+                                self.forgra_config.implement_eta.enabled = enabled;
+                                self.harness_limits_refresh_due = true;
+                            }
+                            if !enabled || entries[selected] == profile.harness {
+                                return;
+                            }
                         }
                         if let Some(harness) = entries.get(selected).copied() {
                             let mut profile = self.settings_edit_profile(role);

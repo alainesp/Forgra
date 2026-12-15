@@ -16,7 +16,6 @@ use crate::artifacts::{
     RequestUsageRecord, StepUsageMetrics, TranscriptEvent, read_json, write_json,
 };
 use crate::bounded_process::{AsyncProcessTree, ProcessTermination, configure_async_process_group};
-use crate::harness_adapters::eta::EtaController;
 use crate::harness_adapters::{HarnessOptions, HarnessUserQuestion};
 use crate::harness_catalog::{
     ANTIGRAVITY_DEFAULT_EFFORT, ANTIGRAVITY_DEFAULT_MODEL, HarnessCatalogEntry,
@@ -292,9 +291,6 @@ impl Session {
 }
 
 pub(crate) trait Host {
-    fn start_eta(&self) -> EtaController {
-        EtaController::default()
-    }
     fn live_usage(&self) -> Option<live_usage::LiveUsageHandle> {
         None
     }
@@ -852,7 +848,6 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
         turn.prompt,
     );
     host.prompt_sent()?;
-    let mut eta = host.start_eta();
     let mut result = Outcome::default();
     let mut dialogs = VecDeque::<AcpDialog>::new();
     let mut pending: Option<(AcpDialog, PendingAnswer)> = None;
@@ -862,8 +857,6 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     let mut idle_recoveries = 0;
     let idle_timeout = host.idle_timeout();
     let mut last_activity = tokio::time::Instant::now();
-    let mut new_message = false;
-    let mut drain_deadline = None;
     loop {
         let finished = outstanding_prompts.is_empty()
             && pending.is_none()
@@ -876,39 +869,17 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
             flush_agent_text(host, pending_text)?;
             result.usage.tool_calls = calls.len() as u64;
         }
-        eta.pause(pending.is_some() || !dialogs.is_empty());
         if pending.is_none()
             && let Some(dialog) = dialogs.pop_front()
         {
             let answer = host.question(&dialog)?;
             pending = Some((dialog, answer));
         }
-        // Antigravity may close the primary RPC before sending its final
-        // message. Once the result is complete, freeze it for the entire
-        // drain, even if a late steer sends prose or is declined.
-        if drain_deadline.is_none()
-            && !outstanding_prompts.is_empty()
-            && outstanding_prompts
-                .values()
-                .all(|kind| *kind == PromptKind::Eta)
-            && parse_json_output(&result.text).is_some_and(|v| v.is_object())
-        {
-            drain_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2));
-        }
-        let draining_eta = drain_deadline.is_some() && !finished && pending.is_none();
-        let eta_deadline = eta.deadline().filter(|_| drain_deadline.is_none());
         let idle_deadline = idle_timeout.and_then(|timeout| last_activity.checked_add(timeout));
         let event = tokio::select! {
             biased;
             _=token.cancelled()=>TurnEvent::Cancel,
-            action = async {
-                let has_result = eta.listening() && parse_json_output(&result.text).is_some_and(|v| v.is_object());
-                if let Some(prompt) = eta.continuation(has_result) {
-                    Ok(PromptAction::Continue(prompt))
-                } else {
-                    host.finish_prompt(&mut result.text).await
-                }
-            }, if finished => match action? {
+            action = host.finish_prompt(&mut result.text), if finished => match action? {
                 PromptAction::Complete => return Ok(result),
                 PromptAction::Pause(question) => {
                     result.question = Some(question);
@@ -934,54 +905,19 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     ))?;
                     TurnEvent::Prompt(PromptKind::Steer, input)
                 },
-            _=async { tokio::time::sleep_until(idle_deadline.unwrap()).await }, if !finished && !draining_eta && idle_deadline.is_some() && pending.is_none() => {
-                eta.record_threshold();
+            _=async { tokio::time::sleep_until(idle_deadline.unwrap()).await }, if !finished && idle_deadline.is_some() && pending.is_none() => {
                 let continuation = host.recover_idle(idle_recoveries)?;
                 idle_recoveries += 1;
                 TurnEvent::Prompt(PromptKind::Recovery, continuation)
             },
-            _=async { tokio::time::sleep_until(eta_deadline.unwrap()).await }, if !finished && eta_deadline.is_some() => {
-                let Some(prompt) = eta.due() else {
-                    continue;
-                };
-                TurnEvent::Prompt(PromptKind::Eta, prompt)
-            },
-            _=async { tokio::time::sleep_until(drain_deadline.unwrap()).await }, if draining_eta => {
-                outstanding_prompts.clear();
-                continue;
-            },
-            msg=client.read(), if !finished=>match msg {
-                Err(_) if draining_eta => {
-                    outstanding_prompts.clear();
-                    continue;
-                }
-                msg => TurnEvent::Message(msg?),
-            },
+            msg=client.read(), if !finished => TurnEvent::Message(msg?),
         };
-        let eta_traffic = match &event {
-            TurnEvent::Prompt(PromptKind::Eta, _) => true,
-            TurnEvent::Message(msg) if msg.get("method").is_none() => {
-                msg["id"]
-                    .as_u64()
-                    .and_then(|id| outstanding_prompts.get(&id))
-                    == Some(&PromptKind::Eta)
-            }
-            _ => false,
-        };
-        if !eta_traffic {
-            last_activity = tokio::time::Instant::now();
-        }
+        last_activity = tokio::time::Instant::now();
         match event {
             TurnEvent::Prompt(kind, input) => {
                 let params = json!({"sessionId":session.session_id, "prompt":[{"type":"text","text":input}]});
                 invalidate_balance(&turn, host, &mut session)?;
-                let id = match client.start("session/prompt", params).await {
-                    Err(_) if kind == PromptKind::Eta => {
-                        eta.disable();
-                        continue;
-                    }
-                    result => result?,
-                };
+                let id = client.start("session/prompt", params).await?;
                 usage.start_prompt(
                     id,
                     &session,
@@ -990,8 +926,6 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     &input,
                 );
                 if kind == PromptKind::Primary {
-                    drain_deadline = None;
-                    eta.new_turn();
                     host.prompt_sent()?;
                 }
                 outstanding_prompts.insert(id, kind);
@@ -1000,7 +934,6 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     .await?;
             }
             TurnEvent::Cancel => {
-                eta.disable();
                 let _=tokio::time::timeout(Duration::from_secs(1),client.send(json!({"method":"session/cancel","params":{"sessionId":session.session_id}}))).await;
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
                 while !outstanding_prompts.is_empty()
@@ -1036,17 +969,6 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     if let Some(reply_id) = msg["id"].as_u64()
                         && let Some(kind) = outstanding_prompts.remove(&reply_id)
                     {
-                        if kind == PromptKind::Eta {
-                            if msg.get("error").is_some()
-                                || msg["result"]["stopReason"] != "end_turn"
-                            {
-                                eta.disable();
-                            }
-                            usage
-                                .publish(&mut result, &turn, &mut session, host)
-                                .await?;
-                            continue;
-                        }
                         let done = match response(&msg, "session/prompt") {
                             Err(error) if kind == PromptKind::Steer => {
                                 usage
@@ -1120,51 +1042,25 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                                 .filter(|s| !s.is_empty())
                             {
                                 usage.observe_text(u, &outstanding_prompts, s);
-                                // The steer can also reply before the primary
-                                // acknowledgement. Its text must not displace
-                                // an already complete implementation.
-                                if drain_deadline.is_some()
-                                    || (outstanding_prompts
-                                        .values()
-                                        .any(|kind| *kind == PromptKind::Eta)
-                                        && parse_json_output(&result.text)
-                                            .is_some_and(|v| v.is_object()))
-                                {
-                                    continue;
-                                }
                                 let message_id = u["messageId"].as_str();
                                 if message_id
                                     .is_some_and(|id| assistant_message.as_deref() != Some(id))
                                 {
                                     flush_agent_text(host, pending_text)?;
-                                    eta.reset_message();
-                                    new_message = true;
+                                    result.text.clear();
                                 }
                                 if let Some(id) = message_id {
                                     assistant_message = Some(id.to_owned());
                                 }
-                                // A steer can complete after the original RPC.
-                                // Keep the last result until a real message replaces it.
-                                let visible = eta.filter(s);
-                                if visible.is_empty()
-                                    || (eta.listening() && new_message && visible.trim().is_empty())
-                                {
-                                    continue;
-                                }
-                                if new_message {
-                                    result.text.clear();
-                                    new_message = false;
-                                }
-                                result.text.push_str(&visible);
-                                emit_agent_chunk(host, pending_text, &visible)?;
+                                result.text.push_str(s);
+                                emit_agent_chunk(host, pending_text, s)?;
                             }
                         }
                         Some("tool_call" | "tool_call_update") => {
-                            if u["sessionUpdate"] == "tool_call" && drain_deadline.is_none() {
+                            if u["sessionUpdate"] == "tool_call" {
                                 flush_agent_text(host, pending_text)?;
                                 result.text.clear();
                                 assistant_message = None;
-                                eta.reset_message();
                             }
                             if let Some(id) = u["toolCallId"].as_str() {
                                 let state = calls.entry(id.to_owned()).or_insert_with(|| json!({}));
@@ -1198,7 +1094,6 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PromptKind {
     Primary,
-    Eta,
     Steer,
     Recovery,
 }

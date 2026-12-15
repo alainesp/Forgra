@@ -29387,11 +29387,18 @@ async fn onboarding_auto_codex_apply_trusts_profiles_and_refreshes_settings_appr
         .lines()
         .filter(|line| line.contains("Codex") && line.contains("Full Access"))
         .count();
-    assert_eq!(full_access_rows, settings_roles().len(), "{text}");
+    assert_eq!(full_access_rows, settings_roles().len() - 1, "{text}");
     assert!(!text.contains("(ignored)"), "{text}");
 
     app.settings.selected_column = SettingsColumn::Approval;
     for (row, info) in settings_roles().iter().enumerate() {
+        if info.role == HarnessRole::Fast {
+            assert!(trust["profiles"][info.id].is_null());
+            app.settings.selection = SettingsSelection::Role(row);
+            app.open_settings_popover_for_column();
+            assert!(app.settings.popover.is_none());
+            continue;
+        }
         assert!(
             trust["profiles"][info.id].is_string(),
             "missing profile trust for {}: {trust}",
@@ -34347,6 +34354,47 @@ fn refresh_key_reloads_tui_config() {
     assert_eq!(app.icon_mode, IconMode::Ascii);
     assert_eq!(app.palette, ThemePalette::light());
     assert_eq!(app.footer_config.fields, [FooterField::WorkspacePath]);
+}
+
+#[test]
+fn settings_fast_off_preserves_selection_and_read_only_approval() {
+    use crate::harness_adapters::CodexServiceTier;
+    let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        r#"{"roles":{"fast":"quick"},"harness_profiles":{"quick":{"harness":"codex","model":"custom","effort":"high","codex_service_tier":"standard"}}}"#,
+    );
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Settings);
+    let row = settings_roles()
+        .iter()
+        .position(|info| info.role == HarnessRole::Fast)
+        .unwrap();
+    app.settings.selection = SettingsSelection::Role(row);
+    app.settings.selected_column = SettingsColumn::Approval;
+    app.open_settings_popover_for_column();
+    assert!(app.settings.popover.is_none());
+    app.settings.selected_column = SettingsColumn::Harness;
+    for (key, enabled) in [(KeyCode::Down, false), (KeyCode::Up, true)] {
+        app.open_settings_popover_for_column();
+        for _ in 0..app.harness_picker_entries(HarnessKind::Codex).len() {
+            app.handle_settings_popover_key(KeyEvent::new(key, KeyModifiers::NONE));
+        }
+        app.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let config = crate::harness_config::load_validated_forgra_config(&root).unwrap();
+        assert_eq!(config.implement_eta.enabled, enabled);
+        assert_eq!(config.roles[&HarnessRole::Fast], "quick");
+        let profile = &config.harness_profiles["quick"];
+        assert_eq!(profile.model.as_deref(), Some("custom"));
+        assert_eq!(profile.effort.as_deref(), Some("high"));
+        assert_eq!(profile.codex_service_tier, Some(CodexServiceTier::Standard));
+        let text = render_to_text(&mut app, 140, 40);
+        let line = text
+            .lines()
+            .find(|line| line.contains("fast") && line.contains("Read-only"))
+            .unwrap();
+        assert_eq!(line.contains("Off"), !enabled);
+    }
 }
 
 #[test]

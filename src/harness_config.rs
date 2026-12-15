@@ -25,7 +25,7 @@ const DEFAULT_ROLE_HARNESS: HarnessKind = HarnessKind::Codex;
 const CODEX_WORKFLOW_DEEP_REASONING_EFFORT: &str = "xhigh";
 pub const DEFAULT_QUEUE_TEST_TIMEOUT_SECONDS: u64 = 60 * 30;
 
-pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 6] = [
+pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 7] = [
     HarnessRoleInfo {
         role: HarnessRole::Git,
         id: "git",
@@ -56,10 +56,28 @@ pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 6] = [
         id: "review",
         default_harness: DEFAULT_ROLE_HARNESS,
     },
+    HarnessRoleInfo {
+        role: HarnessRole::Fast,
+        id: "fast",
+        default_harness: DEFAULT_ROLE_HARNESS,
+    },
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImplementEtaConfig {
+    pub enabled: bool,
+}
+
+impl Default for ImplementEtaConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ForgraConfig {
+    pub implement_eta: ImplementEtaConfig,
     pub harnesses: HarnessesConfig,
     pub harness_profiles: BTreeMap<String, HarnessProfile>,
     pub roles: BTreeMap<HarnessRole, String>,
@@ -265,6 +283,8 @@ fn default_worktree_reuse() -> bool {
 #[serde(deny_unknown_fields)]
 struct RawForgraConfig {
     #[serde(default)]
+    implement_eta: ImplementEtaConfig,
+    #[serde(default)]
     harnesses: RawHarnessesConfig,
     #[serde(default)]
     harness_profiles: BTreeMap<String, RawHarnessProfile>,
@@ -348,6 +368,7 @@ pub fn parse_forgra_config(text: &str) -> Result<ForgraConfig> {
     validate_queue_config(&raw.queue)?;
 
     Ok(ForgraConfig {
+        implement_eta: raw.implement_eta,
         harnesses,
         harness_profiles,
         roles,
@@ -421,6 +442,13 @@ pub fn config_path(base: &Utf8Path) -> Utf8PathBuf {
     forgra_root(base).join("config.json")
 }
 
+pub fn set_implement_eta_enabled(base: &Utf8Path, enabled: bool) -> Result<()> {
+    let path = config_path(base);
+    let (mut root, _) = read_mutable_config_root(&path)?;
+    root["implement_eta"]["enabled"] = enabled.into();
+    write_config_root(&path, &root)
+}
+
 pub fn update_role_profile(
     base: &Utf8Path,
     role: HarnessRole,
@@ -428,7 +456,15 @@ pub fn update_role_profile(
 ) -> Result<HarnessProfile> {
     let path = config_path(base);
     let (mut root, config) = read_mutable_config_root(&path)?;
-    let profile_name = profile_name_for_role_or_default(&config, role);
+    let mut profile_name = profile_name_for_role_or_default(&config, role);
+    // Older projects can already use "fast" for a workflow profile.
+    if role == HarnessRole::Fast && !config.roles.contains_key(&role) {
+        let mut suffix = 2;
+        while config.harness_profiles.contains_key(&profile_name) {
+            profile_name = format!("fast-{suffix}");
+            suffix += 1;
+        }
+    }
     let mut profile = config
         .harness_profiles
         .get(&profile_name)
@@ -470,7 +506,10 @@ pub fn update_onboarding_forgra_config(
     write_enabled_harnesses_to_root(&mut root, enabled_harnesses)?;
     write_queue_tests_to_root(&mut root, queue_tests)?;
     write_project_environment_setup_to_root(&mut root, project_environment_setup)?;
-    for info in HARNESS_ROLE_INFOS {
+    for info in HARNESS_ROLE_INFOS
+        .into_iter()
+        .filter(|info| info.role != HarnessRole::Fast)
+    {
         let profile_name = profile_name_for_role_or_default(&config, info.role);
         let mut profile = config
             .harness_profiles
@@ -701,9 +740,19 @@ pub fn profile_name_for_role_or_default(config: &ForgraConfig, role: HarnessRole
 }
 
 pub fn profile_for_role_or_default(config: &ForgraConfig, role: HarnessRole) -> HarnessProfile {
-    profile_for_role(config, role)
+    let mut profile = profile_for_role(config, role)
         .cloned()
-        .unwrap_or_else(|| default_profile_for_role(role))
+        .unwrap_or_else(|| default_profile_for_role(role));
+    if role == HarnessRole::Fast {
+        let enabled = &config.harnesses.enabled;
+        if !enabled.is_empty() && !enabled.contains(&profile.harness) {
+            profile = default_profile_for_role(role);
+            profile.harness = enabled[0];
+        }
+        profile.approval_policy = Some(ApprovalPolicy::AskUser);
+        profile.codex_sandbox = Some(CodexSandboxMode::ReadOnly);
+    }
+    profile
 }
 
 pub fn effective_profile_for_role(
@@ -744,7 +793,8 @@ pub fn effective_profile_from_base(
 pub fn default_effort_for_role(role: HarnessRole) -> &'static str {
     match role {
         HarnessRole::ConflictResolution => GIT_CONFLICT_REASONING_EFFORT,
-        HarnessRole::Git
+        HarnessRole::Fast
+        | HarnessRole::Git
         | HarnessRole::LegacyTriage
         | HarnessRole::WorkflowAsk
         | HarnessRole::WorkflowPlan
@@ -755,6 +805,7 @@ pub fn default_effort_for_role(role: HarnessRole) -> &'static str {
 
 pub fn codex_default_effort_for_role(role: HarnessRole) -> &'static str {
     match role {
+        HarnessRole::Fast => "low",
         HarnessRole::WorkflowAsk | HarnessRole::WorkflowPlan | HarnessRole::WorkflowReview => {
             CODEX_WORKFLOW_DEEP_REASONING_EFFORT
         }
@@ -1282,7 +1333,10 @@ mod tests {
 
                 let value: serde_json::Value =
                     serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-                for info in HARNESS_ROLE_INFOS {
+                for info in HARNESS_ROLE_INFOS
+                    .into_iter()
+                    .filter(|info| info.role != HarnessRole::Fast)
+                {
                     let profile = &value["harness_profiles"][info.id];
                     assert_eq!(profile["harness"], primary_harness.harness_id());
                     assert_eq!(
@@ -1293,7 +1347,10 @@ mod tests {
                 }
 
                 let config = load_validated_forgra_config(&root).unwrap();
-                for info in HARNESS_ROLE_INFOS {
+                for info in HARNESS_ROLE_INFOS
+                    .into_iter()
+                    .filter(|info| info.role != HarnessRole::Fast)
+                {
                     assert_eq!(
                         profile_for_role(&config, info.role)
                             .unwrap()
@@ -1459,7 +1516,8 @@ mod tests {
                 "ask",
                 "plan",
                 "implement",
-                "review"
+                "review",
+                "fast"
             ]
         );
         for info in HARNESS_ROLE_INFOS {
@@ -1811,6 +1869,54 @@ mod tests {
 
         assert_eq!(profile.model.as_deref(), Some("gpt-probe"));
         assert_eq!(profile.effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn adding_fast_preserves_an_existing_workflow_profile_named_fast() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"roles":{"git":"fast"},"harness_profiles":{"fast":{"harness":"codex","effort":"high"}}}"#).unwrap();
+        update_role_profile(&root, HarnessRole::Fast, |profile| {
+            profile.effort = Some("medium".into())
+        })
+        .unwrap();
+        let saved = load_validated_forgra_config(&root).unwrap();
+        assert_eq!(
+            profile_for_role(&saved, HarnessRole::Git)
+                .unwrap()
+                .effort
+                .as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            profile_for_role(&saved, HarnessRole::Fast)
+                .unwrap()
+                .effort
+                .as_deref(),
+            Some("medium")
+        );
+    }
+
+    #[test]
+    fn fast_defaults_follow_enabled_providers_and_catalog() {
+        let catalog = HarnessCatalog::with_static_fallbacks();
+        for text in ["{}", r#"{"harnesses":{"enabled":["antigravity","codex"]}}"#] {
+            let config = parse_forgra_config(text).unwrap();
+            assert!(config.implement_eta.enabled);
+            assert!(!config.roles.contains_key(&HarnessRole::Fast));
+            let fast = effective_profile_for_role(&config, &catalog, HarnessRole::Fast);
+            assert_eq!(fast.model.as_deref(), Some("gpt-6.2-sol"));
+            assert_eq!(fast.effort.as_deref(), Some("low"));
+            assert_eq!(fast.codex_sandbox, Some(CodexSandboxMode::ReadOnly));
+        }
+        let config = parse_forgra_config(r#"{"harnesses":{"enabled":["antigravity"]}}"#).unwrap();
+        let fast = effective_profile_for_role(&config, &catalog, HarnessRole::Fast);
+        assert_eq!(fast.harness, HarnessKind::Antigravity);
+        let custom: HarnessCatalog = serde_json::from_str(r#"{"harnesses":{"codex":{"models":[{"value":"other","efforts":["high"],"default_effort":"high"}]}}}"#).unwrap();
+        let fast = effective_profile_for_role(&ForgraConfig::default(), &custom, HarnessRole::Fast);
+        assert_eq!(fast.model.as_deref(), Some("other"));
+        assert_eq!(fast.effort.as_deref(), Some("high"));
     }
 
     #[test]

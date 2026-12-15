@@ -212,11 +212,11 @@ impl ForecastCalls {
             let Some(step) = metadata.step(&execution.step_id) else {
                 continue;
             };
-            if step
-                .latest_harness_invocation
-                .as_ref()
-                .is_none_or(|call| call.invocation_index <= 1)
-            {
+            if step.latest_harness_invocation.as_ref().is_none_or(|call| {
+                call.invocation_index <= 1
+                    && step.usage == call.usage
+                    && step.request_usage == call.request_usage
+            }) {
                 continue;
             }
             let path = crate::artifacts::task_execution_file_path(
@@ -239,7 +239,10 @@ impl ForecastCalls {
         let Some(latest) = &step.latest_harness_invocation else {
             return;
         };
-        audits.retain(|call| call.invocation_index < latest.invocation_index);
+        // Fast can finish after the main invocation without replacing its summary.
+        audits.retain(|call| {
+            call.invocation_index < latest.invocation_index || call.role == Some(HarnessRole::Fast)
+        });
         if !audits.is_empty() {
             self.0.entry(step.id.clone()).or_default().extend(audits);
         }
@@ -1125,6 +1128,59 @@ mod tests {
         let tasks = limit_task_metadata(&runs, []);
         let reserved = active_limit_reservations(&tasks, &[active], Uuid::new_v4(), now);
         assert_close(reserved[&HarnessKind::Codex], 10.0);
+    }
+
+    #[test]
+    fn fast_usage_is_charged_once_to_its_own_provider_after_the_main_invocation() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let mut step = dollar_step("implement", 2, StepStatus::Completed);
+        let usage = StepUsageMetrics {
+            tokens_read: 40_000,
+            ..Default::default()
+        };
+        step.usage.saturating_add_assign(usage);
+        let mut calls = ForecastCalls::default();
+        calls.record(
+            &step,
+            vec![HarnessInvocationAudit {
+                step_id: "fast".into(),
+                invocation_index: 2,
+                attempt: 1,
+                harness: HarnessKind::Antigravity,
+                role: Some(HarnessRole::Fast),
+                mode: StepMode::ReadOnly,
+                cwd: ".".into(),
+                requested_model: Some("Gemini 4 Neon".into()),
+                requested_effort: None,
+                requested_service_tier: None,
+                requested_sandbox: None,
+                requested_approval: None,
+                image_attachments: vec![],
+                started_at: now,
+                completed_at: Some(now),
+                status: HarnessInvocationStatus::Completed,
+                error: None,
+                actual: None,
+                usage,
+                request_usage: vec![],
+                idle_recoveries: 0,
+                idle_recovery_notes: vec![],
+            }],
+        );
+        let task = metadata("wf", TaskStatus::Completed, now, vec![step]);
+        let run = LimitTask::new(&task, Some(&calls));
+        for (harness, expected) in [(HarnessKind::Codex, 2.0), (HarnessKind::Antigravity, 0.12)] {
+            assert_close(
+                run.step_cost(
+                    &task.steps[0],
+                    harness,
+                    PricingPeriod::Verified,
+                    CostScope::All,
+                )
+                .unwrap(),
+                expected,
+            );
+        }
     }
 
     #[test]

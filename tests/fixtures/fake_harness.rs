@@ -240,8 +240,6 @@ fn run_fake_codex_app_server(mode: &str) {
     let mut pending_permissions_approval = false;
     let mut pending_mcp_elicitation = false;
     let mut turn_start_count = 0_u32;
-    let mut steer_count = 0;
-    let mut delayed_steer = None;
     let mut limit_reads = 0;
     let mut interrupted = false;
     for line in stdin.lock().lines() {
@@ -327,58 +325,7 @@ fn run_fake_codex_app_server(mode: &str) {
             )
             .unwrap();
         } else if line.contains("\"method\":\"turn/steer\"") {
-            assert!(line.contains(r#""threadId":"thread_fake""#));
-            assert!(line.contains(r#""expectedTurnId":"turn_fake_1""#));
-            steer_count += 1;
-            if mode == "eta-delayed-decline" && steer_count == 2 {
-                delayed_steer = Some(id);
-                println!(r#"{{"method":"item/agentMessage/delta","params":{{"itemId":"work","delta":"Still working"}}}}"#);
-                continue;
-            }
-            if mode == "eta-declined" {
-                println!(r#"{{"id":{id},"error":{{"code":-32601,"message":"unsupported"}}}}"#);
-            } else {
-                println!(r#"{{"id":{id},"result":{{"turnId":"turn_fake_1"}}}}"#);
-                if let Some(old) = delayed_steer.take() {
-                    // Decline the refresh after acknowledging its retry, before the retry estimate.
-                    println!(r#"{{"id":{old},"error":{{"code":-32601,"message":"unsupported"}}}}"#);
-                }
-                let check = line
-                    .split_once(r#"\"forgra_eta\":\""#)
-                    .unwrap()
-                    .1
-                    .split('\\')
-                    .next()
-                    .unwrap();
-                let reply = format!(r#"{{"forgra_eta":"{check}","remaining_minutes":3}}"#);
-                if mode == "eta-only" {
-                    println!(r#"{{"method":"item/completed","params":{{"item":{{"type":"agentMessage","phase":"commentary","text":"Working on it."}}}}}}"#);
-                }
-                for piece in [&reply[..6], &reply[6..]] {
-                    println!(
-                        r#"{{"method":"item/agentMessage/delta","params":{{"itemId":"progress","delta":{}}}}}"#,
-                        json_string(piece)
-                    );
-                }
-                let text = json_string(&reply);
-                println!(
-                    r#"{{"method":"item/completed","params":{{"item":{{"type":"agentMessage","phase":"commentary","text":{text}}}}}}}"#
-                );
-                if mode == "eta-delayed-decline" && steer_count == 1 {
-                    continue;
-                }
-                if mode == "eta-summary" {
-                    write_async_plan_turn("async-summary", 1, &line, false);
-                    continue;
-                }
-                if mode == "eta-only" {
-                    println!(
-                        r#"{{"method":"turn/completed","params":{{"turn":{{"id":"turn_fake_1","status":"completed","items":[{{"type":"agentMessage","text":{text}}}]}}}}}}"#
-                    );
-                    continue;
-                }
-            }
-            write_success_codex_turn(&mut stdout, mode, "turn_fake_1");
+            panic!("workflow must not send turn/steer");
         } else if line.contains("\"method\":\"thread/read\"") {
             if mode == "codex-app-heartbeat-rate-limit" {
                 write_rate_limit_turn(Some(&id));
@@ -523,19 +470,6 @@ fn run_fake_codex_app_server(mode: &str) {
             )
             .unwrap();
             stdout.flush().unwrap();
-            if mode.starts_with("eta-") {
-                if turn_start_count == 1 {
-                    continue;
-                }
-                assert_eq!(turn_start_count, 2);
-                if mode == "eta-summary" {
-                    assert!(line.contains("Summary only?"));
-                } else {
-                    assert_eq!(mode, "eta-only");
-                    assert!(line.contains("Continue the original Implement"));
-                }
-                assert!(line.contains(r#""threadId":"thread_fake""#));
-            }
             if mode == "exit-mid-turn" {
                 eprintln!("fake codex exited mid-turn");
                 std::process::exit(42);

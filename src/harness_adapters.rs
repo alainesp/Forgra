@@ -27,7 +27,6 @@ mod codex_app;
 mod codex_approval;
 mod codex_questions;
 mod common;
-pub(crate) mod eta;
 mod fake;
 pub(crate) mod pty;
 mod routing;
@@ -91,11 +90,6 @@ mod tests {
 
     #[derive(Debug, Clone, Copy)]
     enum ShimMode {
-        EtaReply,
-        EtaSummary,
-        EtaDeclined,
-        EtaDelayedDecline,
-        EtaOnly,
         SuccessJson,
         AcpQuestions,
         AsyncInterrupt,
@@ -137,11 +131,6 @@ mod tests {
         fn as_str(self) -> &'static str {
             match self {
                 Self::SuccessJson => "success-json",
-                Self::EtaReply => "eta-reply",
-                Self::EtaSummary => "eta-summary",
-                Self::EtaDeclined => "eta-declined",
-                Self::EtaDelayedDecline => "eta-delayed-decline",
-                Self::EtaOnly => "eta-only",
                 Self::AcpQuestions => "acp-questions",
                 Self::AsyncInterrupt => "async-interrupt",
                 Self::AsyncWorkflow => "async-workflow",
@@ -786,6 +775,27 @@ mod tests {
     }
 
     #[test]
+    fn fast_forecast_uses_ephemeral_read_only_codex_without_approvals() {
+        let (_temp, cwd) = temp_utf8_dir();
+        let request = harness_request_for_command_contract(
+            cwd,
+            Some(HarnessRole::Fast),
+            HarnessOptions::default(),
+            PermissionPosture::ReadOnly,
+            StepArtifactFormat::Json,
+        );
+        let thread = codex_thread_start_params(&request);
+        let turn = codex_turn_start_params(&request, "fresh", Vec::new());
+        assert_eq!(thread["ephemeral"], true);
+        assert_eq!(thread["sandbox"], "read-only");
+        assert_eq!(turn["sandboxPolicy"]["type"], "readOnly");
+        assert_eq!(turn["reasoningEffort"], "low");
+        assert_eq!(thread["approvalPolicy"], "never");
+        assert_eq!(turn["approvalPolicy"], "never");
+        assert!(turn["outputSchema"].is_object());
+    }
+
+    #[test]
     fn codex_app_server_service_tier_params_use_omit_null_and_fast() {
         let (_temp, cwd) = temp_utf8_dir();
         for (tier, expected) in [
@@ -1236,143 +1246,6 @@ mod tests {
         let records = shim.records();
         assert_eq!(records.len(), 1);
         assert_codex_app_server_record(&records[0], &cwd);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn eta_codex_steer_filters_progress_and_preserves_usage_and_final_result() {
-        for mode in [ShimMode::EtaReply, ShimMode::EtaDeclined, ShimMode::EtaOnly] {
-            let shim = HarnessCliShim::new(mode);
-            let mut request = harness_request_for_command_contract(
-                workdir(&shim),
-                Some(HarnessRole::WorkflowImplement),
-                HarnessOptions::default(),
-                PermissionPosture::ReadOnly,
-                StepArtifactFormat::Json,
-            );
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            request.execution = execution_with_event_sender(tx);
-            request.execution.output.eta_threshold_reached = Some(true);
-            let response = CodexAdapter.execute(request).await.unwrap();
-            assert_eq!(
-                response.output,
-                Some(HarnessOutput::Json(json!({"harness":"codex","ok":true})))
-            );
-            assert_eq!(response.usage.tokens_written, 5);
-            assert!(!response.stdout.contains("forgra_eta"));
-            assert!(!response.final_prompt.unwrap().contains("forgra_eta"));
-            let mut updates = vec![];
-            while let Ok(event) = rx.try_recv() {
-                if let HarnessStreamEvent::Eta { update, .. } = event {
-                    updates.push(update);
-                } else {
-                    assert!(!format!("{event:?}").contains("forgra_eta"));
-                }
-            }
-            if matches!(mode, ShimMode::EtaDeclined) {
-                assert!(updates.is_empty());
-            } else {
-                assert!(matches!(
-                    updates.as_slice(),
-                    [EtaUpdate::Countdown(_), EtaUpdate::Clear]
-                ));
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn eta_codex_delayed_decline_clears_countdown_after_retry_ack() {
-        async fn advance_minutes(minutes: u64) {
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(minutes * 60)).await;
-            tokio::time::resume();
-        }
-
-        let shim = HarnessCliShim::new(ShimMode::EtaDelayedDecline);
-        let mut request = harness_request_for_command_contract(
-            workdir(&shim),
-            Some(HarnessRole::WorkflowImplement),
-            HarnessOptions::default(),
-            PermissionPosture::ReadOnly,
-            StepArtifactFormat::Json,
-        );
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        request.execution = execution_with_event_sender(tx);
-        request.execution.output.eta_threshold_reached = Some(true);
-        request.execution.idle_recovery.policy.idle_timeout = Duration::ZERO;
-        request.timeout = Duration::from_secs(20 * 60);
-        let observe = async {
-            let mut order = Vec::new();
-            while let Some(event) = tokio::time::timeout(SHIM_COMPLETION_TIMEOUT, rx.recv())
-                .await
-                .unwrap()
-            {
-                match event {
-                    HarnessStreamEvent::Eta { update, .. } => match update {
-                        EtaUpdate::Countdown(_) => {
-                            assert!(order.is_empty(), "unexpected retry estimate");
-                            order.push("countdown");
-                            advance_minutes(5).await;
-                        }
-                        EtaUpdate::Clear => order.push("clear"),
-                        EtaUpdate::ThresholdReached => panic!("already qualified"),
-                    },
-                    HarnessStreamEvent::Stdout { chunk, .. } if chunk == "Still working" => {
-                        order.push("refresh");
-                        advance_minutes(10).await;
-                    }
-                    HarnessStreamEvent::Usage { .. } => assert_eq!(order.last(), Some(&"clear")),
-                    _ => {}
-                }
-            }
-            order
-        };
-        let (response, order) = tokio::join!(CodexAdapter.execute(request), observe);
-        let response = response.unwrap();
-        assert_eq!(response.usage.tokens_written, 5);
-        assert_eq!(response.request_usage.len(), 1);
-        assert_eq!(order, ["countdown", "refresh", "clear"]);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn eta_codex_summary_question_restores_paused_countdown() {
-        let shim = HarnessCliShim::new(ShimMode::EtaSummary);
-        let (events, mut rx) = mpsc::unbounded_channel();
-        let (answers, receiver) = std::sync::mpsc::channel();
-        let mut request =
-            codex_question_request(&shim, HarnessRole::WorkflowImplement, events, receiver);
-        request.execution.output.eta_threshold_reached = Some(true);
-        let answer = async {
-            let mut updates = vec![];
-            while let Some(event) = rx.recv().await {
-                match event {
-                    HarnessStreamEvent::Eta { update, .. } => updates.push(update),
-                    HarnessStreamEvent::UserQuestion { batch, .. } => {
-                        assert_eq!(batch.first.question, "Summary only?");
-                        assert!(matches!(
-                            updates.as_slice(),
-                            [EtaUpdate::Countdown(_), EtaUpdate::Clear]
-                        ));
-                        tokio::time::pause();
-                        tokio::time::advance(Duration::from_secs(720)).await;
-                        tokio::time::resume();
-                        answers
-                            .send(HarnessLiveAnswer {
-                                selected_index: 0,
-                                answer: json!({"answer":"Yes"}),
-                                notes: None,
-                            })
-                            .unwrap();
-                    }
-                    _ => {}
-                }
-            }
-            updates
-        };
-        let (response, updates) = tokio::join!(CodexAdapter.execute(request), answer);
-        assert!(response.unwrap().output.is_some());
-        assert!(matches!(updates.as_slice(),
-            [EtaUpdate::Countdown(first), EtaUpdate::Clear, EtaUpdate::Countdown(next), EtaUpdate::Clear]
-            if next.duration_since(*first) >= Duration::from_secs(720)));
     }
 
     #[tokio::test(flavor = "current_thread")]

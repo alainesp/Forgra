@@ -198,10 +198,6 @@ enum CodexWorkerCommand {
         timeout: Duration,
         reply: CodexWorkerReply<Value>,
     },
-    BeginTurnSteer {
-        params: Value,
-        reply: CodexWorkerReply<u64>,
-    },
     BeginTurnInterrupt {
         thread_id: String,
         turn_id: String,
@@ -610,11 +606,6 @@ impl CodexPooledClient {
         .await
     }
 
-    pub(crate) async fn begin_turn_steer(&mut self, params: Value) -> Result<u64> {
-        self.call(|reply| CodexWorkerCommand::BeginTurnSteer { params, reply })
-            .await
-    }
-
     pub(crate) async fn begin_turn_interrupt(
         &mut self,
         thread_id: &str,
@@ -953,11 +944,6 @@ impl CodexWorker {
                         .await
                 }
                 .await;
-                send_worker_reply(reply, result);
-            }
-            CodexWorkerCommand::BeginTurnSteer { params, reply } => {
-                let result =
-                    async { self.client_mut().await?.begin_turn_steer(params).await }.await;
                 send_worker_reply(reply, result);
             }
             CodexWorkerCommand::BeginTurnInterrupt {

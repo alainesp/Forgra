@@ -6,6 +6,9 @@ impl TuiApp {
         role: HarnessRole,
         profile: &HarnessProfile,
     ) -> String {
+        if role == HarnessRole::Fast {
+            return "Read-only".to_owned();
+        }
         let label = settings_approval_label(profile);
         if profile.harness == HarnessKind::Codex
             && profile.approval_policy == Some(ApprovalPolicy::FullAccess)
@@ -86,7 +89,13 @@ impl TuiApp {
                 Row::new(vec![
                     Cell::from(info.id.to_owned()),
                     settings_cell(
-                        profile.harness.display_name().to_owned(),
+                        if info.role == HarnessRole::Fast
+                            && !self.forgra_config.implement_eta.enabled
+                        {
+                            "Off".to_owned()
+                        } else {
+                            profile.harness.display_name().to_owned()
+                        },
                         selected && self.settings.selected_column == SettingsColumn::Harness,
                         self.palette,
                     ),

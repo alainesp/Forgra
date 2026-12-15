@@ -87,6 +87,7 @@ pub enum HarnessRole {
     WorkflowImplement,
     #[serde(rename = "review")]
     WorkflowReview,
+    Fast,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

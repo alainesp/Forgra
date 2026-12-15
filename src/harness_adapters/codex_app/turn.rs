@@ -1,11 +1,10 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use super::super::common::{
     append_harness_stderr_note, harness_idle_recovery_continuation, harness_idle_recovery_note,
     harness_idle_recovery_prompt, harness_idle_stall_error,
 };
 use super::super::deps::*;
-use super::super::eta::EtaController;
 use super::super::*;
 use super::messages::{
     CodexFinalMessageTracker, append_stderr, drain_codex_app_server_raw_jsonl,
@@ -75,9 +74,6 @@ pub(super) async fn run_codex_app_server_turn(
     let wait_result = {
         let mut runtime = CodexTurnRuntime {
             client: &mut client,
-            eta: EtaController::start(request),
-            pending_steers: HashSet::new(),
-            agent_item: None,
             request,
             original_prompt,
             thread_id: &thread_id,
@@ -204,7 +200,17 @@ async fn start_codex_app_server_turn(
         .context("starting Codex app-server turn")?;
     let turn_id = turn_id_from_start_response(&started)?;
     actual_invocation.turn_id = Some(turn_id.clone());
-    actual_invocation.merge_missing(actual_invocation_from_turn_start(&started));
+    let turn_selection = actual_invocation_from_turn_start(&started);
+    if request.harness_role == Some(HarnessRole::Fast) {
+        // A turn can override its thread defaults.
+        if turn_selection.model.is_some() {
+            actual_invocation.model.clone_from(&turn_selection.model);
+        }
+        if turn_selection.effort.is_some() {
+            actual_invocation.effort.clone_from(&turn_selection.effort);
+        }
+    }
+    actual_invocation.merge_missing(turn_selection);
 
     Ok(CodexStartedTurn {
         client,
@@ -221,9 +227,6 @@ struct PendingCodexTurnMessage {
 }
 
 struct CodexTurnRuntime<'a> {
-    eta: EtaController,
-    pending_steers: HashSet<u64>,
-    agent_item: Option<String>,
     client: &'a mut CodexPooledClient,
     request: &'a mut HarnessRequest,
     original_prompt: &'a mut String,
@@ -246,93 +249,12 @@ struct CodexTurnRuntime<'a> {
 }
 
 impl CodexTurnRuntime<'_> {
-    fn record_eta_threshold(&mut self) {
-        if self.eta.record_threshold() {
-            // Restart can happen before the runner drains the durable event.
-            self.request.execution.output.eta_threshold_reached = Some(true);
-        }
-    }
-
-    async fn check_eta(&mut self) {
-        let Some(prompt) = self.eta.due() else { return };
-        self.request.execution.output.eta_threshold_reached = Some(true);
-        let params = serde_json::json!({
-            "threadId": self.thread_id,
-            "expectedTurnId": self.turn_id.as_str(),
-            "input": [{"type":"text","text":prompt}]
-        });
-        // An estimate can time out before its steering RPC is acknowledged.
-        if let Ok(id) = self.client.begin_turn_steer(params).await {
-            self.pending_steers.insert(id);
-        } else {
-            self.eta.disable();
-        }
-    }
-
-    fn filter_eta(&mut self, method: &str, params: &mut Value) -> bool {
-        if !self.eta.listening() {
-            return false;
-        }
-        match method {
-            "item/agentMessage/delta" => {
-                let id = params["itemId"]
-                    .as_str()
-                    .or_else(|| params["item_id"].as_str());
-                if self.agent_item.as_deref() != id {
-                    self.eta.reset_message();
-                    self.agent_item = id.map(str::to_owned);
-                }
-                if let Some(delta) = params["delta"].as_str() {
-                    let text = self.eta.filter(delta);
-                    if text.is_empty() {
-                        return true;
-                    }
-                    params["delta"] = Value::String(text);
-                }
-            }
-            "item/completed" => {
-                if let Some(item) = params.get_mut("item") {
-                    return self.filter_eta_item(item);
-                }
-                return self.filter_eta_item(params);
-            }
-            "turn/completed" => {
-                if let Some(items) = params
-                    .pointer_mut("/turn/items")
-                    .and_then(Value::as_array_mut)
-                {
-                    items.retain_mut(|item| !self.filter_eta_item(item));
-                }
-            }
-            _ => {}
-        }
-        false
-    }
-
-    fn filter_eta_item(&mut self, item: &mut Value) -> bool {
-        if matches!(
-            item["type"].as_str(),
-            Some("agentMessage" | "agent_message")
-        ) && let Some(text) = item["text"].as_str()
-            && text.contains("\"forgra_eta\"")
-        {
-            self.eta.reset_message();
-            let visible = self.eta.filter(text);
-            if visible.trim().is_empty() {
-                return true;
-            }
-            item["text"] = Value::String(visible);
-        }
-        false
-    }
-
     fn set_rate_limit(&mut self, started_at: Option<std::time::Instant>) {
         let limited = started_at.is_some();
         if self.rate_limited == limited {
             return;
         }
         self.rate_limited = limited;
-        self.eta.pause(limited || self.question_interrupt.is_some());
         if let Some(sender) = &self.request.execution.output.event_sender {
             let _ = sender.send(HarnessStreamEvent::RateLimit {
                 step_id: self.request.step_id.clone(),
@@ -382,7 +304,6 @@ async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<Codex
             bail!("aborted by user");
         }
         let now = tokio::time::Instant::now();
-        runtime.record_eta_threshold();
         let wall_expired = runtime.deadline.is_some_and(|deadline| now >= deadline);
         if let Some((_, expires)) = runtime.question_interrupt
             && (now >= expires || wall_expired)
@@ -420,19 +341,8 @@ async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<Codex
                 (runtime.question_interrupt.is_none() && policy.enabled()).then(|| {
                     (runtime.last_activity + policy.idle_timeout).saturating_duration_since(now)
                 });
-            // Resolve a simultaneous heartbeat first. Sending a steer is
-            // neither provider activity nor a reason to postpone recovery.
-            if runtime.pending_read.is_none() && idle_remaining != Some(Duration::ZERO) {
-                runtime.check_eta().await;
-            }
             let read_timeout = wall_remaining
                 .unwrap_or(Duration::MAX)
-                .min(
-                    runtime
-                        .eta
-                        .deadline()
-                        .map_or(Duration::MAX, |at| at.saturating_duration_since(now)),
-                )
                 .min(idle_remaining.unwrap_or(Duration::MAX))
                 .min(Duration::from_millis(250));
             // A heartbeat can yield live events before its reply. Drain them
@@ -462,7 +372,6 @@ async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<Codex
                             && now.saturating_duration_since(runtime.last_activity)
                                 >= policy.idle_timeout)
                     {
-                        runtime.record_eta_threshold();
                         let heartbeat_timeout = codex_wall_remaining(runtime.deadline, now)
                             .unwrap_or(policy.idle_timeout)
                             .min(policy.idle_timeout)
@@ -508,15 +417,6 @@ async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<Codex
             }
         };
 
-        if let CodexAppServerMessage::Response { id, error, .. } = &pending.message
-            && let Some(id) = id.as_u64()
-            && runtime.pending_steers.remove(&id)
-        {
-            if error.is_some() {
-                runtime.eta.disable();
-            }
-            continue;
-        }
         if let Some((id, _)) = runtime.question_interrupt
             && pending.message.matches_response_id(id)
         {
@@ -537,7 +437,6 @@ async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<Codex
             CodexTurnMessageOutcome::Completed(turn) => {
                 if let Some(batch) = std::mem::take(&mut runtime.questions).into_batch() {
                     // Summary-only questions never pass through the interrupt path.
-                    runtime.eta.pause(true);
                     runtime.question_interrupt = None;
                     if runtime
                         .request
@@ -573,16 +472,6 @@ async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<Codex
                 let native_plan = runtime.request.harness_role == Some(HarnessRole::WorkflowPlan)
                     && runtime.request.output_format == StepArtifactFormat::Markdown;
                 let text = runtime.final_message.finish(&turn, native_plan);
-                // The final-message tracker falls back to earlier commentary
-                // when the terminal item was an estimate.
-                let has_result = runtime.eta.listening()
-                    && super::messages::parse_codex_app_json_output(&text)
-                        .is_ok_and(|value| value.is_some_and(|v| v.is_object()));
-                if let Some(prompt) = runtime.eta.continuation(has_result) {
-                    let input = vec![serde_json::json!({"type":"text","text":prompt})];
-                    start_continuation(runtime, input).await?;
-                    continue;
-                }
                 return Ok(CodexTurnOutcome::Completed(text));
             }
             CodexTurnMessageOutcome::UserQuestion(user_question) => {
@@ -600,7 +489,7 @@ async fn handle_codex_turn_message(
     match pending.message {
         CodexAppServerMessage::Notification {
             method,
-            mut params,
+            params,
             raw,
         } => {
             if reject_stale_codex_notification(
@@ -639,6 +528,14 @@ async fn handle_codex_turn_message(
                 if model.is_some() {
                     runtime.actual_invocation.model = model.clone();
                 }
+                if runtime.request.harness_role == Some(HarnessRole::Fast) {
+                    let settings = params.get("threadSettings").unwrap_or(&params);
+                    if let Some(effort) = string_field(settings, "reasoningEffort")
+                        .or_else(|| string_field(settings, "effort"))
+                    {
+                        runtime.actual_invocation.effort = Some(effort);
+                    }
+                }
                 let service_tier = effective_service_tier_from_settings(&params);
                 if service_tier.is_some() {
                     runtime.actual_invocation.service_tier = service_tier.clone();
@@ -654,9 +551,6 @@ async fn handle_codex_turn_message(
                         .map(|tier| tier.requested_label()),
                 );
             }
-            if runtime.filter_eta(&method, &mut params) {
-                return Ok(CodexTurnMessageOutcome::Continue);
-            }
             handle_codex_notification(
                 runtime.request,
                 runtime.stdout,
@@ -670,6 +564,11 @@ async fn handle_codex_turn_message(
             runtime
                 .questions
                 .observe(runtime.request, &method, &params)?;
+            if runtime.request.harness_role == Some(HarnessRole::Fast)
+                && runtime.questions.pending()
+            {
+                bail!("forecast interaction rejected");
+            }
             if method == "turn/completed"
                 && let Some(turn) = params.get("turn")
             {
@@ -679,7 +578,6 @@ async fn handle_codex_turn_message(
                 return Ok(CodexTurnMessageOutcome::Completed(turn.clone()));
             }
             if runtime.questions.pending() && runtime.question_interrupt.is_none() {
-                runtime.eta.pause(true);
                 let Ok(id) = runtime
                     .client
                     .begin_turn_interrupt(runtime.thread_id, runtime.turn_id)
@@ -714,6 +612,9 @@ async fn handle_codex_turn_message(
                 return Ok(CodexTurnMessageOutcome::Continue);
             }
             runtime.last_activity = received_at;
+            if runtime.request.harness_role == Some(HarnessRole::Fast) {
+                bail!("forecast interaction rejected");
+            }
             if request_ends_rate_limit_wait(&method) {
                 runtime.set_rate_limit(None);
             }
@@ -722,7 +623,6 @@ async fn handle_codex_turn_message(
                 codex_request_transcript_event(&method, &params),
             );
             let paused_at = tokio::time::Instant::now();
-            runtime.eta.pause(true);
             let result = handle_codex_server_request(
                 runtime.client,
                 runtime.request,
@@ -733,7 +633,6 @@ async fn handle_codex_turn_message(
             )
             .await;
             runtime.resume_after_input(paused_at);
-            runtime.eta.pause(runtime.rate_limited);
             match result {
                 Ok(CodexServerRequestOutcome::Responded) => {}
                 Ok(CodexServerRequestOutcome::UserQuestion(user_question)) => {
@@ -819,7 +718,6 @@ async fn recover_codex_after_idle(
     match recover_codex_app_server_turn(runtime, recovery_mode).await {
         Ok(()) => Ok(None),
         Err(error) => {
-            runtime.record_eta_threshold();
             append_stderr(
                 runtime.request,
                 runtime.stderr,
@@ -1018,9 +916,6 @@ async fn start_continuation(runtime: &mut CodexTurnRuntime<'_>, input: Vec<Value
         bail!("Codex continuation reused the previous turn id");
     }
     *runtime.final_message = CodexFinalMessageTracker::default();
-    runtime.eta.new_turn();
-    runtime.eta.pause(runtime.rate_limited);
-    runtime.agent_item = None;
     runtime.last_activity = tokio::time::Instant::now();
     *runtime.turn_id = next_turn_id.clone();
     runtime.actual_invocation.turn_id = Some(next_turn_id);

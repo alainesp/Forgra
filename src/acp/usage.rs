@@ -485,9 +485,7 @@ impl TurnUsage {
                 .as_u64()
                 .filter(|id| outstanding.contains_key(id))
             {
-                if message.get("error").is_some()
-                    && matches!(outstanding[&id], PromptKind::Steer | PromptKind::Eta)
-                {
+                if message.get("error").is_some() && matches!(outstanding[&id], PromptKind::Steer) {
                     self.discard_declined(id);
                 } else {
                     self.observe_tokens(id, &message["result"]["usage"], session, sole_prompt);

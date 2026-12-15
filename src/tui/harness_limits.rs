@@ -133,6 +133,9 @@ pub(super) fn configured_role_harnesses(base: &Utf8Path) -> (Vec<HarnessKind>, O
     let mut seen = BTreeSet::new();
     let mut harnesses = Vec::new();
     for info in HARNESS_ROLE_INFOS {
+        if info.role == HarnessRole::Fast && !config.implement_eta.enabled {
+            continue;
+        }
         let harness = profile_for_role_or_default(&config, info.role)
             .harness
             .real_kind();

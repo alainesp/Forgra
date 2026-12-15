@@ -12,7 +12,7 @@ pub(in crate::harness_adapters) fn codex_turn_start_params(
         "threadId": thread_id,
         "input": input,
         "cwd": request.cwd.as_str(),
-        "approvalPolicy": "on-request",
+        "approvalPolicy": if request.harness_role == Some(HarnessRole::Fast) { "never" } else { "on-request" },
         "approvalsReviewer": "user",
         "sandboxPolicy": codex_sandbox_policy(request),
         "reasoningEffort": codex_effort(request),
@@ -31,7 +31,7 @@ pub(in crate::harness_adapters) fn codex_turn_start_params(
 pub(in crate::harness_adapters) fn codex_thread_start_params(request: &HarnessRequest) -> Value {
     let mut params = json!({
         "cwd": request.cwd.as_str(),
-        "approvalPolicy": "on-request",
+        "approvalPolicy": if request.harness_role == Some(HarnessRole::Fast) { "never" } else { "on-request" },
         "approvalsReviewer": "user",
         "sandbox": codex_sandbox(request),
         "ephemeral": true,

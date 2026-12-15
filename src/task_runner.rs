@@ -234,6 +234,7 @@ Read-only. Never ask follow-up questions. Separate facts from assumptions. Never
 Return TriageClassificationResult V2."#;
 
 pub(crate) mod blocked_worktree;
+mod eta;
 mod types;
 pub(crate) use self::types::SubtaskGroupExecutionMode;
 pub use self::types::{PreparedSubtaskGroup, SubtaskSpec, TaskControl, TaskEvent, TaskOutcome};
@@ -714,6 +715,7 @@ pub struct TaskRunner {
 }
 
 struct GraphExecutionOptions {
+    fast_profile: Option<HarnessProfile>,
     retry_step: Option<String>,
     recover_original_patch_step: Option<String>,
     run_options: TaskOptions,
@@ -726,6 +728,7 @@ struct GraphExecutionOptions {
 }
 
 struct GraphExecutionSettings {
+    fast_profile: Option<HarnessProfile>,
     harness_config: ForgraConfig,
     codex_trust: CodexTrustEvaluation,
     model_catalog: HarnessCatalog,
@@ -742,7 +745,15 @@ fn load_graph_execution_settings(
     let (harness_config, codex_trust) = gate_repo_codex_config(config_base, harness_config)?;
     let (model_catalog, _model_catalog_warning) = load_tui_model_catalog(config_base);
     let worktrees = harness_config.worktrees.clone();
+    let fast_profile = harness_config.implement_eta.enabled.then(|| {
+        crate::harness_config::effective_profile_for_role(
+            &harness_config,
+            &model_catalog,
+            HarnessRole::Fast,
+        )
+    });
     Ok(GraphExecutionSettings {
+        fast_profile,
         harness_config,
         codex_trust,
         model_catalog,
@@ -1835,7 +1846,9 @@ fn persist_harness_invocation_audit(
         StepAuxiliaryArtifactKind::HarnessInvocation,
     )?;
     metadata.update_step(parent_step_id, |step| {
-        step.latest_harness_invocation = Some(latest.into());
+        if latest.role != Some(HarnessRole::Fast) {
+            step.latest_harness_invocation = Some(latest.into());
+        }
         step.usage = aggregate_step_usage(invocations);
         step.request_usage = invocations
             .iter()
@@ -1884,6 +1897,9 @@ fn requested_sandbox_for_audit(request: &HarnessRequest) -> Option<String> {
 }
 
 fn requested_approval_for_audit(request: &HarnessRequest) -> Option<String> {
+    if request.harness_role == Some(HarnessRole::Fast) {
+        return Some("never".into());
+    }
     if request.harness.real_kind() == HarnessKind::Codex {
         Some(request.codex_approval_policy().config_value().to_owned())
     } else {
@@ -2015,6 +2031,7 @@ impl TaskRunner {
                     retry_step: None,
                     recover_original_patch_step: None,
                     run_options: options,
+                    fast_profile: settings.fast_profile,
                     harness_config: settings.harness_config,
                     codex_trust: settings.codex_trust,
                     model_catalog: settings.model_catalog,
@@ -2409,6 +2426,7 @@ impl TaskRunner {
                     retry_step: None,
                     recover_original_patch_step: None,
                     run_options,
+                    fast_profile: settings.fast_profile,
                     harness_config: settings.harness_config,
                     codex_trust: settings.codex_trust,
                     model_catalog: settings.model_catalog,
@@ -2537,6 +2555,7 @@ impl TaskRunner {
                     retry_step: None,
                     recover_original_patch_step,
                     run_options,
+                    fast_profile: settings.fast_profile,
                     harness_config: settings.harness_config,
                     codex_trust: settings.codex_trust,
                     model_catalog: settings.model_catalog,
@@ -2635,6 +2654,7 @@ impl TaskRunner {
                     retry_step: Some(effective_retry_step),
                     recover_original_patch_step,
                     run_options,
+                    fast_profile: settings.fast_profile,
                     harness_config: settings.harness_config,
                     codex_trust: settings.codex_trust,
                     model_catalog: settings.model_catalog,
@@ -3327,7 +3347,7 @@ impl TaskRunner {
             if acp_plan && options.retry_step.as_deref() == Some(&step.id) {
                 options.retry_step = None;
             }
-            let mut request = HarnessRequest {
+            let request = HarnessRequest {
                 harness,
                 harness_role: step.harness_role,
                 step_id: step.id.clone(),
@@ -3372,17 +3392,19 @@ impl TaskRunner {
                 ),
             };
 
-            if control.tui_owned && implementation {
-                // Process retries can also carry a prompt with live answers.
-                // Only a structured repair spends the repair budget.
-                request.execution.output.eta_threshold_reached = metadata
-                    .step(&step.id)
-                    .filter(|state| {
-                        retry_input.repair_prompt.is_none()
-                            || state.retry_state.structured_repair_retries_used == 0
-                    })
-                    .map(|step| step.eta_threshold_reached);
-            }
+            // Process retries can carry live answers. Skip only structured output repairs.
+            let fast_profile = options
+                .fast_profile
+                .as_ref()
+                .filter(|_| {
+                    control.tui_owned
+                        && implementation
+                        && (retry_input.repair_prompt.is_none()
+                            || metadata
+                                .step(&step.id)
+                                .is_some_and(|s| s.retry_state.structured_repair_retries_used == 0))
+                })
+                .cloned();
 
             if let Err(error) = self
                 .stop_if_provider_rate_limited(
@@ -3422,6 +3444,7 @@ impl TaskRunner {
             let response = self
                 .execute_harness_request_with_events(
                     request,
+                    fast_profile,
                     event_receiver,
                     live_answer_sender,
                     store,
@@ -4062,6 +4085,7 @@ impl TaskRunner {
     async fn execute_harness_request_with_events(
         &self,
         mut request: HarnessRequest,
+        fast_profile: Option<HarnessProfile>,
         mut event_receiver: mpsc::UnboundedReceiver<HarnessStreamEvent>,
         live_answer_sender: std::sync::mpsc::Sender<HarnessLiveAnswer>,
         store: &ArtifactStore,
@@ -4079,6 +4103,15 @@ impl TaskRunner {
         let idle_recovery_notes = request.execution.idle_recovery_notes_handle();
         let mut stream_formatter = CodexJsonlDisplayFormatter::for_harness(request.harness);
         let usage_persisted = track_acp_usage_persistence(&mut request);
+        let mut eta = fast_profile.map(|profile| {
+            eta::Controller::new(
+                &request,
+                profile,
+                metadata
+                    .step(&step.id)
+                    .is_some_and(|s| s.eta_threshold_reached),
+            )
+        });
         let response = self.adapters.execute(request);
         tokio::pin!(response);
         let mut live_answer_sender = Some(live_answer_sender);
@@ -4128,8 +4161,21 @@ impl TaskRunner {
                 );
             }
 
+            if let Some(controller) = &mut eta {
+                controller.pause_for_question(pending_live_question.is_some());
+            }
             tokio::select! {
+                update = async { eta.as_mut().unwrap().wait().await }, if eta.is_some() => {
+                    let controller = eta.as_mut().unwrap();
+                    if controller.advance(update, &self.adapters, store, metadata).is_err() {
+                        controller.stop(store, metadata);
+                        eta = None;
+                    }
+                }
                 result = &mut response => {
+                    if let Some(controller) = &mut eta {
+                        controller.stop(store, metadata);
+                    }
                     let result = normalize_live_question_cancellation(result, cancelled_during_live_question);
                     while let Ok(event) = event_receiver.try_recv() {
                         record_harness_invocation_event(
@@ -4248,6 +4294,7 @@ impl TaskRunner {
                         events_open = false;
                         continue;
                     };
+                    if let Some(controller) = &mut eta { controller.observe(&event); }
                     if let HarnessStreamEvent::UserQuestion { step_id, batch } = &event
                         && *step_id == step.id
                     {
@@ -6502,7 +6549,7 @@ fn review_rework_feedback(review: &ReviewArtifact) -> String {
             })
             .unwrap_or_default();
         parts.push(format!(
-            "{}{} {}: {} — {}",
+            "{}{} {}: {} â€” {}",
             location,
             finding.severity,
             finding.category,
@@ -22698,7 +22745,7 @@ exit 1
         assert!(prompt.contains("Error: stored failure"));
         assert!(prompt.contains("... <truncated>"));
         assert!(!prompt.contains("stored-truncated-away"));
-        let long_note = format!("operator note {}", "é".repeat(1200));
+        let long_note = format!("operator note {}", "Ã©".repeat(1200));
         let bounded = compact_retry_note("retry subprocess disconnected", &long_note);
         assert!(bounded.contains("Error: retry subprocess disconnected"));
         assert!(bounded.contains("Feedback: operator note"));

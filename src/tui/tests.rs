@@ -10185,6 +10185,85 @@ fn checkpoint_approval_dialogs_hide_footer_prompts() {
 }
 
 #[test]
+fn conflict_scope_dialog_offers_explicit_approval_retry_and_stop() {
+    use crate::artifacts::{ConflictReview, ConflictReviewDecision};
+    use sha2::{Digest, Sha256};
+
+    let (_temp, root) = temp_root();
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "checkpoint",
+        "git",
+        "Review extra changes",
+        UserQuestionPresentation::ConflictScopeApproval { step: "git".into() },
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    let parent = metadata.latest_step_execution("git").unwrap().sequence;
+    let now = OffsetDateTime::now_utc();
+    let execution = metadata.record_artifact_execution_start(
+        "git_conflict_resolution",
+        1,
+        Some(HarnessRole::ConflictResolution),
+        None,
+        Vec::new(),
+        now,
+    );
+    metadata.complete_step_execution(execution, now);
+    store.replace_metadata(&metadata).unwrap();
+    let path = store
+        .execution(execution)
+        .unwrap()
+        .root()
+        .join("conflict-scope.json");
+    let hash = [0_u8; 32];
+    write_json(
+        &path,
+        &json!({
+            "task": metadata.id, "step": "git", "parent_execution": parent,
+            "execution": execution, "phase": "git", "head": "abc",
+            "original_sha256": hash, "resolution_sha256": hash, "conflicts": ["README.md"],
+            "paths": ["extra.txt"], "summary": "Resolved README", "status": "M extra.txt",
+            "diff": "+extra text"
+        }),
+    )
+    .unwrap();
+    let review = ConflictReview {
+        execution,
+        digest: Sha256::digest(fs::read(&path).unwrap()).into(),
+        decision: ConflictReviewDecision::Pending,
+        original_sha256: Some(hash),
+        repair_execution: None,
+    };
+    metadata.step_mut("git").unwrap().retry_state.conflict_review = Some(review);
+    store.replace_metadata(&metadata).unwrap();
+    let mut app = test_app(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    let text = render_to_text(&mut app, 110, 32);
+    let displayed = app.layout.displayed_conflict_review.unwrap();
+    assert_eq!(displayed.review, review);
+    assert!(displayed.verified);
+    for label in [
+        "Review Extra Changes",
+        "+extra text",
+        "[ Approve ]",
+        "[ Retry ]",
+        "[ Stop ]",
+    ] {
+        assert!(text.contains(label), "{text}");
+    }
+    fs::write(path, "damaged").unwrap();
+    let text = render_to_text(&mut app, 110, 32);
+    assert!(!app.layout.displayed_conflict_review.unwrap().verified);
+    assert!(
+        text.contains("[ Retry ]") && !text.contains("[ Approve ]"),
+        "{text}"
+    );
+}
+
+#[test]
 fn conflict_resolution_dialog_renders_body_and_only_continue_block_buttons() {
     let (_temp, root) = temp_root();
     let run = waiting_question_task_with_id(
@@ -58302,14 +58381,16 @@ fn waiting_question_task_with_id(
             Some(format!("artifacts/{plan_step}.md"))
         }
         UserQuestionPresentation::Failure { .. } => None,
-        UserQuestionPresentation::GitConflictResolution { .. } => None,
+        UserQuestionPresentation::ConflictScopeApproval { .. }
+        | UserQuestionPresentation::GitConflictResolution { .. } => None,
     };
     let is_git_conflict_resolution = matches!(
         &presentation,
         UserQuestionPresentation::GitConflictResolution { .. }
     );
     let git_conflict_step_id = match &presentation {
-        UserQuestionPresentation::GitConflictResolution { step } => Some(step.clone()),
+        UserQuestionPresentation::ConflictScopeApproval { step }
+        | UserQuestionPresentation::GitConflictResolution { step } => Some(step.clone()),
         _ => None,
     };
     let mut metadata =
@@ -58392,7 +58473,8 @@ fn waiting_question_task_with_id(
         UserQuestionPresentation::Checkpoint { step } => Some(step.as_str()),
         UserQuestionPresentation::ReviewApproval { review_step } => Some(review_step.as_str()),
         UserQuestionPresentation::PlanApproval { plan_step } => Some(plan_step.as_str()),
-        UserQuestionPresentation::GitConflictResolution { step } => Some(step.as_str()),
+        UserQuestionPresentation::ConflictScopeApproval { step }
+        | UserQuestionPresentation::GitConflictResolution { step } => Some(step.as_str()),
         UserQuestionPresentation::Question | UserQuestionPresentation::Failure { .. } => None,
     }
     .filter(|referenced| *referenced != step_id);
@@ -58510,6 +58592,7 @@ fn waiting_question_task_with_id(
                 .write_logs(step, "failure stdout\n", "failure stderr\n")
                 .unwrap();
         }
+        UserQuestionPresentation::ConflictScopeApproval { .. } => {}
         UserQuestionPresentation::GitConflictResolution { step } => {
             let artifact_path = store
                 .write_step_auxiliary_json_artifact(

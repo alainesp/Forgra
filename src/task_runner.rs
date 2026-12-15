@@ -34,6 +34,7 @@ use crate::artifacts::{
     transcript_stdout_for_harness_response, utf8_path_buf, validate_json,
 };
 
+mod conflict_scope;
 mod review_session;
 use crate::artifacts::{
     ReviewSession, ReviewSessionPhase, ReviewSessionSubmission, ReworkDestination,
@@ -102,6 +103,10 @@ use crate::workflows::types::{
     Step, StepArtifactFormat, StepAutomationMode, StepCheckpointKind, StepKind, StepMode, ToolSpec,
     UserQuestion, UserQuestionOption, UserQuestionPresentation, WorkflowGraph, WorkflowInput,
     feature_suggestion_title_key, validate_conflict_resolution_contract,
+};
+use conflict_scope::{Continuation, Phase};
+pub(crate) use conflict_scope::{
+    conflict_review_text, pending_conflict_checkpoint, prepare_conflict_review_only,
 };
 pub(crate) use review_session::send_to_implement;
 
@@ -323,6 +328,7 @@ const HARNESS_STREAM_BATCH_WINDOW: Duration = Duration::from_millis(50);
 const HARNESS_STREAM_BATCH_BYTE_CAP: usize = 16 * 1024;
 const TASK_WORKTREE_STEP_ID: &str = "run";
 const RETRY_PREFLIGHT_PATCH: &str = "retry-preflight.patch";
+const PENDING_CONFLICT: &str = "pending-conflict.json";
 const GIT_CONFLICT_RESULT_FILE: &str = "conflict_resolution_result.json";
 const GIT_CONFLICT_CONTINUATION_FILE: &str = "conflict_resolution_continuation.json";
 const GIT_POST_CONFLICT_TESTS_FILE: &str = "post_conflict_tests.json";
@@ -514,6 +520,16 @@ fn record_retry_attempt(
         step.attempts
     };
     let sequence = metadata.record_step_execution_start(step_id, attempt, started_at);
+    if counter == RetryCounter::StructuredRepair
+        && metadata
+            .graph
+            .as_ref()
+            .is_some_and(|g| is_git_tool_step(g, step_id))
+        && let Some(review) = &mut metadata.step_mut(step_id)?.retry_state.conflict_review
+        && review.decision == crate::artifacts::ConflictReviewDecision::Approved
+    {
+        review.repair_execution = Some(sequence);
+    }
     if let Some(input) = retry_input {
         let execution = metadata
             .execution(sequence)
@@ -950,7 +966,7 @@ impl PatchReplay {
         let phase_file = store
             .root()
             .join(&execution.execution_dir)
-            .join("pending-conflict.json");
+            .join(PENDING_CONFLICT);
         let pending = if phase_file.try_exists()? {
             let saved: PendingPatchConflict = read_json(&phase_file)?;
             anyhow::ensure!(
@@ -1102,12 +1118,15 @@ struct GitConflictResolutionContinuation {
 
 #[derive(Debug)]
 enum LifecycleWorktreeRefreshOutcome {
+    Waiting,
     Ready,
     Blocked(String),
 }
 
 #[derive(Debug)]
 enum ImplementPreflightOutcome {
+    Waiting,
+    HardBlock(String),
     Ready { prompt_note: Option<String> },
     Blocked(String),
 }
@@ -2644,40 +2663,54 @@ impl TaskRunner {
                 return run_outcome_from_base(base, &metadata);
             }
         }
+        anyhow::ensure!(
+            !metadata
+                .steps
+                .iter()
+                .any(|s| s.retry_state.conflict_review.is_some()
+                    && (s.id != step_id || s.status != StepStatus::Blocked)),
+            "use the extra changes checkpoint to approve, retry or stop the resolution"
+        );
         let recover_original_patch_step =
             explicit_git_retry_original_patch_step(&store, &metadata, &graph, step_id);
-        let effective_retry_step = match prepare_task_test_rework(
-            &store,
-            &mut metadata,
-            &graph,
-            TaskTestReworkRequest::ExplicitRetry {
-                requested_step: step_id,
-            },
-        )? {
-            TaskTestReworkOutcome::Applied(rework) => rework.implement_step,
-            TaskTestReworkOutcome::NotApplicable => {
-                if metadata.compact_implementation_rework()
-                    && graph.step(step_id).is_some_and(|step| {
-                        step.harness_role == Some(HarnessRole::WorkflowImplement)
-                    })
-                    && let Some(error) = metadata
-                        .step(step_id)
-                        .and_then(|step| step.error.as_deref())
-                {
-                    store.append_failure_retry(step_id, "", error, false)?;
+        let effective_retry_step = if conflict_scope::active(&metadata, step_id) {
+            let step = graph.step(step_id).context("missing conflict review step")?;
+            conflict_scope::retry_blocked(&store, &mut metadata, step)?;
+            step_id.to_owned()
+        } else {
+            match prepare_task_test_rework(
+                &store,
+                &mut metadata,
+                &graph,
+                TaskTestReworkRequest::ExplicitRetry {
+                    requested_step: step_id,
+                },
+            )? {
+                TaskTestReworkOutcome::Applied(rework) => rework.implement_step,
+                TaskTestReworkOutcome::NotApplicable => {
+                    if metadata.compact_implementation_rework()
+                        && graph.step(step_id).is_some_and(|step| {
+                            step.harness_role == Some(HarnessRole::WorkflowImplement)
+                        })
+                        && let Some(error) = metadata
+                            .step(step_id)
+                            .and_then(|step| step.error.as_deref())
+                    {
+                        store.append_failure_retry(step_id, "", error, false)?;
+                    }
+                    metadata.step_mut(step_id)?.reset_for_retry();
+                    if is_required_ask_plan(&metadata, step_id) {
+                        reset_descendant_steps_after_checkpoint(
+                            &store,
+                            &mut metadata,
+                            &graph,
+                            step_id,
+                        )?;
+                    }
+                    step_id.to_owned()
                 }
-                metadata.step_mut(step_id)?.reset_for_retry();
-                if is_required_ask_plan(&metadata, step_id) {
-                    reset_descendant_steps_after_checkpoint(
-                        &store,
-                        &mut metadata,
-                        &graph,
-                        step_id,
-                    )?;
-                }
-                step_id.to_owned()
+                outcome => bail!("unexpected explicit test-rework outcome: {outcome:?}"),
             }
-            outcome => bail!("unexpected explicit test-rework outcome: {outcome:?}"),
         };
         let metadata_target = metadata.target.clone();
         if reconcile_pinned_skill_sources(
@@ -2804,6 +2837,38 @@ impl TaskRunner {
                 metadata.step_mut(id)?.worktree = Some(run_worktree.clone());
             }
             store.set_task_status(&mut metadata, TaskStatus::Running)?;
+            if let Some(id) = metadata
+                .steps
+                .iter()
+                .find(|s| s.retry_state.recover_conflict_review)
+                .map(|s| s.id.clone())
+            {
+                let step = graph.step(&id).context("missing interrupted step")?;
+                match conflict_scope::recover(
+                    &store,
+                    &mut metadata,
+                    step,
+                    &run_worktree,
+                    &repo,
+                    false,
+                ) {
+                    Ok(true) => return Ok(metadata),
+                    Ok(false) => {
+                        if is_git_tool_step(&graph, &id) {
+                            options.recover_original_patch_step = Some(id);
+                        }
+                    }
+                    Err(error) => {
+                        let s = metadata.step_mut(&id)?;
+                        s.retry_state.recover_conflict_review = false;
+                        s.mark_blocked(format!(
+                            "Cannot restore extra changes for review: {error:#}"
+                        ));
+                        blocked_worktree::block(&store, &mut metadata, None)?;
+                        return Ok(metadata);
+                    }
+                }
+            }
             let process_cwd =
                 mirrored_task_process_cwd(&repo.root, &run_worktree, &metadata.target)?;
             let project_environment = resolve_project_environment(
@@ -3385,6 +3450,11 @@ impl TaskRunner {
                     .await?
                 {
                     LifecycleWorktreeRefreshOutcome::Ready => {}
+                    LifecycleWorktreeRefreshOutcome::Waiting => {
+                        logs.flush_attempt_transcript(store, &step.id, attempt)?;
+                        logs.flush_logs(store, &step.id)?;
+                        return Ok(StepDisposition::WaitingForUser);
+                    }
                     LifecycleWorktreeRefreshOutcome::Blocked(message) => {
                         logs.flush_attempt_transcript(store, &step.id, attempt)?;
                         store.write_logs(&step.id, &logs.stdout, &logs.stderr)?;
@@ -3447,6 +3517,12 @@ impl TaskRunner {
                             );
                             preflight_note = Some(note);
                         }
+                    }
+                    ImplementPreflightOutcome::Waiting => {
+                        return Ok(StepDisposition::WaitingForUser);
+                    }
+                    ImplementPreflightOutcome::HardBlock(message) => {
+                        return Ok(StepDisposition::BlockedImmediate(message));
                     }
                     ImplementPreflightOutcome::Blocked(message) => {
                         return Ok(StepDisposition::Blocked(message));
@@ -3822,6 +3898,21 @@ impl TaskRunner {
         apply_parent_patch_after_refresh: bool,
         logs: &mut StepLogBuffer,
     ) -> Result<LifecycleWorktreeRefreshOutcome> {
+        let review_input =
+            match conflict_scope::continuation(store, metadata, step, cwd, repo, Phase::Refresh) {
+                Ok(Continuation::Approved) => {
+                    refresh_final_patch_from_worktree(store, cwd)?;
+                    conflict_scope::finish(store, metadata, step)?;
+                    return Ok(LifecycleWorktreeRefreshOutcome::Ready);
+                }
+                Ok(Continuation::Normal) => None,
+                Ok(Continuation::Replay(input)) => Some(input),
+                Err(error) => {
+                    return Ok(LifecycleWorktreeRefreshOutcome::Blocked(format!(
+                        "{error:#}"
+                    )));
+                }
+            };
         let mut replay = PatchReplay::load(store, metadata, step, cwd)?;
         let target_head = repo.head_sha()?;
         let worktree_head = GitRepo::head_sha_at(cwd)?;
@@ -3829,7 +3920,8 @@ impl TaskRunner {
             root: cwd.to_path_buf(),
         };
         let worktree_dirty = !worktree_repo.dirty_status_entries()?.is_empty();
-        if replay.pending.is_none()
+        if review_input.is_none()
+            && replay.pending.is_none()
             && !worktree_dirty
             && worktree_head == target_head
             && !apply_parent_patch_after_refresh
@@ -3849,6 +3941,8 @@ impl TaskRunner {
                 .original_patch
                 .take()
                 .context("missing paused lifecycle patch")?
+        } else if let Some(input) = review_input {
+            input
         } else if restore_durable_patch {
             read_durable_task_patch(store)?
         } else if preserve_edits {
@@ -3969,6 +4063,7 @@ impl TaskRunner {
                         "{message}; retry limit exceeded"
                     )));
                 }
+                conflict_scope::finish(store, metadata, step)?;
                 refresh_final_patch_from_worktree(store, cwd)?;
                 return Ok(LifecycleWorktreeRefreshOutcome::Ready);
             }
@@ -4024,10 +4119,7 @@ impl TaskRunner {
                 )));
             }
 
-            crate::artifacts::remove_file_if_exists(&replay.phase_file)?;
-            if let Err(error) =
-                validate_workflow_conflict_resolution(cwd, &target_head, &touched_paths)
-            {
+            if let Err(error) = validate_resolved_index(cwd, &target_head) {
                 return Ok(LifecycleWorktreeRefreshOutcome::Blocked(format!(
                     "{error:#}"
                 )));
@@ -4037,6 +4129,7 @@ impl TaskRunner {
                     "target HEAD changed from {target_head} to {actual} during lifecycle worktree refresh conflict resolution"
                 );
                 if retry_available(metadata, step, RetryCounter::LifecycleRefreshStaleHead)? {
+                    crate::artifacts::remove_file_if_exists(&replay.phase_file)?;
                     logs.push_stdout(&format!("{message}; replaying against new HEAD"));
                     consume_retry(
                         store,
@@ -4051,6 +4144,27 @@ impl TaskRunner {
                 )));
             }
 
+            match conflict_scope::propose(
+                store,
+                metadata,
+                step,
+                cwd,
+                Phase::Refresh,
+                &target_head,
+                &patch,
+                &conflicts,
+                &outcome.resolution.summary,
+                outcome.execution_sequence,
+            ) {
+                Ok(true) => return Ok(LifecycleWorktreeRefreshOutcome::Waiting),
+                Ok(false) => crate::artifacts::remove_file_if_exists(&replay.phase_file)?,
+                Err(error) => {
+                    return Ok(LifecycleWorktreeRefreshOutcome::Blocked(format!(
+                        "{error:#}"
+                    )));
+                }
+            }
+            conflict_scope::finish(store, metadata, step)?;
             refresh_final_patch_from_worktree(store, cwd)?;
             return Ok(LifecycleWorktreeRefreshOutcome::Ready);
         }
@@ -4071,6 +4185,24 @@ impl TaskRunner {
         options: &GraphExecutionOptions,
         logs: &mut StepLogBuffer,
     ) -> Result<ImplementPreflightOutcome> {
+        let review_input = match conflict_scope::continuation(
+            store,
+            metadata,
+            step,
+            cwd,
+            repo,
+            Phase::Preflight,
+        ) {
+            Ok(Continuation::Approved) => {
+                conflict_scope::finish(store, metadata, step)?;
+                return Ok(ImplementPreflightOutcome::Ready {
+                    prompt_note: Some("The user approved the resolved preflight edits.".into()),
+                });
+            }
+            Ok(Continuation::Normal) => None,
+            Ok(Continuation::Replay(input)) => Some(input),
+            Err(error) => return Ok(ImplementPreflightOutcome::HardBlock(format!("{error:#}"))),
+        };
         let mut replay = PatchReplay::load(store, metadata, step, cwd)?;
         let retry_patch = replay.phase_file.with_file_name(RETRY_PREFLIGHT_PATCH);
         let patch = if let Some(saved) = &mut replay.pending {
@@ -4078,6 +4210,8 @@ impl TaskRunner {
                 .original_patch
                 .take()
                 .context("missing paused preflight patch")?
+        } else if let Some(input) = review_input {
+            input
         } else if let Some(sequence) = delivery_rework {
             let path = store.execution(sequence)?.delivery_rework_patch_path();
             logs.push_stdout(&format!(
@@ -4154,6 +4288,7 @@ impl TaskRunner {
                         "{message}; retry limit exceeded"
                     )));
                 }
+                conflict_scope::finish(store, metadata, step)?;
                 return Ok(ImplementPreflightOutcome::Ready {
                     prompt_note: Some(format!(
                         "Existing implementation edits were replayed onto target HEAD {target_head} before this attempt."
@@ -4212,17 +4347,15 @@ impl TaskRunner {
                 )));
             }
 
-            if let Err(error) =
-                validate_workflow_conflict_resolution(cwd, &target_head, &touched_paths)
-            {
+            if let Err(error) = validate_resolved_index(cwd, &target_head) {
                 return Ok(ImplementPreflightOutcome::Blocked(format!("{error:#}")));
             }
-            crate::artifacts::remove_file_if_exists(&replay.phase_file)?;
             if let Some(actual) = target_head_changed(repo, &target_head)? {
                 let message = format!(
                     "target HEAD changed from {target_head} to {actual} during conflict resolution"
                 );
                 if retry_available(metadata, step, RetryCounter::ImplementPreflightStaleHead)? {
+                    crate::artifacts::remove_file_if_exists(&replay.phase_file)?;
                     logs.push_stdout(&format!("{message}; replaying against new HEAD"));
                     consume_retry(
                         store,
@@ -4237,6 +4370,25 @@ impl TaskRunner {
                 )));
             }
 
+            match conflict_scope::propose(
+                store,
+                metadata,
+                step,
+                cwd,
+                Phase::Preflight,
+                &target_head,
+                &patch,
+                &conflicts,
+                &outcome.resolution.summary,
+                outcome.execution_sequence,
+            ) {
+                Ok(true) => return Ok(ImplementPreflightOutcome::Waiting),
+                Ok(false) => crate::artifacts::remove_file_if_exists(&replay.phase_file)?,
+                Err(error) => {
+                    return Ok(ImplementPreflightOutcome::HardBlock(format!("{error:#}")));
+                }
+            }
+            conflict_scope::finish(store, metadata, step)?;
             return Ok(ImplementPreflightOutcome::Ready {
                 prompt_note: Some(format!(
                     "Existing implementation edits were replayed onto target HEAD {target_head}; replay conflicts were resolved before this attempt."
@@ -4557,6 +4709,11 @@ impl TaskRunner {
                         logs.flush_attempt_transcript(store, &step.id, attempt)?;
                         logs.flush_logs(store, &step.id)?;
                     }
+                    LifecycleWorktreeRefreshOutcome::Waiting => {
+                        logs.flush_attempt_transcript(store, &step.id, attempt)?;
+                        logs.flush_logs(store, &step.id)?;
+                        return Ok(StepDisposition::WaitingForUser);
+                    }
                     LifecycleWorktreeRefreshOutcome::Blocked(message) => {
                         logs.flush_attempt_transcript(store, &step.id, attempt)?;
                         logs.flush_logs(store, &step.id)?;
@@ -4726,6 +4883,22 @@ impl TaskRunner {
                 .map(|step| step.attempts)
                 .unwrap_or(1);
             ensure_step_attempt_transcript_artifact(store, metadata, &step.id, attempt)?;
+            let approved =
+                match conflict_scope::continuation(store, metadata, step, cwd, repo, Phase::Git) {
+                    Ok(Continuation::Approved) => true,
+                    Ok(Continuation::Normal) => false,
+                    Ok(Continuation::Replay(input)) => {
+                        anyhow::ensure!(
+                            fs::read_to_string(git_step_original_patch_path(store, step))? == input,
+                            "Git replay input changed"
+                        );
+                        false
+                    }
+                    Err(error) => {
+                        return Ok(StepDisposition::BlockedImmediate(format!("{error:#}")));
+                    }
+                };
+            let resume_conflict_continuation = approved || resume_conflict_continuation;
             if resume_conflict_continuation {
                 let (stdout, stderr) = store.read_logs(&step.id)?;
                 logs.stdout = stdout;
@@ -4763,17 +4936,19 @@ impl TaskRunner {
                             &format!("{}_conflict_resolution", step.id),
                             process_cwd,
                         )?);
-                let original_patch_path = if resume_resolver {
+                let interrupted_replay = resume_running_step
+                    && original_patch_path.starts_with(store.latest_execution(&step.id)?.root());
+                let original_patch_path = if resume_resolver
+                    || conflict_scope::active(metadata, &step.id)
+                {
                     anyhow::ensure!(
                         original_patch_path.is_file(),
                         "missing original patch for paused Git conflict"
                     );
                     Some(original_patch_path)
-                } else if options
-                    .recover_original_patch_step
-                    .as_deref()
-                    .is_some_and(|recover| recover == step.id)
-                    && original_patch_path.exists()
+                } else if original_patch_path.is_file()
+                    && (interrupted_replay
+                        || options.recover_original_patch_step.as_deref() == Some(step.id.as_str()))
                 {
                     logs.push_stdout(&format!(
                         "git step recovery: replaying saved original patch {}",
@@ -4865,6 +5040,7 @@ impl TaskRunner {
                                 "{message}; retry limit exceeded"
                             )));
                         }
+                        conflict_scope::finish(store, metadata, step)?;
                         break;
                     }
 
@@ -4932,10 +5108,7 @@ impl TaskRunner {
                             outcome.resolution.summary
                         )));
                     }
-                    crate::artifacts::remove_file_if_exists(&replay.phase_file)?;
-                    if let Err(error) =
-                        validate_workflow_conflict_resolution(cwd, &target_head, &touched_paths)
-                    {
+                    if let Err(error) = validate_resolved_index(cwd, &target_head) {
                         store.write_logs(&step.id, &logs.stdout, &logs.stderr)?;
                         return Ok(StepDisposition::Blocked(format!("{error:#}")));
                     }
@@ -4944,6 +5117,7 @@ impl TaskRunner {
                             "target HEAD changed from {target_head} to {actual} during conflict resolution"
                         );
                         if retry_available(metadata, step, RetryCounter::GitPatchReplayStaleHead)? {
+                            crate::artifacts::remove_file_if_exists(&replay.phase_file)?;
                             logs.push_stdout(&format!("{message}; replaying against new HEAD"));
                             consume_retry(
                                 store,
@@ -4958,6 +5132,28 @@ impl TaskRunner {
                             "{message}; retry limit exceeded"
                         )));
                     }
+                    store.write_logs(&step.id, &logs.stdout, &logs.stderr)?;
+                    match conflict_scope::propose(
+                        store,
+                        metadata,
+                        step,
+                        cwd,
+                        Phase::Git,
+                        &target_head,
+                        original_patch_text
+                            .as_deref()
+                            .context("missing Git resolver input")?,
+                        &conflicts,
+                        &outcome.resolution.summary,
+                        outcome.execution_sequence,
+                    ) {
+                        Ok(true) => return Ok(StepDisposition::WaitingForUser),
+                        Ok(false) => crate::artifacts::remove_file_if_exists(&replay.phase_file)?,
+                        Err(error) => {
+                            return Ok(StepDisposition::BlockedImmediate(format!("{error:#}")));
+                        }
+                    }
+                    conflict_scope::finish(store, metadata, step)?;
                     resolved_conflicts = true;
                     if git_conflict_resolution_checkpoint_enabled(graph, &options.run_options) {
                         record_git_conflict_resolution_checkpoint(
@@ -5018,6 +5214,7 @@ impl TaskRunner {
                     )?;
                 }
                 if !tests.passed {
+                    conflict_scope::finish(store, metadata, step)?;
                     store.write_logs(&step.id, &logs.stdout, &logs.stderr)?;
                     return handle_post_conflict_failed_tests(
                         graph,
@@ -5058,12 +5255,16 @@ impl TaskRunner {
             };
             validate_commit_message(&message)?;
 
+            if let Err(error) = conflict_scope::validate_git_capture(store, metadata, step, cwd) {
+                return Ok(StepDisposition::BlockedImmediate(format!("{error:#}")));
+            }
             let changed_files = GitRepo::changed_files(cwd)?;
             validate_changed_files_for_step(step, &changed_files)
                 .with_context(|| "validating final git patch scope")?;
             let patch = GitRepo::diff_binary(cwd)?;
             let patch_rel = store.write_patch_artifacts(&step.id, &patch)?;
             metadata.step_mut(&step.id)?.patch = patch_rel;
+            conflict_scope::finish(store, metadata, step)?;
             logs.flush_logs(store, &step.id)?;
 
             let output = HarnessOutput::Json(serde_json::to_value(message)?);
@@ -5144,7 +5345,7 @@ impl TaskRunner {
             cwd,
             ConflictResolutionPromptInput {
                 title: "Resolve git apply conflicts while refreshing this Forgra workflow task worktree.",
-                scope: "Only edit conflicted paths or paths touched by the retained task patch. Do not run workflow tests.",
+                scope: &conflict_scope::scope(store, metadata, step)?,
                 source_context: Some(&source_context),
                 task_context: Some(&task_context),
                 target_head,
@@ -5204,7 +5405,7 @@ impl TaskRunner {
             cwd,
             ConflictResolutionPromptInput {
                 title: "Resolve git apply conflicts before this Forgra workflow implement step runs.",
-                scope: "Only edit conflicted paths or paths touched by the implementation patch. Do not run workflow tests.",
+                scope: &conflict_scope::scope(store, metadata, step)?,
                 source_context: Some(&source_context),
                 task_context: Some(&task_context),
                 target_head,
@@ -5256,7 +5457,7 @@ impl TaskRunner {
             cwd,
             ConflictResolutionPromptInput {
                 title: "Resolve the git apply conflicts for this Forgra workflow git step.",
-                scope: "Only edit conflicted paths or paths touched by the implementation patch.",
+                scope: &conflict_scope::scope(store, metadata, step)?,
                 source_context: Some(&source_context),
                 task_context: Some(&task_context),
                 target_head,
@@ -5962,6 +6163,11 @@ impl TaskRunner {
                     logs.flush_attempt_transcript(store, &step.id, attempt)?;
                     logs.flush_logs(store, &step.id)?;
                 }
+                LifecycleWorktreeRefreshOutcome::Waiting => {
+                    logs.flush_attempt_transcript(store, &step.id, attempt)?;
+                    logs.flush_logs(store, &step.id)?;
+                    return Ok(StepDisposition::WaitingForUser);
+                }
                 LifecycleWorktreeRefreshOutcome::Blocked(message) => {
                     logs.flush_attempt_transcript(store, &step.id, attempt)?;
                     logs.flush_logs(store, &step.id)?;
@@ -6070,6 +6276,9 @@ fn handle_blocked_step_disposition(
     run_options: &TaskOptions,
     message: String,
 ) -> Result<StepDisposition> {
+    if conflict_scope::active(metadata, &step.id) {
+        return Ok(StepDisposition::BlockedImmediate(message));
+    }
     if matches!(step.kind, StepKind::AskUser { .. }) {
         return Ok(StepDisposition::Blocked(message));
     }
@@ -6116,6 +6325,9 @@ fn handle_failed_executable_step(
     run_options: &TaskOptions,
     message: String,
 ) -> Result<StepDisposition> {
+    if conflict_scope::active(metadata, &step.id) {
+        return Ok(StepDisposition::BlockedImmediate(message));
+    }
     if metadata.review_edit(&step.id).is_some() {
         return queue_failure_checkpoint(store, metadata, step, &message);
     }
@@ -6370,12 +6582,7 @@ fn persist_user_question(
     step: &Step,
     queued: QueuedUserQuestion,
 ) -> Result<StepDisposition> {
-    let question_path = store.write_question(&step.id, &queued)?;
-    metadata.update_step(&step.id, |step_meta| {
-        step_meta.mark_waiting_for_user();
-        step_meta.pending_question = Some(question_path);
-    })?;
-    store.set_task_status(metadata, TaskStatus::WaitingForUser)?;
+    store.publish_waiting_question(metadata, &step.id, &queued)?;
     Ok(StepDisposition::WaitingForUser)
 }
 
@@ -6969,6 +7176,20 @@ pub(crate) fn prepare_blocked_resume_rework(
     metadata: &mut TaskMetadata,
     graph: &WorkflowGraph,
 ) -> Result<()> {
+    if metadata
+        .steps
+        .iter()
+        .any(|s| s.status == StepStatus::Blocked && s.retry_state.conflict_review.is_some())
+    {
+        // A generic reset would detach the review from its replay execution.
+        return Ok(());
+    }
+    if let Some(step_id) = conflict_scope::recoverable(metadata) {
+        let step = metadata.step_mut(&step_id)?;
+        step.retry_state.recover_conflict_review = true;
+        step.status = StepStatus::Running;
+        return store.set_task_status(metadata, TaskStatus::Queued);
+    }
     if let Some(step_id) = patch_capture_cleanup_recovery_step(metadata, graph) {
         prepare_retryable_blocked_step_resume(store, metadata, graph, &step_id)?;
         return Ok(());
@@ -7069,6 +7290,7 @@ fn git_conflict_recovery_step(
         .find(|step| {
             matches!(step.status, StepStatus::Blocked | StepStatus::Failed)
                 && is_git_tool_step(graph, &step.id)
+                && step.retry_state.conflict_review.is_none()
                 && git_step_original_patch_path_for_metadata(store, step).exists()
                 && git_step_has_conflict_recovery_evidence(step)
         })
@@ -7516,7 +7738,9 @@ fn lifecycle_refresh_replay_failure_recovery_step(
             return None;
         }
         let step = graph.step(&step_meta.id)?;
-        if !workflow_lifecycle_refresh_applies(step) {
+        if !workflow_lifecycle_refresh_applies(step)
+            || step_meta.retry_state.conflict_review.is_some()
+        {
             return None;
         }
         step_meta
@@ -7622,6 +7846,9 @@ pub(crate) fn actionable_blocked_task_recovery(
     if dependency_blocked_without_step_blockers(metadata) {
         return Some(ActionableBlockedTaskRecovery::Dependency);
     }
+    if let Some(step_id) = conflict_scope::recoverable(metadata) {
+        return Some(ActionableBlockedTaskRecovery::LifecycleRefreshReplayFailure { step_id });
+    }
     if blocked_before_step_progress(store, metadata) {
         return Some(ActionableBlockedTaskRecovery::PreExecution);
     }
@@ -7645,6 +7872,17 @@ pub(crate) fn actionable_blocked_task_recovery(
         let Some(step) = graph.step(&step_meta.id) else {
             continue;
         };
+        if conflict_scope::pending(metadata, &step.id) {
+            return Some(ActionableBlockedTaskRecovery::Checkpoint {
+                step_id: step.id.clone(),
+                presentation: UserQuestionPresentation::ConflictScopeApproval {
+                    step: step.id.clone(),
+                },
+            });
+        }
+        if step_meta.retry_state.conflict_review.is_some() {
+            continue;
+        }
         if git_conflict_resolution_result_path(store, &step.id).exists()
             && is_git_tool_step(graph, &step.id)
             && git_step_original_patch_path_for_metadata(store, step_meta).exists()
@@ -7801,7 +8039,7 @@ fn mark_step_running(
         && let Some(previous) = metadata.latest_step_execution(&step.id)
     {
         let dir = store.root().join(&previous.execution_dir);
-        let phase = dir.join("pending-conflict.json");
+        let phase = dir.join(PENDING_CONFLICT);
         if phase.try_exists()? {
             let saved: PendingPatchConflict = read_json(phase)?;
             Some(
@@ -8023,11 +8261,7 @@ fn target_head_changed(repo: &GitRepo, expected: &str) -> Result<Option<String>>
     Ok((actual != expected).then_some(actual))
 }
 
-fn validate_workflow_conflict_resolution(
-    cwd: &Utf8Path,
-    target_head: &str,
-    touched_paths: &BTreeSet<String>,
-) -> Result<()> {
+fn validate_resolved_index(cwd: &Utf8Path, target_head: &str) -> Result<()> {
     let remaining = GitRepo::conflicted_paths_at(cwd)?;
     if !remaining.is_empty() {
         bail!(
@@ -8035,7 +8269,15 @@ fn validate_workflow_conflict_resolution(
             remaining.join(", ")
         );
     }
-    GitRepo::ensure_head_at(cwd, target_head, "workflow resolver worktree")?;
+    GitRepo::ensure_head_at(cwd, target_head, "workflow resolver worktree")
+}
+
+fn validate_workflow_conflict_resolution(
+    cwd: &Utf8Path,
+    target_head: &str,
+    touched_paths: &BTreeSet<String>,
+) -> Result<()> {
+    validate_resolved_index(cwd, target_head)?;
     GitRepo::validate_changed_paths_in_scope(cwd, touched_paths)?;
     Ok(())
 }
@@ -9329,6 +9571,14 @@ pub(crate) fn answer_user_step_if_current(
         );
     }
     let mut queued = read_queued_user_question(&store, step_id)?;
+    anyhow::ensure!(
+        !conflict_scope::pending(&metadata, step_id)
+            && !matches!(
+                queued.presentation,
+                UserQuestionPresentation::ConflictScopeApproval { .. }
+            ),
+        "use the extra changes checkpoint to approve, retry or stop the resolution"
+    );
     let answer = crate::harness_adapters::AcpRecovery::validate_step_answer(
         &store,
         step_id,
@@ -9402,10 +9652,47 @@ pub(crate) fn answer_user_step_if_current(
     Ok(Some(TaskOutcome::from_store(&store, &metadata)))
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DisplayedConflictReview {
+    pub review: crate::artifacts::ConflictReview,
+    pub verified: bool,
+}
+
+pub(crate) enum CheckpointSource {
+    Command,
+    Dashboard(Option<DisplayedConflictReview>),
+}
+
+impl CheckpointSource {
+    fn validate(&self, metadata: &TaskMetadata, step: &str, accepting: bool) -> Result<()> {
+        if let Self::Dashboard(displayed) = self {
+            let current = metadata
+                .step(step)
+                .and_then(|s| s.retry_state.conflict_review);
+            anyhow::ensure!(
+                displayed.map(|d| d.review) == current
+                    && (!accepting || displayed.is_none_or(|d| d.verified)),
+                "The proposal changed or could not be verified. Reopen the review before answering."
+            );
+        }
+        Ok(())
+    }
+}
+
 pub fn accept_plan_approval(base: &Utf8Path, task_id: Uuid, step_id: &str) -> Result<TaskOutcome> {
+    accept_checkpoint(base, task_id, step_id, CheckpointSource::Command)
+}
+
+pub(crate) fn accept_checkpoint(
+    base: &Utf8Path,
+    task_id: Uuid,
+    step_id: &str,
+    source: CheckpointSource,
+) -> Result<TaskOutcome> {
     let _lock = ArtifactStore::find_from(base, task_id)?.acquire_execution_lock()?;
     let (store, mut metadata, _graph, approval, _state) =
         load_waiting_approval_step(base, task_id, step_id)?;
+    source.validate(&metadata, step_id, true)?;
     match approval {
         WaitingCheckpointStep::Plan { step }
         | WaitingCheckpointStep::Tests { step, .. }
@@ -9431,6 +9718,10 @@ pub fn accept_plan_approval(base: &Utf8Path, task_id: Uuid, step_id: &str) -> Re
                 REVIEW_RECOVERY_ACTIONS
             );
             metadata.update_step(&step.id, StepTaskMetadata::mark_skipped)?;
+        }
+        WaitingCheckpointStep::ConflictScopeApproval { step } => {
+            conflict_scope::decide(&store, &mut metadata, &step, None)?;
+            return Ok(TaskOutcome::from_store(&store, &metadata));
         }
         WaitingCheckpointStep::GitConflictResolution { step } => {
             accept_git_conflict_resolution_checkpoint(&store, &mut metadata, &step)?;
@@ -9654,11 +9945,22 @@ pub fn reject_plan_approval(
     step_id: &str,
     feedback: &str,
 ) -> Result<TaskOutcome> {
+    reject_checkpoint(base, task_id, step_id, feedback, CheckpointSource::Command)
+}
+
+pub(crate) fn reject_checkpoint(
+    base: &Utf8Path,
+    task_id: Uuid,
+    step_id: &str,
+    feedback: &str,
+    source: CheckpointSource,
+) -> Result<TaskOutcome> {
     let feedback = feedback.trim();
 
     let _lock = ArtifactStore::find_from(base, task_id)?.acquire_execution_lock()?;
     let (store, mut metadata, graph, approval, _state) =
         load_waiting_approval_step(base, task_id, step_id)?;
+    source.validate(&metadata, step_id, false)?;
     match approval {
         WaitingCheckpointStep::Plan { step } => {
             if !feedback.is_empty() {
@@ -9721,6 +10023,10 @@ pub fn reject_plan_approval(
             })?;
             store.remove_question(&step.id)?;
         }
+        WaitingCheckpointStep::ConflictScopeApproval { step } => {
+            conflict_scope::decide(&store, &mut metadata, &step, Some(feedback))?;
+            return Ok(TaskOutcome::from_store(&store, &metadata));
+        }
         WaitingCheckpointStep::GitConflictResolution { .. }
         | WaitingCheckpointStep::GitConflictRecovery { .. } => {
             bail!("retry is unsupported for conflict resolution checkpoints");
@@ -9735,7 +10041,8 @@ pub fn reject_plan_approval(
 
 pub fn dismiss_plan_approval(base: &Utf8Path, task_id: Uuid, step_id: &str) -> Result<TaskOutcome> {
     let _lock = ArtifactStore::find_from(base, task_id)?.acquire_execution_lock()?;
-    let (store, mut metadata) = mark_checkpoint_dismissed(base, task_id, step_id)?;
+    let (store, mut metadata) =
+        mark_checkpoint_dismissed(base, task_id, step_id, CheckpointSource::Command)?;
     blocked_worktree::block(&store, &mut metadata, None)?;
     Ok(TaskOutcome::from_store(&store, &metadata))
 }
@@ -9744,9 +10051,11 @@ pub(crate) fn dismiss_checkpoint_for_dashboard(
     base: &Utf8Path,
     task_id: Uuid,
     step_id: &str,
+    displayed: Option<DisplayedConflictReview>,
 ) -> Result<()> {
     let _lock = ArtifactStore::find_from(base, task_id)?.acquire_execution_lock()?;
-    let (store, mut metadata) = mark_checkpoint_dismissed(base, task_id, step_id)?;
+    let (store, mut metadata) =
+        mark_checkpoint_dismissed(base, task_id, step_id, CheckpointSource::Dashboard(displayed))?;
     // The dashboard reconciliation worker performs the potentially long capture.
     metadata.worktree_recovery_error = None;
     store.set_task_status(&mut metadata, TaskStatus::Blocked)
@@ -9756,9 +10065,11 @@ fn mark_checkpoint_dismissed(
     base: &Utf8Path,
     task_id: Uuid,
     step_id: &str,
+    source: CheckpointSource,
 ) -> Result<(ArtifactStore, TaskMetadata)> {
     let (store, mut metadata, _graph, approval, state) =
         load_waiting_approval_step(base, task_id, step_id)?;
+    source.validate(&metadata, step_id, false)?;
     if state == ApprovalStepState::Blocked {
         store.remove_question(step_id)?;
         return Ok((store, metadata));
@@ -9798,6 +10109,15 @@ fn mark_checkpoint_dismissed(
                 step_meta.mark_blocked("checkpoint blocked the workflow".to_owned());
             })?;
         }
+        WaitingCheckpointStep::ConflictScopeApproval { step } => {
+            metadata = store.mutate_current_metadata(|current| {
+                let meta = current.step_mut(&step.id)?;
+                meta.pending_question = None;
+                meta.mark_blocked("extra conflict changes await review".into());
+                current.set_status(TaskStatus::Blocked);
+                Ok(true)
+            })?;
+        }
         WaitingCheckpointStep::GitConflictResolution { step } => {
             store.remove_question(&step.id)?;
             metadata.update_step(&step.id, |step_meta| {
@@ -9817,6 +10137,7 @@ enum WaitingCheckpointStep {
     Tests { step: Step, implement_step: String },
     Failure { step: Step },
     Generic { step: Step },
+    ConflictScopeApproval { step: Step },
     GitConflictResolution { step: Step },
     GitConflictRecovery { step: Step },
 }
@@ -9838,6 +10159,11 @@ impl WaitingCheckpointStep {
             Self::Failure { step } => UserQuestionPresentation::Failure {
                 step: step.id.clone(),
             },
+            Self::ConflictScopeApproval { step } => {
+                UserQuestionPresentation::ConflictScopeApproval {
+                    step: step.id.clone(),
+                }
+            }
             Self::GitConflictResolution { step } | Self::GitConflictRecovery { step } => {
                 UserQuestionPresentation::GitConflictResolution {
                     step: step.id.clone(),
@@ -9876,6 +10202,23 @@ fn load_waiting_approval_step(
         return Ok((store, metadata, graph, approval, state));
     }
     let presentation = queued_question_presentation(&store, step_id)?;
+    if let UserQuestionPresentation::ConflictScopeApproval { step: ref owner } = presentation {
+        anyhow::ensure!(
+            owner == step_id && conflict_scope::pending(&metadata, step_id),
+            "invalid extra changes checkpoint"
+        );
+        return Ok((
+            store,
+            metadata,
+            graph,
+            WaitingCheckpointStep::ConflictScopeApproval { step },
+            state,
+        ));
+    }
+    anyhow::ensure!(
+        !conflict_scope::active(&metadata, step_id),
+        "this question is not an extra changes checkpoint"
+    );
     if let UserQuestionPresentation::Failure {
         step: presentation_step,
     } = &presentation
@@ -9981,6 +10324,24 @@ fn blocked_checkpoint_step(
         return Ok(None);
     };
     if !matches!(step_meta.status, StepStatus::Blocked | StepStatus::Failed) {
+        return Ok(None);
+    }
+    if conflict_scope::pending(metadata, &step.id) {
+        return Ok(Some(WaitingCheckpointStep::ConflictScopeApproval {
+            step: step.clone(),
+        }));
+    }
+    // Resolver edits are still present. A generic failure checkpoint would
+    // allow Continue to skip scope validation and carry the edits forward.
+    if step_meta.retry_state.conflict_review.is_some()
+        || metadata.latest_step_execution(&step.id).is_some_and(|r| {
+            store
+                .root()
+                .join(&r.execution_dir)
+                .join(PENDING_CONFLICT)
+                .exists()
+        })
+    {
         return Ok(None);
     }
     if matches!(step.kind, StepKind::AskUser { .. }) {
@@ -10471,6 +10832,7 @@ fn latest_execution_was_strict_read_only(metadata: &TaskMetadata, graph: &Workfl
     metadata
         .step_executions
         .iter()
+        .filter(|execution| execution.role != Some(HarnessRole::ConflictResolution))
         .max_by_key(|execution| execution.sequence)
         .and_then(|execution| graph.step(&execution.step_id))
         .is_some_and(strict_read_only_step)
@@ -15368,6 +15730,13 @@ mod tests {
     async fn start_manual_git_conflict_checkpoint(
         post_conflict_test_fails: bool,
     ) -> ManualConflictCheckpointFixture {
+        start_git_resolution(post_conflict_test_fails, false).await
+    }
+
+    async fn start_git_resolution(
+        post_conflict_test_fails: bool,
+        extra: bool,
+    ) -> ManualConflictCheckpointFixture {
         let (temp, target) = temp_git_repo();
         let marker = target.join(".forgra/manual-git-conflict-check-count");
         let command = recording_test_command(
@@ -15408,10 +15777,19 @@ mod tests {
                         "blocker": null,
                         "summary": "resolved README"
                     }),
-                    [FakeEffect::write_file_and_stage(
-                        "README.md".into(),
-                        "resolved manually\n".into(),
-                    )],
+                    {
+                        let mut effects = vec![FakeEffect::write_file_and_stage(
+                            "README.md".into(),
+                            "resolved manually\n".into(),
+                        )];
+                        if extra {
+                            effects.push(FakeEffect::write_file(
+                                "extra.txt".into(),
+                                "also needed\n".into(),
+                            ));
+                        }
+                        effects
+                    },
                 )],
             ),
             (
@@ -22476,6 +22854,399 @@ exit 1
         check_lifecycle_conflict(true).await;
     }
 
+    async fn scope_refresh_fixture(
+        step_id: &str,
+        extra_again: bool,
+    ) -> (
+        TempDir,
+        Utf8PathBuf,
+        TaskRunner,
+        ArtifactStore,
+        Arc<FakeHarnessAdapter>,
+    ) {
+        let (tmp, target) = temp_git_repo();
+        let mut steps = manual_implement_review_steps();
+        if step_id == "tests" {
+            steps.pop();
+            steps.push(
+                Step::tool::<RunTestsResult>(
+                    "tests",
+                    ToolSpec::RunTests {
+                        commands: Vec::new(),
+                    },
+                    vec!["implement".into()],
+                    StepMode::ReadOnly,
+                )
+                .unwrap()
+                .with_automation(StepAutomationMode::Automatic),
+            );
+        }
+        let resolve = |extra| {
+            let mut effects = vec![FakeEffect::write_file_and_stage(
+                "README.md".into(),
+                "resolved\n".into(),
+            )];
+            if extra {
+                effects.push(FakeEffect::write_file_and_stage(
+                    "review_session.rs".into(),
+                    "updated\n".into(),
+                ));
+            }
+            FakeAction::json_with_effects(
+                json!({"resolved":true,"remaining_paths":[],"blocker":null,"summary":"resolved README"}),
+                effects,
+            )
+        };
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("plan".into(), vec![FakeAction::json(plan_value("test"))]),
+            (
+                "implement".into(),
+                vec![FakeAction::json_with_effects(
+                    json!({"changed_files":[],"summary":"done","validation_summary":"not run"}),
+                    [FakeEffect::write_file(
+                        "README.md".into(),
+                        "implementation\n".into(),
+                    )],
+                )],
+            ),
+            (
+                format!("{step_id}_worktree_refresh_conflict_resolution"),
+                vec![resolve(true), resolve(extra_again)],
+            ),
+        ]));
+        let runner = fake_runner(Box::new(StepsWorkflow { steps }), fake.clone());
+        let start = runner
+            .start("steps", workflow_input(&target, "test"), 1)
+            .await
+            .unwrap();
+        let store = ArtifactStore::open(&target, start.task_id).unwrap();
+        advance_target(&target, "review_session.rs", "original\n", "new file").unwrap();
+        advance_target(&target, "README.md", "target\n", "advance").unwrap();
+        accept_plan_approval(&target, start.task_id, "implement").unwrap();
+        let waiting = runner.resume(&target, start.task_id).await.unwrap();
+        let metadata = store.read_metadata().unwrap();
+        assert_eq!(
+            waiting.status,
+            TaskStatus::WaitingForUser,
+            "{:?}",
+            metadata.step(step_id).unwrap().error
+        );
+        let text = conflict_review_text(store.root(), &metadata, step_id).unwrap();
+        assert!(
+            text.contains("+updated") && text.contains("-original") && !text.contains("+resolved")
+        );
+        assert!(
+            !fs::read_to_string(store.final_patch_path())
+                .unwrap()
+                .contains("updated")
+        );
+        (tmp, target, runner, store, fake)
+    }
+
+    fn simulate_legacy_scope_block(target: &Utf8Path, store: &ArtifactStore) {
+        let id = store.task_id();
+        dismiss_plan_approval(target, id, "tests").unwrap();
+        let mut m = store.read_metadata().unwrap();
+        assert!(m.worktree_recovery.is_some());
+        assert!(matches!(
+            actionable_blocked_task_recovery(store, &m),
+            Some(ActionableBlockedTaskRecovery::Checkpoint {
+                presentation: UserQuestionPresentation::ConflictScopeApproval { .. },
+                ..
+            })
+        ));
+        // Simulate the pre-checkpoint version including a conversational answer.
+        let s = m.step_mut("tests").unwrap();
+        s.retry_state.conflict_review = None;
+        s.error = Some(
+            "conflict resolver edited paths outside original patch scope: review_session.rs"
+                .to_owned(),
+        );
+        store
+            .write_runtime_metadata_preserving_user_fields(&mut m)
+            .unwrap();
+        store
+            .append_step_user_answer_with_kind(
+                "tests",
+                "Add review_session.rs?",
+                json!("Allow this one additional file"),
+                StepUserAnswerKind::ResolverClarification,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn conflict_scope_normal_resume_restores_legacy_proposal_before_reset() {
+        let (_tmp, target, runner, store, fake) = scope_refresh_fixture("tests", false).await;
+        simulate_legacy_scope_block(&target, &store);
+        let ready = runner.resume(&target, store.task_id()).await.unwrap();
+        assert_eq!(ready.status, TaskStatus::WaitingForUser);
+        assert_eq!(fake.calls().len(), 3);
+        assert!(conflict_scope::pending(
+            &store.read_metadata().unwrap(),
+            "tests"
+        ));
+    }
+
+    #[tokio::test]
+    async fn conflict_scope_guard_refuses_stale_or_missing_evidence() {
+        for stale in [true, false] {
+            let (_tmp, target, _runner, store, fake) = scope_refresh_fixture("tests", false).await;
+            simulate_legacy_scope_block(&target, &store);
+            if stale {
+                advance_target(&target, "unrelated", "changed", "move").unwrap();
+            } else {
+                let output = latest_step_execution_file(
+                    &store,
+                    "tests_conflict_resolution",
+                    WORKTREE_REFRESH_CONFLICT_OUTPUT_FILE,
+                );
+                fs::remove_file(output).unwrap();
+            }
+            assert!(prepare_conflict_review_only(&target, store.task_id()).is_err());
+            let m = store.read_metadata().unwrap();
+            assert_eq!(m.status, TaskStatus::Blocked);
+            assert!(m.worktree_recovery.is_some());
+            assert_eq!(fake.calls().len(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn conflict_scope_recovers_saved_resolution_and_stops_before_tests() {
+        let (_tmp, target, runner, store, fake) = scope_refresh_fixture("tests", false).await;
+        let id = store.task_id();
+        simulate_legacy_scope_block(&target, &store);
+        let ready = prepare_conflict_review_only(&target, id).unwrap();
+        assert_eq!(ready.status, TaskStatus::WaitingForUser);
+        assert_eq!(fake.calls().len(), 3);
+        assert!(
+            conflict_review_text(store.root(), &store.read_metadata().unwrap(), "tests")
+                .unwrap()
+                .contains("+updated")
+        );
+        dismiss_plan_approval(&target, id, "tests").unwrap();
+        let dismissed = prepare_conflict_review_only(&target, id).unwrap();
+        assert_eq!(dismissed.status, TaskStatus::Blocked);
+        let metadata = store.read_metadata().unwrap();
+        assert!(metadata.worktree_recovery.is_some());
+        assert_eq!(
+            pending_conflict_checkpoint(store.root(), &metadata),
+            Some("tests")
+        );
+        assert!(
+            conflict_review_text(store.root(), &metadata, "tests")
+                .unwrap()
+                .contains("+updated")
+        );
+        assert_eq!(fake.calls().len(), 3);
+        accept_plan_approval(&target, id, "tests").unwrap();
+        let done = runner.resume(&target, id).await.unwrap();
+        assert_eq!(
+            done.status,
+            TaskStatus::Completed,
+            "{:?}",
+            store.read_metadata().unwrap().step("tests").unwrap().error
+        );
+        assert_eq!(fake.calls().len(), 3);
+        assert!(
+            fs::read_to_string(store.final_patch_path())
+                .unwrap()
+                .contains("updated")
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("review_session.rs")).unwrap(),
+            "original\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn conflict_scope_retry_uses_original_input_and_stops_on_repeated_extra_edits() {
+        for again in [false, true] {
+            let (_tmp, target, runner, store, fake) = scope_refresh_fixture("tests", again).await;
+            let id = store.task_id();
+            reject_plan_approval(&target, id, "tests", "Use original paths").unwrap();
+            let out = runner.resume(&target, id).await.unwrap();
+            let metadata = store.read_metadata().unwrap();
+            let err = &metadata.step("tests").unwrap().error;
+            assert_eq!(
+                out.status,
+                if again {
+                    TaskStatus::Blocked
+                } else {
+                    TaskStatus::Completed
+                },
+                "{err:?}"
+            );
+            assert_eq!(fake.calls().len(), 4);
+            if again {
+                assert!(err.as_deref().unwrap().contains("review_session.rs"));
+                assert!(accept_plan_approval(&target, id, "tests").is_err());
+                assert!(actionable_blocked_task_recovery(&store, &metadata).is_none());
+                assert_eq!(
+                    runner.resume(&target, id).await.unwrap().status,
+                    TaskStatus::Blocked
+                );
+                assert!(metadata.worktree_recovery.is_some());
+            }
+            assert!(
+                !fs::read_to_string(store.final_patch_path())
+                    .unwrap()
+                    .contains("updated")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn conflict_scope_rejected_review_refresh_cannot_be_skipped() {
+        let (_tmp, target, runner, store, _) = scope_refresh_fixture("review", true).await;
+        let id = store.task_id();
+        reject_plan_approval(&target, id, "review", "").unwrap();
+        let blocked = runner.resume(&target, id).await.unwrap();
+        assert_eq!(blocked.status, TaskStatus::Blocked);
+        assert!(accept_plan_approval(&target, id, "review").is_err());
+        let metadata = store.read_metadata().unwrap();
+        assert!(latest_execution_was_strict_read_only(
+            &metadata,
+            metadata.graph.as_ref().unwrap()
+        ));
+        assert!(metadata.worktree_recovery.is_some());
+        assert!(
+            !fs::read_to_string(store.final_patch_path())
+                .unwrap()
+                .contains("updated")
+        );
+    }
+
+    #[tokio::test]
+    async fn conflict_scope_stale_dialog_cannot_decide_a_new_proposal() {
+        let (_tmp, target, runner, store, _) = scope_refresh_fixture("tests", true).await;
+        let id = store.task_id();
+        let displayed = DisplayedConflictReview {
+            review: store
+                .read_metadata()
+                .unwrap()
+                .step("tests")
+                .unwrap()
+                .retry_state
+                .conflict_review
+                .unwrap(),
+            verified: true,
+        };
+        let source = || CheckpointSource::Dashboard(Some(displayed));
+        accept_checkpoint(&target, id, "tests", source()).unwrap();
+        advance_target(&target, "other", "moved\n", "advance HEAD").unwrap();
+        let next = runner.resume(&target, id).await.unwrap();
+        assert_eq!(next.status, TaskStatus::WaitingForUser);
+        let path = store.question_path("tests");
+        assert!(accept_checkpoint(&target, id, "tests", source()).is_err());
+        assert!(reject_checkpoint(&target, id, "tests", "retry", source()).is_err());
+        assert!(dismiss_checkpoint_for_dashboard(&target, id, "tests", Some(displayed)).is_err());
+        assert_eq!(store.question_path("tests"), path);
+        assert!(conflict_scope::pending(
+            &store.read_metadata().unwrap(),
+            "tests"
+        ));
+        dismiss_plan_approval(&target, id, "tests").unwrap();
+        assert!(accept_checkpoint(&target, id, "tests", source()).is_err());
+    }
+
+    #[tokio::test]
+    async fn conflict_scope_clarification_never_displays_an_old_review() {
+        use crate::artifacts::ConflictReviewDecision::*;
+
+        let (_tmp, _target, _runner, store, _) = scope_refresh_fixture("tests", false).await;
+        let mut metadata = store.read_metadata().unwrap();
+        assert_eq!(
+            pending_conflict_checkpoint(store.root(), &metadata),
+            Some("tests")
+        );
+        for decision in [Retry, Replay, Approved] {
+            metadata
+                .step_mut("tests")
+                .unwrap()
+                .retry_state
+                .conflict_review
+                .as_mut()
+                .unwrap()
+                .decision = decision;
+            assert_eq!(pending_conflict_checkpoint(store.root(), &metadata), None);
+        }
+        let mut queued = read_queued_user_question(&store, "tests").unwrap();
+        queued.presentation = UserQuestionPresentation::Question;
+        store.write_question("tests", &queued).unwrap();
+        let metadata = store.read_metadata().unwrap();
+        assert!(conflict_scope::pending(&metadata, "tests"));
+        assert_eq!(pending_conflict_checkpoint(store.root(), &metadata), None);
+        assert!(accept_plan_approval(&metadata.target, metadata.id, "tests").is_err());
+    }
+
+    #[tokio::test]
+    async fn conflict_scope_damaged_proposal_can_only_replay_verified_input() {
+        for dismissed in [false, true] {
+            let (_tmp, target, runner, store, fake) = scope_refresh_fixture("tests", false).await;
+            let id = store.task_id();
+            let proposal = latest_step_execution_file(
+                &store,
+                "tests_conflict_resolution",
+                "conflict-scope.json",
+            );
+            let input = proposal.with_file_name("scope-input.patch");
+            let original = fs::read(&input).unwrap();
+            if dismissed {
+                fs::write(&proposal, "damaged").unwrap();
+            } else {
+                fs::remove_file(&proposal).unwrap();
+            }
+            assert!(accept_plan_approval(&target, id, "tests").is_err());
+            fs::write(&input, "untrusted replacement").unwrap();
+            assert!(reject_plan_approval(&target, id, "tests", "").is_err());
+            assert!(store.question_path("tests").exists());
+            fs::write(&input, original).unwrap();
+            let done = if dismissed {
+                dismiss_plan_approval(&target, id, "tests").unwrap();
+                runner.retry_step(&target, id, "tests").await.unwrap()
+            } else {
+                reject_plan_approval(&target, id, "tests", "stay in scope").unwrap();
+                runner.resume(&target, id).await.unwrap()
+            };
+            assert_eq!(done.status, TaskStatus::Completed);
+            assert_eq!(fake.calls().len(), 4);
+            let patch = fs::read_to_string(store.final_patch_path()).unwrap();
+            assert!(patch.contains("+resolved") && !patch.contains("updated"));
+        }
+    }
+
+    #[tokio::test]
+    async fn conflict_scope_approval_expires_on_head_change_or_worktree_edit() {
+        for moved in [true, false] {
+            let (_tmp, target, runner, store, fake) = scope_refresh_fixture("tests", true).await;
+            let id = store.task_id();
+            accept_plan_approval(&target, id, "tests").unwrap();
+            if moved {
+                advance_target(&target, "new_file", "another\n", "move").unwrap();
+            } else {
+                let metadata = store.read_metadata().unwrap();
+                let cwd = metadata.step("tests").unwrap().worktree.as_ref().unwrap();
+                fs::write(cwd.join("review_session.rs"), "changed").unwrap();
+            }
+            let out = runner.resume(&target, id).await.unwrap();
+            assert_eq!(
+                out.status,
+                if moved {
+                    TaskStatus::WaitingForUser
+                } else {
+                    TaskStatus::Blocked
+                }
+            );
+            assert_eq!(fake.calls().len(), if moved { 4 } else { 3 });
+            assert!(
+                !fs::read_to_string(store.final_patch_path())
+                    .unwrap()
+                    .contains("updated")
+            );
+        }
+    }
+
     async fn check_lifecycle_conflict(deleted: bool) {
         let (_temp, target) = temp_git_repo();
         if deleted && !crate::test_support::supports_direct_tree_merge(&target) {
@@ -26737,6 +27508,15 @@ exit 1
     }
 
     async fn check_implement_preflight_retry(explicit: bool, mixed: bool) {
+        exercise_preflight(explicit, mixed, false).await
+    }
+
+    #[tokio::test]
+    async fn conflict_scope_preflight_approval() {
+        exercise_preflight(false, false, true).await
+    }
+
+    async fn exercise_preflight(explicit: bool, mixed: bool, extra: bool) {
         let (_temp, target) = temp_git_repo();
         if mixed {
             if !crate::test_support::supports_direct_tree_merge(&target) {
@@ -26820,6 +27600,9 @@ exit 1
                         }
                         crate::git::run_git_status_at(&request.cwd, ["add", "--", "file*"])?;
                     }
+                    if extra {
+                        fs::write(request.cwd.join("other.txt"), "preflight extra\n")?;
+                    }
                     let conflicted = fs::read_to_string(request.cwd.join("README.md"))?;
                     assert!(
                         conflicted.contains("implementation")
@@ -26859,7 +27642,11 @@ exit 1
             .await
             .unwrap();
 
-        let completed = if explicit {
+        let completed = if extra {
+            assert_eq!(completed.status, TaskStatus::WaitingForUser);
+            accept_plan_approval(&target, completed.task_id, "implement").unwrap();
+            runner.resume(&target, completed.task_id).await.unwrap()
+        } else if explicit {
             assert_eq!(completed.status, TaskStatus::WaitingForUser);
             runner
                 .retry_step(&target, completed.task_id, "implement")
@@ -26895,6 +27682,9 @@ exit 1
         )
         .unwrap();
         assert!(patch.contains("resolved preflight"));
+        if extra {
+            assert!(patch.contains("preflight extra"));
+        }
         if mixed {
             assert!(patch.contains("+preserved"));
             assert!(!target.join("file6").exists());
@@ -27835,6 +28625,211 @@ exit 1
         assert_eq!(tests[2].status(), Some("running"));
         assert_eq!(tests[3].item_id(), tests[2].item_id());
         assert_eq!(tests[3].status(), Some("failed"));
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn conflict_scope_interrupted_git_publication_preserves_replay_and_question_history() {
+        let f = start_git_resolution(false, true).await;
+        let id = f.waiting.task_id;
+        let store = ArtifactStore::open(&f.target, id).unwrap();
+        let original = latest_step_execution_file(&store, "git", "original.patch");
+        let marker = original.with_file_name(PENDING_CONFLICT);
+        let patch = fs::read_to_string(&original).unwrap();
+        let first_question = store.question_path("git");
+        assert!(marker.is_file());
+        // Crash after the numbered question was flushed, before task.json
+        // published the pointer and proposal. No question is actionable yet.
+        store
+            .mutate_current_metadata(|metadata| {
+                let step = metadata.step_mut("git")?;
+                step.retry_state.conflict_review = None;
+                step.pending_question = None;
+                step.status = StepStatus::Running;
+                metadata.set_status(TaskStatus::Stopped);
+                Ok(true)
+            })
+            .unwrap();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "git_conflict_resolution".into(),
+            vec![FakeAction::json(json!({
+                "resolved":true,"remaining_paths":[],"blocker":null,"summary":"still resolved"
+            }))],
+        )]));
+        let runner = fake_builtin_runner(fake.clone());
+        let waiting = runner.resume(&f.target, id).await.unwrap();
+        assert_eq!(waiting.status, TaskStatus::WaitingForUser);
+        assert_eq!(fake.calls(), ["git_conflict_resolution"]);
+        assert!(first_question.exists());
+        assert_ne!(first_question, store.question_path("git"));
+        assert_eq!(fs::read_to_string(&original).unwrap(), patch);
+        assert!(!patch.contains("also needed"));
+        let metadata = store.read_metadata().unwrap();
+        assert_eq!(
+            pending_conflict_checkpoint(store.root(), &metadata),
+            Some("git")
+        );
+        assert!(
+            conflict_review_text(store.root(), &metadata, "git")
+                .unwrap()
+                .contains("+also needed")
+        );
+        reject_plan_approval(&f.target, id, "git", "").unwrap();
+        assert!(!marker.exists());
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn conflict_scope_legacy_git_retry_finds_input_in_previous_execution() {
+        let f = start_git_resolution(false, true).await;
+        let id = f.waiting.task_id;
+        let store = ArtifactStore::open(&f.target, id).unwrap();
+        let original = latest_step_execution_file(&store, "git", "original.patch");
+        dismiss_plan_approval(&f.target, id, "git").unwrap();
+        let legacy_block = || {
+            store
+                .mutate_current_metadata(|metadata| {
+                    let step = metadata.step_mut("git")?;
+                    step.retry_state.conflict_review = None;
+                    step.error = Some(
+                        "conflict resolver edited paths outside original patch scope: extra.txt"
+                            .into(),
+                    );
+                    Ok(true)
+                })
+                .unwrap();
+            let dir = store.latest_execution("git").unwrap().root();
+            fs::remove_file(dir.join(PENDING_CONFLICT)).unwrap();
+        };
+        legacy_block();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "git_conflict_resolution".into(),
+            vec![FakeAction::json_with_effects(
+                json!({"resolved":true,"remaining_paths":[],"blocker":null,"summary":"retry"}),
+                [
+                    FakeEffect::write_file_and_stage("README.md".into(), "resolved\n".into()),
+                    FakeEffect::write_file("extra.txt".into(), "again\n".into()),
+                ],
+            )],
+        )]));
+        let runner = fake_builtin_runner(fake);
+        let retry = runner.retry_step(&f.target, id, "git").await.unwrap();
+        assert_eq!(retry.status, TaskStatus::WaitingForUser);
+        dismiss_plan_approval(&f.target, id, "git").unwrap();
+        legacy_block();
+        assert!(original.exists());
+        assert!(
+            !store
+                .latest_execution("git")
+                .unwrap()
+                .root()
+                .join("original.patch")
+                .exists()
+        );
+        let ready = prepare_conflict_review_only(&f.target, id).unwrap();
+        assert_eq!(ready.status, TaskStatus::WaitingForUser);
+        assert!(
+            conflict_review_text(store.root(), &store.read_metadata().unwrap(), "git")
+                .unwrap()
+                .contains("+again")
+        );
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn conflict_scope_approved_git_survives_commit_message_repair() {
+        let f = start_git_resolution(false, true).await;
+        let id = f.waiting.task_id;
+        let store = ArtifactStore::open(&f.target, id).unwrap();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "git".into(),
+            vec![
+                FakeAction::invalid_json("invalid".into()),
+                FakeAction::json(commit_message_value("Use the approved resolution")),
+            ],
+        )]));
+        let runner = fake_builtin_runner(fake.clone());
+        accept_plan_approval(&f.target, id, "git").unwrap();
+        let done = runner.resume(&f.target, id).await.unwrap();
+        assert_eq!(done.status, TaskStatus::Completed);
+        assert_eq!(fake.calls(), ["git", "git"]);
+        assert_eq!(fs::read_to_string(&f.marker).unwrap().lines().count(), 2);
+        assert!(
+            fs::read_to_string(store.final_patch_path())
+                .unwrap()
+                .contains("+also needed")
+        );
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn conflict_scope_post_tests_cannot_change_original_conflicted_file() {
+        let f = start_git_resolution(false, true).await;
+        let id = f.waiting.task_id;
+        let store = ArtifactStore::open(&f.target, id).unwrap();
+        write_test_script(
+            &f.target,
+            "manual-git-conflict-check",
+            "@echo off\r\necho changed>README.md\r\nexit /b 0\r\n",
+            "echo changed > README.md\nexit 0\n",
+        );
+        accept_plan_approval(&f.target, id, "git").unwrap();
+        let blocked = f.runner.resume(&f.target, id).await.unwrap();
+        assert_eq!(blocked.status, TaskStatus::Blocked);
+        let metadata = store.read_metadata().unwrap();
+        assert!(
+            metadata
+                .step("git")
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("resolution changed after review")
+        );
+        assert!(!store.final_patch_path().exists());
+        assert!(accept_plan_approval(&f.target, id, "git").is_err());
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn conflict_scope_git_combines_manual_checkpoint_and_runs_tests_once() {
+        let f = start_git_resolution(false, true).await;
+        let id = f.waiting.task_id;
+        let store = ArtifactStore::open(&f.target, id).unwrap();
+        let q = read_queued_user_question(&store, "git").unwrap();
+        assert!(matches!(
+            q.presentation,
+            UserQuestionPresentation::ConflictScopeApproval { .. }
+        ));
+        assert!(
+            conflict_review_text(store.root(), &store.read_metadata().unwrap(), "git")
+                .unwrap()
+                .contains("+also needed")
+        );
+        accept_plan_approval(&f.target, id, "git").unwrap();
+        let done = f.runner.resume(&f.target, id).await.unwrap();
+        assert_eq!(
+            done.status,
+            TaskStatus::Completed,
+            "{:?}",
+            store.read_metadata().unwrap().step("git").unwrap().error
+        );
+        assert_eq!(
+            f.fake.calls(),
+            [
+                "plan",
+                "implement",
+                "review",
+                "git_conflict_resolution",
+                "git"
+            ]
+        );
+        assert_eq!(fs::read_to_string(&f.marker).unwrap().lines().count(), 2);
+        assert!(
+            fs::read_to_string(store.final_patch_path())
+                .unwrap()
+                .contains("also needed")
+        );
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]

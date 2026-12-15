@@ -610,6 +610,9 @@ fn presentation_reference(
             Some(("review approval", "review_step", review_step))
         }
         UserQuestionPresentation::Failure { step } => Some(("failure", "step", step)),
+        UserQuestionPresentation::ConflictScopeApproval { step } => {
+            Some(("conflict scope approval", "step", step))
+        }
         UserQuestionPresentation::GitConflictResolution { step } => {
             Some(("git conflict resolution", "step", step))
         }

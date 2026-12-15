@@ -98,6 +98,9 @@ pub enum UserQuestionPresentation {
     Failure {
         step: String,
     },
+    ConflictScopeApproval {
+        step: String,
+    },
     GitConflictResolution {
         step: String,
     },

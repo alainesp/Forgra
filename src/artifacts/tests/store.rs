@@ -908,6 +908,9 @@ fn auxiliary_names_are_validated_before_allocation_and_recovery_evidence_is_pres
         "delivery-rework.patch",
         "final.patch",
         "retry-preflight.patch",
+        "scope-input.patch",
+        "scope-retry.txt",
+        "CONFLICT-SCOPE.JSON",
         ".corrupt",
         "question-1.json",
         "answer-0001.json",
@@ -1257,6 +1260,61 @@ fn conflicting_runtime_executions_and_sequence_exhaustion_do_not_overwrite_histo
     );
     assert_eq!(read_json::<i32>(&retry).unwrap(), 1);
     assert_eq!(store.read_metadata().unwrap().step_executions.len(), 1);
+}
+
+#[test]
+fn conflict_scope_question_and_review_publish_in_one_metadata_write() {
+    let (_temp, target) = temp_utf8_dir();
+    let mut metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    let step = read_only_plan_step();
+    metadata.steps.push(StepTaskMetadata::pending(&step));
+    let store = ArtifactStore::create(&target, &metadata).unwrap();
+    let dir = store
+        .acquire_execution_for_write("plan", None)
+        .unwrap()
+        .root();
+    let review = ConflictReview {
+        execution: 2,
+        digest: [1; 32],
+        decision: ConflictReviewDecision::Pending,
+        original_sha256: Some([2; 32]),
+        repair_execution: None,
+    };
+    metadata.steps[0].retry_state.conflict_review = Some(review);
+    let fail = set_before_persist_fault_hook(|path| {
+        if path.ends_with("task.json") {
+            bail!("interrupted at publication");
+        }
+        Ok(())
+    });
+    assert!(
+        store
+            .publish_waiting_question(&mut metadata, "plan", &1)
+            .is_err()
+    );
+    drop(fail);
+    let interrupted = store.read_metadata().unwrap();
+    assert!(interrupted.steps[0].pending_question.is_none());
+    assert!(interrupted.steps[0].retry_state.conflict_review.is_none());
+    assert_eq!(read_json::<i32>(dir.join("question-0001.json")).unwrap(), 1);
+
+    let writes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = writes.clone();
+    let _guard = set_before_persist_fault_hook(move |path| {
+        if path.ends_with("task.json") {
+            count.set(count.get() + 1);
+        }
+        Ok(())
+    });
+    store
+        .publish_waiting_question(&mut metadata, "plan", &2)
+        .unwrap();
+    assert_eq!(writes.get(), 1);
+    let saved = store.read_metadata().unwrap();
+    assert_eq!(saved.status, TaskStatus::WaitingForUser);
+    assert_eq!(saved.steps[0].status, StepStatus::WaitingForUser);
+    assert_eq!(saved.steps[0].retry_state.conflict_review, Some(review));
+    assert_eq!(store.question_path("plan"), dir.join("question-0002.json"));
 }
 
 #[test]

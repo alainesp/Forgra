@@ -115,7 +115,7 @@ enum TaskCommand {
     Start(TaskIdJsonArgs),
     Status(TaskIdJsonArgs),
     Show(TaskIdJsonArgs),
-    Resume(TaskIdJsonArgs),
+    Resume(ResumeArgs),
     Answer(AnswerArgs),
     RetryStep(RetryStepArgs),
     Label {
@@ -322,6 +322,15 @@ struct TaskIdJsonArgs {
     task_id: Uuid,
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ResumeArgs {
+    #[command(flatten)]
+    task: TaskIdJsonArgs,
+    /// Prepare a saved extra-changes checkpoint without running the workflow.
+    #[arg(long)]
+    conflict_review_only: bool,
 }
 
 #[derive(Debug, Args)]
@@ -570,9 +579,15 @@ async fn run_task_command(command: TaskCommand) -> Result<()> {
         }
         TaskCommand::Resume(args) => {
             let base = current_state_base()?;
-            let runner = real_runner()?;
-            let outcome = runner.resume(&base, args.task_id).await?;
-            print_outcome(args.json, &outcome)
+            if args.conflict_review_only {
+                let outcome =
+                    crate::task_runner::prepare_conflict_review_only(&base, args.task.task_id)?;
+                return print_value_or_text(args.task.json, &outcome, || {
+                    format_outcome_with_review(&outcome, true)
+                });
+            }
+            let outcome = real_runner()?.resume(&base, args.task.task_id).await?;
+            print_outcome(args.task.json, &outcome)
         }
         TaskCommand::RetryStep(args) => {
             let base = current_state_base()?;
@@ -892,10 +907,28 @@ fn print_label_metadata(json: bool, metadata: &TaskMetadata) -> Result<()> {
 }
 
 fn format_outcome_text(outcome: &TaskOutcome) -> String {
+    format_outcome_with_review(outcome, false)
+}
+
+fn format_outcome_with_review(outcome: &TaskOutcome, include_dismissed: bool) -> String {
     let mut text = format!(
         "{}\t{:?}\t{}",
         outcome.task_id, outcome.status, outcome.task_dir
     );
+    if (outcome.status == crate::artifacts::TaskStatus::WaitingForUser || include_dismissed)
+        && let Ok(metadata) = read_json::<TaskMetadata>(task_metadata_path(&outcome.task_dir))
+        && metadata.status == outcome.status
+        && let Some(step) =
+            crate::task_runner::pending_conflict_checkpoint(&outcome.task_dir, &metadata)
+        && let Ok(review) =
+            crate::task_runner::conflict_review_text(&outcome.task_dir, &metadata, step)
+    {
+        let _ = write!(
+            text,
+            "\nReview Extra Changes\n{review}\nforgra task answer {} {} --accept | --reject [feedback] | --dismiss",
+            outcome.task_id, step
+        );
+    }
     for warning in task_outcome_warnings(outcome) {
         let _ = write!(text, "\nwarning: {warning}");
     }
@@ -1393,6 +1426,27 @@ mod tests {
     use crate::test_support::{temp_git_repo, temp_utf8_dir};
 
     static CLI_CWD_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn conflict_scope_review_only_is_exclusive_to_resume() {
+        let id = Uuid::new_v4().to_string();
+        let args = [
+            "forgra",
+            "task",
+            "resume",
+            &id,
+            "--conflict-review-only",
+            "--json",
+        ];
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(
+            matches!(cli.command, Some(Command::Task{command:TaskCommand::Resume(args)}) if args.conflict_review_only && args.task.json && args.task.task_id.to_string()==id)
+        );
+        assert!(
+            Cli::try_parse_from(["forgra", "task", "start", &id, "--conflict-review-only"])
+                .is_err()
+        );
+    }
 
     #[test]
     fn trust_codex_command_parses_target_and_json() {

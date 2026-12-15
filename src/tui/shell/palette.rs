@@ -425,6 +425,7 @@ fn waiting_plan_approval_entries(run: &RecentTask, has_active_tasks: bool) -> Ve
                 UserQuestionPresentation::PlanApproval { .. } => "Plan checkpoint",
                 UserQuestionPresentation::ReviewApproval { .. } => "Review checkpoint",
                 UserQuestionPresentation::Failure { .. } => "Step failure",
+                UserQuestionPresentation::ConflictScopeApproval { .. } => "Review Extra Changes",
                 UserQuestionPresentation::GitConflictResolution { .. } => "Conflict resolution",
                 UserQuestionPresentation::Question => return None,
             };

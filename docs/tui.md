@@ -241,6 +241,10 @@ To reopen a prompt without restarting the workflow, click **Resume** on its task
 
 The dialog opens at the main choices with your selection, Review checklist, filter and scroll position restored. Reopen the editor to continue at the saved cursor position. Dismissals and drafts apply only to that request in the current TUI session.
 
+### Review Extra Changes
+
+If a workflow resolver needs additional files, the dialog shows the resolution summary, original conflicts, Git status and a scrollable unified diff of the extra changes. **Approve** accepts the entire proposal and continues the interrupted step. At a manual Git checkpoint this also confirms the resolution. **Retry** accepts optional feedback and starts from the original patch. A second scope violation blocks the task and saves the work. **Stop** preserves the proposal for reopening from the dashboard. Esc hides the dialog without deciding.
+
 ### Review checkpoint
 
 Every finding blocks approval. The checklist starts fully checked and shows the selection count. It lists `HIGH`, `MEDIUM`, then `LOW`, preserving reviewer order within each level. Saved V2 reviews show `UNRATED` in reviewer order. Older verdict-based reviews keep the summary, detailed findings and must-fix/all advisory filter.

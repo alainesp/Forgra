@@ -658,6 +658,13 @@ pub(in crate::tui) struct UserQuestionDialog {
 }
 
 impl UserQuestionDialog {
+    pub(in crate::tui) fn conflict_review(&self) -> Option<DisplayedConflictReview> {
+        match &self.checkpoint_body {
+            Some(CheckpointBody::ConflictScope(_, displayed)) => Some(*displayed),
+            _ => None,
+        }
+    }
+
     pub(in crate::tui) fn acp_request_token(&self) -> Option<&str> {
         self.question_kind
             .filter(|kind| kind.is_acp())
@@ -667,6 +674,7 @@ impl UserQuestionDialog {
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) enum CheckpointBody {
+    ConflictScope(String, DisplayedConflictReview),
     ReviewRecovery(String),
     Text(String),
     RequiredPlanFailure(String),
@@ -826,6 +834,7 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) user_question_option_hits: Vec<UserQuestionOptionHit>,
     pub(in crate::tui) displayed_acp_request: Option<String>,
     pub(in crate::tui) displayed_question_path: Option<String>,
+    pub(in crate::tui) displayed_conflict_review: Option<DisplayedConflictReview>,
     pub(in crate::tui) git_diff_control_hits: Vec<GitDiffControlHit>,
     pub(in crate::tui) git_diff_row_hits: Vec<GitDiffRowHit>,
     pub(in crate::tui) git_diff_fold_hits: Vec<GitDiffFoldHit>,

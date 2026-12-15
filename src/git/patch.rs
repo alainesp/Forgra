@@ -640,7 +640,7 @@ fn enforce_untracked_path_capture_budget(untracked: &[String]) -> Result<()> {
     .into())
 }
 
-fn mark_untracked_intent_to_add(worktree: &Utf8Path) -> Result<()> {
+pub(super) fn mark_untracked_intent_to_add(worktree: &Utf8Path) -> Result<()> {
     let untracked = untracked_paths(worktree)?;
     enforce_untracked_path_capture_budget(&untracked)?;
     if untracked.is_empty() {

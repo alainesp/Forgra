@@ -90,6 +90,7 @@ pub(super) enum WorkflowQuestionKind {
     ReviewApproval,
     Failure,
     GitConflictResolution,
+    ConflictScopeApproval,
 }
 
 impl From<&UserQuestionPresentation> for WorkflowQuestionKind {
@@ -100,6 +101,7 @@ impl From<&UserQuestionPresentation> for WorkflowQuestionKind {
             UserQuestionPresentation::PlanApproval { .. } => Self::PlanApproval,
             UserQuestionPresentation::ReviewApproval { .. } => Self::ReviewApproval,
             UserQuestionPresentation::Failure { .. } => Self::Failure,
+            UserQuestionPresentation::ConflictScopeApproval { .. } => Self::ConflictScopeApproval,
             UserQuestionPresentation::GitConflictResolution { .. } => Self::GitConflictResolution,
         }
     }

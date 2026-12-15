@@ -263,8 +263,34 @@ fn fill_missing<T>(target: &mut Option<T>, source: Option<T>) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ConflictReviewDecision {
+    Pending,
+    Approved,
+    Retry,
+    Replay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ConflictReview {
+    pub execution: u32,
+    pub digest: [u8; 32],
+    pub decision: ConflictReviewDecision,
+    /// Independent of the proposal so a damaged review can still be rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_sha256: Option<[u8; 32]>,
+    /// Only a structured commit-message repair can extend this replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_execution: Option<u32>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepRetryState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) conflict_review: Option<ConflictReview>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) recover_conflict_review: bool,
     /// Tests execution holding the submitted patch until implementation preflight succeeds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_rework_execution: Option<u32>,
@@ -472,6 +498,8 @@ impl StepTaskMetadata {
             self.retry_state.last_success_at = self.completed_at;
         }
         self.retry_state.implementation_retry_execution = None;
+        self.retry_state.conflict_review = None;
+        self.retry_state.recover_conflict_review = false;
         self.reset_for_resume();
     }
 

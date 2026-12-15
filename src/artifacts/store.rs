@@ -549,6 +549,14 @@ impl ArtifactStore {
         &self,
         metadata: &mut TaskMetadata,
     ) -> Result<()> {
+        self.publish_runtime_metadata(metadata, |_| Ok(()))
+    }
+
+    fn publish_runtime_metadata(
+        &self,
+        metadata: &mut TaskMetadata,
+        update: impl FnOnce(&mut TaskMetadata) -> Result<()>,
+    ) -> Result<()> {
         self.with_locked_metadata(|current| {
             self.ensure_metadata_matches_store(metadata)?;
             let mut saved: HashMap<_, _> = current
@@ -597,6 +605,7 @@ impl ArtifactStore {
                 }
             }
             preserve_user_owned_metadata_fields(metadata, current);
+            update(metadata)?;
             self.persist_metadata(metadata)
         })
     }
@@ -1017,15 +1026,38 @@ impl ArtifactStore {
         Ok(markdown)
     }
 
+    fn append_question_locked<T: Serialize>(&self, dir: &Utf8Path, value: &T) -> Result<String> {
+        let index = next_file_index(dir, "question")?;
+        let path = write_numbered_json(dir, "question", index, value)?;
+        Ok(relative_to_task(&self.root, &path))
+    }
+
+    /// The history file may survive an interrupted publish. Only the metadata
+    /// transaction makes the question and its matching checkpoint actionable.
+    pub(crate) fn publish_waiting_question<T: Serialize>(
+        &self,
+        metadata: &mut TaskMetadata,
+        step_id: &str,
+        value: &T,
+    ) -> Result<()> {
+        let dir = self.acquire_execution_for_write(step_id, None)?.root();
+        self.publish_runtime_metadata(metadata, |metadata| {
+            let step = metadata.step_mut(step_id)?;
+            step.mark_waiting_for_user();
+            step.pending_question = Some(self.append_question_locked(&dir, value)?);
+            metadata.set_status(TaskStatus::WaitingForUser);
+            Ok(())
+        })?;
+        self.sync_parent_subtask(metadata)
+    }
+
     pub fn write_question<T: Serialize>(&self, step_id: &str, value: &T) -> Result<String> {
         validate_step_id(step_id)?;
         self.with_locked_metadata(|mut metadata| {
             let dir = self
                 .ensure_execution_locked(&mut metadata, step_id, None)?
                 .root();
-            let index = next_file_index(&dir, "question")?;
-            let path = write_numbered_json(&dir, "question", index, value)?;
-            let relative = relative_to_task(&self.root, &path);
+            let relative = self.append_question_locked(&dir, value)?;
             if update_step_pointer(&mut metadata, step_id, |step| {
                 step.pending_question = Some(relative.clone());
             }) {
@@ -1454,7 +1486,7 @@ impl ArtifactStore {
             .ok_or_else(|| anyhow!("run '{}' does not contain a patch artifact", metadata.id))
     }
 
-    fn sync_parent_subtask(&self, metadata: &TaskMetadata) -> Result<()> {
+    pub(crate) fn sync_parent_subtask(&self, metadata: &TaskMetadata) -> Result<()> {
         let Some(parent_subtask) = metadata.parent_subtask.as_ref() else {
             return Ok(());
         };

@@ -1682,7 +1682,7 @@ Conflict diff:
 {{conflict_diff}}
 
 ## Constraints
-Resolve by intent and preserve compatible target and task changes; never choose ours/theirs blindly. Edit only allowed conflicted or patch-touched paths and preserve local formatting. First inspect git status --short; stage each resolution with git add and leave no unmerged paths. Do not edit unrelated files, run tests, commit, continue, abort, rebase, merge, cherry-pick, revert, or run git am.
+Resolve by intent and preserve compatible target and task changes; never choose ours/theirs blindly. Follow the specified scope for edits and preserve local formatting. First inspect git status --short; stage each resolution with git add and leave no unmerged paths. Do not edit unrelated files, run tests, commit, continue, abort, rebase, merge, cherry-pick, revert, or run git am.
 
 ## Uncertainty
 Do not guess when intent is ambiguous or recovery fails technically.

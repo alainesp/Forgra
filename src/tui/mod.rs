@@ -102,11 +102,11 @@ mod deps {
     pub(super) use crate::skills::SkillRegistry;
     pub(super) use crate::task_dependencies::evaluate_task_dependencies;
     pub(super) use crate::task_runner::{
-        ActionableBlockedTaskRecovery, StepHarnessOverride, StepSkillOverride, TaskControl,
-        TaskEvent, TaskOptions, TaskOutcome, TaskRunner, accept_plan_approval,
-        actionable_blocked_task_recovery, answer_user_step_if_current, cleanup_task,
-        dismiss_checkpoint_for_dashboard, override_blocking_review_approval,
-        recoverable_graphless_workflow_task, reject_plan_approval,
+        ActionableBlockedTaskRecovery, CheckpointSource, DisplayedConflictReview,
+        StepHarnessOverride, StepSkillOverride, TaskControl, TaskEvent, TaskOptions, TaskOutcome,
+        TaskRunner, accept_checkpoint, actionable_blocked_task_recovery, answer_user_step_if_current,
+        cleanup_task, dismiss_checkpoint_for_dashboard, override_blocking_review_approval,
+        recoverable_graphless_workflow_task, reject_checkpoint,
     };
     pub(super) use crate::workflows::types::feature_suggestion_title_key;
     pub(super) use crate::workflows::types::{

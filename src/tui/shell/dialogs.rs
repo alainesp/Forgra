@@ -2771,6 +2771,7 @@ pub(in crate::tui) fn render_user_question_dialog(
             | UserQuestionPresentation::PlanApproval { .. }
             | UserQuestionPresentation::ReviewApproval { .. }
             | UserQuestionPresentation::Failure { .. }
+            | UserQuestionPresentation::ConflictScopeApproval { .. }
             | UserQuestionPresentation::GitConflictResolution { .. }
     ) {
         let approval = render_approval_dialog(
@@ -3642,6 +3643,7 @@ fn blocked_checkpoint_question(
         UserQuestionPresentation::Failure { .. } => format!(
             "Step failed: {block_reason}\nContinue to skip it, retry it, or keep the task blocked."
         ),
+        UserQuestionPresentation::ConflictScopeApproval { .. } => "Review the extra changes to continue, retry or keep the task blocked.".to_owned(),
         UserQuestionPresentation::GitConflictResolution { .. } => {
             "Conflict resolution was stopped. Continue to accept it or keep the task blocked."
                 .to_owned()
@@ -3732,6 +3734,7 @@ pub(in crate::tui) fn user_question_presentation_label(
         UserQuestionPresentation::PlanApproval { .. } => "Plan Checkpoint",
         UserQuestionPresentation::ReviewApproval { .. } => "Review Checkpoint",
         UserQuestionPresentation::Failure { .. } => "Step Failure",
+        UserQuestionPresentation::ConflictScopeApproval { .. } => "Review Extra Changes",
         UserQuestionPresentation::GitConflictResolution { .. } => "Conflict Resolution",
     }
 }
@@ -3810,6 +3813,14 @@ fn checklist_review(question: &UserQuestionDialog) -> Option<&ReviewCheckpoint> 
 
 fn approval_button_label(question: &UserQuestionDialog, button: ApprovalButton) -> &'static str {
     match button {
+        ApprovalButton::Continue
+            if matches!(
+                question.presentation,
+                UserQuestionPresentation::ConflictScopeApproval { .. }
+            ) =>
+        {
+            "[ Approve ]"
+        }
         ApprovalButton::Continue => APPROVAL_CONTINUE_LABEL,
         ApprovalButton::ViewDiffs => APPROVAL_VIEW_DIFFS_LABEL,
         ApprovalButton::Retry if checklist_review(question).is_some() => "[ Rework in Implement ]",
@@ -4287,6 +4298,7 @@ fn approval_dialog_shows_footer_question(question: &UserQuestionDialog) -> bool 
                 | UserQuestionPresentation::PlanApproval { .. }
                 | UserQuestionPresentation::ReviewApproval { .. }
                 | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::ConflictScopeApproval { .. }
                 | UserQuestionPresentation::GitConflictResolution { .. }
         )
 }
@@ -4321,7 +4333,12 @@ fn approval_dialog_title_line(
             ])
         }
         Some(CheckpointBody::ReviewRecovery(_)) => Line::from("Review rework failed"),
-        Some(CheckpointBody::Text(_) | CheckpointBody::RequiredPlanFailure(_)) | None => {
+        Some(
+            CheckpointBody::Text(_)
+            | CheckpointBody::ConflictScope(..)
+            | CheckpointBody::RequiredPlanFailure(_),
+        )
+        | None => {
             let title = user_question_presentation_label(&question.presentation, has_active_tasks);
             Line::from(title)
         }
@@ -4416,6 +4433,7 @@ fn approval_dialog_body(
         }
         Some(
             CheckpointBody::Text(body)
+            | CheckpointBody::ConflictScope(body, _)
             | CheckpointBody::RequiredPlanFailure(body)
             | CheckpointBody::ReviewRecovery(body),
         ) => {
@@ -4423,6 +4441,7 @@ fn approval_dialog_body(
                 question.presentation,
                 UserQuestionPresentation::ReviewApproval { .. }
                     | UserQuestionPresentation::Failure { .. }
+                    | UserQuestionPresentation::ConflictScopeApproval { .. }
                     | UserQuestionPresentation::GitConflictResolution { .. }
             ) {
                 SelectableDialogBody::from_exact_text(Text::from(body.clone()), body_width as usize)
@@ -5081,14 +5100,20 @@ fn approval_dialog_buttons_for_question(
             | UserQuestionPresentation::PlanApproval { .. }
             | UserQuestionPresentation::ReviewApproval { .. }
             | UserQuestionPresentation::Failure { .. }
+            | UserQuestionPresentation::ConflictScopeApproval { .. }
             | UserQuestionPresentation::GitConflictResolution { .. }
     ) {
         return None;
     }
+    let unreadable_review = matches!(
+        question.presentation,
+        UserQuestionPresentation::ConflictScopeApproval { .. }
+    ) && question.conflict_review().is_none_or(|r| !r.verified);
     if matches!(
         question.checkpoint_body,
         Some(CheckpointBody::RequiredPlanFailure(_))
-    ) {
+    ) || unreadable_review
+    {
         return Some(&[ApprovalButton::Retry, ApprovalButton::Block]);
     }
     if checklist_review(question).is_some() {
@@ -5466,6 +5491,7 @@ impl TuiApp {
                             | UserQuestionPresentation::PlanApproval { .. }
                             | UserQuestionPresentation::ReviewApproval { .. }
                             | UserQuestionPresentation::Failure { .. }
+                            | UserQuestionPresentation::ConflictScopeApproval { .. }
                             | UserQuestionPresentation::GitConflictResolution { .. }
                     )
                 {
@@ -8025,6 +8051,21 @@ impl TuiApp {
                     },
                 )
             }
+            UserQuestionPresentation::ConflictScopeApproval { step } => {
+                let result =
+                    crate::task_runner::conflict_review_text(&run.task_dir, &run.metadata, step);
+                let verified = result.is_ok();
+                let text = result.unwrap_or_else(|error| {
+                    format!("Unable to verify the saved proposal. {error:#}")
+                });
+                Some(match run.metadata.step(step)?.retry_state.conflict_review {
+                    Some(review) => CheckpointBody::ConflictScope(
+                        text,
+                        DisplayedConflictReview { review, verified },
+                    ),
+                    None => CheckpointBody::Text(text),
+                })
+            }
             UserQuestionPresentation::GitConflictResolution { step } => {
                 let artifact_path = run
                     .metadata
@@ -8267,6 +8308,7 @@ impl TuiApp {
                     | UserQuestionPresentation::PlanApproval { .. }
                     | UserQuestionPresentation::ReviewApproval { .. }
                     | UserQuestionPresentation::Failure { .. }
+                    | UserQuestionPresentation::ConflictScopeApproval { .. }
                     | UserQuestionPresentation::GitConflictResolution { .. }
             ) && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
                 && self.handle_approval_scroll_key(&question, key, true)
@@ -8321,11 +8363,12 @@ impl TuiApp {
                     }
                     self.error_message = None;
                 } else {
-                    reject_plan_approval(
+                    reject_checkpoint(
                         &self.state_dir,
                         question.task_id,
                         &question.step_id,
                         &feedback_text,
+                        CheckpointSource::Dashboard(self.layout.displayed_conflict_review),
                     )?;
                 }
                 self.plan_approval_feedback = None;
@@ -8379,6 +8422,7 @@ impl TuiApp {
                 | UserQuestionPresentation::PlanApproval { .. }
                 | UserQuestionPresentation::ReviewApproval { .. }
                 | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::ConflictScopeApproval { .. }
                 | UserQuestionPresentation::GitConflictResolution { .. }
         ) {
             match key.code {
@@ -8399,6 +8443,7 @@ impl TuiApp {
                 | UserQuestionPresentation::PlanApproval { .. }
                 | UserQuestionPresentation::ReviewApproval { .. }
                 | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::ConflictScopeApproval { .. }
                 | UserQuestionPresentation::GitConflictResolution { .. }
         ) && matches!(key.code, KeyCode::Char('v' | 'V'))
         {
@@ -8416,6 +8461,7 @@ impl TuiApp {
                 | UserQuestionPresentation::PlanApproval { .. }
                 | UserQuestionPresentation::ReviewApproval { .. }
                 | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::ConflictScopeApproval { .. }
                 | UserQuestionPresentation::GitConflictResolution { .. }
         ) && key.code == KeyCode::Enter
             && key.modifiers.is_empty()
@@ -8438,6 +8484,7 @@ impl TuiApp {
                 | UserQuestionPresentation::PlanApproval { .. }
                 | UserQuestionPresentation::ReviewApproval { .. }
                 | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::ConflictScopeApproval { .. }
                 | UserQuestionPresentation::GitConflictResolution { .. },
                 KeyCode::Up
                 | KeyCode::Down
@@ -8456,6 +8503,7 @@ impl TuiApp {
                 | UserQuestionPresentation::PlanApproval { .. }
                 | UserQuestionPresentation::ReviewApproval { .. }
                 | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::ConflictScopeApproval { .. }
                 | UserQuestionPresentation::GitConflictResolution { .. },
                 KeyCode::Enter,
             ) if key.modifiers.is_empty() => {
@@ -8467,6 +8515,7 @@ impl TuiApp {
                 | UserQuestionPresentation::PlanApproval { .. }
                 | UserQuestionPresentation::ReviewApproval { .. }
                 | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::ConflictScopeApproval { .. }
                 | UserQuestionPresentation::GitConflictResolution { .. },
                 KeyCode::Char('c' | 'C' | 'a' | 'A'),
             ) => {
@@ -8482,6 +8531,7 @@ impl TuiApp {
                 | UserQuestionPresentation::PlanApproval { .. }
                 | UserQuestionPresentation::ReviewApproval { .. }
                 | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::ConflictScopeApproval { .. }
                 | UserQuestionPresentation::GitConflictResolution { .. },
                 KeyCode::Char('r' | 'R'),
             ) => {
@@ -8497,6 +8547,7 @@ impl TuiApp {
                 | UserQuestionPresentation::PlanApproval { .. }
                 | UserQuestionPresentation::ReviewApproval { .. }
                 | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::ConflictScopeApproval { .. }
                 | UserQuestionPresentation::GitConflictResolution { .. },
                 KeyCode::Char('s' | 'S'),
             ) => {
@@ -8611,6 +8662,7 @@ impl TuiApp {
                 | UserQuestionPresentation::PlanApproval { .. }
                 | UserQuestionPresentation::ReviewApproval { .. }
                 | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::ConflictScopeApproval { .. }
                 | UserQuestionPresentation::GitConflictResolution { .. }
         ) && !question
             .question_kind
@@ -8843,6 +8895,7 @@ impl TuiApp {
                 | UserQuestionPresentation::PlanApproval { .. }
                 | UserQuestionPresentation::ReviewApproval { .. }
                 | UserQuestionPresentation::Failure { .. }
+                | UserQuestionPresentation::ConflictScopeApproval { .. }
                 | UserQuestionPresentation::GitConflictResolution { .. }
         ) {
             return Ok(false);
@@ -8921,7 +8974,12 @@ impl TuiApp {
                         &question.step_id,
                     )
                 } else {
-                    accept_plan_approval(&self.state_dir, question.task_id, &question.step_id)
+                    accept_checkpoint(
+                        &self.state_dir,
+                        question.task_id,
+                        &question.step_id,
+                        CheckpointSource::Dashboard(self.layout.displayed_conflict_review),
+                    )
                 };
                 if let Err(error) = result {
                     self.error_message = Some(format!("{error:#}"));
@@ -9018,6 +9076,7 @@ impl TuiApp {
                     &self.state_dir,
                     question.task_id,
                     &question.step_id,
+                    self.layout.displayed_conflict_review,
                 )?;
                 if let Some(key) = self.active_task_key_for_task_id(question.task_id) {
                     self.detach_blocked_task(key, question.task_id);

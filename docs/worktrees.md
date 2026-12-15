@@ -19,7 +19,7 @@ Refresh is patch replay, not `git rebase`:
 1. If prior mutating progress exists, capture the worktree's current git-visible binary diff.
 2. Reset and clean the worktree to the target repository's current local `HEAD`.
 3. Replay the captured patch with `git apply --3way`.
-4. If needed, allow one configured conflict-resolution harness attempt, then require no unmerged files, the intended `HEAD`, and changes limited to the replayed paths.
+4. If needed, allow one configured conflict-resolution harness attempt, then require no unmerged files, the intended `HEAD`, and changes limited to the replayed paths plus any [explicitly reviewed edits](#reviewing-extra-conflict-changes).
 5. Rewrite root `final.patch` from the refreshed result. Historical execution `patch.patch` snapshots are not rewritten.
 
 Without prior mutating progress, dirty retained state is treated as accidental read-only dirt and discarded. A child subtask saves the parent aggregate it replays in `inherited.patch` under its task directory. An empty file records that it inherited no changes. The child uses this snapshot to restore its starting state after a read-only step, even if a sibling has since updated the parent aggregate. Progressed children replay their cumulative child diff.
@@ -33,6 +33,16 @@ Lifecycle refresh, Implement preflight, final Git replay, and queue delivery reh
 Forgra combines the patch's original file versions with unrelated target files, applies the patch to the temporary index, and verifies the resulting blob IDs against the patch headers. This catches incomplete edits even when Git accepts the remaining hunks. Forgra checks the reconstructed changes, merged paths, and conflict stages against the original patch scope before updating the worktree.
 
 A clean merge proceeds without a resolver call. Otherwise, the configured resolver receives the unmerged paths with Git's conflict stages intact, alongside the cleanly merged edits. If checkout or conflict staging fails, Forgra restores the affected files and index at the verified target `HEAD`. The apply log retains the original error and explains any recovery failure. Direct Git commands, application to the target checkout, and strict read-only restoration skip this recovery.
+
+### Reviewing extra conflict changes
+
+During a workflow refresh, Implement preflight or final Git replay, the resolver can propose extra text edits in the isolated checkout. Forgra compares the resulting changes with the input patch, checks for unmerged paths and verifies the worktree HEAD. If additional files changed, the workflow pauses for [Review Extra Changes](tui.md#review-extra-changes), even in Auto mode. A clarification in chat cannot grant this approval.
+
+Each proposal records the resolver execution, interrupted phase, base commit, original patch and digest of the resolution. Forgra checks them again before continuing. A different target HEAD requires fresh replay. Changes to any part of the resolution, including the originally conflicted files, invalidate the decision. Forgra checks the full resolution again after post-conflict tests and commit-message generation. Additions, deletions and edits must be fully reviewable UTF-8 text up to 256 KiB per file. Renames appear as a deletion and an addition. Binary, special, unreadable, oversized or redaction-sensitive changes require manual recovery.
+
+An accepted refresh updates the cumulative task patch before the next step. Implement preflight continues with the approved worktree. Final Git runs the required post-conflict tests. Queue rehearsal, direct Git operations and strict read-only restoration keep their original path restrictions.
+
+For an older block caused by extra paths, Resume can recover a completed resolution at the current HEAD before resetting the checkout. Use [the review-only CLI option](cli.md#answering-a-waiting-task) to stop if fresh replay would be required.
 
 ## Pooling
 

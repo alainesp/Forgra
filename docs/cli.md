@@ -64,6 +64,7 @@ For Antigravity, doctor checks that `agy acp --help` succeeds. This capability c
 | `forgra task start <task_id>` | Starts a prepared Backlog, queued or dependency-waiting task. **Run**, then possibly **Enqueue**. | Reuses the task ID and restores the durable `TaskOptions` snapshot. |
 | `forgra task status <task_id>` | Shows compact task status. **Inspect.** | JSON returns task metadata. |
 | `forgra task show <task_id>` | Shows full task metadata. **Inspect.** | Output is JSON with or without the accepted `--json` flag. For a saved blocked worktree, `worktree_recovery.folder` points to the editable files. |
+| `forgra task resume <task_id> --conflict-review-only` | Prepares a saved extra-changes review. **Local.** | May restore an isolated worktree. Never runs the resolver, workflow tests or delivery. |
 | `forgra task resume <task_id>` | Resumes incomplete, waiting, stopped, or actionable blocked work. **Run**, then possibly **Enqueue**. | Restores runtime options. A still-waiting resume does not refresh the retained worktree until executable work is reachable. |
 | `forgra task answer <task_id> <step_id>` | Records one decision. **Local**. Checkpoint acceptance or rejection also triggers **Run**, then possibly **Enqueue**. | Choose one answer form below. Use `task show` to identify the pending step. |
 | `forgra task retry-step <task_id> <step_id>` | Retries the requested step and continues unfinished work. **Run**, then possibly **Enqueue**. | Keeps earlier attempts and saved overrides. Retrying blocked failed Tests can restart Implement and its descendants. |
@@ -86,7 +87,11 @@ Existing tasks keep their saved workflow tests on start, resume, and retry. Chan
 
 ### Answering a waiting task
 
-- At a checkpoint, `--accept`, `--reject [feedback]` and `--reject-file <path>` invoke resume immediately after recording the decision. Rejection requests revision, retry or rework. Conflict checkpoints do not accept rejection. Accepting a failure normally skips the step. A failed Ask plan cannot be skipped. Use `forgra task answer <task_id> plan --reject` to retry or `--dismiss` to stop. A blocking review needs the explicit TUI override or rework. `--dismiss` leaves the task blocked.
+For a task blocked by extra resolver edits, run `forgra task resume <task_id> --conflict-review-only` to prepare or display the review without starting execution. Text output includes the saved diff. Inspect the proposal before using `forgra task answer <task_id> <step_id> --accept`. Use `--reject` with optional feedback for a fresh attempt within the original scope or `--dismiss` to stop. [Review rules](worktrees.md#reviewing-extra-conflict-changes) apply in Auto mode too.
+
+After dismissal, `--conflict-review-only` displays the saved diff and leaves the task blocked. If the proposal is missing or damaged, use `--reject` to replay the verified original input. For a dismissed proposal with damaged evidence, you can also use `forgra task retry-step <task_id> <step_id>`. If the original input cannot be verified, the task stays paused for manual recovery.
+
+- At a checkpoint, `--accept`, `--reject [feedback]` and `--reject-file <path>` invoke resume immediately after recording the decision. Rejection requests revision, retry or rework. Ordinary Git conflict checkpoints do not accept rejection. **Review Extra Changes** also supports `--reject [feedback]` to retry with the original paths. Accepting a failure normally skips the step. A failed Ask plan cannot be skipped. Use `forgra task answer <task_id> plan --reject` to retry or `--dismiss` to stop. A blocking review needs the explicit TUI override or rework. `--dismiss` leaves the task blocked.
 - For an ask-user step or a saved harness question, use `--answer-json <json>` or `--answer-file <path>` with a JSON value matching the question. The task stays waiting while questions remain and becomes `Stopped` after the final answer. Then run `forgra task resume <task_id>`. A live TUI worker can continue directly when answered in its dialog.
 - For a delivery conflict use [queue answer](#queue-and-worktrees). A queue worker processes the pending item.
 

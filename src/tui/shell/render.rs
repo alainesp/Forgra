@@ -212,6 +212,7 @@ impl TuiApp {
             self.layout.approval_body_hit = hits.approval_body;
             self.layout.user_question_option_hits = hits.option_hits;
             self.layout.displayed_acp_request = question.acp_request_token().map(str::to_owned);
+            self.layout.displayed_conflict_review = question.conflict_review();
             self.layout
                 .displayed_question_path
                 .clone_from(&question.question_path);
@@ -318,6 +319,7 @@ impl TuiApp {
             self.layout.approval_body_hit = hits.approval_body;
             self.layout.user_question_option_hits = hits.option_hits;
             self.layout.displayed_acp_request = question.acp_request_token().map(str::to_owned);
+            self.layout.displayed_conflict_review = question.conflict_review();
             self.layout
                 .displayed_question_path
                 .clone_from(&question.question_path);

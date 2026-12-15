@@ -1,7 +1,7 @@
 use super::*;
 use crate::path_containment::ContainmentRoots;
 
-pub(super) const FILE_SIZE_LIMIT: u64 = 256 * 1024;
+pub(super) const FILE_SIZE_LIMIT: u64 = crate::git::REVIEW_FILE_LIMIT;
 pub(super) const HIDDEN_EXPLORER_DIRS: &[&str] = &[".git", ".forgra", "target", "node_modules"];
 
 #[derive(Debug, Clone)]

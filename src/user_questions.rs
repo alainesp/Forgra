@@ -164,6 +164,7 @@ fn presentation_allows_completed_step_recovery(presentation: &UserQuestionPresen
         UserQuestionPresentation::Checkpoint { .. }
             | UserQuestionPresentation::PlanApproval { .. }
             | UserQuestionPresentation::ReviewApproval { .. }
+            | UserQuestionPresentation::ConflictScopeApproval { .. }
             | UserQuestionPresentation::GitConflictResolution { .. }
     )
 }

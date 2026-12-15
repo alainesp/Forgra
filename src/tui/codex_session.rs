@@ -21,6 +21,8 @@ pub(super) const CODEX_SESSION_LOG_DIR: &str = "codex-sessions";
 
 #[derive(Debug, Clone)]
 pub(super) struct CodexSessionTab {
+    pub(super) ask: Option<AskKey>,
+    pub(super) ask_lock: Option<Arc<crate::artifacts::TaskExecutionLock>>,
     pub(super) harness: InteractiveHarness,
     pub(super) project_environment: crate::project_environment::ProjectCommandEnvironment,
     pub(super) acp_settings: Option<crate::acp::Session>,
@@ -55,6 +57,14 @@ pub(super) struct CodexSessionTab {
 }
 
 impl CodexSessionTab {
+    fn active_markdown_path(&self) -> Utf8PathBuf {
+        if self.ask.is_some() {
+            self.markdown_log_path.with_extension("partial")
+        } else {
+            self.markdown_log_path.clone()
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         harness: InteractiveHarness,
@@ -69,6 +79,8 @@ impl CodexSessionTab {
         codex_process_owner: Option<Arc<CodexProcessOwner>>,
     ) -> Self {
         Self {
+            ask: None,
+            ask_lock: None,
             harness,
             project_environment,
             acp_settings: None,
@@ -208,6 +220,11 @@ pub(super) fn codex_session_agent_state(tab: &CodexSessionTab) -> AgentSessionSt
 
 #[derive(Debug)]
 pub(super) enum CodexSessionEvent {
+    AskOpened {
+        thread_id: String,
+        notice: Option<String>,
+        persisted: tokio::sync::oneshot::Sender<Result<()>>,
+    },
     AcpLaunchStarted,
     AcpOpened {
         session: crate::acp::Session,
@@ -390,6 +407,12 @@ impl TuiApp {
         let MainTabKind::CodexSession(tab) = &self.tabs[index].kind else {
             return false;
         };
+        if let Some(key) = tab.ask {
+            if let Err(error) = self.submit_ask_turn(key, tab_id, options, app_tx) {
+                self.error_message = Some(format!("Cannot send Ask follow-up: {error:#}"));
+            }
+            return true;
+        }
         let harness = tab.harness;
         if harness != self.composer.interactive_harness {
             return false;
@@ -479,6 +502,90 @@ impl TuiApp {
         true
     }
 
+    fn submit_ask_turn(
+        &mut self,
+        key: AskKey,
+        tab_id: u64,
+        mut options: InteractiveLaunchOptions,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        anyhow::ensure!(self.owns_workspace(), "Passive TUI cannot submit a reply");
+        let store = key.store(&self.state_dir)?;
+        let Some(MainTabKind::CodexSession(tab)) = self.tab_by_id(tab_id).map(|t| &t.kind) else {
+            bail!("Ask tab missing")
+        };
+        let id = tab.session_id;
+        let running = tab.status.is_running();
+        anyhow::ensure!(
+            !running || !tab.cancellation_token.is_cancelled(),
+            "Still stopping the previous reply"
+        );
+        let lock = if running {
+            None
+        } else {
+            Some(Arc::new(store.acquire_execution_lock()?))
+        };
+        let cwd = key.checkout(&self.state_dir, &tab.cwd)?;
+        let saved = key
+            .load(&self.state_dir)?
+            .context("Missing Ask conversation")?;
+        anyhow::ensure!(
+            saved.id == id && saved.status.is_running() == running,
+            "Ask reply state changed. Reopen after recovery."
+        );
+        let generation = tab.turn_generation.saturating_add(1);
+        let harness = tab.harness;
+        let owner = if !running && harness == InteractiveHarness::Codex {
+            Some(
+                CodexProcessPool::global()
+                    .acquire_owner_with_environment(&cwd, tab.project_environment.clone())?,
+            )
+        } else {
+            None
+        };
+        options.preset = InteractivePreset::Default;
+        options.skill = None;
+        restrict_ask(&mut options.harness_options);
+        let update = self
+            .update_interactive_session(id, |r| {
+                let index = r.push_pending_turn(
+                    options.harness_options.model.clone(),
+                    (harness == InteractiveHarness::Codex)
+                        .then(|| codex_requested_service_tier_label(&options).to_owned()),
+                );
+                let ask = r.ask.as_mut().expect("Ask record");
+                ask.settings = options.harness_options.clone();
+                ask.launches.insert(index, options.clone());
+                if !running {
+                    r.mark_running(None, options.image_attachments.clone());
+                    r.mark_turn_running(Some(index), generation);
+                }
+                index
+            })
+            .context("Missing saved Ask session")?;
+        update.persistence?;
+        let index = update.result;
+        let tab = self
+            .codex_session_tab_mut_by_id(tab_id)
+            .context("Ask tab missing")?;
+        if running {
+            tab.queued_turns
+                .push_back_with_turn_index(options, Some(index));
+            self.status_message = Some("Queued Ask follow-up".into());
+        } else {
+            tab.ask_lock = lock;
+            tab.codex_process_owner = owner;
+            tab.output_buffer = shared_codex_session_output_buffer(
+                tab_id,
+                ask_turn_paths(&key.dir(&tab.state_dir), index).markdown,
+                app_tx.clone(),
+            );
+            let launch = begin_codex_session_turn(tab_id, tab, options, Some(index));
+            spawn_codex_session_turn(launch, app_tx.clone());
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn handle_codex_session_event(&mut self, tab_id: u64, event: CodexSessionEvent) {
         let turn_generation = self
@@ -513,7 +620,7 @@ impl TuiApp {
         if tab.active_turn_generation != Some(turn_generation) {
             return;
         }
-        let event = if tab.harness == InteractiveHarness::Antigravity
+        let event = if (tab.harness == InteractiveHarness::Antigravity || tab.ask.is_some())
             && tab.cancellation_token.is_cancelled()
         {
             match event {
@@ -529,13 +636,47 @@ impl TuiApp {
         let mut clear_transcript_selection = false;
         let harness = tab.harness.label();
         match event {
+            CodexSessionEvent::AskOpened {
+                thread_id,
+                notice,
+                persisted,
+            } => {
+                let id = tab.session_id;
+                let index = tab.active_turn_index.expect("Running Ask reply");
+                if let Some(message) = notice.as_ref() {
+                    append_codex_session_semantic_event(
+                        tab,
+                        crate::artifacts::TranscriptEvent::agent(format!("{message}\n\n")),
+                    );
+                    self.status_message = Some(message.clone());
+                }
+                let result = self
+                    .update_interactive_session(id, |r| {
+                        let ask = r.ask.as_mut().expect("Ask record");
+                        ask.thread_id = Some(thread_id.clone());
+                        if let Some(message) = notice {
+                            ask.first_turn = index;
+                            ask.notices.insert(index, message);
+                        }
+                    })
+                    .context("Missing Ask session")
+                    .and_then(|u| u.persistence);
+                if result.is_ok()
+                    && let Some(tab) = self.codex_session_tab_mut_by_id(tab_id)
+                {
+                    tab.thread_id = Some(thread_id);
+                }
+                let _ = persisted.send(result);
+            }
             CodexSessionEvent::AcpLaunchStarted => {
                 let id = tab.session_id;
                 let index = tab.active_turn_index;
                 self.mark_interactive_session_turn_running(id, index, turn_generation);
             }
             CodexSessionEvent::AcpOpened { session } => {
-                tab.thread_id = Some(session.session_id.clone());
+                if tab.ask.is_none() {
+                    tab.thread_id = Some(session.session_id.clone());
+                }
                 tab.acp_settings = Some(session);
             }
             CodexSessionEvent::Started {
@@ -545,7 +686,9 @@ impl TuiApp {
             } => {
                 let session_id = tab.session_id;
                 let turn_index = tab.active_turn_index;
-                tab.thread_id = Some(thread_id);
+                if tab.ask.is_none() {
+                    tab.thread_id = Some(thread_id);
+                }
                 tab.status = CodexSessionStatus::Running;
                 self.mark_interactive_session_turn_running(session_id, turn_index, turn_generation);
                 self.mark_interactive_session_turn_service_tiers(
@@ -670,6 +813,9 @@ impl TuiApp {
             CodexSessionEvent::Stopped => {
                 let key = UserQuestionKey::codex_session(tab_id, turn_generation);
                 let session_id = tab.session_id;
+                if tab.ask.is_some() {
+                    append_codex_session_failure(tab, "Reply stopped.");
+                }
                 stop_active_codex_session_turn(tab);
                 self.mark_interactive_session_killed(session_id);
                 self.clear_codex_session_question_dialog_state(&key);
@@ -1392,11 +1538,11 @@ impl TuiApp {
         {
             bail!("Antigravity question has changed");
         }
-        if tab.harness == InteractiveHarness::Antigravity
+        if (tab.ask.is_some() || tab.harness == InteractiveHarness::Antigravity)
             && let Some(marker) = codex_session_answer_marker_event(turn_generation, answer_text)
         {
             let mut writer = CodexSessionLogWriter::open(&CodexSessionLogPaths {
-                markdown: tab.markdown_log_path.clone(),
+                markdown: tab.active_markdown_path(),
                 jsonl: tab.jsonl_log_path.clone(),
             })?;
             writer.write_semantic_event(&marker)?;
@@ -1495,8 +1641,8 @@ impl TuiApp {
         let session_id = tab.session_id;
         let harness = tab.harness.label();
         tab.cancellation_token.cancel();
-        if tab.harness == InteractiveHarness::Antigravity {
-            // Keep this generation attached until agy finishes the cancellation exchange.
+        if tab.harness == InteractiveHarness::Antigravity || tab.ask.is_some() {
+            // Keep this generation attached until the provider finishes cancellation.
             // Its last usage snapshot must reach this turn before a follow-up can resume.
             tab.steer = None;
             tab.pending_question = None;
@@ -1505,7 +1651,7 @@ impl TuiApp {
             stop_active_codex_session_turn(tab);
         }
         tab.follow_tail = true;
-        let stopping = tab.harness == InteractiveHarness::Antigravity;
+        let stopping = tab.harness == InteractiveHarness::Antigravity || tab.ask.is_some();
         if !stopping {
             self.mark_interactive_session_killed(session_id);
         }
@@ -1545,7 +1691,17 @@ fn begin_codex_session_turn(
         tab.steer = Some(tx);
         rx
     });
+    if let Some(key) = tab.ask {
+        let paths = ask_turn_paths(
+            &key.dir(&tab.state_dir),
+            turn_index.expect("Ask turn index"),
+        );
+        tab.markdown_log_path = paths.markdown;
+        tab.jsonl_log_path = paths.jsonl;
+    }
     CodexSessionTurnLaunch {
+        ask: tab.ask,
+        _ask_lock: tab.ask_lock.clone(),
         harness: tab.harness,
         project_environment: tab.project_environment.clone(),
         steer,
@@ -1563,13 +1719,15 @@ fn begin_codex_session_turn(
         codex_process_owner: tab.codex_process_owner.clone(),
         output_buffer: tab.output_buffer.clone(),
         log_paths: CodexSessionLogPaths {
-            markdown: tab.markdown_log_path.clone(),
+            markdown: tab.active_markdown_path(),
             jsonl: tab.jsonl_log_path.clone(),
         },
     }
 }
 
 pub(super) struct CodexSessionTurnLaunch {
+    ask: Option<AskKey>,
+    _ask_lock: Option<Arc<crate::artifacts::TaskExecutionLock>>,
     harness: InteractiveHarness,
     project_environment: crate::project_environment::ProjectCommandEnvironment,
     steer: Option<mpsc::UnboundedReceiver<String>>,
@@ -1598,6 +1756,9 @@ pub(super) fn prepare_next_queued_codex_session_turn(
 }
 
 fn finish_active_codex_session_turn(tab: &mut CodexSessionTab) {
+    if tab.queued_turns.is_empty() {
+        tab.ask_lock = None;
+    }
     tab.pending_question = None;
     tab.steer = None;
     tab.active_turn_generation = None;
@@ -1606,6 +1767,7 @@ fn finish_active_codex_session_turn(tab: &mut CodexSessionTab) {
 }
 
 fn stop_active_codex_session_turn(tab: &mut CodexSessionTab) {
+    tab.ask_lock = None;
     tab.pending_question = None;
     tab.steer = None;
     tab.queued_turns.clear();
@@ -1615,6 +1777,7 @@ fn stop_active_codex_session_turn(tab: &mut CodexSessionTab) {
 }
 
 fn fail_active_codex_session_turn(tab: &mut CodexSessionTab, error: &str) {
+    tab.ask_lock = None;
     tab.pending_question = None;
     tab.steer = None;
     tab.queued_turns.clear();
@@ -1709,19 +1872,45 @@ enum CodexSessionTurnOutcome {
     Stopped,
 }
 
+async fn persist_ask_opened(
+    app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    identity: CodexSessionTurnIdentity,
+    thread_id: String,
+    notice: Option<String>,
+) -> Result<()> {
+    let (persisted, receipt) = tokio::sync::oneshot::channel();
+    app_tx
+        .send(codex_session_event_message(
+            identity,
+            CodexSessionEvent::AskOpened {
+                thread_id,
+                notice,
+                persisted,
+            },
+        ))
+        .map_err(|_| anyhow!("Ask session closed"))?;
+    receipt
+        .await
+        .context("Could not save Ask session identity")?
+}
+
 async fn run_codex_session_turn(
     launch: CodexSessionTurnLaunch,
     app_tx: mpsc::UnboundedSender<TuiMessage>,
 ) -> Result<CodexSessionTurnOutcome> {
+    if let Some(key) = launch.ask {
+        key.checkout(&launch.state_dir, &launch.cwd)?;
+    }
     if launch.harness == InteractiveHarness::Antigravity {
         return run_acp_chat(launch, app_tx).await;
     }
     let CodexSessionTurnLaunch {
+        ask,
         identity,
         cwd,
         state_dir,
         thread_id,
-        options,
+        mut options,
         cancellation_token,
         codex_process_owner,
         output_buffer,
@@ -1733,21 +1922,26 @@ async fn run_codex_session_turn(
         None => CodexProcessPool::global().acquire_owner(&cwd)?,
     };
     let pool = codex_process_owner.pool()?;
-    let mut client = pool.checkout_owned(codex_process_owner).await?;
+    let mut client = pool.checkout_owned(codex_process_owner.clone()).await?;
     client.initialize().await?;
     let process_info = client.process_info().await?;
     let mut log_writer = CodexSessionLogWriter::open(&log_paths)?;
-    let prior_request_usage = read_json::<InteractiveSessionRecord>(
-        interactive_session_metadata_path(&state_dir, identity.session_id),
-    )
-    .map(|record| {
-        record
-            .turns
-            .into_iter()
-            .flat_map(|turn| turn.request_usage)
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
+    let prior_request_usage = if let Some(key) = ask {
+        key.prior_usage(&state_dir)?
+    } else {
+        read_json::<InteractiveSessionRecord>(interactive_session_metadata_path(
+            &state_dir,
+            identity.session_id,
+        ))
+        .map(|record| {
+            record
+                .turns
+                .into_iter()
+                .flat_map(|turn| turn.request_usage)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+    };
     let mut usage_tracker = CodexUsageTracker::seeded_from(&prior_request_usage);
     if let Some(event) =
         codex_session_prompt_marker_event(identity.turn_generation, &options.prompt)
@@ -1764,36 +1958,73 @@ async fn run_codex_session_turn(
         return Ok(CodexSessionTurnOutcome::Stopped);
     }
     let requested_service_tier = codex_requested_service_tier_label(&options).to_owned();
-    let (thread_id, turn_service_tier, thread_response) = match thread_id {
-        Some(thread_id) => {
-            let service_tier =
-                resolve_resumed_codex_session_service_tier(&mut client, &cwd, &options).await?;
-            let mut params = json!({
-                "threadId": thread_id,
-                "cwd": cwd.as_str(),
-            });
-            params["serviceTier"] = service_tier.clone();
-            let resumed = client
-                .thread_resume(params, CODEX_SESSION_METHOD_TIMEOUT)
-                .await?;
-            (thread_id, Some(service_tier), resumed)
+    let resumed = if let Some(thread_id) = thread_id {
+        let service_tier =
+            resolve_resumed_codex_session_service_tier(&mut client, &cwd, &options).await?;
+        let mut params =
+            json!({"threadId":thread_id,"cwd":cwd.as_str(),"serviceTier":service_tier});
+        if ask.is_some() {
+            params["sandbox"] = json!("read-only");
+            params["approvalPolicy"] = json!("never");
+            if let Some(model) = &options.harness_options.model {
+                params["model"] = json!(model);
+            }
         }
-        None => {
-            let thread = client
-                .thread_start(
-                    codex_session_thread_start_params(&cwd, &options),
-                    CODEX_SESSION_METHOD_TIMEOUT,
-                )
-                .await?;
-            let thread_id = thread
-                .get("thread")
-                .and_then(|thread| thread.get("id"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("Codex app-server thread/start response missing thread.id"))?
-                .to_owned();
-            let service_tier = configured_codex_session_service_tier(&options);
-            (thread_id, service_tier, thread)
+        match client
+            .thread_resume(params, CODEX_SESSION_METHOD_TIMEOUT)
+            .await
+        {
+            Ok(response)
+                if ask.is_none()
+                    || (response.pointer("/thread/id").and_then(Value::as_str)
+                        == Some(&thread_id)
+                        && [response.get("cwd"), response.pointer("/thread/cwd")]
+                            .into_iter()
+                            .flatten()
+                            .all(|value| {
+                                value.as_str().is_some_and(|reported| {
+                                    Utf8Path::new(reported) == cwd.as_path()
+                                })
+                            })) =>
+            {
+                Some((thread_id, Some(service_tier), response))
+            }
+            Err(error) if ask.is_none() => return Err(error),
+            _ => {
+                // Discard workers with a poisoned connection or a mismatched
+                // workspace. Drop the serialization guard before checkout.
+                client.evict();
+                drop(client);
+                client = pool.checkout_owned(codex_process_owner).await?;
+                client.initialize().await?;
+                None
+            }
         }
+    } else {
+        None
+    };
+    let mut notice = None;
+    let (thread_id, turn_service_tier, thread_response) = if let Some(resumed) = resumed {
+        resumed
+    } else {
+        let mut params = codex_session_thread_start_params(&cwd, &options);
+        if let Some(key) = ask {
+            if cancellation_token.is_cancelled() {
+                return Ok(CodexSessionTurnOutcome::Stopped);
+            }
+            notice = Some(key.saved_context(&state_dir, &mut options)?);
+            usage_tracker = CodexUsageTracker::default();
+            params["approvalPolicy"] = json!("never");
+        }
+        let thread = client
+            .thread_start(params, CODEX_SESSION_METHOD_TIMEOUT)
+            .await?;
+        let id = thread
+            .pointer("/thread/id")
+            .and_then(Value::as_str)
+            .context("Codex app-server thread/start response missing thread.id")?
+            .to_owned();
+        (id, configured_codex_session_service_tier(&options), thread)
     };
     let effective_service_tier = effective_service_tier_from_value(&thread_response);
     set_codex_session_usage_context(&mut usage_tracker, &thread_response, &options);
@@ -1809,16 +2040,22 @@ async fn run_codex_session_turn(
         let _ = log_writer.flush();
         return Ok(CodexSessionTurnOutcome::Stopped);
     }
+    // Once turn/start is sent the provider may already be processing it.
+    let mut params = codex_session_turn_start_params_with_service_tier(
+        &cwd,
+        &options,
+        &thread_id,
+        turn_service_tier,
+    )?;
+    if ask.is_some() {
+        params["approvalPolicy"] = json!("never");
+        if let Some(model) = &options.harness_options.model {
+            params["model"] = json!(model);
+        }
+        params["effort"] = json!(codex_session_effort(&options));
+    }
     let turn = client
-        .turn_start(
-            codex_session_turn_start_params_with_service_tier(
-                &cwd,
-                &options,
-                &thread_id,
-                turn_service_tier,
-            )?,
-            CODEX_SESSION_METHOD_TIMEOUT,
-        )
+        .turn_start(params, CODEX_SESSION_METHOD_TIMEOUT)
         .await?;
     let turn_effective_service_tier = effective_service_tier_from_value(&turn);
     if let Some(effective) = turn_effective_service_tier.as_ref() {
@@ -1835,10 +2072,15 @@ async fn run_codex_session_turn(
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("Codex app-server turn/start response missing turn.id"))?
         .to_owned();
+    // A fresh thread owns the conversation only once it has the saved context.
+    if ask.is_some() {
+        persist_ask_opened(&app_tx, identity, thread_id.clone(), notice).await?;
+    }
     set_codex_session_usage_context(&mut usage_tracker, &turn, &options);
     let result = wait_for_codex_session_turn(
         &mut client,
         CodexSessionTurnContext {
+            ask,
             identity,
             base_dir: &cwd,
             state_dir: &state_dir,
@@ -1858,6 +2100,7 @@ async fn run_codex_session_turn(
 }
 
 struct CodexSessionTurnContext<'a> {
+    ask: Option<AskKey>,
     identity: CodexSessionTurnIdentity,
     base_dir: &'a Utf8Path,
     state_dir: &'a Utf8Path,
@@ -1958,16 +2201,26 @@ fn persist_codex_session_terminal_success(
         usage,
         request_usage.clone(),
     );
-    save_interactive_session_terminal_result(context.state_dir, &terminal_result).with_context(
-        || {
-            format!(
-                "persisting Codex terminal checkpoint for session {} turn {} generation {}",
-                context.identity.session_id,
-                context.identity.turn_index,
-                context.identity.turn_generation
-            )
-        },
-    )?;
+    if let Some(key) = context.ask {
+        let dir = key.dir(context.state_dir);
+        let transcript = ask_turn_paths(&dir, context.identity.turn_index).markdown;
+        let partial = transcript.with_extension("partial");
+        crate::artifacts::copy_file_atomic(&partial, &transcript)?;
+        crate::artifacts::remove_file_if_exists(partial)?;
+        let path = dir.join("terminal-result.json");
+        read_terminal_result(&path, terminal_result.session_id)?;
+        write_json(path, &terminal_result)
+    } else {
+        save_interactive_session_terminal_result(context.state_dir, &terminal_result)
+    }
+    .with_context(|| {
+        format!(
+            "persisting Codex terminal checkpoint for session {} turn {} generation {}",
+            context.identity.session_id,
+            context.identity.turn_index,
+            context.identity.turn_generation
+        )
+    })?;
     Ok(CodexSessionEvent::Finished {
         turn_index: context.identity.turn_index,
         requested_model,
@@ -1975,6 +2228,60 @@ fn persist_codex_session_terminal_success(
         request_usage,
         completed_at,
     })
+}
+
+// Some Codex workers send a completed message without streaming all of it.
+// Track only the current answer so an item echoed in turn/completed is shown once.
+#[derive(Default)]
+struct AskAnswer {
+    item_id: Option<String>,
+    text: String,
+}
+
+impl AskAnswer {
+    fn observe(
+        &mut self,
+        method: &str,
+        params: &Value,
+        turn_id: &str,
+    ) -> Option<crate::artifacts::TranscriptEvent> {
+        let item = match method {
+            "item/agentMessage/delta" => {
+                let id = params["itemId"]
+                    .as_str()
+                    .or_else(|| params["item_id"].as_str());
+                if self.item_id.as_deref() != id {
+                    self.text.clear();
+                    self.item_id = id.map(str::to_owned);
+                }
+                self.text.push_str(params["delta"].as_str()?);
+                return None;
+            }
+            "item/completed" => crate::codex_semantic::codex_notification_item(params)?,
+            "turn/completed" if params["turn"]["id"] == turn_id => {
+                params["turn"]["items"].as_array()?.iter().rev().find(|i| {
+                    matches!(i["type"].as_str(), Some("agentMessage" | "agent_message"))
+                })?
+            }
+            _ => return None,
+        };
+        if !matches!(
+            item["type"].as_str(),
+            Some("agentMessage" | "agent_message")
+        ) {
+            return None;
+        }
+        let id = item["id"].as_str();
+        let text = item["text"].as_str()?;
+        let missing = if self.item_id.is_some() && id.is_some() && self.item_id.as_deref() != id {
+            text
+        } else {
+            text.strip_prefix(&self.text).unwrap_or(text)
+        };
+        self.item_id = id.map(str::to_owned);
+        self.text = text.to_owned();
+        (!missing.is_empty()).then(|| crate::artifacts::TranscriptEvent::agent(missing))
+    }
 }
 
 async fn wait_for_codex_session_turn(
@@ -1986,13 +2293,23 @@ async fn wait_for_codex_session_turn(
     usage_tracker: &mut CodexUsageTracker,
 ) -> Result<CodexSessionTurnOutcome> {
     let mut compaction_notice_tracker = CodexContextCompactionTracker::default();
+    let mut answer = context.ask.map(|_| AskAnswer::default());
+    let mut interrupt = None;
     loop {
+        if context.ask.is_some() && context.cancellation_token.is_cancelled() && interrupt.is_none()
+        {
+            let id = client.begin_turn_interrupt(thread_id, turn_id).await?;
+            interrupt = Some((id, tokio::time::Instant::now() + Duration::from_secs(2)));
+        }
+        if interrupt.is_some_and(|(_, deadline)| tokio::time::Instant::now() >= deadline) {
+            client.evict();
+            return Ok(CodexSessionTurnOutcome::Stopped);
+        }
+        // Do not cancel an in-flight pooled read. It could already own the
+        // last usage notification before the interrupt acknowledgement.
         let message = tokio::select! {
-            _ = context.cancellation_token.cancelled() => {
-                let _ = client
-                    .turn_interrupt(thread_id, turn_id, Duration::from_secs(2))
-                    .await;
-                let _ = log_writer.flush();
+            _ = context.cancellation_token.cancelled(), if context.ask.is_none() => {
+                let _ = client.turn_interrupt(thread_id, turn_id, Duration::from_secs(2)).await;
                 return Ok(CodexSessionTurnOutcome::Stopped);
             }
             message = client.read_message(Duration::from_millis(250)) => message?,
@@ -2001,6 +2318,9 @@ async fn wait_for_codex_session_turn(
             continue;
         };
         log_writer.write_raw_message(&message)?;
+        if interrupt.is_some_and(|(id, _)| message.matches_response_id(id)) {
+            return Ok(CodexSessionTurnOutcome::Stopped);
+        }
         match message {
             CodexAppServerMessage::Notification { method, params, .. } => {
                 if method == "thread/settings/updated"
@@ -2035,8 +2355,11 @@ async fn wait_for_codex_session_turn(
                         event,
                     );
                 }
+                let completed = answer
+                    .as_mut()
+                    .and_then(|a| a.observe(&method, &params, turn_id));
                 if let Some(event) =
-                    codex_notification_transcript_event(method.as_str(), &params, "")
+                    completed.or_else(|| codex_notification_transcript_event(&method, &params, ""))
                 {
                     log_writer.write_semantic_event(&event)?;
                     push_codex_session_semantic_event(
@@ -2060,6 +2383,9 @@ async fn wait_for_codex_session_turn(
                             .and_then(Value::as_str)
                             == Some(turn_id) =>
                     {
+                        if interrupt.is_some() {
+                            continue;
+                        }
                         if let Some(turn) = params.get("turn") {
                             ensure_codex_session_turn_succeeded(turn)?;
                         } else {
@@ -2084,6 +2410,10 @@ async fn wait_for_codex_session_turn(
             CodexAppServerMessage::Request {
                 id, method, params, ..
             } => {
+                if interrupt.is_some() {
+                    client.respond_unsupported(&id, &method).await?;
+                    continue;
+                }
                 let event = codex_request_transcript_event(&method, &params);
                 log_writer.write_semantic_event(&event)?;
                 push_codex_session_semantic_event(
@@ -2091,15 +2421,15 @@ async fn wait_for_codex_session_turn(
                     context.identity.turn_generation,
                     event,
                 );
+                if context.ask.is_some() {
+                    // The UI appends the user's answer through a separate handle.
+                    log_writer.flush()?;
+                }
                 let result =
                     handle_codex_session_server_request(client, &context, &id, &method, &params)
                         .await;
                 if context.cancellation_token.is_cancelled() {
-                    let _ = client
-                        .turn_interrupt(thread_id, turn_id, Duration::from_secs(2))
-                        .await;
-                    let _ = log_writer.flush();
-                    return Ok(CodexSessionTurnOutcome::Stopped);
+                    continue;
                 }
                 result?;
             }
@@ -2154,24 +2484,26 @@ async fn handle_codex_session_server_request(
     }
 
     if codex_approval_response_payload(method, false, params).is_some() {
-        let approved = resolve_codex_session_approval(CodexSessionApprovalRequest {
-            context: context.approval_context(),
-            method,
-            params,
-        })
-        .await?;
+        let approved = context.ask.is_none()
+            && resolve_codex_session_approval(CodexSessionApprovalRequest {
+                context: context.approval_context(),
+                method,
+                params,
+            })
+            .await?;
         let response = codex_approval_response_payload(method, approved, params)
             .ok_or_else(|| anyhow!("unsupported Codex approval request method '{method}'"))?;
         return client.respond_result(id, response).await;
     }
 
     if method == "mcpServer/elicitation/request" {
-        let accepted = resolve_codex_session_approval(CodexSessionApprovalRequest {
-            context: context.approval_context(),
-            method,
-            params,
-        })
-        .await?;
+        let accepted = context.ask.is_none()
+            && resolve_codex_session_approval(CodexSessionApprovalRequest {
+                context: context.approval_context(),
+                method,
+                params,
+            })
+            .await?;
         return client
             .respond_result(id, codex_elicitation_response_payload(accepted))
             .await;
@@ -2704,7 +3036,7 @@ fn codex_session_retention_marker(tab: &CodexSessionTab) -> (usize, usize, Seman
     )
 }
 
-fn append_codex_session_semantic_event(
+pub(super) fn append_codex_session_semantic_event(
     tab: &mut CodexSessionTab,
     event: crate::artifacts::TranscriptEvent,
 ) {
@@ -3123,6 +3455,7 @@ mod tests {
         let mut options = test_codex_launch_options("finish safely");
         options.harness_options.model = Some("gpt-5.3-codex".to_owned());
         let context = CodexSessionTurnContext {
+            ask: None,
             identity: CodexSessionTurnIdentity {
                 tab_id: 7,
                 session_id,
@@ -3193,6 +3526,7 @@ mod tests {
             shared_codex_session_output_buffer(9, paths.markdown.clone(), app_tx.clone());
         let options = test_codex_launch_options("checkpoint failure");
         let context = CodexSessionTurnContext {
+            ask: None,
             identity: CodexSessionTurnIdentity {
                 tab_id: 9,
                 session_id,

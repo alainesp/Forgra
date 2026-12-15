@@ -314,7 +314,7 @@ pub(crate) trait Host {
     }
     fn question(&mut self, request: &AcpDialog) -> Result<PendingAnswer>;
     // Opening a session does not guarantee that a pending answer was sent.
-    fn prompt_sent(&mut self) -> Result<()> {
+    async fn prompt_sent(&mut self) -> Result<()> {
         Ok(())
     }
     // A host may need another prompt after end_turn, without a provider RPC to reply to.
@@ -741,13 +741,39 @@ fn invalidate_balance(turn: &Turn<'_>, host: &mut impl Host, session: &mut Sessi
     }
     Ok(())
 }
+
+// Ask can fall back to saved context only before sending the prompt. Keep the
+// opened session with its connection so submission never needs to reopen it.
+pub(crate) struct Prepared {
+    client: Connection,
+    opened: (Session, bool),
+}
+
+pub(crate) async fn prepare(turn: Turn<'_>, host: &mut impl Host) -> Result<Box<Prepared>> {
+    let mut client = Connection::spawn(&turn)?;
+    let opened = client.open(&turn, host).await?;
+    Ok(Box::new(Prepared { client, opened }))
+}
+
 pub(crate) async fn run(
     turn: Turn<'_>,
     host: &mut impl Host,
     timeout: Duration,
 ) -> Result<Outcome> {
-    let mut client = Connection::spawn(&turn)?;
-    let result = run_connected(&mut client, turn, host, timeout).await;
+    run_prepared(turn, host, timeout, None).await
+}
+
+pub(crate) async fn run_prepared(
+    turn: Turn<'_>,
+    host: &mut impl Host,
+    timeout: Duration,
+    prepared: Option<Box<Prepared>>,
+) -> Result<Outcome> {
+    let (mut client, opened) = match prepared {
+        Some(prepared) => (prepared.client, Some(prepared.opened)),
+        None => (Connection::spawn(&turn)?, None),
+    };
+    let result = run_connected_with_session(&mut client, turn, host, timeout, opened).await;
     let _ = client.input.shutdown().await;
     if let Some(process) = client.process.as_mut()
         && matches!(
@@ -785,14 +811,28 @@ pub(super) fn emit_agent_chunk(
     Ok(())
 }
 
+#[cfg(test)]
 async fn run_connected<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin>(
     client: &mut Connection<W, R>,
     turn: Turn<'_>,
     host: &mut impl Host,
     timeout: Duration,
 ) -> Result<Outcome> {
+    run_connected_with_session(client, turn, host, timeout, None).await
+}
+
+async fn run_connected_with_session<
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncRead + Unpin,
+>(
+    client: &mut Connection<W, R>,
+    turn: Turn<'_>,
+    host: &mut impl Host,
+    timeout: Duration,
+    opened: Option<(Session, bool)>,
+) -> Result<Outcome> {
     let mut pending_text = String::new();
-    let prompt = run_prompt(client, turn, &mut pending_text, host);
+    let prompt = run_prompt(client, turn, &mut pending_text, host, opened);
     let result = if timeout.is_zero() {
         prompt.await
     } else {
@@ -819,12 +859,18 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     mut turn: Turn<'_>,
     pending_text: &mut String,
     host: &mut impl Host,
+    opened: Option<(Session, bool)>,
 ) -> Result<Outcome> {
     let token = turn.cancellation.clone();
     let (mut session, image_cap) = tokio::select! {
         biased;
         _ = token.cancelled() => bail!("aborted by user"),
-        opened = client.open(&turn, host) => opened?,
+        result = async {
+            match opened {
+                Some(session) => Ok(session),
+                None => client.open(&turn, host).await,
+            }
+        } => result?,
     };
     ensure!(
         image_cap || turn.images.is_empty(),
@@ -852,7 +898,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
         false,
         turn.prompt,
     );
-    host.prompt_sent()?;
+    host.prompt_sent().await?;
     let mut result = Outcome::default();
     let mut dialogs = VecDeque::<AcpDialog>::new();
     let mut pending: Option<(AcpDialog, PendingAnswer)> = None;
@@ -931,7 +977,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     &input,
                 );
                 if kind == PromptKind::Primary {
-                    host.prompt_sent()?;
+                    host.prompt_sent().await?;
                 }
                 outstanding_prompts.insert(id, kind);
                 usage

@@ -213,6 +213,30 @@ pub(super) fn execution_cost_details(
     execution: &crate::artifacts::StepExecutionRecord,
 ) -> Option<String> {
     let id = run.metadata.id;
+    if app.ask_for_task(id).is_some() {
+        let step = run.metadata.step("ask")?;
+        let mut cost = UsageCostResult::default();
+        cost.merge_invocation(estimate_step_cost_result(step));
+        let mut usage = step_token_usage(step).unwrap_or_default();
+        for chat in app.asks_for_task(id) {
+            for turn in chat.turns.iter().filter(|t| !t.status.is_pending()) {
+                cost.merge_invocation(estimate_interactive_turn_cost(
+                    chat,
+                    turn,
+                    PricingPeriod::current(),
+                ));
+                usage.saturating_add_assign(turn.usage);
+            }
+        }
+        let elapsed = crate::tui::dashboard::ask_elapsed_text(app, run, OffsetDateTime::now_utc());
+        return Some(format!(
+            "{}\nActive time: {elapsed}\nTokens read: {}  written: {}  cached: {}",
+            step_cost_result_details(&cost),
+            usage.tokens_read,
+            usage.tokens_written,
+            usage.tokens_cached
+        ));
+    }
     app.live_step_costs
         .get(&id)
         .and_then(|steps| steps.get(&execution.step_id))

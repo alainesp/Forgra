@@ -313,7 +313,18 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
                 }));
         }
     }
-    let interactive_sessions = load_interactive_sessions(base)?;
+    let mut interactive_sessions = load_interactive_sessions(base)?;
+    for task in &tasks {
+        for key in ask_executions(&task.metadata) {
+            match key.load(base) {
+                Ok(Some(record)) => interactive_sessions.push(record),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!("Skipped Ask conversation for {}: {error:#}", task.task_dir)
+                }
+            }
+        }
+    }
     let mut dashboard = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for task in &mut tasks {

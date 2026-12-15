@@ -8,6 +8,7 @@ fn session_file(state_dir: &Utf8Path, id: Uuid) -> Utf8PathBuf {
 struct ChatHost<'a> {
     context: CodexSessionTurnContext<'a>,
     writer: CodexSessionLogWriter,
+    pending_ask: Option<(String, Option<String>)>,
 }
 impl Host for ChatHost<'_> {
     fn session(&mut self, session: &Session) -> Result<()> {
@@ -22,6 +23,13 @@ impl Host for ChatHost<'_> {
             .map_err(|_| anyhow!("Forgra session owner closed"))?;
         Ok(())
     }
+    async fn prompt_sent(&mut self) -> Result<()> {
+        if let Some((id, notice)) = self.pending_ask.take() {
+            persist_ask_opened(&self.context.app_tx, self.context.identity, id, notice).await?;
+        }
+        Ok(())
+    }
+
     async fn usage(
         &mut self,
         usage: StepUsageMetrics,
@@ -50,6 +58,15 @@ impl Host for ChatHost<'_> {
             event,
         );
         Ok(())
+    }
+    fn immediate_answer(&mut self, dialog: &AcpDialog) -> Result<Option<Value>> {
+        if self.context.ask.is_some()
+            && dialog.question.kind == HarnessQuestionKind::AcpPermission
+            && dialog.automatic.is_none()
+        {
+            return Ok(Some(json!({"outcome":{"outcome":"cancelled"}})));
+        }
+        Ok(dialog.automatic.clone())
     }
     fn question(&mut self, dialog: &AcpDialog) -> Result<PendingAnswer> {
         let dialog = dialog.clone();
@@ -86,6 +103,7 @@ pub(super) async fn run_acp_chat(
         writer.flush()?;
     }
     let context = CodexSessionTurnContext {
+        ask: launch.ask,
         identity: launch.identity,
         base_dir: &launch.cwd,
         state_dir: &launch.state_dir,
@@ -94,31 +112,81 @@ pub(super) async fn run_acp_chat(
         output_buffer: &launch.output_buffer,
         app_tx: app_tx.clone(),
     };
-    let path = session_file(&launch.state_dir, launch.identity.session_id);
+    let path = launch
+        .ask
+        .map(|key| key.dir(&launch.state_dir).join("acp.json"))
+        .unwrap_or_else(|| session_file(&launch.state_dir, launch.identity.session_id));
+    let mut host = ChatHost {
+        context,
+        writer,
+        pending_ask: None,
+    };
+    let mut options = launch.options.clone();
+    let build_turn = |resume, steer| acp::Turn {
+        cwd: &launch.cwd,
+        environment: &launch.project_environment,
+        options: &launch.options.harness_options,
+        read_only: launch.ask.is_some() || launch.options.preset.read_only_intent(),
+        plan: launch.options.preset == InteractivePreset::Plan,
+        prompt: "",
+        images: &[],
+        resume,
+        session_file: Some(&path),
+        cancellation: launch.cancellation_token.clone(),
+        steer,
+    };
+    let mut prepared = None;
+    let resume = if let Some(key) = launch.ask {
+        let can_resume = key.acp_resume(&launch.state_dir, &launch.cwd)?;
+        if can_resume {
+            prepared = tokio::select! {
+                _=launch.cancellation_token.cancelled()=>return Ok(CodexSessionTurnOutcome::Stopped),
+                result=acp::prepare(build_turn(true,None),&mut host)=>result.ok(),
+            };
+        }
+        let mut notice = if prepared.is_none() {
+            let message = key.saved_context(&launch.state_dir, &mut options)?;
+            prepared = Some(tokio::select! {
+                _=launch.cancellation_token.cancelled()=>return Ok(CodexSessionTurnOutcome::Stopped),
+                result=acp::prepare(build_turn(false,None),&mut host)=>result?,
+            });
+            Some(message)
+        } else {
+            None
+        };
+        let session = read_json::<Session>(&path)?;
+        let originals = options
+            .image_attachments
+            .len()
+            .saturating_sub(launch.options.image_attachments.len());
+        if originals > 0
+            && session.images == Some(false)
+            && let Some(message) = &mut notice
+        {
+            options.image_attachments.drain(..originals);
+            message.push_str(" The provider cannot accept the original images.");
+        }
+        let resumed = notice.is_none();
+        host.pending_ask = Some((session.session_id, notice));
+        resumed
+    } else {
+        launch.thread_id.is_some() || path.try_exists()?
+    };
     let prompt = crate::skills::apply_skill_prompt(
         HarnessKind::Antigravity,
-        launch.options.skill.as_deref(),
-        &launch.options.prompt,
+        options.skill.as_deref(),
+        &options.prompt,
     );
-    let mut host = ChatHost { context, writer };
-    let result = acp::run(
-        acp::Turn {
-            cwd: &launch.cwd,
-            environment: &launch.project_environment,
-            options: &launch.options.harness_options,
-            read_only: launch.options.preset.read_only_intent(),
-            plan: launch.options.preset == InteractivePreset::Plan,
-            prompt: &prompt,
-            images: &launch.options.image_attachments,
-            resume: launch.thread_id.is_some() || path.try_exists()?,
-            session_file: Some(&path),
-            cancellation: launch.cancellation_token.clone(),
-            steer: launch.steer.take(),
-        },
-        &mut host,
-        Duration::ZERO,
-    )
-    .await;
+    let turn = acp::Turn {
+        prompt: &prompt,
+        images: &options.image_attachments,
+        ..build_turn(resume, launch.steer.take())
+    };
+    let result = if prepared.is_some() {
+        acp::run_prepared(turn, &mut host, Duration::ZERO, prepared).await
+    } else {
+        acp::run(turn, &mut host, Duration::ZERO).await
+    };
     if launch.cancellation_token.is_cancelled() {
         return Ok(CodexSessionTurnOutcome::Stopped);
     }
@@ -141,14 +209,18 @@ impl TuiApp {
         else {
             return false;
         };
-        if tab.harness != InteractiveHarness::Antigravity {
+        if tab.harness != InteractiveHarness::Antigravity && tab.ask.is_none() {
             return false;
         }
         if let Some(generation) = tab.active_turn_generation {
+            let label = tab.harness.label();
             let question_key = UserQuestionKey::codex_session(tab_id, generation);
             self.release_protected_user_question(&question_key);
             self.confirmation = Some((
-                "Stop this Antigravity turn and discard its queued follow-ups?".into(),
+                format!(
+                    "Stop this {} turn and discard its queued follow-ups?",
+                    label
+                ),
                 ConfirmAction::StopAcpTurn { tab_id, generation },
             ));
         }
@@ -173,7 +245,7 @@ impl TuiApp {
     pub(in crate::tui) fn steer_focused_acp_turn(&mut self) -> bool {
         let Some(sender) = self
             .focused_acp_session()
-            .filter(|s| s.status.is_running())
+            .filter(|s| s.ask.is_none() && s.status.is_running())
             .and_then(|s| s.steer.clone())
         else {
             return false;

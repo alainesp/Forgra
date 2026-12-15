@@ -729,7 +729,7 @@ fn workflow_image_attachment_staging_roots(
     )?))
 }
 
-fn workflow_image_attachment_request_path(
+pub(crate) fn workflow_image_attachment_request_path(
     store: &ArtifactStore,
     path: &Utf8Path,
 ) -> Result<Utf8PathBuf> {
@@ -3182,7 +3182,7 @@ impl TaskRunner {
             if acp_plan && options.retry_step.as_deref() == Some(&step.id) {
                 options.retry_step = None;
             }
-            let request = HarnessRequest {
+            let mut request = HarnessRequest {
                 harness,
                 harness_role: step.harness_role,
                 step_id: step.id.clone(),
@@ -3226,6 +3226,9 @@ impl TaskRunner {
                     .with_prompt_snapshot(metadata.prompt_snapshot.clone()),
                 ),
             };
+
+            request.execution.workspace.retain_thread =
+                control.tui_owned && metadata.is_user_ask() && step.id == "ask";
 
             // Process retries can carry live answers. Skip only structured output repairs.
             let fast_profile = options
@@ -9823,7 +9826,43 @@ pub fn cleanup_task_forced(base: &Utf8Path, task_id: Uuid) -> Result<()> {
 enum CleanupTaskMode {
     Normal,
     Forced,
-    Age,
+    Age(OffsetDateTime),
+}
+
+// Read the timestamps here without coupling cleanup to the TUI session schema.
+// A terminal checkpoint can be newer than session.json after a crash.
+fn ask_activity_since(
+    store: &ArtifactStore,
+    metadata: &TaskMetadata,
+    cutoff: OffsetDateTime,
+) -> Result<bool> {
+    #[derive(serde::Deserialize)]
+    struct Session {
+        updated_at: OffsetDateTime,
+    }
+    #[derive(serde::Deserialize)]
+    struct Checkpoint {
+        completed_at: OffsetDateTime,
+    }
+    if !metadata.is_user_ask() {
+        return Ok(false);
+    }
+    for execution in &metadata.step_executions {
+        let dir = store
+            .root()
+            .join("ask-chat")
+            .join(execution.sequence.to_string());
+        let session = dir.join("session.json");
+        let checkpoint = dir.join("terminal-result.json");
+        if (session.try_exists()?
+            && crate::artifacts::read_json::<Session>(session)?.updated_at >= cutoff)
+            || (checkpoint.try_exists()?
+                && crate::artifacts::read_json::<Checkpoint>(checkpoint)?.completed_at >= cutoff)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn cleanup_task_inner(base: &Utf8Path, task_id: Uuid, mode: CleanupTaskMode) -> Result<bool> {
@@ -9831,16 +9870,21 @@ fn cleanup_task_inner(base: &Utf8Path, task_id: Uuid, mode: CleanupTaskMode) -> 
     let execution_lock = match store.try_acquire_execution_lock()? {
         Some(lock) => Some(lock),
         None if mode == CleanupTaskMode::Forced => None,
-        None if mode == CleanupTaskMode::Age => return Ok(false),
+        None if matches!(mode, CleanupTaskMode::Age(_)) => return Ok(false),
         None => bail!(
             "refusing to clean task '{task_id}' while it has an active execution owner; wait for the task to finish and retry"
         ),
     };
     let metadata = store.read_metadata()?;
+    if let CleanupTaskMode::Age(cutoff) = mode
+        && (metadata.updated_at >= cutoff || ask_activity_since(&store, &metadata, cutoff)?)
+    {
+        return Ok(false);
+    }
     let is_running = metadata.status.is_running();
     if is_running && mode != CleanupTaskMode::Forced {
         return match mode {
-            CleanupTaskMode::Age => Ok(false),
+            CleanupTaskMode::Age(_) => Ok(false),
             CleanupTaskMode::Normal => bail!("refusing to clean running task '{task_id}'"),
             CleanupTaskMode::Forced => unreachable!(),
         };
@@ -9885,7 +9929,7 @@ pub fn cleanup_tasks_older_than(base: &Utf8Path, cutoff: OffsetDateTime) -> Resu
             continue;
         }
         if metadata.updated_at < cutoff {
-            match cleanup_task_inner(base, metadata.id, CleanupTaskMode::Age) {
+            match cleanup_task_inner(base, metadata.id, CleanupTaskMode::Age(cutoff)) {
                 Ok(true) => removed += 1,
                 Ok(false) => {}
                 Err(error) if error.is::<crate::artifacts::UnsupportedRecord>() => {

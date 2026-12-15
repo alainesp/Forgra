@@ -1159,6 +1159,7 @@ impl TuiApp {
                 self.activate_tab_by_id(hit.tab_id);
                 if hit.enabled {
                     match hit.action {
+                        TaskOutputAction::Continue => self.continue_task_output(hit.tab_id),
                         TaskOutputAction::OpenArtifactsFolder => {
                             self.open_task_artifacts_folder(hit.tab_id)
                         }

@@ -55,22 +55,26 @@ pub(crate) fn write_atomic_text(path: impl AsRef<Path>, text: &str) -> Result<()
         );
         return Ok(());
     }
-    stage_atomic_text(path, text, persist_temp_file_replace)
+    write_atomic_bytes(path, text.as_bytes())
+}
+
+pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    stage_atomic_bytes(path, bytes, persist_temp_file_replace)
 }
 
 pub(crate) fn write_atomic_text_noclobber(path: impl AsRef<Path>, text: &str) -> Result<bool> {
-    stage_atomic_text(path.as_ref(), text, persist_temp_file_noclobber)
+    stage_atomic_bytes(path.as_ref(), text.as_bytes(), persist_temp_file_noclobber)
 }
 
-fn stage_atomic_text<T>(
+fn stage_atomic_bytes<T>(
     path: &Path,
-    text: &str,
+    bytes: &[u8],
     persist: impl FnOnce(NamedTempFile, &Path) -> io::Result<T>,
 ) -> Result<T> {
     let parent = CreatedParentGuard::prepare(path)?;
     let mut file = temp_file_for(path, ".forgra-write-")
         .with_context(|| format!("creating temporary file for {}", path.display()))?;
-    file.write_all(text.as_bytes())
+    file.write_all(bytes)
         .with_context(|| format!("writing temporary file for {}", path.display()))?;
     let result = finalize_temp_file(file, path, persist)?;
     parent.commit();

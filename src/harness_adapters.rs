@@ -1126,6 +1126,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn codex_ask_thread_retention_is_opt_in() {
+        let (_temp, cwd) = temp_utf8_dir();
+        let mut request = harness_request_for_command_contract(
+            cwd,
+            Some(HarnessRole::WorkflowAsk),
+            HarnessOptions::default(),
+            PermissionPosture::ReadOnly,
+            StepArtifactFormat::Markdown,
+        );
+        assert_eq!(codex_thread_start_params(&request)["ephemeral"], true);
+        request.execution.workspace.retain_thread = true;
+        assert_eq!(codex_thread_start_params(&request)["ephemeral"], false);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn real_adapters_record_default_command_contracts() {
         let shim = HarnessCliShim::new(ShimMode::SuccessJson);

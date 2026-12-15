@@ -1297,7 +1297,11 @@ impl TuiApp {
                     &mut x,
                     y,
                     ComposerChip::Preset,
-                    self.composer.interactive_preset.label().to_owned(),
+                    if self.focused_ask().is_some() {
+                        "Read-only".to_owned()
+                    } else {
+                        self.composer.interactive_preset.label().to_owned()
+                    },
                 );
                 self.push_composer_header_separator(&mut spans, &mut x);
                 self.push_composer_control(
@@ -3132,6 +3136,9 @@ impl TuiApp {
     }
 
     pub(super) fn apply_slash_selector_command(&mut self, command: &SlashCommandMetadata) -> bool {
+        if self.focused_ask().is_some() {
+            return false;
+        }
         match &command.kind {
             SlashCommandKind::WorkflowSelector { workflow_id } => {
                 if !self.ensure_workspace_owner("update composer selection") {
@@ -3317,6 +3324,15 @@ impl TuiApp {
     }
 
     fn open_composer_popover_for_focus(&mut self) {
+        if self.focused_ask().is_some()
+            && matches!(
+                self.composer.focus,
+                ComposerFocus::Mode | ComposerFocus::Target | ComposerFocus::Preset
+            )
+        {
+            self.status_message = Some("Ask keeps its provider and read-only permissions".into());
+            return;
+        }
         self.composer.popover = match self.composer.focus {
             ComposerFocus::Mode => Some(ComposerPopover::Mode {
                 selected: ComposerMode::all()
@@ -4945,6 +4961,18 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<bool> {
+        if self.focused_ask().is_some() {
+            if !self.ensure_workspace_owner("send an Ask follow-up") {
+                return Ok(false);
+            }
+            if slash_command_line(&self.composer.prompt).is_some() {
+                self.error_message =
+                    Some("Slash commands are disabled in read-only Ask chats".into());
+                return Ok(false);
+            }
+            self.submit_interactive_composer(app_tx)?;
+            return Ok(false);
+        }
         if slash_command_line(&self.composer.prompt).is_some() {
             return self.submit_slash_command(app_tx, log_tx);
         }
@@ -4973,6 +5001,10 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<bool> {
+        if self.focused_ask().is_some() {
+            self.error_message = Some("Slash commands are disabled in read-only Ask chats".into());
+            return Ok(false);
+        }
         if let Some(line) = slash_command_line(&self.composer.prompt) {
             let line = line.to_owned();
             let (token, rest) = split_slash_command_line(&line);
@@ -6349,6 +6381,14 @@ impl TuiApp {
     fn persist_composer_images_for_interactive_submission(
         &self,
     ) -> Result<Vec<HarnessImageAttachment>> {
+        if let Some(key) = self.focused_ask() {
+            key.store(&self.state_dir)?;
+            return self.persist_composer_images_to(
+                key.dir(&self.state_dir)
+                    .join("attachments")
+                    .join(Uuid::new_v4().to_string()),
+            );
+        }
         self.persist_composer_images_to(
             interactive_transcript_dir(&self.base_dir)
                 .join("attachments")
@@ -6368,7 +6408,7 @@ impl TuiApp {
             .map(|(index, attachment)| {
                 let file_name = format!("image-{:02}.png", index + 1);
                 let path = dir.join(file_name);
-                fs::write(&path, &attachment.png_bytes)
+                crate::artifacts::write_atomic_bytes(path.as_std_path(), &attachment.png_bytes)
                     .with_context(|| format!("writing image attachment {path}"))?;
                 Ok(HarnessImageAttachment {
                     name: attachment.name.clone(),
@@ -6470,6 +6510,9 @@ impl TuiApp {
         harness: InteractiveHarness,
         preset: InteractivePreset,
     ) -> ComposerTargetConfig {
+        if self.focused_ask().is_some() {
+            return self.composer.active_target_config();
+        }
         if harness == InteractiveHarness::Antigravity && self.focused_acp_settings().is_some() {
             return self.composer_picker_config(harness, preset);
         }
@@ -6486,6 +6529,9 @@ impl TuiApp {
         harness: InteractiveHarness,
         preset: InteractivePreset,
     ) -> ComposerTargetConfig {
+        if self.focused_ask().is_some() {
+            return self.composer.active_target_config();
+        }
         if harness != InteractiveHarness::Antigravity {
             return self.composer_launch_target_config(harness, preset, &self.forgra_config);
         }
@@ -6565,6 +6611,11 @@ impl TuiApp {
         harness: InteractiveHarness,
         preset: InteractivePreset,
     ) -> HarnessOptions {
+        if self.focused_ask().is_some() {
+            let mut options = self.composer.active_target_config().harness_options();
+            restrict_ask(&mut options);
+            return options;
+        }
         let (config, _warning) = load_forgra_config(&self.state_dir);
         let config = gate_repo_codex_config(&self.state_dir, config.clone())
             .map(|(config, _trust)| config)
@@ -6682,6 +6733,18 @@ impl TuiApp {
 
     pub(super) fn persist_composer_config(&mut self) {
         if !self.ensure_workspace_owner("update composer settings") {
+            return;
+        }
+        if let Some((id, _)) = &self.ask_composer {
+            let settings = self.interactive_harness_options(
+                self.composer.interactive_harness,
+                InteractivePreset::Default,
+            );
+            self.update_interactive_session(*id, |r| {
+                if let Some(ask) = &mut r.ask {
+                    ask.settings = settings;
+                }
+            });
             return;
         }
         match save_tui_composer_config(&self.state_dir, &self.composer.config()) {

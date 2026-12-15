@@ -1569,6 +1569,7 @@ impl TuiApp {
     ) -> Vec<(DashboardTaskSortKey, DashboardCard)> {
         self.interactive_sessions
             .iter()
+            .filter(|record| record.ask.is_none())
             .filter(|record| match feed {
                 DashboardTaskFeed::Dashboard => {
                     !interactive_session_archived(record, now, self.dashboard_max_age_hours)
@@ -1720,7 +1721,7 @@ impl TuiApp {
             .map(|run| DashboardRecentCardSnapshot::new(run, indexes))
             .filter(|snapshot| feed.visible(self, snapshot.basis, now))
             .collect::<Vec<_>>();
-        snapshots.sort_by_key(|snapshot| std::cmp::Reverse((*snapshot).sort_key()));
+        snapshots.sort_by_key(|snapshot| std::cmp::Reverse(self.recent_card_sort_key(*snapshot)));
         let mut non_queued_recent_cards = 0_usize;
         snapshots
             .into_iter()
@@ -1746,6 +1747,18 @@ impl TuiApp {
             .collect()
     }
 
+    fn recent_card_sort_key(
+        &self,
+        snapshot: DashboardRecentCardSnapshot<'_>,
+    ) -> DashboardTaskSortKey {
+        let mut key = snapshot.sort_key();
+        if let Some(record) = self.ask_for_task(snapshot.display.metadata.id) {
+            key.updated_at = key.updated_at.max(record.updated_at);
+            key.first_step_started_at = key.updated_at;
+        }
+        key
+    }
+
     fn recent_task_card_for_feed(
         &self,
         feed: DashboardTaskFeed,
@@ -1754,8 +1767,15 @@ impl TuiApp {
         indexes: &DashboardTaskIndexes<'_>,
         visible_user_question_owner: Option<TaskCardSelection>,
     ) -> (DashboardTaskSortKey, DashboardCard) {
-        let done = feed.done(self, snapshot);
-        let section = dashboard_card_section_for_basis(snapshot.basis, done, indexes);
+        let replying = self
+            .ask_for_task(snapshot.display.metadata.id)
+            .is_some_and(|r| r.status.is_running());
+        let done = !replying && feed.done(self, snapshot);
+        let section = if replying {
+            DashboardCardSection::Active
+        } else {
+            dashboard_card_section_for_basis(snapshot.basis, done, indexes)
+        };
         let hide_resume = feed.hides_resume(visible_user_question_owner, snapshot.action_selection);
         let mut actions = self.task_card_actions_for_feed(
             feed,
@@ -1770,14 +1790,22 @@ impl TuiApp {
             *action = DashboardCardAction::Favorite(snapshot.parent.metadata.favorite);
         }
         (
-            snapshot.sort_key(),
+            self.recent_card_sort_key(snapshot),
             DashboardCard {
                 selection: TaskCardSelection::Recent(snapshot.parent.metadata.id),
                 section,
                 name: task_display_name(snapshot.parent),
                 subtask_badge: dashboard_subtask_badge(snapshot.parent, snapshot.display),
-                status: self.dashboard_status_text_for_task(snapshot.display),
-                status_color: Some(self.dashboard_status_color_for_task(snapshot.display)),
+                status: if replying {
+                    "RUNNING".into()
+                } else {
+                    self.dashboard_status_text_for_task(snapshot.display)
+                },
+                status_color: Some(if replying {
+                    self.palette.accent
+                } else {
+                    self.dashboard_status_color_for_task(snapshot.display)
+                }),
                 labels: snapshot.display.metadata.labels.clone(),
                 favorite: snapshot.parent.metadata.favorite,
                 queue_presentation: self.task_delivery_queue_presentation_for_run(snapshot.parent),
@@ -1800,7 +1828,7 @@ impl TuiApp {
                         }),
                     indexes,
                 ),
-                running: snapshot.display.metadata.status == TaskStatus::Running,
+                running: replying || snapshot.display.metadata.status == TaskStatus::Running,
                 done,
                 actions,
                 steps: self.dashboard_step_summaries_for_task(snapshot.display),
@@ -1902,7 +1930,14 @@ impl TuiApp {
             return false;
         }
         let max_age = time::Duration::hours(dashboard_max_age_hours as i64);
-        now > run.metadata.updated_at && now - run.metadata.updated_at > max_age
+        let mut activity = run.metadata.updated_at;
+        if let Some(chat) = self.ask_for_task(run.metadata.id) {
+            if chat.status.is_running() {
+                return false;
+            }
+            activity = activity.max(chat.updated_at);
+        }
+        now > activity && now - activity > max_age
     }
 
     pub(in crate::tui) fn dashboard_task_card_resume_action_available(
@@ -1991,6 +2026,15 @@ impl TuiApp {
             return self.dashboard_actions_for_active(active, Some(run), hide_resume);
         }
         let mut actions = vec![DashboardCardAction::Favorite(run.metadata.favorite)];
+        if self
+            .ask_for_task(run.metadata.id)
+            .is_some_and(|r| r.status.is_running())
+        {
+            if self.owns_workspace() {
+                actions.push(DashboardCardAction::Abort);
+            }
+            return actions;
+        }
         if feed.resume_action_available(self, run, hide_resume) {
             actions.push(DashboardCardAction::Resume);
         }
@@ -2047,9 +2091,14 @@ impl TuiApp {
             }
             return summary;
         }
-        self.dashboard_task_projection(run)
+        let mut summary = self
+            .dashboard_task_projection(run)
             .map(|projection| DashboardCostSummary::from_projection(&projection.cost))
-            .unwrap_or_else(|| dashboard_task_cost_summary(run))
+            .unwrap_or_else(|| dashboard_task_cost_summary(run));
+        for chat in self.asks_for_task(run.metadata.id) {
+            summary.merge(interactive_session_cost_summary(chat));
+        }
+        summary
     }
 
     fn dashboard_task_context_window_compactions(&self, run: &RecentTask) -> u64 {
@@ -2081,7 +2130,10 @@ impl TuiApp {
         cost: String,
     ) -> DashboardAggregateMetadata {
         dashboard_aggregate_metadata(
-            dashboard_task_elapsed_text(run, now),
+            self.ask_for_task(run.metadata.id).map_or_else(
+                || dashboard_task_elapsed_text(run, now),
+                |_| ask_elapsed_text(self, run, now),
+            ),
             cost,
             idle,
             self.dashboard_task_context_window_compactions(run),
@@ -2089,6 +2141,17 @@ impl TuiApp {
     }
 
     fn dashboard_step_summaries_for_task(&self, run: &RecentTask) -> Vec<DashboardStepSummary> {
+        if let Some(chat) = self.ask_for_task(run.metadata.id) {
+            return vec![DashboardStepSummary {
+                label: dashboard_step_label("ask"),
+                timer: Some(ask_elapsed_text(self, run, OffsetDateTime::now_utc())),
+                cost: Some(self.dashboard_task_cost_summary(run).text()),
+                synthetic_state: chat
+                    .status
+                    .is_running()
+                    .then(|| interactive_session_step_state(chat.status)),
+            }];
+        }
         let projection = self.dashboard_task_projection(run);
         dashboard_step_summaries_for_task_with_projection(
             run,
@@ -2705,6 +2768,11 @@ impl TuiApp {
                     suppress_step_failure_dialog_on_finish,
                 },
             ));
+        } else if let TaskCardSelection::Recent(id) = selection
+            && let Some(session) = self.ask_for_task(id)
+            && session.status.is_running()
+        {
+            self.confirm_abort_interactive_session(session.id);
         } else if let TaskCardSelection::Session(session_id) = selection {
             self.confirm_abort_interactive_session(session_id);
         } else {
@@ -2900,7 +2968,11 @@ impl TuiApp {
 
     fn open_task_card_selection(&mut self, selection: TaskCardSelection) {
         if let Some(task_id) = self.artifacts_task_id_for_selection(selection) {
-            let _ = self.open_dashboard_task_output_tab(task_id);
+            if let Some(ask) = self.ask_for_task(task_id).and_then(|r| r.ask.as_ref()) {
+                self.continue_ask_execution(task_id, Some(ask.key.sequence));
+            } else {
+                let _ = self.open_dashboard_task_output_tab(task_id);
+            }
             return;
         }
         if let TaskCardSelection::Session(session_id) = selection {
@@ -4081,6 +4153,18 @@ fn dashboard_idle_metadata_tone(elapsed_secs: u64) -> DashboardAggregateMetadata
     }
 }
 
+pub(super) fn ask_elapsed_text(app: &TuiApp, run: &RecentTask, now: OffsetDateTime) -> String {
+    let initial = run
+        .metadata
+        .step("ask")
+        .map_or(0, |s| super::charts::step_elapsed_ms(s, now));
+    let elapsed = app
+        .asks_for_task(run.metadata.id)
+        .flat_map(|chat| &chat.turns)
+        .fold(initial, |sum, t| sum.saturating_add(t.elapsed_ms(now)));
+    compact_duration(elapsed / 1000)
+}
+
 fn dashboard_task_elapsed_text(run: &RecentTask, now: OffsetDateTime) -> String {
     let Some(started_at) = run
         .metadata
@@ -4638,14 +4722,19 @@ fn dashboard_step_tokens(
                     cost: None,
                     synthetic_state: None,
                 });
+            let (task_status, step_status, attempts) = summary
+                .synthetic_state
+                .map_or((run.metadata.status, status.0, status.1), |state| {
+                    (state.task_status, state.step_status, state.attempts)
+                });
             DashboardStepToken {
                 step_index: index,
-                symbol: dashboard_step_icon(run.metadata.status, status.0, status.1, icon_mode)
+                symbol: dashboard_step_icon(task_status, step_status, attempts, icon_mode)
                     .to_owned(),
                 label: summary.label,
                 timer: summary.timer,
                 cost: summary.cost,
-                style: dashboard_step_style(run.metadata.status, status.0, status.1, palette),
+                style: dashboard_step_style(task_status, step_status, attempts, palette),
             }
         })
         .collect()

@@ -176,7 +176,12 @@ pub(super) fn capture_tui_state(app: &TuiApp) -> TuiState {
         backlog_scroll: Some(app.backlog_scroll),
         tabs,
         pane_tree: workspace_pane_node(&app.pane_tree, &durable_tab_ids),
-        prompt_history: app.composer.prompt_history.clone(),
+        prompt_history: app
+            .ask_composer
+            .as_ref()
+            .map_or(&app.composer, |(_, global)| global)
+            .prompt_history
+            .clone(),
     }
 }
 

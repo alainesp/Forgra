@@ -9,7 +9,7 @@ use std::hash::{Hash, Hasher};
 
 const CODEX_SESSION_PROMPT_METHOD: &str = "forgra/codex-session-prompt";
 const CODEX_SESSION_PROMPT_NAME: &str = "codex_prompt";
-const CODEX_SESSION_ANSWER_METHOD: &str = "forgra/codex-session-answer";
+pub(super) const CODEX_SESSION_ANSWER_METHOD: &str = "forgra/codex-session-answer";
 const CODEX_SESSION_ANSWER_NAME: &str = "codex_answer";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

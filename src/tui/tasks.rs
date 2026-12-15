@@ -647,6 +647,22 @@ impl TuiApp {
                 enabled: copy_enabled,
             },
         );
+        if run
+            .and_then(|r| Self::output_ask_execution(r, entry))
+            .is_some()
+        {
+            self.push_task_output_header_action_hit(
+                frame,
+                area,
+                tab_id,
+                TaskOutputHeaderActionRender {
+                    action: TaskOutputAction::Continue,
+                    icon: "Continue",
+                    right_gutter: TASK_OUTPUT_CONTENT_COPY_ACTION_RIGHT_GUTTER + 4,
+                    enabled: true,
+                },
+            );
+        }
         self.push_task_output_content_hit(inner, tab_id);
         let Some(entry) = entry else {
             if let Some(run) = run
@@ -1101,6 +1117,44 @@ impl TuiApp {
         }
     }
 
+    fn output_ask_execution(run: &RecentTask, entry: Option<&TaskOutputEntry>) -> Option<AskKey> {
+        let latest = ask_execution(&run.metadata)?;
+        let execution = match entry {
+            Some(TaskOutputEntry::Folder { key, .. }) => run
+                .metadata
+                .execution(key.strip_prefix("exec:")?.parse().ok()?)?,
+            Some(TaskOutputEntry::File { path, .. }) => {
+                let (dir, _) = path.split_once('/')?;
+                run.metadata
+                    .step_executions
+                    .iter()
+                    .find(|e| e.execution_dir == dir)?
+            }
+            _ => return Some(latest),
+        };
+        let key = ask_executions(&run.metadata).find(|k| k.sequence == execution.sequence)?;
+        // Failed attempts can have transcripts without a Markdown result.
+        (key == latest
+            || run
+                .task_dir
+                .join(&execution.execution_dir)
+                .join("output.md")
+                .is_file())
+        .then_some(key)
+    }
+
+    pub(super) fn continue_task_output(&mut self, tab_id: u64) {
+        let entry = self.selected_task_output_entry(tab_id);
+        if let Some(id) = self
+            .task_output_state_for_tab(tab_id)
+            .and_then(|s| s.task_id)
+            && let Some(run) = self.recent_task(id)
+            && let Some(key) = Self::output_ask_execution(run, entry.as_ref())
+        {
+            self.continue_ask_execution(id, Some(key.sequence));
+        }
+    }
+
     fn task_id_for_detail_tab(&self, tab_id: u64) -> Option<Uuid> {
         self.tab_by_id(tab_id)
             .and_then(|tab| detail_tab_state(&tab.kind))
@@ -1150,6 +1204,7 @@ impl TuiApp {
                     self.toggle_first_visible_transcript_fold(tab_id);
                 }
             }
+            KeyCode::Char('C') => self.continue_task_output(tab_id),
             KeyCode::Char('o') => {
                 self.open_task_artifacts_folder(tab_id);
             }

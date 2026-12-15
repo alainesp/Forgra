@@ -1,5 +1,6 @@
 mod antigravity;
 mod antigravity_limits;
+mod ask_chat;
 mod banked_reset;
 mod question_dialogs;
 mod step_preview;
@@ -14839,7 +14840,8 @@ async fn completed_ask_run_enqueues_and_renders_markdown_result_dialog() {
     assert!(!text.contains("Explain the diff"), "{text}");
     assert!(text.contains("Result Heading"), "{text}");
     assert!(text.contains("markdown bullet"), "{text}");
-    assert!(text.contains("[ View Artifacts ]"), "{text}");
+    assert!(text.contains("[ Open run ]"), "{text}");
+    assert!(text.contains("[ Continue ]"), "{text}");
     assert!(text.contains("[ Close ]"), "{text}");
     assert_eq!(body.dialog_area.y, owner_card.area.bottom() + 2);
     assert_dashboard_connector_below(&buffer, owner_card.area, "^|");
@@ -14873,7 +14875,8 @@ fn completion_result_dialog_is_centered_when_dashboard_owner_is_unavailable() {
         .expect("completion result body");
 
     assert!(text.contains("Centered result"), "{text}");
-    assert!(text.contains("[ View Artifacts ]"), "{text}");
+    assert!(text.contains("[ Open run ]"), "{text}");
+    assert!(text.contains("[ Continue ]"), "{text}");
     assert!(text.contains("[ Close ]"), "{text}");
     assert_eq!(
         body.dialog_area,
@@ -15178,6 +15181,12 @@ fn completion_result_dialog_button_focus_right_enter_closes_default_enter_opens_
     app.enqueue_completion_result_dialog_for_task(close_task_id);
     show_dashboard_for_modal(&mut app);
     render_to_buffer(&mut app, 100, 24);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
     app.handle_key(
         KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
         &app_tx,
@@ -56894,6 +56903,8 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
         .join("stub-codex-session.jsonl");
     let (tx, _rx) = mpsc::unbounded_channel();
     CodexSessionTab {
+        ask: None,
+        ask_lock: None,
         harness: InteractiveHarness::Codex,
         project_environment: Default::default(),
         steer: None,

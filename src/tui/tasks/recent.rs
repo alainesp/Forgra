@@ -147,6 +147,13 @@ fn recover_orphaned_running_tasks(
         else {
             continue;
         };
+        for key in ask_executions(&metadata) {
+            match key.recover(base) {
+                Ok(true) => recovered += 1,
+                Ok(false) => {}
+                Err(error) => tracing::warn!("Cannot recover Ask chat for {task_dir}: {error:#}"),
+            }
+        }
         if metadata.status == TaskStatus::Running && !active_task_ids.contains(&metadata.id) {
             let store = ArtifactStore::open(base, metadata.id)?;
             let Some(_owner) = store.try_acquire_execution_lock()? else {

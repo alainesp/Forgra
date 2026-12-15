@@ -79,7 +79,7 @@ impl AcpRecovery {
             .transpose()
     }
 
-    fn path(store: &ArtifactStore, step: &str) -> Utf8PathBuf {
+    pub(crate) fn path(store: &ArtifactStore, step: &str) -> Utf8PathBuf {
         store
             .root()
             .join(format!("acp-{:x}.json", Sha256::digest(step.as_bytes())))
@@ -542,7 +542,7 @@ impl Host for WorkflowHost<'_> {
         self.session = Some(s.clone());
         Ok(())
     }
-    fn prompt_sent(&mut self) -> Result<()> {
+    async fn prompt_sent(&mut self) -> Result<()> {
         if let Some(pause) = self.prior.as_mut()
             && !pause.consumed
             && pause.text_options.is_some()

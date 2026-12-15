@@ -26,7 +26,8 @@ const STEP_FAILURE_DIALOG_MIN_WIDTH: u16 = 52;
 const STEP_FAILURE_DIALOG_MAX_WIDTH: u16 = 110;
 const STEP_FAILURE_DIALOG_MAX_HEIGHT: u16 = 32;
 const STEP_FAILURE_BODY_MAX_HEIGHT: u16 = 14;
-const COMPLETION_RESULT_OPEN_LABEL: &str = "[ View Artifacts ]";
+const STEP_PREVIEW_OPEN_LABEL: &str = "[ View Artifacts ]";
+const ASK_RESULT_OPEN_LABEL: &str = "[ Open run ]";
 const COMPLETION_RESULT_CLOSE_LABEL: &str = "[ Close ]";
 const COMPLETION_RESULT_BUTTON_GAP: &str = "   ";
 const COMPLETION_RESULT_DIALOG_MIN_WIDTH: u16 = 56;
@@ -61,8 +62,13 @@ const STEP_FAILURE_BUTTONS: [StepFailureDialogButton; 2] = [
     StepFailureDialogButton::OpenRun,
     StepFailureDialogButton::Dismiss,
 ];
-const COMPLETION_RESULT_BUTTONS: [CompletionResultDialogButton; 2] = [
+const STEP_PREVIEW_BUTTONS: [CompletionResultDialogButton; 2] = [
     CompletionResultDialogButton::OpenRun,
+    CompletionResultDialogButton::Close,
+];
+const ASK_RESULT_BUTTONS: [CompletionResultDialogButton; 3] = [
+    CompletionResultDialogButton::OpenRun,
+    CompletionResultDialogButton::Continue,
     CompletionResultDialogButton::Close,
 ];
 const APPROVAL_VIEW_DIFFS_THRESHOLD: usize = 5;
@@ -115,6 +121,7 @@ enum TaskStepDialogKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TaskStepDialogButtonAction {
+    Continue,
     OpenRun,
     Dismiss,
 }
@@ -148,7 +155,7 @@ impl TaskStepDialogKind {
     fn open_label(self) -> &'static str {
         match self {
             Self::StepFailure => STEP_FAILURE_OPEN_LABEL,
-            Self::CompletionResult => COMPLETION_RESULT_OPEN_LABEL,
+            Self::CompletionResult => STEP_PREVIEW_OPEN_LABEL,
         }
     }
 
@@ -169,16 +176,14 @@ impl TaskStepDialogKind {
     fn button_row_width(self) -> u16 {
         (self.open_label().len() + self.button_gap().len() + self.secondary_label().len()) as u16
     }
+}
 
-    fn button_count(self) -> usize {
-        2
-    }
-
-    fn button_action(self, index: usize) -> TaskStepDialogButtonAction {
-        if index == 0 {
-            TaskStepDialogButtonAction::OpenRun
+impl CompletionResultDialog {
+    fn buttons(&self) -> &'static [CompletionResultDialogButton] {
+        if self.origin.is_some() {
+            &STEP_PREVIEW_BUTTONS
         } else {
-            TaskStepDialogButtonAction::Dismiss
+            &ASK_RESULT_BUTTONS
         }
     }
 }
@@ -228,17 +233,30 @@ impl TaskStepDialogAccess for CompletionResultDialog {
     }
 }
 
+impl StepFailureDialogButton {
+    fn action(self) -> TaskStepDialogButtonAction {
+        match self {
+            Self::OpenRun => TaskStepDialogButtonAction::OpenRun,
+            Self::Dismiss => TaskStepDialogButtonAction::Dismiss,
+        }
+    }
+}
+
+impl CompletionResultDialogButton {
+    fn action(self) -> TaskStepDialogButtonAction {
+        match self {
+            Self::OpenRun => TaskStepDialogButtonAction::OpenRun,
+            Self::Continue => TaskStepDialogButtonAction::Continue,
+            Self::Close => TaskStepDialogButtonAction::Dismiss,
+        }
+    }
+}
+
 impl TaskStepDialogButtonHit {
     fn action(self) -> TaskStepDialogButtonAction {
         match self {
-            Self::StepFailure(hit) => match hit.button {
-                StepFailureDialogButton::OpenRun => TaskStepDialogButtonAction::OpenRun,
-                StepFailureDialogButton::Dismiss => TaskStepDialogButtonAction::Dismiss,
-            },
-            Self::CompletionResult(hit) => match hit.button {
-                CompletionResultDialogButton::OpenRun => TaskStepDialogButtonAction::OpenRun,
-                CompletionResultDialogButton::Close => TaskStepDialogButtonAction::Dismiss,
-            },
+            Self::StepFailure(hit) => hit.button.action(),
+            Self::CompletionResult(hit) => hit.button.action(),
         }
     }
 }
@@ -780,14 +798,29 @@ pub(in crate::tui) fn render_completion_result_dialog(
             COMPLETION_RESULT_DIALOG_MAX_WIDTH,
         )
         .min(area.width);
-    let kind = TaskStepDialogKind::CompletionResult;
-    let padding = if width < kind.button_row_width() + 6 {
-        0
-    } else {
-        2
+    let preview = dialog.origin.is_some();
+    let (labels, gap): (&[&str], u16) = match width.saturating_sub(2) {
+        _ if preview => (
+            &[STEP_PREVIEW_OPEN_LABEL, COMPLETION_RESULT_CLOSE_LABEL],
+            COMPLETION_RESULT_BUTTON_GAP.len() as u16,
+        ),
+        37.. => (
+            &[
+                ASK_RESULT_OPEN_LABEL,
+                "[ Continue ]",
+                COMPLETION_RESULT_CLOSE_LABEL,
+            ],
+            2,
+        ),
+        23.. => (&["Open run", "Continue", "Close"], 1),
+        15.. => (&["Open", "Cont", "Close"], 1),
+        w => (&["O", ">", "X"], u16::from(w >= 5)),
     };
+    let row_width =
+        labels.iter().map(|s| s.len() as u16).sum::<u16>() + gap * (labels.len() - 1) as u16;
+    let padding = if width < row_width + 6 { 0 } else { 2 };
     let body_width = width.saturating_sub(2 + 2 * padding).max(1);
-    let stacked = body_width < kind.button_row_width();
+    let stacked = preview && body_width < row_width;
     let body = dialog.result.body(body_width, palette, icon_mode);
     let rendered_row_count = body.row_count();
     let centered_popup =
@@ -840,59 +873,40 @@ pub(in crate::tui) fn render_completion_result_dialog(
         palette,
     );
 
-    let open_focused = focused_button == CompletionResultDialogButton::OpenRun;
-    let button_areas = if stacked {
-        let mut button = |label: &str, y, focused, style| {
-            let width = inner.width.min(label.len() as u16);
-            let rect = Rect::new(
-                centered_paragraph_x(inner.x, inner.width, width),
-                y,
-                width,
-                1,
-            );
-            frame.render_widget(
-                Paragraph::new(label).style(dialog_button_style(focused, style, palette)),
-                rect,
-            );
-            rect
-        };
-        TaskStepDialogButtonRowAreas {
-            open_run: button(
-                kind.open_label(),
-                button_y,
-                open_focused,
-                primary_dialog_button_style(palette),
-            ),
-            secondary: button(
-                kind.secondary_label(),
-                button_y + 1,
-                !open_focused,
-                palette.muted_style(),
-            ),
+    let mut x = centered_paragraph_x(inner.x, inner.width, row_width);
+    let mut buttons = Vec::new();
+    for (index, (&button, &label)) in dialog.buttons().iter().zip(labels).enumerate() {
+        let mut y = button_y;
+        if stacked {
+            x = centered_paragraph_x(inner.x, inner.width, label.len() as u16);
+            y += index as u16;
         }
-    } else {
-        render_task_step_dialog_button_row(
-            frame,
-            inner,
-            button_y,
-            kind,
-            open_focused,
-            !open_focused,
-            palette,
-        )
-    };
-
+        let area = Rect::new(
+            x,
+            y,
+            (label.len() as u16).min(inner.right().saturating_sub(x)),
+            1,
+        );
+        if area.width > 0 {
+            let style = if button == CompletionResultDialogButton::OpenRun {
+                primary_dialog_button_style(palette)
+            } else {
+                palette.muted_style()
+            };
+            frame.render_widget(
+                Paragraph::new(label).style(dialog_button_style(
+                    button == focused_button,
+                    style,
+                    palette,
+                )),
+                area,
+            );
+            buttons.push(CompletionResultDialogButtonHit { button, area });
+        }
+        x = x.saturating_add(area.width + gap);
+    }
     CompletionResultDialogHits {
-        buttons: vec![
-            CompletionResultDialogButtonHit {
-                button: CompletionResultDialogButton::OpenRun,
-                area: button_areas.open_run,
-            },
-            CompletionResultDialogButtonHit {
-                button: CompletionResultDialogButton::Close,
-                area: button_areas.secondary,
-            },
-        ],
+        buttons,
         body: Some(DialogBodyHit {
             dialog_area: popup,
             content_area,
@@ -2176,9 +2190,7 @@ fn step_failure_dialog_for_run(run: &RecentTask) -> Option<StepFailureDialog> {
 }
 
 fn completion_result_dialog_for_run(run: &RecentTask) -> Option<CompletionResultDialog> {
-    if run.metadata.status != TaskStatus::Completed {
-        return None;
-    }
+    ask_execution(&run.metadata)?;
     let completion = built_in_registry()
         .ok()?
         .require(&run.metadata.workflow_id)
@@ -5365,47 +5377,48 @@ impl TuiApp {
         );
     }
 
-    fn pending_task_step_dialog_identity(
+    fn task_step_dialog_focus(
         &self,
         kind: TaskStepDialogKind,
-    ) -> Option<TaskStepDialogIdentity> {
-        match kind {
-            TaskStepDialogKind::StepFailure => self
-                .pending_step_failure_dialog()
-                .map(TaskStepDialogIdentity::from_dialog),
-            TaskStepDialogKind::CompletionResult => self
-                .pending_completion_result_dialog()
-                .map(TaskStepDialogIdentity::from_dialog),
-        }
+    ) -> Option<(DialogButtonFocusTarget, usize)> {
+        let (identity, count) = match kind {
+            TaskStepDialogKind::StepFailure => (
+                TaskStepDialogIdentity::from_dialog(self.pending_step_failure_dialog()?),
+                STEP_FAILURE_BUTTONS.len(),
+            ),
+            TaskStepDialogKind::CompletionResult => {
+                let dialog = self.pending_completion_result_dialog()?;
+                (
+                    TaskStepDialogIdentity::from_dialog(dialog),
+                    dialog.buttons().len(),
+                )
+            }
+        };
+        Some((task_step_dialog_focus_target(kind, &identity), count))
     }
 
     fn focused_task_step_dialog_button_index(&mut self, kind: TaskStepDialogKind) -> Option<usize> {
-        let identity = self.pending_task_step_dialog_identity(kind)?;
-        Some(self.ensure_dialog_button_focus(
-            task_step_dialog_focus_target(kind, &identity),
-            kind.button_count(),
-        ))
+        let (target, count) = self.task_step_dialog_focus(kind)?;
+        Some(self.ensure_dialog_button_focus(target, count))
     }
 
     fn move_task_step_dialog_button_focus(&mut self, kind: TaskStepDialogKind, delta: isize) {
-        let Some(identity) = self.pending_task_step_dialog_identity(kind) else {
+        let Some((target, count)) = self.task_step_dialog_focus(kind) else {
             return;
         };
-        self.move_dialog_button_focus(
-            task_step_dialog_focus_target(kind, &identity),
-            kind.button_count(),
-            delta,
-        );
+        self.move_dialog_button_focus(target, count, delta);
     }
 
     fn focused_task_step_dialog_action(
         &mut self,
         kind: TaskStepDialogKind,
     ) -> TaskStepDialogButtonAction {
-        let index = self
-            .focused_task_step_dialog_button_index(kind)
-            .unwrap_or(0);
-        kind.button_action(index)
+        match kind {
+            TaskStepDialogKind::StepFailure => self.focused_step_failure_dialog_button().action(),
+            TaskStepDialogKind::CompletionResult => {
+                self.focused_completion_result_dialog_button().action()
+            }
+        }
     }
 
     pub(in crate::tui) fn focused_step_failure_dialog_button(&mut self) -> StepFailureDialogButton {
@@ -5429,7 +5442,10 @@ impl TuiApp {
         else {
             return CompletionResultDialogButton::OpenRun;
         };
-        COMPLETION_RESULT_BUTTONS[index]
+        self.pending_completion_result_dialog()
+            .map_or(CompletionResultDialogButton::OpenRun, |dialog| {
+                dialog.buttons()[index]
+            })
     }
 
     fn move_completion_result_dialog_button_focus(&mut self, delta: isize) {
@@ -5591,6 +5607,13 @@ impl TuiApp {
             }
             (TaskStepDialogKind::StepFailure, TaskStepDialogButtonAction::Dismiss) => {
                 self.dismiss_step_failure_dialog();
+            }
+            (_, TaskStepDialogButtonAction::Continue) => {
+                if let Some(dialog) = self.pending_completion_result_dialog() {
+                    let id = dialog.task_id;
+                    self.dismiss_completion_result_dialog();
+                    self.continue_ask(id);
+                }
             }
             (TaskStepDialogKind::CompletionResult, TaskStepDialogButtonAction::OpenRun) => {
                 self.open_completion_result_dialog_run();

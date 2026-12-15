@@ -76,6 +76,18 @@ impl TuiApp {
             ConfirmAction::CleanupSelected { task_id } => {
                 match cleanup_task(&self.state_dir, task_id) {
                     Ok(()) => {
+                        let chats: Vec<_> = self
+                            .asks_for_task(task_id)
+                            .map(|record| (record.id, record.live_tab_id))
+                            .collect();
+                        for (id, tab) in chats {
+                            if let Some(index) = tab.and_then(|tab_id| self.tab_index_by_id(tab_id))
+                            {
+                                self.remove_tab_by_index(index);
+                            }
+                            self.ask_drafts.remove(&id);
+                            self.interactive_sessions.retain(|r| r.id != id);
+                        }
                         self.remove_active_tasks_for_persisted_run(task_id);
                         self.status_message = Some(format!("removed {task_id}"));
                         self.refresh_tasks();

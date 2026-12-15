@@ -231,6 +231,14 @@ Launch manifests capture the selected workflow and relevant `TaskOptions` so res
 
 Ask runs one read-only step and displays the Markdown answer in the completion dialog. The step completes automatically by default. Select Manual to review the saved answer and request a revision. When you select Ask for `/for-each`, each item runs its own Ask task.
 
+The Ask result dialog starts on **Open run**. Use Left and Right to choose **Continue** or **Close**, press Enter to activate the selection, or click a button. Esc closes the dialog. **Continue** is also in the saved output header (Shift+C), including completed CLI runs and individual `/for-each` items. Internal audit children and unfinished tasks have no chat action.
+
+**Continue** opens the original question, saved activity with folded command output, and Markdown answer. Opening the tab sends nothing. The empty composer has its own draft, attachments and provider settings. Switch back to the previous tab to recover its draft. You can change the model, effort and supported Speed within the original provider. Ask chat stays read-only even if the original workflow used Full Access. Passive instances can view saved conversations.
+
+Select the dashboard card or press Enter to return to the active or most recently updated chat. Click the Ask step to inspect the original workflow output. After a retry, select an earlier successful execution or a file inside it and choose **Continue** to reopen the conversation for that execution. All conversations contribute to one Ask card and step.
+
+The card is active during a reply. Confirm Stop to interrupt and discard queued prompts. Failed and interrupted replies stay in chat and the workflow remains complete. The card, execution details and Charts include follow-up usage and active reply time. Idle gaps do not count. Chart model filters apply to individual replies. The latest conversation activity determines card ordering and archival.
+
 In **Settings → Prompts**, edit `workflow.ask.ask` to customize the [Ask template](workflows.md#built-in-workflows). The template receives the question as `{{user_prompt}}` and also applies to inventory and audit tasks in both audit modes.
 
 Each workflow step title opens a menu for controls that do not fit in the compact diagram. Codex and Antigravity harness steps, including harness-backed Git steps, include an `Approval` selector with `Ask the User`, `Auto`, and `Full Access`. The selection is stored immediately in `.forgra/tui.json` as `workflow_overrides.<workflow_id>.<step_id>.approval_policy` (`ask_user`, `auto`, or `full_access`) and is captured in launched task options. Codex-to-Antigravity switches preserve an explicit selection.

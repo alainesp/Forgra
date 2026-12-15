@@ -326,6 +326,7 @@ pub(in crate::tui) struct StepFailureDialogHits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum CompletionResultDialogButton {
     OpenRun,
+    Continue,
     Close,
 }
 
@@ -518,6 +519,7 @@ pub(in crate::tui) enum QueueAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum TaskOutputAction {
+    Continue,
     OpenArtifactsFolder,
     CopySelectedArtifactFile,
 }

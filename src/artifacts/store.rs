@@ -25,6 +25,7 @@ impl Drop for MetadataWriteLock {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct TaskExecutionLock {
     file: File,
 }

@@ -1,0 +1,693 @@
+use super::*;
+use crate::artifacts::{
+    HarnessInvocationStatus, StepHarnessInvocationSummary, StepStatus, TranscriptEvent,
+};
+use crate::codex_process_pool::normalize_codex_process_cwd;
+use crate::path_containment::ContainmentRoots;
+
+const HISTORY_BUDGET: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AskKey {
+    pub task: Uuid,
+    pub sequence: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AskSession {
+    pub key: AskKey,
+    pub settings: HarnessOptions,
+    pub thread_id: Option<String>,
+    // Zero means that the original Ask and this chat share a provider thread.
+    pub first_turn: u32,
+    pub launches: BTreeMap<u32, InteractiveLaunchOptions>,
+    pub notices: BTreeMap<u32, String>,
+}
+
+pub(super) fn ask_execution(metadata: &TaskMetadata) -> Option<AskKey> {
+    let step = metadata.step("ask")?;
+    let execution = metadata.latest_step_execution("ask")?;
+    (metadata.is_user_ask()
+        && metadata.status == TaskStatus::Completed
+        && metadata.steps.len() == 1
+        && step.status == StepStatus::Completed
+        && step.mode == StepMode::ReadOnly
+        && step.artifact.is_some()
+        && execution.completed_at.is_some()
+        && execution.attempt == step.attempts)
+        .then_some(AskKey {
+            task: metadata.id,
+            sequence: execution.sequence,
+        })
+}
+
+pub(super) fn ask_executions(metadata: &TaskMetadata) -> impl Iterator<Item = AskKey> + '_ {
+    metadata
+        .step_executions
+        .iter()
+        .filter(|e| metadata.is_user_ask() && e.step_id == "ask" && e.completed_at.is_some())
+        .map(|e| AskKey {
+            task: metadata.id,
+            sequence: e.sequence,
+        })
+}
+
+impl AskKey {
+    fn answer(self, store: &ArtifactStore) -> Result<String> {
+        let path = store
+            .execution(self.sequence)?
+            .output_path(StepArtifactFormat::Markdown);
+        let answer =
+            fs::read_to_string(&path).with_context(|| format!("Reading Ask answer {path}"))?;
+        anyhow::ensure!(!answer.trim().is_empty(), "Empty Ask answer in {path}");
+        Ok(answer)
+    }
+
+    pub fn dir(self, base: &Utf8Path) -> Utf8PathBuf {
+        task_root(base, self.task)
+            .join("ask-chat")
+            .join(self.sequence.to_string())
+    }
+
+    pub fn load(self, base: &Utf8Path) -> Result<Option<InteractiveSessionRecord>> {
+        let dir = self.dir(base);
+        let path = dir.join("session.json");
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let mut record: InteractiveSessionRecord = read_json(&path)?;
+        anyhow::ensure!(
+            record.ask.as_ref().map(|a| a.key) == Some(self)
+                && record.acp
+                    == (record.harness == InteractiveHarness::Antigravity).then_some(true),
+            "Invalid Ask chat identity in {path}"
+        );
+        record.live_tab_id = None;
+        Ok(Some(record))
+    }
+
+    pub fn recover(self, base: &Utf8Path) -> Result<bool> {
+        if !self.dir(base).join("session.json").try_exists()? {
+            return Ok(false);
+        }
+        let store = ArtifactStore::open(base, self.task)?;
+        let Some(_lock) = store.try_acquire_execution_lock()? else {
+            return Ok(false);
+        };
+        // Re-read under the task lock so a just-finished reply is never marked killed.
+        let Some(mut record) = self.load(base)?.filter(|r| r.status.is_running()) else {
+            return Ok(false);
+        };
+        let path = self.dir(base).join("terminal-result.json");
+        if !read_terminal_result(&path, record.id)?
+            .is_some_and(|r| record.apply_successful_terminal_result(&r, None))
+        {
+            // A restart can be days after the last recorded activity.
+            let last_activity = record.updated_at;
+            record.mark_terminal(InteractiveSessionStatus::Killed);
+            record.completed_at = Some(last_activity);
+            record.updated_at = last_activity;
+            for turn in &mut record.turns {
+                if turn.status == InteractiveSessionTurnStatus::Killed
+                    && turn.completed_at.is_some_and(|t| t > last_activity)
+                {
+                    turn.completed_at = Some(last_activity);
+                }
+            }
+        }
+        save_interactive_session(base, &record)?;
+        Ok(true)
+    }
+
+    pub fn store(self, base: &Utf8Path) -> Result<ArtifactStore> {
+        Ok(self.validated_task(base)?.0)
+    }
+
+    fn validated_task(self, base: &Utf8Path) -> Result<(ArtifactStore, TaskMetadata)> {
+        let store = ArtifactStore::open(base, self.task)?;
+        let metadata = store.read_metadata()?;
+        anyhow::ensure!(
+            ask_execution(&metadata).is_some() && ask_executions(&metadata).any(|key| key == self),
+            "Ask execution is no longer available"
+        );
+        let roots = ContainmentRoots::from_existing_dirs([(store.root(), "Ask task")])?;
+        let dir = self.dir(base);
+        roots.resolve_relative_or_missing(
+            store.root(),
+            dir.strip_prefix(store.root())?,
+            "Ask chat",
+        )?;
+        Ok((store, metadata))
+    }
+
+    pub fn checkout(self, base: &Utf8Path, target: &Utf8Path) -> Result<Utf8PathBuf> {
+        let (_, metadata) = self.validated_task(base)?;
+        anyhow::ensure!(metadata.target == target, "Ask target checkout has changed");
+        let cwd = normalize_codex_process_cwd(target)?;
+        let pool = forgra_root(base).join("worktrees");
+        anyhow::ensure!(
+            !cwd.starts_with(&pool)
+                && !cwd
+                    .ancestors()
+                    .any(|p| p.ends_with(".forgra/worktrees/pool")),
+            "Cannot resume Ask in a managed worktree"
+        );
+        Ok(cwd)
+    }
+
+    pub fn invocation(
+        self,
+        store: &ArtifactStore,
+        metadata: &TaskMetadata,
+    ) -> Result<Option<StepHarnessInvocationSummary>> {
+        let execution = store.execution(self.sequence)?;
+        let path = execution.harness_invocations_path();
+        let attempt = metadata
+            .execution(self.sequence)
+            .context("Missing Ask execution")?
+            .attempt;
+        let successful = |s: &StepHarnessInvocationSummary| {
+            s.step_id == "ask"
+                && s.attempt == attempt
+                && s.status == HarnessInvocationStatus::Completed
+        };
+        if path.try_exists()? {
+            let audit: Vec<crate::artifacts::HarnessInvocationAudit> = read_json(path)?;
+            if let Some(summary) = audit
+                .iter()
+                .rev()
+                .map(StepHarnessInvocationSummary::from)
+                .find(successful)
+            {
+                return Ok(Some(summary));
+            }
+        }
+        Ok(metadata
+            .step("ask")
+            .and_then(|s| s.latest_harness_invocation.clone())
+            .filter(successful))
+    }
+}
+
+fn question(metadata: &TaskMetadata) -> &str {
+    metadata
+        .input
+        .as_ref()
+        .map(|i| i.user_prompt.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&metadata.prompt)
+}
+
+fn events(path: &Utf8Path) -> Result<Vec<TranscriptEvent>> {
+    if !path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let source = fs::read_to_string(path)?;
+    if source.is_empty() {
+        return Ok(Vec::new());
+    }
+    crate::artifacts::decode_transcript_events_lossy(&source)
+        .map(|d| d.events)
+        .with_context(|| format!("Cannot read transcript {path}"))
+}
+
+fn replay_original(
+    key: AskKey,
+    store: &ArtifactStore,
+    metadata: &TaskMetadata,
+) -> Result<Vec<TranscriptEvent>> {
+    let answer = key.answer(store)?;
+    let mut result: Vec<_> = codex_session_prompt_marker_event(0, question(metadata))
+        .into_iter()
+        .collect();
+    let mut activity = events(&store.execution(key.sequence)?.transcript_path())?;
+    // The last agent message can contain both commentary and the streamed answer.
+    if let Some(index) = activity
+        .iter()
+        .rposition(|event| matches!(event, TranscriptEvent::Agent { .. }))
+    {
+        let first = activity[..index]
+            .iter()
+            .rposition(|e| !matches!(e, TranscriptEvent::Agent { .. }))
+            .map_or(0, |i| i + 1);
+        let tail = activity[first..=index]
+            .iter()
+            .map(TranscriptEvent::body)
+            .collect::<String>();
+        if let Some(commentary) = tail.trim_end().strip_suffix(answer.trim()) {
+            let retained =
+                (!commentary.trim().is_empty()).then(|| TranscriptEvent::agent(commentary));
+            activity.splice(first..=index, retained);
+        }
+    }
+    result.extend(
+        activity
+            .into_iter()
+            .filter(|e| native_prompt_text(e).is_none()),
+    );
+    result.push(TranscriptEvent::agent(format!("\n\n{answer}")));
+    Ok(result)
+}
+
+pub(super) fn ask_turn_paths(dir: &Utf8Path, index: u32) -> CodexSessionLogPaths {
+    CodexSessionLogPaths {
+        markdown: dir.join(format!("turn-{index}.md")),
+        jsonl: dir.join(format!("turn-{index}.jsonl")),
+    }
+}
+
+fn replay_replies(
+    record: &InteractiveSessionRecord,
+    dir: &Utf8Path,
+) -> Result<Vec<TranscriptEvent>> {
+    let ask = record.ask.as_ref().context("Missing Ask link")?;
+    let mut result = Vec::new();
+    for turn in &record.turns {
+        if turn.status.is_pending() {
+            continue;
+        }
+        if let Some(options) = ask.launches.get(&turn.index) {
+            result.extend(codex_session_prompt_marker_event(
+                turn.turn_generation.unwrap_or_default(),
+                &options.prompt,
+            ));
+        }
+        if let Some(notice) = ask.notices.get(&turn.index) {
+            result.push(TranscriptEvent::agent(format!("{notice}\n\n")));
+        }
+        let mut path = ask_turn_paths(dir, turn.index).markdown;
+        if !path.try_exists()? {
+            path = path.with_extension("partial");
+        }
+        result.extend(
+            events(&path)?
+                .into_iter()
+                .filter(|e| native_prompt_text(e).is_none()),
+        );
+        match turn.status {
+            InteractiveSessionTurnStatus::Failed => {
+                result.push(TranscriptEvent::agent("\n\nReply failed."))
+            }
+            InteractiveSessionTurnStatus::Killed => {
+                result.push(TranscriptEvent::agent("\n\nReply stopped."))
+            }
+            _ => {}
+        }
+    }
+    Ok(result)
+}
+
+fn initial_settings(
+    harness: InteractiveHarness,
+    summary: Option<&StepHarnessInvocationSummary>,
+) -> HarnessOptions {
+    let mut options = HarnessOptions::default();
+    if let Some(s) = summary {
+        options.model = s.actual_model.clone().or_else(|| s.requested_model.clone());
+        options.effort = s
+            .actual_effort
+            .clone()
+            .or_else(|| s.requested_effort.clone());
+        options.codex_service_tier = match s
+            .actual_service_tier
+            .as_deref()
+            .or(s.requested_service_tier.as_deref())
+        {
+            Some("fast" | "priority") => Some(CodexServiceTierOverride::Fast),
+            Some("standard" | "default") => Some(CodexServiceTierOverride::Standard),
+            _ => None,
+        };
+    }
+    if harness == InteractiveHarness::Antigravity
+        && let Some((model, effort)) = options
+            .model
+            .as_deref()
+            .and_then(crate::harness_catalog::split_antigravity_model_effort)
+    {
+        options.model = Some(model);
+        options.effort = Some(effort);
+    }
+    if harness == InteractiveHarness::Codex && options.effort.is_none() {
+        options.effort = Some(
+            options
+                .codex_effort_for_role(Some(HarnessRole::WorkflowAsk))
+                .to_owned(),
+        );
+    }
+    restrict_ask(&mut options);
+    options
+}
+
+pub(super) fn restrict_ask(options: &mut HarnessOptions) {
+    options.codex_sandbox = Some(CodexSandboxMode::ReadOnly);
+    options.approval_policy = Some(ApprovalPolicy::Auto);
+}
+
+impl TuiApp {
+    pub(super) fn asks_for_task(
+        &self,
+        task: Uuid,
+    ) -> impl Iterator<Item = &InteractiveSessionRecord> {
+        self.interactive_sessions
+            .iter()
+            .filter(move |r| r.ask.as_ref().is_some_and(|a| a.key.task == task))
+    }
+
+    pub(super) fn ask_for_task(&self, task: Uuid) -> Option<&InteractiveSessionRecord> {
+        let chat = self
+            .asks_for_task(task)
+            .max_by_key(|r| (r.status.is_running(), r.updated_at))?;
+        ask_execution(&self.recent_task(task)?.metadata)?;
+        Some(chat)
+    }
+
+    pub(super) fn focused_ask(&self) -> Option<AskKey> {
+        match &self.active_pane_tab()?.kind {
+            MainTabKind::CodexSession(tab) => tab.ask,
+            _ => None,
+        }
+    }
+
+    pub(super) fn sync_ask_composer(&mut self) {
+        let next = self.active_pane_tab().and_then(|t| match &t.kind {
+            MainTabKind::CodexSession(tab) if tab.ask.is_some() => Some(tab.session_id),
+            _ => None,
+        });
+        if next == self.ask_composer.as_ref().map(|(id, _)| *id) {
+            return;
+        }
+        if let Some((id, global)) = self.ask_composer.take() {
+            self.ask_drafts
+                .insert(id, std::mem::replace(&mut self.composer, global));
+        }
+        let Some(id) = next else { return };
+        let Some(record) = self.interactive_sessions.iter().find(|r| r.id == id) else {
+            return;
+        };
+        let Some(ask) = &record.ask else { return };
+        let draft = self.ask_drafts.remove(&id).unwrap_or_else(|| {
+            let mut config = self.composer.config();
+            config.mode = ComposerMode::Interactive;
+            config.interactive_harness = record.harness;
+            config.interactive_preset = InteractivePreset::Default;
+            let target = config.targets.entry(record.harness).or_default();
+            target.model.clone_from(&ask.settings.model);
+            target.effort.clone_from(&ask.settings.effort);
+            target.codex_service_tier = ask.settings.codex_service_tier;
+            ComposerState::from_config_with_history(config, Vec::new())
+        });
+        self.ask_composer = Some((id, std::mem::replace(&mut self.composer, draft)));
+    }
+
+    pub(super) fn continue_ask(&mut self, id: Uuid) {
+        self.continue_ask_execution(id, None);
+    }
+
+    pub(super) fn continue_ask_execution(&mut self, id: Uuid, sequence: Option<u32>) {
+        match self.open_ask(id, sequence) {
+            Ok(()) => {
+                self.focus_pane = FocusPane::Composer;
+                self.composer.focus = ComposerFocus::Prompt;
+                self.composer.reset_caret_blink();
+            }
+            Err(error) => self.error_message = Some(format!("Cannot continue Ask: {error:#}")),
+        }
+    }
+
+    fn open_ask(&mut self, id: Uuid, sequence: Option<u32>) -> Result<()> {
+        let base = &self.state_dir;
+        let store = ArtifactStore::open(base, id)?;
+        let metadata = store.read_metadata()?;
+        let latest = ask_execution(&metadata).context("No completed Ask result")?;
+        let key = match sequence {
+            None => latest,
+            Some(sequence) => ask_executions(&metadata)
+                .find(|k| k.sequence == sequence)
+                .context("No completed Ask execution")?,
+        };
+        if let Some(tab_id) = self
+            .tabs
+            .iter()
+            .find(|t| matches!(&t.kind,MainTabKind::CodexSession(tab) if tab.ask==Some(key)))
+            .map(|t| t.id)
+        {
+            if self.pane_tree.pane_for_tab(tab_id).is_none() {
+                self.pane_tree.insert_tab(self.active_pane_id, tab_id, None);
+            }
+            self.activate_tab_by_id(tab_id);
+            if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
+                tab.follow_tail = true;
+            }
+            return Ok(());
+        }
+        let original = replay_original(key, &store, &metadata)?;
+        let saved = key.load(base)?;
+        let summary = key.invocation(&store, &metadata)?;
+        let harness = match summary
+            .as_ref()
+            .map(|s| s.harness)
+            .or_else(|| saved.as_ref().map(|record| record.harness.harness_kind()))
+            .or_else(|| metadata.step("ask")?.harness)
+            .unwrap_or_default()
+            .real_kind()
+        {
+            HarnessKind::Antigravity => InteractiveHarness::Antigravity,
+            _ => InteractiveHarness::Codex,
+        };
+        let cwd = metadata.target.clone();
+        let dir = key.dir(base);
+        let tab_id = self.next_tab_id;
+        let paths = ask_turn_paths(&dir, 1);
+        let mut record = if let Some(saved) = saved {
+            anyhow::ensure!(
+                saved.harness == harness && saved.cwd == cwd,
+                "Ask target or harness changed"
+            );
+            saved
+        } else {
+            let mut r = InteractiveSessionRecord::with_snapshot(
+                harness,
+                metadata.title.clone(),
+                cwd.clone(),
+                (None, vec![]),
+                vec![],
+                tab_id,
+                Box::new(PromptCatalog::load_from_owner(base)?.snapshot_for_interactive()),
+            );
+            r.ask = Some(AskSession {
+                key,
+                settings: initial_settings(harness, summary.as_ref()),
+                thread_id: summary.and_then(|s| s.actual_thread_id),
+                first_turn: 0,
+                launches: BTreeMap::new(),
+                notices: BTreeMap::new(),
+            });
+            r.status = InteractiveSessionStatus::Completed;
+            r.completed_at = Some(r.created_at);
+            if self.owns_workspace() {
+                let _lock = key.store(base)?.acquire_execution_lock()?;
+                save_interactive_session(base, &r)?;
+            }
+            r
+        };
+        record.attach_live_tab(tab_id);
+        let replies = replay_replies(&record, &dir)?;
+        let buffer = shared_codex_session_output_buffer(
+            tab_id,
+            paths.markdown.clone(),
+            mpsc::unbounded_channel().0,
+        );
+        let state_dir = base.clone();
+        let environment = self.project_environment_for_new_session(&cwd);
+        let mut tab = CodexSessionTab::new(
+            harness,
+            record.id,
+            "Ask (read-only)".into(),
+            cwd,
+            state_dir,
+            environment,
+            buffer,
+            paths.markdown,
+            paths.jsonl,
+            None,
+        );
+        tab.ask = Some(key);
+        tab.thread_id = record.ask.as_ref().and_then(|a| a.thread_id.clone());
+        if harness == InteractiveHarness::Antigravity {
+            tab.acp_settings = read_json(dir.join("acp.json")).ok();
+        }
+        tab.turn_generation = record
+            .turns
+            .iter()
+            .filter_map(|t| t.turn_generation)
+            .max()
+            .unwrap_or_default();
+        for event in original.into_iter().chain(replies) {
+            append_codex_session_semantic_event(&mut tab, event);
+        }
+        self.interactive_sessions
+            .retain(|r| r.ask.as_ref().is_none_or(|a| a.key != key));
+        self.interactive_sessions.push(record);
+        self.invalidate_task_dashboard_projection(None);
+        self.push_tab_with_id_dashboard_pane(tab_id, MainTabKind::CodexSession(Box::new(tab)));
+        Ok(())
+    }
+}
+
+impl AskKey {
+    pub fn prior_usage(self, base: &Utf8Path) -> Result<Vec<RequestUsageRecord>> {
+        let record = self.load(base)?.context("Missing Ask session")?;
+        let first = record.ask.as_ref().context("Missing Ask link")?.first_turn;
+        let mut records = Vec::new();
+        if first == 0 {
+            let (store, metadata) = self.validated_task(base)?;
+            if let Some(invocation) = self.invocation(&store, &metadata)? {
+                records = invocation.request_usage;
+                // Older runs may have only the invocation totals. These are a
+                // baseline for a resumed thread, never new billable requests.
+                if let Some(thread_id) = invocation.actual_thread_id
+                    && !records.iter().any(|r| {
+                        r.thread_id.as_ref() == Some(&thread_id) && r.cumulative_watermark.is_some()
+                    })
+                    && !invocation.usage.is_empty()
+                {
+                    let usage = invocation.usage;
+                    records.push(RequestUsageRecord {
+                        thread_id: Some(thread_id),
+                        cumulative_watermark: Some(crate::artifacts::RequestUsageWatermark {
+                            input_tokens: usage.tokens_read,
+                            output_tokens: usage.tokens_written,
+                            cached_input_tokens: usage.tokens_cached,
+                            cache_write_input_tokens: Some(usage.tokens_cache_written),
+                        }),
+                        ..Default::default()
+                    });
+                }
+            }
+            if records.is_empty()
+                && ask_execution(&metadata) == Some(self)
+                && let Some(step) = metadata.step("ask")
+            {
+                records.clone_from(&step.request_usage);
+            }
+        }
+        records.extend(
+            record
+                .turns
+                .into_iter()
+                .filter(|t| t.index >= first)
+                .flat_map(|t| t.request_usage),
+        );
+        Ok(records)
+    }
+
+    pub fn saved_context(
+        self,
+        base: &Utf8Path,
+        options: &mut InteractiveLaunchOptions,
+    ) -> Result<String> {
+        let (store, metadata) = self.validated_task(base)?;
+        let answer = self.answer(&store)?;
+        let record = self.load(base)?.context("Missing Ask session")?;
+        let ask = record.ask.as_ref().context("Missing Ask link")?;
+        let mut history = Vec::new();
+        let mut remaining = HISTORY_BUDGET;
+        let mut notice = String::from("Using saved Ask context in a new provider session.");
+        for turn in record
+            .turns
+            .iter()
+            .rev()
+            .filter(|t| t.status == InteractiveSessionTurnStatus::Completed)
+        {
+            let prompt = ask
+                .launches
+                .get(&turn.index)
+                .context("Missing saved Ask prompt")?
+                .prompt
+                .trim();
+            let reply = events(&ask_turn_paths(&self.dir(base), turn.index).markdown)?
+                .into_iter()
+                .filter_map(|e| match e {
+                    TranscriptEvent::Agent { body } => Some(body),
+                    TranscriptEvent::ToolOutput {
+                        method: Some(method),
+                        body,
+                        ..
+                    } if method == super::transcript::CODEX_SESSION_ANSWER_METHOD => {
+                        Some(format!("\n\nUser:\n{body}\n\nAssistant:\n"))
+                    }
+                    _ => None,
+                })
+                .collect::<String>();
+            let exchange = format!("\n\nUser:\n{prompt}\n\nAssistant:\n{reply}");
+            if reply.trim().is_empty() || exchange.len() > remaining {
+                notice.push_str(" Some earlier exchanges were omitted.");
+                break;
+            }
+            remaining -= exchange.len();
+            history.push(exchange);
+        }
+        let mut prompt = format!(
+            "Previous read-only conversation:\n\nUser:\n{}\n\nAssistant:\n{answer}",
+            question(&metadata)
+        );
+        for exchange in history.into_iter().rev() {
+            prompt.push_str(&exchange);
+        }
+        options.prompt = format!("{prompt}\n\nCurrent question:\n{}", options.prompt);
+        let mut missing = 0;
+        let mut images = Vec::new();
+        if let Some(input) = metadata.input {
+            for mut image in input.image_attachments {
+                match crate::task_runner::workflow_image_attachment_request_path(
+                    &store,
+                    &image.path,
+                ) {
+                    Ok(path) if fs::File::open(&path).is_ok() => {
+                        image.path = path;
+                        images.push(image);
+                    }
+                    _ => missing += 1,
+                }
+            }
+        }
+        if missing > 0 {
+            notice.push_str(&format!(" Original images unavailable: {missing}."));
+        }
+        images.append(&mut options.image_attachments);
+        options.image_attachments = images;
+        Ok(notice)
+    }
+
+    pub fn acp_resume(self, base: &Utf8Path, cwd: &Utf8Path) -> Result<bool> {
+        let path = self.dir(base).join("acp.json");
+        let record = self.load(base)?.context("Missing Ask session")?;
+        let ask = record.ask.context("Missing Ask link")?;
+        // A prepared ACP session can exist before its first prompt is sent.
+        // Only the committed identity may authorize resuming that local file.
+        let prior = if path.try_exists()? && ask.thread_id.is_some() {
+            Some(read_json::<crate::acp::Session>(&path)?)
+        } else if ask.first_turn != 0 {
+            return Ok(false);
+        } else {
+            let (store, metadata) = self.validated_task(base)?;
+            if ask_execution(&metadata) != Some(self) {
+                return Ok(false);
+            }
+            let saved = crate::harness_adapters::AcpRecovery::path(&store, "ask")
+                .with_extension("session.json");
+            read_json::<crate::acp::Session>(saved).ok()
+        };
+        let Some(session) = prior.filter(|s| {
+            s.cwd == cwd && ask.thread_id.as_ref().is_none_or(|id| id == &s.session_id)
+        }) else {
+            return Ok(false);
+        };
+        if ask.thread_id.is_none() || !path.try_exists()? {
+            write_json(path, &session)?;
+        }
+        Ok(true)
+    }
+}

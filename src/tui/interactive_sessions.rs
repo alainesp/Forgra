@@ -57,6 +57,8 @@ pub(super) struct InteractiveSessionTurnRecord {
 #[serde(deny_unknown_fields)]
 pub(super) struct InteractiveSessionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) ask: Option<AskSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) acp: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) linked_session: Option<Uuid>,
@@ -97,9 +99,9 @@ pub(super) struct InteractiveSessionTerminalResult {
     pub(super) request_usage: Vec<RequestUsageRecord>,
 }
 
-struct InteractiveSessionUpdate<R> {
-    result: R,
-    persistence: Result<()>,
+pub(super) struct InteractiveSessionUpdate<R> {
+    pub(super) result: R,
+    pub(super) persistence: Result<()>,
 }
 
 impl InteractiveSessionStatus {
@@ -145,6 +147,13 @@ impl InteractiveSessionTurnStatus {
 }
 
 impl InteractiveSessionTurnRecord {
+    pub(super) fn elapsed_ms(&self, now: OffsetDateTime) -> u64 {
+        self.started_at.map_or(0, |start| {
+            let end = self.completed_at.unwrap_or(now);
+            (end - start).whole_milliseconds().max(0) as u64
+        })
+    }
+
     fn pending(
         index: u32,
         requested_model: Option<String>,
@@ -256,6 +265,7 @@ impl InteractiveSessionRecord {
         let (transcript_path, log_paths) = paths;
         let now = OffsetDateTime::now_utc();
         Self {
+            ask: None,
             acp: (harness == InteractiveHarness::Antigravity).then_some(true),
             linked_session: None,
             id: Uuid::new_v4(),
@@ -383,6 +393,18 @@ impl InteractiveSessionRecord {
         self.extend_attachments(attachments);
     }
 
+    fn discard_pending(&mut self) {
+        self.turns.retain(|turn| {
+            if turn.status.is_pending() {
+                if let Some(ask) = &mut self.ask {
+                    ask.launches.remove(&turn.index);
+                }
+                return false;
+            }
+            true
+        });
+    }
+
     pub(super) fn mark_terminal(&mut self, status: InteractiveSessionStatus) {
         debug_assert!(status.is_terminal());
         let now = OffsetDateTime::now_utc();
@@ -395,10 +417,10 @@ impl InteractiveSessionRecord {
                 turn.mark_terminal(turn_status, now);
             }
         }
-        self.turns.retain(|turn| !turn.status.is_pending());
+        self.discard_pending();
     }
 
-    fn apply_successful_terminal_result(
+    pub(super) fn apply_successful_terminal_result(
         &mut self,
         terminal_result: &InteractiveSessionTerminalResult,
         continuation: Option<(u64, String, Vec<HarnessImageAttachment>)>,
@@ -437,10 +459,18 @@ impl InteractiveSessionRecord {
                 self.title = title;
             }
             self.extend_attachments(attachments);
+            if self.ask.is_some()
+                && let Some(next) = self.turns.iter_mut().find(|turn| turn.status.is_pending())
+            {
+                next.mark_running(
+                    Some(terminal_result.turn_generation.saturating_add(1)),
+                    terminal_result.completed_at,
+                );
+            }
         } else {
             self.status = InteractiveSessionStatus::Completed;
             self.completed_at = Some(terminal_result.completed_at);
-            self.turns.retain(|turn| !turn.status.is_pending());
+            self.discard_pending();
         }
         true
     }
@@ -540,7 +570,9 @@ pub(super) fn interactive_sessions_dir(base: &Utf8Path) -> Utf8PathBuf {
 
 fn read_interactive_session(path: &Utf8Path) -> Result<InteractiveSessionRecord> {
     let record: InteractiveSessionRecord = read_json(path)?;
-    if path.parent().and_then(Utf8Path::file_name) != Some(record.id.to_string().as_str()) {
+    if record.ask.is_some()
+        || path.parent().and_then(Utf8Path::file_name) != Some(record.id.to_string().as_str())
+    {
         return Err(
             crate::artifacts::UnsupportedRecord(format!("{path}: session ID mismatch")).into(),
         );
@@ -559,7 +591,7 @@ fn read_interactive_session(path: &Utf8Path) -> Result<InteractiveSessionRecord>
     Ok(record)
 }
 
-fn read_terminal_result(
+pub(super) fn read_terminal_result(
     path: &Utf8Path,
     session_id: Uuid,
 ) -> Result<Option<InteractiveSessionTerminalResult>> {
@@ -634,6 +666,14 @@ pub(super) fn save_interactive_session(
     base: &Utf8Path,
     record: &InteractiveSessionRecord,
 ) -> Result<()> {
+    if let Some(ask) = &record.ask {
+        ask.key.store(base)?;
+        let path = ask.key.dir(base).join(INTERACTIVE_SESSION_METADATA_FILE);
+        if let Some(saved) = ask.key.load(base)? {
+            anyhow::ensure!(saved.id == record.id, "Ask session changed");
+        }
+        return write_json(path, record);
+    }
     let path = interactive_session_metadata_path(base, record.id);
     if path.try_exists()? {
         read_interactive_session(&path)?;
@@ -969,6 +1009,14 @@ impl TuiApp {
     }
 
     pub(super) fn detach_interactive_session_live_tab(&mut self, session_id: Uuid) {
+        if let Some(record) = self
+            .interactive_sessions
+            .iter_mut()
+            .find(|r| r.id == session_id && r.ask.is_some())
+        {
+            record.detach_live_tab();
+            return;
+        }
         self.update_interactive_session(session_id, |record| {
             record.detach_live_tab();
         });
@@ -1077,7 +1125,7 @@ impl TuiApp {
         }
     }
 
-    fn update_interactive_session<R>(
+    pub(super) fn update_interactive_session<R>(
         &mut self,
         session_id: Uuid,
         update: impl FnOnce(&mut InteractiveSessionRecord) -> R,
@@ -1092,7 +1140,11 @@ impl TuiApp {
             .with_context(|| format!("saving interactive session {session_id}"));
         match &persistence {
             Ok(()) => {
+                let ask = record.ask.is_some();
                 self.interactive_sessions[index] = record;
+                if ask {
+                    self.refresh_ask_chart_cache();
+                }
                 self.interactive_session_warning = None;
                 self.invalidate_task_dashboard_projection(None);
             }

@@ -851,6 +851,16 @@ pub(crate) struct TaskDependencyMetadata {
 }
 
 impl TaskMetadata {
+    pub(crate) fn is_user_ask(&self) -> bool {
+        self.workflow_id == crate::workflows::ASK_WORKFLOW_ID
+            && matches!(self.kind, TaskKind::Workflow)
+            && self
+                .input
+                .as_ref()
+                .and_then(|i| i.input.as_ref())
+                .is_none_or(|value| value.get("audit_codebase").is_none())
+    }
+
     pub fn new(
         workflow_id: impl Into<String>,
         target: Utf8PathBuf,

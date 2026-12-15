@@ -391,6 +391,8 @@ pub(super) struct ChartsState {
     filter_options: ChartFilterOptions,
     model_labels: Vec<String>,
     model_summary: String,
+    ask_replies: BTreeMap<Uuid, Vec<AskContribution>>,
+    running_ask_second: Option<i64>,
     task_signature: Vec<ChartTaskRevisionKey>,
     task_revision: u64,
     aggregate_cache: Option<ChartsAggregateCache>,
@@ -408,6 +410,8 @@ impl ChartsState {
             filter_options: ChartFilterOptions::default(),
             model_labels: Vec::new(),
             model_summary: String::new(),
+            ask_replies: BTreeMap::new(),
+            running_ask_second: None,
             task_signature: Vec::new(),
             task_revision: 0,
             aggregate_cache: None,
@@ -421,7 +425,7 @@ impl ChartsState {
             self.task_revision = self.task_revision.saturating_add(1);
             self.task_signature = task_signature;
         }
-        self.filter_options = chart_filter_options(chart_tasks);
+        self.filter_options = chart_filter_options(chart_tasks, &self.ask_replies);
         self.refresh_filters(chart_tasks, now);
     }
 
@@ -502,7 +506,13 @@ impl ChartsState {
             return;
         }
         let loc_stats = self.cached_task_loc_stats();
-        let aggregate = aggregate_charts(chart_tasks, &self.filters, &loc_stats, now);
+        let aggregate = aggregate_charts(
+            chart_tasks,
+            &self.filters,
+            &loc_stats,
+            now,
+            &self.ask_replies,
+        );
         self.aggregate_cache = Some(ChartsAggregateCache {
             pricing_period,
             filters: self.filters.clone(),
@@ -675,7 +685,15 @@ pub(super) struct ChartsAggregation {
     pub(super) tasks: Vec<ChartsTaskRow>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq)]
+struct AskContribution {
+    harness: String,
+    model: String,
+    at: OffsetDateTime,
+    contribution: StepContribution,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct StepContribution {
     known_cost_usd: Option<f64>,
     cost_incomplete: bool,
@@ -694,11 +712,12 @@ impl StepContribution {
     }
 }
 
-pub(super) fn aggregate_charts(
+fn aggregate_charts(
     chart_tasks: &[RecentTask],
     filters: &ChartsFilterState,
     loc_stats: &BTreeMap<Uuid, Option<ChartLocStats>>,
     now: OffsetDateTime,
+    replies: &BTreeMap<Uuid, Vec<AskContribution>>,
 ) -> ChartsAggregation {
     let cutoff = filters.time.cutoff(now);
     let mut totals = ChartsTotals::default();
@@ -712,7 +731,12 @@ pub(super) fn aggregate_charts(
         if !matches!(chart_task.metadata.kind, TaskKind::Workflow) {
             continue;
         }
-        if cutoff.is_some_and(|cutoff| chart_task.metadata.created_at < cutoff) {
+        let chat = replies.get(&chart_task.metadata.id);
+        let original_in_range = cutoff.is_none_or(|date| chart_task.metadata.created_at >= date);
+        if !original_in_range
+            && !chat
+                .is_some_and(|turns| turns.iter().any(|t| cutoff.is_none_or(|date| t.at >= date)))
+        {
             continue;
         }
         if !set_matches(&filters.workflows, &chart_task.metadata.workflow_id) {
@@ -734,11 +758,22 @@ pub(super) fn aggregate_charts(
         let mut task_usage = StepUsageMetrics::default();
         let mut task_elapsed_ms = 0u64;
 
-        for step in &chart_task.metadata.steps {
-            if !step_matches_harness_model_filters(step, filters) {
-                continue;
-            }
-            let contribution = step_contribution(step, now);
+        let original = chart_task
+            .metadata
+            .steps
+            .iter()
+            .filter(|step| original_in_range && step_matches_harness_model_filters(step, filters))
+            .map(|step| (step.id.as_str(), step_contribution(step, now)));
+        let followups = chat
+            .into_iter()
+            .flatten()
+            .filter(|t| {
+                cutoff.is_none_or(|date| t.at >= date)
+                    && set_matches(&filters.harnesses, &t.harness)
+                    && set_matches(&filters.models, &t.model)
+            })
+            .map(|t| ("ask", t.contribution));
+        for (step_id, contribution) in original.chain(followups) {
             if contribution.is_empty() {
                 continue;
             }
@@ -752,20 +787,21 @@ pub(super) fn aggregate_charts(
 
             let cost_time =
                 step_cost_time
-                    .entry(step.id.clone())
+                    .entry(step_id.to_owned())
                     .or_insert_with(|| ChartsStepCostTime {
-                        step_id: step.id.clone(),
+                        step_id: step_id.to_owned(),
                         ..ChartsStepCostTime::default()
                     });
             cost_time.known_cost_usd += contribution.known_cost_usd.unwrap_or(0.0);
             cost_time.elapsed_ms = cost_time.elapsed_ms.saturating_add(contribution.elapsed_ms);
 
-            let tokens = step_tokens
-                .entry(step.id.clone())
-                .or_insert_with(|| ChartsStepTokens {
-                    step_id: step.id.clone(),
-                    ..ChartsStepTokens::default()
-                });
+            let tokens =
+                step_tokens
+                    .entry(step_id.to_owned())
+                    .or_insert_with(|| ChartsStepTokens {
+                        step_id: step_id.to_owned(),
+                        ..ChartsStepTokens::default()
+                    });
             tokens.usage.saturating_add_assign(contribution.usage);
         }
 
@@ -901,7 +937,10 @@ fn nice_cost_bucket_width(max_cost: f64, bucket_count: usize) -> f64 {
     nice_scaled * magnitude
 }
 
-pub(super) fn chart_filter_options(chart_tasks: &[RecentTask]) -> ChartFilterOptions {
+fn chart_filter_options(
+    chart_tasks: &[RecentTask],
+    replies: &BTreeMap<Uuid, Vec<AskContribution>>,
+) -> ChartFilterOptions {
     let mut workflows = BTreeSet::new();
     let mut statuses = BTreeSet::new();
     let mut harnesses = BTreeSet::new();
@@ -909,6 +948,10 @@ pub(super) fn chart_filter_options(chart_tasks: &[RecentTask]) -> ChartFilterOpt
     for chart_task in chart_tasks {
         if !matches!(chart_task.metadata.kind, TaskKind::Workflow) {
             continue;
+        }
+        for reply in replies.get(&chart_task.metadata.id).into_iter().flatten() {
+            models.insert(reply.model.clone());
+            harnesses.insert(reply.harness.clone());
         }
         workflows.insert(chart_task.metadata.workflow_id.clone());
         statuses.insert(task_status_id(chart_task.metadata.status).to_owned());
@@ -1016,6 +1059,14 @@ fn step_contribution(
 ) -> StepContribution {
     let usage = step_token_usage(step).unwrap_or_default();
     let result = estimate_step_cost_result_at(step, PricingPeriod::at(now));
+    usage_contribution(usage, result, step_elapsed_ms(step, now))
+}
+
+fn usage_contribution(
+    usage: StepUsageMetrics,
+    result: Option<UsageCostResult>,
+    elapsed_ms: u64,
+) -> StepContribution {
     let known_cost_usd = result.as_ref().and_then(UsageCostResult::amount);
     let unknown_price_usage = result
         .as_ref()
@@ -1034,11 +1085,14 @@ fn step_contribution(
             || !unknown_price_usage.is_empty(),
         unknown_price_usage,
         usage,
-        elapsed_ms: step_elapsed_ms(step, now),
+        elapsed_ms,
     }
 }
 
-fn step_elapsed_ms(step: &crate::artifacts::StepTaskMetadata, now: OffsetDateTime) -> u64 {
+pub(super) fn step_elapsed_ms(
+    step: &crate::artifacts::StepTaskMetadata,
+    now: OffsetDateTime,
+) -> u64 {
     let elapsed_ms = step.total_elapsed_ms(now);
     if elapsed_ms > 0 {
         return elapsed_ms;
@@ -1311,6 +1365,14 @@ impl TuiApp {
         pane_focused: bool,
     ) {
         let now = OffsetDateTime::now_utc();
+        // A reply can spend a long time waiting for the next usage notification.
+        if self
+            .charts
+            .running_ask_second
+            .is_some_and(|second| second != now.unix_timestamp())
+        {
+            self.refresh_ask_chart_cache();
+        }
         debug_assert!(
             self.charts.aggregate_cache_is_current(),
             "chart aggregate cache should be warm before render"
@@ -1931,8 +1993,55 @@ impl TuiApp {
         self.refresh_chart_filter_cache();
     }
 
+    fn update_ask_contributions(&mut self, now: OffsetDateTime) -> bool {
+        let mut replies = BTreeMap::<Uuid, Vec<AskContribution>>::new();
+        self.charts.running_ask_second = None;
+        for record in &self.interactive_sessions {
+            let Some(ask) = &record.ask else { continue };
+            if record.status.is_running() {
+                self.charts.running_ask_second = Some(now.unix_timestamp());
+            }
+            let turns = replies.entry(ask.key.task).or_default();
+            for turn in record.turns.iter().filter(|t| !t.status.is_pending()) {
+                let model = turn
+                    .request_usage
+                    .iter()
+                    .rev()
+                    .find_map(|r| r.model.clone())
+                    .or_else(|| turn.requested_model.clone())
+                    .unwrap_or_else(|| UNKNOWN_MODEL.into());
+                let result = estimate_interactive_turn_cost(record, turn, PricingPeriod::at(now));
+                turns.push(AskContribution {
+                    model,
+                    harness: record.harness.id().into(),
+                    at: turn
+                        .completed_at
+                        .or(turn.started_at)
+                        .unwrap_or(record.updated_at),
+                    contribution: usage_contribution(turn.usage, result, turn.elapsed_ms(now)),
+                });
+            }
+        }
+        if replies != self.charts.ask_replies {
+            self.charts.ask_replies = replies;
+            self.charts.task_revision += 1;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn refresh_ask_chart_cache(&mut self) {
+        let now = OffsetDateTime::now_utc();
+        if self.update_ask_contributions(now) {
+            self.charts.filter_options =
+                chart_filter_options(&self.recent_tasks, &self.charts.ask_replies);
+            self.charts.refresh_filters(&self.recent_tasks, now);
+        }
+    }
+
     pub(super) fn refresh_chart_cache(&mut self) {
         let now = OffsetDateTime::now_utc();
+        self.update_ask_contributions(now);
         self.charts.warm_source_loc(&self.base_dir);
         self.charts.refresh_task_data(&self.recent_tasks, now);
     }

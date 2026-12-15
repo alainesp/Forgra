@@ -216,6 +216,8 @@ impl HarnessExecutionOutput {
 
 #[derive(Debug, Clone, Default)]
 pub struct HarnessExecutionWorkspace {
+    /// Keep the native Codex thread for interactive follow-ups.
+    pub retain_thread: bool,
     pub acp_recovery: Option<crate::harness_adapters::AcpRecovery>,
     pub codex_process_owner: Option<Arc<CodexProcessOwner>>,
     pub workspace_writable_root: Option<Utf8PathBuf>,
@@ -230,6 +232,7 @@ impl HarnessExecutionWorkspace {
         project_environment: ProjectCommandEnvironment,
     ) -> Self {
         Self {
+            retain_thread: false,
             acp_recovery: None,
             codex_process_owner,
             workspace_writable_root,

@@ -1184,7 +1184,8 @@ fn json_string(value: &str) -> String {
 
 fn main() {
     let args = env::args().skip(1).collect::<Vec<_>>();
-    if args.len() != 2 || args[0] != "app-server" || args[1] != "--stdio" {
+    let ask = env::var("FORGRA_CODEX_PROCESS_POOL_MODE").as_deref()==Ok("ask-chat");
+    if !(ask && args==["acp","--sandbox"]) && (args.len() != 2 || args[0] != "app-server" || args[1] != "--stdio") {
         std::process::exit(2);
     }
     let mode = env::var("FORGRA_CODEX_PROCESS_POOL_MODE").unwrap_or_else(|_| "default".to_owned());
@@ -1201,8 +1202,19 @@ fn main() {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     let mut pending_thread_read_id: Option<String> = None;
+    let mut pending_ask = None::<String>;
     for line in stdin.lock().lines() {
         let line = line.expect("read stdin");
+        if ask && line.contains("\"id\":\"clarify\"") {
+            if let Some(prompt_id) = pending_ask.take() {
+                stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Final answer\"}}}}\n").unwrap();
+                write_response(&mut stdout, &prompt_id, "{\"stopReason\":\"end_turn\"}");
+            } else {
+                stdout.write_all(b"{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"agentMessage\",\"text\":\"Final answer\"}}}\n{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"reply\",\"status\":\"completed\"}}}\n").unwrap();
+            }
+            stdout.flush().unwrap();
+            continue;
+        }
         if line.contains("\"id\":\"question_fake\"") && line.contains("\"result\"") {
             if let Some(thread_read_id) = pending_thread_read_id.take() {
                 write_response(
@@ -1220,6 +1232,63 @@ fn main() {
         let Some(id) = json_id(&line) else {
             continue;
         };
+        if ask {
+            let mut log=OpenOptions::new().append(true).create(true).open("requests.jsonl").unwrap();
+            writeln!(log,"{line}").unwrap();
+            let reply=match method.as_str() {
+                "initialize" if args[0]=="acp"=>"{\"protocolVersion\":1,\"agentCapabilities\":{\"sessionCapabilities\":{\"resume\":{}}}}",
+                "thread/resume" if line.contains("vanished") => return,
+                "thread/resume" if line.contains("mismatch") => {
+                    let cwd = json_string(&env::current_dir().unwrap().to_string_lossy());
+                    let reply = format!("{{\"cwd\":{cwd},\"thread\":{{\"id\":\"mismatch\",\"cwd\":\".forgra/worktrees/pool/released\"}}}}");
+                    write_response(&mut stdout, &id, &reply);
+                    stdout.flush().unwrap();
+                    continue;
+                }
+                "thread/resume" | "session/resume" if line.contains("expired")=>{
+                    writeln!(stdout,"{{\"id\":{id},\"error\":{{\"code\":-1,\"message\":\"expired\"}}}}").unwrap();
+                    stdout.flush().unwrap();
+                    continue;
+                }
+                "session/resume" | "session/new"=>"{\"sessionId\":\"saved\"}",
+                "thread/resume" | "thread/start"=>"{\"thread\":{\"id\":\"saved\"}}",
+                "session/prompt" | "turn/start" if line.contains("disconnect")=>return,
+                "session/prompt" if line.contains("clarification") => {
+                    pending_ask = Some(id);
+                    stdout.write_all(b"{\"id\":\"clarify\",\"method\":\"session/request_input\",\"params\":{\"sessionId\":\"saved\",\"message\":\"Which?\",\"requestedSchema\":{\"type\":\"object\"}}}\n").unwrap();
+                    stdout.flush().unwrap();
+                    continue;
+                }
+                "turn/interrupt" => {
+                    stdout.write_all(b"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"saved\",\"tokenUsage\":{\"total\":{\"inputTokens\":120,\"outputTokens\":8,\"cachedInputTokens\":0}}}}\n").unwrap();
+                    "{}"
+                }
+                "session/prompt"=>{
+                    stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"ACP reply\"}}}}\n").unwrap();
+                    "{\"stopReason\":\"end_turn\"}"
+                }
+                "turn/start"=>{
+                    write_response(&mut stdout,&id,"{\"turn\":{\"id\":\"reply\"}}");
+                    if line.contains("clarification") {
+                        stdout.write_all(b"{\"id\":\"clarify\",\"method\":\"item/tool/requestUserInput\",\"params\":{\"questions\":[{\"id\":\"q\",\"question\":\"Which?\",\"options\":[]}]}}\n").unwrap();
+                    } else if line.contains("interrupt-me") {
+                        stdout.write_all(b"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"saved\",\"tokenUsage\":{\"total\":{\"inputTokens\":100,\"outputTokens\":2,\"cachedInputTokens\":0}}}}\n").unwrap();
+                    } else if line.contains("terminal-only") {
+                        stdout.write_all(b"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"saved\",\"tokenUsage\":{\"total\":{\"inputTokens\":140,\"outputTokens\":11,\"cachedInputTokens\":0}}}}\n{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"reply\",\"status\":\"completed\",\"items\":[{\"type\":\"agentMessage\",\"text\":\"Terminal answer\"}]}}}\n").unwrap();
+                    } else {
+                        stdout.write_all(b"{\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"Codex reply\"}}\n{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"reply\",\"status\":\"completed\",\"items\":[{\"type\":\"agentMessage\",\"text\":\"Codex reply\"}]}}}\n").unwrap();
+                    }
+                    stdout.flush().unwrap();
+                    continue;
+                }
+                _=>"",
+            };
+            if !reply.is_empty(){
+                write_response(&mut stdout,&id,reply);
+                stdout.flush().unwrap();
+                continue;
+            }
+        }
         match method.as_str() {
             "account/read" => {
                 if mode == "large-fatal-error" {
@@ -1440,6 +1509,13 @@ fn json_id(line: &str) -> Option<String> {
             let temp = tempdir().unwrap();
             let executable = build_delayed_codex_executable(temp.path());
             expose_fake_codex(temp.path(), &executable);
+            if mode == "ask-chat" {
+                fs::copy(
+                    &executable,
+                    temp.path().join(format!("agy{}", env::consts::EXE_SUFFIX)),
+                )
+                .unwrap();
+            }
             let record_path = temp.path().join("processes.txt");
             let env_guard = PathEnvGuard::prepend(temp.path(), &record_path, mode);
 

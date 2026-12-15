@@ -42,7 +42,9 @@ pub(crate) use self::paths::{task_execution_file_path, task_final_patch_path};
 use self::persistence::ensure_parent_dir;
 #[cfg(test)]
 pub(crate) use self::persistence::set_before_persist_fault_hook;
-pub(crate) use self::persistence::{copy_file_atomic, remove_file_if_exists, write_atomic_text};
+pub(crate) use self::persistence::{
+    copy_file_atomic, remove_file_if_exists, write_atomic_bytes, write_atomic_text,
+};
 pub(crate) use self::records::GitConflictResolutionContinuation;
 use self::records::NumberedJsonRecord;
 pub(crate) const GIT_CONFLICT_CONTINUATION_FILE: &str = "conflict_resolution_continuation.json";

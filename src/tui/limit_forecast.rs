@@ -937,6 +937,7 @@ mod tests {
         turns: Vec<InteractiveSessionTurnRecord>,
     ) -> InteractiveSessionRecord {
         InteractiveSessionRecord {
+            ask: None,
             acp: None,
             linked_session: None,
             id: Uuid::new_v4(),

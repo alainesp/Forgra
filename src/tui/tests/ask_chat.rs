@@ -1,0 +1,721 @@
+use super::*;
+use crate::tui::ask_chat::{ask_execution, ask_turn_paths};
+
+#[test]
+fn continue_dialog_and_output_preserve_draft_and_reopen_one_chat() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, log) = test_app_with_channels(root.clone());
+    let (id, dir) = write_completed_ask_task(&root, "ask", "Question", "Unique answer");
+    let store = ArtifactStore::open(&root, id).unwrap();
+    let source = fs::read(store.metadata_path()).unwrap();
+    let events = [
+        TranscriptEvent::tool_call("command", None, json!({}), "Command")
+            .with_command(Some("cargo test".into())),
+        TranscriptEvent::agent("Unique answer"),
+    ];
+    fs::write(
+        dir.join("01-ask/transcript.md"),
+        events
+            .iter()
+            .map(|e| encode_transcript_event(e).unwrap())
+            .collect::<String>(),
+    )
+    .unwrap();
+    app.refresh_tasks();
+    app.composer.set_prompt("unsent draft".into());
+    app.composer
+        .image_attachments
+        .push(ComposerImageAttachment {
+            name: "one".into(),
+            width: 1,
+            height: 1,
+            size_bytes: 1,
+            png_bytes: vec![1],
+        });
+    app.enqueue_completion_result_dialog_for_task(id);
+    show_dashboard_for_modal(&mut app);
+    app.reveal_pending_modal_dialogs();
+    render_to_buffer(&mut app, 36, 16);
+    assert_eq!(app.layout.completion_result_button_hits.len(), 3);
+    assert_eq!(
+        app.focused_completion_result_dialog_button(),
+        CompletionResultDialogButton::OpenRun
+    );
+    for code in [
+        KeyCode::Right,
+        KeyCode::Left,
+        KeyCode::Right,
+        KeyCode::Enter,
+    ] {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &log)
+            .unwrap();
+    }
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    assert!(app.composer.prompt.is_empty());
+    assert!(app.composer.image_attachments.is_empty());
+    let tab_id = app.active_tab_id().unwrap();
+    let session = codex_session_tab_ref(&app, tab_id);
+    assert_eq!(session.semantic_transcript.len(), 3);
+    assert!(session.follow_tail);
+    assert!(session.active_turn_index.is_none());
+    assert_eq!(session.cwd, root);
+    let session_id = session.session_id;
+    let text = render_to_text(&mut app, 100, 30);
+    assert_eq!(text.matches("Unique answer").count(), 1, "{text}");
+    assert!(text.contains("Question"), "{text}");
+    assert!(app.ask_for_task(id).unwrap().turns.is_empty());
+    assert_eq!(app.dashboard_cards().len(), 1);
+    assert!(load_interactive_sessions(&root).unwrap().is_empty());
+    app.open_core_tab(MainView::Dashboard);
+    app.open_dashboard_step_output(TaskCardSelection::Recent(id), 0);
+    let preview = render_to_text(&mut app, 100, 24);
+    assert!(preview.contains("[ View Artifacts ]"), "{preview}");
+    assert_eq!(app.layout.completion_result_button_hits.len(), 2);
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx, &log)
+        .unwrap();
+    assert!(matches!(active_tab_kind(&app), Some(MainTabKind::Task(_))));
+    assert_eq!(app.composer.prompt, "unsent draft");
+    assert_eq!(app.composer.image_attachments.len(), 1);
+    render_to_buffer(&mut app, 100, 24);
+    let hit = task_output_action_hit(&app, TaskOutputAction::Continue);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    assert_eq!(app.active_tab_id(), Some(tab_id));
+    app.close_active_tab();
+    app.open_core_tab(MainView::Dashboard);
+    app.selected_task_card = Some(TaskCardSelection::Recent(id));
+    app.open_selected_dashboard_task();
+    assert_eq!(
+        codex_session_tab_ref(&app, app.active_tab_id().unwrap()).session_id,
+        session_id
+    );
+    assert_eq!(fs::read(store.metadata_path()).unwrap(), source);
+    assert_eq!(
+        store.read_markdown_artifact("ask").unwrap(),
+        "Unique answer"
+    );
+    app.close_active_tab();
+    app.open_core_tab(MainView::Dashboard);
+    app.enqueue_completion_result_dialog_for_task(id);
+    app.reveal_pending_modal_dialogs();
+    render_to_buffer(&mut app, 100, 24);
+    let hit = completion_result_button_hit(&app, CompletionResultDialogButton::Continue);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    assert_eq!(
+        codex_session_tab_ref(&app, app.active_tab_id().unwrap()).session_id,
+        session_id
+    );
+    let mut passive = test_app(root.clone());
+    passive.continue_ask(id);
+    assert!(passive.focused_ask().is_some());
+    passive.submit_focused_codex_session_turn(codex_launch_options("no"), &tx);
+    assert_passive_error(&passive);
+    assert!(passive.ask_for_task(id).unwrap().turns.is_empty());
+}
+
+#[test]
+fn saved_context_excludes_tools_failed_turns_and_oversized_history() {
+    let (_temp, root) = temp_root();
+    let (id, dir) = write_completed_ask_task(&root, "ask", "Original", "Authoritative answer");
+    let store = ArtifactStore::open(&root, id).unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    metadata
+        .input
+        .as_mut()
+        .unwrap()
+        .image_attachments
+        .push(HarnessImageAttachment {
+            name: "missing".into(),
+            path: "attachments/missing.png".into(),
+            mime_type: "image/png".into(),
+            width: 1,
+            height: 1,
+            size_bytes: 1,
+        });
+    fs::create_dir_all(store.attachments_dir()).unwrap();
+    let path = store.attachments_dir().join("available.png");
+    fs::write(&path, [1]).unwrap();
+    let images = &mut metadata.input.as_mut().unwrap().image_attachments;
+    images.push(HarnessImageAttachment {
+        path: path.clone(),
+        name: "available".into(),
+        ..images[0].clone()
+    });
+    store.replace_metadata(&metadata).unwrap();
+    let mut app = test_app(root.clone());
+    app.continue_ask(id);
+    let key = app.focused_ask().unwrap();
+    let mut record = key.load(&root).unwrap().unwrap();
+    for (prompt, body) in [
+        ("large", "x".repeat(65536)),
+        ("earlier", "one".into()),
+        ("later", "two".into()),
+        ("failed", "partial".into()),
+    ] {
+        let index = record.push_running_turn(Some("unknown-model".into()), None);
+        record
+            .ask
+            .as_mut()
+            .unwrap()
+            .launches
+            .insert(index, codex_launch_options(prompt));
+        let path = ask_turn_paths(&key.dir(&root), index).markdown;
+        let tool = TranscriptEvent::tool_output(None, None, "excluded log");
+        fs::write(
+            path,
+            encode_transcript_event(&tool).unwrap()
+                + &encode_transcript_event(&TranscriptEvent::agent(body)).unwrap(),
+        )
+        .unwrap();
+        record.mark_terminal(if prompt == "failed" {
+            InteractiveSessionStatus::Failed
+        } else {
+            InteractiveSessionStatus::Completed
+        });
+    }
+    save_interactive_session(&root, &record).unwrap();
+    let mut options = codex_launch_options("current");
+    let notice = key.saved_context(&root, &mut options).unwrap();
+    assert!(notice.contains("omitted") && notice.contains("unavailable"));
+    assert_eq!(options.image_attachments.len(), 1);
+    assert_eq!(fs::read(&options.image_attachments[0].path).unwrap(), [1]);
+    let text = options.prompt;
+    for part in [
+        "Original",
+        "Authoritative answer",
+        "earlier",
+        "later",
+        "current",
+    ] {
+        assert!(text.contains(part));
+    }
+    assert!(text.find("earlier") < text.find("later"));
+    for part in ["large", "excluded log", "failed", "partial"] {
+        assert!(!text.contains(part));
+    }
+    metadata.status = TaskStatus::WaitingForUser;
+    assert!(ask_execution(&metadata).is_none());
+    mark_audit_codebase_task_metadata(&dir, None, "inventory");
+    assert!(ask_execution(&store.read_metadata().unwrap()).is_none());
+}
+
+#[test]
+fn ask_recovery_and_charts_account_for_turns_without_idle_time() {
+    let (_temp, root) = temp_root();
+    let (id, _) = write_completed_ask_task(&root, "ask", "Original", "Answer");
+    let mut app = test_app(root.clone());
+    app.continue_ask(id);
+    let key = app.focused_ask().unwrap();
+    let mut record = key.load(&root).unwrap().unwrap();
+    let now = OffsetDateTime::now_utc();
+    for (model, age) in [("unknown-model", 500), ("gpt-5.3-codex", 5)] {
+        let index = record.push_running_turn(Some(model.into()), Some("standard".into()));
+        record.mark_turn_running(Some(index), index.into());
+        record.mark_terminal(InteractiveSessionStatus::Completed);
+        let t = record.turns.last_mut().unwrap();
+        t.started_at = Some(now - time::Duration::seconds(age));
+        t.completed_at = Some(now - time::Duration::seconds(age - 2));
+        t.usage.tokens_read = 10000;
+    }
+    record.push_running_turn(None, None);
+    save_interactive_session(&root, &record).unwrap();
+    drop(app);
+    let mut app = test_app(root.clone());
+    let chat = app.ask_for_task(id).unwrap();
+    assert_eq!(chat.status, InteractiveSessionStatus::Killed);
+    assert_eq!(chat.turns[2].status, InteractiveSessionTurnStatus::Killed);
+    assert_eq!(
+        app.recent_task(id).unwrap().metadata.status,
+        TaskStatus::Completed
+    );
+    assert_eq!(app.dashboard_cards().len(), 1);
+    let chart = app.charts.cached_aggregation().unwrap();
+    assert_eq!(chart.tasks.len(), 1);
+    assert_eq!(chart.step_cost_time.len(), 1);
+    assert_eq!(chart.totals.usage.tokens_read, 20000);
+    assert_eq!(chart.totals.unknown_price_usage.tokens_read, 10000);
+    assert!(chart.totals.elapsed_ms < 10000);
+    app.charts.filters.models.insert("gpt-5.3-codex".into());
+    app.refresh_chart_filter_cache();
+    let chart = app.charts.cached_aggregation().unwrap();
+    assert_eq!(chart.totals.elapsed_ms, 2000);
+    assert_eq!(chart.totals.usage.tokens_read, 10000);
+    assert!(chart.totals.known_cost_usd > 0.0);
+    crate::task_runner::cleanup_task(&root, id).unwrap();
+    assert!(!key.dir(&root).exists());
+}
+
+#[tokio::test]
+async fn native_resume_and_expiry_use_one_submission_per_question_for_both_providers() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    for provider in [HarnessKind::Codex, HarnessKind::Antigravity] {
+        let (_temp, root) = temp_root();
+        let (id, _) = write_completed_ask_task(&root, "ask", "Original", "Saved answer");
+        let store = ArtifactStore::open(&root, id).unwrap();
+        let mut metadata = store.read_metadata().unwrap();
+        metadata.steps[0].harness = Some(provider);
+        let mut invocation = dashboard_harness_invocation_audit(
+            "ask",
+            1,
+            HarnessInvocationStatus::Completed,
+            "gpt-5.3-codex",
+            Default::default(),
+        );
+        invocation.harness = provider;
+        invocation.actual.as_mut().unwrap().thread_id = Some("expired".into());
+        metadata.steps[0].latest_harness_invocation =
+            Some(StepHarnessInvocationSummary::from(&invocation));
+        store.replace_metadata(&metadata).unwrap();
+        let mut app = test_app(root.clone());
+        app.continue_ask(id);
+        let tab = app.active_tab_id().unwrap();
+        let key = app.focused_ask().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        if provider == HarnessKind::Antigravity {
+            let path = key.dir(&root).join("acp.json");
+            write_json(&path,&json!({"session_id":"expired","cwd":root.join(".forgra/worktrees/pool/reassigned")})).unwrap();
+            assert!(!key.acp_resume(&root, &root).unwrap());
+            write_json(&path, &json!({"session_id":"expired","cwd":root})).unwrap();
+        }
+        let mut options = codex_launch_options("first follow-up");
+        options.harness_options.approval_policy = Some(ApprovalPolicy::FullAccess);
+        options.harness_options.codex_sandbox = Some(CodexSandboxMode::DangerFullAccess);
+        if provider == HarnessKind::Codex {
+            options.harness_options.model = Some("gpt-5.3-codex".into());
+        }
+        let fault = set_before_persist_fault_hook(|p| {
+            if p.ends_with("session.json") {
+                anyhow::bail!("injected failure");
+            }
+            Ok(())
+        });
+        app.submit_focused_codex_session_turn(options.clone(), &tx);
+        assert!(app.error_message.take().is_some());
+        assert!(!codex_session_tab_ref(&app, tab).status.is_running());
+        drop(fault);
+        app.submit_focused_codex_session_turn(options.clone(), &tx);
+        assert!(app.error_message.is_none(), "{:?}", app.error_message);
+        assert!(store.try_acquire_execution_lock().unwrap().is_none());
+        assert!(crate::task_runner::cleanup_task(&root, id).is_err());
+        assert_eq!(app.dashboard_cards()[0].status, "RUNNING");
+        options.prompt = "second follow-up".into();
+        if provider == HarnessKind::Codex {
+            options.harness_options.model = Some("gpt-6.3-astra".into());
+            options.harness_options.codex_service_tier = Some(CodexServiceTierOverride::Fast);
+        }
+        app.submit_focused_codex_session_turn(options.clone(), &tx);
+        assert_eq!(codex_session_tab_ref(&app, tab).queued_turns.len(), 1);
+        while codex_session_tab_ref(&app, tab).status.is_running() {
+            let msg = receive_tui_message(&mut rx).await;
+            app.handle_tui_message_with_sender(msg, &tx);
+        }
+        assert!(
+            app.error_message.is_none(),
+            "{provider:?} {:?}",
+            app.error_message
+        );
+        let chat = key.load(&root).unwrap().unwrap();
+        assert_eq!(chat.turns.len(), 2);
+        assert!(
+            chat.turns
+                .iter()
+                .all(|t| t.status == InteractiveSessionTurnStatus::Completed)
+        );
+        assert_eq!(chat.ask.unwrap().notices.len(), 1);
+        options.prompt = "disconnect".into();
+        app.submit_focused_codex_session_turn(options, &tx);
+        while codex_session_tab_ref(&app, tab).status.is_running() {
+            let msg = receive_tui_message(&mut rx).await;
+            app.handle_tui_message_with_sender(msg, &tx);
+        }
+        assert_eq!(
+            key.load(&root).unwrap().unwrap().status,
+            InteractiveSessionStatus::Failed
+        );
+        let log = fs::read_to_string(root.join("requests.jsonl")).unwrap();
+        let requests: Vec<serde_json::Value> = log
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        let prompts: Vec<_> = requests
+            .iter()
+            .filter(|r| matches!(r["method"].as_str(), Some("turn/start" | "session/prompt")))
+            .collect();
+        assert_eq!(prompts.len(), 3, "{log}");
+        assert!(prompts[0].to_string().contains("Saved answer"));
+        assert!(!prompts[1].to_string().contains("Saved answer"));
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| matches!(
+                    r["method"].as_str(),
+                    Some("thread/resume" | "session/resume")
+                ))
+                .count(),
+            3
+        );
+        if provider == HarnessKind::Codex {
+            assert_eq!(prompts[0]["params"]["model"], "gpt-5.3-codex");
+            assert_eq!(prompts[1]["params"]["model"], "gpt-6.3-astra");
+            assert_eq!(prompts[1]["params"]["serviceTier"], "fast");
+            for p in prompts {
+                assert_eq!(p["params"]["approvalPolicy"], "never");
+                assert_eq!(p["params"]["sandboxPolicy"]["type"], "readOnly");
+                assert_eq!(p["params"]["cwd"], root.as_str());
+            }
+        }
+        assert_eq!(store.read_metadata().unwrap().status, TaskStatus::Completed);
+        app.error_message = None;
+        app.submit_focused_codex_session_turn(codex_launch_options("cancel"), &tx);
+        assert!(app.confirm_acp_stop(tab));
+        assert!(matches!(
+            app.confirmation,
+            Some((_, ConfirmAction::StopAcpTurn { .. }))
+        ));
+        app.stop_codex_session_turn(tab);
+        while codex_session_tab_ref(&app, tab).status.is_running() {
+            let msg = receive_tui_message(&mut rx).await;
+            app.handle_tui_message_with_sender(msg, &tx);
+        }
+        assert_eq!(
+            key.load(&root).unwrap().unwrap().status,
+            InteractiveSessionStatus::Killed
+        );
+        assert_eq!(store.read_metadata().unwrap().status, TaskStatus::Completed);
+        drop(app);
+        let mut reopened = test_app(root.clone());
+        reopened.continue_ask(id);
+        let transcript = codex_session_tab_ref(&reopened, reopened.active_tab_id().unwrap())
+            .semantic_transcript
+            .iter()
+            .map(TranscriptEvent::body)
+            .collect::<String>();
+        for part in ["Saved answer", "Reply failed.", "Reply stopped."] {
+            assert_eq!(transcript.matches(part).count(), 1, "{transcript}");
+        }
+        let reply = if provider == HarnessKind::Codex {
+            "Codex reply"
+        } else {
+            "ACP reply"
+        };
+        assert_eq!(transcript.matches(reply).count(), 2, "{transcript}");
+    }
+}
+
+#[test]
+fn ask_inherits_successful_invocation_and_resumes_usage_and_local_settings() {
+    let (_temp, root) = temp_root();
+    let (id, _) = write_completed_ask_task(&root, "ask", "Question", "Answer");
+    let store = ArtifactStore::open(&root, id).unwrap();
+    let mut invocation = dashboard_harness_invocation_audit(
+        "ask",
+        1,
+        HarnessInvocationStatus::Completed,
+        "gpt-5.3-codex",
+        StepUsageMetrics {
+            tokens_read: 500,
+            ..Default::default()
+        },
+    );
+    invocation.role = Some(HarnessRole::WorkflowAsk);
+    invocation.cwd = worktree_pool_root(&root).join("released");
+    let actual = invocation.actual.as_mut().unwrap();
+    actual.thread_id = Some("retained".into());
+    actual.effort = Some("xhigh".into());
+    actual.service_tier = Some("fast".into());
+    invocation
+        .request_usage
+        .push(crate::artifacts::RequestUsageRecord {
+            thread_id: Some("retained".into()),
+            input_tokens: 500,
+            cumulative_watermark: Some(crate::artifacts::RequestUsageWatermark {
+                input_tokens: 500,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    let mut metadata = store.read_metadata().unwrap();
+    metadata.steps[0].latest_harness_invocation =
+        Some(StepHarnessInvocationSummary::from(&invocation));
+    metadata.steps[0].usage = invocation.usage;
+    metadata.updated_at = OffsetDateTime::now_utc() - time::Duration::days(10);
+    store.replace_metadata(&metadata).unwrap();
+    let mut app = test_app(root.clone());
+    app.dashboard_max_age_hours = 1;
+    assert_eq!(app.archived_task_cards().len(), 1);
+    let global = app.composer.config();
+    app.continue_ask(id);
+    let key = app.focused_ask().unwrap();
+    let tab = codex_session_tab_ref(&app, app.active_tab_id().unwrap());
+    assert_eq!(tab.cwd, root);
+    assert_eq!(tab.thread_id.as_deref(), Some("retained"));
+    assert_eq!(app.dashboard_cards().len(), 1);
+    assert!(app.archived_task_cards().is_empty());
+    let cutoff = OffsetDateTime::now_utc() - time::Duration::days(1);
+    assert_eq!(
+        crate::task_runner::cleanup_tasks_older_than(&root, cutoff).unwrap(),
+        0
+    );
+    assert!(key.dir(&root).join("session.json").is_file());
+    let settings =
+        app.interactive_harness_options(InteractiveHarness::Codex, InteractivePreset::Default);
+    assert_eq!(settings.effort.as_deref(), Some("xhigh"));
+    assert_eq!(
+        settings.codex_service_tier,
+        Some(CodexServiceTierOverride::Fast)
+    );
+    assert_eq!(settings.codex_sandbox, Some(CodexSandboxMode::ReadOnly));
+    assert!(!settings.full_access_requested());
+    let usage = key.prior_usage(&root).unwrap();
+    let mut tracker = crate::harness_adapters::CodexUsageTracker::seeded_from(&usage);
+    tracker.observe_notification("thread/tokenUsage/updated",&json!({"threadId":"retained","tokenUsage":{"total":{"inputTokens":550,"outputTokens":12,"cachedInputTokens":0}}}));
+    assert_eq!(tracker.snapshot().tokens_read, 50);
+    app.composer
+        .targets
+        .get_mut(&InteractiveHarness::Codex)
+        .unwrap()
+        .model = Some("gpt-6.3-astra".into());
+    app.persist_composer_config();
+    app.open_core_tab(MainView::Dashboard);
+    assert_eq!(app.composer.config(), global);
+    drop(app);
+    let mut app = test_app(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(id));
+    app.open_selected_dashboard_task();
+    assert_eq!(
+        app.composer.active_target_config().model.as_deref(),
+        Some("gpt-6.3-astra")
+    );
+}
+
+#[test]
+fn retry_keeps_earlier_output_chat_and_combines_both_histories() {
+    let (_temp, root) = temp_root();
+    let (id, _) = write_completed_ask_task(&root, "ask", "Original", "First result");
+    let store = ArtifactStore::open(&root, id).unwrap();
+    let mut app = test_app(root.clone());
+    for sequence in 1..=2 {
+        if sequence == 2 {
+            let mut metadata = store.read_metadata().unwrap();
+            metadata.steps[0].attempts = 2;
+            let now = OffsetDateTime::now_utc();
+            metadata.record_step_execution_start("ask", 2, now);
+            metadata.complete_step_execution(2, now);
+            store.replace_metadata(&metadata).unwrap();
+            store
+                .write_markdown_artifact("ask", "Second result")
+                .unwrap();
+            app.refresh_tasks();
+        }
+        app.continue_ask(id);
+        let key = app.focused_ask().unwrap();
+        assert_eq!(key.sequence, sequence);
+        let mut chat = key.load(&root).unwrap().unwrap();
+        let index = chat.push_running_turn(Some("gpt-5.3-codex".into()), None);
+        chat.ask
+            .as_mut()
+            .unwrap()
+            .launches
+            .insert(index, codex_launch_options("Follow-up"));
+        chat.mark_terminal(InteractiveSessionStatus::Completed);
+        chat.turns[0].usage.tokens_read = u64::from(sequence) * 10000;
+        fs::write(
+            ask_turn_paths(&key.dir(&root), index).markdown,
+            encode_transcript_event(&TranscriptEvent::agent(format!("Reply {sequence}"))).unwrap(),
+        )
+        .unwrap();
+        save_interactive_session(&root, &chat).unwrap();
+        app.close_active_tab();
+    }
+    drop(app);
+    let mut app = test_app(root.clone());
+    assert_eq!(app.dashboard_cards().len(), 1);
+    assert_eq!(app.asks_for_task(id).count(), 2);
+    let chart = app.charts.cached_aggregation().unwrap();
+    assert_eq!(chart.totals.usage.tokens_read, 30000);
+    assert_eq!(chart.step_cost_time.len(), 1);
+    let tab = app.open_dashboard_task_output_tab(id).unwrap();
+    app.activate_task_output_index(tab, 0);
+    app.continue_task_output(tab);
+    let first = app.focused_ask().unwrap();
+    assert_eq!(first.sequence, 1);
+    let mut options = codex_launch_options("Which?");
+    first.saved_context(&root, &mut options).unwrap();
+    for expected in ["First result", "Reply 1"] {
+        assert!(options.prompt.contains(expected));
+    }
+    assert!(!options.prompt.contains("Second result"));
+    assert!(!options.prompt.contains("Reply 2"));
+    let cutoff = OffsetDateTime::now_utc() + time::Duration::days(1);
+    assert_eq!(
+        crate::task_runner::cleanup_tasks_older_than(&root, cutoff).unwrap(),
+        1
+    );
+    assert!(!first.dir(&root).exists());
+}
+
+#[test]
+fn antigravity_observed_label_becomes_base_model_and_effort() {
+    let (_temp, root) = temp_root();
+    let (id, _) = write_completed_ask_task(&root, "ask", "Original", "Answer");
+    let store = ArtifactStore::open(&root, id).unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    let mut invocation = dashboard_harness_invocation_audit(
+        "ask",
+        1,
+        HarnessInvocationStatus::Completed,
+        "Gemini 4 Neon (High)",
+        Default::default(),
+    );
+    invocation.harness = HarnessKind::Antigravity;
+    invocation.requested_effort = Some("Low".into());
+    metadata.steps[0].latest_harness_invocation =
+        Some(StepHarnessInvocationSummary::from(&invocation));
+    store.replace_metadata(&metadata).unwrap();
+    let mut app = test_app(root);
+    app.continue_ask(id);
+    let options = app.composer.active_target_config();
+    assert_eq!(options.model.as_deref(), Some("Gemini 4 Neon"));
+    assert_eq!(options.effort.as_deref(), Some("High"));
+}
+
+#[tokio::test]
+async fn failed_resume_replaces_worker_and_interruption_preserves_final_watermark() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    let (_temp, root) = temp_root();
+    let (id, _) = write_completed_ask_task(&root, "ask", "Original", "First result");
+    let mut app = test_app(root.clone());
+    app.continue_ask(id);
+    let tab = app.active_tab_id().unwrap();
+    let key = app.focused_ask().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    for (thread, prompt) in [
+        ("vanished", "first"),
+        ("mismatch", "interrupt-me"),
+        ("saved", "terminal-only"),
+    ] {
+        app.codex_session_tab_mut_by_id(tab).unwrap().thread_id = Some(thread.into());
+        app.submit_focused_codex_session_turn(codex_launch_options(prompt), &tx);
+        let mut interrupted = false;
+        while codex_session_tab_ref(&app, tab).status.is_running() {
+            let msg = receive_tui_message(&mut rx).await;
+            app.handle_tui_message_with_sender(msg, &tx);
+            if prompt == "interrupt-me"
+                && !interrupted
+                && app
+                    .ask_for_task(id)
+                    .unwrap()
+                    .turns
+                    .last()
+                    .unwrap()
+                    .usage
+                    .tokens_read
+                    == 100
+            {
+                interrupted = true;
+                app.stop_codex_session_turn(tab);
+            }
+        }
+        assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    }
+    let chat = key.load(&root).unwrap().unwrap();
+    assert_eq!(chat.ask.unwrap().notices.len(), 2);
+    assert_eq!(chat.turns[1].status, InteractiveSessionTurnStatus::Killed);
+    assert_eq!(chat.turns[1].usage.tokens_read, 120);
+    assert_eq!(chat.turns[2].usage.tokens_read, 20);
+    assert_eq!(chat.turns[2].usage.tokens_written, 3);
+    let mut options = codex_launch_options("next");
+    key.saved_context(&root, &mut options).unwrap();
+    assert_eq!(options.prompt.matches("Terminal answer").count(), 1);
+    assert_eq!(options.prompt.matches("Codex reply").count(), 1);
+    assert!(!options.prompt.contains("interrupt-me"));
+}
+
+#[tokio::test]
+async fn clarification_and_final_answer_survive_restart_for_both_providers() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    for provider in [HarnessKind::Codex, HarnessKind::Antigravity] {
+        let (_temp, root) = temp_root();
+        let (id, _) = write_completed_ask_task(&root, "ask", "Original", "First result");
+        let store = ArtifactStore::open(&root, id).unwrap();
+        let mut metadata = store.read_metadata().unwrap();
+        metadata.steps[0].harness = Some(provider);
+        store.replace_metadata(&metadata).unwrap();
+        let mut app = test_app(root.clone());
+        app.continue_ask(id);
+        let tab = app.active_tab_id().unwrap();
+        let key = app.focused_ask().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        // A prepared fallback is not resumable until the provider gets context.
+        let mut failed = codex_launch_options("disconnect");
+        if provider == HarnessKind::Antigravity {
+            failed.image_attachments.push(HarnessImageAttachment {
+                name: "missing".into(),
+                path: root.join("missing.png"),
+                mime_type: "image/png".into(),
+                width: 1,
+                height: 1,
+                size_bytes: 1,
+            });
+        }
+        app.submit_focused_codex_session_turn(failed, &tx);
+        while codex_session_tab_ref(&app, tab).status.is_running() {
+            let msg = receive_tui_message(&mut rx).await;
+            app.handle_tui_message_with_sender(msg, &tx);
+        }
+        assert!(app.error_message.take().is_some());
+        assert!(codex_session_tab_ref(&app, tab).thread_id.is_none());
+        let prior = key.load(&root).unwrap().unwrap().ask.unwrap();
+        assert!(prior.thread_id.is_none());
+        assert_eq!(prior.first_turn, 0);
+        if provider == HarnessKind::Antigravity {
+            assert!(!key.acp_resume(&root, &root).unwrap());
+        }
+        app.submit_focused_codex_session_turn(codex_launch_options("clarification"), &tx);
+        while codex_session_tab_ref(&app, tab).status.is_running() {
+            let msg = receive_tui_message(&mut rx).await;
+            app.handle_tui_message_with_sender(msg, &tx);
+            if let Some(q) = &codex_session_tab_ref(&app, tab).pending_question {
+                let answer = HarnessLiveAnswer {
+                    selected_index: 0,
+                    notes: Some(r#"{"choice":"blue"}"#.into()),
+                    answer: json!({"acpRequest":crate::acp::question_request_token(&q.question), "answer":"blue"}),
+                };
+                app.answer_codex_session_user_question(tab, 2, answer, "blue")
+                    .unwrap();
+            }
+        }
+        assert!(app.error_message.is_none(), "{:?}", app.error_message);
+        let log = fs::read_to_string(root.join("requests.jsonl")).unwrap();
+        let mut sent = log.lines().filter(|line| line.contains("clarification"));
+        assert!(sent.next().unwrap().contains("First result"));
+        assert!(sent.next().is_none());
+        drop(app);
+        let mut app = test_app(root.clone());
+        app.continue_ask(id);
+        let text = codex_session_tab_ref(&app, app.active_tab_id().unwrap())
+            .semantic_transcript
+            .iter()
+            .map(TranscriptEvent::body)
+            .collect::<String>();
+        let mut options = codex_launch_options("next");
+        key.saved_context(&root, &mut options).unwrap();
+        for expected in ["blue", "Final answer"] {
+            assert_eq!(text.matches(expected).count(), 1, "{provider:?}: {text}");
+            assert_eq!(
+                options.prompt.matches(expected).count(),
+                1,
+                "{}",
+                options.prompt
+            );
+        }
+    }
+}

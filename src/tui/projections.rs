@@ -232,7 +232,17 @@ struct DashboardInvocationCost {
 }
 
 #[derive(Debug, Clone, Default)]
+pub(super) struct DashboardExecutionProjection {
+    pub(super) cost: UsageCostResult,
+    pub(super) invocation: Option<crate::artifacts::StepHarnessInvocationSummary>,
+    pub(super) ended: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct DashboardTaskProjection {
+    // Keep the original aggregates for task totals, forecasts and Charts.
+    // Only steps shared by Review and Implement need execution-level detail.
+    pub(super) executions: BTreeMap<u32, DashboardExecutionProjection>,
     pub(in crate::tui) forecast_calls: Arc<ForecastCalls>,
     pub(in crate::tui) antigravity_models: BTreeSet<Option<String>>,
     pub(in crate::tui) cost: DashboardCostProjection,
@@ -422,15 +432,29 @@ fn load_dashboard_task_projection(
         task.metadata.status,
         TaskStatus::Running | TaskStatus::WaitingForUser
     );
+    let presentation = ReviewPresentation::new(&task.metadata);
     let mut loaded_steps = BTreeSet::new();
-    for (execution, signature) in task
+    for (index, (execution, signature)) in task
         .metadata
         .step_executions
         .iter()
         .zip(signature.iter().skip(1))
+        .enumerate()
     {
         #[cfg(test)]
         DASHBOARD_AUDIT_LOAD_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+        let mut detail = presentation.split(&execution.step_id).then(|| {
+            let entry = projection.executions.entry(execution.sequence).or_default();
+            // Interrupted attempts may lack an end time. Never let them
+            // continue ticking into the next execution.
+            entry.ended = execution.completed_at.or_else(|| {
+                task.metadata
+                    .step_executions
+                    .get(index + 1)
+                    .map(|next| next.started_at)
+            });
+            entry
+        });
         let Ok(invocations) =
             read_json::<Vec<crate::artifacts::HarnessInvocationAudit>>(&signature.path)
         else {
@@ -460,6 +484,10 @@ fn load_dashboard_task_projection(
             let cost =
                 estimate_harness_invocations_cost_result(std::slice::from_ref(invocation), period);
             step.cost.add_invocation(cost.as_ref());
+            if let Some(detail) = &mut detail {
+                detail.cost.merge_invocation(cost.clone());
+                detail.invocation = Some(invocation.into());
+            }
             if active {
                 let key = InvocationKey {
                     task: task.metadata.id,
@@ -543,6 +571,7 @@ impl TuiApp {
     /// is published. Rebuild from reported prices so estimates can fall or vanish.
     pub(super) fn refresh_live_costs(&mut self) {
         let snapshots = self.live_acp_usage.snapshots();
+        let mut executions = BTreeMap::new();
         let mut costs = BTreeMap::<Uuid, BTreeMap<String, UsageCostResult>>::new();
         let period = PricingPeriod::current();
         for (key, snapshot) in &snapshots {
@@ -561,25 +590,37 @@ impl TuiApp {
             {
                 continue;
             }
+            let estimate = estimate_live_acp_cost(snapshot, period);
+            let reported = |execution_only: bool| {
+                let mut total = UsageCostResult::default();
+                for (audited, invocation) in &step.invocations {
+                    let current = audited.execution == key.execution;
+                    if (!execution_only || current)
+                        && !(current && invocation.running_acp && snapshots.contains_key(audited))
+                    {
+                        total.merge_invocation(invocation.cost.clone());
+                    }
+                }
+                total
+            };
+            if self.dashboard_task_projections[&key.task]
+                .executions
+                .contains_key(&key.execution)
+            {
+                executions
+                    .entry((key.task, key.execution))
+                    .or_insert_with(|| reported(true))
+                    .merge_invocation(Some(estimate.clone()));
+            }
             let total = costs
                 .entry(key.task)
                 .or_default()
                 .entry(key.step.clone())
-                .or_insert_with(|| {
-                    let mut total = UsageCostResult::default();
-                    for (audited, invocation) in &step.invocations {
-                        if !invocation.running_acp
-                            || audited.execution != key.execution
-                            || !snapshots.contains_key(audited)
-                        {
-                            total.merge_invocation(invocation.cost.clone());
-                        }
-                    }
-                    total
-                });
-            total.merge_invocation(Some(estimate_live_acp_cost(snapshot, period)));
+                .or_insert_with(|| reported(false));
+            total.merge_invocation(Some(estimate));
         }
-        if costs != self.live_step_costs {
+        if costs != self.live_step_costs || executions != self.live_execution_costs {
+            self.live_execution_costs = executions;
             self.live_step_costs = costs;
             self.dashboard_frame_cache.clear();
         }

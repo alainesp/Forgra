@@ -208,6 +208,8 @@ The frozen `callsite.task.review_session_rework` template receives `{{review_rew
 
 **Review rework** has a separate execution directory, transcript, usage and implementation artifact. It belongs to Implement in the saved graph. A valid result captures the cumulative patch and bypasses only that successful Implement approval. Tests run even if the patch is unchanged. Failed Tests use normal Implement recovery. A fresh read-only Review follows passing Tests.
 
+The TUI links each labeled editing attempt to the preceding Review that depends on that implementation step. During editing the saved submission identifies the originating Review, including across retries. This display mapping keeps the original execution IDs for streaming and recovery. It does not change task totals, Charts, or the saved history. Missing invocation audits can leave individual step costs unavailable or partial.
+
 The default review prompt `workflow.plan_implement_review.review_v3` receives the same approved plan as Implement. Its `ReviewResultV3` output contains one array of up to 20 distinct, nonblank issues. An empty array passes. Every finding blocks approval, regardless of impact.
 
 ```json

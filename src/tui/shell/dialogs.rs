@@ -2145,7 +2145,10 @@ fn step_failure_dialog_for_run(run: &RecentTask) -> Option<StepFailureDialog> {
                 .map(|reason| (step.id.clone(), reason.to_owned()))
         })
         .collect::<Vec<_>>();
-    let (step_id, reason) = errors.first().cloned()?;
+    let (step_id, mut reason) = errors.first().cloned()?;
+    if run.metadata.review_edit(&step_id).is_some() {
+        reason = format!("{REVIEW_REWORK}\n{reason}");
+    }
     Some(StepFailureDialog {
         task_id: run.metadata.id,
         task_title: task_display_name(run),
@@ -3678,7 +3681,10 @@ fn checkpoint_artifact_text(path: &Utf8Path) -> Option<String> {
 }
 
 fn failure_checkpoint_body_text(run: &RecentTask, step_id: &str, question: &str) -> String {
-    let mut body = format!("Step: {}\n", step_display_name(step_id));
+    let mut body = format!(
+        "Step: {}\n",
+        ReviewPresentation::runner_label(step_id, &run.metadata)
+    );
     if let Some(error) = run
         .metadata
         .step(step_id)
@@ -5831,7 +5837,11 @@ impl TuiApp {
             return;
         };
         self.clear_removed_task_step_dialog_state(kind, &identity);
-        self.open_dashboard_task_step_output_tab(identity.task_id, &identity.step_id);
+        let step_id = self
+            .recent_task(identity.task_id)
+            .and_then(|run| run.metadata.review_edit(&identity.step_id))
+            .map_or(identity.step_id, |s| s.review_step.clone());
+        self.open_dashboard_task_step_output_tab(identity.task_id, &step_id);
         self.sync_modal_dialog_reveal_override();
     }
 

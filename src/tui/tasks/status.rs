@@ -259,6 +259,7 @@ pub(in crate::tui) fn format_time(time: OffsetDateTime) -> String {
 pub(in crate::tui) fn selected_step_artifact_text_for(
     run: &RecentTask,
     selected_step: usize,
+    app: Option<&TuiApp>,
 ) -> String {
     let Some(step) = run.metadata.steps.get(selected_step) else {
         return "No step selected".to_owned();
@@ -270,25 +271,77 @@ pub(in crate::tui) fn selected_step_artifact_text_for(
     if let Some(error) = &run.metadata.worktree_recovery_error {
         sections.push(format!("Worktree recovery: {error}"));
     }
-    sections.push(step_harness_invocation_summary_text(step));
+    let presentation = ReviewPresentation::new(&run.metadata);
+    let mut artifact = step.artifact.clone();
+    let mut patch = step.patch.clone();
+    let mut error = step.error.as_deref();
+    let mut invocation = step.latest_harness_invocation.as_ref();
+    let mut label = None;
+    let cost = if presentation.split(&step.id) {
+        let execution = presentation.executions(&step.id).next_back();
+        let files = execution
+            .map(|e| execution_visible_files(run, e))
+            .unwrap_or_default();
+        artifact = files
+            .iter()
+            .find(|(name, _)| is_primary_output_label(name))
+            .map(|(_, path)| path.clone());
+        patch = files
+            .into_iter()
+            .find(|(name, _)| name == "patch.patch")
+            .map(|(_, path)| path);
+        invocation = execution.and_then(|e| {
+            app?.dashboard_task_projections
+                .get(&run.metadata.id)?
+                .executions
+                .get(&e.sequence)?
+                .invocation
+                .as_ref()
+        });
+        if presentation.is_editing(&step.id) || execution.is_some_and(|e| e.step_id != step.id) {
+            label = Some(REVIEW_REWORK);
+        }
+        if presentation.is_editing(&step.id) {
+            error = run
+                .metadata
+                .review_submission
+                .as_ref()
+                .and_then(|s| run.metadata.step(&s.implement_step))
+                .and_then(|s| s.error.as_deref());
+        } else if presentation.state(step).0 == crate::artifacts::StepStatus::Completed {
+            error = None;
+        }
+        app.and_then(|app| {
+            presentation
+                .metrics(app, &step.id, run.metadata.updated_at)
+                .1
+        })
+    } else {
+        estimate_step_cost_result(step)
+    };
+    sections.push(step_harness_invocation_summary_text(
+        invocation,
+        label,
+        cost.as_ref(),
+    ));
     if let Some(worktree) = step_worktree_diagnostic_text_for(run, step) {
         sections.push(worktree);
     }
-    if let Some(artifact) = &step.artifact {
-        let path = run.task_dir.join(artifact);
+    if let Some(artifact) = artifact {
+        let path = run.task_dir.join(&artifact);
         sections.push(format!(
             "artifact: {artifact}\n{}",
             preview_text_file(&path, FILE_SIZE_LIMIT)
         ));
     }
-    if let Some(patch) = &step.patch {
+    if let Some(patch) = patch {
         let path = run.task_dir.join(patch);
         sections.push(format!(
             "patch: {path}\n{}",
             preview_text_file(&path, FILE_SIZE_LIMIT)
         ));
     }
-    if let Some(error) = &step.error {
+    if let Some(error) = error {
         sections.push(format!("error:\n{}", sanitize_log_text(error)));
     }
     if sections.is_empty() {
@@ -331,6 +384,36 @@ fn pooled_worktree_lease_owner_for_path(worktree: &Utf8Path) -> Option<Uuid> {
         .map(|owner| owner.task_id)
 }
 
+pub(super) fn execution_cost_details(
+    app: &TuiApp,
+    run: &RecentTask,
+    execution: &crate::artifacts::StepExecutionRecord,
+) -> Option<String> {
+    let id = run.metadata.id;
+    if ReviewPresentation::new(&run.metadata).split(&execution.step_id) {
+        let cost = app
+            .live_execution_costs
+            .get(&(id, execution.sequence))
+            .or_else(|| {
+                app.dashboard_task_projections
+                    .get(&id)?
+                    .executions
+                    .get(&execution.sequence)
+                    .map(|d| &d.cost)
+            });
+        return cost.map(step_cost_result_details);
+    }
+    app.live_step_costs
+        .get(&id)
+        .and_then(|steps| steps.get(&execution.step_id))
+        .map(step_cost_result_details)
+        .or_else(|| {
+            run.metadata
+                .step(&execution.step_id)
+                .and_then(step_cost_details)
+        })
+}
+
 pub(in crate::tui::tasks) fn step_cost_details(
     step: &crate::artifacts::StepTaskMetadata,
 ) -> Option<String> {
@@ -368,22 +451,31 @@ pub(in crate::tui::tasks) fn step_cost_result_details(cost: &UsageCostResult) ->
     lines.join("\n")
 }
 
-fn step_harness_invocation_summary_text(step: &crate::artifacts::StepTaskMetadata) -> String {
-    let Some(summary) = &step.latest_harness_invocation else {
-        return "harness invocation:\naudit unavailable".to_owned();
+fn step_harness_invocation_summary_text(
+    invocation: Option<&crate::artifacts::StepHarnessInvocationSummary>,
+    label: Option<&str>,
+    cost: Option<&UsageCostResult>,
+) -> String {
+    let Some(summary) = invocation else {
+        let mut text = "harness invocation:\naudit unavailable".to_owned();
+        if let Some(cost) = cost {
+            text.push('\n');
+            text.push_str(&step_cost_result_details(cost));
+        }
+        return text;
     };
     let mut lines = vec![
         "harness invocation:".to_owned(),
         format!(
             "status: {}  step: {}  attempt: {}  invocation: {}",
             harness_invocation_status_label(summary.status),
-            summary.step_id,
+            label.unwrap_or(&summary.step_id),
             summary.attempt,
             summary.invocation_index
         ),
     ];
     lines.push(format!("usage: {}", usage_summary_label(summary.usage)));
-    if let Some(details) = step_cost_details(step) {
+    if let Some(details) = cost.map(step_cost_result_details) {
         lines.push(details);
     }
     let mut requested = vec![format!("harness {}", summary.harness.harness_id())];

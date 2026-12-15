@@ -104,9 +104,9 @@ mod deps {
     pub(super) use crate::task_runner::{
         ActionableBlockedTaskRecovery, CheckpointSource, DisplayedConflictReview,
         StepHarnessOverride, StepSkillOverride, TaskControl, TaskEvent, TaskOptions, TaskOutcome,
-        TaskRunner, accept_checkpoint, actionable_blocked_task_recovery, answer_user_step_if_current,
-        cleanup_task, dismiss_checkpoint_for_dashboard, override_blocking_review_approval,
-        recoverable_graphless_workflow_task, reject_checkpoint,
+        TaskRunner, accept_checkpoint, actionable_blocked_task_recovery,
+        answer_user_step_if_current, cleanup_task, dismiss_checkpoint_for_dashboard,
+        override_blocking_review_approval, recoverable_graphless_workflow_task, reject_checkpoint,
     };
     pub(super) use crate::workflows::types::feature_suggestion_title_key;
     pub(super) use crate::workflows::types::{
@@ -160,6 +160,7 @@ mod projections;
 mod pty_tab;
 mod queue_status;
 mod queue_tab;
+mod review_presentation;
 mod runtime;
 mod scheduler;
 mod selectable_text;
@@ -206,6 +207,7 @@ use self::process::*;
 use self::projections::*;
 use self::pty_tab::*;
 use self::queue_status::*;
+use self::review_presentation::*;
 use self::scheduler::*;
 use self::selectable_text::*;
 use self::shared::*;

@@ -2674,7 +2674,9 @@ impl TaskRunner {
         let recover_original_patch_step =
             explicit_git_retry_original_patch_step(&store, &metadata, &graph, step_id);
         let effective_retry_step = if conflict_scope::active(&metadata, step_id) {
-            let step = graph.step(step_id).context("missing conflict review step")?;
+            let step = graph
+                .step(step_id)
+                .context("missing conflict review step")?;
             conflict_scope::retry_blocked(&store, &mut metadata, step)?;
             step_id.to_owned()
         } else {
@@ -3292,6 +3294,11 @@ impl TaskRunner {
     ) -> Result<StepDisposition> {
         let cwd = process_cwd.to_path_buf();
         let edit = metadata.review_edit(&step.id).cloned();
+        let preflight_label = if edit.is_some() {
+            "Review rework"
+        } else {
+            "Implementation"
+        };
         let retain_review =
             review_session::retain_review(step, graph, store, &options.run_options)?;
         let (base_prompt, rework_at) = render_lifecycle_prompt(step, graph, store)?;
@@ -3513,7 +3520,7 @@ impl TaskRunner {
                         if let Some(note) = prompt_note {
                             let _ = write!(
                                 request_prompt,
-                                "\n\nImplementation preflight note:\n{note}"
+                                "\n\n{preflight_label} preflight note:\n{note}"
                             );
                             preflight_note = Some(note);
                         }
@@ -3844,7 +3851,7 @@ impl TaskRunner {
                         request_prompt
                     };
                     if compact && let Some(note) = preflight_note {
-                        let _ = write!(prompt, "\n\nImplementation preflight note:\n{note}");
+                        let _ = write!(prompt, "\n\n{preflight_label} preflight note:\n{note}");
                     }
                     if harness.real_kind() == HarnessKind::Codex {
                         // Include answers recorded during this invocation that
@@ -4185,6 +4192,11 @@ impl TaskRunner {
         options: &GraphExecutionOptions,
         logs: &mut StepLogBuffer,
     ) -> Result<ImplementPreflightOutcome> {
+        let (phase, edits) = if metadata.review_edit(&step.id).is_some() {
+            ("workflow Review rework preflight", "Review rework")
+        } else {
+            ("workflow implement preflight", "implementation")
+        };
         let review_input = match conflict_scope::continuation(
             store,
             metadata,
@@ -4215,7 +4227,7 @@ impl TaskRunner {
         } else if let Some(sequence) = delivery_rework {
             let path = store.execution(sequence)?.delivery_rework_patch_path();
             logs.push_stdout(&format!(
-                "workflow implement preflight: restoring submitted delivery patch {path}"
+                "{phase}: restoring submitted delivery patch {path}"
             ));
             fs::read_to_string(&path)
                 .with_context(|| format!("reading submitted delivery patch {path}"))?
@@ -4224,7 +4236,7 @@ impl TaskRunner {
         } else {
             anyhow::ensure!(
                 GitRepo::conflicted_paths_at(cwd)?.is_empty(),
-                "Cannot capture implementation edits from an unresolved index without the original preflight patch"
+                "Cannot capture {edits} edits from an unresolved index without the original preflight patch"
             );
             let patch = GitRepo::diff_binary(cwd)?;
             // A stop between reset and apply must also preserve edits made after handoff.
@@ -4236,23 +4248,15 @@ impl TaskRunner {
         let touched_paths = GitRepo::patch_touched_paths_from_text(&patch);
 
         loop {
-            let target_head = replay.prepare_worktree(
-                repo,
-                cwd,
-                process_cwd,
-                options,
-                logs,
-                "workflow implement preflight",
-            )?;
+            let target_head =
+                replay.prepare_worktree(repo, cwd, process_cwd, options, logs, phase)?;
 
             if patch.trim().is_empty() {
-                logs.push_stdout("workflow implement preflight: no implementation edits to replay");
+                logs.push_stdout(&format!("{phase}: no {edits} edits to replay"));
                 return Ok(ImplementPreflightOutcome::Ready { prompt_note: None });
             }
 
-            logs.push_stdout(
-                "workflow implement preflight: replaying existing implementation edits",
-            );
+            logs.push_stdout(&format!("{phase}: replaying existing {edits} edits"));
             let (apply, conflicts) =
                 replay.apply(cwd, &target_head, ReplayPatch::Text(&patch), &touched_paths)?;
             logs.push_git_output(&apply);
@@ -4291,7 +4295,7 @@ impl TaskRunner {
                 conflict_scope::finish(store, metadata, step)?;
                 return Ok(ImplementPreflightOutcome::Ready {
                     prompt_note: Some(format!(
-                        "Existing implementation edits were replayed onto target HEAD {target_head} before this attempt."
+                        "Existing {edits} edits were replayed onto target HEAD {target_head} before this attempt."
                     )),
                 });
             }
@@ -4306,7 +4310,7 @@ impl TaskRunner {
                     StepAuxiliaryArtifactKind::Log,
                 )?;
                 return Ok(ImplementPreflightOutcome::Blocked(format!(
-                    "implementation preflight patch replay failed: {}",
+                    "{edits} preflight patch replay failed: {}",
                     apply.stderr.trim()
                 )));
             }
@@ -4342,7 +4346,7 @@ impl TaskRunner {
             logs.push_response(&outcome.response);
             if !outcome.resolution.resolved {
                 return Ok(ImplementPreflightOutcome::Blocked(format!(
-                    "implementation preflight conflict-resolution harness reported unresolved conflicts: {}",
+                    "{edits} preflight conflict-resolution harness reported unresolved conflicts: {}",
                     outcome.resolution.summary
                 )));
             }
@@ -4391,7 +4395,7 @@ impl TaskRunner {
             conflict_scope::finish(store, metadata, step)?;
             return Ok(ImplementPreflightOutcome::Ready {
                 prompt_note: Some(format!(
-                    "Existing implementation edits were replayed onto target HEAD {target_head}; replay conflicts were resolved before this attempt."
+                    "Existing {edits} edits were replayed onto target HEAD {target_head}; replay conflicts were resolved before this attempt."
                 )),
             });
         }
@@ -5399,12 +5403,21 @@ impl TaskRunner {
             touched_paths,
             Some(task_patch),
         );
-        let mut source_context = format!("Workflow implement preflight step: {}", step.id);
+        let editing = metadata.review_edit(&step.id).is_some();
+        let mut source_context = if editing {
+            "Workflow Review rework preflight".to_owned()
+        } else {
+            format!("Workflow implement preflight step: {}", step.id)
+        };
         Self::append_conflict_question_answers(&mut source_context, store, &step.id)?;
         let prompt_values = conflict_resolution_prompt_values(
             cwd,
             ConflictResolutionPromptInput {
-                title: "Resolve git apply conflicts before this Forgra workflow implement step runs.",
+                title: if editing {
+                    "Resolve git apply conflicts before Review rework runs."
+                } else {
+                    "Resolve git apply conflicts before this Forgra workflow implement step runs."
+                },
                 scope: &conflict_scope::scope(store, metadata, step)?,
                 source_context: Some(&source_context),
                 task_context: Some(&task_context),
@@ -5424,7 +5437,11 @@ impl TaskRunner {
             process_cwd,
             control,
             options,
-            "running git_conflict_resolution harness for implement preflight",
+            if editing {
+                "running git_conflict_resolution harness for Review rework preflight"
+            } else {
+                "running git_conflict_resolution harness for implement preflight"
+            },
             DEFAULT_CONFLICT_RESOLUTION_ARTIFACTS,
             apply_log,
         )
@@ -7038,7 +7055,10 @@ fn compact_review_feedback(review: &ReviewArtifact, feedback: &str) -> String {
     blockers.join("\n")
 }
 
-fn review_rework_implement_step(graph: &WorkflowGraph, review_step: &Step) -> Result<String> {
+pub(crate) fn review_rework_implement_step(
+    graph: &WorkflowGraph,
+    review_step: &Step,
+) -> Result<String> {
     review_step
         .required_artifacts
         .iter()
@@ -10054,8 +10074,12 @@ pub(crate) fn dismiss_checkpoint_for_dashboard(
     displayed: Option<DisplayedConflictReview>,
 ) -> Result<()> {
     let _lock = ArtifactStore::find_from(base, task_id)?.acquire_execution_lock()?;
-    let (store, mut metadata) =
-        mark_checkpoint_dismissed(base, task_id, step_id, CheckpointSource::Dashboard(displayed))?;
+    let (store, mut metadata) = mark_checkpoint_dismissed(
+        base,
+        task_id,
+        step_id,
+        CheckpointSource::Dashboard(displayed),
+    )?;
     // The dashboard reconciliation worker performs the potentially long capture.
     metadata.worktree_recovery_error = None;
     store.set_task_status(&mut metadata, TaskStatus::Blocked)
@@ -17055,6 +17079,22 @@ mod tests {
                 .as_deref(),
             Some("Review rework")
         );
+        // A JSON repair attempt does not replay the patch again.
+        let mut transcript = String::new();
+        for edit in after
+            .step_executions
+            .iter()
+            .filter(|e| e.display_label.as_deref() == Some("Review rework"))
+        {
+            transcript.push_str(&fs::read_to_string(
+                store.execution(edit.sequence)?.transcript_path(),
+            )?);
+        }
+        assert!(
+            transcript.contains("Review rework preflight"),
+            "{transcript}"
+        );
+        assert!(!transcript.contains("workflow implement preflight"));
         assert_ne!(after.review_session.unwrap().id, origin.id);
         let requests = fake.requests();
         let edits: Vec<_> = requests

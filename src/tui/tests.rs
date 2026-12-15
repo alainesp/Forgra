@@ -1,6 +1,7 @@
 mod antigravity;
 mod antigravity_limits;
 mod banked_reset;
+mod review_rework;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -101,6 +102,7 @@ use super::panes::*;
 use super::process::*;
 use super::projections::*;
 use super::pty_tab::*;
+use super::review_presentation::*;
 use super::runtime::{
     COMPOSER_PASTE_ENTER_GUARD, ComposerPlainEnterPasteGuard, handle_terminal_event,
     handle_terminal_event_batch_direct,
@@ -3211,7 +3213,7 @@ fn task_detail_and_cost_views_price_saved_gpt_63_astra_usage() {
     let mut app = test_app(root);
     app.refresh_tasks();
     let run = app.recent_task(metadata.id).unwrap();
-    let detail = selected_step_artifact_text_for(run, 0);
+    let detail = selected_step_artifact_text_for(run, 0, Some(&app));
     assert!(
         detail.lines().any(|line| line == "Step cost: $0.80"),
         "{detail}"
@@ -8451,6 +8453,7 @@ fn startup_recovery_preserves_dirty_pooled_worktree_until_cleanup_releases_lease
             task_dir: store.root().to_path_buf(),
         },
         0,
+        None,
     );
     assert!(
         detail.contains("interrupted before startup recovery"),
@@ -10237,7 +10240,11 @@ fn conflict_scope_dialog_offers_explicit_approval_retry_and_stop() {
         original_sha256: Some(hash),
         repair_execution: None,
     };
-    metadata.step_mut("git").unwrap().retry_state.conflict_review = Some(review);
+    metadata
+        .step_mut("git")
+        .unwrap()
+        .retry_state
+        .conflict_review = Some(review);
     store.replace_metadata(&metadata).unwrap();
     let mut app = test_app(root);
     app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
@@ -11020,6 +11027,22 @@ fn review_session_checklist_keyboard_mouse_and_unavailable() {
         let staged = store.read_metadata().unwrap().review_submission.unwrap();
         assert_eq!(staged.note, "note");
         assert_eq!(staged.selected_indices, [1]);
+        let mut editing = store.read_metadata().unwrap();
+        editing.review_submission.as_mut().unwrap().phase =
+            crate::artifacts::ReviewSessionPhase::Editing;
+        editing.step_mut("review").unwrap().reset_for_retry();
+        editing.step_mut("implement").unwrap().mark_running(None);
+        let attempt = editing.step("implement").unwrap().attempts;
+        editing.record_step_execution_start("implement", attempt, OffsetDateTime::now_utc());
+        editing.set_status(TaskStatus::Running);
+        store.replace_metadata(&editing).unwrap();
+        store
+            .write_prompt("implement", "edit selected issue")
+            .unwrap();
+        app.refresh_tasks();
+        show_dashboard_for_modal(&mut app);
+        let frame = render_to_text(&mut app, 130, 30);
+        assert!(frame.contains(REVIEW_REWORK), "{frame}");
         drop(app);
         assert_review_session_failure_controls(&root, &store);
     }
@@ -11089,6 +11112,12 @@ fn assert_review_session_failure_controls(root: &Utf8Path, store: &ArtifactStore
     let queued = store.read_metadata().unwrap();
     assert!(queued.review_submission.is_none());
     assert_eq!(queued.status, TaskStatus::Queued);
+    let view = ReviewPresentation::new(&queued);
+    assert!(!view.is_editing("review"));
+    assert_eq!(
+        view.state(queued.step("implement").unwrap()).0,
+        StepStatus::Pending
+    );
 }
 
 #[test]
@@ -19745,7 +19774,7 @@ fn task_detail_shows_latest_harness_invocation_summary_and_audit_artifact() {
         task_dir: store.root().to_path_buf(),
     };
 
-    let detail = selected_step_artifact_text_for(&run, 0);
+    let detail = selected_step_artifact_text_for(&run, 0, None);
     assert_eq!(detail.matches("model 5.5").count(), 2);
     let mut conflicting = run.clone();
     conflicting.metadata.steps[0]
@@ -19753,7 +19782,7 @@ fn task_detail_shows_latest_harness_invocation_summary_and_audit_artifact() {
         .as_mut()
         .unwrap()
         .actual_model = Some("GPT 5.5".into());
-    let compared = selected_step_artifact_text_for(&conflicting, 0);
+    let compared = selected_step_artifact_text_for(&conflicting, 0, None);
     assert!(compared.contains("model gpt-5.5"));
     assert!(compared.contains("actual: model GPT 5.5"));
     assert!(detail.contains("effort xhigh"));

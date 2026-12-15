@@ -661,24 +661,12 @@ impl TuiApp {
             return;
         };
         match (entry, active_task_key) {
-            (TaskOutputEntry::Folder { label, .. }, _) => {
+            (TaskOutputEntry::Folder { label, key, .. }, _) => {
                 let mut text = format!("Select a file under {}.", sanitize_plain_text(label));
                 if let Some(run) = run
-                    && let Some(execution) = run
-                        .metadata
-                        .step_executions
-                        .iter()
-                        .find(|e| e.execution_dir == *label)
-                    && let Some(details) = self
-                        .live_step_costs
-                        .get(&run.metadata.id)
-                        .and_then(|steps| steps.get(&execution.step_id))
-                        .map(step_cost_result_details)
-                        .or_else(|| {
-                            run.metadata
-                                .step(&execution.step_id)
-                                .and_then(step_cost_details)
-                        })
+                    && let Some(sequence) = key.strip_prefix("exec:").and_then(|s| s.parse().ok())
+                    && let Some(execution) = run.metadata.execution(sequence)
+                    && let Some(details) = execution_cost_details(self, run, execution)
                 {
                     text = format!("{details}\n\n{text}");
                 }
@@ -974,20 +962,31 @@ impl TuiApp {
             left_index += 1;
         }
 
+        let presentation = ReviewPresentation::new(&run.metadata);
         let items = run
             .metadata
             .steps
             .iter()
             .map(|step| {
+                let (status, attempts) = presentation.state(step);
+                let editing = presentation.is_editing(&step.id);
                 ListItem::new(Line::from(vec![
                     Span::styled(
-                        format!("{:?}", step.status),
-                        Style::default().fg(step_color(step.status, self.palette)),
+                        if editing && run.metadata.status == TaskStatus::Stopped {
+                            "Stopped".into()
+                        } else {
+                            format!("{status:?}")
+                        },
+                        Style::default().fg(step_color(status, self.palette)),
                     ),
                     Span::raw(format!(
                         "  {}  attempts: {}",
-                        step_display_name(&step.id),
-                        step.attempts
+                        if editing {
+                            REVIEW_REWORK
+                        } else {
+                            step_display_name(&step.id)
+                        },
+                        attempts
                     )),
                 ]))
             })
@@ -1031,7 +1030,7 @@ impl TuiApp {
             actions_area,
         );
 
-        let artifact = selected_step_artifact_text_for(run, selected_step);
+        let artifact = selected_step_artifact_text_for(run, selected_step, Some(self));
         frame.render_widget(
             Paragraph::new(artifact)
                 .block(panel_block("Artifact / patch", self.palette))
@@ -1145,11 +1144,37 @@ impl TuiApp {
     }
 
     pub(super) fn open_dashboard_task_step_output_tab(&mut self, task_id: Uuid, step_id: &str) {
+        let target = self.recent_task(task_id).and_then(|run| {
+            let presentation = ReviewPresentation::new(&run.metadata);
+            let execution = presentation.executions(step_id).next_back()?;
+            Some((
+                execution.sequence,
+                presentation.is_editing(step_id) && execution_is_running_or_waiting(run, execution),
+            ))
+        });
+        if let Some((_, true)) = target
+            && let Some((&key, _)) = self
+                .active_tasks
+                .iter()
+                .find(|(_, task)| task.task_id == Some(task_id))
+        {
+            self.open_or_focus_active_task_output(key);
+            if let Some(tab_id) = self.active_tasks[&key].tab_id
+                && let Some(tab) = self.tab_mut_by_id(tab_id)
+                && let MainTabKind::ActiveTask(active) = &mut tab.kind
+            {
+                active.output.expanded_folders.clear();
+                active.follow_tail = true;
+                active.output_selection_locked = false;
+                active.output.focus = TaskOutputFocus::Content;
+            }
+            return;
+        }
         let Some(tab_id) = self.open_dashboard_task_output_tab(task_id) else {
             return;
         };
-        if self.step_has_selectable_task_output(task_id, step_id) {
-            self.expand_step_and_select_primary_output(tab_id, step_id);
+        if let Some((sequence, _)) = target {
+            self.expand_execution_and_select_primary_output(tab_id, sequence);
         } else {
             self.select_default_task_output(tab_id);
         }
@@ -1184,7 +1209,6 @@ impl TuiApp {
         }
     }
 
-    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn open_or_focus_active_task_output(&mut self, task_key: TaskKey) {
         let Some(active) = self.active_tasks.get(&task_key) else {
             return;
@@ -3007,7 +3031,7 @@ impl TuiApp {
         }
     }
 
-    fn expand_step_and_select_primary_output(&mut self, tab_id: u64, step_id: &str) {
+    fn expand_execution_and_select_primary_output(&mut self, tab_id: u64, sequence: u32) {
         let Some(task_id) = self.tab_by_id(tab_id).and_then(|tab| match &tab.kind {
             MainTabKind::Task(run) => Some(run.task_id),
             _ => None,
@@ -3017,10 +3041,7 @@ impl TuiApp {
         let Some(recent) = self.recent_task(task_id) else {
             return;
         };
-        let Some(folder_key) = task_output_folder_key_for_step(recent, step_id) else {
-            return;
-        };
-        let expanded = BTreeSet::from([folder_key]);
+        let expanded = BTreeSet::from([execution_folder_key(sequence)]);
         let entries = task_output_entries(recent, &expanded);
         let index = entries
             .iter()
@@ -3030,8 +3051,12 @@ impl TuiApp {
                     matches!(entry, TaskOutputEntry::File { label, .. } if is_primary_output_label(label))
                 })
             })
-            .or_else(|| entries.iter().position(|entry| !entry.is_folder()))
-            .unwrap_or(0);
+            .or_else(|| entries.iter().position(|entry| matches!(entry, TaskOutputEntry::File { label, .. } if label == "transcript.md")))
+            .or_else(|| entries.iter().position(|entry| !entry.is_folder()));
+        let Some(index) = index else {
+            self.select_default_task_output(tab_id);
+            return;
+        };
         if let Some(tab) = self.tab_mut_by_id(tab_id)
             && let MainTabKind::Task(run) = &mut tab.kind
         {
@@ -3042,23 +3067,6 @@ impl TuiApp {
             run.output.selected = index;
             run.output.focus = TaskOutputFocus::Content;
         }
-    }
-
-    fn step_has_selectable_task_output(&self, task_id: Uuid, step_id: &str) -> bool {
-        let Some(run) = self.recent_task(task_id) else {
-            return false;
-        };
-        let Some(folder_key) = task_output_folder_key_for_step(run, step_id) else {
-            return false;
-        };
-        let expanded = BTreeSet::from([folder_key]);
-        task_output_entries(run, &expanded).iter().any(|entry| {
-            matches!(
-                entry,
-                TaskOutputEntry::File { step_id: id, .. }
-                    | TaskOutputEntry::LiveTranscript { step_id: id, .. } if id == step_id
-            )
-        })
     }
 }
 
@@ -3220,15 +3228,6 @@ fn task_event_batch_bytes(event: &TaskEvent) -> usize {
     }
 }
 
-fn task_output_folder_key_for_step(run: &RecentTask, step_id: &str) -> Option<String> {
-    run.metadata
-        .step_executions
-        .iter()
-        .rev()
-        .find(|execution| execution.step_id == step_id)
-        .map(|execution| execution_folder_key(execution.sequence))
-}
-
 fn toggle_folder_expansion(
     expanded_steps: &mut BTreeSet<String>,
     folder_key: &str,
@@ -3346,7 +3345,6 @@ fn tab_displays_task_output(tab: &MainTab, task_id: Uuid) -> bool {
     matches!(&tab.kind, MainTabKind::Task(run) if run.task_id == task_id)
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
 fn tab_matches_active_task(tab: &MainTab, task_key: TaskKey, task_id: Option<Uuid>) -> bool {
     matches!(
         &tab.kind,

@@ -256,6 +256,10 @@ Every finding blocks approval. The checklist starts fully checked and shows the 
 - Esc hides the entire dialog, including the feedback editor. Choose **Resume** to return to the checklist with your selections, then choose either rework button to continue editing your note. If the task is busy, the editor keeps your draft so you can retry with Enter. Unsubmitted drafts expire when the TUI restarts or a new Review arrives.
 - **Continue** (`C` or `A`) overrides the entire blocking review immediately, including unchecked findings. Its warning follows the task into queue delivery. **Block** (`S`) leaves the task blocked.
 
+During same-session editing, the dashboard and archived cards show **Review rework** in the Review position. Implement keeps its completed result, time and cost. Tests waits for a rerun. Review rework shows the time and cost of this round of edits, including retries. Its label survives clarification, interruption and restart. **Send to Implement** switches back to ordinary implementation.
+
+Click **Review rework** for the live transcript. After editing succeeds, **Review** shows its accumulated time and cost including the edits. Click it for the edit result until the next Review starts. Click **Implement** for its latest ordinary output. The artifact browser keeps the original findings and each editing attempt in separate numbered folders.
+
 Each new Review can report skipped findings again. [Workflow prompts](workflows.md#implementation-and-review-prompts) use the saved selection on retry and resume. Custom rework templates can omit findings or feedback. Review history is empty whenever any finding was unchecked.
 
 ## Backlog

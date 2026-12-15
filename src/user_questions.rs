@@ -14,6 +14,7 @@ pub(crate) const USER_QUESTION_NOTES_DESCRIPTION: &str =
     "Provide the answer in notes or type it in the CLI.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct QueuedUserQuestion {
     pub(crate) task_id: Uuid,
     pub(crate) step_id: String,
@@ -268,19 +269,6 @@ mod tests {
             description: description.to_owned(),
             recommended,
         }
-    }
-
-    #[test]
-    fn reads_legacy_workspace_trust_question() {
-        let queued: QueuedUserQuestion = serde_json::from_value(json!({
-            "task_id":Uuid::nil(), "step_id":"plan", "question":"Trust workspace?",
-            "presentation":{"kind":"question"}, "question_kind":"antigravity_workspace_trust", "output_schema":{}
-        })).unwrap();
-        assert_eq!(
-            queued.question_kind,
-            Some(HarnessQuestionKind::AntigravityWorkspaceTrust)
-        );
-        assert!(!queued.question_kind.unwrap().is_acp());
     }
 
     #[test]

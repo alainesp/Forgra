@@ -39,14 +39,12 @@ impl Drop for TaskExecutionLock {
 pub struct ArtifactStore {
     root: Utf8PathBuf,
     task_id: Uuid,
-    transcript_format: TaskTranscriptFormat,
 }
 
 #[derive(Debug, Clone)]
 pub struct ExecutionArtifactStore {
     task_root: Utf8PathBuf,
     record: StepExecutionRecord,
-    transcript_format: TaskTranscriptFormat,
 }
 
 fn execution_patch_path(root: &Utf8Path, record: &StepExecutionRecord) -> Utf8PathBuf {
@@ -84,7 +82,7 @@ impl ExecutionArtifactStore {
 
     /// Append a complete event without reading or coalescing earlier stream chunks.
     pub(crate) fn append_complete_transcript_event(&self, event: &TranscriptEvent) -> Result<()> {
-        let encoded = encode_transcript_event_for_format(event, self.transcript_format)?;
+        let encoded = encode_transcript_event(event)?;
         append_text_file(&self.transcript_path(), &encoded)
     }
 
@@ -117,12 +115,9 @@ impl ExecutionArtifactStore {
 
 impl ArtifactStore {
     fn load_execution_v1(root: Utf8PathBuf, task_id: Uuid) -> Result<Self> {
-        let mut store = Self {
-            root,
-            task_id,
-            transcript_format: TaskTranscriptFormat::LegacyV2,
-        };
-        store.transcript_format = store.ensure_execution_layout_task()?.transcript_format;
+        let store = Self { root, task_id };
+        let metadata = store.ensure_execution_layout_task()?;
+        store.validate_history(&metadata)?;
         Ok(store)
     }
 
@@ -130,7 +125,6 @@ impl ArtifactStore {
         ExecutionArtifactStore {
             task_root: self.root.clone(),
             record,
-            transcript_format: self.transcript_format,
         }
     }
 
@@ -139,7 +133,6 @@ impl ArtifactStore {
         let store = Self {
             root,
             task_id: metadata.id,
-            transcript_format: metadata.transcript_format,
         };
         let _lock = store.acquire_metadata_write_lock()?;
         store.ensure_metadata_matches_store(metadata)?;
@@ -785,33 +778,6 @@ impl ArtifactStore {
         ))
     }
 
-    pub fn append_step_transcript_artifact(
-        &self,
-        step_id: &str,
-        attempt: u32,
-        stdout: &str,
-        stderr: &str,
-    ) -> Result<String> {
-        let path = self
-            .acquire_execution_for_write(step_id, Some(attempt))?
-            .transcript_path();
-        let is_new = !path.exists();
-        ensure_parent_dir(path.as_std_path())?;
-        use std::io::Write as _;
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
-        if is_new {
-            writeln!(file, "# {step_id} Transcript\n")?;
-        }
-        writeln!(file, "## Attempt {attempt}\n")?;
-        write_transcript_stream_section(&mut file, "stdout", stdout)?;
-        write_transcript_stream_section(&mut file, "stderr", stderr)?;
-        file.flush()?;
-        Ok(relative_to_task(&self.root, &path))
-    }
-
     pub fn ensure_attempt_transcript_artifact(
         &self,
         step_id: &str,
@@ -834,13 +800,15 @@ impl ArtifactStore {
         if text.is_empty() {
             return Ok(());
         }
-        let path = self
-            .acquire_execution_for_write(step_id, Some(attempt))?
-            .transcript_path();
-        append_text_file(
-            &path,
-            &format!("{}{text}{TRANSCRIPT_END_MARKER}", kind.marker()),
-        )
+        let event = match kind {
+            TranscriptStreamKind::Stdout => TranscriptEvent::agent(text),
+            TranscriptStreamKind::Stderr => TranscriptEvent::tool_output(
+                Some("harness/stderr".into()),
+                Some("harness".into()),
+                text,
+            ),
+        };
+        self.append_attempt_transcript_event(step_id, attempt, &event)
     }
 
     pub(crate) fn append_attempt_transcript_event(
@@ -852,10 +820,8 @@ impl ArtifactStore {
         let path = self
             .acquire_execution_for_write(step_id, Some(attempt))?
             .transcript_path();
-        let encoded = encode_transcript_event_for_format(event, self.transcript_format)?;
-        if try_coalesce_attempt_transcript_event(&path, event, self.transcript_format)
-            .unwrap_or(false)
-        {
+        let encoded = encode_transcript_event(event)?;
+        if try_coalesce_attempt_transcript_event(&path, event)? {
             return Ok(());
         }
         append_text_file(&path, &encoded)
@@ -1382,7 +1348,7 @@ impl ArtifactStore {
     fn ensure_execution_layout_task(&self) -> Result<TaskMetadata> {
         let path = self.metadata_path();
         let metadata = super::json::read_task_metadata(&path).map_err(|error| {
-            match error.downcast::<UnsupportedHarness>() {
+            match error.downcast::<UnsupportedRecord>() {
                 Ok(unsupported) => unsupported.into(),
                 Err(error) => error.context(format!(
                     "reading task '{}' under the execution-v1 storage layout",
@@ -1407,14 +1373,6 @@ impl ArtifactStore {
                 "metadata task id '{}' does not match store task '{}'",
                 metadata.id,
                 self.task_id
-            );
-        }
-        if metadata.transcript_format != self.transcript_format {
-            bail!(
-                "cannot change task '{}' transcript format from {:?} to {:?}",
-                self.task_id,
-                self.transcript_format,
-                metadata.transcript_format
             );
         }
         metadata.validate_execution_identities()
@@ -1493,7 +1451,7 @@ impl ArtifactStore {
         let base = self.storage_base()?;
         let parent_store = match ArtifactStore::find_from(&base, parent_subtask.parent_task_id) {
             Ok(store) => store,
-            Err(error) if error.is::<UnsupportedHarness>() => return Ok(()),
+            Err(error) if error.is::<UnsupportedRecord>() => return Ok(()),
             Err(error) => return Err(error),
         };
         parent_store.mutate_current_metadata(|parent| {
@@ -1615,6 +1573,161 @@ impl ArtifactStore {
         Ok(entries)
     }
 
+    pub(super) fn validate_scanned_history(root: &Utf8Path, metadata: &TaskMetadata) -> Result<()> {
+        metadata
+            .validate_execution_identities()
+            .map_err(|error| UnsupportedRecord(format!("{root}: {error:#}")))?;
+        Self {
+            root: root.to_owned(),
+            task_id: metadata.id,
+        }
+        .validate_history(metadata)
+    }
+
+    fn validate_history(&self, metadata: &TaskMetadata) -> Result<()> {
+        for entry in self.root.read_dir_utf8()? {
+            let entry = entry?;
+            if entry.file_name().starts_with("acp-") && entry.path().extension() == Some("json") {
+                crate::harness_adapters::AcpRecovery::validate_record(entry.path())?;
+            }
+        }
+        let mut tests_indexes = std::collections::HashSet::new();
+        for (sequence, dir) in self.numbered_record_dirs(metadata) {
+            if !dir.try_exists()? {
+                continue;
+            }
+            let execution = sequence.and_then(|seq| metadata.execution(seq));
+            for entry in dir.read_dir_utf8()? {
+                let entry = entry?;
+                let path = entry.path();
+                let name = entry.file_name();
+                let validate_owner = |step: &str| -> Result<()> {
+                    if step == "checks" || execution.is_none_or(|e| e.step_id != step) {
+                        return Err(
+                            UnsupportedRecord(format!("{path}: inconsistent step {step}")).into(),
+                        );
+                    }
+                    Ok(())
+                };
+                match name {
+                    "review.session.json"
+                    | "review-edit.session.json"
+                    | "review-edit.pause.json" => {
+                        crate::harness_adapters::AcpRecovery::validate_record(path)?;
+                        continue;
+                    }
+                    GIT_CONFLICT_CONTINUATION_FILE => {
+                        read_json::<GitConflictResolutionContinuation>(path)?;
+                        continue;
+                    }
+                    "post_conflict_tests.json" => {
+                        read_json::<crate::workflows::types::RunTestsResult>(path)?;
+                        continue;
+                    }
+                    "transcript.md" => {
+                        let bytes = fs::read(path).with_context(|| format!("reading {path}"))?;
+                        super::transcript::validate_transcript_format(
+                            &String::from_utf8_lossy(&bytes),
+                            path,
+                        )?;
+                        continue;
+                    }
+                    "output.json" => {
+                        let value: Value = read_json(path)?;
+                        if let Some(step) =
+                            execution.and_then(|e| metadata.graph.as_ref()?.step(&e.step_id))
+                            && !step.output_schema.is_null()
+                        {
+                            validate_json(&value, &step.output_schema)
+                                .map_err(|error| UnsupportedRecord(format!("{path}: {error}")))?;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                if name == "post_conflict_checks.json" {
+                    return Err(UnsupportedRecord(path.to_string()).into());
+                }
+                if name == "harness-invocations.json" {
+                    read_json::<Vec<HarnessInvocationAudit>>(path)?;
+                    continue;
+                }
+                let Some((prefix, _)) = super::records::numbered_json_name(name) else {
+                    continue;
+                };
+                match prefix {
+                    "question" => {
+                        let question =
+                            read_json::<crate::user_questions::QueuedUserQuestion>(path)?;
+                        if question.task_id != metadata.id
+                            || sequence
+                                .and_then(|seq| metadata.execution(seq))
+                                .is_some_and(|e| e.step_id != question.step_id)
+                        {
+                            return Err(UnsupportedRecord(format!(
+                                "{path}: inconsistent question identity"
+                            ))
+                            .into());
+                        }
+                    }
+                    PlanRevision::PREFIX => {
+                        read_json::<PlanRevision>(path)?;
+                    }
+                    ReviewRework::PREFIX => {
+                        let record = read_json::<ReviewRework>(path)?;
+                        let review: crate::workflows::types::ReviewResultV3 =
+                            serde_json::from_value(record.review)
+                                .map_err(|error| UnsupportedRecord(format!("{path}: {error}")))?;
+                        if review.blockers.len() > 20
+                            || review
+                                .blockers
+                                .iter()
+                                .any(|blocker| blocker.issue.trim().is_empty())
+                            || record.selected_indices.is_some_and(|indices| {
+                                indices.iter().any(|i| *i >= review.blockers.len())
+                            })
+                        {
+                            return Err(UnsupportedRecord(format!(
+                                "{path}: invalid review selection"
+                            ))
+                            .into());
+                        }
+                    }
+                    TestRework::PREFIX => {
+                        let record = read_json::<TestRework>(path)?;
+                        if record.tests_step == "checks" || !tests_indexes.insert(record.index) {
+                            return Err(UnsupportedRecord(format!(
+                                "{path}: invalid test rework identity"
+                            ))
+                            .into());
+                        }
+                        serde_json::from_value::<crate::workflows::types::RunTestsResult>(
+                            record.tests,
+                        )
+                        .map_err(|error| UnsupportedRecord(format!("{path}: {error}")))?;
+                    }
+                    FailureRetry::PREFIX => {
+                        validate_owner(&read_json::<FailureRetry>(path)?.step)?;
+                    }
+                    StepRetryFeedback::PREFIX => {
+                        validate_owner(&read_json::<StepRetryFeedback>(path)?.step)?;
+                    }
+                    StepUserAnswer::PREFIX => {
+                        validate_owner(&read_json::<StepUserAnswer>(path)?.step)?;
+                    }
+                    "event" => {
+                        read_json::<TaskHistoryEvent>(path)?;
+                    }
+                    "check-rework" | "dependency-check" => {
+                        return Err(UnsupportedRecord(path.to_string()).into());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn scan_records<T: DeserializeOwned + NumberedJsonRecord>(
         &self,
         metadata: &TaskMetadata,
@@ -1714,7 +1827,6 @@ fn update_step_pointer(
 }
 
 fn preserve_user_owned_metadata_fields(metadata: &mut TaskMetadata, current: TaskMetadata) {
-    metadata.transcript_format = current.transcript_format;
     metadata.labels = current.labels;
     metadata.favorite = current.favorite;
 }
@@ -1746,18 +1858,23 @@ fn latest_prefixed_file(dir: &Utf8Path, prefix: &str) -> Option<Utf8PathBuf> {
     Utf8PathBuf::from_path_buf(latest?.1).ok()
 }
 
-fn try_coalesce_attempt_transcript_event(
-    path: &Utf8Path,
-    event: &TranscriptEvent,
-    format: TaskTranscriptFormat,
-) -> Result<bool> {
+fn try_coalesce_attempt_transcript_event(path: &Utf8Path, event: &TranscriptEvent) -> Result<bool> {
     if !path.exists() {
         return Ok(false);
     }
-    let source =
-        fs::read_to_string(path).with_context(|| format!("reading attempt transcript {}", path))?;
-    let Some(coalesced) = coalesced_attempt_transcript_source(&source, event, format)? else {
+    let bytes = fs::read(path).with_context(|| format!("reading attempt transcript {path}"))?;
+    // Never rewrite a torn UTF-8 tail with replacement characters.
+    let Ok(source) = std::str::from_utf8(&bytes) else {
+        super::transcript::validate_transcript_format(&String::from_utf8_lossy(&bytes), path)?;
         return Ok(false);
+    };
+    let coalesced = match coalesced_attempt_transcript_source(source, event) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Ok(false),
+        Err(_) => {
+            super::transcript::validate_transcript_format(source, path)?;
+            return Ok(false);
+        }
     };
     write_atomic_text(path, &coalesced)
         .with_context(|| format!("replacing coalesced attempt transcript {}", path))?;
@@ -1767,14 +1884,10 @@ fn try_coalesce_attempt_transcript_event(
 fn coalesced_attempt_transcript_source(
     source: &str,
     event: &TranscriptEvent,
-    format: TaskTranscriptFormat,
 ) -> Result<Option<String>> {
     let Some(block) = final_transcript_event_block(source)? else {
         return Ok(None);
     };
-    if !block.lossless_body {
-        return Ok(None);
-    }
     let mut previous = block.event;
     if !previous.coalesces_with(event) {
         return Ok(None);
@@ -1783,7 +1896,7 @@ fn coalesced_attempt_transcript_source(
 
     let mut replaced = String::with_capacity(source.len().saturating_add(event.body().len()));
     replaced.push_str(&source[..block.range.start]);
-    replaced.push_str(&encode_transcript_event_for_format(&previous, format)?);
+    replaced.push_str(&encode_transcript_event(&previous)?);
     Ok(Some(replaced))
 }
 
@@ -1814,37 +1927,6 @@ fn append_text_file(path: &Utf8Path, text: &str) -> Result<()> {
     file.write_all(text.as_bytes())?;
     file.flush()?;
     Ok(())
-}
-
-fn write_transcript_stream_section(file: &mut fs::File, label: &str, text: &str) -> Result<()> {
-    use std::io::Write as _;
-    writeln!(file, "### {label}")?;
-    if text.is_empty() {
-        writeln!(file, "\n_No {label} captured._\n")?;
-        return Ok(());
-    }
-    let fence = markdown_code_fence(text);
-    writeln!(file, "\n{fence}text")?;
-    write!(file, "{text}")?;
-    if !text.ends_with('\n') {
-        writeln!(file)?;
-    }
-    writeln!(file, "{fence}\n")?;
-    Ok(())
-}
-
-fn markdown_code_fence(text: &str) -> String {
-    let mut longest = 0;
-    let mut current = 0;
-    for ch in text.chars() {
-        if ch == '`' {
-            current += 1;
-            longest = longest.max(current);
-        } else {
-            current = 0;
-        }
-    }
-    "`".repeat(longest.max(2) + 1)
 }
 
 #[cfg(test)]

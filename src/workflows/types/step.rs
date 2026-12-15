@@ -15,6 +15,7 @@ use super::outputs::CommitMessage;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum StepKind {
     #[default]
     Harness,
@@ -28,8 +29,8 @@ pub enum StepKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "id", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum ToolSpec {
-    #[serde(alias = "run_checks")]
     RunTests {
         commands: Vec<Vec<String>>,
     },
@@ -41,13 +42,11 @@ pub enum ToolSpec {
         patch_artifact: String,
         commit_intent_artifact: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[serde(alias = "checks_artifact")]
         tests_artifact: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary_artifact: Option<String>,
     },
     Git {
-        #[serde(alias = "checks_step")]
         tests_step: String,
         commands: Vec<Vec<String>>,
     },
@@ -66,6 +65,7 @@ impl ToolSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UserQuestion {
     pub prompt: String,
     #[serde(default)]
@@ -73,6 +73,7 @@ pub struct UserQuestion {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UserQuestionOption {
     pub label: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -83,6 +84,7 @@ pub struct UserQuestionOption {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum UserQuestionPresentation {
     #[default]
     Question,
@@ -107,6 +109,7 @@ pub enum UserQuestionPresentation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RetryPolicy {
     pub structured_repair_retries: u32,
     pub process_retries: u32,
@@ -131,17 +134,14 @@ impl Default for RetryPolicy {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Step {
     pub id: String,
     pub description: String,
-    #[serde(default)]
     pub kind: StepKind,
-    #[serde(default)]
     pub harness: HarnessKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_role: Option<HarnessRole>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub harness_profile_role: Option<HarnessRole>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill: Option<String>,
     /// Stable key into the production prompt catalog. The catalog is the only
@@ -165,7 +165,6 @@ pub struct Step {
     pub timeout_seconds: u64,
     pub retries: RetryPolicy,
     pub permission: PermissionPosture,
-    #[serde(default)]
     pub automation: StepAutomationMode,
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_no_changes: bool,
@@ -300,11 +299,6 @@ impl Step {
         self
     }
 
-    pub fn with_harness_profile_role(mut self, role: HarnessRole) -> Self {
-        self.harness_profile_role = Some(role);
-        self
-    }
-
     pub fn with_skill(mut self, skill: impl Into<String>) -> Self {
         self.skill = Some(skill.into());
         self
@@ -367,9 +361,7 @@ impl Step {
             return Some(StepCheckpointKind::WorkflowPlan);
         }
         match self.output_type_title() {
-            Some("ReviewResult" | "ReviewResultV2" | "ReviewResultV3") => {
-                Some(StepCheckpointKind::ReviewResult)
-            }
+            Some("ReviewResultV3") => Some(StepCheckpointKind::ReviewResult),
             _ => None,
         }
     }
@@ -404,7 +396,6 @@ impl Step {
             kind,
             harness: HarnessKind::Codex,
             harness_role: None,
-            harness_profile_role: None,
             skill: None,
             prompt_catalog_id: prompt_catalog_id.into(),
             run_after: Vec::new(),
@@ -485,7 +476,7 @@ mod tests {
     use serde_json::json;
 
     use super::super::graph::WorkflowGraph;
-    use super::super::outputs::{CommitIntent, GateResult, ReviewResult, RunTestsResult};
+    use super::super::outputs::{CommitIntent, GateResult, ReviewResultV3, RunTestsResult};
     use super::*;
 
     fn test_step(id: &str) -> Step {
@@ -540,7 +531,7 @@ mod tests {
 
     #[test]
     fn step_accessors_cover_kind_labels_tool_specs_and_review_checkpoints() {
-        let harness = Step::harness::<ReviewResult>(
+        let harness = Step::harness::<ReviewResultV3>(
             "review",
             HarnessKind::FakeCodex,
             "review",
@@ -709,7 +700,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_step_legacy_key_is_ignored() {
+    fn stale_step_keys_are_rejected() {
         let step = Step::harness::<CommitIntent>(
             "commit_intent",
             HarnessKind::FakeAntigravity,
@@ -725,20 +716,6 @@ mod tests {
         value["agent"] = json!("fake_opencode");
         value["harness_strategy"] = json!("prompt");
         value["bypass_policy"] = json!("use_task_prompt");
-        let parsed: Step = serde_json::from_value(value).unwrap();
-        assert_eq!(parsed.harness, HarnessKind::FakeAntigravity);
-        assert!(
-            serde_json::to_value(&parsed)
-                .unwrap()
-                .get("bypass_policy")
-                .is_none()
-        );
-
-        let mut stale_only = serde_json::to_value(&step).unwrap();
-        stale_only.as_object_mut().unwrap().remove("harness");
-        stale_only["agent"] = json!("fake_claude");
-        stale_only["harness_strategy"] = json!("headless_pty");
-        let parsed: Step = serde_json::from_value(stale_only).unwrap();
-        assert_eq!(parsed.harness, HarnessKind::Codex);
+        assert!(serde_json::from_value::<Step>(value).is_err());
     }
 }

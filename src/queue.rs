@@ -119,17 +119,13 @@ fn queue_test_infrastructure_failure_reason(result: &TestCommandResult) -> Optio
             queue_test_command_display(result)
         ));
     }
-    if output_lower.contains("queue tests timed out after")
-        || output_lower.contains("queue checks timed out after")
-    {
+    if output_lower.contains("queue tests timed out after") {
         return Some(format!(
             "queue test '{}' timed out",
             queue_test_command_display(result)
         ));
     }
-    if output_lower.contains("failed to launch queue test")
-        || output_lower.contains("failed to launch queue check")
-    {
+    if output_lower.contains("failed to launch queue test") {
         return Some(queue_test_failure_excerpt(
             result,
             "queue test command failed to launch",
@@ -190,6 +186,7 @@ fn queue_test_failure_excerpt(result: &TestCommandResult, fallback: &str) -> Str
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum QueueItemStatus {
     Pending,
     Running,
@@ -229,6 +226,7 @@ impl QueueItemStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum QueuePhase {
     Queued,
     WaitingForConfirmation,
@@ -244,7 +242,6 @@ pub enum QueuePhase {
     ResolvingConflicts,
     Staging,
     GeneratingCommitMessage,
-    #[serde(alias = "checks")]
     Tests,
     Committing,
     Completed,
@@ -295,6 +292,7 @@ pub struct QueueRecoveryReport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum QueueTaskDeliveryDestination {
     CurrentBranch {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -383,6 +381,7 @@ impl QueueTaskDeliveryDestination {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum QueueItemKind {
     TaskDelivery {
         #[serde(rename = "task_id")]
@@ -393,7 +392,6 @@ pub enum QueueItemKind {
     GitCommand {
         args: Vec<String>,
         queue_commit: bool,
-        #[serde(default)]
         stage_all: bool,
     },
     SelectedPathsCommit {
@@ -406,10 +404,8 @@ pub enum QueueItemKind {
     RemotePush {
         #[serde(rename = "task_id")]
         task_id: Uuid,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        apply_item_id: Option<Uuid>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        target: Option<RemotePushTarget>,
+        apply_item_id: Uuid,
+        target: RemotePushTarget,
     },
 }
 
@@ -422,12 +418,14 @@ pub struct RemotePushTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
+#[serde(deny_unknown_fields)]
 enum PushBranch {
     Resolved(RemoteBranch),
     FromDelivery { source_ref: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RemoteBranch {
     remote: String,
     branch_ref: String,
@@ -516,31 +514,6 @@ impl RemoteBranch {
 }
 
 impl RemotePushTarget {
-    fn legacy(repo: &GitRepo, commit: &str) -> Result<Self> {
-        if !Self::valid_commit_id(commit) {
-            bail!("invalid delivered commit ID");
-        }
-        let refs = run_git_at(
-            &repo.root,
-            [
-                "for-each-ref",
-                "--points-at",
-                commit,
-                "--format=%(HEAD)%09%(refname)",
-                "refs/heads/",
-            ],
-        )?;
-        let mut refs = refs.lines();
-        let source_ref = refs
-            .next()
-            .and_then(|line| line.strip_prefix("*\t"))
-            .filter(|_| refs.next().is_none())
-            .with_context(|| {
-                format!("cannot determine the branch of this older delivery at {commit}")
-            })?;
-        Ok(Self::from_delivery(source_ref, commit))
-    }
-
     fn from_delivery(source_ref: &str, commit: &str) -> Self {
         Self {
             branch: PushBranch::FromDelivery {
@@ -589,6 +562,7 @@ impl RemotePushTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum QueueItemSource {
     User {
         label: String,
@@ -605,10 +579,10 @@ pub enum QueueItemSource {
 pub type QueueCommitMessage = CommitMessage;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QueueConflictResolutionMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_head: Option<String>,
-    #[serde(default)]
     pub attempt_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pooled_worktree_path: Option<Utf8PathBuf>,
@@ -639,6 +613,7 @@ fn conflict_question_text(question: &HarnessUserQuestion) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DirectTargetConflict {
     operation: DirectConflictOperation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -647,12 +622,12 @@ pub struct DirectTargetConflict {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QueueTaskDeliveryRehearsalMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_head_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_head: Option<String>,
-    #[serde(default)]
     pub attempt_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pooled_worktree_path: Option<Utf8PathBuf>,
@@ -665,6 +640,7 @@ pub struct QueueTaskDeliveryRehearsalMetadata {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QueueItem {
     pub id: Uuid,
     pub kind: QueueItemKind,
@@ -677,7 +653,6 @@ pub struct QueueItem {
     pub started_at: Option<OffsetDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<OffsetDateTime>,
-    #[serde(default)]
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_snapshot: Option<Box<PromptSnapshot>>,
@@ -693,13 +668,12 @@ pub struct QueueItem {
     pub ai_conflict_recovery_conflicted_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    #[serde(default)]
     pub confirmed: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QueueState {
-    #[serde(default)]
     pub paused: bool,
 }
 
@@ -930,6 +904,7 @@ pub struct QueueStore {
 struct QueueItemScan {
     items: Vec<QueueItem>,
     quarantined: usize,
+    unsupported: Vec<String>,
 }
 
 impl QueueStore {
@@ -983,8 +958,28 @@ impl QueueStore {
         Ok(self.list_items_with_quarantine()?.items)
     }
 
+    pub(crate) fn list_items_for_cli(&self) -> Result<Vec<QueueItem>> {
+        let scan = self.list_items_with_quarantine()?;
+        if !scan.unsupported.is_empty() {
+            eprintln!(
+                "skipped {} unsupported queue item(s): {}",
+                scan.unsupported.len(),
+                scan.unsupported.join(", ")
+            );
+        }
+        Ok(scan.items)
+    }
+
     fn list_items_for_drain(&self) -> Result<Vec<QueueItem>> {
         let scan = self.list_items_with_quarantine()?;
+        if !scan.unsupported.is_empty() {
+            return Err(crate::artifacts::UnsupportedRecord(format!(
+                "queue drain paused for {} unsupported item(s): {}",
+                scan.unsupported.len(),
+                scan.unsupported.join(", ")
+            ))
+            .into());
+        }
         if scan.quarantined > 0 {
             bail!(
                 "queue drain stopped because {} corrupt queue item JSON file(s) were quarantined",
@@ -1000,10 +995,12 @@ impl QueueStore {
             return Ok(QueueItemScan {
                 items: Vec::new(),
                 quarantined: 0,
+                unsupported: Vec::new(),
             });
         }
         let mut items = Vec::new();
         let mut quarantined = 0;
+        let mut unsupported = Vec::new();
         for entry in fs::read_dir(&items_dir).with_context(|| format!("reading {items_dir}"))? {
             let entry = entry?;
             if !entry.file_type()?.is_file() {
@@ -1013,22 +1010,85 @@ impl QueueStore {
             if path.extension() != Some("json") {
                 continue;
             }
-            match read_json::<QueueItem>(&path) {
+            match self.load_item(&path) {
                 Ok(item) => items.push(item),
+                Err(error) if !error.is::<serde_json::Error>() => {
+                    unsupported.push(format!("{error:#}"))
+                }
                 Err(error) => {
                     quarantined += 1;
                     quarantine_corrupt_json(&path, "queue item", &error);
                 }
             }
         }
+        if !unsupported.is_empty() {
+            tracing::warn!(
+                "skipped {} unsupported queue item(s): {}",
+                unsupported.len(),
+                unsupported.join(", ")
+            );
+        }
         Ok(QueueItemScan {
+            unsupported,
             items: order_queue_items(items),
             quarantined,
         })
     }
 
+    fn load_item(&self, path: &Utf8Path) -> Result<QueueItem> {
+        let item: QueueItem = read_json(path)?;
+        if matches!(&item.kind, QueueItemKind::TaskDelivery { step, .. } if step == "checks") {
+            return Err(crate::artifacts::UnsupportedRecord(format!(
+                "{path}: obsolete task delivery step checks"
+            ))
+            .into());
+        }
+        if path.file_stem() != Some(item.id.to_string().as_str()) || item.prompt_snapshot.is_none()
+        {
+            return Err(crate::artifacts::UnsupportedRecord(format!(
+                "{path}: missing prompt snapshot or invalid queue item identity"
+            ))
+            .into());
+        }
+        if let Some(replay) = &item.task_delivery_rehearsal
+            && replay.target_replay_started
+        {
+            for (field, value) in [
+                ("target_head_ref", replay.target_head_ref.as_deref()),
+                ("base_head", replay.base_head.as_deref()),
+                (
+                    "rehearsed_patch_path",
+                    replay
+                        .rehearsed_patch_path
+                        .as_ref()
+                        .map(|path| path.as_str()),
+                ),
+            ] {
+                if value.is_none_or(|value| value.trim().is_empty()) {
+                    return Err(crate::artifacts::UnsupportedRecord(format!(
+                        "{path}: missing task_delivery_rehearsal.{field} for started replay"
+                    ))
+                    .into());
+                }
+            }
+        }
+        let pause = self.logs_dir().join(format!("{}-acp.json", item.id));
+        for sidecar in [
+            pause.with_extension("session.json"),
+            pause.with_extension("answer.json"),
+            pause,
+        ] {
+            if sidecar.try_exists()? {
+                // A broken sidecar must never cause the queue item itself to be quarantined.
+                crate::harness_adapters::AcpRecovery::validate_record(&sidecar)
+                    .map_err(|error| anyhow!("invalid recovery data for {path}: {error:#}"))?;
+            }
+        }
+        Ok(item)
+    }
+
     pub fn read_item(&self, id: Uuid) -> Result<QueueItem> {
-        read_json(self.item_path(id))
+        self.load_item(&self.item_path(id))
     }
 
     pub fn write_item(&self, item: &QueueItem) -> Result<()> {
@@ -1038,6 +1098,9 @@ impl QueueStore {
 
     fn persist_item(&self, item: &QueueItem) -> Result<()> {
         let mut item = redacted_queue_item_for_persistence(item);
+        if self.item_path(item.id).try_exists()? {
+            item.prompt_snapshot = self.read_item(item.id)?.prompt_snapshot;
+        }
         if item.prompt_snapshot.is_none() {
             let catalog = PromptCatalog::load_from_owner(&self.base)?;
             item.prompt_snapshot = Some(Box::new(catalog.snapshot_for_workflow("__queue")));
@@ -1063,7 +1126,7 @@ impl QueueStore {
             QueueDrainLockAttempt::Busy(_busy) => return Ok(0),
         };
         let mut changed = 0;
-        for mut item in self.list_items()? {
+        for mut item in self.list_items_for_drain()? {
             let warnings = filter_obsolete_codex_trust_warnings(&item.warnings, evaluation);
             if warnings == item.warnings {
                 continue;
@@ -1109,6 +1172,7 @@ impl QueueStore {
         }
         match read_json(&path) {
             Ok(state) => Ok(state),
+            Err(error) if !error.is::<serde_json::Error>() => Err(error),
             Err(error) => {
                 quarantine_corrupt_json(&path, "queue state", &error);
                 Ok(QueueState::default())
@@ -1118,6 +1182,7 @@ impl QueueStore {
 
     pub fn set_paused(&self, paused: bool) -> Result<QueueState> {
         self.ensure()?;
+        self.read_state()?;
         let state = QueueState { paused };
         write_json(self.state_path(), &state)?;
         Ok(state)
@@ -1144,7 +1209,7 @@ impl QueueStore {
 
     pub fn recover_interrupted(&self) -> Result<usize> {
         let mut count = 0;
-        for mut item in self.list_items()? {
+        for mut item in self.list_items_for_drain()? {
             if item.status == QueueItemStatus::Running {
                 item.mark_interrupted();
                 self.write_item(&item)?;
@@ -1731,7 +1796,6 @@ fn order_queue_items(mut items: Vec<QueueItem>) -> Vec<QueueItem> {
         .collect::<Vec<_>>();
 
     let mut linked_pushes_by_apply = BTreeMap::<Uuid, Vec<QueueItem>>::new();
-    let mut unlinked_pushes_by_apply = BTreeMap::<Uuid, Vec<QueueItem>>::new();
     let mut remaining_pushes = Vec::new();
     for item in items {
         let Some((task_id, apply_item_id)) = (match &item.kind {
@@ -1745,35 +1809,11 @@ fn order_queue_items(mut items: Vec<QueueItem>) -> Vec<QueueItem> {
             continue;
         };
 
-        if let Some(apply_item_id) = apply_item_id {
-            if apply_items
-                .iter()
-                .any(|(item_id, _, _)| *item_id == apply_item_id)
-            {
-                linked_pushes_by_apply
-                    .entry(apply_item_id)
-                    .or_default()
-                    .push(item);
-            } else {
-                remaining_pushes.push(item);
-            }
-            continue;
-        }
-
-        let matching_apply = apply_items
+        if apply_items
             .iter()
-            .rev()
-            .find(|(_, apply_task_id, created_at)| {
-                *apply_task_id == task_id && *created_at <= item.created_at
-            })
-            .or_else(|| {
-                apply_items
-                    .iter()
-                    .find(|(_, apply_task_id, _)| *apply_task_id == task_id)
-            })
-            .map(|(item_id, _, _)| *item_id);
-        if let Some(apply_item_id) = matching_apply {
-            unlinked_pushes_by_apply
+            .any(|(item_id, id, _)| *item_id == apply_item_id && *id == task_id)
+        {
+            linked_pushes_by_apply
                 .entry(apply_item_id)
                 .or_default()
                 .push(item);
@@ -1790,16 +1830,12 @@ fn order_queue_items(mut items: Vec<QueueItem>) -> Vec<QueueItem> {
         if let Some(linked_pushes) = linked_pushes_by_apply.remove(&item_id) {
             pushes.extend(linked_pushes);
         }
-        if let Some(unlinked_pushes) = unlinked_pushes_by_apply.remove(&item_id) {
-            pushes.extend(unlinked_pushes);
-        }
         if !pushes.is_empty() {
             pushes.sort_by_key(|push| push.created_at);
             ordered.extend(pushes);
         }
     }
     remaining_pushes.extend(linked_pushes_by_apply.into_values().flatten());
-    remaining_pushes.extend(unlinked_pushes_by_apply.into_values().flatten());
     remaining_pushes.sort_by_key(|item| item.created_at);
     ordered.extend(remaining_pushes);
     ordered
@@ -1915,7 +1951,7 @@ pub struct TaskDeliveryReconciliationReport {
 pub fn task_has_any_prior_delivery_item(base: &Utf8Path, task_id: Uuid) -> Result<bool> {
     let store = QueueStore::new(base.to_path_buf());
     Ok(store
-        .list_items()?
+        .list_items_for_drain()?
         .iter()
         .any(|item| delivery_queue_item_matches(item, task_id)))
 }
@@ -1930,7 +1966,7 @@ pub fn reconcile_pending_task_deliveries(
     }
 
     let queue_store = QueueStore::new(base.to_path_buf());
-    let queue_items = queue_store.list_items()?;
+    let queue_items = queue_store.list_items_for_drain()?;
     for entry in fs::read_dir(&tasks_dir).with_context(|| format!("reading {tasks_dir}"))? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
@@ -2026,7 +2062,7 @@ pub fn cancel_active_task_delivery_items_for_task(
     warning: &str,
 ) -> Result<Vec<Uuid>> {
     let store = QueueStore::new(base.to_path_buf());
-    let items = store.list_items()?;
+    let items = store.list_items_for_drain()?;
     let running = items
         .iter()
         .filter(|item| {
@@ -2094,6 +2130,10 @@ fn enqueue_task_delivery(
     step: impl Into<String>,
     destination: QueueTaskDeliveryDestination,
 ) -> Result<Uuid> {
+    let step = step.into();
+    if step == "checks" {
+        bail!("obsolete task delivery step checks");
+    }
     let store = QueueStore::new(base.to_path_buf());
     store.ensure()?;
     let _lock = store.acquire_task_delivery_enqueue_lock()?;
@@ -2112,7 +2152,7 @@ fn enqueue_task_delivery(
     let mut item = QueueItem::new(
         QueueItemKind::TaskDelivery {
             task_id,
-            step: step.into(),
+            step,
             destination: destination.clone(),
         },
         QueueItemSource::Task { task_id },
@@ -2201,7 +2241,7 @@ fn validate_task_delivery_enqueue_request(
         .read_metadata()
         .with_context(|| format!("reading task {task_id} metadata"))?;
     validate_task_delivery_metadata_basics(&metadata)?;
-    let queue_items = queue_store.list_items()?;
+    let queue_items = queue_store.list_items_for_drain()?;
     let state = classify_task_delivery_for_metadata(&run_store, &metadata, &queue_items);
     match state {
         TaskDeliveryState::Ready | TaskDeliveryState::InFlight { .. } => Ok(state),
@@ -2818,6 +2858,7 @@ enum TaskDeliveryFinishOutcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 enum DirectConflictOperation {
     Rebase,
     Merge,
@@ -2893,6 +2934,7 @@ enum DirectRecoveryValidationPhase {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DirectRecoveryScopeSnapshot {
     dirty_paths: BTreeMap<String, String>,
 }
@@ -3057,6 +3099,8 @@ impl QueueExecutor {
             }
         };
         let _drain_lock = acquired_lock.lock;
+        self.store.list_items_for_drain()?;
+        self.store.read_state()?;
         if acquired_lock.recovered_stale {
             self.store.recover_interrupted()?;
         }
@@ -3090,6 +3134,18 @@ impl QueueExecutor {
             // running must always finish, even if the caller defers new work.
             if !can_start() {
                 return Ok(report);
+            }
+            if matches!(
+                item.kind,
+                QueueItemKind::TaskDelivery { .. }
+                    | QueueItemKind::RemotePush { .. }
+                    | QueueItemKind::RemoteSync { .. }
+                    | QueueItemKind::GitCommand {
+                        queue_commit: true,
+                        ..
+                    }
+            ) {
+                crate::runtime_config::check_launch_harness_settings(&self.store.base)?;
             }
             self.mark_running(&mut item)?;
             #[cfg(test)]
@@ -3155,60 +3211,31 @@ impl QueueExecutor {
             bail!("expected a task delivery");
         };
         let items = self.store.list_items_for_drain()?;
-        // Queue ordering also associates older pushes that predate apply_item_id.
-        let existing = items
-            .into_iter()
-            .skip_while(|item| item.id != apply.id)
-            .skip(1)
-            .take_while(|item| matches!(item.kind, QueueItemKind::RemotePush { .. }))
-            .find(|item| match item.kind {
-                QueueItemKind::RemotePush {
-                    task_id: id,
-                    apply_item_id,
-                    ..
-                } => id == *task_id && apply_item_id.is_none_or(|id| id == apply.id),
-                _ => false,
-            });
+        if items.iter().any(|item| matches!(item.kind, QueueItemKind::RemotePush { task_id: id, apply_item_id, .. } if id == *task_id && apply_item_id == apply.id)) {
+            return Ok(());
+        }
         let enabled = destination.remote_push_after_current_branch_delivery(
             self.options.remote_push_after_task_delivery,
         );
-        match &existing {
-            Some(item) if item.status != QueueItemStatus::Pending => return Ok(()),
-            Some(item)
-                if matches!(
-                    item.kind,
-                    QueueItemKind::RemotePush {
-                        target: Some(_),
-                        ..
-                    }
-                ) =>
-            {
-                return Ok(());
-            }
-            None if !enabled => return Ok(()),
-            _ => {}
+        if !enabled {
+            return Ok(());
         }
         let kind = QueueItemKind::RemotePush {
             task_id: *task_id,
-            apply_item_id: Some(apply.id),
+            apply_item_id: apply.id,
             target: apply
                 .task_delivery_rehearsal
                 .as_ref()
                 .and_then(|replay| replay.target_head_ref.as_deref())
-                .map(|branch| RemotePushTarget::from_delivery(branch, commit)),
+                .map(|branch| RemotePushTarget::from_delivery(branch, commit))
+                .context("missing delivery branch identity")?,
         };
-        let push = match existing {
-            Some(mut item) => {
-                item.kind = kind;
-                item
-            }
-            None => QueueItem::new(
-                kind,
-                QueueItemSource::System {
-                    reason: format!("after delivering task {task_id}"),
-                },
-            ),
-        };
+        let push = QueueItem::new(
+            kind,
+            QueueItemSource::System {
+                reason: format!("after delivering task {task_id}"),
+            },
+        );
         self.store.write_item(&push)?;
         self.store
             .append_log(push.id, "queued remote push for delivered commit")
@@ -3383,13 +3410,6 @@ impl QueueExecutor {
         let repo = GitRepo::require(self.store.base())?;
         let QueueItemKind::RemotePush { target, .. } = &mut item.kind else {
             bail!("expected a remote push");
-        };
-        let target = match target {
-            Some(target) => target,
-            None => target.insert(
-                RemotePushTarget::legacy(&repo, &commit.sha)
-                    .inspect_err(|_| item.status = QueueItemStatus::Blocked)?,
-            ),
         };
         if let PushBranch::FromDelivery { source_ref } = &target.branch {
             target.branch = PushBranch::Resolved(
@@ -3934,6 +3954,12 @@ impl QueueExecutor {
         }
 
         let repo = GitRepo::require(self.store.base())?;
+        if queue_commit {
+            crate::runtime_config::check_repo_launch_harness_settings(
+                &repo.root,
+                self.store.base(),
+            )?;
+        }
         if self
             .try_continue_existing_direct_target_resolution(item, &repo, Some(&args))
             .await?
@@ -4435,12 +4461,13 @@ impl QueueExecutor {
             return Ok(false);
         }
         let base_head = self.validate_started_replay_base_head(item)?;
-        if let Some(source_ref) = item
+        let source_ref = item
             .task_delivery_rehearsal
             .as_ref()
             .and_then(|r| r.target_head_ref.as_deref())
-            && run_git_at(&repo.root, ["rev-parse", "--symbolic-full-name", "HEAD"])?.trim()
-                != source_ref
+            .context("missing delivery branch identity")?;
+        if run_git_at(&repo.root, ["rev-parse", "--symbolic-full-name", "HEAD"])?.trim()
+            != source_ref
         {
             let reason = format!("restore the delivery checkout to {source_ref} before retrying");
             self.block_started_task_delivery_recovery(item, &reason)?;
@@ -7284,9 +7311,9 @@ mod tests {
         );
         let mut stale_value = serde_json::to_value(&item).unwrap();
         stale_value["high_risk"] = json!(false);
-        let decoded = serde_json::from_value::<QueueItem>(stale_value).unwrap();
-        assert!(decoded.is_high_risk());
-        assert!(decoded.needs_confirmation());
+        assert!(serde_json::from_value::<QueueItem>(stale_value).is_err());
+        assert!(item.is_high_risk());
+        assert!(item.needs_confirmation());
 
         let safe_item = QueueItem::new(
             QueueItemKind::GitCommand {
@@ -7906,7 +7933,7 @@ mod tests {
         .unwrap();
         let mut metadata = TaskMetadata::new("workflow", root.clone(), None, TaskKind::Workflow, 1);
         metadata.status = TaskStatus::Completed;
-        metadata.graph = Some(WorkflowGraph::new(vec![step.clone()]).unwrap());
+        metadata.set_test_graph(WorkflowGraph::new(vec![step.clone()]).unwrap());
         metadata.steps = vec![crate::artifacts::StepTaskMetadata::pending(&step)];
         metadata.steps[0].warnings.push(
             "read-only step 'tests' modified git-visible files in the workflow worktree: 1 created, 0 modified, 0 deleted"
@@ -7937,7 +7964,7 @@ mod tests {
                 .to_owned();
         let mut metadata = TaskMetadata::new("workflow", root.clone(), None, TaskKind::Workflow, 1);
         metadata.status = TaskStatus::Completed;
-        metadata.graph = Some(WorkflowGraph::new(vec![step.clone()]).unwrap());
+        metadata.set_test_graph(WorkflowGraph::new(vec![step.clone()]).unwrap());
         metadata.steps = vec![crate::artifacts::StepTaskMetadata::pending(&step)];
         metadata.steps[0].warnings.push(warning.clone());
         let store = ArtifactStore::create(&root, &metadata).unwrap();
@@ -8825,7 +8852,8 @@ mod tests {
                 })
                 .with_github_api(api.clone())
                 .with_options(QueueExecutorOptions {
-                    remote_push_after_task_delivery: read_remote_push_after_task_delivery(&root),
+                    remote_push_after_task_delivery: read_remote_push_after_task_delivery(&root)
+                        .unwrap(),
                     ..QueueExecutorOptions::default()
                 })
                 .drain()
@@ -8967,7 +8995,7 @@ mod tests {
         );
 
         store.cancel_item(explicit_off.id).unwrap();
-        let explicit_on = QueueItem::new(
+        let mut explicit_on = QueueItem::new(
             QueueItemKind::TaskDelivery {
                 task_id,
                 step: crate::artifacts::FINAL_PATCH_SELECTOR.to_owned(),
@@ -8975,6 +9003,10 @@ mod tests {
             },
             QueueItemSource::Task { task_id },
         );
+        explicit_on.task_delivery_rehearsal = Some(QueueTaskDeliveryRehearsalMetadata {
+            target_head_ref: Some("refs/heads/main".to_owned()),
+            ..Default::default()
+        });
         let explicit_on_id = explicit_on.id;
         store.write_item(&explicit_on).unwrap();
         QueueExecutor::new(root.clone(), HarnessAdapterMap::new())
@@ -8986,7 +9018,7 @@ mod tests {
                 item.kind,
                 QueueItemKind::RemotePush {
                     task_id: item_task_id,
-                    apply_item_id: Some(apply_item_id), ..
+                    apply_item_id, ..
                 } if item_task_id == task_id && apply_item_id == explicit_on_id
             )
         }));
@@ -9043,7 +9075,7 @@ mod tests {
             items[1].kind,
             QueueItemKind::RemotePush {
                 task_id: item_task_id,
-                apply_item_id: Some(apply_item_id), ..
+                apply_item_id, ..
             } if item_task_id == task_id && apply_item_id == apply.id
         ));
         assert!(matches!(items[2].kind, QueueItemKind::GitCommand { .. }));
@@ -9106,8 +9138,8 @@ mod tests {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(pushes, vec![Some(first_id)]);
-        assert!(!pushes.contains(&Some(duplicate_id)));
+        assert_eq!(pushes, vec![first_id]);
+        assert!(!pushes.contains(&duplicate_id));
     }
 
     #[test]
@@ -9133,8 +9165,8 @@ mod tests {
         let mut old_push = QueueItem::new(
             QueueItemKind::RemotePush {
                 task_id,
-                apply_item_id: None,
-                target: None,
+                apply_item_id: reworked.id,
+                target: RemotePushTarget::from_delivery("refs/heads/main", &"a".repeat(40)),
             },
             QueueItemSource::System {
                 reason: "after delivering task".to_owned(),
@@ -9156,6 +9188,10 @@ mod tests {
         );
         fresh.created_at = now + time::Duration::seconds(2);
         fresh.updated_at = fresh.created_at;
+        fresh.task_delivery_rehearsal = Some(QueueTaskDeliveryRehearsalMetadata {
+            target_head_ref: Some("refs/heads/main".to_owned()),
+            ..Default::default()
+        });
         let fresh_id = fresh.id;
         store.write_item(&fresh).unwrap();
 
@@ -9193,7 +9229,7 @@ mod tests {
             items[fresh_index + 1].kind,
             QueueItemKind::RemotePush {
                 task_id: item_task_id,
-                apply_item_id: Some(apply_item_id), ..
+                apply_item_id, ..
             } if item_task_id == task_id && apply_item_id == fresh_id
         ));
         assert_eq!(items[fresh_index + 1].status, QueueItemStatus::Pending);
@@ -9205,7 +9241,7 @@ mod tests {
                         item.kind,
                         QueueItemKind::RemotePush {
                             task_id: item_task_id,
-                            apply_item_id: Some(apply_item_id), ..
+                            apply_item_id, ..
                         } if item_task_id == task_id && apply_item_id == fresh_id
                     )
                 })
@@ -9243,8 +9279,11 @@ mod tests {
         let push = QueueItem::new(
             QueueItemKind::RemotePush {
                 task_id: metadata.id,
-                apply_item_id: None,
-                target: None,
+                apply_item_id: Uuid::new_v4(),
+                target: RemotePushTarget::from_delivery(
+                    run_git_at(&root, ["symbolic-ref", "HEAD"]).unwrap().trim(),
+                    &repo.head_sha().unwrap(),
+                ),
             },
             QueueItemSource::System {
                 reason: "test".to_owned(),
@@ -9265,11 +9304,7 @@ mod tests {
         let upstream = crate::git::run_git_at(&root, ["rev-parse", "@{upstream}"]).unwrap();
         assert_eq!(head.trim(), upstream.trim());
         let push = queue_store.read_item(push_id).unwrap();
-        let QueueItemKind::RemotePush {
-            target: Some(target),
-            ..
-        } = &push.kind
-        else {
+        let QueueItemKind::RemotePush { target, .. } = &push.kind else {
             panic!("expected a pinned push target");
         };
         assert_eq!(target.commit, head.trim());
@@ -9601,8 +9636,8 @@ mod tests {
         let push = QueueItem::new(
             QueueItemKind::RemotePush {
                 task_id: metadata.id,
-                apply_item_id: None,
-                target: None,
+                apply_item_id: Uuid::new_v4(),
+                target: RemotePushTarget::from_delivery("refs/heads/main", &"a".repeat(40)),
             },
             QueueItemSource::System {
                 reason: "test".to_owned(),
@@ -9920,7 +9955,7 @@ mod tests {
             1,
         );
         metadata.status = TaskStatus::Completed;
-        metadata.graph = Some(graph.clone());
+        metadata.set_test_graph(graph.clone());
         let worktree = repo.create_worktree(metadata.id, "implement").unwrap();
         fs::write(worktree.join("README.md"), "workflow message\n").unwrap();
         let patch = GitRepo::diff_binary(&worktree).unwrap();
@@ -10006,7 +10041,7 @@ mod tests {
             1,
         );
         metadata.status = TaskStatus::Completed;
-        metadata.graph = Some(graph.clone());
+        metadata.set_test_graph(graph.clone());
         let worktree = repo.create_worktree(metadata.id, "implement").unwrap();
         fs::write(worktree.join("README.md"), "recorded artifact message\n").unwrap();
         let patch = GitRepo::diff_binary(&worktree).unwrap();
@@ -12190,22 +12225,9 @@ mod tests {
     }
 
     #[test]
-    fn historical_queue_tests_classify_infrastructure_with_exit_codes() {
-        assert_eq!(
-            serde_json::from_str::<QueuePhase>(r#""checks""#).unwrap(),
-            QueuePhase::Tests
-        );
+    fn queue_phase_rejects_obsolete_names() {
+        assert!(serde_json::from_str::<QueuePhase>(r#""checks""#).is_err());
         assert_eq!(serde_json::to_value(QueuePhase::Tests).unwrap(), "tests");
-        for message in [
-            "failed to launch queue check",
-            "queue checks timed out after 2 seconds",
-        ] {
-            let result = failed_queue_tests(vec!["tool"], Some(1), "", message);
-            assert!(matches!(
-                classify_queue_test_failure(&result),
-                Some(QueueTestFailureClassification::Infrastructure { .. })
-            ));
-        }
     }
 
     #[test]
@@ -12441,7 +12463,7 @@ mod tests {
             input: None,
             image_attachments: Vec::new(),
         });
-        metadata.graph = Some(graph);
+        metadata.set_test_graph(graph);
         store
             .write_markdown_artifact("plan", "## Plan\n- preserve target and task edits")
             .unwrap();
@@ -13211,7 +13233,7 @@ mod tests {
             pooled_worktree_path: Some(root.join(".forgra").join("worktrees").join("pooled")),
             rehearsed_patch_path: Some(patch_path.clone()),
             failure_reason: Some("staging failed".to_owned()),
-            target_head_ref: None,
+            target_head_ref: Some(format!("refs/heads/{}", current_branch(&root))),
             target_replay_started: true,
         });
         queue_store.write_item(&item).unwrap();
@@ -13882,7 +13904,7 @@ mod tests {
             pooled_worktree_path: None,
             rehearsed_patch_path: Some(rehearsed_patch_path.clone()),
             failure_reason: None,
-            target_head_ref: None,
+            target_head_ref: Some(format!("refs/heads/{}", current_branch(root))),
             target_replay_started: true,
         });
         if running {
@@ -14491,7 +14513,7 @@ mod tests {
         let mut metadata =
             TaskMetadata::new("workflow", root.to_path_buf(), None, TaskKind::Workflow, 1);
         metadata.status = TaskStatus::Completed;
-        metadata.graph = Some(graph.clone());
+        metadata.set_test_graph(graph.clone());
         metadata.steps = graph
             .steps()
             .iter()
@@ -14666,6 +14688,157 @@ mod tests {
             &store.items_dir(),
             &format!("{corrupt_id}.json")
         ));
+    }
+
+    #[tokio::test]
+    async fn unsupported_started_replay_cannot_recover_or_change_checkout() {
+        let (_temp, root) = temp_git_repo();
+        let (store, metadata) = completed_workflow_apply_fixture(&root, "incomplete replay\n");
+        let (queue, id, _) = persist_dirty_started_replay_queue_item(
+            &root,
+            &store,
+            &metadata,
+            "Incomplete replay",
+            None,
+        );
+        let path = queue.item_path(id);
+        let item: serde_json::Value = read_json(&path).unwrap();
+        let repo = GitRepo::require(&root).unwrap();
+        let head = repo.head_sha().unwrap();
+        let snapshot = status_and_index_snapshot(&root);
+        for field in ["target_head_ref", "base_head", "rehearsed_patch_path"] {
+            let mut value = item.clone();
+            value["task_delivery_rehearsal"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field)
+                .unwrap();
+            write_json(&path, &value).unwrap();
+            let bytes = fs::read(&path).unwrap();
+            let error = queue.read_item(id).unwrap_err();
+            assert!(error.is::<crate::artifacts::UnsupportedRecord>());
+            assert!(error.to_string().contains(field));
+            assert!(queue.recover_interrupted().is_err());
+            assert!(
+                QueueExecutor::new(root.clone(), HarnessAdapterMap::new())
+                    .drain()
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert_eq!(repo.head_sha().unwrap(), head);
+            assert_eq!(status_and_index_snapshot(&root), snapshot);
+        }
+    }
+
+    #[tokio::test]
+    async fn obsolete_delivery_selector_pauses_queue_before_git() {
+        let (_temp, root) = temp_git_repo();
+        let store = QueueStore::new(root.clone());
+        let task_id = Uuid::new_v4();
+        assert!(enqueue_task_commit(&root, task_id, "checks").is_err());
+        assert!(store.list_items().unwrap().is_empty());
+        let item = QueueItem::new(
+            QueueItemKind::TaskDelivery {
+                task_id,
+                step: "final".into(),
+                destination: QueueTaskDeliveryDestination::current_branch_default_push(),
+            },
+            QueueItemSource::Task { task_id },
+        );
+        store.write_item(&item).unwrap();
+        let path = store.item_path(item.id);
+        let mut value: serde_json::Value = read_json(&path).unwrap();
+        value["kind"]["step"] = json!("checks");
+        write_json(&path, &value).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let error = QueueExecutor::new(root, HarnessAdapterMap::new())
+            .drain()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("checks"));
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn queued_git_commit_retry_validates_settings_before_staging_or_git() {
+        let (_temp, root) = temp_git_repo();
+        let store = QueueStore::new(root.clone());
+        let mut item = QueueItem::new(
+            QueueItemKind::GitCommand {
+                args: vec!["branch".into(), "unexpected".into()],
+                queue_commit: true,
+                stage_all: true,
+            },
+            QueueItemSource::User {
+                label: "retry".into(),
+            },
+        );
+        item.status = QueueItemStatus::Failed;
+        store.write_item(&item).unwrap();
+        store.retry_item(item.id).unwrap();
+        write_json(
+            crate::artifacts::forgra_root(&root).join("config.json"),
+            &json!({"queue":{"checks":[]}}),
+        )
+        .unwrap();
+        fs::write(root.join("example.txt"), "unstaged").unwrap();
+        let before = status_and_index_snapshot(&root);
+        let error = QueueExecutor::new(root.clone(), HarnessAdapterMap::new())
+            .drain()
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("checks"));
+        assert_eq!(status_and_index_snapshot(&root), before);
+        assert!(!root.join(".git/refs/heads/unexpected").exists());
+        assert_eq!(
+            store.read_item(item.id).unwrap().status,
+            QueueItemStatus::Pending
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_item_prevents_recovery_and_git_without_hiding_valid_items() {
+        let (_temp, root) = temp_git_repo();
+        let store = QueueStore::new(root.clone());
+        let pending_item = QueueItem::new(
+            QueueItemKind::GitCommand {
+                args: vec!["branch".into(), "unexpected".into()],
+                queue_commit: false,
+                stage_all: false,
+            },
+            QueueItemSource::User {
+                label: "pending".into(),
+            },
+        );
+        store.write_item(&pending_item).unwrap();
+        let pending = pending_item.id;
+        let invalid = enqueue_git_command(&root, vec!["status".into()], false).unwrap();
+        let path = store.item_path(invalid);
+        let item = store.read_item(invalid).unwrap();
+        let mut value: serde_json::Value = read_json(&path).unwrap();
+        value["kind"]["unknown"] = json!(true);
+        write_json(&path, &value).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert!(
+            store
+                .read_item(invalid)
+                .unwrap_err()
+                .is::<crate::artifacts::UnsupportedRecord>()
+        );
+        assert!(store.write_item(&item).is_err());
+        assert!(store.recover_interrupted().is_err());
+        let error = QueueExecutor::new(root.clone(), HarnessAdapterMap::new())
+            .drain()
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains(path.as_str()));
+        let items = store.list_items().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, pending);
+        assert_eq!(items[0].status, QueueItemStatus::Pending);
+        assert!(!root.join(".git/refs/heads/unexpected").exists());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
     #[tokio::test]

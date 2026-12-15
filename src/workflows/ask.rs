@@ -98,7 +98,6 @@ mod tests {
         assert_eq!(step.permission, PermissionPosture::ReadOnly);
         assert_eq!(step.harness, HarnessKind::Codex);
         assert_eq!(step.harness_role, Some(HarnessRole::WorkflowAsk));
-        assert_eq!(step.harness_profile_role, None);
         assert_eq!(step.automation, StepAutomationMode::Automatic);
         assert_eq!(step.artifact_format, StepArtifactFormat::Markdown);
         assert!(step.timeout().is_zero());

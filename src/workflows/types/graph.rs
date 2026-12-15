@@ -24,6 +24,7 @@ pub struct WorkflowGraph {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WorkflowGraphWire {
     steps: Vec<Step>,
     #[serde(default)]

@@ -15,22 +15,6 @@ pub const PROMPT_OVERRIDES_VERSION: u32 = 3;
 pub const PROMPT_SNAPSHOT_VERSION: u32 = 2;
 pub const PROMPTS_FILE: &str = "prompts.json";
 const DEFAULT_VALUE_LIMIT: usize = 64 * 1024;
-const RETIRED_PROMPT_IDS: &[&str] = &[
-    "workflow.plan_implement_review.review",
-    "workflow.plan_implement_review.review_v2",
-    "workflow.__auto_learn.auto_learn",
-    "workflow.__auto_learn.review",
-    "workflow.__auto_learn.git",
-    "workflow.triage.research",
-    "workflow.triage.classification",
-    "workflow.triage.triage",
-    "tui.backlog.triage",
-    "workflow.__subtask_planner.plan_subtasks",
-];
-
-pub(crate) fn is_retired_prompt_id(id: &str) -> bool {
-    RETIRED_PROMPT_IDS.contains(&id)
-}
 const STRUCTURAL_VARIABLES: &[&str] = &["prompt", "schema"];
 
 pub const COMMON_VARIABLES: &[&str] = &[
@@ -48,8 +32,6 @@ pub const COMMON_VARIABLES: &[&str] = &[
     "test_commands",
     "tests_result",
     "review_result",
-    "review_findings",
-    "review_verdict",
     "required_artifacts",
     "previous_plan",
     "plan_revision_feedback",
@@ -108,6 +90,7 @@ pub const COMMON_VARIABLES: &[&str] = &[
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum PromptRiskLevel {
     Low,
     Elevated,
@@ -125,6 +108,7 @@ impl PromptRiskLevel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PromptVariable {
     pub name: String,
     pub description: String,
@@ -133,6 +117,7 @@ pub struct PromptVariable {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PromptDefinition {
     pub id: String,
     pub title: String,
@@ -177,77 +162,13 @@ impl PromptDefinition {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PromptValues(pub BTreeMap<String, String>);
 
-const PROMPT_ALIASES: [(&str, &str); 2] = [
-    ("callsite.task.checks_rework", "callsite.task.tests_rework"),
-    (
-        "tui.onboarding.check_command_repair",
-        "tui.onboarding.test_command_repair",
-    ),
-];
-
-const VARIABLE_ALIASES: [(&str, &str); 3] = [
-    ("check_commands", "test_commands"),
-    ("checks_result", "tests_result"),
-    ("checks_rework_feedback", "tests_rework_feedback"),
-];
-
-fn canonical_id(id: &str) -> &str {
-    PROMPT_ALIASES
-        .iter()
-        .find(|(old, _)| *old == id)
-        .map_or(id, |&(_, new)| new)
-}
-
-fn prompt_keys(id: &str) -> impl Iterator<Item = &str> {
-    let id = canonical_id(id);
-    std::iter::once(id).chain(
-        PROMPT_ALIASES
-            .iter()
-            .filter_map(move |&(old, new)| (id == new).then_some(old)),
-    )
-}
-
-fn canonical_variable(name: &str) -> &str {
-    VARIABLE_ALIASES
-        .iter()
-        .find(|(old, _)| *old == name)
-        .map_or(name, |&(_, new)| new)
-}
-
-// Keep literal text, whitespace and escaped examples byte-for-byte.
-fn normalize_tokens(template: &str) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(start) = rest.find("{{") {
-        out.push_str(&rest[..start + 2]);
-        let escaped = rest[..start].ends_with('\\');
-        rest = &rest[start + 2..];
-        if escaped {
-            continue;
-        }
-        let Some(end) = rest.find("}}") else { break };
-        let token = &rest[..end];
-        let name = token.trim().strip_prefix("#if ").unwrap_or(token).trim();
-        let canonical = canonical_variable(name);
-        if name == canonical {
-            out.push_str(token);
-        } else {
-            out.push_str(&token.replacen(name, canonical, 1));
-        }
-        rest = &rest[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
 impl PromptValues {
     pub fn new() -> Self {
         Self::default()
     }
 
     pub fn insert(&mut self, name: impl Into<String>, value: impl Into<String>) {
-        self.0
-            .insert(canonical_variable(&name.into()).to_owned(), value.into());
+        self.0.insert(name.into(), value.into());
     }
 
     pub fn with(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
@@ -256,11 +177,12 @@ impl PromptValues {
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.0.get(canonical_variable(name)).map(String::as_str)
+        self.0.get(name).map(String::as_str)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PromptOverride {
     pub template: String,
     pub base_hash: String,
@@ -269,6 +191,7 @@ pub struct PromptOverride {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PromptOverridesFile {
     pub version: u32,
     #[serde(default)]
@@ -285,22 +208,42 @@ impl Default for PromptOverridesFile {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PromptSnapshotEntry {
     pub template: String,
     pub default_hash: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PromptSnapshot {
+    #[serde(deserialize_with = "snapshot_version")]
     pub version: u32,
     pub captured_at: OffsetDateTime,
-    #[serde(default)]
+    #[serde(deserialize_with = "compact_rework")]
     pub compact_implementation_rework: bool,
     pub templates: BTreeMap<String, PromptSnapshotEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
 
+fn snapshot_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let version = u32::deserialize(d)?;
+    if version != PROMPT_SNAPSHOT_VERSION {
+        return Err(serde::de::Error::custom(format!(
+            "unsupported prompt snapshot version {version}"
+        )));
+    }
+    Ok(version)
+}
+fn compact_rework<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    if !bool::deserialize(d)? {
+        return Err(serde::de::Error::custom(
+            "unsupported implementation rework format",
+        ));
+    }
+    Ok(true)
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptEntryStatus {
     Default,
@@ -400,7 +343,6 @@ pub struct PromptCatalog {
     overrides: PromptOverridesFile,
     raw_overrides: BTreeMap<String, Value>,
     invalid_overrides: BTreeMap<String, String>,
-    alias_conflicts: BTreeMap<String, String>,
     warnings: Vec<String>,
     override_file_state: PromptOverrideFileState,
 }
@@ -408,7 +350,6 @@ pub struct PromptCatalog {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptOverrideFileState {
     Current,
-    LegacyResettable,
     WriteBlocked,
 }
 
@@ -421,11 +362,7 @@ impl PromptCatalog {
 
     pub fn load_from_owner(owner_root: &Utf8Path) -> Result<Self> {
         let mut definitions = compiled_definitions()?;
-        definitions.retain(|id, _| !is_retired_prompt_id(id));
         for definition in configured_automation_definitions(owner_root) {
-            if is_retired_prompt_id(&definition.id) {
-                continue;
-            }
             if definitions
                 .insert(definition.id.clone(), definition)
                 .is_some()
@@ -444,7 +381,7 @@ impl PromptCatalog {
         } = load_overrides_independently(&prompts_path(owner_root));
         let ids = overrides.overrides.keys().cloned().collect::<Vec<_>>();
         for id in ids {
-            let Some(definition) = definitions.get(canonical_id(&id)) else {
+            let Some(definition) = definitions.get(&id) else {
                 continue;
             };
             let Some(value) = overrides.overrides.get_mut(&id) else {
@@ -457,7 +394,6 @@ impl PromptCatalog {
                         &draft_warnings,
                         &value.acknowledged_warnings,
                     ) {
-                        value.template = normalize_tokens(&value.template);
                         value.acknowledged_warnings =
                             warning_acknowledgments(&value.template, &draft_warnings);
                         Ok(())
@@ -474,27 +410,6 @@ impl PromptCatalog {
                 invalid_overrides.insert(id, error.to_string());
             }
         }
-        let mut alias_conflicts = BTreeMap::new();
-        for (old, new) in PROMPT_ALIASES {
-            let legacy = overrides.overrides.remove(old);
-            let error = invalid_overrides.remove(old);
-            if !raw_overrides.contains_key(new) {
-                if let Some(value) = legacy {
-                    overrides.overrides.insert(new.into(), value);
-                }
-                if let Some(error) = error {
-                    invalid_overrides.insert(new.into(), error);
-                }
-            } else if raw_overrides.contains_key(old)
-                && !matches!((legacy, overrides.overrides.get(new)), (Some(a), Some(b)) if a.template == b.template)
-            {
-                let message = format!(
-                    "Conflicting or invalid overrides for '{old}' and '{new}'. Ctrl+S confirms the displayed version."
-                );
-                warnings.push(message.clone());
-                alias_conflicts.insert(new.to_owned(), message);
-            }
-        }
         for (id, error) in &invalid_overrides {
             warnings.push(format!(
                 "prompt override '{id}' is invalid and uses its default: {error}"
@@ -506,7 +421,6 @@ impl PromptCatalog {
             overrides,
             raw_overrides,
             invalid_overrides,
-            alias_conflicts,
             warnings,
             override_file_state,
         })
@@ -529,25 +443,14 @@ impl PromptCatalog {
     }
 
     pub fn definition(&self, id: &str) -> Option<&PromptDefinition> {
-        self.definitions.get(canonical_id(id))
+        self.definitions.get(id)
     }
 
     pub fn override_value(&self, id: &str) -> Option<&PromptOverride> {
-        self.overrides.overrides.get(canonical_id(id))
-    }
-
-    pub(crate) fn alias_conflict(&self, id: &str) -> bool {
-        self.alias_conflicts.contains_key(canonical_id(id))
-    }
-
-    pub(crate) fn has_legacy_override(&self, id: &str) -> bool {
-        prompt_keys(id)
-            .skip(1)
-            .any(|key| self.raw_overrides.contains_key(key))
+        self.overrides.overrides.get(id)
     }
 
     pub fn entry(&self, id: &str) -> Option<PromptCatalogEntry> {
-        let id = canonical_id(id);
         if let Some(definition) = self.definitions.get(id) {
             let override_value = self.overrides.overrides.get(id).cloned();
             let invalid = self.invalid_overrides.get(id).cloned();
@@ -582,7 +485,7 @@ impl PromptCatalog {
                 effective_template,
                 override_value,
                 status,
-                warning: self.alias_conflicts.get(id).cloned().or(warning),
+                warning,
             });
         }
         self.overrides
@@ -609,7 +512,7 @@ impl PromptCatalog {
     pub fn family_definition(&self, family_id: &str) -> Option<PromptFamilyDefinition> {
         family_definitions(&self.definitions)
             .expect("loaded prompt definitions have valid families")
-            .remove(canonical_id(family_id))
+            .remove(family_id)
     }
 
     pub fn family_entry(&self, family_id: &str) -> Option<PromptFamilyEntry> {
@@ -694,7 +597,7 @@ impl PromptCatalog {
                 self.overrides
                     .overrides
                     .keys()
-                    .filter(|id| !self.definitions.contains_key(*id) && !is_retired_prompt_id(id))
+                    .filter(|id| !self.definitions.contains_key(*id))
                     .cloned()
                     .map(PromptFamilyRowId::Orphan),
             )
@@ -715,10 +618,11 @@ impl PromptCatalog {
         id: &str,
         snapshot: Option<&PromptSnapshot>,
     ) -> Option<String> {
-        if let Some(snapshot) = snapshot
-            && let Some(entry) = prompt_keys(id).find_map(|key| snapshot.templates.get(key))
-        {
-            return Some(entry.template.clone());
+        if let Some(snapshot) = snapshot {
+            return snapshot
+                .templates
+                .get(id)
+                .map(|entry| entry.template.clone());
         }
         self.entry(id).map(|entry| entry.effective_template)
     }
@@ -729,7 +633,6 @@ impl PromptCatalog {
         snapshot: Option<&PromptSnapshot>,
         values: &PromptValues,
     ) -> Result<String> {
-        let id = canonical_id(id);
         if let Some(snapshot) = snapshot
             && snapshot.version != PROMPT_SNAPSHOT_VERSION
         {
@@ -739,22 +642,6 @@ impl PromptCatalog {
                 PROMPT_SNAPSHOT_VERSION
             );
         }
-        if is_retired_prompt_id(id) {
-            let template = snapshot
-                .and_then(|snapshot| snapshot.templates.get(id))
-                .map(|entry| entry.template.as_str())
-                .ok_or_else(|| anyhow!("retired prompt catalog id '{id}' has no task snapshot"))?;
-            let allowed = COMMON_VARIABLES
-                .iter()
-                .map(|name| (*name).to_owned())
-                .collect::<BTreeSet<_>>();
-            let limits = allowed
-                .iter()
-                .map(|name| (name.clone(), DEFAULT_VALUE_LIMIT))
-                .collect::<BTreeMap<_, _>>();
-            return render_template(template, &allowed, values, &limits)
-                .with_context(|| format!("rendering retired snapshotted prompt '{id}'"));
-        }
         let definition = self
             .definition(id)
             .ok_or_else(|| anyhow!("unknown prompt catalog id '{id}'"))?;
@@ -762,9 +649,7 @@ impl PromptCatalog {
             .effective_template(id, snapshot)
             .ok_or_else(|| anyhow!("prompt catalog entry '{id}' has no effective template"))?;
         let mut limits = definition.value_limits();
-        if snapshot.is_none_or(|snapshot| snapshot.compact_implementation_rework)
-            && (id.starts_with("callsite.task.") || id.starts_with("transport."))
-        {
+        if id.starts_with("callsite.task.") || id.starts_with("transport.") {
             // Lifecycle and transport templates receive an already-rendered prompt. Preserve
             // its contract and diagnostics through every envelope on the way to the harness.
             limits.insert("prompt".to_owned(), usize::MAX);
@@ -810,7 +695,6 @@ impl PromptCatalog {
         let family = self
             .family_definition(family_id)
             .ok_or_else(|| anyhow!("unknown prompt family '{family_id}'"))?;
-        let member_id = canonical_id(member_id);
         if !family.member_ids.iter().any(|id| id == member_id) {
             bail!("prompt '{member_id}' is not a member of family '{family_id}'");
         }
@@ -901,18 +785,16 @@ impl PromptCatalog {
                 warnings.join("; ")
             );
         }
-        let template = normalize_tokens(&template);
         let acknowledged_warnings = warning_acknowledgments(&template, &warnings);
         let updates = family.member_ids.into_iter().map(|id| {
             let definition = self
                 .definition(&id)
                 .expect("validated family member is registered");
-            let value = (template != definition.default_template || self.has_legacy_override(&id))
-                .then(|| PromptOverride {
-                    template: template.clone(),
-                    base_hash: definition.default_hash.clone(),
-                    acknowledged_warnings: acknowledged_warnings.clone(),
-                });
+            let value = (template != definition.default_template).then(|| PromptOverride {
+                template: template.clone(),
+                base_hash: definition.default_hash.clone(),
+                acknowledged_warnings: acknowledged_warnings.clone(),
+            });
             (id, value)
         });
         self.write_override_updates(updates, overwrite_external_change)?;
@@ -943,7 +825,6 @@ impl PromptCatalog {
             *self = Self::load_from_owner(&self.owner_root)?;
             return Ok(());
         }
-        let template = normalize_tokens(&template);
         let acknowledged_warnings = warning_acknowledgments(&template, &warnings);
         let value = PromptOverride {
             template,
@@ -962,16 +843,12 @@ impl PromptCatalog {
         ) {
             (PromptOverrideFileState::Current, OverrideDocument::Current(document)) => {
                 let entries = raw_override_entries(&document)?;
-                Ok(prompt_keys(id).any(|key| entries.get(key) != self.raw_overrides.get(key)))
-            }
-            (PromptOverrideFileState::LegacyResettable, OverrideDocument::LegacyResettable) => {
-                Ok(false)
+                Ok(entries.get(id) != self.raw_overrides.get(id))
             }
             (PromptOverrideFileState::WriteBlocked, _) => {
                 bail!("prompt overrides are write-blocked; reload after repairing the file")
             }
             (_, OverrideDocument::WriteBlocked(error)) => Err(anyhow!(error)),
-            _ => Ok(true),
         }
     }
 
@@ -988,17 +865,12 @@ impl PromptCatalog {
                 Ok(family
                     .member_ids
                     .iter()
-                    .flat_map(|id| prompt_keys(id))
                     .any(|id| entries.get(id) != self.raw_overrides.get(id)))
-            }
-            (PromptOverrideFileState::LegacyResettable, OverrideDocument::LegacyResettable) => {
-                Ok(false)
             }
             (PromptOverrideFileState::WriteBlocked, _) => {
                 bail!("prompt overrides are write-blocked; reload after repairing the file")
             }
             (_, OverrideDocument::WriteBlocked(error)) => Err(anyhow!(error)),
-            _ => Ok(true),
         }
     }
 
@@ -1022,7 +894,7 @@ impl PromptCatalog {
             .collect::<BTreeSet<_>>();
         let removed = ids
             .iter()
-            .filter(|id| prompt_keys(id).any(|key| self.raw_overrides.contains_key(key)))
+            .filter(|id| self.raw_overrides.contains_key(*id))
             .count();
         self.write_override_updates(ids.into_iter().map(|id| (id, None)), false)?;
         *self = Self::load_from_owner(&self.owner_root)?;
@@ -1050,7 +922,7 @@ impl PromptCatalog {
             .collect::<Vec<_>>();
         let removed = ids
             .iter()
-            .filter(|id| prompt_keys(id).any(|key| self.raw_overrides.contains_key(key)))
+            .filter(|id| self.raw_overrides.contains_key(*id))
             .count();
         self.write_override_updates(ids.into_iter().map(|id| (id, None)), false)?;
         *self = Self::load_from_owner(&self.owner_root)?;
@@ -1066,7 +938,7 @@ impl PromptCatalog {
             .collect::<BTreeSet<_>>();
         let removed = resettable
             .iter()
-            .filter(|id| prompt_keys(id).any(|key| self.raw_overrides.contains_key(key)))
+            .filter(|id| self.raw_overrides.contains_key(*id))
             .count();
         self.write_override_updates(resettable.into_iter().map(|id| (id, None)), false)?;
         *self = Self::load_from_owner(&self.owner_root)?;
@@ -1080,30 +952,15 @@ impl PromptCatalog {
     ) -> Result<()> {
         let path = self.path();
         let mut document = match self.override_file_state {
-            PromptOverrideFileState::LegacyResettable => match read_override_document(&path) {
-                OverrideDocument::LegacyResettable => new_overrides_document(),
-                _ => bail!(
-                    "prompt overrides changed externally; reload before replacing the legacy file"
-                ),
-            },
             PromptOverrideFileState::Current => match read_override_document(&path) {
                 OverrideDocument::Current(document) => document,
-                OverrideDocument::LegacyResettable => {
-                    bail!("prompt overrides changed externally; reload before replacing the file")
-                }
                 OverrideDocument::WriteBlocked(error) => bail!("{error}"),
             },
             PromptOverrideFileState::WriteBlocked => {
                 bail!("prompt overrides are write-blocked; reload after repairing the file")
             }
         };
-        let mut expanded = Vec::new();
-        for (id, value) in updates {
-            let mut keys = prompt_keys(&id);
-            expanded.push((keys.next().unwrap().to_owned(), value));
-            expanded.extend(keys.map(|old| (old.to_owned(), None)));
-        }
-        let updates = expanded;
+        let updates = updates.into_iter().collect::<Vec<_>>();
         {
             let entries = raw_override_entries(&document)?;
             if !overwrite_external_change {
@@ -1128,9 +985,19 @@ impl PromptCatalog {
     }
 
     pub fn snapshot_for_workflow(&self, workflow_id: &str) -> PromptSnapshot {
+        self.snapshot_for_steps(workflow_id, &[])
+    }
+    pub(crate) fn snapshot_for_steps(
+        &self,
+        workflow_id: &str,
+        steps: &[crate::workflows::types::Step],
+    ) -> PromptSnapshot {
         let workflow_prefix = format!("workflow.{workflow_id}.");
         self.snapshot_matching(|definition| {
             definition.id.starts_with(&workflow_prefix)
+                || steps
+                    .iter()
+                    .any(|step| step.prompt_catalog_id == definition.id)
                 || (workflow_id == "ask" && definition.id == "workflow.plan_implement_review.plan")
                 || definition.id.starts_with("callsite.task.")
                 || definition.id.starts_with("context.")
@@ -1183,12 +1050,8 @@ fn validate_template_definition(
         &bounded_values(&definition.sample_values(), &definition.value_limits()),
     );
     let referenced = referenced_variables(&ast);
-    if definition.id == "workflow.ask.ask"
-        && !["plan", "user_prompt"]
-            .iter()
-            .any(|name| rendered_variable(&ast, name))
-    {
-        bail!("Ask requires {{{{plan}}}} or the legacy {{{{user_prompt}}}} placeholder");
+    if definition.id == "workflow.ask.ask" && !rendered_variable(&ast, "plan") {
+        bail!("Ask requires {{{{plan}}}}");
     }
     for variable in &definition.required_structural_variables {
         if !referenced.contains(variable) {
@@ -1242,10 +1105,6 @@ pub fn warnings_are_acknowledged(
         let acknowledged =
             |text: &str| acknowledgments.contains(&format!("{hash}:{}", prompt_content_hash(text)));
         acknowledged(warning)
-            || VARIABLE_ALIASES.iter().any(|&(old, new)| {
-                warning == &format!("recommended variable '{{{{{new}}}}}' is missing")
-                    && acknowledged(&format!("recommended variable '{{{{{old}}}}}' is missing"))
-            })
     })
 }
 
@@ -1330,7 +1189,6 @@ fn parse_nodes(
             return Ok((nodes, position, true));
         }
         if let Some(name) = token.strip_prefix("#if ").map(str::trim) {
-            let name = canonical_variable(name);
             validate_variable_name(name, allowed)?;
             let (children, next, closed) = parse_nodes(template, position, allowed, true)?;
             if !closed {
@@ -1346,7 +1204,6 @@ fn parse_nodes(
         if token.starts_with('#') || token.starts_with('/') || token.is_empty() {
             bail!("template contains malformed section '{{{{{token}}}}}'");
         }
-        let token = canonical_variable(token);
         validate_variable_name(token, allowed)?;
         nodes.push(TemplateNode::Variable(token.to_owned()));
     }
@@ -1363,7 +1220,7 @@ fn validate_variable_name(name: &str, allowed: &BTreeSet<String>) -> Result<()> 
     {
         bail!("invalid template variable '{name}'");
     }
-    if !allowed.contains(name) && !allowed.iter().any(|key| canonical_variable(key) == name) {
+    if !allowed.contains(name) {
         bail!("unknown template variable '{name}'");
     }
     Ok(())
@@ -1409,17 +1266,7 @@ fn bounded_values(values: &PromptValues, limits: &BTreeMap<String, usize>) -> Pr
             .0
             .iter()
             .map(|(name, value)| {
-                let name = canonical_variable(name);
-                let limit = limits
-                    .get(name)
-                    .or_else(|| {
-                        VARIABLE_ALIASES
-                            .iter()
-                            .find(|(_, new)| *new == name)
-                            .and_then(|(old, _)| limits.get(*old))
-                    })
-                    .copied()
-                    .unwrap_or(DEFAULT_VALUE_LIMIT);
+                let limit = limits.get(name).copied().unwrap_or(DEFAULT_VALUE_LIMIT);
                 (name.to_owned(), truncate_value(name, value, limit))
             })
             .collect(),
@@ -1757,9 +1604,6 @@ fn static_definitions() -> Vec<PromptDefinition> {
         let mut referenced = referenced_variables(&ast);
         if PLAN_PROMPT_MEMBER_IDS.contains(&id) {
             referenced.insert("input_json".to_owned());
-        }
-        if id == "workflow.ask.ask" {
-            referenced.insert("user_prompt".to_owned());
         }
         if id == "workflow.plan_implement_review.implement" {
             referenced.insert("test_commands".to_owned());
@@ -2275,7 +2119,6 @@ fn make_definition(
         .map(|name| PromptVariable {
             name: (*name).to_owned(),
             description: match (id, *name) {
-                ("workflow.ask.ask", "user_prompt") => "Legacy alias for the saved plan.",
                 ("workflow.ask.ask", "plan") => "Latest completed Plan Markdown.",
                 _ => variable_description(name),
             }
@@ -2507,19 +2350,6 @@ struct LoadedPromptOverrides {
 fn load_overrides_independently(path: &Utf8Path) -> LoadedPromptOverrides {
     let value = match read_override_document(path) {
         OverrideDocument::Current(value) => value,
-        OverrideDocument::LegacyResettable => {
-            return LoadedPromptOverrides {
-                file: PromptOverridesFile::default(),
-                raw: BTreeMap::new(),
-                invalid: BTreeMap::new(),
-                warnings: vec![format!(
-                    "{path} uses a legacy prompt override version; all overrides and orphan entries \
-                     are ignored, and the next successful save or reset will replace the file with \
-                     a clean version {PROMPT_OVERRIDES_VERSION} document"
-                )],
-                state: PromptOverrideFileState::LegacyResettable,
-            };
-        }
         OverrideDocument::WriteBlocked(error) => {
             return LoadedPromptOverrides {
                 file: PromptOverridesFile::default(),
@@ -2567,7 +2397,6 @@ fn load_overrides_independently(path: &Utf8Path) -> LoadedPromptOverrides {
 
 enum OverrideDocument {
     Current(Value),
-    LegacyResettable,
     WriteBlocked(String),
 }
 
@@ -2595,12 +2424,6 @@ fn read_override_document(path: &Utf8Path) -> OverrideDocument {
             "{path} has no numeric version; defaults are active and prompt writes are blocked"
         ));
     };
-    if version
-        .as_f64()
-        .is_some_and(|version| version < f64::from(PROMPT_OVERRIDES_VERSION))
-    {
-        return OverrideDocument::LegacyResettable;
-    }
     if version.as_u64() != Some(PROMPT_OVERRIDES_VERSION as u64) {
         return OverrideDocument::WriteBlocked(format!(
             "{path} has an unsupported version; defaults are active and prompt writes are blocked"
@@ -2710,98 +2533,6 @@ mod tests {
         }
     }
     use tempfile::tempdir;
-
-    #[test]
-    fn test_prompt_aliases_keep_raw_conflicts_and_render_frozen_tokens() {
-        let (_temp, root) = crate::test_support::temp_utf8_dir();
-        let (old, id) = PROMPT_ALIASES[0];
-        let raw = r"{{prompt}}{{#if checks_rework_feedback}} {{checks_rework_feedback}} {{checks_result}}{{/if}} checks_result \{{checks_result}}";
-        let canonical = r"{{prompt}}{{#if tests_rework_feedback}} {{tests_rework_feedback}} {{tests_result}}{{/if}} checks_result \{{checks_result}}";
-        let path = prompts_path(&root);
-        let mut doc = serde_json::json!({"version":PROMPT_OVERRIDES_VERSION, "overrides":{
-            (old):{"template":raw,"base_hash":"old"},
-            (id):{"template":canonical,"base_hash":"new"},
-            "unknown.entry":{"future":true}
-        }});
-        write_json(&path, &doc).unwrap();
-        let mut catalog = PromptCatalog::load_from_owner(&root).unwrap();
-        assert!(!catalog.alias_conflict(old));
-        assert_eq!(catalog.definition(old).unwrap().id, id);
-        assert_eq!(catalog.effective_template(old, None).unwrap(), canonical);
-        let mut snapshot = catalog.snapshot_for_workflow("plan_implement_review");
-        assert!(!snapshot.templates.contains_key(old));
-        let mut saved = snapshot.templates.remove(id).unwrap();
-        saved.template = raw.to_owned();
-        snapshot.templates.insert(old.into(), saved);
-        let values = PromptValues::new()
-            .with("prompt", "base")
-            .with("tests_rework_feedback", "feedback")
-            .with("checks_result", "result");
-        assert_eq!(
-            catalog.render(id, Some(&snapshot), &values).unwrap(),
-            "base feedback result checks_result {{checks_result}}"
-        );
-        assert_eq!(snapshot.templates[old].template, raw);
-        doc["overrides"][old]["template"] =
-            serde_json::json!("different {{prompt}}{{checks_rework_feedback}}");
-        write_json(&path, &doc).unwrap();
-        assert!(catalog.family_changed_on_disk(id).unwrap());
-        assert!(catalog.reset(old).is_err());
-        catalog = PromptCatalog::load_from_owner(&root).unwrap();
-        assert!(catalog.alias_conflict(id));
-        assert_eq!(catalog.entry(old).unwrap().effective_template, canonical);
-        assert_eq!(read_json::<Value>(&path).unwrap(), doc);
-        save_acknowledged_override(&mut catalog, old, raw).unwrap();
-        let saved: Value = read_json(&path).unwrap();
-        assert!(saved["overrides"].get(old).is_none());
-        assert_eq!(saved["overrides"][id]["template"], canonical);
-        assert_eq!(saved["overrides"]["unknown.entry"]["future"], true);
-        doc["overrides"][id]["template"] = serde_json::json!("{{bad}}");
-        write_json(&path, &doc).unwrap();
-        catalog = PromptCatalog::load_from_owner(&root).unwrap();
-        assert!(catalog.alias_conflict(id));
-        assert_eq!(
-            catalog.entry(id).unwrap().status,
-            PromptEntryStatus::InvalidFallback
-        );
-        catalog.reset_family(old).unwrap();
-        let saved: Value = read_json(&path).unwrap();
-        assert_eq!(saved["overrides"].as_object().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn test_prompt_repair_alias_preserves_acknowledgements() {
-        let (_temp, root) = crate::test_support::temp_utf8_dir();
-        let (old, id) = PROMPT_ALIASES[1];
-        let mut catalog = PromptCatalog::load_from_owner(&root).unwrap();
-        let template = format!(
-            "Custom {}",
-            catalog.definition(old).unwrap().default_template
-        );
-        save_acknowledged_override(&mut catalog, old, &template).unwrap();
-        let path = catalog.path();
-        let mut doc: Value = read_json(&path).unwrap();
-        let entries = doc["overrides"].as_object_mut().unwrap();
-        let value = entries.remove(id).unwrap();
-        entries.insert(old.to_owned(), value);
-        write_json(&path, &doc).unwrap();
-        let restored = PromptCatalog::load_from_owner(&root).unwrap();
-        assert_eq!(restored.effective_template(id, None).unwrap(), template);
-        assert_eq!(
-            restored.render_preview(old, &template).unwrap(),
-            restored.render_preview(id, &template).unwrap()
-        );
-        doc["overrides"][old]["template"] = serde_json::json!("changed");
-        write_json(&path, &doc).unwrap();
-        assert_eq!(
-            PromptCatalog::load_from_owner(&root)
-                .unwrap()
-                .entry(id)
-                .unwrap()
-                .status,
-            PromptEntryStatus::InvalidFallback
-        );
-    }
 
     #[test]
     fn transport_preserves_long_rework_feedback_and_process_error() {
@@ -3825,98 +3556,6 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. `su
     }
 
     #[test]
-    fn legacy_prompt_overrides_are_ignored_and_warn_about_destructive_reset() {
-        for version in [1, 2] {
-            let temp = tempdir().unwrap();
-            let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
-            write_json(
-                prompts_path(&root),
-                &json!({
-                    "version": version,
-                    "unknown_field": true,
-                    "overrides": {
-                        "workflow.ask.ask": {
-                            "template": "legacy override",
-                            "base_hash": "legacy"
-                        },
-                        "retired.prompt": {
-                            "template": "legacy orphan",
-                            "base_hash": "legacy"
-                        }
-                    }
-                }),
-            )
-            .unwrap();
-
-            let catalog = PromptCatalog::load_from_owner(&root).unwrap();
-            let entry = catalog.entry("workflow.ask.ask").unwrap();
-            assert_eq!(entry.status, PromptEntryStatus::Default);
-            assert_ne!(entry.effective_template, "legacy override");
-            assert!(catalog.entry("retired.prompt").is_none());
-            assert!(catalog.warnings().iter().any(|warning| {
-                warning.contains("legacy")
-                    && warning.contains("ignored")
-                    && warning.contains("next successful save or reset")
-            }));
-            assert!(!catalog.entry_changed_on_disk("workflow.ask.ask").unwrap());
-        }
-    }
-
-    #[test]
-    fn first_legacy_save_or_reset_creates_a_clean_version_three_document() {
-        for reset in [false, true] {
-            let temp = tempdir().unwrap();
-            let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
-            let path = prompts_path(&root);
-            write_json(
-                &path,
-                &json!({
-                    "version": 2,
-                    "unknown_field": {"discard": true},
-                    "overrides": {
-                        "workflow.ask.ask": {
-                            "template": "legacy override",
-                            "base_hash": "legacy"
-                        },
-                        "retired.prompt": {
-                            "template": "legacy orphan",
-                            "base_hash": "legacy"
-                        }
-                    }
-                }),
-            )
-            .unwrap();
-
-            let mut catalog = PromptCatalog::load_from_owner(&root).unwrap();
-            if reset {
-                catalog.reset("workflow.ask.ask").unwrap();
-            } else {
-                save_acknowledged_override(
-                    &mut catalog,
-                    "workflow.ask.ask",
-                    "Current answer: {{user_prompt}}",
-                )
-                .unwrap();
-            }
-
-            let document: Value = read_json(&path).unwrap();
-            assert_eq!(document["version"], PROMPT_OVERRIDES_VERSION);
-            assert_eq!(document.as_object().unwrap().len(), 2);
-            assert!(document.get("unknown_field").is_none());
-            assert!(document["overrides"].get("retired.prompt").is_none());
-            if reset {
-                assert_eq!(document["overrides"], json!({}));
-            } else {
-                assert_eq!(
-                    document["overrides"]["workflow.ask.ask"]["template"],
-                    "Current answer: {{user_prompt}}"
-                );
-                assert_eq!(document["overrides"].as_object().unwrap().len(), 1);
-            }
-        }
-    }
-
-    #[test]
     fn unsupported_or_invalid_override_documents_block_writes_without_changing_bytes() {
         let fixtures = [
             r#"{"version":4,"overrides":{}}"#,
@@ -4265,126 +3904,5 @@ Return exactly one JSON object with no Markdown fences or surrounding prose: {"s
         let interactive = catalog.snapshot_for_interactive();
         assert!(interactive.templates.contains_key("tui.interactive.plan"));
         assert!(interactive.templates.contains_key("tui.interactive.review"));
-    }
-
-    #[test]
-    fn retired_prompt_overrides_are_preserved_but_suppressed_from_editor_rows() {
-        let temp = tempdir().unwrap();
-        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
-        let path = prompts_path(&root);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        write_json(
-            &path,
-            &json!({
-                "version": PROMPT_OVERRIDES_VERSION,
-                "overrides": {
-                    "workflow.plan_implement_review.review_v2": {
-                        "template": "preserve the historical prompt",
-                        "base_hash": "v2"
-                    },
-                    "workflow.plan_implement_review.review": {
-                        "template": "preserve the historical prompt",
-                        "base_hash": "legacy"
-                    },
-                    "workflow.__auto_learn.auto_learn": {
-                        "template": "preserve the historical prompt",
-                        "base_hash": "legacy"
-                    },
-                    "workflow.__subtask_planner.plan_subtasks": {
-                        "template": "preserve the historical prompt",
-                        "base_hash": "legacy"
-                    }
-                }
-            }),
-        )
-        .unwrap();
-
-        let catalog = PromptCatalog::load_from_owner(&root).unwrap();
-        let persisted: Value = read_json(&path).unwrap();
-        let snapshot = catalog.snapshot_for_workflow("plan_implement_review");
-        let current = &snapshot.templates["workflow.plan_implement_review.review_v3"].template;
-        assert_eq!(
-            current,
-            &catalog
-                .definition("workflow.plan_implement_review.review_v3")
-                .unwrap()
-                .default_template
-        );
-        assert_eq!(
-            current
-                .lines()
-                .filter(|line| line.starts_with('#'))
-                .collect::<Vec<_>>(),
-            ["## Objective", "## Original Plan", "## Output Contract"]
-        );
-        assert!(
-            !snapshot
-                .templates
-                .contains_key("workflow.plan_implement_review.review")
-        );
-        for retired_id in [
-            "workflow.plan_implement_review.review",
-            "workflow.plan_implement_review.review_v2",
-            "workflow.__auto_learn.auto_learn",
-            "workflow.__subtask_planner.plan_subtasks",
-        ] {
-            assert!(catalog.definition(retired_id).is_none());
-            assert_eq!(
-                catalog.entry(retired_id).unwrap().status,
-                PromptEntryStatus::Orphaned
-            );
-            assert!(catalog.entries().iter().any(|(id, _)| id == retired_id));
-            assert!(
-                catalog
-                    .family_entries()
-                    .iter()
-                    .all(|(id, _)| id.persisted_id() != retired_id)
-            );
-            assert_eq!(
-                persisted["overrides"][retired_id]["template"],
-                "preserve the historical prompt"
-            );
-            assert!(
-                catalog
-                    .render(retired_id, None, &PromptValues::new())
-                    .is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn retired_prompt_can_render_only_from_historical_snapshot() {
-        let temp = tempdir().unwrap();
-        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
-        let catalog = PromptCatalog::load_from_owner(&root).unwrap();
-        let values = PromptValues::new().with("user_prompt", "task");
-
-        for id in [
-            "workflow.plan_implement_review.review",
-            "workflow.plan_implement_review.review_v2",
-            "workflow.__auto_learn.auto_learn",
-            "workflow.__subtask_planner.plan_subtasks",
-        ] {
-            let snapshot = PromptSnapshot {
-                version: PROMPT_SNAPSHOT_VERSION,
-                compact_implementation_rework: true,
-                captured_at: OffsetDateTime::now_utc(),
-                templates: [(
-                    id.to_owned(),
-                    PromptSnapshotEntry {
-                        template: "legacy {{user_prompt}}".to_owned(),
-                        default_hash: "legacy".to_owned(),
-                    },
-                )]
-                .into_iter()
-                .collect(),
-                warnings: Vec::new(),
-            };
-
-            assert_eq!(
-                catalog.render(id, Some(&snapshot), &values).unwrap(),
-                "legacy task"
-            );
-        }
     }
 }

@@ -209,17 +209,7 @@ impl TuiApp {
                 )
             })
             .collect::<Vec<_>>();
-        let visuals = nodes
-            .iter()
-            .map(ComposerWorkflowNodeVisual::workflow_visual)
-            .collect::<Vec<_>>();
-        let layout = workflow_graph_layout_with(
-            graph,
-            &visuals,
-            WorkflowGraphDirection::LeftToRight,
-            self.palette,
-            self.icon_mode,
-        );
+        let layout = workflow_graph_layout(graph, &nodes, self.palette, self.icon_mode);
         ComposerWorkflowGraphLayout { layout, nodes }
     }
 
@@ -532,12 +522,7 @@ impl TuiApp {
         let saved = profile
             .model
             .filter(|_| profile.harness.real_kind() == HarnessKind::Antigravity);
-        model_picker_entries(
-            &profiles.catalog,
-            profile.harness,
-            step_harness_profile_role(step),
-            saved,
-        )
+        model_picker_entries(&profiles.catalog, profile.harness, step.harness_role, saved)
     }
 
     pub(super) fn workflow_effort_entries_for_step(
@@ -556,12 +541,8 @@ impl TuiApp {
     }
 }
 
-fn step_harness_profile_role(step: &Step) -> Option<HarnessRole> {
-    step.harness_profile_role.or(step.harness_role)
-}
-
 fn fallback_profile_for_step(step: &Step) -> HarnessProfile {
-    step_harness_profile_role(step)
+    step.harness_role
         .map(default_profile_for_role)
         .unwrap_or(HarnessProfile {
             harness: step.harness,
@@ -597,8 +578,6 @@ pub(super) struct WorkflowGraphLayout {
     pub(super) nodes: Vec<WorkflowGraphNodeLayout>,
     pub(super) edges: Vec<WorkflowGraphEdge>,
     pub(super) lines: Vec<Line<'static>>,
-    pub(super) source: String,
-    pub(super) direction: WorkflowGraphDirection,
     pub(super) width: usize,
     pub(super) height: usize,
 }
@@ -635,20 +614,8 @@ pub(super) struct ComposerWorkflowNodeVisual {
     pub(super) title: String,
     pub(super) detail: String,
     pub(super) detail_segments: Vec<ComposerWorkflowDetailSegment>,
-    automation: StepAutomationMode,
     pub(super) connector_label: String,
     style: WorkflowNodeStyle,
-}
-
-impl ComposerWorkflowNodeVisual {
-    fn workflow_visual(&self) -> WorkflowNodeVisual {
-        WorkflowNodeVisual {
-            label: format!("{}\n{}", self.title, self.detail),
-            automation: self.automation,
-            connector_label: Some(self.connector_label.clone()),
-            style: self.style,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -669,28 +636,6 @@ pub(super) enum ComposerWorkflowDetailField {
 pub(super) struct WorkflowGraphEdge {
     pub(super) from: usize,
     pub(super) to: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum WorkflowGraphDirection {
-    LeftToRight,
-    TopDown,
-}
-
-impl WorkflowGraphDirection {
-    fn mermaid_id(self) -> &'static str {
-        match self {
-            Self::LeftToRight => "LR",
-            Self::TopDown => "TD",
-        }
-    }
-
-    fn mermaid_direction(self) -> mermaid_text::Direction {
-        match self {
-            Self::LeftToRight => mermaid_text::Direction::LeftToRight,
-            Self::TopDown => mermaid_text::Direction::TopToBottom,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -755,48 +700,37 @@ fn has_alternate_workflow_path(adjacency: &[Vec<usize>], from: usize, to: usize)
     false
 }
 
-#[cfg(test)]
-pub(super) fn workflow_graph_layout(graph: &WorkflowGraph) -> WorkflowGraphLayout {
-    let visuals = graph
-        .steps()
-        .iter()
-        .enumerate()
-        .map(|(index, step)| {
-            workflow_node_visual(
-                step,
-                index,
-                WorkflowNodeVisualState {
-                    selected: false,
-                    overridden: false,
-                    automation: step.automation,
-                },
-                IconMode::Unicode,
-            )
-        })
-        .collect::<Vec<_>>();
-    workflow_graph_layout_with(
-        graph,
-        &visuals,
-        WorkflowGraphDirection::TopDown,
-        ThemePalette::default(),
-        IconMode::Unicode,
-    )
-}
-
-pub(super) fn workflow_graph_layout_with(
+fn workflow_graph_layout(
     graph: &WorkflowGraph,
-    visuals: &[WorkflowNodeVisual],
-    direction: WorkflowGraphDirection,
+    visuals: &[ComposerWorkflowNodeVisual],
     palette: ThemePalette,
     icon_mode: IconMode,
 ) -> WorkflowGraphLayout {
-    let diagram = WorkflowMermaidDiagram::new(graph, visuals, direction, palette, icon_mode);
-    let config = workflow_mermaid_layout_config();
-    let mut positions = mermaid_text::layout::sugiyama_layout(&diagram.graph, &config).positions;
-    center_single_lane_top_down_workflow_graph(&diagram.graph, direction, &mut positions);
-    let subgraph_bounds = mermaid_text::layout::compute_subgraph_bounds(&diagram.graph, &positions);
-    let plain = mermaid_text::render::render(&diagram.graph, &positions, &subgraph_bounds);
-    let colored = mermaid_text::render::render_color(&diagram.graph, &positions, &subgraph_bounds);
+    let edges = compact_workflow_edges(graph);
+    let mut diagram = mermaid_text::Graph::new(mermaid_text::Direction::LeftToRight);
+    for (index, visual) in visuals.iter().enumerate() {
+        let node_id = workflow_mermaid_node_id(index);
+        diagram.nodes.push(mermaid_text::Node::new(
+            node_id.clone(),
+            format!("{}\n{}", visual.title, visual.detail),
+            mermaid_text::NodeShape::Rectangle,
+        ));
+        diagram
+            .node_styles
+            .insert(node_id, workflow_mermaid_node_style(visual.style, palette));
+    }
+    for edge in &edges {
+        diagram.edges.push(mermaid_text::Edge::new(
+            workflow_mermaid_node_id(edge.from),
+            workflow_mermaid_node_id(edge.to),
+            Some(visuals[edge.from].connector_label.clone()),
+        ));
+    }
+    let config = mermaid_text::layout::LayoutConfig::with_gaps(4, 1);
+    let positions = mermaid_text::layout::sugiyama_layout(&diagram, &config).positions;
+    let subgraph_bounds = mermaid_text::layout::compute_subgraph_bounds(&diagram, &positions);
+    let plain = mermaid_text::render::render(&diagram, &positions, &subgraph_bounds);
+    let colored = mermaid_text::render::render_color(&diagram, &positions, &subgraph_bounds);
     let rendered_plain = if icon_mode == IconMode::Ascii {
         mermaid_text::to_ascii(&plain)
     } else {
@@ -811,14 +745,12 @@ pub(super) fn workflow_graph_layout_with(
     let rendered_colored = normalize_workflow_mermaid_automation_spacing(&rendered_colored);
     let lines = ansi_sgr_lines(&rendered_colored, palette.text_style());
     let render_y_origin = diagram
-        .graph
         .nodes
         .iter()
         .filter_map(|node| positions.get(&node.id).map(|(_, y)| *y))
         .min()
         .unwrap_or(0);
     let nodes = diagram
-        .graph
         .nodes
         .iter()
         .enumerate()
@@ -839,13 +771,10 @@ pub(super) fn workflow_graph_layout_with(
         .max()
         .unwrap_or(0);
     let height = rendered_plain.lines().count().max(1);
-    let source = diagram.source();
     WorkflowGraphLayout {
         nodes,
-        edges: diagram.edges,
+        edges,
         lines,
-        source,
-        direction: diagram.direction,
         width,
         height,
     }
@@ -883,186 +812,8 @@ fn normalize_workflow_mermaid_automation_spacing(source: &str) -> String {
     normalized
 }
 
-struct WorkflowMermaidDiagram {
-    graph: mermaid_text::Graph,
-    edges: Vec<WorkflowGraphEdge>,
-    node_classes: Vec<WorkflowMermaidNodeClass>,
-    class_definitions: Vec<WorkflowMermaidClassDefinition>,
-    direction: WorkflowGraphDirection,
-}
-
-struct WorkflowMermaidNodeClass {
-    node_id: String,
-    style: WorkflowNodeStyle,
-}
-
-struct WorkflowMermaidClassDefinition {
-    style: WorkflowNodeStyle,
-    node_style: mermaid_text::types::NodeStyle,
-}
-
-impl WorkflowMermaidDiagram {
-    fn new(
-        graph: &WorkflowGraph,
-        visuals: &[WorkflowNodeVisual],
-        direction: WorkflowGraphDirection,
-        palette: ThemePalette,
-        icon_mode: IconMode,
-    ) -> Self {
-        let edges = compact_workflow_edges(graph);
-        let mut mermaid_graph = mermaid_text::Graph::new(direction.mermaid_direction());
-        let mut node_classes = Vec::new();
-        let mut class_styles = WorkflowNodeStyle::ALL.to_vec();
-        for (index, visual) in visuals.iter().enumerate().take(graph.steps().len()) {
-            let node_id = workflow_mermaid_node_id(index);
-            mermaid_graph.nodes.push(mermaid_text::Node::new(
-                node_id.clone(),
-                visual.label.clone(),
-                mermaid_text::NodeShape::Rectangle,
-            ));
-            mermaid_graph.node_styles.insert(
-                node_id.clone(),
-                workflow_mermaid_node_style(visual.style, palette),
-            );
-            node_classes.push(WorkflowMermaidNodeClass {
-                node_id,
-                style: visual.style,
-            });
-            if !class_styles.contains(&visual.style) {
-                class_styles.push(visual.style);
-            }
-        }
-        for edge in &edges {
-            mermaid_graph.edges.push(mermaid_text::Edge::new(
-                workflow_mermaid_node_id(edge.from),
-                workflow_mermaid_node_id(edge.to),
-                workflow_connector_automation_label(visuals, edge.from, icon_mode),
-            ));
-        }
-        let class_definitions = class_styles
-            .into_iter()
-            .map(|style| {
-                let node_style = workflow_mermaid_node_style(style, palette);
-                mermaid_graph
-                    .class_defs
-                    .insert(style.class_name().to_owned(), node_style);
-                WorkflowMermaidClassDefinition { style, node_style }
-            })
-            .collect();
-        Self {
-            graph: mermaid_graph,
-            edges,
-            node_classes,
-            class_definitions,
-            direction,
-        }
-    }
-
-    fn source(&self) -> String {
-        let mut source = format!("flowchart {}\n", self.direction.mermaid_id());
-        for node in &self.graph.nodes {
-            source.push_str(&format!(
-                "  {}[\"{}\"]\n",
-                node.id,
-                mermaid_label_escape(&node.label)
-            ));
-        }
-        for edge in &self.graph.edges {
-            if let Some(label) = &edge.label {
-                source.push_str(&format!(
-                    "  {} -->|{}| {}\n",
-                    edge.from,
-                    mermaid_label_escape(label),
-                    edge.to
-                ));
-            } else {
-                source.push_str(&format!("  {} --> {}\n", edge.from, edge.to));
-            }
-        }
-        for definition in &self.class_definitions {
-            source.push_str(&workflow_mermaid_class_def(definition));
-        }
-        for assignment in &self.node_classes {
-            source.push_str(&format!(
-                "  class {} {}\n",
-                assignment.node_id,
-                assignment.style.class_name()
-            ));
-        }
-        source
-    }
-}
-
-fn workflow_mermaid_layout_config() -> mermaid_text::layout::LayoutConfig {
-    mermaid_text::layout::LayoutConfig::with_gaps(4, 1)
-}
-
-fn center_single_lane_top_down_workflow_graph(
-    graph: &mermaid_text::Graph,
-    direction: WorkflowGraphDirection,
-    positions: &mut std::collections::HashMap<String, (usize, usize)>,
-) {
-    if direction != WorkflowGraphDirection::TopDown {
-        return;
-    }
-
-    let mut layer_counts = BTreeMap::new();
-    let mut node_geometry = Vec::with_capacity(graph.nodes.len());
-    for node in &graph.nodes {
-        let Some(&(x, y)) = positions.get(&node.id) else {
-            return;
-        };
-        *layer_counts.entry(y).or_insert(0usize) += 1;
-        let width = workflow_mermaid_node_width(node);
-        node_geometry.push((node.id.clone(), width, x + width / 2));
-    }
-    if layer_counts.values().any(|count| *count != 1) {
-        return;
-    }
-
-    let Some(common_center) = node_geometry.iter().map(|(_, _, center)| *center).max() else {
-        return;
-    };
-    for (node_id, width, _) in node_geometry {
-        if let Some(position) = positions.get_mut(&node_id) {
-            position.0 = common_center.saturating_sub(width / 2);
-        }
-    }
-}
-
-fn workflow_mermaid_class_def(definition: &WorkflowMermaidClassDefinition) -> String {
-    let node_style = definition.node_style;
-    let mut properties = Vec::new();
-    if let Some(fill) = node_style.fill {
-        properties.push(format!("fill:{}", mermaid_rgb_hex(fill)));
-    }
-    if let Some(stroke) = node_style.stroke {
-        properties.push(format!("stroke:{}", mermaid_rgb_hex(stroke)));
-    }
-    if let Some(color) = node_style.color {
-        properties.push(format!("color:{}", mermaid_rgb_hex(color)));
-    }
-    format!(
-        "  classDef {} {}\n",
-        definition.style.class_name(),
-        properties.join(",")
-    )
-}
-
 fn workflow_mermaid_node_id(index: usize) -> String {
     format!("S{index}")
-}
-
-fn workflow_connector_automation_label(
-    visuals: &[WorkflowNodeVisual],
-    from_index: usize,
-    icon_mode: IconMode,
-) -> Option<String> {
-    visuals.get(from_index).map(|visual| {
-        visual.connector_label.clone().unwrap_or_else(|| {
-            workflow_connector_automation_icon(visual.automation, icon_mode).to_owned()
-        })
-    })
 }
 
 pub(super) fn workflow_graph_node_label_x(
@@ -1075,10 +826,6 @@ pub(super) fn workflow_graph_node_label_x(
         .saturating_add(interior_width.saturating_sub(label_width) / 2)
 }
 
-fn mermaid_label_escape(label: &str) -> String {
-    label.replace('\\', "\\\\").replace('"', "'")
-}
-
 fn workflow_mermaid_node_width(node: &mermaid_text::Node) -> usize {
     node.label_width() + 4
 }
@@ -1087,92 +834,12 @@ fn workflow_mermaid_node_height(node: &mermaid_text::Node) -> usize {
     3 + node.label_line_count().saturating_sub(1)
 }
 
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct WorkflowNodeVisualState {
-    pub(super) selected: bool,
-    pub(super) overridden: bool,
-    pub(super) automation: StepAutomationMode,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct WorkflowNodeVisual {
-    pub(super) label: String,
-    automation: StepAutomationMode,
-    connector_label: Option<String>,
-    style: WorkflowNodeStyle,
-}
-
-#[cfg(test)]
-pub(super) const WORKFLOW_NODE_ROW_MAX_WIDTH: usize = 34;
 pub(super) const COMPOSER_WORKFLOW_NODE_ROW_MAX_WIDTH: usize = 44;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkflowNodeStyle {
     ReadOnly,
     Mutating,
-    Overridden,
-    Selected,
-}
-
-impl WorkflowNodeStyle {
-    const ALL: [Self; 4] = [
-        Self::ReadOnly,
-        Self::Mutating,
-        Self::Overridden,
-        Self::Selected,
-    ];
-
-    fn class_name(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "readonly",
-            Self::Mutating => "mutating",
-            Self::Overridden => "overridden",
-            Self::Selected => "selected",
-        }
-    }
-}
-
-#[cfg(test)]
-pub(super) fn workflow_node_visual(
-    step: &Step,
-    _index: usize,
-    state: WorkflowNodeVisualState,
-    icon_mode: IconMode,
-) -> WorkflowNodeVisual {
-    workflow_node_visual_with_profile(step, state, icon_mode, None)
-}
-
-#[cfg(test)]
-fn workflow_node_visual_with_profile(
-    step: &Step,
-    state: WorkflowNodeVisualState,
-    icon_mode: IconMode,
-    profile: Option<&HarnessProfile>,
-) -> WorkflowNodeVisual {
-    let style = if state.selected {
-        WorkflowNodeStyle::Selected
-    } else if state.overridden {
-        WorkflowNodeStyle::Overridden
-    } else if step.mode == StepMode::Mutating {
-        WorkflowNodeStyle::Mutating
-    } else {
-        WorkflowNodeStyle::ReadOnly
-    };
-    let status_row = workflow_node_badges(step, state, icon_mode).join(" ");
-    let detail_row = workflow_node_detail_row(step, profile);
-    let title_row = step_display_name(&step.id).to_ascii_uppercase();
-    let rows = [title_row.as_str(), status_row.as_str(), detail_row.as_str()];
-    WorkflowNodeVisual {
-        label: rows
-            .into_iter()
-            .map(|row| truncate_display_width_ascii(row, WORKFLOW_NODE_ROW_MAX_WIDTH))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        automation: state.automation,
-        connector_label: None,
-        style,
-    }
 }
 
 fn composer_workflow_node_visual(
@@ -1195,7 +862,6 @@ fn composer_workflow_node_visual(
         title,
         detail,
         detail_segments,
-        automation,
         connector_label: workflow_connector_automation_icon(automation, icon_mode).to_owned(),
         style,
     }
@@ -1319,58 +985,6 @@ fn composer_workflow_harness_label(harness: HarnessKind) -> &'static str {
     }
 }
 
-#[cfg(test)]
-fn workflow_node_detail_row(step: &Step, profile: Option<&HarnessProfile>) -> String {
-    match &step.kind {
-        StepKind::Harness => {
-            let profile = workflow_step_display_profile(step, profile);
-            format!(
-                "{} / {} / {}",
-                profile.harness.display_name(),
-                model_label(profile.model.as_deref().unwrap_or("")),
-                profile.effort.as_deref().unwrap_or("")
-            )
-        }
-        StepKind::Tool { .. } | StepKind::AskUser { .. } => step.description.clone(),
-    }
-}
-
-#[cfg(test)]
-fn workflow_node_badges(
-    step: &Step,
-    state: WorkflowNodeVisualState,
-    icon_mode: IconMode,
-) -> Vec<&'static str> {
-    let mut badges = vec![
-        workflow_step_kind_badge(step, icon_mode),
-        workflow_step_automation_badge(state.automation, icon_mode),
-        workflow_step_mode_icon(step.mode, icon_mode),
-    ];
-    if state.overridden {
-        badges.push(workflow_override_badge(icon_mode));
-    }
-    badges
-}
-
-#[cfg(test)]
-fn workflow_step_kind_badge(step: &Step, icon_mode: IconMode) -> &'static str {
-    match &step.kind {
-        StepKind::Harness => "H",
-        StepKind::AskUser { .. } => "?",
-        StepKind::Tool { .. } if icon_mode == IconMode::Ascii => "T",
-        StepKind::Tool { .. } => "⚙",
-    }
-}
-
-#[cfg(test)]
-fn workflow_step_automation_badge(mode: StepAutomationMode, icon_mode: IconMode) -> &'static str {
-    match mode {
-        StepAutomationMode::Automatic => "auto",
-        StepAutomationMode::Manual if icon_mode == IconMode::Ascii => "man",
-        StepAutomationMode::Manual => "manual",
-    }
-}
-
 fn workflow_connector_automation_icon(
     mode: StepAutomationMode,
     icon_mode: IconMode,
@@ -1380,14 +994,6 @@ fn workflow_connector_automation_icon(
         (StepAutomationMode::Automatic, IconMode::Ascii) => "A",
         (StepAutomationMode::Manual, IconMode::Unicode | IconMode::Nerd) => "✋",
         (StepAutomationMode::Automatic, IconMode::Unicode | IconMode::Nerd) => "⚡",
-    }
-}
-
-#[cfg(test)]
-fn workflow_override_badge(icon_mode: IconMode) -> &'static str {
-    match icon_mode {
-        IconMode::Ascii => "*",
-        IconMode::Unicode | IconMode::Nerd => "◆",
     }
 }
 
@@ -1405,16 +1011,6 @@ fn workflow_mermaid_node_style(
             mermaid_rgb_from_color(palette.diff_modify_bg, mermaid_text::types::Rgb(84, 70, 22)),
             mermaid_rgb_from_color(palette.warning, mermaid_text::types::Rgb(230, 180, 0)),
             mermaid_rgb_from_color(palette.text, mermaid_text::types::Rgb(230, 230, 230)),
-        ),
-        WorkflowNodeStyle::Overridden => (
-            mermaid_rgb_from_color(palette.diff_modify_bg, mermaid_text::types::Rgb(84, 70, 22)),
-            mermaid_rgb_from_color(palette.renamed, mermaid_text::types::Rgb(200, 80, 200)),
-            mermaid_rgb_from_color(palette.text, mermaid_text::types::Rgb(230, 230, 230)),
-        ),
-        WorkflowNodeStyle::Selected => (
-            mermaid_rgb_from_color(palette.selection_bg, mermaid_text::types::Rgb(0, 180, 180)),
-            mermaid_rgb_from_color(palette.accent, mermaid_text::types::Rgb(0, 180, 180)),
-            mermaid_rgb_from_color(palette.selection_fg, mermaid_text::types::Rgb(0, 0, 0)),
         ),
     };
     mermaid_text::types::NodeStyle {
@@ -1447,56 +1043,6 @@ fn mermaid_rgb_from_color(
         Color::White => mermaid_text::types::Rgb(255, 255, 255),
         Color::Rgb(red, green, blue) => mermaid_text::types::Rgb(red, green, blue),
         Color::Indexed(_) | Color::Reset => fallback,
-    }
-}
-
-fn mermaid_rgb_hex(rgb: mermaid_text::types::Rgb) -> String {
-    format!("#{:02x}{:02x}{:02x}", rgb.0, rgb.1, rgb.2)
-}
-
-#[cfg(test)]
-pub(super) fn workflow_graph_scroll_bounds(
-    layout: &WorkflowGraphLayout,
-    area: Rect,
-) -> (usize, usize) {
-    let max_y = layout.height.saturating_sub(area.height as usize);
-    let max_x = layout.width.saturating_sub(area.width as usize);
-    (max_y, max_x)
-}
-
-#[cfg(test)]
-pub(super) fn workflow_graph_node_at(
-    layout: &WorkflowGraphLayout,
-    area: Rect,
-    scroll_x: usize,
-    scroll_y: usize,
-    column: u16,
-    row: u16,
-) -> Option<usize> {
-    if !point_in_rect(column, row, area) {
-        return None;
-    }
-    let graph_x = column.saturating_sub(area.x) as usize + scroll_x;
-    let graph_y = row.saturating_sub(area.y) as usize + scroll_y;
-    layout
-        .nodes
-        .iter()
-        .find(|node| {
-            graph_x >= node.x
-                && graph_x < node.x.saturating_add(node.width)
-                && graph_y >= node.y
-                && graph_y < node.y.saturating_add(node.height)
-        })
-        .map(|node| node.step_index)
-}
-
-#[cfg(test)]
-fn workflow_step_mode_icon(mode: StepMode, icon_mode: IconMode) -> &'static str {
-    match (icon_mode, mode) {
-        (IconMode::Ascii, StepMode::ReadOnly) => "R",
-        (IconMode::Ascii, StepMode::Mutating) => "M",
-        (IconMode::Unicode | IconMode::Nerd, StepMode::ReadOnly) => "○",
-        (IconMode::Unicode | IconMode::Nerd, StepMode::Mutating) => "●",
     }
 }
 

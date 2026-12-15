@@ -10,8 +10,6 @@ use sha2::{Digest, Sha256};
 const PROPOSAL: &str = "conflict-scope.json";
 const ORIGINAL: &str = "scope-input.patch";
 const FEEDBACK: &str = "scope-retry.txt";
-const LEGACY_ERROR: &str = "conflict resolver edited paths outside original patch scope:";
-
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Phase {
@@ -331,7 +329,6 @@ pub(super) fn propose(
         original_sha256: Some(proposal.original_sha256),
         repair_execution: None,
     });
-    retry.recover_conflict_review = false;
     queue_checkpoint(
         store,
         metadata,
@@ -434,26 +431,6 @@ pub(super) fn validate_git_capture(
     Ok(())
 }
 
-// Older runs removed pending-conflict.json before scope validation. Match the
-// completed resolver to its parent attempt; never parse a question into a grant.
-pub(super) fn recoverable(metadata: &TaskMetadata) -> Option<String> {
-    let step = metadata.steps.iter().find(|s| {
-        s.status == StepStatus::Blocked
-            && s.retry_state.conflict_review.is_none()
-            && s.error
-                .as_deref()
-                .is_some_and(|e| e.starts_with(LEGACY_ERROR))
-    })?;
-    let resolver = metadata.step_executions.last()?;
-    (metadata.status == TaskStatus::Blocked
-        && (metadata.worktree_recovery.is_some() || step.worktree.is_some())
-        && resolver.step_id == conflict_resolution_transcript_step_id(&step.id)
-        && resolver.completed_at.is_some()
-        && resolver.role == Some(HarnessRole::ConflictResolution)
-        && metadata.latest_step_execution(&step.id)?.sequence < resolver.sequence)
-        .then(|| step.id.clone())
-}
-
 fn phase_for(step: &Step) -> Phase {
     if workflow_implement_preflight_applies(step) {
         Phase::Preflight
@@ -462,79 +439,6 @@ fn phase_for(step: &Step) -> Phase {
     } else {
         Phase::Git
     }
-}
-
-pub(super) fn recover(
-    store: &ArtifactStore,
-    metadata: &mut TaskMetadata,
-    step: &Step,
-    cwd: &Utf8Path,
-    repo: &GitRepo,
-    only: bool,
-) -> Result<bool> {
-    let head = GitRepo::head_sha_at(cwd)?;
-    let phase = phase_for(step);
-    if repo.head_sha()? != head {
-        ensure!(!only, "target HEAD moved. A fresh replay is required");
-        let s = metadata.step_mut(&step.id)?;
-        s.retry_state.recover_conflict_review = false;
-        s.reset_for_resume();
-        store.write_runtime_metadata_preserving_user_fields(metadata)?;
-        return Ok(false);
-    }
-    validate_resolved_index(cwd, &head)?;
-    let execution = latest_conflict_resolution_execution_sequence(metadata, &step.id)
-        .context("missing resolver execution")?;
-    let dir = directory(store.root(), metadata, &step.id, execution)?;
-    let parent = store.latest_execution(&step.id)?.root().to_owned();
-    let (input, output, log) = match phase {
-        Phase::Refresh => (
-            store.final_patch_path(),
-            WORKTREE_REFRESH_CONFLICT_OUTPUT_FILE,
-            WORKTREE_REFRESH_GIT_APPLY_LOG,
-        ),
-        Phase::Preflight => (
-            parent.join(RETRY_PREFLIGHT_PATCH),
-            DEFAULT_CONFLICT_RESOLUTION_ARTIFACTS.output,
-            "git_apply.log",
-        ),
-        Phase::Git => (
-            git_step_original_patch_path(store, step),
-            DEFAULT_CONFLICT_RESOLUTION_ARTIFACTS.output,
-            "git_apply.log",
-        ),
-    };
-    let result: ConflictResolutionResult = read_json(dir.join(output))?;
-    let original = fs::read_to_string(&input)
-        .with_context(|| format!("reading saved resolver input {input}"))?;
-    let allowed = GitRepo::patch_touched_paths_from_text(&original);
-    let conflicts = fs::read_to_string(dir.join(log))?
-        .lines()
-        .filter_map(|l| l.strip_prefix("U "))
-        .filter(|p| allowed.contains(*p))
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    ensure!(
-        result.resolved && !conflicts.is_empty(),
-        "no complete saved resolution with verifiable conflicts"
-    );
-    validate_conflict_resolution_contract(&result, &conflicts).map_err(|e| anyhow!(e))?;
-    ensure!(
-        propose(
-            store,
-            metadata,
-            step,
-            cwd,
-            phase,
-            &head,
-            &original,
-            &conflicts,
-            &result.summary,
-            execution
-        )?,
-        "no extra changes remain to review"
-    );
-    Ok(true)
 }
 
 pub(crate) fn pending_conflict_checkpoint<'a>(
@@ -565,37 +469,9 @@ pub(crate) fn pending_conflict_checkpoint<'a>(
 pub(crate) fn prepare_conflict_review_only(base: &Utf8Path, task: Uuid) -> Result<TaskOutcome> {
     let store = ArtifactStore::find_from(base, task)?;
     let _lock = store.acquire_execution_lock()?;
-    let mut metadata = store.read_metadata()?;
-    if let Some(step) = pending_conflict_checkpoint(store.root(), &metadata) {
-        load(store.root(), &metadata, step)?;
-        return Ok(TaskOutcome::from_store(&store, &metadata));
-    }
-    let id = recoverable(&metadata).context("task has no eligible saved conflict resolution")?;
-    let step = metadata
-        .graph
-        .as_ref()
-        .and_then(|g| g.step(&id))
-        .context("missing saved graph step")?
-        .clone();
-    let repo = GitRepo::require(&metadata.target)?;
-    if let Some(saved) = metadata.worktree_recovery.as_ref() {
-        let head = fs::read_to_string(
-            saved
-                .folder
-                .parent()
-                .context("missing recovery folder")?
-                .join("head"),
-        )?;
-        ensure!(
-            repo.head_sha()? == head.trim(),
-            "target HEAD moved. A fresh replay is required"
-        );
-    }
-    let config = load_validated_forgra_config(&repo.root)?.worktrees;
-    let cwd = blocked_worktree::acquire(&store, &mut metadata, &repo, &config)?;
-    if let Err(error) = recover(&store, &mut metadata, &step, &cwd, &repo, true) {
-        blocked_worktree::block(&store, &mut metadata, None)?;
-        return Err(error);
-    }
+    let metadata = store.read_metadata()?;
+    let step = pending_conflict_checkpoint(store.root(), &metadata)
+        .context("task has no pending conflict review checkpoint")?;
+    load(store.root(), &metadata, step)?;
     Ok(TaskOutcome::from_store(&store, &metadata))
 }

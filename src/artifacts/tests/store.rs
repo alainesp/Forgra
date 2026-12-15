@@ -77,13 +77,13 @@ fn artifact_store_treats_unmarked_task_directory_as_unknown_without_modifying_it
     write_json(store.metadata_path(), &value).unwrap();
 
     let error = ArtifactStore::open(&root, metadata.id).unwrap_err();
-    assert!(format!("{error:#}").contains("execution-v1"));
+    assert!(error.is::<UnsupportedRecord>());
     assert_eq!(read_json::<Value>(store.metadata_path()).unwrap(), value);
     assert!(!store.root().join(".corrupt").exists());
 }
 
 #[test]
-fn metadata_edits_preserve_historical_test_batches() {
+fn unsupported_execution_timing_blocks_edits_without_changing_files() {
     let (_temp, target) = temp_utf8_dir();
     let mut metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
     let started_at = OffsetDateTime::now_utc();
@@ -98,14 +98,10 @@ fn metadata_edits_preserve_historical_test_batches() {
     saved["step_executions"][0]["test_batches"] = batches.clone();
     write_json(store.metadata_path(), &saved).unwrap();
 
-    store.set_favorite(true).unwrap();
-    let rewritten: Value = read_json(store.metadata_path()).unwrap();
-    assert_eq!(rewritten["step_executions"][0]["test_batches"], batches);
-    assert!(
-        rewritten["step_executions"][1]
-            .get("test_batches")
-            .is_none()
-    );
+    let original = fs::read(store.metadata_path()).unwrap();
+    assert!(store.set_favorite(true).is_err());
+    assert!(ArtifactStore::open(&target, metadata.id).is_err());
+    assert_eq!(fs::read(store.metadata_path()).unwrap(), original);
 }
 
 #[test]
@@ -133,17 +129,27 @@ fn artifact_store_writes_metadata_and_artifacts() {
         Some("output.json")
     );
 
-    let transcript_rel = store
-        .append_step_transcript_artifact("implement", 1, "message\n", "diagnostic\n")
+    store
+        .append_attempt_transcript_segment(
+            "implement",
+            1,
+            TranscriptStreamKind::Stdout,
+            "message\n",
+        )
         .unwrap();
-    assert_eq!(transcript_rel, "02-implement/transcript.md");
+    store
+        .append_attempt_transcript_segment(
+            "implement",
+            1,
+            TranscriptStreamKind::Stderr,
+            "diagnostic\n",
+        )
+        .unwrap();
     let transcript = fs::read_to_string(store.transcript_artifact_path("implement")).unwrap();
-    assert!(transcript.contains("# implement Transcript"));
-    assert!(transcript.contains("## Attempt 1"));
-    let (output, errors) = transcript.split_once("### stderr").unwrap();
-    assert!(output.contains("### stdout"));
-    assert!(output.contains("\nmessage\n"));
-    assert!(errors.contains("\ndiagnostic\n"));
+    assert_eq!(
+        visible_transcript_text(&transcript),
+        "message\ndiagnostic\n"
+    );
 
     let markdown_rel = store.write_markdown_artifact("plan_md", "# Plan").unwrap();
     assert_eq!(markdown_rel, "03-plan-md/output.md");
@@ -345,7 +351,7 @@ fn attempt_transcript_appends_non_coalescing_or_malformed_tails() {
     ensure_parent_dir(malformed_path.as_std_path()).unwrap();
     fs::write(
         &malformed_path,
-        "<!-- forgra:transcript-v2 not-hex -->\nlegacy tail\n",
+        "<!-- forgra:transcript-v3 not-hex -->\nlegacy tail\n",
     )
     .unwrap();
     store
@@ -356,77 +362,25 @@ fn attempt_transcript_appends_non_coalescing_or_malformed_tails() {
     assert!(
         malformed.ends_with(&encode_transcript_event(&TranscriptEvent::agent("fresh")).unwrap())
     );
-    assert_eq!(malformed.matches(TRANSCRIPT_V2_MARKER_PREFIX).count(), 1);
-    assert_eq!(malformed.matches(TRANSCRIPT_V3_MARKER_PREFIX).count(), 1);
-}
+    assert_eq!(malformed.matches(TRANSCRIPT_V3_MARKER_PREFIX).count(), 2);
 
-#[test]
-fn attempt_transcript_preserves_decodable_ambiguous_legacy_tail_when_appending() {
-    let (_temp, store) = temp_store();
-    store
-        .acquire_execution_for_write("implement", Some(1))
-        .unwrap();
-    let path = store.attempt_transcript_artifact_path("implement", 1);
-    ensure_parent_dir(path.as_std_path()).unwrap();
-
-    let legacy_event = TranscriptEvent::agent("uncertain\n");
-    let metadata_hex = serde_json::to_vec(&legacy_event.metadata())
+    let mut torn = encode_transcript_event(&TranscriptEvent::agent("\u{1f600}"))
         .unwrap()
-        .into_iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let original = format!(
-        "{TRANSCRIPT_V2_MARKER_PREFIX}{metadata_hex} -->\n{}{}\n",
-        legacy_event.body(),
-        TRANSCRIPT_END_MARKER,
-    );
-    fs::write(&path, &original).unwrap();
-
+        .into_bytes();
+    torn.truncate(torn.len() - 2);
+    fs::write(&malformed_path, &torn).unwrap();
     store
-        .append_attempt_transcript_event("implement", 1, &TranscriptEvent::agent("tail"))
+        .append_attempt_transcript_event("implement", 2, &TranscriptEvent::agent("fresh"))
         .unwrap();
-
-    let source = fs::read_to_string(path).unwrap();
-    assert!(source.starts_with(&original));
-    assert_eq!(source.matches(TRANSCRIPT_V2_MARKER_PREFIX).count(), 1);
-    assert_eq!(source.matches(TRANSCRIPT_V3_MARKER_PREFIX).count(), 1);
-    assert_eq!(
-        decode_transcript_events(&source).unwrap(),
-        Some(vec![
-            TranscriptEvent::agent("uncertain"),
-            TranscriptEvent::agent("tail")
-        ])
+    let appended = fs::read(malformed_path).unwrap();
+    assert!(appended.starts_with(&torn));
+    assert!(
+        appended.ends_with(
+            encode_transcript_event(&TranscriptEvent::agent("fresh"))
+                .unwrap()
+                .as_bytes()
+        )
     );
-}
-
-#[test]
-fn reopened_legacy_task_store_continues_writing_only_v2_records() {
-    let (_temp, target) = temp_utf8_dir();
-    let mut metadata = TaskMetadata::new("legacy", target.clone(), None, TaskKind::Workflow, 1);
-    metadata.transcript_format = TaskTranscriptFormat::LegacyV2;
-    let store = ArtifactStore::create(&target, &metadata).unwrap();
-    store
-        .append_attempt_transcript_event("implement", 1, &TranscriptEvent::agent("first"))
-        .unwrap();
-    drop(store);
-
-    let reopened = ArtifactStore::open(&target, metadata.id).unwrap();
-    reopened
-        .append_attempt_transcript_event("implement", 2, &TranscriptEvent::agent("second"))
-        .unwrap();
-
-    for (attempt, expected) in [(1, "first"), (2, "second")] {
-        let source =
-            fs::read_to_string(reopened.attempt_transcript_artifact_path("implement", attempt))
-                .unwrap();
-        assert!(source.contains(TRANSCRIPT_V2_MARKER_PREFIX));
-        assert!(!source.contains(TRANSCRIPT_V3_MARKER_PREFIX));
-        assert!(!source.contains(expected));
-        assert_eq!(
-            decode_transcript_events(&source).unwrap(),
-            Some(vec![TranscriptEvent::agent(expected)])
-        );
-    }
 }
 
 #[test]
@@ -647,55 +601,46 @@ fn mixed_test_reworks_preserve_history_and_block_duplicate_indexes() {
         }),
     )
     .unwrap();
-    assert_eq!(store.test_rework_path(1).unwrap(), old);
-    let saved = store.latest_test_rework("implement").unwrap().unwrap();
-    assert_eq!(saved.tests_step, "checks");
-    let new = serde_json::to_value(saved).unwrap();
-    assert_eq!(new["tests"]["passed"], false);
-    assert!(new.get("check_step").is_none());
-    let append =
-        || store.append_test_rework_from_value("checks", "implement", "new", true, json!({}));
-    assert_eq!(append().unwrap().index, 4);
-    fs::write(history.join("check-rework-0008.json"), "{").unwrap();
-    assert_eq!(
-        store.automatic_test_reworks_with_sequence().unwrap().len(),
-        2
+    let before = fs::read(&old).unwrap();
+    assert!(store.latest_test_rework("implement").is_err());
+    assert!(
+        store
+            .append_test_rework_from_value("tests", "implement", "new", true, json!({}))
+            .is_err()
     );
-    assert_eq!(append().unwrap().index, 9);
-    let canonical = store.test_rework_path(9).unwrap();
-    let collision = history.join("check-rework-0009.json");
-    fs::write(&collision, "{").unwrap();
-    for error in [
-        store.test_rework_path(9).unwrap_err(),
-        append().unwrap_err(),
-        store.latest_test_rework("implement").unwrap_err(),
-    ] {
-        let message = format!("{error:#}");
-        assert!(
-            message.contains(canonical.as_str()) && message.contains(collision.as_str()),
-            "{message}"
-        );
-    }
-    assert_eq!(fs::read_to_string(collision).unwrap(), "{");
-    assert!(canonical.is_file());
+    assert!(ArtifactStore::open(&store.storage_base().unwrap(), store.task_id()).is_err());
+    assert!(read_execution_task_metadata_or_quarantine(&store.metadata_path(), "task").is_none());
+    assert!(
+        read_task_for_scan(&store.metadata_path())
+            .unwrap_err()
+            .is::<UnsupportedRecord>()
+    );
+    assert_eq!(fs::read(old).unwrap(), before);
 }
 
 #[test]
-fn mixed_test_reworks_lookup_rejects_duplicate_record_indexes() {
+fn unsupported_acp_session_blocks_discovery_without_rewriting_files() {
     let (_temp, store) = temp_store();
-    store
-        .append_test_rework_from_value("tests", "implement", "new", true, json!({}))
-        .unwrap();
-    let canonical = store.test_rework_path(1).unwrap();
-    let contents = fs::read(&canonical).unwrap();
-    let history = task_history_dir(store.root());
-    fs::create_dir_all(&history).unwrap();
-    let other = history.join("check-rework-0002.json");
-    fs::write(&other, &contents).unwrap();
-    let error = store.test_rework_path(1).unwrap_err().to_string();
-    assert!(error.contains(canonical.as_str()) && error.contains(other.as_str()));
-    assert_eq!(fs::read(&canonical).unwrap(), contents);
-    assert_eq!(fs::read(&other).unwrap(), contents);
+    let path = store.root().join("acp-step.session.json");
+    write_json(
+        &path,
+        &json!({
+            "session_id": "test",
+            "cwd": store.root(),
+            "config": {"provider": {"extensible": true}}
+        }),
+    )
+    .unwrap();
+    assert!(read_task_for_scan(&store.metadata_path()).is_ok());
+    let mut session: Value = read_json(&path).unwrap();
+    session["unexpected"] = json!(true);
+    write_json(&path, &session).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    let error = read_task_for_scan(&store.metadata_path()).unwrap_err();
+    assert!(error.is::<UnsupportedRecord>());
+    assert!(error.to_string().contains(path.as_str()));
+    assert!(ArtifactStore::open(&store.storage_base().unwrap(), store.task_id()).is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
 }
 
 #[test]
@@ -972,11 +917,125 @@ fn auxiliary_names_are_validated_before_allocation_and_recovery_evidence_is_pres
 }
 
 #[test]
+fn prepared_workflow_requires_frozen_inputs_before_open_scan_or_cleanup() {
+    let (_temp, target) = temp_utf8_dir();
+    let mut metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    metadata.set_test_graph(WorkflowGraph::new(vec![read_only_plan_step()]).unwrap());
+    metadata.status = TaskStatus::Completed;
+    let store = ArtifactStore::create(&target, &metadata).unwrap();
+    let path = store.metadata_path();
+    for field in ["prompt_snapshot", "runtime_options"] {
+        let mut value = serde_json::to_value(&metadata).unwrap();
+        value.as_object_mut().unwrap().remove(field);
+        write_json(&path, &value).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(
+            ArtifactStore::open(&target, metadata.id)
+                .unwrap_err()
+                .is::<UnsupportedRecord>()
+        );
+        assert!(read_task_for_scan(&path).is_err());
+        assert!(read_task_dependency_metadata(&target, metadata.id).is_err());
+        assert_eq!(
+            crate::task_runner::cleanup_tasks_older_than(
+                &target,
+                OffsetDateTime::now_utc() + time::Duration::days(1)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
+fn earlier_execution_outputs_and_recovery_records_block_mixed_history() {
+    let (_temp, target) = temp_utf8_dir();
+    let mut metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    let step =
+        Step::ask_user::<crate::workflows::types::ReviewResultV3>("review", "review?", vec![])
+            .unwrap();
+    metadata.set_test_graph(WorkflowGraph::new(vec![step]).unwrap());
+    let store = ArtifactStore::create(&target, &metadata).unwrap();
+    let earlier = store
+        .acquire_execution_for_write("review", Some(1))
+        .unwrap();
+    let latest = store
+        .acquire_execution_for_write("review", Some(2))
+        .unwrap();
+    write_json(
+        latest.output_path(StepArtifactFormat::Json),
+        &json!({"blockers":[]}),
+    )
+    .unwrap();
+    for (name, value) in [
+        ("output.json", json!({"blockers":["retired"]})),
+        ("review.session.json", json!({"future":true})),
+        ("review-edit.session.json", json!({"future":true})),
+        ("review-edit.pause.json", json!({"future":true})),
+        (GIT_CONFLICT_CONTINUATION_FILE, json!({"future":true})),
+        (
+            "retry-0001.json",
+            json!({"index":1, "step":"checks", "feedback":"", "error":"failed",
+            "automatic":true, "requested_at":OffsetDateTime::UNIX_EPOCH}),
+        ),
+        (
+            "retry-feedback-0001.json",
+            json!({"index":1, "step":"other", "feedback":"",
+            "artifact":{}, "requested_at":OffsetDateTime::UNIX_EPOCH}),
+        ),
+        (
+            "answer-0001.json",
+            json!({"index":1, "step":"other", "question":"?", "answer":{},
+            "kind":"clarification", "answered_at":OffsetDateTime::UNIX_EPOCH}),
+        ),
+    ] {
+        let path = earlier.root().join(name);
+        write_json(&path, &value).unwrap();
+        let before = fs::read(&path).unwrap();
+        let error = ArtifactStore::open(&target, metadata.id).unwrap_err();
+        assert!(
+            error.is::<UnsupportedRecord>() && error.to_string().contains(name),
+            "{error:#}"
+        );
+        assert!(read_task_for_scan(&store.metadata_path()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::remove_file(path).unwrap();
+    }
+    ArtifactStore::open(&target, metadata.id).unwrap();
+}
+
+#[test]
+fn unsupported_transcript_is_preserved_but_quoted_markers_are_text() {
+    let (_temp, store) = temp_store();
+    let marker = "<!-- forgra:transcript-v2 00 -->";
+    let event = TranscriptEvent::agent(marker);
+    store
+        .append_attempt_transcript_event("plan", 1, &event)
+        .unwrap();
+    let path = store.attempt_transcript_artifact_path("plan", 1);
+    read_task_for_scan(&store.metadata_path()).unwrap();
+    let mixed = format!("{}{marker}", fs::read_to_string(&path).unwrap());
+    fs::write(&path, &mixed).unwrap();
+    assert!(
+        read_task_for_scan(&store.metadata_path())
+            .unwrap_err()
+            .is::<UnsupportedRecord>()
+    );
+    assert!(
+        store
+            .append_attempt_transcript_event("plan", 1, &event)
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), mixed);
+}
+
+#[test]
 fn invalid_saved_handoffs_report_the_step_and_path_and_remain_repairable() {
     let (_temp, target) = temp_utf8_dir();
     let mut metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
     let step = Step::ask_user::<GateResult>("gate", "passed?", vec![]).unwrap();
-    metadata.graph = Some(WorkflowGraph::new(vec![step]).unwrap());
+    metadata.set_test_graph(WorkflowGraph::new(vec![step]).unwrap());
     let store = ArtifactStore::create(&target, &metadata).unwrap();
     store
         .write_artifact("gate", &json!({"passed":true, "summary":"yes"}), &json!({}))
@@ -2097,9 +2156,11 @@ fn completed_subtask_without_patch_clears_parent_aggregate_patch() {
             serde_json::json!({"harness": removed});
         write_json(first_store.metadata_path(), &saved).unwrap();
         let original = fs::read(first_store.metadata_path()).unwrap();
-        second_store
-            .set_task_status(&mut second, TaskStatus::Completed)
-            .unwrap();
+        assert!(
+            second_store
+                .set_task_status(&mut second, TaskStatus::Completed)
+                .is_err()
+        );
 
         assert_eq!(fs::read(first_store.metadata_path()).unwrap(), original);
         assert!(!parent_store.final_patch_path().exists());
@@ -2136,7 +2197,12 @@ fn retry_execution_folders_are_flat_and_earlier_executions_are_immutable() {
         .write_step_auxiliary_text_artifact("plan", "diagnostics.log", "diagnostic\n")
         .unwrap();
     store
-        .append_step_transcript_artifact("plan", 1, "transcript stdout\n", "transcript stderr\n")
+        .append_attempt_transcript_segment(
+            "plan",
+            1,
+            TranscriptStreamKind::Stdout,
+            "transcript stdout\n",
+        )
         .unwrap();
     store
         .write_question("plan", &json!({"prompt": "retry?"}))

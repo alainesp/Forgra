@@ -28,7 +28,7 @@ pub(in crate::tui::tasks) fn saved_task_parser(size: HarnessTerminalSize) -> vt1
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(in crate::tui) fn task_transcript_replay_bytes(
     _run: &RecentTask,
     transcript_path: &Utf8Path,
@@ -59,6 +59,17 @@ pub(in crate::tui::tasks) fn task_transcript_replay_render(
     };
     match source.content {
         TranscriptAwareContent::Semantic(semantic) => {
+            if let Some(mut bytes) = semantic.terminal_bytes {
+                if source.truncated {
+                    let mut replay = tail_banner_bytes(source.total_size, source.read_size);
+                    replay.append(&mut bytes);
+                    bytes = replay;
+                }
+                return TaskTranscriptReplayRender {
+                    bytes,
+                    has_running_commands: false,
+                };
+            }
             let (text, has_running_commands) = semantic_transcript_replay_text(
                 semantic,
                 source
@@ -160,7 +171,7 @@ pub(in crate::tui::tasks) fn contains_terminal_controls(bytes: &[u8]) -> bool {
 
 pub(in crate::tui::tasks) fn visible_transcript_bytes(bytes: Vec<u8>) -> Vec<u8> {
     let source = String::from_utf8_lossy(&bytes);
-    if !crate::artifacts::transcript_source_has_markers(&source) {
+    if !crate::artifacts::transcript_source_has_semantic_markers(&source) {
         return bytes;
     }
     let mut payload = Vec::with_capacity(bytes.len());
@@ -175,13 +186,6 @@ fn full_task_transcript_replay_bytes(bytes: Vec<u8>) -> Option<Vec<u8>> {
     if contains_terminal_controls(&bytes) {
         return Some(bytes);
     }
-    if is_legacy_harness_transcript_bytes(&bytes) {
-        return Some(
-            std::str::from_utf8(&bytes)
-                .map(|text| plain_text_terminal_bytes(&sanitize_plain_text(text)))
-                .unwrap_or(bytes),
-        );
-    }
     if !is_header_only_harness_transcript_bytes(&bytes) {
         if let Ok(text) = std::str::from_utf8(&bytes)
             && let Some(normalized) = normalize_codex_jsonl_display_text(text)
@@ -193,13 +197,17 @@ fn full_task_transcript_replay_bytes(bytes: Vec<u8>) -> Option<Vec<u8>> {
     None
 }
 
-fn tail_task_transcript_replay_bytes(bytes: Vec<u8>, total_len: u64, tail_len: u64) -> Vec<u8> {
+fn tail_banner_bytes(total_len: u64, tail_len: u64) -> Vec<u8> {
     let marker = format!(
         "Showing last {} of {} saved transcript. Earlier output omitted.\n\n",
         format_byte_size(tail_len),
         format_byte_size(total_len)
     );
-    let mut replay = plain_text_terminal_bytes(&marker);
+    plain_text_terminal_bytes(&marker)
+}
+
+fn tail_task_transcript_replay_bytes(bytes: Vec<u8>, total_len: u64, tail_len: u64) -> Vec<u8> {
+    let mut replay = tail_banner_bytes(total_len, tail_len);
     let bytes = visible_transcript_bytes(bytes);
     if contains_terminal_controls(&bytes) {
         replay.extend(bytes);
@@ -213,12 +221,6 @@ fn tail_task_transcript_replay_bytes(bytes: Vec<u8>, total_len: u64, tail_len: u
         replay.extend(bytes);
     }
     replay
-}
-
-fn is_legacy_harness_transcript_bytes(bytes: &[u8]) -> bool {
-    std::str::from_utf8(bytes).is_ok_and(|text| {
-        text.contains("=== Harness attempt ===") && !is_header_only_harness_transcript(text)
-    })
 }
 
 fn is_header_only_harness_transcript_bytes(bytes: &[u8]) -> bool {
@@ -349,30 +351,4 @@ pub(in crate::tui::tasks) fn live_tail_relative_scroll_to_top(
 
 pub(in crate::tui) fn sanitize_log_text(text: &str) -> String {
     sanitize_plain_text(text)
-}
-
-pub(in crate::tui::tasks) fn preview_text_file(path: &Utf8Path, size_limit: u64) -> String {
-    match read_artifact_preview_source(path, size_limit) {
-        Ok(source) => {
-            let mut text = String::new();
-            if let Some(banner) = source.tail_banner() {
-                text.push_str(&banner);
-                text.push('\n');
-            }
-            match source.content {
-                TranscriptAwareContent::Semantic(semantic) => {
-                    if let Some(warning) = semantic.warning {
-                        text.push_str(&warning);
-                        text.push('\n');
-                    }
-                    text.push_str(&fully_expanded_semantic_transcript_text(&semantic.events));
-                }
-                TranscriptAwareContent::Plain(bytes) => {
-                    text.push_str(&sanitize_plain_text(&String::from_utf8_lossy(&bytes)));
-                }
-            }
-            text
-        }
-        Err(error) => error,
-    }
 }

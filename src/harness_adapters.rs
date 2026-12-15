@@ -28,7 +28,6 @@ mod codex_approval;
 mod codex_questions;
 mod common;
 mod fake;
-pub(crate) mod pty;
 mod routing;
 mod stream_display;
 mod types;
@@ -53,8 +52,6 @@ pub use self::types::*;
 
 use self::codex_app::*;
 use self::common::*;
-#[cfg(test)]
-use self::pty::*;
 #[cfg(all(test, feature = "tui-harness-tests"))]
 pub(crate) use tests::streaming_acp_shim;
 
@@ -185,17 +182,6 @@ mod tests {
         stdin: Option<String>,
     }
 
-    fn handle_terminal_query_chunks(chunks: &[&[u8]]) -> (Vec<u8>, Vec<u8>) {
-        let mut handler = HeadlessTerminalQueryHandler::default();
-        let mut visible = Vec::new();
-        let mut responses = Vec::new();
-        for chunk in chunks {
-            visible.extend(handler.handle_chunk(chunk, &mut responses).unwrap());
-        }
-        visible.extend(handler.flush_pending());
-        (visible, responses)
-    }
-
     struct PathEnvGuard {
         _lock: MutexGuard<'static, ()>,
         originals: Vec<(&'static str, Option<OsString>)>,
@@ -212,8 +198,9 @@ mod tests {
                 paths.extend(env::split_paths(original_path));
             }
             let joined_path = env::join_paths(paths).expect("join PATH entries");
-            #[cfg_attr(not(windows), allow(unused_mut))]
-            let mut originals = vec![
+            let originals = vec![
+                #[cfg(windows)]
+                ("PATHEXT", env::var_os("PATHEXT")),
                 ("PATH", original_path),
                 (
                     "FORGRA_FAKE_AGENT_RECORD",
@@ -224,11 +211,6 @@ mod tests {
                     env::var_os("FORGRA_FAKE_AGENT_MODE"),
                 ),
             ];
-
-            #[cfg(windows)]
-            {
-                originals.push(("PATHEXT", env::var_os("PATHEXT")));
-            }
 
             // SAFETY: This test serializes environment mutation and restores the
             // original values in Drop before releasing ENV_LOCK.
@@ -924,7 +906,6 @@ mod tests {
             (HarnessRole::WorkflowPlan, "xhigh"),
             (HarnessRole::WorkflowImplement, "high"),
             (HarnessRole::WorkflowReview, "xhigh"),
-            (HarnessRole::LegacyTriage, "medium"),
             (HarnessRole::Git, "high"),
             (HarnessRole::ConflictResolution, "xhigh"),
         ] {
@@ -1510,39 +1491,6 @@ mod tests {
 
         assert_eq!(notice_count, 1);
         assert!(!raw_stream.contains("Context compacted"), "{raw_stream}");
-    }
-
-    #[test]
-    fn headless_terminal_query_handler_answers_standalone_cursor_query() {
-        let (visible, responses) = handle_terminal_query_chunks(&[&b"\x1b[6n"[..]]);
-
-        assert!(visible.is_empty());
-        assert_eq!(responses, b"\x1b[1;1R");
-    }
-
-    #[test]
-    fn headless_terminal_query_handler_answers_repeated_cursor_queries() {
-        let (visible, responses) = handle_terminal_query_chunks(&[&b"\x1b[6n\x1b[6ntext"[..]]);
-
-        assert_eq!(visible, b"text");
-        assert_eq!(responses, b"\x1b[1;1R\x1b[1;1R");
-    }
-
-    #[test]
-    fn headless_terminal_query_handler_answers_split_cursor_query() {
-        let (visible, responses) =
-            handle_terminal_query_chunks(&[&b"before \x1b["[..], &b"6"[..], &b"nafter"[..]]);
-
-        assert_eq!(visible, b"before after");
-        assert_eq!(responses, b"\x1b[1;1R");
-    }
-
-    #[test]
-    fn headless_terminal_query_handler_preserves_false_prefix() {
-        let (visible, responses) = handle_terminal_query_chunks(&[&b"before \x1b[6xafter"[..]]);
-
-        assert_eq!(visible, b"before \x1b[6xafter");
-        assert!(responses.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]

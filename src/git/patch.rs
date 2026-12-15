@@ -237,6 +237,7 @@ impl GitRepo {
         Ok(changed)
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_patch(&self, patch_path: &Utf8Path) -> Result<()> {
         self.ensure_clean()?;
         ensure_patch_exists(patch_path)?;

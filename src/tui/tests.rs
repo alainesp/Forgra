@@ -1,7 +1,6 @@
 mod antigravity;
 mod antigravity_limits;
 mod banked_reset;
-mod review_rework;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -32,10 +31,9 @@ use crate::artifacts::{
     StepAuxiliaryArtifact, StepAuxiliaryArtifactKind, StepExecutionRecord,
     StepHarnessInvocationSummary, StepStatus, StepTaskMetadata, StepUsageMetrics,
     TaskDeliveryOptions, TaskGitCommit, TaskKind, TaskMetadata, TaskParentSubtask, TaskPullRequest,
-    TaskStatus, TaskSubtaskRef, TaskSubtasks, TaskTranscriptFormat, TranscriptEvent,
-    encode_transcript_event, encode_transcript_event_for_format, forgra_root, read_json,
-    set_before_persist_fault_hook, task_execution_file_path, task_metadata_path, task_root,
-    tasks_root, worktree_pool_root, write_json,
+    TaskStatus, TaskSubtaskRef, TaskSubtasks, TranscriptEvent, encode_transcript_event,
+    forgra_root, read_json, set_before_persist_fault_hook, task_execution_file_path,
+    task_metadata_path, task_root, tasks_root, worktree_pool_root, write_json,
 };
 use crate::connectors::{ConnectorAutoStartedTask, TrackerItemSource, TrackerProvider};
 use crate::crash::CrashSummary;
@@ -267,42 +265,30 @@ fn interactive_session_card_opens_live_tab_or_persisted_transcript() {
 }
 
 #[test]
-fn antigravity_cards_reattach_to_detached_owner_and_open_legacy_transcript() {
+fn antigravity_cards_reattach_to_detached_owner() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
     let mut tab = codex_session_stub("Gemini");
     tab.harness = InteractiveHarness::Antigravity;
     let session = tab.session_id;
-    let transcript = root.join("legacy.log");
-    fs::write(&transcript, "Saved terminal output").unwrap();
     let id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
     let mut record = InteractiveSessionRecord::new(
         InteractiveHarness::Antigravity,
         "Gemini".into(),
         root,
-        Some(transcript.clone()),
+        None,
         vec![],
         vec![],
         id,
     );
     record.id = session;
-    record.acp = Some(true);
-    app.add_interactive_session(record.clone()).unwrap();
+    app.add_interactive_session(record).unwrap();
     app.close_tab_by_id(id);
     assert!(app.pane_tree.pane_for_tab(id).is_none());
     assert!(codex_session_tab_ref(&app, id).status.is_running());
     app.refresh_tasks();
     app.open_interactive_session_card(session);
     assert_eq!(app.active_pane_tab_id(), Some(id));
-
-    let mut historical = serde_json::to_value(record).unwrap();
-    historical.as_object_mut().unwrap().remove("acp");
-    let mut legacy: InteractiveSessionRecord = serde_json::from_value(historical).unwrap();
-    legacy.id = uuid::Uuid::new_v4();
-    legacy.live_tab_id = None;
-    app.add_interactive_session(legacy.clone()).unwrap();
-    app.open_interactive_session_card(legacy.id);
-    assert!(matches!(active_tab_kind(&app), Some(MainTabKind::File(f)) if f.path == transcript));
 }
 
 #[test]
@@ -2663,7 +2649,7 @@ fn task_display_name_prefers_checkpoint_plan_over_plan_role_utility_markdown() {
         step.status = StepStatus::Completed;
         step.artifact = Some(format!("artifacts/{}.md", step.id));
     }
-    metadata.graph = Some(graph);
+    metadata.set_test_graph(graph);
     let store = ArtifactStore::create(&root, &metadata).unwrap();
     store
         .write_markdown_artifact("ask", "# Utility Answer Title\n")
@@ -3189,7 +3175,7 @@ fn dashboard_git_tool_step_uses_commit_message_audit_cost() {
 }
 
 #[test]
-fn task_detail_and_cost_views_price_saved_gpt_63_astra_usage() {
+fn task_output_and_cost_views_price_saved_gpt_63_astra_usage() {
     let (_temp, root) = temp_root();
     let model = "gpt-6.3-astra";
     let request = crate::artifacts::RequestUsageRecord {
@@ -3212,16 +3198,11 @@ fn task_detail_and_cost_views_price_saved_gpt_63_astra_usage() {
 
     let mut app = test_app(root);
     app.refresh_tasks();
-    let run = app.recent_task(metadata.id).unwrap();
-    let detail = selected_step_artifact_text_for(run, 0, Some(&app));
-    assert!(
-        detail.lines().any(|line| line == "Step cost: $0.80"),
-        "{detail}"
-    );
     let projected = &app.dashboard_task_projections[&metadata.id].cost;
     assert_eq!(projected.known_usd, 0.80);
     let totals = &app.charts.cached_aggregation().unwrap().totals;
     assert_eq!(totals.known_cost_usd, 0.80);
+    let run = app.recent_task(metadata.id).unwrap();
     let history = forecast_history_samples(run);
     let mut candidate = run.metadata.clone();
     candidate.steps[0].status = StepStatus::Pending;
@@ -3598,126 +3579,6 @@ fn dashboard_and_archived_task_cards_hide_serial_prefix_for_done_statuses() {
     assert!(archived_text.contains("COMMITTED"));
     assert!(!archived_text.contains("SERIAL COMPLETED"));
     assert!(!archived_text.contains("SERIAL COMMITTED"));
-}
-
-#[test]
-fn task_detail_metadata_includes_serial_state() {
-    let (_temp, root) = temp_root();
-    let mut run = dashboard_recent_task(&root, "serial detail", TaskStatus::Completed);
-    run.metadata.serial = true;
-    let mut app = test_app(root);
-    let backend = TestBackend::new(100, 20);
-    let mut terminal = Terminal::new(backend).unwrap();
-
-    terminal
-        .draw(|frame| {
-            app.render_task_detail_content(
-                frame,
-                frame.area(),
-                RunDetailRender {
-                    hit: ContentHitContext {
-                        pane_id: 1,
-                        tab_id: 1,
-                        scope: TaskDetailHitScope::Tab,
-                    },
-                    run: Some(&run),
-                    selected_step: 0,
-                    detail_focus: DetailFocus::Steps,
-                    title: "Task",
-                    pane_focused: true,
-                },
-            );
-        })
-        .unwrap();
-
-    let text = buffer_to_text(terminal.backend().buffer());
-
-    assert!(text.contains("serial: true"));
-}
-
-#[test]
-fn task_detail_shows_open_queue_for_queued_apply_item() {
-    let (_temp, root) = temp_root();
-    let run = dashboard_recent_task(&root, "queued detail", TaskStatus::Completed);
-    let task_id = run.metadata.id;
-    write_task_delivery_queue_item(&root, task_id, QueueItemStatus::Pending);
-    let mut app = test_app(root);
-    app.refresh_queue();
-    let backend = TestBackend::new(100, 20);
-    let mut terminal = Terminal::new(backend).unwrap();
-
-    terminal
-        .draw(|frame| {
-            app.render_task_detail_content(
-                frame,
-                frame.area(),
-                RunDetailRender {
-                    hit: ContentHitContext {
-                        pane_id: 1,
-                        tab_id: 1,
-                        scope: TaskDetailHitScope::Tab,
-                    },
-                    run: Some(&run),
-                    selected_step: 0,
-                    detail_focus: DetailFocus::Queue,
-                    title: "Task",
-                    pane_focused: true,
-                },
-            );
-        })
-        .unwrap();
-
-    let text = buffer_to_text(terminal.backend().buffer());
-
-    assert!(text.contains("status: git-queued"), "{text}");
-    assert!(text.contains("Open Queue"), "{text}");
-    assert!(!text.contains("Apply final patch"), "{text}");
-    assert!(
-        app.layout
-            .main_content_hits
-            .iter()
-            .any(|hit| { matches!(hit.kind, MainContentHitKind::RunAction(DetailFocus::Queue)) })
-    );
-}
-
-#[test]
-fn task_detail_shows_open_queue_for_succeeded_apply_item_on_applied_run() {
-    let (_temp, root) = temp_root();
-    let mut run = dashboard_recent_task(&root, "applied queued detail", TaskStatus::Completed);
-    mark_recent_task_committed(&mut run);
-    let task_id = run.metadata.id;
-    write_task_delivery_queue_item(&root, task_id, QueueItemStatus::Succeeded);
-    let mut app = test_app(root);
-    app.refresh_queue();
-    let backend = TestBackend::new(100, 20);
-    let mut terminal = Terminal::new(backend).unwrap();
-
-    terminal
-        .draw(|frame| {
-            app.render_task_detail_content(
-                frame,
-                frame.area(),
-                RunDetailRender {
-                    hit: ContentHitContext {
-                        pane_id: 1,
-                        tab_id: 1,
-                        scope: TaskDetailHitScope::Tab,
-                    },
-                    run: Some(&run),
-                    selected_step: 0,
-                    detail_focus: DetailFocus::Queue,
-                    title: "Task",
-                    pane_focused: true,
-                },
-            );
-        })
-        .unwrap();
-
-    let text = buffer_to_text(terminal.backend().buffer());
-
-    assert!(text.contains("status: committed"), "{text}");
-    assert!(!text.contains("Open Queue"), "{text}");
-    assert!(!text.contains("Apply final patch"), "{text}");
 }
 
 #[test]
@@ -5821,7 +5682,7 @@ fn task_step_executor_label_uses_graph_step_kind_over_legacy_harness_metadata() 
     let ask = Step::ask_user::<GateResult>("confirm", "Continue?", Vec::new()).unwrap();
     let graph = WorkflowGraph::new(vec![ask]).unwrap();
     let mut metadata = TaskMetadata::new("ask", root.clone(), None, TaskKind::Workflow, 1);
-    metadata.graph = Some(graph);
+    metadata.set_test_graph(graph);
     metadata.steps = vec![StepTaskMetadata {
         id: "confirm".to_owned(),
         harness: Some(HarnessKind::Codex),
@@ -7313,7 +7174,7 @@ fn startup_recovery_surfaces_one_orphaned_question_file() {
     );
     metadata.id = task_id;
     metadata.status = TaskStatus::Running;
-    metadata.graph = Some(graph);
+    metadata.set_test_graph(graph);
     metadata.steps = [&invalid_step, &first_step, &second_step]
         .into_iter()
         .map(|step| {
@@ -7562,7 +7423,7 @@ fn passive_confirmed_actions_do_not_mutate_storage() {
     for action in [
         ConfirmAction::ApplyFinal { task_id },
         ConfirmAction::PruneIdleWorktrees,
-        ConfirmAction::AbortAllTasks,
+        ConfirmAction::QuitAfterAbortAllTasks,
     ] {
         passive.error_message = None;
         assert!(!passive.execute_confirmed(action, &app_tx, &log_tx).unwrap());
@@ -8447,23 +8308,14 @@ fn startup_recovery_preserves_dirty_pooled_worktree_until_cleanup_releases_lease
     assert!(super::scheduler::tui_launch_manifest_path(store.root()).exists());
     assert!(app.active_tasks.is_empty());
 
-    let detail = selected_step_artifact_text_for(
-        &RecentTask {
-            metadata: recovered,
-            task_dir: store.root().to_path_buf(),
-        },
-        0,
-        None,
+    assert_eq!(
+        recovered.steps[0].error.as_deref(),
+        Some("Task interrupted before startup recovery.")
     );
-    assert!(
-        detail.contains("interrupted before startup recovery"),
-        "{detail}"
-    );
-    assert!(detail.contains("retained worktree:"), "{detail}");
-    assert!(detail.contains(worktree.as_str()), "{detail}");
-    assert!(
-        detail.contains(&format!("lease owner: {task_id}")),
-        "{detail}"
+    assert_eq!(recovered.steps[0].worktree.as_ref(), Some(&worktree));
+    assert_eq!(
+        read_json::<serde_json::Value>(&lease_path).unwrap(),
+        json!({"task_id": task_id, "step_id": "implement"})
     );
 
     crate::task_runner::cleanup_task(&root, task_id).unwrap();
@@ -8679,7 +8531,7 @@ fn confirmation_dialog_renders_clickable_buttons() {
     let mut app = test_app(root);
     app.confirmation = Some((
         "Apply final patch?".to_owned(),
-        ConfirmAction::AbortAllTasks,
+        ConfirmAction::QuitAfterAbortAllTasks,
     ));
 
     let text = render_to_text(&mut app, 90, 20);
@@ -8720,7 +8572,7 @@ fn confirmation_dialog_wraps_message_at_word_boundaries() {
     let mut app = test_app(root);
     app.confirmation = Some((
         "Confirm alpha beta gamma UnbrokenWord tail?".to_owned(),
-        ConfirmAction::AbortAllTasks,
+        ConfirmAction::QuitAfterAbortAllTasks,
     ));
 
     let buffer = render_to_buffer(&mut app, 38, 18);
@@ -8771,6 +8623,7 @@ fn waiting_user_question_renders_dialog() {
             &serde_json::json!({
                 "task_id": metadata.id,
                 "step_id": "confirm",
+                "presentation": UserQuestionPresentation::Question,
                 "question": "Approve the generated plan?",
                 "options": [
                     {"label": "Proceed", "description": "Continue the workflow."}
@@ -9297,7 +9150,10 @@ fn run_confirmation_near_first_row_right_dashboard_card_chooses_below() {
 fn non_run_confirmations_stay_centered_over_dashboard() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
-    app.confirmation = Some(("Cancel all tasks?".to_owned(), ConfirmAction::AbortAllTasks));
+    app.confirmation = Some((
+        "Cancel all tasks?".to_owned(),
+        ConfirmAction::QuitAfterAbortAllTasks,
+    ));
 
     let _ = render_to_buffer(&mut app, 100, 24);
     let popup = confirmation_popup_rect(Rect::new(0, 0, 100, 24), "Cancel all tasks?");
@@ -9476,6 +9332,7 @@ fn waiting_user_question_styles_unselected_option_parts_and_wrapped_description(
             &serde_json::json!({
                 "task_id": metadata.id,
                 "step_id": "confirm",
+                "presentation": UserQuestionPresentation::Question,
                 "question": "Choose an implementation.",
                 "options": [
                     {"label": "Proceed", "description": "Selected description."},
@@ -9548,6 +9405,7 @@ fn waiting_user_question_option_description_wraps_at_word_boundaries() {
             &serde_json::json!({
                 "task_id": metadata.id,
                 "step_id": "confirm",
+                "presentation": UserQuestionPresentation::Question,
                 "question": "Choose an implementation.",
                 "options": [
                     {
@@ -9605,6 +9463,7 @@ fn waiting_user_question_uses_second_line_for_long_descriptions() {
             &serde_json::json!({
                 "task_id": metadata.id,
                 "step_id": "confirm",
+                "presentation": UserQuestionPresentation::Question,
                 "question": "Choose an implementation.",
                 "options": [
                     {
@@ -9668,6 +9527,7 @@ fn waiting_user_question_aligns_descriptions_to_shared_column() {
             &serde_json::json!({
                 "task_id": metadata.id,
                 "step_id": "confirm",
+                "presentation": UserQuestionPresentation::Question,
                 "question": "Choose an implementation.",
                 "options": [
                     {"label": "Short", "description": "Short description."},
@@ -9724,6 +9584,7 @@ fn waiting_user_question_caps_description_rows_at_three() {
             &serde_json::json!({
                 "task_id": metadata.id,
                 "step_id": "confirm",
+                "presentation": UserQuestionPresentation::Question,
                 "question": "Choose an implementation.",
                 "options": [
                     {
@@ -9779,6 +9640,7 @@ fn waiting_user_question_uses_numbered_option_markers_in_every_icon_mode() {
             &serde_json::json!({
                 "task_id": metadata.id,
                 "step_id": "confirm",
+                "presentation": UserQuestionPresentation::Question,
                 "question": "Approve?",
                 "options": [
                     {"label": "Approve", "description": "Continue."}
@@ -9911,7 +9773,7 @@ fn waiting_user_question_alignment_reserves_recommended_marker_slot() {
 fn plan_approval_dialog_renders_markdown_and_can_be_hidden_and_reopened() {
     let (_temp, root) = temp_root();
     let mut metadata = TaskMetadata::new("ask", root.clone(), None, TaskKind::Workflow, 1);
-    metadata.graph = Some(plan_approval_test_graph());
+    metadata.set_test_graph(plan_approval_test_graph());
     metadata.status = TaskStatus::WaitingForUser;
     metadata.steps = vec![StepTaskMetadata {
         id: "plan".to_owned(),
@@ -10135,7 +9997,7 @@ fn checkpoint_approval_dialogs_hide_footer_prompts() {
             },
             "! Review found blocking issues",
             "checkpoint artifact",
-            "[x] [UNRATED] checkpoint artifact",
+            "[x] [HIGH]    checkpoint artifact",
             "Review blocked the workflow. Continue, retry/rework, or stop the task.",
         ),
         (
@@ -10826,17 +10688,8 @@ fn rated_review_checklist_wraps_scrolls_and_submits_original_indices() {
         {"impact": "medium", "issue": "Medium defect"},
         {"impact": "high", "issue": "Second high"}
     ]});
-    let mut run = seed_review_approval_run(&root, original.clone());
-    let mut steps = run.metadata.graph.as_ref().unwrap().steps().to_vec();
-    let step = steps.iter_mut().find(|step| step.id == "review").unwrap();
-    step.output_schema = crate::structured_output::normalize_schema(json!(schemars::schema_for!(
-        crate::workflows::types::ReviewResultV3
-    )))
-    .unwrap();
-    step.prompt_catalog_id = "workflow.plan_implement_review.review_v3".to_owned();
-    run.metadata.graph = Some(WorkflowGraph::new(steps).unwrap());
+    let run = seed_review_approval_run(&root, original.clone());
     let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
-    store.replace_metadata(&run.metadata).unwrap();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
     app.max_active_tasks = 0;
@@ -10929,7 +10782,10 @@ fn rated_review_checklist_wraps_scrolls_and_submits_original_indices() {
 #[test]
 fn review_checklist_narrow_footer_keeps_buttons_on_their_hit_areas() {
     let (_temp, root) = temp_root();
-    let run = seed_review_approval_run(&root, json!({"blockers": ["plain issue"]}));
+    let run = seed_review_approval_run(
+        &root,
+        json!({"blockers": [{"impact":"high","issue":"plain issue"}]}),
+    );
     let mut app = test_app(root);
     app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
     app.icon_mode = IconMode::Ascii;
@@ -10957,10 +10813,491 @@ fn review_checklist_narrow_footer_keeps_buttons_on_their_hit_areas() {
     }
 }
 
+mod review_rework {
+    use super::*;
+    use crate::artifacts::{ReviewSession, ReviewSessionPhase, ReviewSessionSubmission};
+    use crate::harness_config::default_profile_for_role;
+    use uuid::Uuid;
+
+    fn record(metadata: &mut TaskMetadata, id: &str, seconds: i64, status: StepStatus) -> u32 {
+        let start = OffsetDateTime::UNIX_EPOCH
+            + time::Duration::minutes(metadata.step_executions.len() as i64);
+        let end = start + time::Duration::seconds(seconds);
+        let step = metadata.step_mut(id).unwrap();
+        step.attempts += 1;
+        step.status = status;
+        step.started_at = Some(start);
+        step.completed_at = (status == StepStatus::Completed).then_some(end);
+        let attempt = step.attempts;
+        let sequence = metadata.record_step_execution_start(id, attempt, start);
+        if status == StepStatus::Completed {
+            metadata.complete_step_execution(sequence, end);
+        }
+        metadata.updated_at = end;
+        sequence
+    }
+
+    fn edit(metadata: &mut TaskMetadata, provider: HarnessKind) {
+        let session = ReviewSession {
+            execution: metadata.latest_step_execution("review").unwrap().sequence,
+            id: "saved-review".into(),
+            cwd: metadata.target.clone(),
+            harness: provider,
+            options: Default::default(),
+            implement: Box::new(default_profile_for_role(HarnessRole::WorkflowImplement)),
+        };
+        metadata.review_session = Some(session.clone());
+        metadata.review_submission = Some(ReviewSessionSubmission {
+            review_step: "review".into(),
+            implement_step: "implement".into(),
+            session,
+            selected_indices: vec![0],
+            note: String::new(),
+            feedback: "fix it".into(),
+            after_answer: 0,
+            phase: ReviewSessionPhase::Editing,
+        });
+        for step in &mut metadata.steps {
+            step.reset_for_retry();
+        }
+    }
+
+    fn implementation_output(summary: &str) -> ImplementationResult {
+        ImplementationResult {
+            summary: summary.into(),
+            validation_summary: "Validated".into(),
+            changed_files: Vec::new(),
+            file_line_stats: None,
+            patch_artifact: None,
+        }
+    }
+
+    fn interrupted(root: &Utf8Path, provider: HarnessKind) -> (ArtifactStore, TaskMetadata) {
+        let graph = WorkflowGraph::new(vec![
+            Step::harness::<ImplementationResult>(
+                "implement",
+                HarnessKind::FakeCodex,
+                "implement",
+                vec![],
+                StepMode::Mutating,
+                Duration::from_secs(1),
+                PermissionPosture::WorkspaceWrite,
+            )
+            .unwrap(),
+            Step::tool::<RunTestsResult>(
+                "tests",
+                ToolSpec::RunTests {
+                    commands: Vec::new(),
+                },
+                vec!["implement".into()],
+                StepMode::ReadOnly,
+            )
+            .unwrap(),
+            Step::harness::<crate::workflows::types::ReviewResultV3>(
+                "review",
+                provider,
+                "review",
+                vec!["implement".into(), "tests".into()],
+                StepMode::ReadOnly,
+                Duration::from_secs(1),
+                PermissionPosture::ReadOnly,
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+        let mut metadata =
+            TaskMetadata::new("f380ad5c", root.to_owned(), None, TaskKind::Workflow, 1);
+        metadata.steps = graph
+            .steps()
+            .iter()
+            .map(StepTaskMetadata::pending)
+            .collect();
+        metadata.set_test_graph(graph);
+        for _ in 0..9 {
+            record(&mut metadata, "implement", 3, StepStatus::Completed);
+        }
+        record(&mut metadata, "tests", 2, StepStatus::Completed);
+        record(&mut metadata, "review", 11, StepStatus::Completed);
+        edit(&mut metadata, provider);
+        metadata.status = TaskStatus::Stopped;
+        assert_eq!(
+            record(&mut metadata, "implement", 7, StepStatus::Running),
+            12
+        );
+        let store = ArtifactStore::create(root, &metadata).unwrap();
+        for execution in &metadata.step_executions {
+            let dir = store.root().join(&execution.execution_dir);
+            fs::create_dir_all(&dir).unwrap();
+            let output = dir.join("output.json");
+            match execution.step_id.as_str() {
+                "tests" => write_json(
+                    output,
+                    &json!({"passed": true, "summary": "passed", "commands": []}),
+                )
+                .unwrap(),
+                "review" => write_json(
+                    output,
+                    &json!({"blockers": [{"impact": "high", "issue": "result 11"}]}),
+                )
+                .unwrap(),
+                "implement" if execution.sequence == 12 => fs::write(
+                    dir.join("transcript.md"),
+                    encoded_transcript(&TranscriptEvent::agent("editing findings")),
+                )
+                .unwrap(),
+                "implement" => write_json(
+                    output,
+                    &implementation_output(&format!("result {}", execution.sequence)),
+                )
+                .unwrap(),
+                other => panic!("unexpected step {other}"),
+            }
+            if execution.step_id != "tests" {
+                let mut audit = dashboard_harness_invocation_audit(
+                    &execution.step_id,
+                    1,
+                    HarnessInvocationStatus::Completed,
+                    "gpt-5.3-codex",
+                    StepUsageMetrics {
+                        tokens_read: 1_000_000,
+                        ..Default::default()
+                    },
+                );
+                audit.attempt = execution.attempt;
+                write_json(dir.join("harness-invocations.json"), &[audit]).unwrap();
+            }
+        }
+        (store, metadata)
+    }
+
+    fn click(app: &mut TuiApp, task_id: Uuid, index: usize, width: u16) -> String {
+        show_dashboard_for_modal(app);
+        let frame = render_to_text(app, width, 38);
+        if width == 44 {
+            assert!(frame.contains(REVIEW_REWORK), "{frame}");
+        }
+        let hit = main_hit(app, |kind| {
+            matches!(
+                kind,
+                MainContentHitKind::DashboardStepOutput {
+                    selection: TaskCardSelection::Recent(id),
+                    step_index
+                } if *id == task_id && *step_index == index
+            )
+        });
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            hit.area.x,
+            hit.area.y,
+        ));
+        render_to_text(app, 160, 60)
+    }
+
+    #[test]
+    fn review_session_interrupted_execution_12_restart_retry_and_fresh_review() {
+        let (_temp, root) = temp_root();
+        let (store, mut metadata) = interrupted(&root, HarnessKind::Codex);
+        let id = metadata.id;
+        let mut app = test_app(root.clone());
+        app.icon_mode = IconMode::Ascii;
+        app.side_panel_visible = false;
+        let run = app.recent_task(id).unwrap();
+        let view = ReviewPresentation::new(&run.metadata);
+        assert_eq!(
+            view.state(run.metadata.step("implement").unwrap()),
+            (StepStatus::Completed, 9)
+        );
+        assert_eq!(
+            view.state(run.metadata.step("tests").unwrap()),
+            (StepStatus::Pending, 1)
+        );
+        assert_eq!(
+            view.state(run.metadata.step("review").unwrap()),
+            (StepStatus::Running, 1)
+        );
+        let metrics = |app: &TuiApp, step: &str| {
+            let run = app.recent_task(id).unwrap();
+            let view = ReviewPresentation::new(&run.metadata);
+            let (ms, cost) = view.metrics(app, step, run.metadata.updated_at);
+            (ms.unwrap(), cost.unwrap().amount().unwrap())
+        };
+        assert_eq!(metrics(&app, "implement"), (27_000, 15.75));
+        assert_eq!(metrics(&app, "review"), (7_000, 1.75));
+        assert_eq!(app.dashboard_task_projections[&id].cost.known_usd, 19.25);
+        let frame = render_to_text_after_dashboard(&mut app);
+        for expected in [
+            "+ implement",
+            "R tests",
+            "|| Review rework",
+            "27s",
+            "7s",
+            "$15.75",
+            "$1.75",
+        ] {
+            assert!(frame.contains(expected), "{expected}: {frame}");
+        }
+        let frame = click(&mut app, id, 2, 44);
+        assert!(
+            frame.contains("Review rework/transcript.md") && frame.contains("editing findings"),
+            "{frame}"
+        );
+        let tab = app.active_pane_tab_id().unwrap();
+        let state = app.task_output_state_for_tab(tab).unwrap();
+        let folder = state
+            .entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry,
+                    TaskOutputEntry::Folder { label, .. } if label == "12-Review rework"
+                )
+            })
+            .unwrap();
+        app.activate_task_output_index(tab, folder);
+        let frame = render_to_text(&mut app, 160, 60);
+        assert!(frame.contains("Step cost: ~$1.75"), "{frame}");
+        drop(app);
+        let mut app = test_app(root);
+        app.icon_mode = IconMode::Ascii;
+        let frame = click(&mut app, id, 0, 140);
+        assert!(frame.contains("result 9"), "{frame}");
+        assert!(!frame.contains("harness-invocations.json"), "{frame}");
+
+        metadata.complete_step_execution(12, metadata.updated_at);
+        metadata.status = TaskStatus::Running;
+        let retry = record(&mut metadata, "implement", 5, StepStatus::Running);
+        store.replace_metadata(&metadata).unwrap();
+        store.write_prompt("implement", "reviewer edit").unwrap();
+        app.refresh_tasks();
+        app.open_dashboard_step_output(TaskCardSelection::Recent(id), 2);
+        let frame = render_to_text(&mut app, 160, 60);
+        assert!(frame.contains("Review rework/transcript.md"), "{frame}");
+        let tab = app.active_pane_tab_id().unwrap();
+        let state = app.task_output_state_for_tab(tab).unwrap();
+        assert!(matches!(
+            &state.entries[state.selected_output],
+            TaskOutputEntry::LiveTranscript { step_id, path: Some(path), .. }
+                if step_id == "implement" && path == "13-review-rework/transcript.md"
+        ));
+
+        metadata.step_mut("implement").unwrap().status = StepStatus::Completed;
+        metadata.complete_step_execution(retry, metadata.updated_at);
+        metadata.review_submission = None;
+        record(&mut metadata, "tests", 3, StepStatus::Running);
+        write_json(
+            store.root().join("13-review-rework/output.json"),
+            &implementation_output("fixed findings"),
+        )
+        .unwrap();
+        store.replace_metadata(&metadata).unwrap();
+        app.refresh_tasks();
+        assert_eq!(metrics(&app, "implement"), (27_000, 15.75));
+        assert_eq!(metrics(&app, "review"), (23_000, 3.50));
+        let frame = render_to_text_after_dashboard(&mut app);
+        assert!(
+            frame.contains("R review")
+                && frame.contains("$3.50+")
+                && !frame.contains(REVIEW_REWORK),
+            "{frame}"
+        );
+        app.open_dashboard_step_output(TaskCardSelection::Recent(id), 2);
+        let frame = render_to_text(&mut app, 160, 60);
+        assert!(
+            frame.contains("Review rework/output.json") && frame.contains("fixed findings"),
+            "{frame}"
+        );
+        assert_eq!(
+            read_json::<serde_json::Value>(store.root().join("11-review/output.json")).unwrap(),
+            json!({"blockers": [{"impact": "high", "issue": "result 11"}]})
+        );
+        metadata.step_mut("tests").unwrap().status = StepStatus::Completed;
+        let fresh = record(&mut metadata, "review", 4, StepStatus::Running);
+        store.replace_metadata(&metadata).unwrap();
+        store.write_prompt("review", "look again").unwrap();
+        app.refresh_tasks();
+        app.open_dashboard_step_output(TaskCardSelection::Recent(id), 2);
+        let frame = render_to_text(&mut app, 160, 60);
+        assert!(!frame.contains("fixed findings"));
+        let tab = app.active_pane_tab_id().unwrap();
+        assert_eq!(
+            app.task_output_state_for_tab(tab).unwrap().expanded_steps,
+            BTreeSet::from([format!("exec:{fresh}")])
+        );
+    }
+
+    fn render_to_text_after_dashboard(app: &mut TuiApp) -> String {
+        show_dashboard_for_modal(app);
+        render_to_text(app, 140, 72)
+    }
+
+    #[test]
+    fn review_session_live_acp_replaces_only_edit_and_survives_clarification() {
+        use crate::acp::live_usage::{InvocationKey, LiveSegment};
+        let (_temp, root) = temp_root();
+        let (store, mut metadata) = interrupted(&root, HarnessKind::Antigravity);
+        let mut app = test_app(root);
+        let id = metadata.id;
+        metadata.set_status(TaskStatus::WaitingForUser);
+        metadata
+            .step_mut("implement")
+            .unwrap()
+            .mark_waiting_for_user();
+        store.replace_metadata(&metadata).unwrap();
+        let mut audit = dashboard_harness_invocation_audit(
+            "implement",
+            1,
+            HarnessInvocationStatus::Running,
+            "Gemini 4 Neon",
+            StepUsageMetrics {
+                tokens_read: 20_000,
+                ..Default::default()
+            },
+        );
+        audit.harness = HarnessKind::Antigravity;
+        audit.attempt = 10;
+        audit.actual = None;
+        store
+            .write_harness_invocations("implement", &[audit.clone()])
+            .unwrap();
+        app.refresh_tasks();
+        let registration = app.live_acp_usage.register(
+            InvocationKey {
+                task: id,
+                step: "implement".into(),
+                execution: 12,
+                invocation: 1,
+            },
+            None,
+        );
+        registration.handle.lock().prompts.insert(
+            1,
+            vec![LiveSegment {
+                model: Some("Gemini 4 Neon".into()),
+                input_chars: 160_000,
+                ..Default::default()
+            }],
+        );
+        app.refresh_live_costs();
+        let frame = render_to_text_after_dashboard(&mut app);
+        for expected in ["? Review rework", "≈$0.12", "≈$17.62", "$15.75"] {
+            assert!(frame.contains(expected), "{expected}: {frame}");
+        }
+        audit.status = HarnessInvocationStatus::Completed;
+        store
+            .write_harness_invocations("implement", &[audit])
+            .unwrap();
+        app.refresh_tasks();
+        assert!(app.live_execution_costs.is_empty());
+        assert!((app.dashboard_task_projections[&id].cost.known_usd - 17.56).abs() < 1e-9);
+    }
+
+    #[test]
+    fn review_session_multiple_cycles_and_ordinary_implement_handoff() {
+        let (_temp, root) = temp_root();
+        let (_, mut metadata) = interrupted(&root, HarnessKind::Codex);
+        metadata.review_submission = None;
+        record(&mut metadata, "implement", 6, StepStatus::Completed);
+        record(&mut metadata, "tests", 1, StepStatus::Completed);
+        record(&mut metadata, "review", 3, StepStatus::Completed);
+        edit(&mut metadata, HarnessKind::Antigravity);
+        record(&mut metadata, "implement", 4, StepStatus::Failed);
+        record(&mut metadata, "implement", 5, StepStatus::Completed);
+        let sequences = |metadata: &TaskMetadata, id: &str| {
+            ReviewPresentation::new(metadata)
+                .executions(id)
+                .map(|e| e.sequence)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sequences(&metadata, "review"), [16, 17]);
+        assert_eq!(sequences(&metadata, "implement").last(), Some(&13));
+        metadata.review_submission = None;
+        metadata.review_session = None;
+        assert_eq!(sequences(&metadata, "review"), [11, 12, 15, 16, 17]);
+        record(&mut metadata, "implement", 3, StepStatus::Running);
+        let view = ReviewPresentation::new(&metadata);
+        assert_eq!(
+            view.state(metadata.step("implement").unwrap()),
+            (StepStatus::Running, 11)
+        );
+        assert_eq!(sequences(&metadata, "implement").last(), Some(&18));
+    }
+
+    #[test]
+    fn review_session_live_tab_failure_details_and_archived_artifacts() {
+        let (_temp, root) = temp_root();
+        let (store, mut metadata) = interrupted(&root, HarnessKind::Codex);
+        let id = metadata.id;
+        let mut app = test_app(root);
+        let (key, tab) = seed_active_task_tab(&mut app, "f380ad5c");
+        metadata.status = TaskStatus::Running;
+        let run = RecentTask {
+            metadata: metadata.clone(),
+            task_dir: store.root().to_owned(),
+        };
+        attach_active_task_tab_to_recent_task(&mut app, key, run);
+        show_dashboard_for_modal(&mut app);
+        app.open_dashboard_step_output(TaskCardSelection::Active(key), 2);
+        assert_eq!(app.active_pane_tab_id(), Some(tab));
+        let state = app.task_output_state_for_tab(tab).unwrap();
+        assert_eq!(state.active_task_key, Some(key));
+        assert!(matches!(
+            &state.entries[state.selected_output],
+            TaskOutputEntry::LiveTranscript { step_id, review_rework: true, .. }
+                if step_id == "implement"
+        ));
+        app.active_tasks.remove(&key);
+        metadata.status = TaskStatus::Failed;
+        metadata
+            .step_mut("implement")
+            .unwrap()
+            .mark_failed("edit failed".into());
+        store.replace_metadata(&metadata).unwrap();
+        app.refresh_tasks();
+        app.enqueue_step_failure_dialog_for_task(id);
+        let failure = app.pending_step_failure_dialog().unwrap();
+        assert_eq!(failure.step_id, "implement");
+        assert!(failure.reason.contains(REVIEW_REWORK));
+        assert!(failure.reason.contains("edit failed"));
+        app.step_failure_dialogs.clear();
+        app.open_dashboard_step_output(TaskCardSelection::Recent(id), 0);
+        let original = render_to_text(&mut app, 160, 60);
+        assert!(
+            original.contains("result 9") && !original.contains("edit failed"),
+            "{original}"
+        );
+
+        metadata.review_submission = None;
+        metadata.status = TaskStatus::Completed;
+        metadata.complete_step_execution(12, metadata.updated_at);
+        for step in &mut metadata.steps {
+            step.status = StepStatus::Completed;
+            step.error = None;
+        }
+        store.replace_metadata(&metadata).unwrap();
+        app.refresh_tasks();
+        app.recent_tasks[0].metadata.updated_at =
+            OffsetDateTime::now_utc() - time::Duration::hours(2);
+        app.dashboard_max_age_hours = 1;
+        app.dashboard_max_age_hours_config = Some(1);
+        app.open_core_tab(MainView::ArchivedTasks);
+        let frame = render_to_text(&mut app, 140, 38);
+        assert!(
+            frame.contains("$15.75") && frame.contains("$3.50"),
+            "{frame}"
+        );
+        app.open_archived_step_output(TaskCardSelection::Recent(id), 2);
+        let frame = render_to_text(&mut app, 160, 60);
+        assert!(frame.contains("Review rework/transcript.md"), "{frame}");
+    }
+}
+
 #[test]
 fn review_session_checklist_keyboard_mouse_and_unavailable() {
     let (_temp, root) = temp_root();
-    let run = seed_review_approval_run(&root, json!({"blockers": ["first", "second"]}));
+    let run = seed_review_approval_run(
+        &root,
+        json!({"blockers": [{"impact":"high","issue":"first"}, {"impact":"high","issue":"second"}]}),
+    );
     let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
     for available in [false, true] {
         if available {
@@ -11123,7 +11460,10 @@ fn assert_review_session_failure_controls(root: &Utf8Path, store: &ArtifactStore
 #[test]
 fn review_checklist_lock_error_keeps_editor_and_selection_for_retry() {
     let (_temp, root) = temp_root();
-    let run = seed_review_approval_run(&root, json!({"blockers": ["first", "second"]}));
+    let run = seed_review_approval_run(
+        &root,
+        json!({"blockers": [{"impact":"high","issue":"first"}, {"impact":"high","issue":"second"}]}),
+    );
     let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     app.max_active_tasks = 0;
@@ -11150,7 +11490,7 @@ fn review_checklist_lock_error_keeps_editor_and_selection_for_retry() {
     press(&mut app, KeyCode::Enter);
     let record = store.latest_review_rework("implement").unwrap().unwrap();
     assert_eq!(record.selected_indices, Some(vec![1]));
-    assert_eq!(record.feedback, "second\nkeep this note");
+    assert_eq!(record.feedback, "[HIGH] second\nkeep this note");
 }
 
 #[test]
@@ -11200,14 +11540,17 @@ fn review_checklist_rejects_and_discards_draft_from_earlier_blocked_execution() 
 }
 
 #[test]
-fn unrated_review_checklist_requires_a_selection_or_note() {
+fn review_checklist_requires_a_selection_or_note() {
     let (_temp, root) = temp_root();
-    let run = seed_review_approval_run(&root, json!({"blockers": ["plain issue"]}));
+    let run = seed_review_approval_run(
+        &root,
+        json!({"blockers": [{"impact":"high","issue":"plain issue"}]}),
+    );
     let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
     app.max_active_tasks = 0;
     app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
-    assert!(render_to_text(&mut app, 100, 30).contains("[x] [UNRATED] plain issue"));
+    assert!(render_to_text(&mut app, 100, 30).contains("[x] [HIGH]    plain issue"));
     for code in [KeyCode::Char(' '), KeyCode::Enter, KeyCode::Enter] {
         app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
             .unwrap();
@@ -11239,7 +11582,7 @@ fn blocking_review_approval_defaults_retry_and_enter_opens_feedback() {
     let (_temp, root) = temp_root();
     let run = seed_review_approval_run(
         &root,
-        json!({"blockers": ["README.md:1 describes the blocked behavior"]}),
+        json!({"blockers": [{"impact":"high","issue":"README.md:1 describes the blocked behavior"}]}),
     );
     let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
@@ -11269,7 +11612,7 @@ fn blocking_review_approval_defaults_retry_and_enter_opens_feedback() {
     let rework = store.latest_review_rework("implement").unwrap().unwrap();
     assert_eq!(
         rework.feedback,
-        "README.md:1 describes the blocked behavior"
+        "[HIGH] README.md:1 describes the blocked behavior"
     );
     assert!(!rework.automatic);
     assert_eq!(rework.selected_indices, Some(vec![0]));
@@ -11277,7 +11620,7 @@ fn blocking_review_approval_defaults_retry_and_enter_opens_feedback() {
     let (_nav_temp, nav_root) = temp_root();
     let nav_run = seed_review_approval_run(
         &nav_root,
-        json!({"blockers": ["README.md:1 describes the wrong behavior"]}),
+        json!({"blockers": [{"impact":"high","issue":"README.md:1 describes the wrong behavior"}]}),
     );
     let (mut app, app_tx, log_tx) = test_app_with_channels(nav_root);
     app.selected_task_card = Some(TaskCardSelection::Recent(nav_run.metadata.id));
@@ -11325,7 +11668,7 @@ fn blocking_review_continue_activations_persist_warning_without_confirmation() {
         let (_temp, root) = temp_root();
         let run = seed_review_approval_run(
             &root,
-            json!({"blockers": ["Authentication can be bypassed", "An expired session stays active"]}),
+            json!({"blockers": [{"impact":"high","issue":"Authentication can be bypassed"}, {"impact":"high","issue":"An expired session stays active"}]}),
         );
         let store = ArtifactStore::find_from(&root, run.metadata.id).unwrap();
         let (mut app, app_tx, log_tx) = test_app_with_channels(root);
@@ -11415,7 +11758,8 @@ fn blocking_review_continue_activations_persist_warning_without_confirmation() {
 #[test]
 fn blocking_review_continue_fails_closed_when_blocker_is_blank() {
     let (_temp, root) = temp_root();
-    let run = seed_review_approval_run(&root, json!({"blockers": ["  "]}));
+    let run =
+        seed_review_approval_run(&root, json!({"blockers": [{"impact":"high","issue":"  "}]}));
     let store = ArtifactStore::find_from(&root, run.metadata.id).unwrap();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     app.max_active_tasks = 0;
@@ -11476,38 +11820,23 @@ fn malformed_review_approval_continue_fails_closed() {
     let (_temp, root) = temp_root();
     let run = seed_review_approval_run(
         &root,
-        json!({"blockers": ["README.md:1 describes the wrong behavior"]}),
+        json!({"blockers": [{"impact":"high","issue":"README.md:1 describes the wrong behavior"}]}),
     );
-    fs::write(step_artifact_path(&run, "review"), "{ malformed review").unwrap();
     let store = ArtifactStore::find_from(&root, run.metadata.id).unwrap();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
-    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
-
-    let buffer = render_to_buffer(&mut app, 100, 30);
-    let text = buffer_to_text(&buffer);
-    assert!(text.contains("Review artifact could not be parsed."));
-    assert_button_focused(
-        &buffer,
-        &app,
-        approval_button_hit(&app, ApprovalButton::Retry).area,
+    let question = store.question_path("review");
+    let path = step_artifact_path(&run, "review");
+    fs::write(&path, "{ malformed review").unwrap();
+    let before = fs::read(run.task_dir.join("task.json")).unwrap();
+    assert!(ArtifactStore::find_from(&root, run.metadata.id).is_err());
+    let (app, _, _) = test_app_with_channels(root);
+    assert!(
+        !app.recent_tasks
+            .iter()
+            .any(|task| task.metadata.id == run.metadata.id)
     );
-    app.handle_key(
-        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    let error = app
-        .error_message
-        .as_deref()
-        .expect("malformed review error");
-    assert!(!error.trim().is_empty(), "{error}");
-    assert!(store.question_path("review").exists());
-    assert_eq!(
-        store.read_metadata().unwrap().status,
-        TaskStatus::WaitingForUser
-    );
-    assert!(app.confirmation.is_none());
+    assert!(question.exists());
+    assert_eq!(fs::read(run.task_dir.join("task.json")).unwrap(), before);
+    assert_eq!(fs::read_to_string(path).unwrap(), "{ malformed review");
 }
 
 #[test]
@@ -12478,7 +12807,7 @@ fn structured_review_dialog_copies_displayed_blockers() {
     app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
     app.handle_key(ctrl_key('c'), &app_tx, &log_tx).unwrap();
     let copied = take_test_clipboard_text().expect("copied dialog text");
-    assert_eq!(copied, "[x] [UNRATED] checkpoint artifact");
+    assert_eq!(copied, "[x] [HIGH]    checkpoint artifact");
 }
 
 #[test]
@@ -12914,242 +13243,29 @@ fn implementation_checkpoint_view_diffs_focus_and_large_confirmation() {
 }
 
 #[test]
-fn review_checkpoint_rejects_legacy_verdict_in_v2_artifact() {
+fn review_checkpoint_rejects_verdict_in_v3_artifact() {
     let (_temp, root) = temp_root();
     let run = seed_review_approval_run(
         &root,
         json!({
-            "blockers": ["README.md:1 gives the wrong command"],
-            "verdict": "pass",
-            "summary": "Passed",
-            "findings": []
+            "blockers": [{"impact":"high","issue":"README.md:1 gives the wrong command"}],
+            "verdict": "pass"
         }),
     );
+    let path = step_artifact_path(&run, "review");
+    let artifact = fs::read(&path).unwrap();
+    let metadata_path = task_metadata_path(&run.task_dir);
+    let metadata = fs::read(&metadata_path).unwrap();
     let mut app = test_app(root);
-    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
 
-    let text = render_to_text(&mut app, 100, 30);
-    assert!(text.contains("Review artifact could not be parsed."));
-    assert!(!text.contains("Review passed"));
-    assert!(!text.contains("No blocking findings."));
-}
-
-#[test]
-fn legacy_review_checkpoint_preserves_advisory_finding_details() {
-    let (_temp, root) = temp_root();
-    let run = seed_legacy_review_approval_run(
-        &root,
-        serde_json::json!({
-            "verdict": "block",
-            "summary": "Two review findings need attention.",
-            "findings": [
-                {
-                    "category": "correctness",
-                    "severity": "critical",
-                    "blocking": true,
-                    "location": {"path": "src/lib.rs", "line_start": 42, "line_end": 42},
-                    "issue": "This can panic on empty input.",
-                    "evidence": "The empty branch indexes the first element.",
-                    "recommendation": "Handle empty input before indexing."
-                },
-                {
-                    "category": "optional_improvement",
-                    "severity": "medium",
-                    "blocking": false,
-                    "location": {"path": "src/main.rs", "line_start": 7, "line_end": 7},
-                    "issue": "This path is hard to diagnose.",
-                    "evidence": "The returned error omits operation context.",
-                    "recommendation": "Add operation context to the error."
-                }
-            ]
-        }),
-    );
-
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
-    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
-    let buffer = render_to_buffer(&mut app, 100, 30);
-    let text = buffer_to_text(&buffer);
-
-    assert!(!text.contains("Review Checkpoint"));
-    assert!(text.contains("Review found blocking issues"));
-    assert_eq!(text.matches("Review found blocking issues").count(), 1);
-    assert!(text.contains("Two review findings need attention."));
-    assert!(text.contains("Filter: must-fix"));
-    assert!(text.contains("Up/Down scroll"));
-    assert!(text.contains("[must-fix]"));
-    assert!(text.contains("[correctness]"));
-    assert!(text.contains("CRITICAL"));
-    assert!(text.contains("src/lib.rs:42"));
-    assert!(text.contains("This can panic on empty input."));
-    assert!(!text.contains("MEDIUM"));
-    assert!(!text.contains("\"verdict\""));
-    assert!(!text.contains("\"findings\""));
-    assert!(!text.contains("{"));
-    for (finding_text, expected_color) in [
-        ("[must-fix]", app.palette.error),
-        ("[CRITICAL]", app.palette.error),
-        ("[correctness]", app.palette.muted),
-        ("This can panic on empty input.", app.palette.text),
-        ("Disposition:", app.palette.muted),
-        ("Location:", app.palette.muted),
-        ("src/lib.rs:42", app.palette.text),
-        ("Issue:", app.palette.muted),
-        ("Evidence:", app.palette.muted),
-        (
-            "The empty branch indexes the first element.",
-            app.palette.text,
-        ),
-        ("Recommendation:", app.palette.muted),
-        ("Handle empty input before indexing.", app.palette.text),
-    ] {
-        let position = text_position(&buffer, finding_text).unwrap();
-        assert_eq!(buffer[position].fg, expected_color, "{finding_text}");
-        assert_ne!(
-            buffer[position].fg, app.palette.selection_bg,
-            "{finding_text}"
-        );
-        assert_eq!(buffer[position].bg, Color::Reset);
-        assert_ne!(
-            buffer[position].bg, app.palette.selection_bg,
-            "{finding_text}"
-        );
-    }
-
-    app.handle_key(
-        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    let buffer = render_to_buffer(&mut app, 100, 30);
-    let text = buffer_to_text(&buffer);
-    assert!(text.contains("Filter: all"));
-    assert!(text.contains("MEDIUM"));
-    assert!(text.contains("[advisory]"));
-    assert!(text.contains("[optional_improvement]"));
-    assert!(text.contains("src/main.rs:7"));
-    assert!(text.contains("The returned error omits operation context."));
-    assert!(text.contains("Add operation context to the error."));
-    for (finding_text, expected_color) in [
-        ("[advisory]", app.palette.warning),
-        ("[MEDIUM]", app.palette.warning),
-        ("[optional_improvement]", app.palette.muted),
-        ("This path is hard to diagnose.", app.palette.text),
-        ("src/main.rs:7", app.palette.text),
-        (
-            "The returned error omits operation context.",
-            app.palette.text,
-        ),
-        ("Add operation context to the error.", app.palette.text),
-    ] {
-        let position = text_position(&buffer, finding_text).unwrap();
-        assert_eq!(buffer[position].fg, expected_color, "{finding_text}");
-        assert_ne!(
-            buffer[position].fg, app.palette.selection_bg,
-            "{finding_text}"
-        );
-        assert_eq!(buffer[position].bg, Color::Reset);
-        assert_ne!(
-            buffer[position].bg, app.palette.selection_bg,
-            "{finding_text}"
-        );
-    }
-
-    let body = app.layout.approval_body_hit.as_ref().unwrap().clone();
-    let filter_row = body.review_filter_row.unwrap();
-    let filter_y = body
-        .text_area
-        .y
-        .saturating_add(filter_row.saturating_sub(body.scroll) as u16);
-    app.handle_mouse_event(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        body.text_area.x,
-        filter_y,
-    ));
-    let text = render_to_text(&mut app, 100, 30);
-    assert!(text.contains("Filter: must-fix"));
-    assert!(!text.contains("[advisory]"));
-
-    app.handle_key(
-        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    let buffer = render_to_buffer(&mut app, 100, 18);
-    let issue = text_position(&buffer, "This can panic on empty input.").unwrap();
-    let state_before_click = app.user_question_state.clone().unwrap();
-    app.handle_mouse_event(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        issue.0,
-        issue.1,
-    ));
-    assert_eq!(
-        app.user_question_state.as_ref().unwrap(),
-        &state_before_click
-    );
-
-    let body = app.layout.approval_body_hit.as_ref().unwrap().clone();
-    assert!(body.max_scroll > 0);
-    let scroll_before = body.scroll;
-    for code in [KeyCode::Down, KeyCode::Esc] {
-        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
-            .unwrap();
-    }
-    assert!(app.pending_user_question_dialog().is_none());
-    app.resume_selected_dashboard_task(&app_tx);
-    render_to_buffer(&mut app, 100, 18);
-    assert_eq!(
-        app.user_question_state.as_ref().unwrap().review_filter,
-        ReviewFindingFilter::All
-    );
-    assert_eq!(
-        app.layout.approval_body_hit.as_ref().unwrap().scroll,
-        scroll_before + 1
-    );
-    app.handle_key(
-        KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    render_to_buffer(&mut app, 100, 18);
-    assert_eq!(
-        app.layout.approval_body_hit.as_ref().unwrap().scroll,
-        scroll_before
-    );
-}
-
-#[test]
-fn review_checkpoint_dialog_renders_pass_and_ascii_icons() {
-    let (_temp, root) = temp_root();
-    let run = seed_legacy_review_approval_run(
-        &root,
-        serde_json::json!({
-            "verdict": "pass",
-            "summary": "Review found no blocking issues.",
-            "findings": []
-        }),
-    );
-
-    let mut app = test_app(root);
-    app.icon_mode = IconMode::Ascii;
-    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
-    let buffer = render_to_buffer(&mut app, 100, 30);
-    let text = buffer_to_text(&buffer);
-
-    assert!(text.contains("[pass] Review passed"));
-    assert_eq!(text.matches("Review passed").count(), 1);
-    assert!(text.contains("Review found no blocking issues."));
-    assert!(text.contains("No blocking findings."));
-    assert!(!text.contains("✓"));
-    assert!(!text.contains("Review Checkpoint"));
-    assert!(!text.contains("\"verdict\""));
-
-    let status = text_position(&buffer, "Review passed").unwrap();
-    assert_eq!(buffer[status].fg, app.palette.success);
-    let marker = text_position(&buffer, "[pass]").unwrap();
-    assert_eq!(buffer[marker].fg, app.palette.success);
+    assert!(app.recent_task(run.metadata.id).is_none());
+    app.open_task_tab(run.metadata.id);
+    let error = app.error_message.as_deref().expect("unsupported review");
+    let expected_path = path.as_str().replace('\\', "/");
+    assert!(error.replace('\\', "/").contains(&expected_path), "{error}");
+    assert!(error.contains("verdict"), "{error}");
+    assert_eq!(fs::read(path).unwrap(), artifact);
+    assert_eq!(fs::read(metadata_path).unwrap(), metadata);
 }
 
 #[test]
@@ -13540,7 +13656,7 @@ fn confirmation_waits_behind_visible_question_until_dismissed() {
 
     app.confirmation = Some((
         "Abort all active workflow tasks?".to_owned(),
-        ConfirmAction::AbortAllTasks,
+        ConfirmAction::QuitAfterAbortAllTasks,
     ));
     let text = render_to_text(&mut app, 100, 30);
     assert!(text.contains("Choose the implementation path."));
@@ -13598,7 +13714,7 @@ fn visible_completion_result_waits_before_new_confirmation_and_question() {
     );
     app.confirmation = Some((
         "Confirm should wait behind completion?".to_owned(),
-        ConfirmAction::AbortAllTasks,
+        ConfirmAction::QuitAfterAbortAllTasks,
     ));
 
     let text = render_to_text(&mut app, 120, 30);
@@ -14217,7 +14333,10 @@ fn confirmation_buttons_cancel_or_execute_pending_action() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
 
-    app.confirmation = Some(("Cancel this?".to_owned(), ConfirmAction::AbortAllTasks));
+    app.confirmation = Some((
+        "Cancel this?".to_owned(),
+        ConfirmAction::QuitAfterAbortAllTasks,
+    ));
     render_to_text(&mut app, 90, 20);
     let cancel = confirmation_button_hit(&app, ConfirmationButton::Cancel);
     let should_quit = app
@@ -14268,7 +14387,10 @@ fn confirmation_enter_and_escape_behaviors_remain() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
 
-    app.confirmation = Some(("Cancel this?".to_owned(), ConfirmAction::AbortAllTasks));
+    app.confirmation = Some((
+        "Cancel this?".to_owned(),
+        ConfirmAction::QuitAfterAbortAllTasks,
+    ));
     render_to_text(&mut app, 90, 20);
     let should_quit = app
         .handle_key(
@@ -14705,7 +14827,10 @@ fn confirmation_and_user_question_take_priority_over_step_failure_dialog() {
     let task_key = seed_active_task_for_finished_task(&mut app, task_id, task_dir.clone());
     finish_task_ok(&mut app, task_key, task_id, task_dir, TaskStatus::Failed);
     app.recent_tasks.push(waiting);
-    app.confirmation = Some(("Confirm first?".to_owned(), ConfirmAction::AbortAllTasks));
+    app.confirmation = Some((
+        "Confirm first?".to_owned(),
+        ConfirmAction::QuitAfterAbortAllTasks,
+    ));
     show_dashboard_for_modal(&mut app);
 
     let text = render_to_text(&mut app, 120, 32);
@@ -14780,7 +14905,7 @@ fn visible_step_failure_keeps_input_before_new_confirmation_and_question() {
     );
     app.confirmation = Some((
         "Step-failure confirmation should wait?".to_owned(),
-        ConfirmAction::AbortAllTasks,
+        ConfirmAction::QuitAfterAbortAllTasks,
     ));
 
     let text = render_to_text(&mut app, 120, 18);
@@ -15584,6 +15709,7 @@ fn dashboard_resume_waiting_run_reopens_hidden_user_input_without_launching() {
             &serde_json::json!({
                 "task_id": task_id,
                 "step_id": "confirm",
+                "presentation": UserQuestionPresentation::Question,
                 "question": "Approve?",
                 "options": [
                     {"label": "Proceed", "description": "Continue."}
@@ -15824,7 +15950,7 @@ async fn dashboard_resume_dependency_waiting_run_enqueues_without_error() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn dashboard_resume_historical_pre_execution_blocked_run_ignores_legacy_audit() {
+async fn dashboard_resume_rejects_unsupported_dependency_history() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, _) = test_app_with_channels(root.clone());
     app.max_active_tasks = 2;
@@ -15850,7 +15976,9 @@ async fn dashboard_resume_historical_pre_execution_blocked_run_ignores_legacy_au
     let history_dir = blocked.task_dir.join("history");
     fs::create_dir_all(&history_dir).unwrap();
     let legacy_audit = history_dir.join("dependency-check-0001.json");
-    fs::write(&legacy_audit, "{legacy audit").unwrap();
+    fs::write(&legacy_audit, "{}").unwrap();
+    let path = task_metadata_path(&blocked.task_dir);
+    let original = fs::read(&path).unwrap();
     let task_id = blocked.metadata.id;
     app.recent_tasks = vec![blocked.clone(), running.clone()];
     insert_scheduler_task(
@@ -15863,19 +15991,15 @@ async fn dashboard_resume_historical_pre_execution_blocked_run_ignores_legacy_au
     app.resume_selected_dashboard_task(&app_tx);
 
     assert!(app.confirmation.is_none());
-    assert!(app.error_message.is_none());
-    let active = app
-        .active_tasks
-        .values()
-        .find(|active| active.task_id == Some(task_id))
-        .expect("resumed run");
-    assert_eq!(active.phase, super::scheduler::ActiveTaskPhase::Running);
-    let store = ArtifactStore::open(&root, task_id).unwrap();
-    let metadata = store.read_metadata().unwrap();
-    assert_ne!(metadata.status, TaskStatus::Blocked);
-    assert_eq!(metadata.labels, vec!["bug"]);
-    assert!(metadata.depends_on.is_empty());
-    assert_eq!(fs::read_to_string(legacy_audit).unwrap(), "{legacy audit");
+    assert!(app.error_message.is_some());
+    assert!(
+        !app.active_tasks
+            .values()
+            .any(|active| active.task_id == Some(task_id))
+    );
+    assert!(ArtifactStore::open(&root, task_id).is_err());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(fs::read_to_string(legacy_audit).unwrap(), "{}");
 }
 
 #[tokio::test]
@@ -17261,7 +17385,6 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
     ];
     metadata.step_executions = vec![
         StepExecutionRecord {
-            test_batches: Vec::new(),
             sequence: 1,
             execution_dir: "01-plan".to_owned(),
             step_id: "plan".to_owned(),
@@ -17273,7 +17396,6 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
-            test_batches: Vec::new(),
             sequence: 2,
             execution_dir: "02-implement".to_owned(),
             step_id: "implement".to_owned(),
@@ -17285,7 +17407,6 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
-            test_batches: Vec::new(),
             sequence: 3,
             execution_dir: "03-tests".to_owned(),
             step_id: "tests".to_owned(),
@@ -17297,7 +17418,6 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
-            test_batches: Vec::new(),
             sequence: 4,
             execution_dir: "04-implement".to_owned(),
             step_id: "implement".to_owned(),
@@ -17453,7 +17573,6 @@ fn task_output_browser_renders_conflict_resolution_execution_artifacts_once() {
     }];
     metadata.step_executions = vec![
         StepExecutionRecord {
-            test_batches: Vec::new(),
             sequence: 1,
             execution_dir: "01-review".to_owned(),
             step_id: "review".to_owned(),
@@ -17465,7 +17584,6 @@ fn task_output_browser_renders_conflict_resolution_execution_artifacts_once() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
-            test_batches: Vec::new(),
             sequence: 2,
             execution_dir: "02-review-conflict-resolution".to_owned(),
             step_id: "review_conflict_resolution".to_owned(),
@@ -17708,7 +17826,7 @@ fn task_output_transcript_artifact_manual_scroll_survives_rerender_and_reselect(
 }
 
 #[test]
-fn task_output_v2_transcript_collapses_tools_and_toggles_with_keyboard_and_mouse() {
+fn task_output_v3_transcript_collapses_tools_and_toggles_with_keyboard_and_mouse() {
     let (_temp, root) = temp_root();
     let (run, store) = single_step_transcript_recent_task(
         &root,
@@ -17724,12 +17842,12 @@ fn task_output_v2_transcript_collapses_tools_and_toggles_with_keyboard_and_mouse
     fs::write(
         &attempt_path,
         [
-            encode_legacy_transcript_event(&TranscriptEvent::tool_output(
+            encoded_transcript(&TranscriptEvent::tool_output(
                 Some("item/commandExecution/outputDelta".to_owned()),
                 Some("cargo test".to_owned()),
                 "line one\nline two\n",
             )),
-            encode_legacy_transcript_event(&TranscriptEvent::tool_call(
+            encoded_transcript(&TranscriptEvent::tool_call(
                 "item/commandExecution/requestApproval",
                 Some("command_approval".to_owned()),
                 json!({ "command": "cargo test", "risk": "low" }),
@@ -17782,7 +17900,7 @@ fn task_output_v2_transcript_collapses_tools_and_toggles_with_keyboard_and_mouse
 }
 
 #[test]
-fn task_output_v2_transcript_renders_context_compaction_notice_inline() {
+fn task_output_v3_transcript_renders_context_compaction_notice_inline() {
     let (_temp, root) = temp_root();
     let (run, store) = single_step_transcript_recent_task(
         &root,
@@ -17797,9 +17915,7 @@ fn task_output_v2_transcript_renders_context_compaction_notice_inline() {
     fs::create_dir_all(attempt_path.parent().unwrap()).unwrap();
     fs::write(
         &attempt_path,
-        encode_legacy_transcript_event(
-            &crate::codex_semantic::codex_context_compaction_transcript_event(),
-        ),
+        encoded_transcript(&crate::codex_semantic::codex_context_compaction_transcript_event()),
     )
     .unwrap();
 
@@ -17837,7 +17953,7 @@ fn live_test_output_strips_color_and_normalizes_progress_lines() {
 }
 
 #[test]
-fn active_task_v2_transcript_renders_agent_events_on_fresh_lines() {
+fn active_task_v3_transcript_renders_agent_events_on_fresh_lines() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     let (task_key, _tab_id) = seed_active_task_tab(&mut app, "test");
@@ -17884,7 +18000,7 @@ fn active_task_v2_transcript_renders_agent_events_on_fresh_lines() {
 }
 
 #[test]
-fn active_task_v2_transcript_renders_context_compaction_notice_inline() {
+fn active_task_v3_transcript_renders_context_compaction_notice_inline() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     let (task_key, _tab_id) = seed_active_task_tab(&mut app, "test");
@@ -17905,20 +18021,19 @@ fn active_task_v2_transcript_renders_context_compaction_notice_inline() {
 }
 
 #[test]
-fn resumed_v2_step_hydrates_before_new_semantic_events_without_hex_or_duplication() {
+fn resumed_v3_step_hydrates_before_new_semantic_events_without_hex_or_duplication() {
     let (_temp, root) = temp_root();
-    let (mut run, store) = active_transcript_recent_task(&root, &[("plan", StepStatus::Running)]);
-    run.metadata.transcript_format = TaskTranscriptFormat::LegacyV2;
+    let (run, store) = active_transcript_recent_task(&root, &[("plan", StepStatus::Running)]);
     write_json(store.metadata_path(), &run.metadata).unwrap();
     let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
-    let persisted = "persisted legacy answer\n";
-    let transcript = encode_legacy_transcript_event(&TranscriptEvent::agent(persisted));
+    let persisted = "persisted answer\n";
+    let transcript = encoded_transcript(&TranscriptEvent::agent(persisted));
     write_test_execution_transcript(&store, "plan", &transcript);
     let transcript_path = store.attempt_transcript_artifact_path("plan", 1);
     let resumed_event = TranscriptEvent::agent("new resumed answer");
     fs::write(
         &transcript_path,
-        encode_legacy_transcript_event(&TranscriptEvent::agent(format!(
+        encoded_transcript(&TranscriptEvent::agent(format!(
             "{persisted}{}",
             resumed_event.body()
         ))),
@@ -17954,10 +18069,10 @@ fn resumed_v2_step_hydrates_before_new_semantic_events_without_hex_or_duplicatio
     assert_eq!(active.semantic_transcript.events().len(), 1);
     assert_eq!(
         active.semantic_transcript.events()[0].body(),
-        "persisted legacy answer\nnew resumed answer"
+        "persisted answer\nnew resumed answer"
     );
     let live = render_to_text(&mut app, 120, 24);
-    assert_eq!(live.matches("persisted legacy answer").count(), 1, "{live}");
+    assert_eq!(live.matches("persisted answer").count(), 1, "{live}");
     assert_eq!(live.matches("new resumed answer").count(), 1, "{live}");
     assert!(!live.contains("forgra:transcript"), "{live}");
     assert!(!live.contains("706572736973746564"), "{live}");
@@ -17970,8 +18085,8 @@ fn resumed_v2_step_hydrates_before_new_semantic_events_without_hex_or_duplicatio
     ))
     .unwrap();
     let copied = read_copyable_artifact_text(&transcript_path).unwrap();
-    assert!(replay.contains("persisted legacy answer"), "{replay}");
-    assert!(copied.contains("persisted legacy answer"), "{copied}");
+    assert!(replay.contains("persisted answer"), "{replay}");
+    assert!(copied.contains("persisted answer"), "{copied}");
     assert!(!replay.contains("forgra:transcript"), "{replay}");
     assert!(!copied.contains("forgra:transcript"), "{copied}");
     assert!(!replay.contains("706572736973746564"), "{replay}");
@@ -18661,22 +18776,18 @@ fn codex_session_semantic_render_cache_reuses_and_invalidates() {
     let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(codex_session_stub(
         "Codex session",
     ))));
-    app.handle_codex_session_event(
-        tab_id,
-        CodexSessionEvent::SemanticTranscript {
-            event: TranscriptEvent::agent("# First **answer**"),
-        },
+    let buffer = codex_session_tab_ref(&app, tab_id).output_buffer.clone();
+    push_codex_session_semantic_event(&buffer, 1, TranscriptEvent::agent("# First **answer**"));
+    push_codex_session_semantic_event(
+        &buffer,
+        1,
+        TranscriptEvent::tool_output(
+            Some("process/outputDelta".to_owned()),
+            Some("process".to_owned()),
+            "tool body\n",
+        ),
     );
-    app.handle_codex_session_event(
-        tab_id,
-        CodexSessionEvent::SemanticTranscript {
-            event: TranscriptEvent::tool_output(
-                Some("process/outputDelta".to_owned()),
-                Some("process".to_owned()),
-                "tool body\n",
-            ),
-        },
-    );
+    app.drain_codex_session_output_buffer(tab_id);
 
     render_to_text(&mut app, 120, 20);
     let first = codex_session_cache_snapshot(&app, tab_id);
@@ -18685,12 +18796,8 @@ fn codex_session_semantic_render_cache_reuses_and_invalidates() {
     assert_eq!(reused.0, first.0);
     assert_eq!(reused.1, first.1);
 
-    app.handle_codex_session_event(
-        tab_id,
-        CodexSessionEvent::SemanticTranscript {
-            event: TranscriptEvent::agent("Second semantic event"),
-        },
-    );
+    push_codex_session_semantic_event(&buffer, 1, TranscriptEvent::agent("Second semantic event"));
+    app.drain_codex_session_output_buffer(tab_id);
     render_to_text(&mut app, 120, 20);
     let semantic = codex_session_cache_snapshot(&app, tab_id);
     assert_ne!(semantic.0.semantic_version, first.0.semantic_version);
@@ -18792,18 +18899,19 @@ fn codex_session_semantic_transcript_bounds_long_streams_with_marker() {
         "Codex session",
     ))));
 
+    let buffer = codex_session_tab_ref(&app, tab_id).output_buffer.clone();
     for index in 0..(SEMANTIC_TRANSCRIPT_EVENT_LIMIT + 5) {
-        app.handle_codex_session_event(
-            tab_id,
-            CodexSessionEvent::SemanticTranscript {
-                event: TranscriptEvent::tool_output(
-                    Some(format!("codex-method-{index}")),
-                    Some(format!("codex-name-{index}")),
-                    format!("codex semantic event {index}"),
-                ),
-            },
+        push_codex_session_semantic_event(
+            &buffer,
+            1,
+            TranscriptEvent::tool_output(
+                Some(format!("codex-method-{index}")),
+                Some(format!("codex-name-{index}")),
+                format!("codex semantic event {index}"),
+            ),
         );
     }
+    app.drain_codex_session_output_buffer(tab_id);
 
     let session = codex_session_tab_ref(&app, tab_id);
     assert!(session.semantic_transcript.len() <= SEMANTIC_TRANSCRIPT_EVENT_LIMIT + 1);
@@ -19053,13 +19161,10 @@ fn task_output_browser_shows_attempt_transcript_and_hides_raw_logs() {
     fs::create_dir_all(&attempt_dir).unwrap();
     fs::write(
         attempt_dir.join("transcript.md"),
-        format!(
-            "{}visible stdout\n{}{}visible stderr\n{}",
-            crate::artifacts::TRANSCRIPT_STDOUT_MARKER,
-            crate::artifacts::TRANSCRIPT_END_MARKER,
-            crate::artifacts::TRANSCRIPT_STDERR_MARKER,
-            crate::artifacts::TRANSCRIPT_END_MARKER
-        ),
+        crate::artifacts::encode_transcript_event(&crate::artifacts::TranscriptEvent::agent(
+            "visible stdout\nvisible stderr\n",
+        ))
+        .unwrap(),
     )
     .unwrap();
     fs::write(attempt_dir.join("stdout.log"), "raw stdout\n").unwrap();
@@ -19068,11 +19173,10 @@ fn task_output_browser_shows_attempt_transcript_and_hides_raw_logs() {
     fs::create_dir_all(&attempt_2_dir).unwrap();
     fs::write(
         attempt_2_dir.join("transcript.md"),
-        format!(
-            "{}second stdout\n{}",
-            crate::artifacts::TRANSCRIPT_STDOUT_MARKER,
-            crate::artifacts::TRANSCRIPT_END_MARKER
-        ),
+        crate::artifacts::encode_transcript_event(&crate::artifacts::TranscriptEvent::agent(
+            "second stdout\n",
+        ))
+        .unwrap(),
     )
     .unwrap();
     store
@@ -19115,11 +19219,9 @@ fn task_output_browser_shows_attempt_transcript_and_hides_raw_logs() {
     assert!(!text.contains("forgra:transcript"));
     assert!(!text.contains("1 visible stdout"));
     assert!(!text.contains("2 visible stderr"));
-    let stdout_pos = text_position(&buffer, "visible stdout").expect("stdout text");
-    let stderr_pos = text_position(&buffer, "visible stderr").expect("stderr text");
-    assert_eq!(buffer[stdout_pos].fg, app.palette.accent);
-    assert_eq!(buffer[stderr_pos].fg, app.palette.warning);
-    assert_ne!(buffer[stdout_pos].fg, buffer[stderr_pos].fg);
+    assert!(text.find("visible stdout").unwrap() < text.find("visible stderr").unwrap());
+    assert!(!text.contains("raw stdout"));
+    assert!(!text.contains("raw stderr"));
 }
 
 #[test]
@@ -19568,7 +19670,7 @@ fn task_output_preview_renders_complete_semantic_transcript_events_from_oversize
 }
 
 #[test]
-fn task_output_preview_shows_readable_v3_body_tail_and_omits_partial_v2_hex() {
+fn task_output_preview_shows_readable_v3_body_tail() {
     let (_temp, root) = temp_root();
     let readable_body = format!(
         "readable head\n{}\nreadable v3 tail",
@@ -19584,33 +19686,14 @@ fn task_output_preview_shows_readable_v3_body_tail_and_omits_partial_v2_hex() {
 
     assert!(text.contains("readable v3 tail"), "{text}");
     assert!(!text.contains("forgra:transcript-v3"), "{text}");
-
-    let legacy_record = encode_legacy_transcript_event(&TranscriptEvent::agent(
-        "z".repeat(FILE_SIZE_LIMIT as usize + 64),
-    ));
-    let legacy_record = &legacy_record[..legacy_record
-        .find(crate::artifacts::TRANSCRIPT_END_MARKER)
-        .unwrap()];
-    let legacy = format!("{}\n{legacy_record}", "plain preamble".repeat(400));
-    let (mut run, _) =
-        single_artifact_recent_task(&root, "legacy", "artifacts/transcript.md", &legacy);
-    run.metadata.steps[0].artifact = None;
-    let mut app = test_app(root);
-    app.recent_tasks = vec![run.clone()];
-    app.open_task_tab(run.metadata.id);
-    let text = render_to_text(&mut app, 130, 20);
-
-    assert!(text.contains("Forgra omitted malformed"), "{text}");
-    assert!(!text.contains("7a7a7a7a"), "{text}");
-    assert!(!text.contains("forgra:transcript-v2"), "{text}");
 }
 
 #[test]
 fn task_output_preview_and_copy_decode_malformed_semantic_transcripts_without_raw_records() {
     let (_temp, root) = temp_root();
     let source = format!(
-        "{}<!-- forgra:transcript-v2 not-hex -->\nraw hex fragment\n<!-- /forgra:transcript -->\n{}",
-        encode_legacy_transcript_event(&TranscriptEvent::agent("valid legacy text\n")),
+        "{}<!-- forgra:transcript-v3 not-hex -->\nraw hex fragment\n<!-- /forgra:transcript -->\n{}",
+        encoded_transcript(&TranscriptEvent::agent("valid preceding text\n")),
         encode_transcript_event(&TranscriptEvent::tool_call(
             "tool/request",
             Some("approval".to_owned()),
@@ -19628,11 +19711,11 @@ fn task_output_preview_and_copy_decode_malformed_semantic_transcripts_without_ra
     let preview = render_to_text(&mut app, 130, 24);
     let copied = read_copyable_artifact_text(&path).unwrap();
 
-    assert!(preview.contains("valid legacy text"), "{preview}");
+    assert!(preview.contains("valid preceding text"), "{preview}");
     assert!(preview.contains("Forgra omitted malformed"), "{preview}");
     assert!(!preview.contains("raw hex fragment"), "{preview}");
-    assert!(!preview.contains("forgra:transcript-v2"), "{preview}");
-    assert!(copied.contains("valid legacy text"), "{copied}");
+    assert!(!preview.contains("forgra:transcript-v3"), "{preview}");
+    assert!(copied.contains("valid preceding text"), "{copied}");
     assert!(copied.contains("params:"), "{copied}");
     assert!(copied.contains("\"command\": \"cargo test\""), "{copied}");
     assert!(copied.contains("tool request body"), "{copied}");
@@ -19683,127 +19766,6 @@ fn saved_semantic_command_preview_and_replay_collapse_but_copy_expands() {
     assert!(copied.contains("first saved line"), "{copied}");
     assert!(copied.contains("second saved line"), "{copied}");
     assert!(!copied.contains("forgra:transcript"), "{copied}");
-}
-
-#[test]
-fn task_detail_shows_latest_harness_invocation_summary_and_audit_artifact() {
-    let (_temp, root) = temp_root();
-    let now = OffsetDateTime::now_utc();
-    let audit = HarnessInvocationAudit {
-        step_id: "plan".to_owned(),
-        invocation_index: 1,
-        attempt: 1,
-        harness: HarnessKind::Codex,
-        role: Some(HarnessRole::WorkflowPlan),
-        mode: StepMode::ReadOnly,
-        cwd: root.clone(),
-        requested_model: Some("gpt-5.5".to_owned()),
-        requested_effort: Some("xhigh".to_owned()),
-        requested_service_tier: Some("fast".to_owned()),
-        requested_sandbox: Some("read-only".to_owned()),
-        requested_approval: Some("ask_user".to_owned()),
-        image_attachments: Vec::new(),
-        started_at: now,
-        completed_at: Some(now),
-        status: HarnessInvocationStatus::Completed,
-        error: None,
-        actual: Some(HarnessInvocationActual {
-            thread_id: Some("thread-1".to_owned()),
-            turn_id: Some("turn-1".to_owned()),
-            model: Some("gpt-5.5".to_owned()),
-            effort: Some("xhigh".to_owned()),
-            provider: Some("openai".to_owned()),
-            ..HarnessInvocationActual::default()
-        }),
-        usage: StepUsageMetrics {
-            tool_calls: 3,
-            context_window_compactions: 1,
-            tokens_read: 100,
-            tokens_written: 25,
-            tokens_cached: 10,
-            tokens_cache_written: 5,
-        },
-        request_usage: vec![crate::artifacts::RequestUsageRecord {
-            thread_id: Some("thread-1".to_owned()),
-            turn_id: Some("turn-1".to_owned()),
-            input_tokens: 100,
-            output_tokens: 25,
-            cached_input_tokens: 10,
-            cache_write_input_tokens: Some(5),
-            model: Some("gpt-6-astra".to_owned()),
-            service_tier: Some("fast".to_owned()),
-            incomplete_reasons: vec!["model_unobserved".to_owned()],
-            ..crate::artifacts::RequestUsageRecord::default()
-        }],
-        idle_recoveries: 0,
-        idle_recovery_notes: Vec::new(),
-    };
-    let mut metadata = TaskMetadata::new("test", root.clone(), None, TaskKind::Workflow, 1);
-    metadata.status = TaskStatus::Completed;
-    metadata.steps = vec![StepTaskMetadata {
-        id: "plan".to_owned(),
-        harness: Some(HarnessKind::Codex),
-        mode: StepMode::ReadOnly,
-        status: StepStatus::Completed,
-        pending_question: None,
-        attempts: 1,
-        worktree: None,
-        artifact: None,
-        patch: None,
-        auxiliary_artifacts: vec![StepAuxiliaryArtifact {
-            label: "harness-invocations.json".to_owned(),
-            path: "artifacts/plan-harness-invocations.json".to_owned(),
-            kind: StepAuxiliaryArtifactKind::HarnessInvocation,
-        }],
-        warnings: Vec::new(),
-        latest_harness_invocation: Some(StepHarnessInvocationSummary::from(&audit)),
-        usage: audit.usage,
-        request_usage: audit.request_usage.clone(),
-        eta_threshold_reached: false,
-        retry_state: Default::default(),
-        error: None,
-        accumulated_elapsed_ms: 0,
-        started_at: Some(now),
-        completed_at: Some(now),
-    }];
-    record_test_step_executions(&mut metadata);
-    let store = ArtifactStore::create(&root, &metadata).unwrap();
-    store.write_harness_invocations("plan", &[audit]).unwrap();
-    let run = RecentTask {
-        metadata,
-        task_dir: store.root().to_path_buf(),
-    };
-
-    let detail = selected_step_artifact_text_for(&run, 0, None);
-    assert_eq!(detail.matches("model 5.5").count(), 2);
-    let mut conflicting = run.clone();
-    conflicting.metadata.steps[0]
-        .latest_harness_invocation
-        .as_mut()
-        .unwrap()
-        .actual_model = Some("GPT 5.5".into());
-    let compared = selected_step_artifact_text_for(&conflicting, 0, None);
-    assert!(compared.contains("model gpt-5.5"));
-    assert!(compared.contains("actual: model GPT 5.5"));
-    assert!(detail.contains("effort xhigh"));
-    assert!(detail.contains("thread: thread-1"));
-    assert!(detail.contains("turn: turn-1"));
-    assert!(detail.contains(
-        "usage: tools 3, compactions 1, tokens read/written/cached/cache-write 100/25/10/5"
-    ));
-    assert!(detail.contains("cost: ~"));
-    assert!(
-        detail.contains(
-            "cost estimate incomplete: cache_write_retention_assumed_30m, model_unobserved"
-        )
-    );
-
-    let task_id = run.metadata.id;
-    let mut app = test_app(root);
-    app.recent_tasks = vec![run];
-    app.open_task_tab(task_id);
-    let text = render_to_text(&mut app, 120, 18);
-    assert!(!text.contains("harness-invocations.json"));
 }
 
 #[test]
@@ -21092,7 +21054,7 @@ fn pressing_enter_on_plan_approval_resumes_detached_in_background() {
         },
         OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
     );
-    run.metadata.graph = Some(plan_approval_test_graph());
+    run.metadata.set_test_graph(plan_approval_test_graph());
     write_json(task_metadata_path(&run.task_dir), &run.metadata).unwrap();
     app.refresh_tasks();
     app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
@@ -21130,7 +21092,7 @@ fn continuing_active_review_checkpoint_replaces_waiting_active_task() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
     app.max_active_tasks = 0;
-    let mut run = waiting_question_task_with_id(
+    let run = waiting_question_task_with_id(
         &root,
         None,
         "checkpoint",
@@ -21141,9 +21103,7 @@ fn continuing_active_review_checkpoint_replaces_waiting_active_task() {
         },
         OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
     );
-    run.metadata.graph = Some(workflow_render_test_graph());
     write_review_artifact(&run, serde_json::json!({"blockers": []}));
-    write_json(task_metadata_path(&run.task_dir), &run.metadata).unwrap();
     app.refresh_tasks();
 
     let (task_key, _tab_id) = seed_active_task_tab(&mut app, "checkpoint");
@@ -21291,7 +21251,7 @@ fn persisted_user_question_notes_are_saved_and_resume_is_queued_synchronously() 
         .build()
         .unwrap();
     let mut metadata = store.read_metadata().unwrap();
-    metadata.graph = Some(graph);
+    metadata.set_test_graph(graph);
     store.replace_metadata(&metadata).unwrap();
     store
         .write_question(
@@ -21368,7 +21328,7 @@ fn persisted_codex_question_rejects_delayed_answer_after_cli_advances_batch() {
         let store = ArtifactStore::find_from(&root, id).unwrap();
         let mut metadata = store.read_metadata().unwrap();
         let step = Step::ask_user::<serde_json::Value>("ask", "Choose an option.", vec![]).unwrap();
-        metadata.graph = Some(
+        metadata.set_test_graph(
             WorkflowGraph::builder()
                 .steps([step])
                 .final_step("ask")
@@ -21447,7 +21407,7 @@ fn persisted_user_question_non_default_answer_waits_for_feedback_deadline() {
         .build()
         .unwrap();
     let mut metadata = store.read_metadata().unwrap();
-    metadata.graph = Some(graph);
+    metadata.set_test_graph(graph);
     store.replace_metadata(&metadata).unwrap();
     store
         .write_question(
@@ -21567,7 +21527,10 @@ fn modal_notice_click_activates_dashboard_preserves_composer_and_reveals_confirm
     app.composer.prompt = "keep this draft".to_owned();
     app.composer.cursor = app.composer.prompt.len();
     app.composer.caret_epoch = Instant::now() + Duration::from_secs(60);
-    app.confirmation = Some(("Apply this?".to_owned(), ConfirmAction::AbortAllTasks));
+    app.confirmation = Some((
+        "Apply this?".to_owned(),
+        ConfirmAction::QuitAfterAbortAllTasks,
+    ));
 
     let text = render_to_text(&mut app, 90, 24);
     assert!(text.contains("Confirmation waiting"), "{text}");
@@ -21626,7 +21589,10 @@ fn dashboard_hidden_empty_composer_defers_confirmation_to_notice() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.open_core_tab(MainView::Settings);
-    app.confirmation = Some(("Apply this?".to_owned(), ConfirmAction::AbortAllTasks));
+    app.confirmation = Some((
+        "Apply this?".to_owned(),
+        ConfirmAction::QuitAfterAbortAllTasks,
+    ));
 
     let text = render_to_text(&mut app, 90, 24);
 
@@ -21641,7 +21607,10 @@ fn archived_tasks_alone_does_not_host_automatic_modal_dialogs() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.open_core_tab(MainView::ArchivedTasks);
-    app.confirmation = Some(("Apply this?".to_owned(), ConfirmAction::AbortAllTasks));
+    app.confirmation = Some((
+        "Apply this?".to_owned(),
+        ConfirmAction::QuitAfterAbortAllTasks,
+    ));
 
     let text = render_to_text(&mut app, 90, 24);
 
@@ -21657,7 +21626,10 @@ fn revealing_dashboard_hosted_modal_opens_dashboard() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.open_core_tab(MainView::Settings);
-    app.confirmation = Some(("Apply this?".to_owned(), ConfirmAction::AbortAllTasks));
+    app.confirmation = Some((
+        "Apply this?".to_owned(),
+        ConfirmAction::QuitAfterAbortAllTasks,
+    ));
 
     app.reveal_pending_modal_dialogs();
     let text = render_to_text(&mut app, 90, 24);
@@ -21713,7 +21685,10 @@ fn gated_modal_keeps_non_modal_overlays_visible() {
     app.open_core_tab(MainView::Settings);
     app.composer.prompt = "draft".to_owned();
     app.composer.caret_epoch = Instant::now() + Duration::from_secs(60);
-    app.confirmation = Some(("Apply this?".to_owned(), ConfirmAction::AbortAllTasks));
+    app.confirmation = Some((
+        "Apply this?".to_owned(),
+        ConfirmAction::QuitAfterAbortAllTasks,
+    ));
     app.command_palette = Some(CommandPalette {
         query: "settings".to_owned(),
         selected: 0,
@@ -21738,7 +21713,10 @@ fn modal_reveal_override_persists_until_dialog_backlog_is_empty() {
     app.open_core_tab(MainView::Settings);
     app.composer.prompt = "draft survives".to_owned();
     app.composer.cursor = app.composer.prompt.len();
-    app.confirmation = Some(("Apply this?".to_owned(), ConfirmAction::AbortAllTasks));
+    app.confirmation = Some((
+        "Apply this?".to_owned(),
+        ConfirmAction::QuitAfterAbortAllTasks,
+    ));
     let (task_id, _) = write_step_error_task(
         &root,
         "queued failure",
@@ -21820,7 +21798,10 @@ fn user_question_escape_dismissal_restores_composer_focus_with_draft() {
 fn modal_dismissal_waits_for_backlog_to_empty_before_refocusing_composer() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
-    app.confirmation = Some(("Confirm first?".to_owned(), ConfirmAction::AbortAllTasks));
+    app.confirmation = Some((
+        "Confirm first?".to_owned(),
+        ConfirmAction::QuitAfterAbortAllTasks,
+    ));
     let (task_id, _) = write_step_error_task(
         &root,
         "queued failure",
@@ -21860,7 +21841,10 @@ fn confirmation_cancel_buttons_restore_composer_focus_with_draft() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
 
-    app.confirmation = Some(("Keyboard cancel?".to_owned(), ConfirmAction::AbortAllTasks));
+    app.confirmation = Some((
+        "Keyboard cancel?".to_owned(),
+        ConfirmAction::QuitAfterAbortAllTasks,
+    ));
     app.reveal_pending_modal_dialogs();
     let stale_caret = seed_modal_dismissal_composer_draft(&mut app, "keyboard draft");
     render_to_text(&mut app, 100, 24);
@@ -21880,7 +21864,10 @@ fn confirmation_cancel_buttons_restore_composer_focus_with_draft() {
     assert!(app.confirmation.is_none());
     assert_composer_focus_restored_after_modal_dismissal(&app, "keyboard draft", stale_caret);
 
-    app.confirmation = Some(("Mouse cancel?".to_owned(), ConfirmAction::AbortAllTasks));
+    app.confirmation = Some((
+        "Mouse cancel?".to_owned(),
+        ConfirmAction::QuitAfterAbortAllTasks,
+    ));
     app.reveal_pending_modal_dialogs();
     let stale_caret = seed_modal_dismissal_composer_draft(&mut app, "mouse draft");
     render_to_text(&mut app, 100, 24);
@@ -21981,7 +21968,7 @@ fn modal_notice_labels_cover_representative_modal_types() {
     app.open_core_tab(MainView::Settings);
     app.composer.prompt = "draft".to_owned();
 
-    app.confirmation = Some(("Confirm?".to_owned(), ConfirmAction::AbortAllTasks));
+    app.confirmation = Some(("Confirm?".to_owned(), ConfirmAction::QuitAfterAbortAllTasks));
     assert_eq!(
         app.modal_dialog_notice().map(|notice| notice.label()),
         Some("Confirmation waiting".to_owned())
@@ -22050,7 +22037,7 @@ fn modal_notice_is_right_aligned_clickable_and_stable_when_icon_blinks() {
     app.icon_mode = IconMode::Ascii;
     app.open_core_tab(MainView::Settings);
     app.composer.prompt = "draft".to_owned();
-    app.confirmation = Some(("Confirm?".to_owned(), ConfirmAction::AbortAllTasks));
+    app.confirmation = Some(("Confirm?".to_owned(), ConfirmAction::QuitAfterAbortAllTasks));
     app.composer.caret_epoch =
         Instant::now() - COMPOSER_CARET_BLINK_INTERVAL - Duration::from_millis(50);
 
@@ -25121,7 +25108,7 @@ fn modal_dialogs_suppress_harness_limits_overlay() {
     });
     app.confirmation = Some((
         "Abort all active workflow tasks?".to_owned(),
-        ConfirmAction::AbortAllTasks,
+        ConfirmAction::QuitAfterAbortAllTasks,
     ));
 
     render_to_text(&mut app, 120, 28);
@@ -26498,7 +26485,7 @@ fn scheduler_limit_risk_repeated_passes_keep_first_prompt() {
 
     app.confirmation = Some((
         "Other confirmation?".to_owned(),
-        ConfirmAction::AbortAllTasks,
+        ConfirmAction::QuitAfterAbortAllTasks,
     ));
     app.try_start_queued_tasks(&app_tx);
     assert_eq!(
@@ -27103,7 +27090,6 @@ fn scheduler_restore_ignores_automation_run_with_launch_manifest() {
         fire_key: "schedule:nightly:test".to_owned(),
         fired_at: OffsetDateTime::UNIX_EPOCH,
         tracker_issue: None,
-        github_issue: None,
     });
     write_json(task_metadata_path(&run.task_dir), &run.metadata).unwrap();
     write_resume_manifest(&run);
@@ -27700,12 +27686,7 @@ fn scheduler_blocks_serial_task_with_an_unfinished_removed_harness_predecessor()
         .read_metadata()
         .unwrap();
     assert_eq!(metadata.status, TaskStatus::Blocked);
-    assert!(
-        metadata
-            .dependency_blocker
-            .unwrap()
-            .contains("unsupported harness 'opencode'")
-    );
+    assert!(metadata.dependency_blocker.unwrap().contains("opencode"));
     assert!(app.active_tasks.is_empty());
     assert_eq!(read_json::<serde_json::Value>(&path).unwrap(), manifest);
 }
@@ -28625,35 +28606,6 @@ fn panes_config_accepts_valid_max_auto_open() {
 }
 
 #[test]
-fn historical_tests_settings_only_consolidate_on_workflow_save() {
-    let (_temp, root) = temp_root();
-    let raw = r#"{"icons":"ascii","workflow_overrides":{"plan_implement_review":{
-        "checks":{"commands":[["old"]],"automation":"auto","skill":"old"},
-        "tests":{"commands":[],"skill":null},
-        "run_checks":{"commands":[["ignored"]]},
-        "run_tests":{"commands":[["ignored"]]}
-    }}}"#;
-    write_tui_config(&root, raw);
-    let path = tui_config_path(&root);
-    let before = fs::read(&path).unwrap();
-    let (config, warning) = load_tui_config(&root);
-    assert!(warning.is_none(), "{warning:?}");
-    assert_eq!(fs::read(&path).unwrap(), before);
-    save_tui_workflow_overrides_config(&root, &config.workflow_overrides).unwrap();
-    let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    let nodes = &saved["workflow_overrides"]["plan_implement_review"];
-    assert_eq!(saved["icons"], "ascii");
-    assert!(nodes.get("checks").is_none());
-    assert_eq!(
-        nodes["tests"],
-        json!({"commands":[],"skill":null,"automation":"auto"})
-    );
-    assert_eq!(nodes["run_checks"]["commands"][0][0], "ignored");
-    assert_eq!(nodes["run_tests"]["commands"][0][0], "ignored");
-    assert_eq!(super::step_display_name("checks"), "Tests");
-}
-
-#[test]
 fn workflow_overrides_config_parses_and_saves() {
     let config = parse_tui_config(
         r#"{
@@ -28665,8 +28617,7 @@ fn workflow_overrides_config_parses_and_saves() {
                         "effort": "high",
                         "approval_policy": "ask_user",
                         "skill": "grill-me",
-                        "automation": "auto",
-                        "bypass": true
+                        "automation": "auto"
                     },
                     "review": {
                         "approval_policy": "auto",
@@ -31930,7 +31881,6 @@ fn auto_started_automation_task_hydrates_into_scheduler_window() {
         fire_key: "schedule:nightly:test".to_owned(),
         fired_at: OffsetDateTime::UNIX_EPOCH,
         tracker_issue: None,
-        github_issue: None,
     };
     let input = WorkflowInput {
         user_prompt: "Fix issue".to_owned(),
@@ -37933,7 +37883,10 @@ fn composer_right_click_ignores_visible_dialog_picker_overlay_and_suggestions() 
         assert_eq!(app.composer.prompt, draft);
         assert_eq!(app.focus_pane, focus);
     };
-    app.confirmation = Some(("Abort all?".to_owned(), ConfirmAction::AbortAllTasks));
+    app.confirmation = Some((
+        "Abort all?".to_owned(),
+        ConfirmAction::QuitAfterAbortAllTasks,
+    ));
     assert!(app.modal_dialogs_visible());
     check_ignored(&mut app);
     app.confirmation = None;
@@ -38091,12 +38044,13 @@ fn composer_image_only_workflow_submit_retains_attachment_in_task_metadata() {
 }
 
 #[test]
-fn composer_workflow_image_submit_ignores_legacy_saved_bypass_override() {
+fn composer_workflow_image_submit_blocks_saved_bypass_override() {
     let (_temp, root) = temp_git_root();
     write_tui_config(
         &root,
         r#"{"workflow_overrides":{"ask":{"removed_step":{"bypass":true}}}}"#,
     );
+    let original = fs::read(tui_config_path(&root)).unwrap();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
     app.max_active_tasks = 0;
     app.composer.workflow_id = "ask".to_owned();
@@ -38108,10 +38062,10 @@ fn composer_workflow_image_submit_ignores_legacy_saved_bypass_override() {
 
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     assert!(!app.handle_key(enter, &app_tx, &log_tx).unwrap());
-    assert!(app.error_message.is_none());
-    assert!(app.composer.image_attachments.is_empty());
-    assert_eq!(app.active_tasks.len(), 1);
-    assert_eq!(task_metadata_count(&root), 1);
+    assert!(app.error_message.is_some());
+    assert!(app.active_tasks.is_empty());
+    assert_eq!(task_metadata_count(&root), 0);
+    assert_eq!(fs::read(tui_config_path(&root)).unwrap(), original);
 }
 
 #[test]
@@ -38972,54 +38926,6 @@ fn backlog_enter_queues_with_current_target_options_and_removes_item() {
 }
 
 #[test]
-fn backlog_queue_preserves_prepared_legacy_review_graph_and_prompt() {
-    let (_temp, root) = temp_git_root();
-    write_test_skill(&root, "grill-me");
-    let runner = TaskRunner::new(
-        crate::workflows::built_in_registry().unwrap(),
-        HarnessAdapterMap::new(),
-    );
-    let prepared = runner
-        .create_pending_with_options(
-            "plan_implement_review",
-            WorkflowInput {
-                user_prompt: "Implement the approved plan".to_owned(),
-                target: root.clone(),
-                input: None,
-                image_attachments: Vec::new(),
-            },
-            1,
-            TaskOptions::default(),
-        )
-        .unwrap();
-    let store = ArtifactStore::open(&root, prepared.task_id).unwrap();
-    let mut saved = store.read_metadata().unwrap();
-    set_legacy_review_graph(&mut saved);
-    let templates = &mut saved.prompt_snapshot.as_mut().unwrap().templates;
-    let mut entry = templates
-        .remove("workflow.plan_implement_review.review_v3")
-        .unwrap();
-    entry.template = "Frozen legacy review of {{plan}}".to_owned();
-    templates.insert("workflow.plan_implement_review.review".to_owned(), entry);
-    store.replace_metadata(&saved).unwrap();
-
-    let (mut app, app_tx, _) = test_app_with_channels(root);
-    app.max_active_tasks = 0;
-    app.queue_selected_backlog_item(&app_tx);
-
-    let queued = store.read_metadata().unwrap();
-    assert_eq!(queued.status, TaskStatus::Queued, "{:?}", app.error_message);
-    let review = queued.graph.as_ref().unwrap().step("review").unwrap();
-    assert_eq!(
-        review.prompt_catalog_id,
-        "workflow.plan_implement_review.review"
-    );
-    assert_eq!(review.output_type_title(), Some("ReviewResult"));
-    assert_eq!(queued.graph, saved.graph);
-    assert_eq!(queued.prompt_snapshot, saved.prompt_snapshot);
-}
-
-#[test]
 fn backlog_launch_reloads_persisted_item_before_confirmation_and_queueing() {
     let (_temp, root) = temp_git_root();
     let (dependency, _) = write_completed_ask_task(&root, "ask", "Dependency", "# Answer");
@@ -39639,7 +39545,6 @@ fn audit_findings_queue_now_uses_captured_workflow_options_and_summary_dependenc
     );
     let ask_step = metadata.graph.as_ref().unwrap().step("ask").unwrap();
     assert_eq!(ask_step.harness_role, Some(HarnessRole::WorkflowAsk));
-    assert_eq!(ask_step.harness_profile_role, None);
     let manifest =
         super::scheduler::read_tui_launch_manifest(active.task_dir.as_ref().unwrap()).unwrap();
     assert_eq!(
@@ -42286,7 +42191,10 @@ fn q_from_non_quit_confirmation_with_active_task_prompts_quit_after_abort() {
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     let (task_key, _) = seed_active_task_tab(&mut app, "active task");
     let running_token = app.active_tasks[&task_key].cancellation_token.clone();
-    app.confirmation = Some(("Cancel all tasks?".to_owned(), ConfirmAction::AbortAllTasks));
+    app.confirmation = Some((
+        "Cancel all tasks?".to_owned(),
+        ConfirmAction::QuitAfterAbortAllTasks,
+    ));
     show_dashboard_for_modal(&mut app);
     render_to_text(&mut app, 100, 24);
 
@@ -42793,13 +42701,13 @@ fn stale_file_mention_candidate_refresh_is_ignored() {
     app.composer.set_prompt("@src".to_owned());
     app.file_mention_candidate_refresh_pending = Some(2);
 
-    app.handle_tui_message(TuiMessage::FileMentionCandidatesLoaded {
-        request_id: 1,
-        candidates: vec![FileMentionCandidate {
+    app.handle_file_mention_candidates_loaded(
+        1,
+        vec![FileMentionCandidate {
             path: "src/main.rs".to_owned(),
             changed: false,
         }],
-    });
+    );
 
     assert!(app.file_mention_candidates.is_empty());
     assert_eq!(app.file_mention_candidate_refresh_pending, Some(2));
@@ -43634,27 +43542,16 @@ fn retired_plan_subtasks_uses_unknown_command_path_without_preparing_task() {
 }
 
 #[test]
-fn historical_subtask_planner_completion_has_no_follow_up_or_group_creation() {
+fn retired_subtask_planner_is_rejected_without_changing_the_record() {
     let (_temp, root) = temp_git_root();
-    let (mut app, _app_tx, _log_tx) = test_app_with_channels(root.clone());
-    let (task_id, task_dir) = write_completed_markdown_result_task(
-        &root,
-        "__subtask_planner",
-        "plan_subtasks",
-        "Split this work",
-        "Historical planner output",
-    );
-    let task_key = seed_active_task_for_finished_task(&mut app, task_id, task_dir.clone());
-
-    finish_task_ok(&mut app, task_key, task_id, task_dir, TaskStatus::Completed);
-
-    assert!(app.active_tasks.is_empty());
-    assert!(
-        app.recent_tasks
-            .iter()
-            .all(|task| !matches!(task.metadata.kind, TaskKind::SubtaskGroup { .. }))
-    );
-    assert!(app.completion_result_dialogs.is_empty());
+    let (id, dir) = write_completed_markdown_result_task(&root, "ask", "ask", "Question", "Answer");
+    let path = dir.join("task.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["workflow_id"] = json!("__subtask_planner");
+    let bytes = serde_json::to_vec(&record).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    assert!(ArtifactStore::open(&root, id).is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
 }
 
 #[test]
@@ -44975,16 +44872,18 @@ fn workflow_composer_renders_mermaid_preview_with_compact_labels() {
         .iter()
         .find(|node| node.step_id == "git")
         .unwrap();
-    assert_eq!(layout.layout.direction, WorkflowGraphDirection::LeftToRight);
-    assert!(layout.layout.source.contains("flowchart LR"));
-    assert!(layout.layout.source.contains("S0[\""));
-    assert!(layout.layout.source.contains("PLAN"));
-    assert!(layout.layout.source.contains("Codex / Astra 6.3 / xhigh"));
-    assert!(layout.layout.source.contains("S2[\""));
-    assert!(layout.layout.source.contains("TESTS"));
-    assert!(layout.layout.source.contains("run tests"));
-    assert!(layout.layout.source.contains("S4[\""));
-    assert!(layout.layout.source.contains("GIT"));
+    assert!(
+        layout
+            .layout
+            .nodes
+            .windows(2)
+            .all(|pair| pair[0].x < pair[1].x)
+    );
+    assert_eq!(layout.nodes[0].title, "PLAN");
+    assert_eq!(layout.nodes[0].detail, "Codex / Astra 6.3 / xhigh");
+    assert_eq!(layout.nodes[2].title, "TESTS");
+    assert_eq!(layout.nodes[2].detail, "run tests");
+    assert_eq!(git_node.title, "GIT");
     assert_eq!(git_node.detail, "Codex / Sol 6.2 / high");
     assert_eq!(
         git_node
@@ -44998,12 +44897,15 @@ fn workflow_composer_renders_mermaid_preview_with_compact_labels() {
             ComposerWorkflowDetailField::Effort,
         ]
     );
-    assert!(!layout.layout.source.contains("☑"));
-    assert!(!layout.layout.source.contains("☐"));
-    assert!(!layout.layout.source.contains("✓"));
-    assert!(!layout.layout.source.contains("·"));
-    assert!(layout.layout.source.contains("S0 -->|✋| S1"));
-    assert!(layout.layout.source.contains("S2 -->|⚡| S3"));
+    for line in &layout.layout.lines {
+        assert!(
+            !line
+                .to_string()
+                .contains(['\u{2611}', '\u{2610}', '\u{2713}', '\u{b7}'])
+        );
+    }
+    assert_eq!(layout.nodes[0].connector_label, "✋");
+    assert_eq!(layout.nodes[2].connector_label, "⚡");
 
     let text = render_to_text(&mut app, 260, 30);
     let composer = app.layout.composer.unwrap();
@@ -45345,8 +45247,12 @@ fn workflow_composer_git_node_uses_git_role_profile() {
 
     assert_eq!(git_node.detail, "Codex / gpt-commit / high");
     assert_eq!(tests_node.detail, "run tests");
-    assert!(layout.layout.source.contains("Codex / gpt-commit / high"));
-    assert!(!layout.layout.source.contains("resolver-model"));
+    assert!(
+        layout
+            .nodes
+            .iter()
+            .all(|node| !node.detail.contains("resolver-model"))
+    );
     assert_ne!(git_node.detail, "git");
 }
 
@@ -45380,13 +45286,6 @@ fn workflow_composer_git_node_uses_antigravity_diagram_label() {
         .unwrap();
 
     assert_eq!(git_node.detail, "AGY / Flash 3.5 / Medium");
-    assert!(layout.layout.source.contains("AGY / Flash 3.5 / Medium"));
-    assert!(
-        !layout
-            .layout
-            .source
-            .contains("Antigravity / Flash 3.5 / Medium")
-    );
 }
 
 #[test]
@@ -45397,8 +45296,8 @@ fn workflow_composer_connector_icons_follow_automation_overrides() {
     let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
 
     let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
-    assert!(layout.layout.source.contains("S0 -->|✋| S1"));
-    assert!(layout.layout.source.contains("S2 -->|⚡| S3"));
+    assert_eq!(layout.nodes[0].connector_label, "✋");
+    assert_eq!(layout.nodes[2].connector_label, "⚡");
 
     let overrides = app
         .workflow_overrides
@@ -45409,19 +45308,25 @@ fn workflow_composer_connector_icons_follow_automation_overrides() {
     overrides.entry("tests".to_owned()).or_default().automation = Some(StepAutomationMode::Manual);
 
     let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
-    assert!(layout.layout.source.contains("S0 -->|⚡| S1"));
-    assert!(layout.layout.source.contains("S2 -->|✋| S3"));
+    assert_eq!(layout.nodes[0].connector_label, "⚡");
+    assert_eq!(layout.nodes[2].connector_label, "✋");
 
     app.icon_mode = IconMode::Ascii;
     let ascii = app.composer_workflow_graph_layout(&workflow_id, &graph);
-    assert!(ascii.layout.source.contains("S0 -->|A| S1"));
-    assert!(ascii.layout.source.contains("S2 -->|M| S3"));
-    assert!(ascii.layout.source.is_ascii());
+    assert_eq!(ascii.nodes[0].connector_label, "A");
+    assert_eq!(ascii.nodes[2].connector_label, "M");
+    assert!(
+        ascii
+            .layout
+            .lines
+            .iter()
+            .all(|line| line.to_string().is_ascii())
+    );
 
     app.icon_mode = IconMode::Nerd;
     let nerd = app.composer_workflow_graph_layout(&workflow_id, &graph);
-    assert!(nerd.layout.source.contains("S0 -->|⚡| S1"));
-    assert!(nerd.layout.source.contains("S2 -->|✋| S3"));
+    assert_eq!(nerd.nodes[0].connector_label, "⚡");
+    assert_eq!(nerd.nodes[2].connector_label, "✋");
 }
 
 #[test]
@@ -45501,8 +45406,8 @@ fn workflow_composer_wide_automation_connectors_keep_downstream_borders_aligned(
         let buffer = render_to_buffer(&mut app, 260, 30);
         let preview = app.layout.composer_workflow_preview_area.unwrap();
         let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
-        assert!(layout.layout.source.contains("S0 -->|✋| S1"));
-        assert!(layout.layout.source.contains("S2 -->|⚡| S3"));
+        assert_eq!(layout.nodes[0].connector_label, "✋");
+        assert_eq!(layout.nodes[2].connector_label, "⚡");
 
         let automation_hits = composer_workflow_field_hits(&app, ComposerWorkflowField::Automation);
         assert!(automation_hits.iter().any(|hit| hit.step_id == "plan"));
@@ -47601,298 +47506,26 @@ async fn composer_workflow_start_runs_detached_in_background() {
 }
 
 #[test]
-fn workflow_graph_layout_compacts_transitive_edges_and_hit_tests_nodes() {
-    let graph = workflow_render_test_graph();
-
-    let edges = compact_workflow_edges(&graph);
+fn workflow_graph_layout_compacts_transitive_edges_and_separates_branches() {
+    let (_temp, root) = temp_root();
+    let app = test_app(root);
+    let layout = app.composer_workflow_graph_layout("preview", &workflow_render_test_graph());
     assert_eq!(
-        edges,
+        layout.layout.edges,
         vec![
             WorkflowGraphEdge { from: 0, to: 1 },
             WorkflowGraphEdge { from: 1, to: 2 },
         ]
     );
-
-    let layout = workflow_graph_layout(&graph);
-    let area = Rect {
-        x: 3,
-        y: 2,
-        width: 40,
-        height: layout.height as u16,
-    };
-
-    assert_eq!(layout.direction, WorkflowGraphDirection::TopDown);
-    assert!(layout.source.contains("flowchart TD"));
-    assert!(layout.source.contains("S0 -->|⚡| S1"));
-    assert!(
-        layout
-            .lines
-            .iter()
-            .any(|line| line.spans.iter().any(|span| span.content.contains("PLAN")))
-    );
-    let first = &layout.nodes[0];
-    let second = &layout.nodes[1];
-    assert_eq!(
-        workflow_graph_node_at(
-            &layout,
-            area,
-            0,
-            0,
-            area.x + first.x as u16,
-            area.y + first.y as u16
-        ),
-        Some(0)
-    );
-    assert_eq!(
-        workflow_graph_node_at(
-            &layout,
-            area,
-            0,
-            0,
-            area.x + second.x as u16,
-            area.y + second.y as u16
-        ),
-        Some(1)
-    );
-    assert_eq!(
-        workflow_graph_node_at(
-            &layout,
-            area,
-            0,
-            0,
-            area.x,
-            area.y.saturating_add(area.height)
-        ),
-        None
-    );
-    let (max_y, max_x) = workflow_graph_scroll_bounds(&layout, area);
-    assert!(max_y <= layout.height);
-    assert_eq!(max_x, 0);
+    let layout = app.composer_workflow_graph_layout("preview", &workflow_branching_test_graph());
+    let nodes = &layout.layout.nodes;
+    assert_eq!(nodes[1].x, nodes[2].x);
+    assert_ne!(nodes[1].y, nodes[2].y);
+    assert!(nodes[0].x < nodes[1].x && nodes[1].x < nodes[3].x);
 }
 
 #[test]
-fn workflow_graph_layout_centers_top_down_single_lane_nodes() {
-    let graph = workflow_single_lane_test_graph();
-    let visuals = workflow_test_visuals(
-        &graph,
-        &[
-            WorkflowNodeVisualState {
-                selected: false,
-                overridden: false,
-                automation: StepAutomationMode::Automatic,
-            },
-            WorkflowNodeVisualState {
-                selected: false,
-                overridden: false,
-                automation: StepAutomationMode::Automatic,
-            },
-            WorkflowNodeVisualState {
-                selected: false,
-                overridden: false,
-                automation: StepAutomationMode::Automatic,
-            },
-        ],
-        IconMode::Ascii,
-    );
-
-    let layout = workflow_graph_layout_with(
-        &graph,
-        &visuals,
-        WorkflowGraphDirection::TopDown,
-        ThemePalette::default(),
-        IconMode::Ascii,
-    );
-
-    let centers = layout
-        .nodes
-        .iter()
-        .map(|node| node.x + node.width / 2)
-        .collect::<Vec<_>>();
-    assert_eq!(centers.len(), 3);
-    assert!(
-        centers.windows(2).all(|pair| pair[0] == pair[1]),
-        "expected single-lane node centers to align: {centers:?}"
-    );
-    assert!(layout.source.contains("S0[\"IMPLEMENT\nT auto M\nx\"]"));
-    assert!(layout.source.contains("S1[\"TESTS\nT auto R\nx\"]"));
-    assert!(layout.source.contains("S2[\"REVIEW\nT auto R\nx\"]"));
-    assert!(layout.source.contains("S0 -->|A| S1"));
-    assert!(layout.source.contains("S1 -->|A| S2"));
-    assert!(layout.lines.iter().any(|line| {
-        line.spans
-            .iter()
-            .any(|span| span.content.contains("IMPLEMENT"))
-    }));
-}
-
-#[test]
-fn workflow_graph_layout_keeps_branch_layers_uncentered() {
-    let graph = workflow_branching_test_graph();
-    let visuals = workflow_test_visuals(
-        &graph,
-        &[
-            WorkflowNodeVisualState {
-                selected: false,
-                overridden: false,
-                automation: StepAutomationMode::Manual,
-            },
-            WorkflowNodeVisualState {
-                selected: false,
-                overridden: false,
-                automation: StepAutomationMode::Automatic,
-            },
-            WorkflowNodeVisualState {
-                selected: false,
-                overridden: false,
-                automation: StepAutomationMode::Automatic,
-            },
-            WorkflowNodeVisualState {
-                selected: false,
-                overridden: false,
-                automation: StepAutomationMode::Automatic,
-            },
-        ],
-        IconMode::Ascii,
-    );
-
-    let layout = workflow_graph_layout_with(
-        &graph,
-        &visuals,
-        WorkflowGraphDirection::TopDown,
-        ThemePalette::default(),
-        IconMode::Ascii,
-    );
-    let branch_y = layout.nodes[1].y;
-    let branch_centers = layout
-        .nodes
-        .iter()
-        .filter(|node| node.y == branch_y)
-        .map(|node| node.x + node.width / 2)
-        .collect::<Vec<_>>();
-
-    assert_eq!(branch_centers.len(), 2);
-    assert_ne!(
-        branch_centers[0], branch_centers[1],
-        "branch siblings must keep distinct horizontal positions"
-    );
-    assert!(layout.source.contains("S0 -->|M| S1"));
-    assert!(layout.source.contains("S0 -->|M| S2"));
-}
-
-#[test]
-fn workflow_mermaid_graph_direction_and_ascii_badges_are_responsive() {
-    let graph = workflow_render_test_graph();
-    let visuals = workflow_test_visuals(
-        &graph,
-        &[
-            WorkflowNodeVisualState {
-                selected: false,
-                overridden: false,
-                automation: StepAutomationMode::Manual,
-            },
-            WorkflowNodeVisualState {
-                selected: false,
-                overridden: false,
-                automation: StepAutomationMode::Automatic,
-            },
-            WorkflowNodeVisualState {
-                selected: false,
-                overridden: false,
-                automation: StepAutomationMode::Automatic,
-            },
-        ],
-        IconMode::Ascii,
-    );
-
-    let narrow = workflow_graph_layout_with(
-        &graph,
-        &visuals,
-        WorkflowGraphDirection::TopDown,
-        ThemePalette::default(),
-        IconMode::Ascii,
-    );
-    let wide = workflow_graph_layout_with(
-        &graph,
-        &visuals,
-        WorkflowGraphDirection::LeftToRight,
-        ThemePalette::default(),
-        IconMode::Ascii,
-    );
-
-    assert_eq!(narrow.direction, WorkflowGraphDirection::TopDown);
-    assert_eq!(wide.direction, WorkflowGraphDirection::LeftToRight);
-    assert!(narrow.source.contains("flowchart TD"));
-    assert!(wide.source.contains("flowchart LR"));
-    assert!(
-        narrow
-            .source
-            .contains("S0[\"PLAN\nH man R\nfake-codex /  / \"]")
-    );
-    assert!(
-        narrow
-            .source
-            .contains("S1[\"IMPLEMENT\nH auto M\nfake-codex /  / \"]")
-    );
-    assert!(narrow.source.contains("S0 -->|M| S1"));
-    assert!(narrow.source.contains("S1 -->|A| S2"));
-    assert!(!narrow.source.contains("01 PLAN"));
-    assert!(!narrow.source.contains("02 IMPLEMENT"));
-    assert!(narrow.source.is_ascii());
-    assert!(
-        narrow
-            .lines
-            .iter()
-            .all(|line| line.spans.iter().all(|span| span.content.is_ascii()))
-    );
-}
-
-#[test]
-fn workflow_mermaid_graph_marks_selected_and_overridden_nodes() {
-    let graph = workflow_render_test_graph();
-    let visuals = workflow_test_visuals(
-        &graph,
-        &[
-            WorkflowNodeVisualState {
-                selected: true,
-                overridden: false,
-                automation: StepAutomationMode::Manual,
-            },
-            WorkflowNodeVisualState {
-                selected: false,
-                overridden: true,
-                automation: StepAutomationMode::Automatic,
-            },
-            WorkflowNodeVisualState {
-                selected: false,
-                overridden: false,
-                automation: StepAutomationMode::Automatic,
-            },
-        ],
-        IconMode::Unicode,
-    );
-    let layout = workflow_graph_layout_with(
-        &graph,
-        &visuals,
-        WorkflowGraphDirection::TopDown,
-        ThemePalette::default(),
-        IconMode::Unicode,
-    );
-
-    assert!(layout.source.contains("class S0 selected"));
-    assert!(layout.source.contains("class S1 overridden"));
-    assert!(layout.source.contains("class S2 readonly"));
-    assert!(layout.source.contains("S0 -->|✋| S1"));
-    assert!(layout.source.contains("S1 -->|⚡| S2"));
-    assert!(
-        layout
-            .source
-            .contains("IMPLEMENT\nH auto ● ◆\nfake-codex /  / ")
-    );
-    assert!(layout.source.contains("REVIEW\nH auto ○\nfake-codex /  / "));
-}
-
-#[test]
-fn workflow_node_visual_truncates_rows_and_uses_tool_description() {
+fn workflow_node_visual_truncates_titles_and_shows_tool_name() {
     use crate::workflows::types::{RunTestsResult, Step, ToolSpec};
 
     let step = Step::tool::<RunTestsResult>(
@@ -47907,34 +47540,23 @@ fn workflow_node_visual_truncates_rows_and_uses_tool_description() {
     .with_description(
         "Run an intentionally verbose suite of validation commands before continuing",
     );
-    let visual = workflow_node_visual(
-        &step,
-        0,
-        WorkflowNodeVisualState {
-            selected: false,
-            overridden: false,
-            automation: StepAutomationMode::Manual,
-        },
-        IconMode::Ascii,
-    );
-
-    let rows = visual.label.lines().collect::<Vec<_>>();
-    assert_eq!(rows.len(), 3);
-    assert!(rows[0].starts_with("INSPECT_THIS"));
-    assert!(rows[0].ends_with("..."));
-    assert_eq!(rows[1], "T man R");
-    assert!(rows[2].starts_with("Run an intentionally"));
-    assert!(rows[2].ends_with("..."));
+    let graph = crate::workflows::types::WorkflowGraph::new(vec![step]).unwrap();
+    let (_temp, root) = temp_root();
+    let app = test_app(root);
+    let layout = app.composer_workflow_graph_layout("preview", &graph);
+    let node = &layout.nodes[0];
+    assert!(node.title.starts_with("INSPECT_THIS"));
+    assert!(node.title.ends_with("..."));
     assert!(
-        rows.iter().all(|row| {
-            unicode_width::UnicodeWidthStr::width(*row) <= WORKFLOW_NODE_ROW_MAX_WIDTH
-        })
+        unicode_width::UnicodeWidthStr::width(node.title.as_str())
+            <= COMPOSER_WORKFLOW_NODE_ROW_MAX_WIDTH
     );
+    assert_eq!(node.detail, "run tests");
 }
 
 fn workflow_render_test_graph() -> crate::workflows::types::WorkflowGraph {
     use crate::workflows::types::{
-        GateResult, ImplementationResult, PermissionPosture, ReviewResult, Step, WorkflowGraph,
+        GateResult, ImplementationResult, PermissionPosture, ReviewResultV3, Step, WorkflowGraph,
     };
 
     WorkflowGraph::new(vec![
@@ -47958,7 +47580,7 @@ fn workflow_render_test_graph() -> crate::workflows::types::WorkflowGraph {
             PermissionPosture::WorkspaceWrite,
         )
         .unwrap(),
-        Step::harness::<ReviewResult>(
+        Step::harness::<ReviewResultV3>(
             "review",
             HarnessKind::FakeCodex,
             "review",
@@ -47993,7 +47615,7 @@ fn plan_approval_test_graph() -> crate::workflows::types::WorkflowGraph {
 
 fn seed_plan_approval_run(root: &Utf8Path, plan: &str) -> TaskMetadata {
     let mut metadata = TaskMetadata::new("ask", root.to_path_buf(), None, TaskKind::Workflow, 1);
-    metadata.graph = Some(plan_approval_test_graph());
+    metadata.set_test_graph(plan_approval_test_graph());
     metadata.status = TaskStatus::WaitingForUser;
     metadata.steps = vec![StepTaskMetadata {
         id: "plan".to_owned(),
@@ -48047,70 +47669,6 @@ fn seed_review_approval_run(root: &Utf8Path, review_artifact: serde_json::Value)
     run
 }
 
-fn set_legacy_review_graph(metadata: &mut TaskMetadata) {
-    let graph = metadata.graph.as_ref().unwrap();
-    let mut steps = graph.steps().to_vec();
-    let review = steps.iter_mut().find(|step| step.id == "review").unwrap();
-    review.prompt_catalog_id = "workflow.plan_implement_review.review".to_owned();
-    review.output_schema = crate::structured_output::normalize_schema(json!(
-        schemars::schema_for!(crate::workflows::types::LegacyReviewResult)
-    ))
-    .unwrap();
-    let mut builder = WorkflowGraph::builder().steps(steps);
-    if let Some(id) = graph.final_step_id() {
-        builder = builder.final_step(id);
-    }
-    metadata.graph = Some(builder.build().unwrap());
-}
-
-fn seed_legacy_review_approval_run(root: &Utf8Path, artifact: serde_json::Value) -> RecentTask {
-    let mut run = seed_review_approval_run(root, artifact);
-    set_legacy_review_graph(&mut run.metadata);
-    ArtifactStore::open(root, run.metadata.id)
-        .unwrap()
-        .replace_metadata(&run.metadata)
-        .unwrap();
-    run
-}
-
-fn workflow_single_lane_test_graph() -> crate::workflows::types::WorkflowGraph {
-    use crate::workflows::types::{RunTestsResult, Step, ToolSpec, WorkflowGraph};
-
-    WorkflowGraph::new(vec![
-        Step::tool::<RunTestsResult>(
-            "implement",
-            ToolSpec::RunTests {
-                commands: Vec::new(),
-            },
-            Vec::new(),
-            StepMode::Mutating,
-        )
-        .unwrap()
-        .with_description("x"),
-        Step::tool::<RunTestsResult>(
-            "tests",
-            ToolSpec::RunTests {
-                commands: Vec::new(),
-            },
-            vec!["implement".to_owned()],
-            StepMode::ReadOnly,
-        )
-        .unwrap()
-        .with_description("x"),
-        Step::tool::<RunTestsResult>(
-            "review",
-            ToolSpec::RunTests {
-                commands: Vec::new(),
-            },
-            vec!["tests".to_owned()],
-            StepMode::ReadOnly,
-        )
-        .unwrap()
-        .with_description("x"),
-    ])
-    .unwrap()
-}
-
 fn workflow_branching_test_graph() -> crate::workflows::types::WorkflowGraph {
     use crate::workflows::types::{RunTestsResult, Step, ToolSpec, WorkflowGraph};
 
@@ -48157,19 +47715,6 @@ fn workflow_branching_test_graph() -> crate::workflows::types::WorkflowGraph {
         .with_description("x"),
     ])
     .unwrap()
-}
-
-fn workflow_test_visuals(
-    graph: &crate::workflows::types::WorkflowGraph,
-    states: &[WorkflowNodeVisualState],
-    icon_mode: IconMode,
-) -> Vec<WorkflowNodeVisual> {
-    graph
-        .steps()
-        .iter()
-        .enumerate()
-        .map(|(index, step)| workflow_node_visual(step, index, states[index], icon_mode))
-        .collect()
 }
 
 #[test]
@@ -49180,8 +48725,8 @@ fn removed_harness_settings_block_tui_launch_until_manually_corrected() {
     ] {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, stale).unwrap();
-        let startup_error = TuiApp::new(root.clone()).err().expect("stale settings");
-        assert!(startup_error.to_string().contains(setting));
+        let startup = TuiApp::new(root.clone()).unwrap();
+        assert!(startup.config_warning.as_deref().unwrap().contains(setting));
         app.launch_start_run(
             "ask".into(),
             WorkflowInput {
@@ -52619,14 +52164,12 @@ fn codex_session_submitted_prompt_renders_before_semantic_output() {
             .identity
             .turn_generation
     };
-    app.handle_codex_session_event_with_sender(
-        tab_id,
+    push_codex_session_semantic_event(
+        &codex_session_tab_ref(&app, tab_id).output_buffer,
         turn_generation,
-        CodexSessionEvent::SemanticTranscript {
-            event: TranscriptEvent::agent("Codex semantic output"),
-        },
-        None,
+        TranscriptEvent::agent("Codex semantic output"),
     );
+    app.drain_codex_session_output_buffer(tab_id);
 
     let text = render_to_text(&mut app, 100, 24);
     let prompt_index = text.find("> summarize this file").expect("prompt marker");
@@ -55362,7 +54905,10 @@ fn visible_codex_session_question_opens_without_dashboard() {
 fn visible_codex_session_question_does_not_host_latched_dashboard_modal() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
-    app.confirmation = Some(("Apply this?".to_owned(), ConfirmAction::AbortAllTasks));
+    app.confirmation = Some((
+        "Apply this?".to_owned(),
+        ConfirmAction::QuitAfterAbortAllTasks,
+    ));
 
     let dashboard_text = render_to_text(&mut app, 100, 24);
     assert!(app.dashboard_visible_in_any_pane());
@@ -58369,8 +57915,8 @@ fn transcript_artifact_fixture(prefix: &str, count: usize) -> String {
     format!("\n=== Harness attempt ===\nstep: implement\n\nHarness output:\n{lines}\n")
 }
 
-fn encode_legacy_transcript_event(event: &TranscriptEvent) -> String {
-    encode_transcript_event_for_format(event, TaskTranscriptFormat::LegacyV2).unwrap()
+fn encoded_transcript(event: &TranscriptEvent) -> String {
+    encode_transcript_event(event).unwrap()
 }
 
 fn write_test_execution_transcript(store: &ArtifactStore, step_id: &str, text: &str) {
@@ -58434,7 +57980,7 @@ fn waiting_question_task_with_id(
         presentation,
         UserQuestionPresentation::ReviewApproval { .. }
     ) {
-        metadata.graph = Some(workflow_render_test_graph());
+        metadata.set_test_graph(workflow_render_test_graph());
     }
     if is_git_conflict_resolution {
         let tests_step = crate::workflows::types::Step::tool::<RunTestsResult>(
@@ -58458,7 +58004,7 @@ fn waiting_question_task_with_id(
         )
         .unwrap();
         git_step.prompt_catalog_id = "workflow.plan_implement_review.git".to_owned();
-        metadata.graph = Some(
+        metadata.set_test_graph(
             WorkflowGraph::builder()
                 .steps([tests_step, git_step])
                 .final_step(git_step_id)
@@ -58487,7 +58033,7 @@ fn waiting_question_task_with_id(
             StepMode::ReadOnly,
         )
         .unwrap();
-        metadata.graph = Some(
+        metadata.set_test_graph(
             WorkflowGraph::builder()
                 .steps([source_step.clone(), gate_step.clone()])
                 .final_step(step.as_str())
@@ -58599,7 +58145,7 @@ fn waiting_question_task_with_id(
             store
                 .write_artifact(
                     review_step,
-                    &serde_json::json!({"blockers": ["checkpoint artifact"]}),
+                    &serde_json::json!({"blockers": [{"impact":"high","issue":"checkpoint artifact"}]}),
                     &serde_json::json!({"type": "object"}),
                 )
                 .unwrap();
@@ -59143,7 +58689,7 @@ fn queued_mutating_recent_task(
         .iter()
         .map(StepTaskMetadata::pending)
         .collect();
-    metadata.graph = Some(graph);
+    metadata.set_test_graph(graph);
     let store = ArtifactStore::create(root, &metadata).unwrap();
     store.write_markdown_artifact("plan", plan).unwrap();
     RecentTask {
@@ -59179,7 +58725,8 @@ fn completed_mutating_recent_task_with_final_patch(
     )
     .unwrap();
     run.metadata.status = TaskStatus::Completed;
-    run.metadata.graph = Some(WorkflowGraph::new(vec![implement]).unwrap());
+    run.metadata
+        .set_test_graph(WorkflowGraph::new(vec![implement]).unwrap());
     let store = ArtifactStore::open(root, run.metadata.id).unwrap();
     store.replace_metadata(&run.metadata).unwrap();
     store
@@ -59206,7 +58753,8 @@ fn completed_mutating_recent_task_without_final_patch(
     .unwrap();
     run.metadata.status = TaskStatus::Completed;
     run.metadata.updated_at = created_at;
-    run.metadata.graph = Some(WorkflowGraph::new(vec![implement]).unwrap());
+    run.metadata
+        .set_test_graph(WorkflowGraph::new(vec![implement]).unwrap());
     let store = ArtifactStore::open(root, run.metadata.id).unwrap();
     store.replace_metadata(&run.metadata).unwrap();
     run
@@ -59349,7 +58897,7 @@ fn reworkable_tests_blocked_task(root: &Utf8Path) -> RecentTask {
         1,
     );
     metadata.status = TaskStatus::Blocked;
-    metadata.graph = Some(graph);
+    metadata.set_test_graph(graph);
     metadata.steps = vec![
         StepTaskMetadata {
             id: "implement".to_owned(),
@@ -59448,7 +58996,7 @@ fn reworkable_tests_blocked_task(root: &Utf8Path) -> RecentTask {
 }
 
 fn reworkable_review_blocked_task(root: &Utf8Path) -> RecentTask {
-    use crate::workflows::types::{ImplementationResult, PermissionPosture, ReviewResult, Step};
+    use crate::workflows::types::{ImplementationResult, PermissionPosture, ReviewResultV3, Step};
 
     let implement = Step::harness::<ImplementationResult>(
         "implement",
@@ -59460,7 +59008,7 @@ fn reworkable_review_blocked_task(root: &Utf8Path) -> RecentTask {
         PermissionPosture::WorkspaceWrite,
     )
     .unwrap();
-    let review = Step::harness::<ReviewResult>(
+    let review = Step::harness::<ReviewResultV3>(
         "review",
         HarnessKind::FakeAntigravity,
         "review",
@@ -59484,7 +59032,7 @@ fn reworkable_review_blocked_task(root: &Utf8Path) -> RecentTask {
         1,
     );
     metadata.status = TaskStatus::Blocked;
-    metadata.graph = Some(graph);
+    metadata.set_test_graph(graph);
     metadata.steps = vec![
         StepTaskMetadata {
             id: "implement".to_owned(),
@@ -59549,7 +59097,7 @@ fn reworkable_review_blocked_task(root: &Utf8Path) -> RecentTask {
     store
         .write_artifact(
             "review",
-            &serde_json::json!({"blockers": ["README.md:1 describes the blocked behavior"]}),
+            &serde_json::json!({"blockers": [{"impact":"high","issue":"README.md:1 describes the blocked behavior"}]}),
             &serde_json::json!({"type": "object"}),
         )
         .unwrap();
@@ -59604,9 +59152,8 @@ fn lifecycle_refresh_scope_blocked_task(root: &Utf8Path) -> RecentTask {
         .unwrap();
     run.metadata
         .update_step("tests", |step| {
-            step.error = Some(
-                "conflict resolver edited paths outside original patch scope: stray.txt".to_owned(),
-            );
+            step.error =
+                Some("workflow lifecycle refresh patch replay failed: stray.txt".to_owned());
         })
         .unwrap();
     let store = ArtifactStore::open(&run.metadata.target, run.metadata.id).unwrap();
@@ -59645,7 +59192,7 @@ fn live_answer_channel_closed_blocked_task(root: &Utf8Path) -> RecentTask {
         1,
     );
     metadata.status = TaskStatus::Blocked;
-    metadata.graph = Some(graph);
+    metadata.set_test_graph(graph);
     metadata.steps = vec![StepTaskMetadata {
         status: StepStatus::Blocked,
         pending_question: None,
@@ -59717,7 +59264,7 @@ fn reworkable_git_conflict_blocked_task(root: &Utf8Path) -> RecentTask {
         1,
     );
     metadata.status = TaskStatus::Blocked;
-    metadata.graph = Some(graph);
+    metadata.set_test_graph(graph);
     metadata.steps = vec![
         StepTaskMetadata {
             id: "tests".to_owned(),
@@ -60179,7 +59726,6 @@ fn seed_active_task_tab(app: &mut TuiApp, workflow_id: &str) -> (TaskKey, u64) {
         workflow_id: workflow_id.to_owned(),
         task_id: None,
         selected_step: 0,
-        detail_focus: DetailFocus::Steps,
         output: TaskOutputViewState::active_default(),
         output_selection_locked: false,
         follow_tail: true,
@@ -60578,7 +60124,7 @@ fn read_only_views_and_non_editable_modals_never_restore_a_cursor_target() {
     app.composer.caret_epoch = Instant::now() + Duration::from_secs(60);
     app.confirmation = Some((
         "Keep the cursor hidden?".to_owned(),
-        ConfirmAction::AbortAllTasks,
+        ConfirmAction::QuitAfterAbortAllTasks,
     ));
 
     let (_, cursor_visible, _) = render_to_backend_state(&mut app, 100, 20);

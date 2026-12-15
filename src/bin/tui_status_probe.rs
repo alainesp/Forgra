@@ -3654,7 +3654,6 @@ fn completed_workflow_steps(
         .iter()
         .enumerate()
         .map(|(index, step_id)| StepExecutionRecord {
-            test_batches: Vec::new(),
             sequence: (index + 1) as u32,
             step_id: (*step_id).to_owned(),
             attempt: 1,
@@ -3758,6 +3757,7 @@ fn seed_manual_plan_checkpoint_run(ctx: &ProbeContext, prompt: &str) -> Result<T
         PromptCatalog::load_for_target(&target)?.snapshot_for_workflow("plan_implement_review"),
     ));
     metadata.status = TaskStatus::WaitingForUser;
+    metadata.runtime_options = Some(Default::default());
     metadata.graph = Some(graph.clone());
     metadata.steps = graph
         .steps()
@@ -5498,7 +5498,7 @@ mod tests {
     fn fake_harness_classifies_schema_from_explicit_stdin_prompt() {
         let stdin = format!(
             "Review the implementation result\n\nRespond with JSON matching this schema:\n{}",
-            schema("ReviewResultV2")
+            schema("ReviewResultV3")
         );
         let args = strings(["-p", "-"]);
         let output = fake_harness_output("agy", &args, &stdin).unwrap();
@@ -5612,10 +5612,10 @@ mod tests {
             Some("ImplementationResult")
         );
         assert_eq!(
-            schema_title_from_args(&strings(["--json-schema", &schema("ReviewResultV2")]), None)
+            schema_title_from_args(&strings(["--json-schema", &schema("ReviewResultV3")]), None)
                 .unwrap()
                 .as_deref(),
-            Some("ReviewResultV2")
+            Some("ReviewResultV3")
         );
         let prompt = format!("prompt\n{}", schema("CommitMessage"));
         assert_eq!(

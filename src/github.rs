@@ -40,6 +40,7 @@ const GITHUB_ISSUE_MAX_PAGES: usize = 20;
 const GITHUB_ISSUE_MAX_ITEMS: usize = GITHUB_ISSUE_PAGE_SIZE * GITHUB_ISSUE_MAX_PAGES;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct GitHubRepo {
     pub owner: String,
     pub name: String,
@@ -73,6 +74,7 @@ impl<'de> Deserialize<'de> for GitHubRepo {
             return Self::parse(slug).map_err(serde::de::Error::custom);
         }
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct RawRepo {
             owner: String,
             name: String,
@@ -157,6 +159,7 @@ fn default_workflow_id() -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GitHubTaskSource {
     pub repo: GitHubRepo,
     pub issue_id: u64,
@@ -1271,6 +1274,12 @@ mod tests {
 
     #[test]
     fn repo_parsing_handles_common_github_remotes() {
+        assert!(
+            serde_json::from_value::<GitHubRepo>(serde_json::json!({
+                "owner": "org", "name": "project", "future": true
+            }))
+            .is_err()
+        );
         assert_eq!(
             parse_github_remote_url("git@github.com:owner/repo.git")
                 .unwrap()

@@ -2665,6 +2665,7 @@ impl TuiApp {
         }
     }
 
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn confirm_abort_selected_task(&mut self) {
         self.confirm_abort_selected_task_with_suppression(false);
     }
@@ -2833,13 +2834,6 @@ impl TuiApp {
             return;
         };
         self.open_queue_for_task_selection(selection);
-    }
-
-    pub(super) fn open_queue_for_task(&mut self, task_id: Uuid) {
-        if self.open_queue_tab_for_task_delivery(task_id) {
-            return;
-        }
-        self.error_message = Some("selected task is not in the git queue".to_owned());
     }
 
     fn open_queue_for_task_selection(&mut self, selection: TaskCardSelection) {
@@ -3062,7 +3056,7 @@ impl TuiApp {
         self.refresh_queue_from_store(&store, reconciliation_warning.or(cleanup_warning));
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn refresh_queue_lightweight(&mut self) {
         let store = self.queue_store();
         self.refresh_queue_from_store(&store, None);
@@ -4346,7 +4340,7 @@ pub(super) fn compact_name_part(text: &str, max_chars: usize) -> String {
 
 fn dashboard_step_label(id: &str) -> String {
     let label = match id {
-        "tests" | "checks" => "tests",
+        "tests" => "tests",
         _ => step_display_name(id),
     };
     compact_name_part(label, STEP_LABEL_CAP)
@@ -4473,7 +4467,7 @@ fn dashboard_active_card_running(run: Option<&RecentTask>) -> bool {
     run.is_none_or(|run| run.metadata.status == TaskStatus::Running)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(in crate::tui) fn task_resume_action_available(run: &RecentTask) -> bool {
     task_non_blocked_resume_action_available(run)
         || dashboard_blocked_task_resume_action_available(run)
@@ -4483,7 +4477,7 @@ pub(in crate::tui) fn task_non_blocked_resume_action_available(run: &RecentTask)
     run.metadata.status.is_resumable()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(in crate::tui) fn dashboard_task_card_resume_action_available(run: &RecentTask) -> bool {
     task_non_blocked_resume_action_available(run)
         || dashboard_blocked_task_resume_action_available(run)
@@ -4493,7 +4487,7 @@ pub(in crate::tui) fn archived_task_card_resume_action_available(run: &RecentTas
     task_non_blocked_resume_action_available(run)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(in crate::tui) fn dashboard_blocked_task_resume_action_available(run: &RecentTask) -> bool {
     actionable_blocked_task_recovery_for_run(run).is_some()
 }
@@ -6100,33 +6094,30 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_and_archived_cards_show_lowercase_tests_for_both_step_ids() {
+    fn dashboard_and_archived_cards_show_lowercase_tests() {
         use crate::artifacts::StepTaskMetadata;
 
-        for id in ["tests", "checks"] {
-            let (_temp, root) = crate::test_support::temp_utf8_dir();
-            let mut app = TuiApp::new(root.clone()).unwrap();
-            app.onboarding = None;
-            app.dashboard_max_age_hours = 1;
-            app.dashboard_max_age_hours_config = Some(1);
-            let step = run_tests_step(id);
-            let mut recent = dashboard_test_task(&root, "Recent", TaskStatus::Completed);
-            recent.metadata.steps.push(StepTaskMetadata::pending(&step));
-            let mut archived = dashboard_test_task(&root, "Archived", TaskStatus::Completed);
-            archived.metadata.updated_at = OffsetDateTime::now_utc() - time::Duration::hours(2);
-            archived.metadata.graph = Some(WorkflowGraph::new(vec![step]).unwrap());
-            app.recent_tasks = vec![recent, archived];
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.dashboard_max_age_hours = 1;
+        app.dashboard_max_age_hours_config = Some(1);
+        let step = run_tests_step("tests");
+        let mut recent = dashboard_test_task(&root, "Recent", TaskStatus::Completed);
+        recent.metadata.steps.push(StepTaskMetadata::pending(&step));
+        let mut archived = dashboard_test_task(&root, "Archived", TaskStatus::Completed);
+        archived.metadata.updated_at = OffsetDateTime::now_utc() - time::Duration::hours(2);
+        archived
+            .metadata
+            .set_test_graph(WorkflowGraph::new(vec![step]).unwrap());
+        app.recent_tasks = vec![recent, archived];
 
-            for view in [MainView::Dashboard, MainView::ArchivedTasks] {
-                app.open_core_tab(view);
-                let text = dashboard_buffer_text(&render_dashboard_test_buffer(&mut app, 120, 40));
-                assert!(
-                    text.split_whitespace().any(|s| s == "tests"),
-                    "{id}: {text}"
-                );
-            }
-            assert_eq!(step_display_name(id), "Tests");
+        for view in [MainView::Dashboard, MainView::ArchivedTasks] {
+            app.open_core_tab(view);
+            let text = dashboard_buffer_text(&render_dashboard_test_buffer(&mut app, 120, 40));
+            assert!(text.split_whitespace().any(|s| s == "tests"), "{text}");
         }
+        assert_eq!(step_display_name("tests"), "Tests");
     }
 
     #[test]
@@ -6134,8 +6125,9 @@ mod tests {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let mut run = dashboard_test_task(&root, "Tests", TaskStatus::Running);
         let palette = ThemePalette::default_theme();
-        for (id, expected) in [("tests", "tests"), ("checks", "tests"), ("plan", "plan")] {
-            run.metadata.graph = Some(WorkflowGraph::new(vec![run_tests_step(id)]).unwrap());
+        for (id, expected) in [("tests", "tests"), ("plan", "plan")] {
+            run.metadata
+                .set_test_graph(WorkflowGraph::new(vec![run_tests_step(id)]).unwrap());
             let tokens = dashboard_step_tokens(&run, &[], IconMode::Ascii, palette);
             assert_eq!(tokens[0].label, expected);
         }
@@ -6152,7 +6144,8 @@ mod tests {
         state.status = StepStatus::Running;
         state.attempts = 1;
         state.started_at = Some(OffsetDateTime::UNIX_EPOCH);
-        run.metadata.graph = Some(WorkflowGraph::new(vec![step]).unwrap());
+        run.metadata
+            .set_test_graph(WorkflowGraph::new(vec![step]).unwrap());
         run.metadata.steps.push(state);
         run.metadata
             .record_step_execution_start("tests", 1, OffsetDateTime::UNIX_EPOCH);

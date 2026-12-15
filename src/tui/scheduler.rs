@@ -257,7 +257,7 @@ impl TuiApp {
                 continue;
             }
             let mut manifest = match read_tui_launch_manifest(&task.task_dir) {
-                Err(error) if error.is::<crate::artifacts::UnsupportedHarness>() => continue,
+                Err(error) if error.is::<crate::artifacts::UnsupportedRecord>() => continue,
                 result => result?,
             };
             if self.block_on_unsupported_serial_predecessor(&task, &manifest)? {
@@ -651,12 +651,12 @@ impl TuiApp {
             if self.recent_task(id).is_some() {
                 continue;
             }
-            let Ok(prior) = crate::artifacts::read_task_dependency_metadata(&base, id) else {
+            let Err(error) = crate::artifacts::read_task_dependency_metadata(&base, id) else {
                 continue;
             };
-            let Some(error) = prior.execution_blocker() else {
+            if !error.is::<crate::artifacts::UnsupportedRecord>() {
                 continue;
-            };
+            }
             let store = ArtifactStore::open(&base, task.metadata.id)?;
             if let Some(_lock) = store.try_acquire_execution_lock()? {
                 let mut metadata = store.read_metadata()?;

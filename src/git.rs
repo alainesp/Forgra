@@ -18,8 +18,8 @@ pub(crate) use commands::{
 };
 pub use repo::GitRepo;
 pub(crate) use repo::{discover_forgra_state_root, managed_owner_for_git_root};
-#[allow(unused_imports)]
-pub(crate) use status::{GitNameStatusEntry, parse_nul_terminated_paths};
+#[cfg(all(test, feature = "tui-harness-tests"))]
+pub(crate) use status::parse_nul_terminated_paths;
 pub(crate) use status::{
     GitStatusEntry, parse_git_name_status_z, parse_git_status_porcelain_z,
     status_entries_dirty_paths,

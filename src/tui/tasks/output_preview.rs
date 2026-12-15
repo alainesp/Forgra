@@ -122,7 +122,8 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
                     .map(|(row, index)| (row, semantic.event_offsets[index]))
                     .collect(),
                 has_running_commands: rendered.has_running_commands,
-                terminal_stream: false,
+                terminal_stream: semantic.terminal_bytes.is_some()
+                    && artifact_name_is_transcript(path.as_str()),
             }
         }
         TranscriptAwareContent::Plain(bytes) => {
@@ -243,7 +244,7 @@ pub(in crate::tui) fn artifact_preview_viewport_text(
 }
 
 fn transcript_source_has_markers(source: &str) -> bool {
-    crate::artifacts::transcript_source_has_markers(source)
+    crate::artifacts::transcript_source_has_semantic_markers(source)
 }
 
 fn transcript_artifact_preview_text(source: &str, palette: ThemePalette) -> Text<'static> {

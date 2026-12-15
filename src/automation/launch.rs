@@ -283,8 +283,7 @@ mod tests {
     use tokio::time::sleep;
 
     use crate::artifacts::{
-        ArtifactStore, AutomationTaskSource, AutomationTriggerKind, StepTaskMetadata, TaskMetadata,
-        forgra_root,
+        ArtifactStore, AutomationTaskSource, AutomationTriggerKind, TaskMetadata,
     };
     use crate::automation::schedule::{format_datetime, schedule_candidate};
     use crate::automation::tasks::{assess_automation_tasks, load_task_metadata};
@@ -292,22 +291,8 @@ mod tests {
         prepared_automation_task, recovery_report, rule_map, schedule_rule,
     };
     use crate::automation::types::{AutomationTriggerConfig, EverySchedule};
-    use crate::harness_adapters::{
-        FakeAction, FakeEffect, FakeHarnessAdapter, HarnessAdapterMap, HarnessQuestionKind,
-        HarnessUserQuestion,
-    };
-    use crate::launch_manifest::{
-        execute_tui_launch_manifest_with_test_adapters, read_tui_launch_manifest,
-        tui_launch_manifest_path,
-    };
-    use crate::prompt_catalog::{PROMPT_SNAPSHOT_VERSION, PromptSnapshot, PromptSnapshotEntry};
-    use crate::queue::{
-        QueueExecutor, QueueItemKind, QueueItemStatus, QueueStore,
-        reconcile_pending_task_deliveries,
-    };
-    use crate::task_runner::{answer_user_step, historical_auto_learn_test_graph};
-    use crate::workflows::built_in_registry;
-    use crate::workflows::types::{HarnessKind, TaskAutomationMode, UserQuestionOption};
+    use crate::launch_manifest::{read_tui_launch_manifest, tui_launch_manifest_path};
+    use crate::workflows::types::TaskAutomationMode;
 
     fn launch_request(
         root: &Utf8Path,
@@ -332,7 +317,6 @@ mod tests {
                 fire_key: fire_key.clone(),
                 fired_at,
                 tracker_issue: None,
-                github_issue: None,
             }),
             rule_id: rule_id.to_owned(),
             fire_key,
@@ -694,278 +678,6 @@ mod tests {
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
-    #[tokio::test]
-    async fn legacy_auto_learn_prepared_recovery_resumes_and_delivers_from_snapshots() {
-        let (_temp, root) = crate::test_support::temp_git_repo();
-        assert!(
-            built_in_registry()
-                .unwrap()
-                .require("__auto_learn")
-                .is_err()
-        );
-
-        let graph = historical_auto_learn_test_graph();
-        let input = WorkflowInput {
-            user_prompt: "Learn from historical task evidence".to_owned(),
-            target: root.clone(),
-            input: None,
-            image_attachments: Vec::new(),
-        };
-        let options = TaskOptions::default().with_automation(TaskAutomationMode::Automatic);
-        let mut metadata = TaskMetadata::new(
-            "__auto_learn",
-            root.clone(),
-            Some(input.clone()),
-            crate::artifacts::TaskKind::Workflow,
-            1,
-        );
-        metadata.set_status(TaskStatus::Running);
-        metadata.runtime_options = Some(options.clone());
-        metadata.automation_source = Some(AutomationTaskSource {
-            rule_id: "__auto_learn".to_owned(),
-            trigger_kind: AutomationTriggerKind::AutoLearn,
-            fire_key: "auto_learn:legacy".to_owned(),
-            fired_at: OffsetDateTime::now_utc(),
-            tracker_issue: None,
-            github_issue: None,
-        });
-        metadata.steps = graph
-            .steps()
-            .iter()
-            .map(StepTaskMetadata::pending)
-            .collect();
-        metadata.graph = Some(graph);
-        metadata.prompt_snapshot = Some(Box::new(PromptSnapshot {
-            version: PROMPT_SNAPSHOT_VERSION,
-            compact_implementation_rework: true,
-            captured_at: OffsetDateTime::now_utc(),
-            templates: [
-                (
-                    "workflow.__auto_learn.auto_learn".to_owned(),
-                    PromptSnapshotEntry {
-                        template: "CAPTURED HISTORICAL AUTO LEARN PROMPT".to_owned(),
-                        default_hash: "retired-auto-learn".to_owned(),
-                    },
-                ),
-                (
-                    "workflow.__auto_learn.review".to_owned(),
-                    PromptSnapshotEntry {
-                        template: "CAPTURED HISTORICAL AUTO LEARN REVIEW".to_owned(),
-                        default_hash: "retired-auto-learn-review".to_owned(),
-                    },
-                ),
-                (
-                    "workflow.__auto_learn.git".to_owned(),
-                    PromptSnapshotEntry {
-                        template: "CAPTURED HISTORICAL AUTO LEARN GIT".to_owned(),
-                        default_hash: "retired-auto-learn-git".to_owned(),
-                    },
-                ),
-            ]
-            .into_iter()
-            .collect(),
-            warnings: Vec::new(),
-        }));
-        let store = ArtifactStore::create(&root, &metadata).unwrap();
-        let manifest =
-            TuiLaunchManifest::start_workflow("__auto_learn".to_owned(), input, 1, options);
-        write_tui_launch_manifest(store.root(), &manifest).unwrap();
-
-        let fake = Arc::new(FakeHarnessAdapter::with_actions([
-            (
-                "auto_learn".to_owned(),
-                vec![
-                    FakeAction::ask_user(HarnessUserQuestion {
-                        question: "Continue the historical task?".to_owned(),
-                        options: vec![UserQuestionOption {
-                            label: "Continue".to_owned(),
-                            description: "Finish the captured historical workflow.".to_owned(),
-                            recommended: true,
-                        }],
-                        kind: HarnessQuestionKind::Clarification,
-                    }),
-                    FakeAction::json_with_effects(
-                        json!({
-                            "outcome": "updated",
-                            "summary": "Recorded a historical durable lesson",
-                            "evidence": [{
-                                "task_id": "historical-task",
-                                "artifact_path": "01-implement/artifact.json",
-                                "lesson": "Keep historical tasks resumable"
-                            }],
-                            "changed_files": [],
-                            "patch_artifact": null,
-                            "no_changes_reason": null
-                        }),
-                        [FakeEffect::write_file(
-                            "docs/historical-auto-learn.md".to_owned(),
-                            "Historical task delivery remains resumable.\n".to_owned(),
-                        )],
-                    ),
-                ],
-            ),
-            (
-                "review".to_owned(),
-                vec![FakeAction::json(json!({
-                    "verdict": "pass",
-                    "findings": [],
-                    "summary": "Historical documentation update is valid"
-                }))],
-            ),
-            (
-                "git".to_owned(),
-                vec![FakeAction::json(json!({
-                    "subject": "Preserve historical auto learn task",
-                    "body": null
-                }))],
-            ),
-        ]));
-        let mut adapters = HarnessAdapterMap::new();
-        adapters.insert(HarnessKind::Codex, fake.clone());
-
-        let tasks = load_task_metadata(&root).unwrap();
-        let mut state = AutomationState::new();
-        let rules = Vec::new();
-        let rule_map = rule_map(&rules);
-        let now = OffsetDateTime::now_utc();
-        let mut report = recovery_report(now);
-
-        let launches = recover_prepared_automation_launches(
-            &mut assess_automation_tasks(&tasks).unwrap(),
-            &rule_map,
-            &mut state,
-            1,
-            now,
-            &mut report,
-        )
-        .unwrap();
-
-        assert_eq!(launches.len(), 1);
-        assert_eq!(launches[0].rule_id, "__auto_learn");
-        assert!(
-            state.rules["__auto_learn"]
-                .fired_keys
-                .contains("auto_learn:legacy")
-        );
-        let recovered = read_tui_launch_manifest(store.root()).unwrap();
-        let crate::launch_manifest::TuiLaunchOperation::Resume { options } = recovered.operation
-        else {
-            panic!("expected recovered resume manifest");
-        };
-        assert_eq!(options.automation(), TaskAutomationMode::Automatic);
-
-        assert!(store.try_acquire_execution_lock().unwrap().is_none());
-        let mut completed =
-            execute_prepared_automation_launches(root.clone(), launches, adapters.clone())
-                .await
-                .unwrap();
-        assert!(store.try_acquire_execution_lock().unwrap().is_some());
-        let waiting = completed.pop().unwrap().outcome.unwrap();
-        assert_eq!(waiting.status, TaskStatus::WaitingForUser);
-        assert_eq!(fake.calls(), ["auto_learn"]);
-        assert!(
-            fake.requests()[0]
-                .prompt
-                .starts_with("CAPTURED HISTORICAL AUTO LEARN PROMPT")
-        );
-        let waiting_metadata = store.read_metadata().unwrap();
-        assert_eq!(waiting_metadata.workflow_id, "__auto_learn");
-        assert_eq!(
-            waiting_metadata
-                .automation_source
-                .as_ref()
-                .unwrap()
-                .trigger_kind,
-            AutomationTriggerKind::AutoLearn
-        );
-
-        let stopped = answer_user_step(
-            &root,
-            metadata.id,
-            "auto_learn",
-            json!({"answer": "Continue"}),
-        )
-        .unwrap();
-        assert_eq!(stopped.status, TaskStatus::Stopped);
-
-        let queue_items_path = forgra_root(&root).join("queue").join("items");
-        fs::create_dir_all(queue_items_path.parent().unwrap()).unwrap();
-        fs::write(&queue_items_path, "force pending delivery").unwrap();
-        let manual_manifest = read_tui_launch_manifest(store.root()).unwrap();
-        let pending = execute_tui_launch_manifest_with_test_adapters(
-            root.clone(),
-            metadata.id,
-            manual_manifest,
-            TaskControl::default(),
-            adapters,
-        )
-        .await
-        .unwrap();
-        assert_eq!(pending.status, TaskStatus::CompletedPendingDelivery);
-        assert!(store.final_patch_path().exists());
-        assert_eq!(store.read_metadata().unwrap().workflow_id, "__auto_learn");
-        assert_eq!(fake.calls(), ["auto_learn", "auto_learn", "review", "git"]);
-        let prompts = fake.requests();
-        assert!(
-            prompts[1]
-                .prompt
-                .starts_with("CAPTURED HISTORICAL AUTO LEARN PROMPT")
-        );
-        assert!(
-            prompts[2]
-                .prompt
-                .starts_with("CAPTURED HISTORICAL AUTO LEARN REVIEW")
-        );
-        assert!(
-            prompts[3]
-                .prompt
-                .starts_with("CAPTURED HISTORICAL AUTO LEARN GIT")
-        );
-
-        fs::remove_file(&queue_items_path).unwrap();
-        let reconciliation = reconcile_pending_task_deliveries(&root).unwrap();
-        assert_eq!(reconciliation.enqueued, 1);
-        assert_eq!(reconciliation.marked_completed, 1);
-        assert!(reconciliation.errors.is_empty());
-        let queue_store = QueueStore::new(root.clone());
-        let delivery = queue_store
-            .list_items()
-            .unwrap()
-            .into_iter()
-            .find(|item| {
-                matches!(
-                    item.kind,
-                    QueueItemKind::TaskDelivery { task_id, .. } if task_id == metadata.id
-                )
-            })
-            .expect("historical task delivery was reconciled");
-        assert_eq!(delivery.status, QueueItemStatus::Pending);
-
-        let drain = QueueExecutor::new(root.clone(), HarnessAdapterMap::new())
-            .drain()
-            .await
-            .unwrap();
-        assert_eq!(drain.processed, 2);
-        assert!(drain.blocked.is_none());
-        assert_eq!(
-            queue_store.read_item(delivery.id).unwrap().status,
-            QueueItemStatus::Succeeded
-        );
-        assert_eq!(
-            fs::read_to_string(root.join("docs/historical-auto-learn.md")).unwrap(),
-            "Historical task delivery remains resumable.\n"
-        );
-        let final_metadata = store.read_metadata().unwrap();
-        assert_eq!(final_metadata.workflow_id, "__auto_learn");
-        assert_eq!(final_metadata.status, TaskStatus::Completed);
-        assert!(
-            built_in_registry()
-                .unwrap()
-                .require("__auto_learn")
-                .is_err()
-        );
-    }
-
     #[test]
     fn recovers_answered_stopped_automation_launch_manifests() {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
@@ -983,7 +695,6 @@ mod tests {
             fire_key: "schedule:nightly:answered".to_owned(),
             fired_at: OffsetDateTime::now_utc(),
             tracker_issue: None,
-            github_issue: None,
         });
         let store = crate::artifacts::ArtifactStore::create(&root, &metadata).unwrap();
         let manifest = TuiLaunchManifest::resume_workflow(

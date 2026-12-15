@@ -15,7 +15,13 @@ use super::{TaskDependencyMetadata, TaskMetadata};
 pub fn read_json<T: DeserializeOwned>(path: impl AsRef<Path>) -> Result<T> {
     let path = path.as_ref();
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
+    serde_json::from_slice(&bytes).map_err(|error| {
+        if error.is_data() && serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_ok() {
+            UnsupportedRecord(format!("{}: {error}", path.display())).into()
+        } else {
+            anyhow::Error::new(error).context(format!("parsing {}", path.display()))
+        }
+    })
 }
 
 pub fn write_json<T: Serialize>(path: impl AsRef<Path>, value: &T) -> Result<()> {
@@ -61,76 +67,75 @@ pub(super) fn try_read_json_or_quarantine<T: DeserializeOwned>(
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("unsupported harness '{0}' in saved run")]
-pub(crate) struct UnsupportedHarness(pub String);
-
-/// Validate the rest of a retired record with the normal serde types. The
-/// substitute exists only in memory and must never reach execution or disk.
-#[derive(Default)]
-pub(crate) struct SavedHarnessValidation(Option<UnsupportedHarness>);
-
-impl SavedHarnessValidation {
-    pub(crate) fn inspect(&mut self, record: &mut Value) {
-        if let Some(field) = record.get_mut("harness")
-            && let Some(id) = field.as_str()
-            && crate::workflows::types::removed_harness_id(id)
-        {
-            self.0
-                .get_or_insert_with(|| UnsupportedHarness(id.to_owned()));
-            *field = Value::String("codex".to_owned());
-        }
-    }
-
-    pub(crate) fn inspect_options(&mut self, options: &mut Value) {
-        for key in ["step_harness_overrides", "role_overrides"] {
-            if let Some(profiles) = options.get_mut(key).and_then(Value::as_object_mut) {
-                for profile in profiles.values_mut() {
-                    self.inspect(profile);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn require_supported(self) -> Result<()> {
-        match self.0 {
-            Some(error) => Err(error.into()),
-            None => Ok(()),
-        }
-    }
-}
-
-fn validate_task_metadata(mut value: Value) -> Result<(TaskMetadata, SavedHarnessValidation)> {
-    let mut harnesses = SavedHarnessValidation::default();
-    if let Some(steps) = value.get_mut("steps").and_then(Value::as_array_mut) {
-        for step in steps {
-            harnesses.inspect(step);
-            if let Some(invocation) = step.get_mut("latest_harness_invocation") {
-                harnesses.inspect(invocation);
-            }
-        }
-    }
-    if let Some(steps) = value
-        .pointer_mut("/graph/steps")
-        .and_then(Value::as_array_mut)
-    {
-        for step in steps {
-            harnesses.inspect(step);
-        }
-    }
-    if let Some(options) = value.get_mut("runtime_options") {
-        harnesses.inspect_options(options);
-    }
-    Ok((serde_json::from_value(value)?, harnesses))
-}
+#[error("unsupported record {0}")]
+pub(crate) struct UnsupportedRecord(pub String);
 
 fn parse_task_metadata(path: &camino::Utf8Path, value: Value) -> Result<TaskMetadata> {
-    let (metadata, harnesses) = validate_task_metadata(value)?;
-    harnesses.require_supported()?;
-    if let Some(error) = path
-        .parent()
-        .and_then(crate::launch_manifest::unsupported_manifest_harness)
+    let metadata: TaskMetadata = serde_json::from_value(value)
+        .map_err(|error| UnsupportedRecord(format!("{path}: {error}")))?;
+    if let Some(dir) = path.parent()
+        && crate::launch_manifest::tui_launch_manifest_path(dir).try_exists()?
     {
-        return Err(error.into());
+        crate::launch_manifest::read_tui_launch_manifest(dir)
+            .map_err(|error| UnsupportedRecord(format!("{dir}: {error:#}")))?;
+    }
+    if metadata.steps.iter().any(|step| step.id == "checks")
+        || metadata
+            .step_executions
+            .iter()
+            .any(|e| e.step_id == "checks")
+    {
+        return Err(UnsupportedRecord(format!("{path}: obsolete step identifier")).into());
+    }
+    if metadata.steps.iter().any(|step| {
+        step.status == super::StepStatus::Blocked
+            && step.retry_state.conflict_review.is_none()
+            && step.error.as_deref().is_some_and(|message| {
+                message.starts_with("conflict resolver edited paths outside original patch scope:")
+            })
+    }) {
+        return Err(
+            UnsupportedRecord(format!("{path}: missing conflict review checkpoint")).into(),
+        );
+    }
+    if metadata.github_source.is_some() && metadata.tracker_source.is_none() {
+        return Err(UnsupportedRecord(format!("{path}: missing tracker_source")).into());
+    }
+    if matches!(
+        metadata.workflow_id.as_str(),
+        "__auto_learn" | "__subtask_planner" | "triage"
+    ) {
+        return Err(UnsupportedRecord(format!("{path}: workflow {}", metadata.workflow_id)).into());
+    }
+    if let Some(graph) = &metadata.graph {
+        if metadata.kind == super::TaskKind::Workflow {
+            if metadata.prompt_snapshot.is_none() {
+                return Err(UnsupportedRecord(format!("{path}: missing prompt_snapshot")).into());
+            }
+            if metadata.runtime_options.is_none() {
+                return Err(UnsupportedRecord(format!("{path}: missing runtime_options")).into());
+            }
+        }
+        for step in graph.steps() {
+            if step.id == "checks"
+                || matches!(
+                    step.output_type_title(),
+                    Some(
+                        "AutoLearnResult"
+                            | "TriageClassificationResult"
+                            | "ReviewResult"
+                            | "ReviewResultV2"
+                    )
+                )
+                || (metadata.workflow_id == "ask"
+                    && step.id == "ask"
+                    && step.harness_role != Some(crate::workflows::types::HarnessRole::WorkflowAsk))
+            {
+                return Err(
+                    UnsupportedRecord(format!("{path}: incompatible step {}", step.id)).into(),
+                );
+            }
+        }
     }
     Ok(metadata)
 }
@@ -140,21 +145,19 @@ pub(super) fn read_task_metadata(path: &camino::Utf8Path) -> Result<TaskMetadata
         .with_context(|| format!("reading task metadata {path}"))
 }
 
+pub(crate) fn read_task_for_scan(path: &camino::Utf8Path) -> Result<TaskMetadata> {
+    let metadata = read_task_metadata(path)?;
+    let root = path.parent().context("missing task directory")?;
+    super::ArtifactStore::validate_scanned_history(root, &metadata)?;
+    Ok(metadata)
+}
+
 pub(crate) fn read_task_dependency_metadata(
     base: &camino::Utf8Path,
     id: Uuid,
 ) -> Result<TaskDependencyMetadata> {
-    let root = super::task_root(base, id);
-    let (metadata, harnesses) =
-        validate_task_metadata(read_json(super::task_metadata_path(&root))?)?;
-    if metadata.id != id {
-        bail!("dependency task id does not match '{id}'");
-    }
-    metadata.validate_execution_identities()?;
+    let metadata = super::ArtifactStore::open(base, id)?.read_metadata()?;
     Ok(TaskDependencyMetadata {
-        unsupported_harness: harnesses
-            .0
-            .or_else(|| crate::launch_manifest::unsupported_manifest_harness(&root)),
         target: metadata.target,
         status: metadata.status,
         depends_on: metadata.depends_on,
@@ -183,15 +186,16 @@ pub(crate) fn read_execution_task_metadata_or_quarantine(
                 );
                 return None;
             }
-            if let Err(error) = metadata.validate_execution_identities() {
+            if let Err(error) =
+                super::ArtifactStore::validate_scanned_history(path.parent()?, &metadata)
+            {
                 tracing::warn!("skipping {label} {path}: {error:#}");
                 return None;
             }
             Some(metadata)
         }
-        Err(error) if error.is::<UnsupportedHarness>() => None,
         Err(error) => {
-            quarantine_corrupt_json(path, label, &error);
+            tracing::warn!("skipping {label} {path}: {error:#}");
             None
         }
     }

@@ -259,16 +259,8 @@ fn render_selectable_body(
 }
 
 #[derive(Debug, Clone)]
-struct DialogWrappedLine {
-    #[cfg_attr(not(test), allow(dead_code))]
-    spans: Vec<Span<'static>>,
-    text: String,
-}
-
-#[derive(Debug, Clone)]
 struct DialogWrapChar {
     ch: char,
-    style: Style,
     width: usize,
 }
 
@@ -282,11 +274,7 @@ fn dialog_wrap_plain_lines(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines = text
         .lines()
-        .flat_map(|line| {
-            dialog_wrap_styled_line(Line::from(line.to_owned()), width)
-                .into_iter()
-                .map(|row| row.text)
-        })
+        .flat_map(|line| dialog_wrap_line(line, width))
         .collect::<Vec<_>>();
     if lines.is_empty() {
         lines.push(String::new());
@@ -294,14 +282,20 @@ fn dialog_wrap_plain_lines(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn dialog_wrap_styled_line(line: Line<'static>, width: usize) -> Vec<DialogWrappedLine> {
+fn dialog_wrap_chars(line: &str) -> Vec<DialogWrapChar> {
+    line.chars()
+        .map(|ch| DialogWrapChar {
+            ch,
+            width: UnicodeWidthChar::width(ch).unwrap_or(0),
+        })
+        .collect()
+}
+
+fn dialog_wrap_line(line: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let chars = dialog_wrap_chars(line);
     if chars.is_empty() {
-        return vec![DialogWrappedLine {
-            spans: Vec::new(),
-            text: String::new(),
-        }];
+        return vec![String::new()];
     }
 
     let continuation_indent = dialog_continuation_indent_width(&chars, width);
@@ -332,21 +326,6 @@ fn dialog_wrap_styled_line(line: Line<'static>, width: usize) -> Vec<DialogWrapp
         continuation = true;
     }
     rows
-}
-
-fn dialog_wrap_chars(line: Line<'static>) -> Vec<DialogWrapChar> {
-    let mut chars = Vec::new();
-    for span in line.spans {
-        let style = span.style;
-        for ch in span.content.chars() {
-            chars.push(DialogWrapChar {
-                ch,
-                style,
-                width: UnicodeWidthChar::width(ch).unwrap_or(0),
-            });
-        }
-    }
-    chars
 }
 
 fn dialog_wrap_next_break(
@@ -422,19 +401,10 @@ fn dialog_wrapped_line_from_chars(
     start: usize,
     end: usize,
     prefix_width: usize,
-) -> DialogWrappedLine {
-    let mut spans = Vec::new();
-    let mut text = String::new();
-    if prefix_width > 0 {
-        let prefix = " ".repeat(prefix_width);
-        spans.push(Span::raw(prefix.clone()));
-        text.push_str(&prefix);
-    }
-    for item in chars.iter().take(end).skip(start) {
-        push_span_char(&mut spans, item.ch, item.style);
-        text.push(item.ch);
-    }
-    DialogWrappedLine { spans, text }
+) -> String {
+    let mut text = " ".repeat(prefix_width);
+    text.extend(chars[start..end].iter().map(|item| item.ch));
+    text
 }
 
 fn dialog_continuation_indent_width(chars: &[DialogWrapChar], width: usize) -> usize {
@@ -493,16 +463,6 @@ fn numbered_marker_width(chars: &[DialogWrapChar], index: usize) -> Option<usize
     }
     end = skip_dialog_whitespace(chars, end);
     Some(chars[index..end].iter().map(|item| item.width).sum())
-}
-
-fn push_span_char(spans: &mut Vec<Span<'static>>, ch: char, style: Style) {
-    if let Some(last) = spans.last_mut()
-        && last.style == style
-    {
-        last.content.to_mut().push(ch);
-        return;
-    }
-    spans.push(Span::styled(ch.to_string(), style));
 }
 
 #[cfg(test)]
@@ -2537,26 +2497,6 @@ mod tests {
     }
 
     #[test]
-    fn dialog_wrap_preserves_styled_spans() {
-        let palette = ThemePalette::default();
-        let accent_style = Style::default().fg(palette.accent);
-        let rows = dialog_wrap_styled_line(
-            Line::from(vec![
-                Span::styled("src/".to_owned(), palette.muted_style()),
-                Span::styled("module".to_owned(), accent_style),
-            ]),
-            4,
-        );
-
-        assert_eq!(
-            rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
-            vec!["src/", "modu", "le"]
-        );
-        assert_eq!(rows[0].spans[0].style, palette.muted_style());
-        assert_eq!(rows[1].spans[0].style, accent_style);
-    }
-
-    #[test]
     fn selectable_exact_wrapping_copy_ignores_generated_indent() {
         let body =
             SelectableDialogBody::from_exact_text(Text::from("- alpha beta gamma".to_owned()), 10);
@@ -2883,7 +2823,6 @@ pub(in crate::tui) fn render_user_question_dialog(
         wrapped_row_count: question_lines.len(),
         scroll,
         max_scroll,
-        review_filter_row: None,
         review_checkbox_rows: Vec::new(),
     });
     if approval_body.is_some() {
@@ -3460,7 +3399,7 @@ fn take_display_prefix(text: &str, max_width: usize) -> (String, String) {
     if max_width == 0 {
         return (String::new(), text.to_owned());
     }
-    let chars = dialog_wrap_chars(Line::from(text.to_owned()));
+    let chars = dialog_wrap_chars(text);
     if chars.is_empty() {
         return (String::new(), String::new());
     }
@@ -3813,10 +3752,6 @@ fn blocking_review(question: &UserQuestionDialog) -> Option<&ReviewCheckpoint> {
     }
 }
 
-fn checklist_review(question: &UserQuestionDialog) -> Option<&ReviewCheckpoint> {
-    blocking_review(question).filter(|review| !matches!(review.artifact, ReviewArtifact::Legacy(_)))
-}
-
 fn approval_button_label(question: &UserQuestionDialog, button: ApprovalButton) -> &'static str {
     match button {
         ApprovalButton::Continue
@@ -3829,11 +3764,11 @@ fn approval_button_label(question: &UserQuestionDialog, button: ApprovalButton) 
         }
         ApprovalButton::Continue => APPROVAL_CONTINUE_LABEL,
         ApprovalButton::ViewDiffs => APPROVAL_VIEW_DIFFS_LABEL,
-        ApprovalButton::Retry if checklist_review(question).is_some() => "[ Rework in Implement ]",
+        ApprovalButton::Retry if blocking_review(question).is_some() => "[ Rework in Implement ]",
         ApprovalButton::ReviewSession => "[ Rework in Review session ]",
         ApprovalButton::SendToImplement => "[ Send to Implement ]",
         ApprovalButton::Block
-            if checklist_review(question).is_some()
+            if blocking_review(question).is_some()
                 || matches!(
                     question.checkpoint_body,
                     Some(CheckpointBody::ReviewRecovery(_))
@@ -3996,15 +3931,9 @@ pub(in crate::tui) fn render_approval_dialog(
     let content_width = inner_width
         .saturating_sub(APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN.saturating_mul(2))
         .max(1);
-    let body = approval_dialog_body(
-        question,
-        content_width,
-        palette,
-        icon_mode,
-        state.as_deref(),
-    );
+    let body = approval_dialog_body(question, content_width, palette, state.as_deref());
     let show_question = approval_dialog_shows_footer_question(question);
-    let checklist = checklist_review(question);
+    let checklist = blocking_review(question);
     let review_actions = checklist.is_some()
         || matches!(
             question.checkpoint_body,
@@ -4096,13 +4025,6 @@ pub(in crate::tui) fn render_approval_dialog(
         wrapped_row_count: body_layout.wrapped_body_row_count,
         max_scroll: body_layout.max_scroll,
         review_checkbox_rows,
-        review_filter_row: review_filter_hit_row(
-            question,
-            state.as_deref(),
-            &body,
-            palette,
-            icon_mode,
-        ),
     });
 
     if let Some(feedback) = feedback {
@@ -4150,7 +4072,7 @@ pub(in crate::tui) fn render_approval_dialog(
             .and_then(|draft| draft.error.as_deref());
         let label = if let Some(error) = error {
             Span::styled(error, Style::default().fg(palette.error))
-        } else if checklist_review(question).is_some() {
+        } else if blocking_review(question).is_some() {
             Span::styled(
                 "Rework feedback (optional)  Esc dismiss",
                 palette.muted_style(),
@@ -4349,7 +4271,7 @@ fn approval_dialog_title_line(
             Line::from(title)
         }
     };
-    if let Some(review) = checklist_review(question) {
+    if let Some(review) = blocking_review(question) {
         let total = review.artifact.blocker_texts().len();
         let count = draft.map_or(total, |d| d.checked.iter().filter(|&&v| v).count());
         let count = format!("   {count} of {total} selected");
@@ -4375,7 +4297,6 @@ fn approval_dialog_body(
     question: &UserQuestionDialog,
     body_width: u16,
     palette: ThemePalette,
-    icon_mode: IconMode,
     state: Option<&UserQuestionUiState>,
 ) -> SelectableDialogBody {
     match question.checkpoint_body.as_ref() {
@@ -4389,17 +4310,10 @@ fn approval_dialog_body(
                 body_width as usize,
             )
         }
-        Some(CheckpointBody::Review(ReviewCheckpoint {
-            artifact: ReviewArtifact::Legacy(review),
-            ..
-        })) => {
-            let model = review_checkpoint_body_text(review, state, palette, icon_mode);
-            SelectableDialogBody::from_exact_text(model.text, body_width as usize)
-        }
         Some(CheckpointBody::Review(review)) => {
             let draft = state.and_then(|state| state.review.as_ref());
             let mut lines = Vec::new();
-            let rows = review.artifact.checklist().unwrap_or_default();
+            let rows = review.artifact.checklist();
             for (position, row) in rows.iter().enumerate() {
                 let checked = draft
                     .and_then(|d| d.checked.get(position))
@@ -4410,7 +4324,7 @@ fn approval_dialog_body(
                 } else {
                     Style::default()
                 };
-                let label = row.impact.map_or("UNRATED", |impact| impact.label());
+                let label = row.impact.label();
                 let severity = review_severity_style(label, palette);
                 let label_style = if severity.fg == style.bg {
                     style
@@ -4718,135 +4632,8 @@ fn implementation_line_stat_badge(text: String, foreground: Color) -> Span<'stat
     Span::styled(text, Style::default().fg(foreground))
 }
 
-struct ReviewCheckpointBodyText {
-    text: Text<'static>,
-    filter_source_line: usize,
-}
-
-fn review_checkpoint_body_text(
-    review: &LegacyReviewResult,
-    state: Option<&UserQuestionUiState>,
-    palette: ThemePalette,
-    icon_mode: IconMode,
-) -> ReviewCheckpointBodyText {
-    let mut lines = Vec::new();
-
-    let summary = review.summary.trim();
-    if !summary.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled("Summary: ", palette.muted_style()),
-            Span::styled(summary.to_owned(), palette.text_style()),
-        ]));
-    }
-
-    let filter = state
-        .map(|state| state.review_filter)
-        .unwrap_or(ReviewFindingFilter::All);
-    if !lines.is_empty() {
-        lines.push(Line::from(""));
-    }
-    let filter_source_line = lines.len();
-    lines.push(Line::from(vec![
-        Span::styled("[f] Filter: ", palette.muted_style()),
-        Span::styled(
-            filter.label().to_owned(),
-            Style::default()
-                .fg(palette.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  Up/Down scroll", palette.muted_style()),
-    ]));
-    lines.push(Line::from(""));
-    if review.findings.is_empty() {
-        let marker_style = Style::default().fg(palette.success);
-        lines.push(Line::from(vec![
-            Span::styled(review_pass_icon(icon_mode).to_owned(), marker_style),
-            Span::raw(" "),
-            Span::styled("No blocking findings.".to_owned(), palette.muted_style()),
-        ]));
-        return ReviewCheckpointBodyText {
-            text: Text::from(lines),
-            filter_source_line,
-        };
-    }
-
-    let visible = review_visible_finding_indices(review, filter);
-    for (visible_index, index) in visible.iter().copied().enumerate() {
-        if visible_index > 0 {
-            lines.push(Line::from(""));
-        }
-        let finding = &review.findings[index];
-        let severity_style = review_severity_style(finding.severity.as_str(), palette);
-        let disposition = if finding.blocking {
-            "must-fix"
-        } else {
-            "advisory"
-        };
-        lines.push(Line::from(vec![
-            Span::styled(review_finding_icon(icon_mode).to_owned(), severity_style),
-            Span::raw(" "),
-            Span::styled(
-                format!("[{disposition}]"),
-                severity_style.add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-            Span::styled(
-                format!("[{}]", finding.severity.as_str().to_uppercase()),
-                severity_style.add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-            Span::styled(format!("[{}]", finding.category), palette.muted_style()),
-            Span::raw(" "),
-            Span::styled(finding.issue.clone(), palette.text_style()),
-        ]));
-        let location = finding
-            .location
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_else(|| "not provided".to_owned());
-        for (label, value) in [
-            ("Disposition", disposition.to_owned()),
-            ("Location", location),
-            ("Issue", finding.issue.clone()),
-            ("Evidence", finding.evidence.clone()),
-            ("Recommendation", finding.recommendation.clone()),
-        ] {
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {label}: "), palette.muted_style()),
-                Span::styled(value, palette.text_style()),
-            ]));
-        }
-    }
-    if visible.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "No must-fix findings. Press f to show all findings.",
-            palette.muted_style(),
-        )));
-    }
-    ReviewCheckpointBodyText {
-        text: Text::from(lines),
-        filter_source_line,
-    }
-}
-
-fn review_visible_finding_indices(
-    review: &LegacyReviewResult,
-    filter: ReviewFindingFilter,
-) -> Vec<usize> {
-    review
-        .findings
-        .iter()
-        .enumerate()
-        .filter_map(|(index, finding)| match filter {
-            ReviewFindingFilter::MustFix if !finding.blocking => None,
-            ReviewFindingFilter::MustFix | ReviewFindingFilter::All => Some(index),
-        })
-        .collect()
-}
-
 fn review_checkbox_rows(question: &UserQuestionDialog, body: &SelectableDialogBody) -> Vec<usize> {
-    let Some(rows) = checklist_review(question).and_then(|review| review.artifact.checklist())
-    else {
+    let Some(rows) = blocking_review(question).map(|review| review.artifact.checklist()) else {
         return Vec::new();
     };
     let mut source_line = 0;
@@ -4865,31 +4652,8 @@ fn review_checkbox_rows(question: &UserQuestionDialog, body: &SelectableDialogBo
         .collect()
 }
 
-fn review_filter_hit_row(
-    question: &UserQuestionDialog,
-    state: Option<&UserQuestionUiState>,
-    body: &SelectableDialogBody,
-    palette: ThemePalette,
-    icon_mode: IconMode,
-) -> Option<usize> {
-    let Some(CheckpointBody::Review(ReviewCheckpoint {
-        artifact: ReviewArtifact::Legacy(review),
-        ..
-    })) = question.checkpoint_body.as_ref()
-    else {
-        return None;
-    };
-    let source = review_checkpoint_body_text(review, state, palette, icon_mode);
-    body.rows.iter().position(|row| {
-        matches!(
-            row.source,
-            SelectableTextRowSource::Exact { line, .. } if line == source.filter_source_line
-        )
-    })
-}
-
 fn review_checkpoint_verdict_parts(
-    review: &ReviewArtifact,
+    review: &ReviewResultV3,
     palette: ThemePalette,
     icon_mode: IconMode,
 ) -> (&'static str, &'static str, Style) {
@@ -4936,14 +4700,6 @@ fn review_block_icon(mode: IconMode) -> &'static str {
         IconMode::Ascii => "[block]",
         IconMode::Unicode => "!",
         IconMode::Nerd => "",
-    }
-}
-
-fn review_finding_icon(mode: IconMode) -> &'static str {
-    match mode {
-        IconMode::Ascii => "!",
-        IconMode::Unicode => "!",
-        IconMode::Nerd => "",
     }
 }
 
@@ -5122,7 +4878,7 @@ fn approval_dialog_buttons_for_question(
     {
         return Some(&[ApprovalButton::Retry, ApprovalButton::Block]);
     }
-    if checklist_review(question).is_some() {
+    if blocking_review(question).is_some() {
         return Some(&[
             ApprovalButton::Continue,
             ApprovalButton::Retry,
@@ -5507,7 +5263,6 @@ impl TuiApp {
                         &question,
                         hit.text_area.width,
                         self.palette,
-                        self.icon_mode,
                         self.user_question_state.as_ref(),
                     );
                     let row_count = body.row_count();
@@ -5746,7 +5501,7 @@ impl TuiApp {
                 default_index,
                 delta,
             );
-            if checklist_review(question).is_none_or(|review| review.session.is_some())
+            if blocking_review(question).is_none_or(|review| review.session.is_some())
                 || self.focused_approval_action_button(question) != ApprovalButton::ReviewSession
             {
                 break;
@@ -7242,7 +6997,7 @@ impl TuiApp {
         question: &UserQuestionDialog,
     ) -> &mut UserQuestionUiState {
         let key = user_question_key(question);
-        let review = checklist_review(question);
+        let review = blocking_review(question);
         let reset = !matches!(
             self.user_question_state.as_ref(),
             Some(state) if state.key == key
@@ -7275,7 +7030,6 @@ impl TuiApp {
             }
             draft.acp_request = question.acp_request_token().map(str::to_owned);
             if saved.is_none() && blocking_review(question).is_some() {
-                draft.review_filter = ReviewFindingFilter::MustFix;
                 draft.review = review.map(|checkpoint| ReviewDraft {
                     destination: Default::default(),
                     checkpoint: checkpoint.clone(),
@@ -7284,7 +7038,6 @@ impl TuiApp {
                         checkpoint
                             .artifact
                             .checklist()
-                            .unwrap_or_default()
                             .iter()
                             .map(|row| saved.selected_indices.contains(&row.index))
                             .collect()
@@ -8347,7 +8100,6 @@ impl TuiApp {
                         .checkpoint
                         .artifact
                         .checklist()
-                        .unwrap_or_default()
                         .iter()
                         .zip(&draft.checked)
                         .filter_map(|(row, &checked)| checked.then_some(row.index))
@@ -8395,7 +8147,7 @@ impl TuiApp {
             }
             return Ok(());
         }
-        if matches!(key.code, KeyCode::Char('w' | 'W')) && checklist_review(&question).is_some() {
+        if matches!(key.code, KeyCode::Char('w' | 'W')) && blocking_review(&question).is_some() {
             return self.handle_approval_button_action(
                 &question,
                 ApprovalButton::ReviewSession,
@@ -8413,17 +8165,6 @@ impl TuiApp {
             }
             draft.reveal_cursor = true;
             self.clear_dialog_body_selection_target(&approval_body_selection_target(&question));
-            return Ok(());
-        }
-        if matches!(
-            question.checkpoint_body,
-            Some(CheckpointBody::Review(ReviewCheckpoint {
-                artifact: ReviewArtifact::Legacy(_),
-                ..
-            }))
-        ) && matches!(key.code, KeyCode::Char('f' | 'F'))
-        {
-            self.toggle_review_finding_filter(&question);
             return Ok(());
         }
         if matches!(
@@ -8683,16 +8424,7 @@ impl TuiApp {
         self.scroll_approval_body_by_rows(&question, delta.saturating_mul(3));
     }
 
-    fn toggle_review_finding_filter(&mut self, question: &UserQuestionDialog) {
-        let state = self.ensure_user_question_state(question);
-        state.review_filter = match state.review_filter {
-            ReviewFindingFilter::MustFix => ReviewFindingFilter::All,
-            ReviewFindingFilter::All => ReviewFindingFilter::MustFix,
-        };
-        state.approval_body_scroll = 0;
-    }
-
-    pub(in crate::tui) fn handle_review_filter_mouse_down(
+    pub(in crate::tui) fn handle_review_checkbox_mouse_down(
         &mut self,
         column: u16,
         row: u16,
@@ -8725,10 +8457,6 @@ impl TuiApp {
         {
             draft.toggle(position);
             self.clear_dialog_body_selection_target(&approval_body_selection_target(&question));
-            return true;
-        }
-        if hit.review_filter_row == Some(rendered_row) {
-            self.toggle_review_finding_filter(&question);
             return true;
         }
         false
@@ -9056,7 +8784,7 @@ impl TuiApp {
             }
             ApprovalButton::Retry | ApprovalButton::ReviewSession => {
                 if button == ApprovalButton::ReviewSession
-                    && checklist_review(question).is_none_or(|r| r.session.is_none())
+                    && blocking_review(question).is_none_or(|r| r.session.is_none())
                 {
                     self.status_message = Some("No saved Review session. Use Implement.".into());
                     return Ok(());

@@ -15,11 +15,13 @@ use super::launch::{
 use super::lock::AutomationLock;
 use super::schedule::{next_schedule_due_after, schedule_candidate};
 use super::state::{load_automation_state, save_automation_state};
-use super::tasks::{assess_automation_tasks, load_task_metadata, reconcile_after_launches};
+#[cfg(test)]
+use super::tasks::load_task_metadata;
+use super::tasks::{assess_automation_tasks, reconcile_after_launches, scan_task_metadata};
 use super::tracker::AutomationTrackerClients;
 use super::types::{
-    AutomationLaunchedTask, AutomationRuleConfig, AutomationRunReport, AutomationSkippedRule,
-    AutomationState, AutomationTriggerConfig,
+    AutomationLaunchedTask, AutomationRuleConfig, AutomationRuleError, AutomationRunReport,
+    AutomationSkippedRule, AutomationState, AutomationTriggerConfig,
 };
 use crate::connectors::{SharedJiraApi, SharedLinearApi};
 use crate::github::SharedGitHubApi;
@@ -114,7 +116,38 @@ impl AutomationOperator {
             config.poll_interval_seconds,
             config.max_active_tasks,
         );
-        let mut tasks = assess_automation_tasks(&load_task_metadata(&self.base)?)?;
+        let remote_push_after_task_delivery = read_remote_push_after_task_delivery(&self.base)?;
+        let entries = match scan_task_metadata(&self.base, &mut report.errors) {
+            Ok(entries) => entries,
+            Err(error) if error.is::<crate::artifacts::UnsupportedRecord>() => {
+                report.errors.push(AutomationRuleError::new(
+                    "task_metadata",
+                    format!("{error:#}"),
+                    None,
+                ));
+                self.drain_queue(adapters, remote_push_after_task_delivery, &mut report)
+                    .await?;
+                return Ok(report);
+            }
+            Err(error) => return Err(error),
+        };
+        let paused = report
+            .errors
+            .iter()
+            .map(|e| e.rule_id.clone())
+            .collect::<BTreeSet<_>>();
+        // Count live owners and occupied slots even when their rule cannot launch.
+        let mut tasks = assess_automation_tasks(&entries)?;
+        let pending = tasks.pending.len();
+        tasks.pending.retain(|task| {
+            !task
+                .metadata
+                .automation_source
+                .as_ref()
+                .is_some_and(|s| paused.contains(&s.rule_id))
+        });
+        tasks.reserved += report.errors.len() + pending - tasks.pending.len();
+        tasks.unfinished_rule_ids.extend(paused);
         for error in tasks.errors.drain(..) {
             if error.fire_key.is_some() {
                 tasks.unfinished_rule_ids.insert(error.rule_id.clone());
@@ -250,16 +283,46 @@ impl AutomationOperator {
         );
         save_automation_state(&self.base, &state)?;
 
-        reconcile_after_launches(&self.base, &mut report.errors)?;
-        let queue_report = QueueExecutor::new(self.base.clone(), adapters)
+        if let Err(error) = reconcile_after_launches(&self.base, &mut report.errors) {
+            if !error.is::<crate::artifacts::UnsupportedRecord>() {
+                return Err(error);
+            }
+            report.errors.push(AutomationRuleError::new(
+                "task_metadata",
+                format!("{error:#}"),
+                None,
+            ));
+        }
+        self.drain_queue(adapters, remote_push_after_task_delivery, &mut report)
+            .await?;
+        Ok(report)
+    }
+
+    async fn drain_queue(
+        &self,
+        adapters: HarnessAdapterMap,
+        remote_push_after_task_delivery: bool,
+        report: &mut AutomationRunReport,
+    ) -> Result<()> {
+        match QueueExecutor::new(self.base.clone(), adapters)
             .with_options(QueueExecutorOptions {
-                remote_push_after_task_delivery: read_remote_push_after_task_delivery(&self.base),
+                remote_push_after_task_delivery,
                 ..QueueExecutorOptions::default()
             })
             .drain()
-            .await?;
-        report.queue = Some(queue_report);
-        Ok(report)
+            .await
+        {
+            Ok(queue) => report.queue = Some(queue),
+            Err(error) if error.is::<crate::artifacts::UnsupportedRecord>() => {
+                report.errors.push(AutomationRuleError::new(
+                    "queue",
+                    format!("{error:#}"),
+                    None,
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
     }
 
     fn launch_request(
@@ -471,7 +534,7 @@ mod tests {
         let store = ArtifactStore::open(&root, launch.task_id).unwrap();
         let mut metadata = store.read_metadata().unwrap();
         metadata.status = TaskStatus::Running;
-        metadata.runtime_options = None;
+        metadata.runtime_options = Some(TaskOptions::default().with_serial(true));
         store.replace_metadata(&metadata).unwrap();
         configure(&root, 2, &[first, serial]);
         let (adapters, fake) = fake_ask(2);
@@ -775,12 +838,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paused_rule_still_counts_live_owners_and_occupied_slots() {
+        for (serial, capacity) in [(true, 4), (false, 2)] {
+            let (_temp, root) = crate::test_support::temp_git_repo();
+            let now = time::macros::datetime!(2026-01-05 12:00 UTC);
+            configure(&root, capacity, &[interval_rule("other")]);
+            let (_, dir) = prepared_automation_task(
+                &root,
+                "paused",
+                AutomationTriggerKind::TrackerIssue,
+                "old",
+                now,
+                now,
+                TaskStatus::Completed,
+            );
+            let path = crate::artifacts::task_metadata_path(&dir);
+            let mut value: serde_json::Value = crate::artifacts::read_json(&path).unwrap();
+            value["automation_source"]["trigger_kind"] = serde_json::json!("github_issue");
+            write_json(&path, &value).unwrap();
+            let bytes = fs::read(&path).unwrap();
+            let (mut live, _) = prepared_automation_task(
+                &root,
+                "paused",
+                AutomationTriggerKind::TrackerIssue,
+                "live",
+                now,
+                now,
+                TaskStatus::Running,
+            );
+            let store = ArtifactStore::open(&root, live.id).unwrap();
+            live.serial = serial;
+            store.replace_metadata(&live).unwrap();
+            let _owner = store.acquire_execution_lock().unwrap();
+            let (adapters, fake) = fake_ask(1);
+            let report = AutomationOperator::new(root.clone())
+                .run_cycle_with(now, adapters, prepare_automation_launch)
+                .await
+                .unwrap();
+            assert_eq!(report.errors.len(), 1);
+            assert_eq!(report.errors[0].rule_id, "paused");
+            assert_eq!(report.launched, 0, "{report:?}");
+            assert!(fake.calls().is_empty());
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_owner_and_unsupported_queue_pause_only_the_affected_cycle() {
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        let now = time::macros::datetime!(2026-01-05 12:00 UTC);
+        configure(&root, 2, &[interval_rule("other")]);
+        let task = TaskMetadata::new("ask", root.clone(), None, TaskKind::Workflow, 1);
+        let store = ArtifactStore::create(&root, &task).unwrap();
+        let path = store.metadata_path();
+        let saved = fs::read(&path).unwrap();
+        write_json(&path, &serde_json::json!({"unknown":true})).unwrap();
+        let queue = crate::queue::QueueStore::new(root.clone());
+        let item_path = queue.item_path(Uuid::new_v4());
+        write_json(&item_path, &serde_json::json!({"unknown":true})).unwrap();
+        let operator = AutomationOperator::new(root);
+        let (adapters, fake) = fake_ask(1);
+        let report = operator
+            .run_cycle_with(now, adapters.clone(), prepare_automation_launch)
+            .await
+            .unwrap();
+        assert_eq!(report.launched, 0);
+        assert!(fake.calls().is_empty());
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.message.contains(path.as_str()))
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.message.contains(item_path.as_str()))
+        );
+        fs::write(&path, saved).unwrap();
+        fs::remove_file(item_path).unwrap();
+        let report = operator
+            .run_cycle_with(now, adapters, prepare_automation_launch)
+            .await
+            .unwrap();
+        assert_eq!(report.launched, 1);
+        assert!(report.queue.is_some());
+    }
+
+    #[tokio::test]
     async fn invalid_manifests_block_once_while_unrelated_tasks_and_queue_continue() {
         let (_temp, root) = crate::test_support::temp_git_repo();
         let now = time::macros::datetime!(2026-01-05 12:00 UTC);
         configure(
             &root,
-            1,
+            2,
             &[
                 interval_rule("missing"),
                 interval_rule("broken"),
@@ -822,13 +974,15 @@ mod tests {
             .run_cycle_with(now, adapters, prepare_automation_launch)
             .await
             .unwrap();
-        assert!(again.errors.is_empty());
+        assert!(again.errors.iter().all(|e| e.rule_id == "broken"));
         assert_eq!(again.launched, 0);
         assert_eq!(fake.calls(), ["plan", "ask"]);
         assert_eq!(fs::read(path).unwrap(), [0xff, 0xfe]);
         assert!(!tui_launch_manifest_path(&missing_dir).exists());
         let state = load_automation_state(&root).unwrap();
-        for task in [broken, missing] {
+        assert!(ArtifactStore::open(&root, broken.id).is_err());
+        {
+            let task = missing;
             let source = task.automation_source.unwrap();
             let store = ArtifactStore::open(&root, task.id).unwrap();
             assert_eq!(store.read_metadata().unwrap().status, TaskStatus::Blocked);
@@ -871,7 +1025,7 @@ mod tests {
         assert_eq!(report.skipped.len(), 1);
         assert_eq!(report.errors.len(), 1);
         assert!(report.errors[0].message.contains("version 42"));
-        assert_eq!(report.errors[0].fire_key.as_deref(), Some("future:key"));
+        assert_eq!(report.errors[0].rule_id, "future");
         assert_eq!(fs::read(&path).unwrap(), bytes);
         let (duplicate, _) = prepared_automation_task(
             &root,
@@ -893,17 +1047,10 @@ mod tests {
                 .read_metadata()
                 .unwrap()
                 .status,
-            TaskStatus::Blocked
-        );
-        assert_eq!(fs::read(path).unwrap(), bytes);
-        assert_eq!(
-            ArtifactStore::open(&root, task.id)
-                .unwrap()
-                .read_metadata()
-                .unwrap()
-                .status,
             TaskStatus::Queued
         );
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert!(ArtifactStore::open(&root, task.id).is_err());
     }
 
     #[tokio::test]
@@ -1082,37 +1229,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ignored_legacy_auto_learn_config_does_not_launch_or_create_rule_state() {
-        let (_temp, root) = crate::test_support::temp_utf8_dir();
-        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
-        write_json(
-            forgra_root(&root).join("config.json"),
-            &serde_json::json!({
-                "automation": {
-                    "enabled": true,
-                    "auto_learn": { "interval": "none" }
-                }
-            }),
-        )
-        .unwrap();
-
-        let report = AutomationOperator::new(root.clone())
-            .run_cycle_at(now)
-            .await
-            .unwrap();
-
-        assert_eq!(report.launched, 0);
-        assert!(report.launched_tasks.is_empty());
-        assert!(report.skipped.is_empty());
-        assert!(
-            !load_automation_state(&root)
-                .unwrap()
-                .rules
-                .contains_key("__auto_learn")
-        );
-    }
-
-    #[tokio::test]
     async fn automation_reports_busy_queue_without_error() {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
@@ -1121,7 +1237,6 @@ mod tests {
             &serde_json::json!({
                 "automation": {
                     "enabled": true,
-                    "auto_learn": { "interval": "none" }
                 }
             }),
         )
@@ -1191,7 +1306,7 @@ mod tests {
             .with_automation(TaskAutomationMode::Automatic);
         let mut metadata = TaskMetadata::new("workflow", root.clone(), None, TaskKind::Workflow, 1);
         metadata.status = TaskStatus::Completed;
-        metadata.graph = Some(graph.clone());
+        metadata.set_test_graph(graph.clone());
         metadata.runtime_options = Some(runtime_options.clone());
         metadata.steps = graph
             .steps()
@@ -1216,7 +1331,6 @@ mod tests {
             &serde_json::json!({
                 "automation": {
                     "enabled": true,
-                    "auto_learn": { "interval": "none" }
                 },
                 "queue": {
                     "tests": [[
@@ -1292,7 +1406,6 @@ mod tests {
             fire_key: "schedule:nightly:running".to_owned(),
             fired_at: now - Duration::hours(1),
             tracker_issue: None,
-            github_issue: None,
         });
         let running_task_id = metadata.id;
         let store = crate::artifacts::ArtifactStore::create(&root, &metadata).unwrap();

@@ -803,12 +803,7 @@ fn fake_json_value_for_schema(schema_title: Option<&str>) -> Value {
             "file_line_stats": null,
             "patch_artifact": null
         }),
-        Some("ReviewResultV2" | "ReviewResultV3") => json!({"blockers": []}),
-        Some("ReviewResult") => json!({
-            "verdict": "pass",
-            "findings": [],
-            "summary": "fake probe review passed"
-        }),
+        Some("ReviewResultV3") => json!({"blockers": []}),
         Some("CommitMessage" | "QueueCommitMessage") => json!({
             "subject": GENERATED_COMMIT_SUBJECT,
             "body": GENERATED_COMMIT_BODY

@@ -205,7 +205,7 @@ pub(in crate::tui) fn slash_command_line(prompt: &str) -> Option<&str> {
     line.starts_with('/').then_some(line)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(in crate::tui) fn slash_command_completion(
     prompt: &str,
     selected: usize,
@@ -214,7 +214,7 @@ pub(in crate::tui) fn slash_command_completion(
     slash_command_completion_with_skills(prompt, selected, workflows, &[])
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(in crate::tui) fn slash_command_completion_with_skills(
     prompt: &str,
     selected: usize,
@@ -231,7 +231,7 @@ pub(in crate::tui) fn slash_command_completion_with_skills(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(in crate::tui) fn slash_command_matches(
     prompt: &str,
     workflows: &[WorkflowSummary],

@@ -22,7 +22,7 @@ pub(in crate::tui) struct FileMentionCandidateRefreshSession {
     pub(in crate::tui) token_start: usize,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(in crate::tui) fn file_mention_completion(
     prompt: &str,
     cursor: usize,

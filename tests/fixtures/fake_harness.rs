@@ -140,21 +140,29 @@ fn write_rate_limit_turn(heartbeat_id: Option<&str>) {
     println!(r#"{{"method":"item/agentMessage/delta","params":{{"delta":{quoted}}}}}"#);
     println!("{retry}");
     println!(r#"{{"method":"thread/status/changed","params":{{"status":{{"type":"active"}}}}}}"#);
-    println!(r#"{{"method":"thread/tokenUsage/updated","params":{{"threadId":"thread_fake","turnId":"turn_fake_1","tokenUsage":{{"total":{{"inputTokens":12,"outputTokens":5}},"last":{{"inputTokens":12,"outputTokens":5}}}}}}}}"#);
+    println!(
+        r#"{{"method":"thread/tokenUsage/updated","params":{{"threadId":"thread_fake","turnId":"turn_fake_1","tokenUsage":{{"total":{{"inputTokens":12,"outputTokens":5}},"last":{{"inputTokens":12,"outputTokens":5}}}}}}}}"#
+    );
     println!(r#"{{"method":"warning","params":{{"message":"diagnostic"}}}}"#);
-    println!(r#"{{"method":"item/started","params":{{"turnId":"stale","item":{{"type":"reasoning"}}}}}}"#);
+    println!(
+        r#"{{"method":"item/started","params":{{"turnId":"stale","item":{{"type":"reasoning"}}}}}}"#
+    );
     println!("{}", retry.replace("1/5", "2/5"));
     if heartbeat_id.is_some() {
         wait_for_rate_limit_event("retry-visible");
     }
-    println!(r#"{{"method":"item/reasoning/textDelta","params":{{"turnId":"turn_fake_1","delta":"resumed"}}}}"#);
+    println!(
+        r#"{{"method":"item/reasoning/textDelta","params":{{"turnId":"turn_fake_1","delta":"resumed"}}}}"#
+    );
     if let Some(id) = heartbeat_id {
         wait_for_rate_limit_event("retry-cleared");
         // Interleaved activity takes precedence over this heartbeat status.
         write_thread_read_response(&mut std::io::stdout(), id, "idle");
     }
     println!("{retry}");
-    println!(r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":"turn_fake_1","status":"completed","items":[{{"type":"plan","text":"Recovered"}}]}}}}}}"#);
+    println!(
+        r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":"turn_fake_1","status":"completed","items":[{{"type":"plan","text":"Recovered"}}]}}}}}}"#
+    );
 }
 
 fn write_success_codex_turn(stdout: &mut std::io::Stdout, mode: &str, turn_id: &str) {
@@ -205,32 +213,64 @@ const ASYNC_ITEM: &str = r#"{"type":"agentMessage","id":"call_1","phase":"final_
 fn write_async_plan_turn(mode: &str, number: u32, request: &str, interrupted: bool) {
     if number == 1 {
         if mode == "async-summary" {
-            println!(r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":"turn_fake_1","status":"completed","itemsView":"summary","items":[{{"type":"agentMessage","id":"only","delivery":"async","questions":[{{"title":"Summary only?","options":["Yes","No"]}}]}}]}}}}}}"#);
+            println!(
+                r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":"turn_fake_1","status":"completed","itemsView":"summary","items":[{{"type":"agentMessage","id":"only","delivery":"async","questions":[{{"title":"Summary only?","options":["Yes","No"]}}]}}]}}}}}}"#
+            );
             return;
         }
         for event in ["item/started", "item/completed"] {
-            println!(r#"{{"method":"{event}","params":{{"threadId":"thread_fake","turnId":"turn_fake_1","item":{ASYNC_ITEM}}}}}"#);
+            println!(
+                r#"{{"method":"{event}","params":{{"threadId":"thread_fake","turnId":"turn_fake_1","item":{ASYNC_ITEM}}}}}"#
+            );
         }
-        println!(r#"{{"method":"thread/tokenUsage/updated","params":{{"threadId":"thread_fake","turnId":"turn_fake_1","tokenUsage":{{"total":{{"inputTokens":10,"outputTokens":3}},"last":{{"inputTokens":10,"outputTokens":3}}}}}}}}"#);
-        println!(r##"{{"method":"item/completed","params":{{"threadId":"thread_fake","turnId":"turn_fake_1","item":{{"id":"p1","type":"plan","text":"# Obsolete"}}}}}}"##);
+        println!(
+            r#"{{"method":"thread/tokenUsage/updated","params":{{"threadId":"thread_fake","turnId":"turn_fake_1","tokenUsage":{{"total":{{"inputTokens":10,"outputTokens":3}},"last":{{"inputTokens":10,"outputTokens":3}}}}}}}}"#
+        );
+        println!(
+            r##"{{"method":"item/completed","params":{{"threadId":"thread_fake","turnId":"turn_fake_1","item":{{"id":"p1","type":"plan","text":"# Obsolete"}}}}}}"##
+        );
         if mode == "async-race" {
-            println!(r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":"turn_fake_1","itemsView":"summary","items":[{ASYNC_ITEM}],"status":"completed"}}}}}}"#);
+            println!(
+                r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":"turn_fake_1","itemsView":"summary","items":[{ASYNC_ITEM}],"status":"completed"}}}}}}"#
+            );
         }
         return;
     }
     assert_eq!(number, 2);
     assert!(interrupted);
-    for expected in [r#""threadId":"thread_fake""#, r#""mode":"plan""#, "Which greeting?", "Welcome", "What punctuation?", "Two dots"] {
-        assert!(request.contains(expected), "missing {expected} in continuation");
+    for expected in [
+        r#""threadId":"thread_fake""#,
+        r#""mode":"plan""#,
+        "Which greeting?",
+        "Welcome",
+        "What punctuation?",
+        "Two dots",
+    ] {
+        assert!(
+            request.contains(expected),
+            "missing {expected} in continuation"
+        );
     }
-    println!(r#"{{"method":"item/completed","params":{{"threadId":"other","turnId":"turn_fake_2","item":{ASYNC_ITEM}}}}}"#);
-    println!(r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":"turn_fake_1","status":"completed","items":[{ASYNC_ITEM}]}}}}}}"#);
-    println!(r##"{{"method":"item/plan/delta","params":{{"turnId":"turn_fake_2","itemId":"p2","delta":"# Partial"}}}}"##);
+    println!(
+        r#"{{"method":"item/completed","params":{{"threadId":"other","turnId":"turn_fake_2","item":{ASYNC_ITEM}}}}}"#
+    );
+    println!(
+        r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":"turn_fake_1","status":"completed","items":[{ASYNC_ITEM}]}}}}}}"#
+    );
+    println!(
+        r##"{{"method":"item/plan/delta","params":{{"turnId":"turn_fake_2","itemId":"p2","delta":"# Partial"}}}}"##
+    );
     if mode != "async-race" {
-        println!(r##"{{"method":"item/completed","params":{{"turnId":"turn_fake_2","item":{{"id":"p2","type":"plan","text":"# Welcome.."}}}}}}"##);
+        println!(
+            r##"{{"method":"item/completed","params":{{"turnId":"turn_fake_2","item":{{"id":"p2","type":"plan","text":"# Welcome.."}}}}}}"##
+        );
     }
-    println!(r#"{{"method":"thread/tokenUsage/updated","params":{{"threadId":"thread_fake","turnId":"turn_fake_2","tokenUsage":{{"total":{{"inputTokens":24,"outputTokens":7}},"last":{{"inputTokens":14,"outputTokens":4}}}}}}}}"#);
-    println!(r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":"turn_fake_2","status":"completed","itemsView":"summary","items":[{{"type":"agentMessage","text":"Assistant summary"}}]}}}}}}"#);
+    println!(
+        r#"{{"method":"thread/tokenUsage/updated","params":{{"threadId":"thread_fake","turnId":"turn_fake_2","tokenUsage":{{"total":{{"inputTokens":24,"outputTokens":7}},"last":{{"inputTokens":14,"outputTokens":4}}}}}}}}"#
+    );
+    println!(
+        r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":"turn_fake_2","status":"completed","itemsView":"summary","items":[{{"type":"agentMessage","text":"Assistant summary"}}]}}}}}}"#
+    );
 }
 
 fn run_fake_codex_app_server(mode: &str) {
@@ -270,7 +310,9 @@ fn run_fake_codex_app_server(mode: &str) {
             if mode == "console-probe" {
                 limit_reads += 1;
                 if limit_reads == 2 {
-                    println!(r#"{{"id":{id},"error":{{"code":-1,"message":"limits unavailable"}}}}"#);
+                    println!(
+                        r#"{{"id":{id},"error":{{"code":-1,"message":"limits unavailable"}}}}"#
+                    );
                     continue;
                 }
                 if limit_reads > 2 {
@@ -293,7 +335,7 @@ fn run_fake_codex_app_server(mode: &str) {
         } else if line.contains("\"method\":\"model/list\"") {
             writeln!(
                 stdout,
-                "{{\"id\":{},\"result\":{{\"data\":[{{\"id\":\"shim-codex\",\"model\":\"shim-codex\",\"displayName\":\"Shim Codex\",\"hidden\":false,\"supportedReasoningEfforts\":[{{\"reasoningEffort\":\"low\",\"description\":\"low\"}}],\"defaultReasoningEffort\":\"low\",\"isDefault\":true,\"description\":\"fake\",\"upgrade\":null,\"upgradeInfo\":null,\"availabilityNux\":null,\"inputModalities\":[\"text\",\"image\"],\"supportsPersonality\":false,\"additionalSpeedTiers\":[],\"serviceTiers\":[{{\"id\":\"fast\",\"name\":\"Fast\",\"description\":\"Fast service\"}}],\"defaultServiceTier\":null}}],\"nextCursor\":null}}}}",
+                "{{\"id\":{},\"result\":{{\"data\":[{{\"id\":\"shim-codex\",\"model\":\"shim-codex\",\"displayName\":\"Shim Codex\",\"hidden\":false,\"supportedReasoningEfforts\":[{{\"reasoningEffort\":\"low\",\"description\":\"low\"}}],\"defaultReasoningEffort\":\"low\",\"isDefault\":true,\"description\":\"fake\",\"upgrade\":null,\"upgradeInfo\":null,\"availabilityNux\":null,\"inputModalities\":[\"text\",\"image\"],\"supportsPersonality\":false,\"serviceTiers\":[{{\"id\":\"fast\",\"name\":\"Fast\",\"description\":\"Fast service\"}}],\"defaultServiceTier\":null}}],\"nextCursor\":null}}}}",
                 id
             )
             .unwrap();
@@ -383,7 +425,9 @@ fn run_fake_codex_app_server(mode: &str) {
                 .unwrap();
                 write_thread_read_response(&mut stdout, &id, "active");
             } else if mode == "codex-app-heartbeat-timeout-async" {
-                println!(r#"{{"method":"item/started","params":{{"threadId":"thread_fake","turnId":"turn_fake_1","item":{ASYNC_ITEM}}}}}"#);
+                println!(
+                    r#"{{"method":"item/started","params":{{"threadId":"thread_fake","turnId":"turn_fake_1","item":{ASYNC_ITEM}}}}}"#
+                );
             } else if mode == "codex-app-heartbeat-timeout-user-input" {
                 pending_user_input = true;
                 writeln!(
@@ -459,7 +503,9 @@ fn run_fake_codex_app_server(mode: &str) {
             }
             if mode == "async-race" && turn_start_count == 2 {
                 // Even completion can precede the turn/start response.
-                println!(r#"{{"id":"early","method":"item/tool/requestUserInput","params":{{"threadId":"thread_fake","turnId":"turn_fake_2","questions":[{{"id":"check","question":"Ready?","options":[{{"label":"Yes"}}]}}]}}}}"#);
+                println!(
+                    r#"{{"id":"early","method":"item/tool/requestUserInput","params":{{"threadId":"thread_fake","turnId":"turn_fake_2","questions":[{{"id":"check","question":"Ready?","options":[{{"label":"Yes"}}]}}]}}}}"#
+                );
                 write_async_plan_turn(mode, turn_start_count, &line, interrupted);
             }
             let requested_effort = requested_reasoning_effort(&line);
@@ -486,22 +532,32 @@ fn run_fake_codex_app_server(mode: &str) {
             }
             // Mixed-harness Ask runs Codex Plan before the scripted ACP questions.
             if mode == "acp-questions" {
-                println!(r#"{{"method":"turn/completed","params":{{"turn":{{"id":{turn_id_json},"status":"completed","items":[{{"type":"plan","text":"Ask about the plan"}}]}}}}}}"#);
+                println!(
+                    r#"{{"method":"turn/completed","params":{{"turn":{{"id":{turn_id_json},"status":"completed","items":[{{"type":"plan","text":"Ask about the plan"}}]}}}}}}"#
+                );
                 continue;
             }
             if mode == "async-repair" {
                 if !line.contains("\"outputSchema\"") {
-                    println!(r#"{{"method":"turn/completed","params":{{"turn":{{"id":{turn_id_json},"status":"completed","items":[{{"type":"plan","text":"Add a greeting"}}]}}}}}}"#);
+                    println!(
+                        r#"{{"method":"turn/completed","params":{{"turn":{{"id":{turn_id_json},"status":"completed","items":[{{"type":"plan","text":"Add a greeting"}}]}}}}}}"#
+                    );
                 } else if turn_start_count == 2 {
                     assert!(line.contains("Welcome") && line.contains("Two dots"));
                     write_success_codex_turn(&mut stdout, mode, &turn_id);
                 } else if line.contains("User answers to harness questions") {
                     assert!(line.contains("Welcome") && line.contains("Two dots"));
                     std::fs::write("greeting.txt", "Welcome..").unwrap();
-                    let output = json_string(r#"{"summary":"Added greeting","validation_summary":"Verified","changed_files":[]}"#);
-                    println!(r#"{{"method":"turn/completed","params":{{"turn":{{"id":{turn_id_json},"status":"completed","items":[{{"type":"agentMessage","text":{output}}}]}}}}}}"#);
+                    let output = json_string(
+                        r#"{"summary":"Added greeting","validation_summary":"Verified","changed_files":[]}"#,
+                    );
+                    println!(
+                        r#"{{"method":"turn/completed","params":{{"turn":{{"id":{turn_id_json},"status":"completed","items":[{{"type":"agentMessage","text":{output}}}]}}}}}}"#
+                    );
                 } else {
-                    println!(r#"{{"method":"turn/completed","params":{{"turn":{{"id":{turn_id_json},"status":"completed","items":[{ASYNC_ITEM}]}}}}}}"#);
+                    println!(
+                        r#"{{"method":"turn/completed","params":{{"turn":{{"id":{turn_id_json},"status":"completed","items":[{ASYNC_ITEM}]}}}}}}"#
+                    );
                 }
                 continue;
             }
@@ -509,16 +565,27 @@ fn run_fake_codex_app_server(mode: &str) {
                 assert!(line.contains("Use Welcome with two dots"));
                 assert!(!line.contains("Obsolete"));
                 std::fs::write("greeting.txt", "Welcome..").unwrap();
-                let output = json_string(r#"{"summary":"Added greeting","validation_summary":"Verified","changed_files":[]}"#);
-                println!(r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":{turn_id_json},"status":"completed","items":[{{"type":"agentMessage","text":{output}}}]}}}}}}"#);
+                let output = json_string(
+                    r#"{"summary":"Added greeting","validation_summary":"Verified","changed_files":[]}"#,
+                );
+                println!(
+                    r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":{turn_id_json},"status":"completed","items":[{{"type":"agentMessage","text":{output}}}]}}}}}}"#
+                );
                 continue;
             }
             if mode == "async-workflow" && line.contains("User answers to harness questions") {
-                for expected in ["Which greeting?", "Welcome", "What punctuation?", "Two dots"] {
+                for expected in [
+                    "Which greeting?",
+                    "Welcome",
+                    "What punctuation?",
+                    "Two dots",
+                ] {
                     assert!(line.contains(expected));
                 }
                 if line.contains("non-empty Markdown artifact") {
-                    println!(r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":{turn_id_json},"status":"completed","items":[{{"type":"plan","text":"Use Welcome with two dots"}},{{"type":"agentMessage","text":"Summary"}}]}}}}}}"#);
+                    println!(
+                        r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":{turn_id_json},"status":"completed","items":[{{"type":"plan","text":"Use Welcome with two dots"}},{{"type":"agentMessage","text":"Summary"}}]}}}}}}"#
+                    );
                 } else {
                     write_success_codex_turn(&mut stdout, mode, &turn_id);
                 }
@@ -783,12 +850,16 @@ fn run_fake_codex_app_server(mode: &str) {
             interrupted = true;
             eprintln!("turn interrupt received");
             if mode == "async-race" {
-                println!(r#"{{"id":{id},"error":{{"code":-32600,"message":"turn already completed"}}}}"#);
+                println!(
+                    r#"{{"id":{id},"error":{{"code":-32600,"message":"turn already completed"}}}}"#
+                );
             } else {
                 writeln!(stdout, "{{\"id\":{},\"result\":{{}}}}", id).unwrap();
                 if mode == "async-interrupt" || mode == "async-workflow" {
                     assert!(line.contains("turn_fake_1"));
-                    println!(r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":"turn_fake_1","items":[{ASYNC_ITEM}],"status":"interrupted"}}}}}}"#);
+                    println!(
+                        r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":"turn_fake_1","items":[{ASYNC_ITEM}],"status":"interrupted"}}}}}}"#
+                    );
                 }
             }
         } else if line.contains("\"method\":\"thread/unsubscribe\"") {
@@ -803,23 +874,40 @@ fn scripted_acp_plan(record_path: &Path) {
     let script = std::fs::read_to_string(record_path.with_extension("script")).unwrap();
     let path = record_path.with_extension("requests");
     let previous = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut replies = script.lines().skip(previous.lines().filter(|s| s.contains("\"session/prompt\"")).count());
-    let mut requests = OpenOptions::new().create(true).append(true).open(path).unwrap();
+    let mut replies = script.lines().skip(
+        previous
+            .lines()
+            .filter(|s| s.contains("\"session/prompt\""))
+            .count(),
+    );
+    let mut requests = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
     for request in std::io::stdin().lock().lines() {
         let request = request.unwrap();
         writeln!(requests, "{request}").unwrap();
         let id = json_id(&request);
         let result = match json_string_field(&request, "method").as_deref() {
-            Some("initialize") => r#"{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}"#,
-            Some("session/new" | "session/resume") => r#"{"sessionId":"interview","modes":{"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}}"#,
+            Some("initialize") => {
+                r#"{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}"#
+            }
+            Some("session/new" | "session/resume") => {
+                r#"{"sessionId":"interview","modes":{"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}}"#
+            }
             Some("session/set_mode") => "{}",
             Some("session/prompt") => {
                 let reply = replies.next().expect("unexpected automatic retry");
                 if reply == "null" {
                     return;
                 }
-                println!(r#"{{"method":"session/update","params":{{"sessionId":"interview","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":{reply}}}}}}}}}"#);
-                println!(r#"{{"method":"session/update","params":{{"sessionId":"interview","update":{{"sessionUpdate":"usage_update","usage":{{"inputTokens":7,"outputTokens":3}}}}}}}}"#);
+                println!(
+                    r#"{{"method":"session/update","params":{{"sessionId":"interview","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":{reply}}}}}}}}}"#
+                );
+                println!(
+                    r#"{{"method":"session/update","params":{{"sessionId":"interview","update":{{"sessionUpdate":"usage_update","usage":{{"inputTokens":7,"outputTokens":3}}}}}}}}"#
+                );
                 r#"{"stopReason":"end_turn"}"#
             }
             Some("session/cancel") => break,
@@ -837,49 +925,35 @@ fn replay_acp_questions(record_path: &Path) {
         let id = json_id(&request);
         let result = match json_string_field(&request, "method").as_deref() {
             Some("initialize") => r#"{"protocolVersion":1,"agentCapabilities":{}}"#,
-            Some("session/new") if stream.is_some() => r#"{"sessionId":"plan","configOptions":[{"id":"model","currentValue":"gemini-4-neon"}]}"#,
-            Some("session/new") => r#"{"sessionId":"plan","modes":{"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}}"#,
+            Some("session/new") if stream.is_some() => {
+                r#"{"sessionId":"plan","configOptions":[{"id":"model","currentValue":"gemini-4-neon"}]}"#
+            }
+            Some("session/new") => {
+                r#"{"sessionId":"plan","modes":{"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}}"#
+            }
             Some("session/set_mode") => "{}",
             Some("session/prompt") => {
-                for (index, form) in include_str!("antigravity-plan-questions.jsonl").lines().enumerate() {
+                for (index, form) in include_str!("antigravity-plan-questions.jsonl")
+                    .lines()
+                    .enumerate()
+                {
                     if let (1, Some(text)) = (index, &stream) {
-                        println!(r#"{{"method":"session/update","params":{{"sessionId":"plan","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{text}"}}}}}}}}"#);
+                        println!(
+                            r#"{{"method":"session/update","params":{{"sessionId":"plan","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{text}"}}}}}}}}"#
+                        );
                     }
                     println!("{form}");
                     writeln!(replies, "{}", lines.next().expect("ACP form reply")).unwrap();
                 }
-                println!(r#"{{"method":"session/update","params":{{"sessionId":"plan","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Questions answered."}}}}}}}}"#);
+                println!(
+                    r#"{{"method":"session/update","params":{{"sessionId":"plan","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Questions answered."}}}}}}}}"#
+                );
                 r#"{"stopReason":"end_turn"}"#
             }
             _ => panic!("unexpected ACP message: {request}"),
         };
         println!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#);
     }
-}
-
-#[cfg(windows)]
-fn run_status_line(settings: &str, sample: &str) {
-    let settings = std::fs::read_to_string(settings).unwrap();
-    let script = json_string_field(&settings.replace(": ", ":"), "command").unwrap();
-    // The callback executable is libtest. Select the test that runs Forgra's
-    // callback while keeping agy's cmd expansion and the configured script.
-    let exe = env::var("FORGRA_AGY_CALLBACK").unwrap();
-    let mut child = std::process::Command::new("cmd.exe")
-        .args(["/d", "/c", &script])
-        .env(
-            "FORGRA_AGY_CALLBACK",
-            format!("{exe} --ignored --exact antigravity_limits::tests::windows_status_line"),
-        )
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(sample.as_bytes())
-        .unwrap();
-    assert!(child.wait().unwrap().success());
 }
 
 fn agy_quota_probe(args: &[String], record: &Path) {
@@ -893,25 +967,6 @@ fn agy_quota_probe(args: &[String], record: &Path) {
         thread::sleep(Duration::from_secs(30));
         return;
     }
-    if args.first().is_some_and(|arg| arg == "--settings") {
-        assert!(Path::new(&args[1]).is_file());
-        if scenario == "slow-fallback" {
-            thread::sleep(Duration::from_secs(3));
-            return;
-        }
-        let sample = r#"{"quota":{"gemini-argon-wtu-weekly":{"remaining_fraction":0.93}}}"#;
-        #[cfg(windows)]
-        run_status_line(&args[1], sample);
-        #[cfg(not(windows))]
-        {
-            let output = std::path::PathBuf::from(env::var_os("FORGRA_AGY_QUOTA_OUTPUT").unwrap());
-            let pending = output.with_extension("tmp");
-            std::fs::write(&pending, sample).unwrap();
-            std::fs::rename(pending, output).unwrap();
-        }
-        thread::sleep(Duration::from_secs(30));
-        return;
-    }
     assert_eq!(args, ["usage", "--json"]);
     assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
     match scenario.as_str() {
@@ -922,13 +977,13 @@ fn agy_quota_probe(args: &[String], record: &Path) {
             return print!(
                 "{}",
                 r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[[[{"id":"gemini-5h","remaining_fraction":1}]]]}}}"#
-            )
+            );
         }
         "no-buckets" => {
             return print!(
                 "{}",
                 r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}"#
-            )
+            );
         }
         "unsupported" => eprintln!("Error: unknown command 'usage'."),
         "flag" => println!("flag provided but not defined: -json"),
@@ -961,7 +1016,10 @@ fn main() {
     #[cfg(windows)]
     if harness == "agy" && matches!(mode.as_str(), "agy-quota" | "console-probe") {
         // The real updater can create a new console even inside a hidden one.
-        assert_eq!(env::var("AGY_CLI_DISABLE_AUTO_UPDATE").as_deref(), Ok("true"));
+        assert_eq!(
+            env::var("AGY_CLI_DISABLE_AUTO_UPDATE").as_deref(),
+            Ok("true")
+        );
     }
     #[cfg(windows)]
     if mode == "console-probe" {

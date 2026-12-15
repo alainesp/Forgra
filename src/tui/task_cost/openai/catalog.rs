@@ -60,12 +60,6 @@ pub(super) const MODELS: &[Model] = &[
         (Flex, Split(writes(1.0, 0.1, 1.25, 2.5, 5.0), writes(2.0, 0.2, 2.5, 5.0, 7.5))),
         (Fast, Split(writes(4.0, 0.4, 5.0, 10.0, 20.0), writes(8.0, 0.8, 10.0, 20.0, 30.0))),
     ]),
-    model(&["gpt-5.6-sol", "gpt-5.6", "gpt-daybreak-blue-latest"], &[
-        (Standard, Split(writes(4.0, 0.4, 5.0, 10.0, 20.0), writes(8.0, 0.8, 10.0, 20.0, 30.0))),
-        (Batch, Split(writes(2.0, 0.2, 2.5, 5.0, 10.0), writes(4.0, 0.4, 5.0, 10.0, 15.0))),
-        (Flex, Split(writes(2.0, 0.2, 2.5, 5.0, 10.0), writes(4.0, 0.4, 5.0, 10.0, 15.0))),
-        (Fast, Split(writes(8.0, 0.8, 10.0, 20.0, 40.0), writes(16.0, 1.6, 20.0, 40.0, 60.0))),
-    ]).promotion(Promotion::LastVerifiedUntil(PricingPeriod::SolPromotionEnded)),
     model(&["gpt-5.6-terra"], &[
         (Standard, Split(writes(2.0, 0.2, 2.5, 5.0, 12.0), writes(4.0, 0.4, 5.0, 10.0, 18.0))),
         (Batch, Split(writes(1.0, 0.1, 1.25, 2.5, 6.0), writes(2.0, 0.2, 2.5, 5.0, 9.0))),
@@ -127,27 +121,6 @@ pub(super) const MODELS: &[Model] = &[
         (Flex, Flat(cached(0.625, 0.0625, 5.0))),
         (Fast, Flat(cached(2.5, 0.25, 20.0))),
     ]),
-    model(&["gpt-5", "gpt-5-2025-08-07"], &[
-        (Standard, Flat(cached(1.25, 0.125, 10.0))),
-        (Batch, Flat(cached(0.625, 0.0625, 5.0))),
-        (Flex, Flat(cached(0.625, 0.0625, 5.0))),
-        (Fast, Flat(cached(2.5, 0.25, 20.0))),
-    ]),
-    model(&["gpt-5-mini", "gpt-5-mini-2025-08-07"], &[
-        (Standard, Flat(cached(0.25, 0.025, 2.0))),
-        (Batch, Flat(cached(0.125, 0.0125, 1.0))),
-        (Flex, Flat(cached(0.125, 0.0125, 1.0))),
-        (Fast, Flat(cached(0.45, 0.045, 3.6))),
-    ]),
-    model(&["gpt-5-nano", "gpt-5-nano-2025-08-07"], &[
-        (Standard, Flat(cached(0.05, 0.005, 0.4))),
-        (Batch, Flat(cached(0.025, 0.0025, 0.2))),
-        (Flex, Flat(cached(0.025, 0.0025, 0.2))),
-    ]),
-    model(&["gpt-5-pro", "gpt-5-pro-2025-10-06"], &[
-        (Standard, Flat(uncached(15.0, 120.0))),
-        (Batch, Flat(uncached(7.5, 60.0))),
-    ]),
     model(&["gpt-4.1", "gpt-4.1-2025-04-14"], &[
         (Standard, Flat(cached(2.0, 0.5, 8.0))),
         (Batch, Flat(uncached(1.0, 4.0))),
@@ -167,16 +140,6 @@ pub(super) const MODELS: &[Model] = &[
         (Standard, Flat(cached(0.15, 0.075, 0.6))),
         (Batch, Flat(uncached(0.075, 0.3))),
         (Fast, Flat(cached(0.25, 0.125, 1.0))),
-    ]),
-    model(&["o3-pro", "o3-pro-2025-06-10"], &[
-        (Standard, Flat(uncached(20.0, 80.0))),
-        (Batch, Flat(uncached(10.0, 40.0))),
-    ]),
-    model(&["o3", "o3-2025-04-16"], &[
-        (Standard, Flat(cached(2.0, 0.5, 8.0))),
-        (Batch, Flat(uncached(1.0, 4.0))),
-        (Flex, Flat(cached(1.0, 0.25, 4.0))),
-        (Fast, Flat(cached(3.5, 0.875, 14.0))),
     ]),
 
     // Specialized model pricing tables.

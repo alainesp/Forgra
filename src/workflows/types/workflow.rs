@@ -7,6 +7,7 @@ use serde_json::Value;
 use super::graph::WorkflowGraph;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct HarnessImageAttachment {
     pub name: String,
     #[schemars(with = "String")]
@@ -20,6 +21,7 @@ pub struct HarnessImageAttachment {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WorkflowInput {
     pub user_prompt: String,
     #[schemars(with = "String", description = "Target repository or directory path")]

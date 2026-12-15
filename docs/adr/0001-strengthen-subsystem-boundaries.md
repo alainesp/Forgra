@@ -91,8 +91,8 @@ ADR; a required public change needs a separate decision and focused compatibilit
 - The strict wire shape, path, read/validate/update transaction, and atomic persistence for
   `.forgra/tui.json` belong to runtime configuration. TUI runtime interpretation remains in `tui`;
   connector normalization, defaults, trust, and provider behavior remain in `connectors`. The same
-  document owner also provides the existing GitHub partial projection and automation best-effort
-  projection without applying strict full-document validation to either compatibility path.
+  document owner validates the entire document before returning settings for tracker capacity
+  or automation delivery. Missing documents use defaults.
 - `connectors` must not call into `tui`, and runtime configuration must not import `connectors`,
   `github`, or `tui`. The document-local connector wire types remain crate-private; the existing
   public connector and GitHub types remain defined at their current public paths.
@@ -128,8 +128,8 @@ The queue/task-runner owner pair becomes one-way, and TUI/connector configuratio
 cycle. Git isolation and task tests gain the policy already described by their ownership names.
 Automation prompt validation and prompt-catalog presentation use one vocabulary.
 
-The configuration slice is a broad source move even though behavior is unchanged. It must preserve
-the durable shape, existing public paths, and both permissive read projections exactly. The
+The configuration slice moves document ownership into runtime configuration. Current readers
+validate the entire document before using its settings. The
 run-test slice touches recovery metadata and queue rework, so its risk is higher than its line count
 and it is deliberately last. The neutral reset primitive also serves review rework and cannot become
 test policy. More code may become crate-private after consumers are rerouted, but this ADR does not
@@ -236,25 +236,15 @@ current callers.
   composer, scheduler, and onboarding behavior. Make `connectors/config.rs` read or replace only the
   `connectors` section and then apply connector-owned canonicalization. Preserve the current TUI
   fallback and warning when strict parsing fails.
-- Route `github::read_tui_max_active_tasks` through a crate-private compatibility projection in the
-  document owner while preserving that public function as a wrapper. Move its current
-  `RawTuiConfig`/`RawTaskConfig` projection intact: a missing file, `tasks`, or `max_active` remains
-  `None`; unknown top-level and `tasks` fields remain accepted; malformed JSON and wrong
-  root/`tasks`/`max_active` types remain errors, and non-`NotFound` I/O failures remain errors, with
-  the existing `reading {path}` or `parsing {path}` context. This projection must not call the strict
-  full-document validator.
-- Route `automation::tasks::read_remote_push_after_task_delivery` through a separate crate-private
-  best-effort projection in the document owner. Preserve its current untyped `Value` semantics:
-  missing, unreadable, or malformed files and absent or non-boolean target fields return `false`;
-  unknown or invalid unrelated fields are ignored; and no warning or error is surfaced. This
-  projection also must not call the strict full-document validator.
+- Route GitHub task limits and automation push settings through the same validated document.
+  Use normal defaults for missing files and propagate errors for invalid files.
 - Preserve `forgra::tui::tui_config_path` and `github::read_tui_max_active_tasks` by re-export or
   forwarding wrapper, and leave all connector and GitHub wire type definitions at their existing
   public paths. Do not change serialized field names, defaults, strict-reader unknown-field
   rejection, TUI warnings, or any existing read/parse error context.
 - Move or add focused tests beside the document owner for strict nested rejection, invalid-existing
-  file refusal, atomic write failure, unrelated-field preservation, GitHub's permissive unknown-field
-  and typed-error behavior, and automation's silent-false behavior for malformed or mistyped input.
+  file refusal, atomic write failure, unrelated-field preservation, and rejection of invalid
+  documents by GitHub and automation.
   Add a connector regression that writes an unknown theme, records the exact bytes, calls
   `save_connector_config`, and verifies both an error and byte-identical contents. Add a compile-time
   integration test in `tests/public_api.rs` that names the five public connector configuration
@@ -270,8 +260,7 @@ current callers.
   connector wire families in runtime config `0 -> 1`; production document-access owner locations
   `4 -> 1`; `.forgra/tui.json` production file-name/path spellings (three constants plus one literal)
   `4 -> 1`; strict full-document read/update families `2 -> 1`; strict semantic-validator families
-  `1 -> 1`, with ownership `tui 1 -> 0` and `runtime_config 0 -> 1`; permissive projection behavior
-  families `2 -> 2`, with their owner locations `2 -> 1`; public API changes `0 -> 0`.
+  `1 -> 1`, with ownership `tui 1 -> 0` and `runtime_config 0 -> 1`.
 
 This slice must not touch TUI state (`tui-state.json`), scheduler behavior, connector credentials,
 or provider HTTP behavior.
@@ -385,7 +374,7 @@ Each slice is source-only and has no durable-format migration, so it can be reve
 - Slice 1 rollback restores the prompt-catalog copy and private automation visibility together.
 - Slice 2 rollback restores the original document definitions and all four consumer routes together.
   Never roll back only the public forwarding paths, neutral connector conversions, one writer, or
-  one permissive projection, because that could split schema or compatibility policy.
+  one reader, because that could split schema policy.
 - Slice 3 rollback moves the complete working-directory helper family and both callers together.
 - Slice 4 rollback moves only the neutral primitive and all six unchanged callers back to
   `task_runner`; it does not alter either policy family.

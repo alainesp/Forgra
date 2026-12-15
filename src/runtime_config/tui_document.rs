@@ -516,8 +516,6 @@ struct RawWorkflowNodeOverride {
     skill: RawSkillOverride,
     commands: Option<Vec<Vec<String>>>,
     automation: Option<String>,
-    #[serde(default, rename = "bypass")]
-    _legacy_bypass: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -714,7 +712,7 @@ fn validate_composer(raw: RawComposerConfig) -> Result<ValidatedComposerConfig> 
     };
     let interactive_harness = parse_interactive_harness(
         raw.interactive_harness.as_deref().unwrap_or("codex"),
-        "composer interactive harness",
+        "composer.interactive_harness",
     )?;
     let interactive_preset = match raw.interactive_preset.as_deref().unwrap_or("default") {
         "default" => InteractivePresetId::Default,
@@ -724,7 +722,7 @@ fn validate_composer(raw: RawComposerConfig) -> Result<ValidatedComposerConfig> 
     };
     let mut targets = BTreeMap::new();
     for (target, config) in raw.targets.unwrap_or_default() {
-        let harness = parse_interactive_harness(&target, "composer target")?;
+        let harness = parse_interactive_harness(&target, &format!("composer.targets.{target}"))?;
         if harness != InteractiveHarnessId::Codex && config.codex_service_tier.is_some() {
             bail!(
                 "composer target '{target}' sets codex_service_tier, but codex_service_tier is only valid for codex targets"
@@ -784,36 +782,16 @@ fn validate_workflow_overrides(
 ) -> Result<ValidatedWorkflowOverrides> {
     let mut workflows = BTreeMap::new();
     for (workflow_id, steps) in raw {
-        let workflow_id = workflow_id.trim();
-        if workflow_id.is_empty() {
-            bail!("workflow_overrides contains an empty workflow id");
+        if workflow_id.is_empty() || workflow_id.trim() != workflow_id {
+            bail!("workflow_overrides contains an invalid workflow id {workflow_id:?}");
         }
-        let mut steps = steps
-            .into_iter()
-            .map(|(id, node)| (id.trim().to_owned(), node))
-            .collect::<BTreeMap<_, _>>();
-        if workflow_id == "plan_implement_review"
-            && let Some(old) = steps.remove("checks")
-        {
-            if let Some(node) = steps.get_mut("tests") {
-                node.harness = node.harness.take().or(old.harness);
-                node.model = node.model.take().or(old.model);
-                node.effort = node.effort.take().or(old.effort);
-                node.codex_service_tier = node.codex_service_tier.or(old.codex_service_tier);
-                node.approval_policy = node.approval_policy.or(old.approval_policy);
-                node.commands = node.commands.take().or(old.commands);
-                node.automation = node.automation.take().or(old.automation);
-                if node.skill == RawSkillOverride::Inherit {
-                    node.skill = old.skill;
-                }
-            } else {
-                steps.insert("tests".into(), old);
-            }
+        if steps.contains_key("checks") {
+            bail!("workflow_overrides.{workflow_id}.checks is unsupported, use tests");
         }
         let mut validated_steps = BTreeMap::new();
         for (step_id, raw_override) in steps {
-            if step_id.is_empty() {
-                bail!("workflow_overrides.{workflow_id} contains an empty step id");
+            if step_id.is_empty() || step_id.trim() != step_id {
+                bail!("workflow_overrides.{workflow_id} contains an invalid step id {step_id:?}");
             }
             let harness = raw_override
                 .harness
@@ -824,7 +802,7 @@ fn validate_workflow_overrides(
                 })
                 .transpose()
                 .with_context(|| {
-                    format!("invalid workflow override for '{workflow_id}.{step_id}'")
+                    format!("invalid workflow_overrides.{workflow_id}.{step_id}.harness")
                 })?;
             if harness.is_some_and(|harness| harness.real_kind() != HarnessKind::Codex)
                 && raw_override.codex_service_tier.is_some()
@@ -843,7 +821,7 @@ fn validate_workflow_overrides(
             let automation = raw_override
                 .automation
                 .as_deref()
-                .map(|automation| match automation.trim() {
+                .map(|automation| match automation {
                     "manual" => Ok(StepAutomationMode::Manual),
                     "auto" => Ok(StepAutomationMode::Automatic),
                     other => bail!("unknown step automation mode '{other}'"),
@@ -878,7 +856,7 @@ fn validate_workflow_overrides(
             }
         }
         if !validated_steps.is_empty() {
-            workflows.insert(workflow_id.to_owned(), validated_steps);
+            workflows.insert(workflow_id, validated_steps);
         }
     }
     Ok(workflows)
@@ -898,12 +876,11 @@ fn validate_workflow_git_delivery(
 ) -> Result<BTreeMap<String, TaskDeliveryOptions>> {
     let mut workflows = BTreeMap::new();
     for (workflow_id, delivery) in raw {
-        let workflow_id = workflow_id.trim();
-        if workflow_id.is_empty() {
-            bail!("workflow_git_delivery contains an empty workflow id");
+        if workflow_id.is_empty() || workflow_id.trim() != workflow_id {
+            bail!("workflow_git_delivery contains an invalid workflow id {workflow_id:?}");
         }
         workflows.insert(
-            workflow_id.to_owned(),
+            workflow_id,
             TaskDeliveryOptions {
                 branch_mode: delivery.branch_mode,
                 push: delivery.push,
@@ -1023,9 +1000,11 @@ pub(crate) fn tui_config_path(base: &Utf8Path) -> Utf8PathBuf {
 pub(crate) fn read_strict(base: &Utf8Path) -> Result<Option<ValidatedTuiDocument>> {
     let path = tui_config_path(base);
     match fs::read_to_string(&path) {
-        Ok(text) => parse_and_validate_strict(&text).map(Some),
+        Ok(text) => parse_and_validate_strict(&text)
+            .map(Some)
+            .map_err(|error| anyhow!("parsing {path}: {error:#}")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error).with_context(|| format!("reading {path}")),
     }
 }
 
@@ -1055,7 +1034,7 @@ fn update_document(
     let mut root = match fs::read_to_string(&path) {
         Ok(text) => {
             parse_and_validate_strict(&text).map_err(|error| match context {
-                UpdateContext::Tui => error,
+                UpdateContext::Tui => anyhow!("parsing existing TUI config at {path}: {error:#}"),
                 UpdateContext::Connectors => {
                     anyhow!("parsing existing TUI config at {path}: {error:#}")
                 }
@@ -1072,7 +1051,8 @@ fn update_document(
         root.as_object_mut()
             .expect("strictly validated TUI document root is an object"),
     );
-    parse_and_validate_strict(&serde_json::to_string(&root)?)?;
+    parse_and_validate_strict(&serde_json::to_string(&root)?)
+        .map_err(|error| anyhow!("invalid settings for {path}: {error:#}"))?;
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("TUI file path has no parent: {path}"))?;
@@ -1170,73 +1150,15 @@ fn section_object<'a>(
         .expect("strict document section has an object shape")
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct PartialTuiConfig {
-    #[serde(default)]
-    tasks: Option<PartialTaskConfig>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct PartialTaskConfig {
-    max_active: Option<usize>,
-}
-
 pub(crate) fn read_tui_max_active_tasks(base: &Utf8Path) -> Result<Option<usize>> {
-    let path = tui_config_path(base);
-    match fs::read_to_string(&path) {
-        Ok(text) => {
-            let raw: PartialTuiConfig =
-                serde_json::from_str(&text).with_context(|| format!("parsing {path}"))?;
-            Ok(raw.tasks.and_then(|tasks| tasks.max_active))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("reading {path}")),
-    }
+    Ok(read_strict(base)?.and_then(|doc| doc.max_active_tasks))
 }
 
-pub(crate) fn read_remote_push_after_task_delivery(base: &Utf8Path) -> bool {
-    #[derive(Deserialize)]
-    struct GitPreferences {
-        git: JsonObject<ExplicitPush>,
-        #[serde(flatten)]
-        other_sections: BTreeMap<String, Value>,
-    }
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct ExplicitPush {
-        remote_push_after_task_delivery: bool,
-    }
-
-    fn misplaced_push(key: &str, value: &Value) -> bool {
-        key.split('.')
-            .any(|part| part == "remote_push_after_task_delivery")
-            || match value {
-                Value::Object(fields) => fields.iter().any(|(k, v)| misplaced_push(k, v)),
-                Value::Array(items) => items.iter().any(|v| misplaced_push("", v)),
-                _ => false,
-            }
-    }
-
-    match fs::read_to_string(tui_config_path(base)) {
-        Ok(text) => match parse_and_validate_strict(&text) {
-            Ok(document) => document.git.remote_push_after_task_delivery,
-            // Older workers accepted an explicit preference alongside unrelated settings.
-            Err(_) => serde_json::from_str::<JsonObject<GitPreferences>>(&text).is_ok_and(
-                |JsonObject(document)| {
-                    document.git.0.remote_push_after_task_delivery
-                        && !document
-                            .other_sections
-                            .iter()
-                            .any(|(k, v)| k.starts_with("git.") || misplaced_push(k, v))
-                },
-            ),
-        },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            GitConfig::default().remote_push_after_task_delivery
-        }
-        Err(_) => false,
-    }
+pub(crate) fn read_remote_push_after_task_delivery(base: &Utf8Path) -> Result<bool> {
+    Ok(read_strict(base)?
+        .map(|doc| doc.git)
+        .unwrap_or_default()
+        .remote_push_after_task_delivery)
 }
 
 #[cfg(test)]
@@ -1245,49 +1167,17 @@ mod tests {
     use crate::artifacts::set_before_persist_fault_hook;
 
     #[test]
-    fn tests_override_merges_before_validation_and_keeps_explicit_removals() {
-        let mut raw = json!({"workflow_overrides": {"plan_implement_review": {
-            "checks": {"commands":[["bad",""]], "skill":"old", "model":"legacy", "automation":"invalid"},
-            "tests": {"commands":[], "skill": null, "automation":"manual"},
-            "run_checks": {"model":"inactive"},
-            "run_tests": {"model":"inactive"}
-        }}});
-        let parsed = parse_and_validate_strict(&raw.to_string()).unwrap();
-        let nodes = &parsed.workflow_overrides["plan_implement_review"];
-        assert!(!nodes.contains_key("checks"));
-        assert_eq!(nodes["tests"].model.as_deref(), Some("legacy"));
-        assert_eq!(nodes["tests"].skill, Some(StepSkillOverride::None));
-        assert_eq!(nodes["tests"].commands, Some(vec![]));
-        for (old, new) in [("checks", " tests "), (" checks ", "tests")] {
-            let padded = raw
-                .to_string()
-                .replace("\"checks\"", &format!("\"{old}\""))
-                .replace("\"tests\"", &format!("\"{new}\""));
-            let parsed = parse_and_validate_strict(&padded).unwrap();
-            assert_eq!(&parsed.workflow_overrides["plan_implement_review"], nodes);
-        }
-        let nodes = &mut raw["workflow_overrides"]["plan_implement_review"];
-        nodes["tests"]["harness"] = json!("antigravity");
-        nodes["checks"]["codex_service_tier"] = json!("fast");
-        assert!(parse_and_validate_strict(&raw.to_string()).is_err());
-        raw["workflow_overrides"]["plan_implement_review"]["checks"] = json!({"commands": 42});
-        assert!(parse_and_validate_strict(&raw.to_string()).is_err());
+    fn checks_override_is_rejected_even_with_current_tests() {
+        assert!(
+            parse_and_validate_strict(
+                r#"{"workflow_overrides":{"plan_implement_review":{"checks":{},"tests":{}}}}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]
-    fn strict_validation_rejects_unknown_nested_fields() {
-        for value in [
-            json!({"footer": {"unknown": true}}),
-            json!({"composer": {"targets": {"codex": {"unknown": true}}}}),
-            json!({"connectors": {"trackers": {"github": {"provider": "github", "unknown": true}}}}),
-            json!({"workflow_overrides": {"ask": {"ask": {"unknown": true}}}}),
-        ] {
-            assert!(parse_and_validate_strict(&value.to_string()).is_err());
-        }
-    }
-
-    #[test]
-    fn legacy_workflow_override_bypass_field_is_ignored_while_preserving_other_overrides() {
+    fn bypass_is_rejected() {
         let parsed = parse_and_validate_strict(
             &json!({
                 "workflow_overrides": {
@@ -1303,15 +1193,8 @@ mod tests {
                 }
             })
             .to_string(),
-        )
-        .unwrap();
-        let steps = parsed
-            .workflow_overrides
-            .get("plan_implement_review")
-            .unwrap();
-        assert_eq!(steps.len(), 1);
-        assert_eq!(steps["plan"].model.as_deref(), Some("gpt-6.2-sol"));
-        assert!(!steps.contains_key("review"));
+        );
+        assert!(parsed.is_err());
     }
 
     #[test]
@@ -1372,7 +1255,7 @@ mod tests {
     }
 
     #[test]
-    fn max_active_projection_is_typed_but_permissive_about_unknown_fields() {
+    fn max_active_requires_valid_document() {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let path = tui_config_path(&root);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1381,7 +1264,7 @@ mod tests {
             r#"{"unknown":true,"tasks":{"unknown":true,"max_active":3}}"#,
         )
         .unwrap();
-        assert_eq!(read_tui_max_active_tasks(&root).unwrap(), Some(3));
+        assert!(read_tui_max_active_tasks(&root).is_err());
 
         fs::write(&path, r#"{"tasks":{"max_active":"three"}}"#).unwrap();
         let error = read_tui_max_active_tasks(&root).unwrap_err().to_string();
@@ -1395,11 +1278,14 @@ mod tests {
     fn remote_push_defaults_on_only_for_absent_settings() {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let path = tui_config_path(&root);
-        assert!(read_remote_push_after_task_delivery(&root));
+        assert!(read_remote_push_after_task_delivery(&root).unwrap());
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         for text in ["{}", r#"{"git":{}}"#] {
             fs::write(&path, text).unwrap();
-            assert!(read_remote_push_after_task_delivery(&root), "{text}");
+            assert!(
+                read_remote_push_after_task_delivery(&root).unwrap(),
+                "{text}"
+            );
             assert!(
                 read_strict(&root)
                     .unwrap()
@@ -1417,7 +1303,7 @@ mod tests {
                 "github": {"enabled": true, "provider": "github", "pr_mode": "pull_request"}
             }}});
             fs::write(&path, config.to_string()).unwrap();
-            assert!(!read_remote_push_after_task_delivery(&root));
+            assert!(!read_remote_push_after_task_delivery(&root).unwrap());
             let document = read_strict(&root).unwrap().unwrap();
             assert!(!document.git.remote_push_after_task_delivery);
             assert_eq!(
@@ -1439,7 +1325,10 @@ mod tests {
             r#"{"git":{"unknown":true}}"#,
         ] {
             fs::write(&path, text).unwrap();
-            assert!(!read_remote_push_after_task_delivery(&root), "{text}");
+            assert!(
+                read_remote_push_after_task_delivery(&root).is_err(),
+                "{text}"
+            );
             assert!(read_strict(&root).is_err(), "{text}");
         }
         fs::write(
@@ -1447,10 +1336,10 @@ mod tests {
             r#"{"unknown":true,"git":{"remote_push_after_task_delivery":true}}"#,
         )
         .unwrap();
-        assert!(read_remote_push_after_task_delivery(&root));
+        assert!(read_remote_push_after_task_delivery(&root).is_err());
 
         fs::write(&path, [0xff]).unwrap();
-        assert!(!read_remote_push_after_task_delivery(&root));
+        assert!(read_remote_push_after_task_delivery(&root).is_err());
         assert!(read_strict(&root).is_err());
     }
 }

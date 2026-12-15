@@ -937,7 +937,7 @@ fn text_model_rates(
     };
     if provider == Provider::Anthropic {
         let model = normalize_model_id(model);
-        return anthropic::rates(&model, tier, input, period).map(|rates| (provider, rates));
+        return anthropic::rates(&model, tier, input).map(|rates| (provider, rates));
     }
     if !matches!(provider, Provider::Antigravity | Provider::Google) {
         return None;
@@ -954,7 +954,7 @@ fn text_model_rates(
         }
         candidates.into_iter().find_map(|candidate| {
             if provider == Provider::Antigravity && candidate.starts_with("claude-") {
-                return anthropic::rates(candidate, tier, input, period)
+                return anthropic::rates(candidate, tier, input)
                     .map(|rates| (Provider::Anthropic, rates));
             }
             if provider == Provider::Antigravity && !candidate.starts_with("gemini-") {
@@ -1082,41 +1082,6 @@ mod tests {
         use time::macros::datetime;
         for (model, provider, at, before, after) in [
             (
-                "claude-sonnet-4-5-20250929",
-                Provider::Anthropic,
-                datetime!(2026-11-30 0:00 UTC),
-                Some(3.),
-                None,
-            ),
-            (
-                "gemini-4-carbon",
-                Provider::Google,
-                datetime!(2026-12-01 0:00 UTC),
-                Some(2.),
-                Some(4.),
-            ),
-            (
-                "gemini-2.5-pro",
-                Provider::Google,
-                datetime!(2026-12-01 0:00 UTC),
-                Some(1.25),
-                Some(0.75),
-            ),
-            (
-                "gpt-5.6-sol",
-                Provider::OpenAi,
-                datetime!(2026-12-01 8:00 UTC),
-                Some(4.),
-                None,
-            ),
-            (
-                "gpt-5",
-                Provider::OpenAi,
-                datetime!(2026-12-11 0:00 UTC),
-                Some(1.25),
-                None,
-            ),
-            (
                 "gemini-3.7-flash",
                 Provider::Google,
                 datetime!(2027-01-01 0:00 UTC),
@@ -1206,12 +1171,12 @@ mod tests {
         let mut r = request_usage("gemini-4-carbon", "standard", 10_000, 0, Some(0), 0);
         assert_eq!(
             estimate(&r, Provider::Antigravity).text().as_deref(),
-            Some("~$0.02")
+            Some("~$0.04")
         );
         r.provider = Some("google".into());
         assert_eq!(
             estimate(&r, Provider::Antigravity).text().as_deref(),
-            Some("$0.02")
+            Some("$0.04")
         );
         r.cache_write_input_tokens = Some(1);
         assert_eq!(estimate(&r, Provider::Google).amount(), None);
@@ -1296,12 +1261,12 @@ mod tests {
                 .text()
                 .unwrap()
         };
-        assert_eq!(price(&snapshot), "≈$0.37");
+        assert_eq!(price(&snapshot), "\u{2248}$0.47");
         snapshot.prompts.get_mut(&1).unwrap()[1].input_tokens = Some(0);
-        assert_eq!(price(&snapshot), "≈$0.25");
+        assert_eq!(price(&snapshot), "\u{2248}$0.35");
         snapshot.prompts.get_mut(&1).unwrap()[1].output_tokens = Some(10_000);
         snapshot.reported_usd = Some(0.02);
-        assert_eq!(price(&snapshot), "~$0.10");
+        assert_eq!(price(&snapshot), "~$0.20");
 
         snapshot.reported_usd = None;
         let parts = snapshot.prompts.get_mut(&1).unwrap();
@@ -1309,7 +1274,7 @@ mod tests {
         parts[0].output_tokens = Some(0);
         parts[1].input_tokens = None;
         parts[1].output_tokens = None;
-        assert_eq!(price(&snapshot), "≈$0.10");
+        assert_eq!(price(&snapshot), "\u{2248}$0.20");
     }
 
     #[test]
@@ -1340,7 +1305,7 @@ mod tests {
                 .text()
                 .unwrap()
         };
-        assert_eq!(price(&snapshot), "≈$0.22+");
+        assert_eq!(price(&snapshot), "\u{2248}$0.32+");
         snapshot.reported_usd = Some(0.01);
         assert_eq!(price(&snapshot), "$0.01");
     }
@@ -1449,10 +1414,6 @@ mod tests {
             (
                 "gpt-6-astra",
                 TokenRates::with_cache_writes(10.00, 1.00, 12.50, 25.00, 50.00),
-            ),
-            (
-                "gpt-5.6-sol",
-                TokenRates::with_cache_writes(4.00, 0.40, 5.00, 10.00, 20.00),
             ),
             (
                 "gpt-5.6-terra",
@@ -2140,7 +2101,6 @@ mod tests {
             ("gpt-5.5", "standard", 100_000, 0.5),
             ("gpt-4o-2024-08-06", "priority", 100_000, 0.425),
             ("gpt-5.5", "priority", 272_000, 3.4),
-            ("gpt-5-mini", "fast", 100_000, 0.045),
             ("gpt-5.4-nano", "batch", 100_000, 0.01),
         ] {
             let result = verified(model, tier, input);
@@ -2188,10 +2148,8 @@ mod tests {
             assert_cost(after.amount(), list);
             assert!(!after.is_incomplete());
         }
-        for (id, boundary, cost) in [
-            ("gpt-5.6", datetime!(2026-12-01 08:00 UTC), 0.4),
-            ("gpt-6.2-astra-law", datetime!(2027-01-01 08:00 UTC), 0.8),
-        ] {
+        {
+            let (id, boundary, cost) = ("gpt-6.2-astra-law", datetime!(2027-01-01 08:00 UTC), 0.8);
             let before = result_at(id, "standard", boundary - time::Duration::NANOSECOND);
             let after = result_at(id, "standard", boundary);
             assert_cost(before.amount(), cost);

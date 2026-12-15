@@ -97,10 +97,6 @@ impl TuiApp {
         self.open_queue_tab_targeting(QueueOpenTarget::FirstBlocker);
     }
 
-    pub(super) fn open_queue_tab_for_task_delivery(&mut self, task_id: Uuid) -> bool {
-        self.open_queue_tab_targeting(QueueOpenTarget::TaskDelivery(task_id))
-    }
-
     pub(super) fn open_queue_tab_for_outstanding_task_delivery(&mut self, task_id: Uuid) -> bool {
         self.open_queue_tab_targeting(QueueOpenTarget::OutstandingTaskDelivery(task_id))
     }
@@ -129,13 +125,6 @@ impl TuiApp {
 
     fn queue_target_index(&self, target: QueueOpenTarget) -> Option<usize> {
         match target {
-            QueueOpenTarget::TaskDelivery(task_id) => self.queue_items.iter().position(|item| {
-                task_delivery_queue_item_matches(item, task_id)
-                    && !matches!(
-                        item.status,
-                        QueueItemStatus::Cancelled | QueueItemStatus::Reworked
-                    )
-            }),
             QueueOpenTarget::OutstandingTaskDelivery(task_id) => {
                 self.queue_items.iter().position(|item| {
                     task_delivery_queue_item_matches(item, task_id)
@@ -232,7 +221,6 @@ impl TuiApp {
 
 #[derive(Debug, Clone, Copy)]
 enum QueueOpenTarget {
-    TaskDelivery(Uuid),
     OutstandingTaskDelivery(Uuid),
     FirstBlocker,
 }
@@ -240,7 +228,7 @@ enum QueueOpenTarget {
 impl QueueOpenTarget {
     fn requires_match(self) -> bool {
         match self {
-            QueueOpenTarget::TaskDelivery(_) | QueueOpenTarget::OutstandingTaskDelivery(_) => true,
+            QueueOpenTarget::OutstandingTaskDelivery(_) => true,
             QueueOpenTarget::FirstBlocker => false,
         }
     }

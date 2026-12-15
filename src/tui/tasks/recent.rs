@@ -35,6 +35,7 @@ pub(in crate::tui) fn load_recent_tasks_cached(
     }
 
     let mut tasks = Vec::new();
+    let mut skipped = Vec::new();
     let mut seen_metadata_paths = BTreeSet::new();
     for entry in fs::read_dir(&tasks_dir).with_context(|| format!("reading {tasks_dir}"))? {
         let entry = entry?;
@@ -48,9 +49,15 @@ pub(in crate::tui) fn load_recent_tasks_cached(
             continue;
         }
         seen_metadata_paths.insert(metadata_path.clone());
-        if let Some(task) = load_recent_task_at_path_cached(task_dir, metadata_path, cache)? {
+        if let Some(task) = load_recent_task_at_path_cached(task_dir, metadata_path.clone(), cache)?
+        {
             tasks.push(task);
+        } else {
+            skipped.push(metadata_path);
         }
+    }
+    if !skipped.is_empty() {
+        tracing::warn!("skipped {} task records: {skipped:?}", skipped.len());
     }
     cache
         .entries
@@ -59,7 +66,7 @@ pub(in crate::tui) fn load_recent_tasks_cached(
     Ok(tasks)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(in crate::tui) fn load_recent_task_from_dir_cached(
     task_id: Uuid,
     task_dir: Utf8PathBuf,

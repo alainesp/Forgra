@@ -14,6 +14,7 @@ pub(in crate::tui) struct SemanticTranscriptSource {
     pub(in crate::tui) events: Vec<TranscriptEvent>,
     pub(in crate::tui) warning: Option<String>,
     pub(in crate::tui::tasks) event_offsets: Vec<usize>,
+    pub(in crate::tui::tasks) terminal_bytes: Option<Vec<u8>>,
 }
 
 pub(in crate::tui) enum TranscriptAwareContent {
@@ -170,16 +171,12 @@ fn semantic_transcript_content(
     let (body, records) = source.split_at_checked(body_len).unwrap_or(("", source));
     let decoded = decode_transcript_events_lossy(records);
     let header_has_semantic = transcript_source_has_semantic_markers(header);
-    let partial_v2_tail = tail_start != 0
-        && body.is_empty()
-        && (looks_like_partial_v2_tail(source)
-            || skip != 0 && std::str::from_utf8(bytes).is_ok_and(looks_like_partial_v2_tail));
-    if decoded.is_none() && !header_has_semantic && (!partial_v2_tail || incomplete_character) {
+    if decoded.is_none() && !header_has_semantic {
         return None;
     }
 
     let mut decoded = decoded.unwrap_or_default();
-    decoded.had_omissions |= incomplete_character || partial_v2_tail;
+    decoded.had_omissions |= incomplete_character;
     for offset in &mut decoded.event_offsets {
         *offset = source_offset.wrapping_add(body.len()).wrapping_add(*offset);
     }
@@ -191,12 +188,36 @@ fn semantic_transcript_content(
         decoded.events.insert(0, TranscriptEvent::agent(body));
     }
 
+    // A terminal escape sequence can span stdout and stderr records. Keep
+    // the original payload for the terminal parser only, before sanitizing
+    // the semantic events used for copying and Markdown previews.
+    let terminal_bytes = (!decoded.had_omissions
+        && decoded.events.iter().all(|event| match event {
+            TranscriptEvent::Agent { .. } => true,
+            TranscriptEvent::ToolOutput { method, .. } => {
+                method.as_deref() == Some("harness/stderr")
+            }
+            TranscriptEvent::ToolCall { .. } => false,
+        })
+        && decoded
+            .events
+            .iter()
+            .any(|event| contains_terminal_controls(event.body().as_bytes())))
+    .then(|| {
+        decoded
+            .events
+            .iter()
+            .flat_map(|event| event.body().bytes())
+            .collect()
+    });
+
     for event in &mut decoded.events {
         *event.body_mut() = sanitize_plain_text(event.body());
     }
     Some(SemanticTranscriptSource {
         events: decoded.events,
         event_offsets: decoded.event_offsets,
+        terminal_bytes,
         warning: decoded
             .had_omissions
             .then(|| TRANSCRIPT_RECORD_OMISSION_WARNING.to_owned()),
@@ -215,19 +236,9 @@ fn utf8_prefix(bytes: &[u8]) -> Option<&str> {
     }
 }
 
-fn looks_like_partial_v2_tail(source: &str) -> bool {
-    let candidate = source
-        .split_once(crate::artifacts::TRANSCRIPT_END_MARKER)
-        .map_or(source, |(candidate, _)| candidate);
-    let candidate = candidate.trim();
-    candidate.len() >= 32 && candidate.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::artifacts::{
-        TaskTranscriptFormat, encode_transcript_event, encode_transcript_event_for_format,
-    };
+    use crate::artifacts::encode_transcript_event;
     use crate::test_support::temp_utf8_dir;
 
     use super::*;
@@ -311,35 +322,6 @@ mod tests {
         let text = String::from_utf8(replay.bytes).unwrap();
         assert!(text.contains("readable v3 tail"));
         assert!(!text.contains(TRANSCRIPT_RECORD_OMISSION_WARNING));
-    }
-
-    #[test]
-    fn earlier_v3_body_does_not_expose_a_later_aligned_v2_body() {
-        let (_temp, root) = temp_utf8_dir();
-        let path = root.join("transcript.md");
-        let first = encode_transcript_event(&TranscriptEvent::agent(
-            "a".repeat(SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT as usize),
-        ))
-        .unwrap();
-        let legacy = encode_transcript_event_for_format(
-            &TranscriptEvent::agent("z".repeat(64)),
-            TaskTranscriptFormat::LegacyV2,
-        )
-        .unwrap();
-        let after = encode_transcript_event(&TranscriptEvent::agent("after")).unwrap();
-        fs::write(&path, format!("{first}{legacy}{after}")).unwrap();
-
-        let (_, hex_body) = legacy.split_once('\n').unwrap();
-        let limit = (hex_body.len() + after.len()) as u64;
-        let source = semantic(
-            read_transcript_aware_tail(&path, limit, SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT).unwrap(),
-        );
-        assert_eq!(source.events, [TranscriptEvent::agent("after")]);
-        assert_eq!(source.event_offsets, [first.len() + legacy.len()]);
-        assert_eq!(
-            source.warning.as_deref(),
-            Some(TRANSCRIPT_RECORD_OMISSION_WARNING)
-        );
     }
 
     #[test]

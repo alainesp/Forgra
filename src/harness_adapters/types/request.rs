@@ -124,6 +124,7 @@ impl From<CodexServiceTier> for CodexServiceTierOverride {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HarnessOptions {
     pub model: Option<String>,
     pub effort: Option<String>,

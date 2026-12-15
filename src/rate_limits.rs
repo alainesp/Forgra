@@ -280,7 +280,6 @@ pub(crate) fn parse_codex_rate_limit_payload(value: &Value) -> Result<ProviderRa
         .is_some_and(is_non_empty_json_value);
     let reset_credits = root
         .get("rateLimitResetCredits")
-        .or_else(|| source.get("rateLimitResetCredits"))
         .map(CodexResetCredits::from_payload)
         .unwrap_or_default();
     let windows = parse_codex_limit_windows(source);
@@ -1110,23 +1109,6 @@ mod tests {
                 rfc3339_epoch("2026-07-17T12:00:00Z"),
                 rfc3339_epoch("2026-07-18T12:00:00Z")
             ]
-        );
-    }
-
-    #[test]
-    fn codex_parser_uses_nested_reset_credits_as_legacy_fallback() {
-        let mut payload = codex_payload(12.0, 34.0);
-        payload["result"]["rateLimitsByLimitId"]["codex"]["rateLimitResetCredits"] = json!({
-            "availableCount": 1,
-            "credits": [{ "expiresAt": 1_784_294_400_i64 }]
-        });
-
-        let parsed = parse_codex_rate_limit_payload(&payload).unwrap();
-
-        assert_eq!(parsed.reset_credits.available_count(), Some(1));
-        assert_eq!(
-            parsed.reset_credits.expiries_at_epoch_secs(),
-            [1_784_294_400]
         );
     }
 

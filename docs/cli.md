@@ -79,9 +79,9 @@ For Antigravity, doctor checks that `agy acp --help` succeeds. This capability c
 
 Both `task create` and `task run` accept `--input-file <path>` for additional JSON, repeated `--label` and `--depends-on` flags, and `--jobs` (default `1`). Run `task start` from the task’s repository. See [execution order](workflows.md#task-lifecycle).
 
-Use the exact saved step ID from `forgra task show <task_id>` for both `task retry-step` and `task answer`. Dashboard and Archived Tasks cards display both the current `tests` ID and the legacy `checks` ID as **tests**. Other TUI views label both **Tests**. For `task answer`, the ID must belong to the pending question. A mismatch fails before execution or any task status change. Neither `task checks migrate` nor `task tests migrate` exists.
+Use the exact current step ID from `forgra task show <task_id>` for retry and answer operations. Workspace scans report skipped counts and paths separately from successful JSON output. Direct access reports unsupported formats. Malformed JSON may be quarantined. Unsupported records remain untouched and block dependent tasks.
 
-For two-step Ask tasks, retrying `plan` also regenerates the answer. Retrying `ask` alone reuses the latest completed plan. Saved one-step Ask tasks retain their original behavior.
+For two-step Ask tasks, retrying `plan` also regenerates the answer. Retrying `ask` alone reuses the latest completed plan.
 
 Existing tasks keep their saved workflow tests on start, resume, and retry. Changing `queue.tests` affects [delivery](worktrees.md#delivery-phases). To run different workflow tests, edit the **Tests** commands in the [TUI composer](workflows.md#built-in-workflows) and launch a fresh task there.
 
@@ -117,7 +117,7 @@ Queue execution is intentionally not exposed as a general manual drain command. 
 
 | Command | Purpose and class | Safety or recovery semantics |
 | --- | --- | --- |
-| `forgra trust codex` | Acknowledges each dangerous Codex repository profile. **Local.** | Replaces `.git/info/forgra-codex-trust.json` with a `profiles` map of current dangerous profile fingerprints, removing stale entries. Safe configurations do nothing. Only matching fingerprints grant trust. Recognized legacy records can be replaced. Unknown or malformed records block updates and remain intact. CLI and TUI writers share a persistent `.git/info/forgra-codex-trust.lock` file and retry for up to 250 ms before reporting a busy writer. |
+| `forgra trust codex` | Acknowledges each dangerous Codex repository profile. **Local.** | Replaces `.git/info/forgra-codex-trust.json` with a `profiles` map of current dangerous profile fingerprints, removing stale entries. Safe configurations do nothing. Only matching fingerprints grant trust. Unsupported or malformed records block updates and remain intact. CLI and TUI writers share a persistent `.git/info/forgra-codex-trust.lock` file and retry for up to 250 ms before reporting a busy writer. |
 | `forgra trust jira-host <site_url>` | Trusts a custom Jira HTTPS origin for this repository. **Local.** | Atlassian Cloud tenant origins are pre-trusted. Custom origins are normalized and stored in `.git/info/forgra-jira-host-trust.json` before credentials are read. |
 | `forgra github sync` | Syncs the configured GitHub tracker connector. **Inspect / Local / Prepare.** | A missing or disabled connector returns a disabled report without reading a token. Enabled sync can update Backlog state and prepare trusted auto-start tasks. TUI sync covers all enabled tracker providers. |
 | `forgra github issue create --backlog-id <id>` | Creates or returns a GitHub issue for a local Backlog item. **Remote mutation / Local.** | The CLI constructs the authenticated client even for an existing GitHub link. It reuses that link and refuses a different provider’s link. See [concurrent creation](connectors.md#concurrent-changes). |

@@ -7,8 +7,8 @@ pub(super) fn rates(id: &str, tier: &str, input: u64, period: PricingPeriod) -> 
     let id = match id {
         "gemini-3.7-flash" => "gemini-3.8-flash",
         "gemini-3.5-flash" => "gemini-3.6-flash",
-        "gemini-2.5-pro" if period >= PricingPeriod::DecemberRates => "gemini-3.8-flash",
-        "gemini-2.5-flash" if period >= PricingPeriod::DecemberRates => "gemini-3.5-flash-lite",
+        "gemini-2.5-pro" => "gemini-3.8-flash",
+        "gemini-2.5-flash" => "gemini-3.5-flash-lite",
         "gemini-3.1-pro-preview-customtools" => "gemini-3.1-pro-preview",
         _ => id,
     };
@@ -29,26 +29,10 @@ pub(super) fn rates(id: &str, tier: &str, input: u64, period: PricingPeriod) -> 
             "free",
         ) => uncached(0.0, 0.0),
 
-        ("gemini-4-argon" | "gemini-4-carbon", "standard")
-            if period >= PricingPeriod::DecemberRates =>
-        {
-            cached(4.0, 0.2, 20.0)
-        }
-        ("gemini-4-argon" | "gemini-4-carbon", "batch")
-            if period >= PricingPeriod::DecemberRates =>
-        {
-            cached(2.0, 0.1, 10.0)
-        }
-        ("gemini-4-argon" | "gemini-4-carbon", "flex")
-            if period >= PricingPeriod::DecemberRates =>
-        {
-            cached(2.0, 0.1, 10.0)
-        }
-        ("gemini-4-argon" | "gemini-4-carbon", "priority")
-            if period >= PricingPeriod::DecemberRates =>
-        {
-            cached(7.2, 0.36, 36.0)
-        }
+        ("gemini-4-argon" | "gemini-4-carbon", "standard") => cached(4.0, 0.2, 20.0),
+        ("gemini-4-argon" | "gemini-4-carbon", "batch") => cached(2.0, 0.1, 10.0),
+        ("gemini-4-argon" | "gemini-4-carbon", "flex") => cached(2.0, 0.1, 10.0),
+        ("gemini-4-argon" | "gemini-4-carbon", "priority") => cached(7.2, 0.36, 36.0),
         ("gemini-3.6-flash" | "gemini-3.8-flash", "standard")
             if period >= PricingPeriod::JanuaryRates =>
         {
@@ -73,10 +57,6 @@ pub(super) fn rates(id: &str, tier: &str, input: u64, period: PricingPeriod) -> 
         ("gemini-3.1-pro-preview", "batch") if input > 200_000 => cached(2.0, 0.4, 9.0),
         ("gemini-3.1-pro-preview", "flex") if input > 200_000 => cached(2.0, 0.4, 9.0),
         ("gemini-3.1-pro-preview", "priority") if input > 200_000 => cached(7.2, 0.72, 32.4),
-        ("gemini-2.5-pro", "standard") if input > 200_000 => cached(2.5, 0.25, 15.0),
-        ("gemini-2.5-pro", "batch") if input > 200_000 => cached(1.25, 0.25, 7.5),
-        ("gemini-2.5-pro", "flex") if input > 200_000 => cached(1.25, 0.25, 7.5),
-        ("gemini-2.5-pro", "priority") if input > 200_000 => cached(4.5, 0.45, 27.0),
         ("gemini-robotics-er-2-preview", "standard") if period >= PricingPeriod::JanuaryRates => {
             cached(2.0, 0.2, 10.0)
         }
@@ -88,10 +68,6 @@ pub(super) fn rates(id: &str, tier: &str, input: u64, period: PricingPeriod) -> 
         {
             uncached(2.0, 10.0)
         }
-        ("gemini-4-argon" | "gemini-4-carbon", "standard") => cached(2.0, 0.1, 10.0),
-        ("gemini-4-argon" | "gemini-4-carbon", "batch") => cached(1.0, 0.05, 5.0),
-        ("gemini-4-argon" | "gemini-4-carbon", "flex") => cached(1.0, 0.05, 5.0),
-        ("gemini-4-argon" | "gemini-4-carbon", "priority") => cached(3.6, 0.18, 18.0),
         ("gemini-4-argon", "contributor") => cached(1.0, 0.05, 5.0),
         ("gemini-4-neon", "standard") => cached(3.0, 0.15, 15.0),
         ("gemini-4-neon", "batch") => cached(1.5, 0.075, 7.5),
@@ -113,11 +89,9 @@ pub(super) fn rates(id: &str, tier: &str, input: u64, period: PricingPeriod) -> 
         ("gemini-3.6-flash" | "gemini-3.8-flash", "batch") => cached(0.375, 0.0375, 1.875),
         ("gemini-3.6-flash" | "gemini-3.8-flash", "flex") => cached(0.375, 0.0375, 1.875),
         ("gemini-3.6-flash" | "gemini-3.8-flash", "priority") => cached(1.35, 0.135, 6.75),
-        ("gemini-2.5-flash" | "gemini-3.5-flash-lite", "standard") => cached(0.3, 0.03, 2.5),
+        ("gemini-3.5-flash-lite", "standard") => cached(0.3, 0.03, 2.5),
         (
-            "gemini-2.5-flash"
-            | "gemini-2.5-flash-lite"
-            | "gemini-2.5-pro"
+            "gemini-2.5-flash-lite"
             | "gemini-3.1-flash-lite"
             | "gemini-3.5-flash-lite"
             | "gemini-decision-1"
@@ -140,13 +114,6 @@ pub(super) fn rates(id: &str, tier: &str, input: u64, period: PricingPeriod) -> 
         ("gemini-3-flash-preview", "batch") => cached(0.25, 0.05, 1.5),
         ("gemini-3-flash-preview", "flex") => cached(0.25, 0.05, 1.5),
         ("gemini-3-flash-preview", "priority") => cached(0.9, 0.09, 5.4),
-        ("gemini-2.5-pro", "standard") => cached(1.25, 0.125, 10.0),
-        ("gemini-2.5-pro", "batch") => cached(0.625, 0.125, 5.0),
-        ("gemini-2.5-pro", "flex") => cached(0.625, 0.125, 5.0),
-        ("gemini-2.5-pro", "priority") => cached(2.25, 0.225, 18.0),
-        ("gemini-2.5-flash", "batch") => cached(0.15, 0.03, 1.25),
-        ("gemini-2.5-flash", "flex") => cached(0.15, 0.03, 1.25),
-        ("gemini-2.5-flash", "priority") => cached(0.54, 0.054, 4.5),
         ("gemini-2.5-flash-lite", "standard") => cached(0.1, 0.01, 0.4),
         ("gemini-2.5-flash-lite", "batch") => cached(0.05, 0.01, 0.2),
         ("gemini-2.5-flash-lite", "flex") => cached(0.05, 0.01, 0.2),

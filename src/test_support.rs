@@ -11,13 +11,23 @@ use crate::git::run_git_status_at;
 
 pub(crate) static ENV_LOCK: StdMutex<()> = StdMutex::new(());
 
+impl crate::artifacts::TaskMetadata {
+    pub(crate) fn set_test_graph(&mut self, graph: crate::workflows::types::WorkflowGraph) {
+        self.runtime_options.get_or_insert_default();
+        self.prompt_snapshot.get_or_insert_with(|| {
+            Box::new(
+                crate::prompt_catalog::PromptCatalog::load_from_owner(&self.target)
+                    .unwrap()
+                    .snapshot_for_steps(&self.workflow_id, graph.steps()),
+            )
+        });
+        self.graph = Some(graph);
+    }
+}
+
 pub(crate) mod fixtures {
     include!(concat!(env!("OUT_DIR"), "/test-fixtures.rs"));
 }
-
-#[cfg(windows)]
-#[path = "../tests/fixtures/windows_console.rs"]
-pub(crate) mod windows_console;
 
 #[cfg(windows)]
 pub(crate) fn assert_hidden_consoles(record: &std::path::Path, expected: &[&str]) {
@@ -128,6 +138,7 @@ pub(crate) fn temp_git_repo() -> (TempDir, Utf8PathBuf) {
     (temp, root)
 }
 
+#[cfg(feature = "tui-harness-tests")]
 pub(crate) fn copy_git_template(template_root: &Utf8Path) -> (TempDir, Utf8PathBuf) {
     let (temp, root) = temp_utf8_dir();
     copy_dir_all(template_root, &root);
@@ -151,6 +162,7 @@ pub(crate) fn commit_all(root: &Utf8Path, message: &str) {
     run_git_status_at(root, ["commit", "-m", message]).unwrap();
 }
 
+#[cfg(feature = "tui-harness-tests")]
 fn copy_dir_all(source: &Utf8Path, destination: &Utf8Path) {
     fs::create_dir_all(destination).unwrap();
     for entry in source.read_dir_utf8().unwrap() {

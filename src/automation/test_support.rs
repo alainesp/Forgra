@@ -110,7 +110,6 @@ pub(crate) fn prepared_automation_task(
         fire_key: fire_key.to_owned(),
         fired_at,
         tracker_issue: None,
-        github_issue: None,
     });
     let store = crate::artifacts::ArtifactStore::create(root, &metadata).unwrap();
     let manifest = TuiLaunchManifest::start_workflow(

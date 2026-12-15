@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::types::AutomationRuleError;
 use crate::artifacts::{
     ArtifactStore, AutomationTaskSource, FINAL_PATCH_SELECTOR, TaskExecutionLock, TaskMetadata,
-    TaskStatus, UnsupportedHarness, task_metadata_path, tasks_root,
+    TaskStatus, task_metadata_path, tasks_root,
 };
 use crate::launch_manifest::{
     LaunchStorageError, NewerLaunchManifest, TuiLaunchManifest, read_tui_launch_manifest,
@@ -35,10 +35,7 @@ impl TaskMetadataEntry {
             report_identity_mismatch(&self.metadata, &self.task_dir, errors);
             return Ok(None);
         };
-        let store = match ArtifactStore::open(&base, id) {
-            Err(error) if error.is::<UnsupportedHarness>() => return Ok(None),
-            result => result?,
-        };
+        let store = ArtifactStore::open(&base, id)?;
         let lock = store.try_acquire_execution_lock()?;
         // The scan is only a hint. Re-read under ownership before any write,
         // including reconciliation on either side of a launch batch.
@@ -111,7 +108,7 @@ pub(super) fn reconcile_after_launches(
     base: &Utf8Path,
     errors: &mut Vec<AutomationRuleError>,
 ) -> Result<()> {
-    for entry in load_task_metadata(base)? {
+    for entry in scan_task_metadata(base, errors)? {
         if needs_delivery(&entry.metadata) {
             entry.observe(errors)?;
         }
@@ -234,7 +231,6 @@ pub(super) fn assess_automation_tasks(
             MissingManifest => Err(anyhow!("missing launch manifest")),
             Recoverable => match read_tui_launch_manifest(store.root()) {
                 Ok(manifest) => Ok(manifest),
-                Err(error) if error.is::<UnsupportedHarness>() => continue,
                 Err(error) if error.is::<NewerLaunchManifest>() => {
                     summary.reserved += 1;
                     Err(error)
@@ -276,7 +272,15 @@ fn report_identity_mismatch(
     }
 }
 
+#[cfg(test)]
 pub(super) fn load_task_metadata(base: &Utf8Path) -> Result<Vec<TaskMetadataEntry>> {
+    scan_task_metadata(base, &mut Vec::new())
+}
+
+pub(super) fn scan_task_metadata(
+    base: &Utf8Path,
+    errors: &mut Vec<AutomationRuleError>,
+) -> Result<Vec<TaskMetadataEntry>> {
     let tasks_dir = tasks_root(base);
     if !tasks_dir.try_exists()? {
         return Ok(Vec::new());
@@ -295,13 +299,31 @@ pub(super) fn load_task_metadata(base: &Utf8Path) -> Result<Vec<TaskMetadataEntr
         }
         // A sharing violation or other read failure makes capacity unknown.
         // Never quarantine a record on the basis of a failed read.
-        let bytes = fs::read(&metadata_path).with_context(|| format!("reading {metadata_path}"))?;
-        let metadata = match serde_json::from_slice::<TaskMetadata>(&bytes) {
+        let metadata = match crate::artifacts::read_task_for_scan(&metadata_path) {
             Ok(metadata) => metadata,
-            Err(error) => {
-                tracing::warn!("skipping unreadable task record {metadata_path}: {error}");
+            Err(error) if error.is::<crate::artifacts::UnsupportedRecord>() => {
+                let value: serde_json::Value = crate::artifacts::read_json(&metadata_path)?;
+                let Some(rule_id) = value
+                    .pointer("/automation_source/rule_id")
+                    .and_then(|id| id.as_str())
+                    .filter(|id| !id.trim().is_empty())
+                else {
+                    return Err(error
+                        .context("automation launches paused because task ownership is unknown"));
+                };
+                if !errors.iter().any(|e| {
+                    e.rule_id == rule_id
+                        && e.message.contains(metadata_path.parent().unwrap().as_str())
+                }) {
+                    errors.push(AutomationRuleError {
+                        rule_id: rule_id.to_owned(),
+                        message: format!("{error:#}"),
+                        fire_key: None,
+                    });
+                }
                 continue;
             }
+            Err(error) => return Err(error),
         };
         tasks.push(TaskMetadataEntry { metadata, task_dir });
     }
@@ -338,7 +360,6 @@ mod tests {
             fire_key: format!("{rule_id}:fire:{}", metadata.id),
             fired_at: created_at,
             tracker_issue: None,
-            github_issue: None,
         });
         let store = ArtifactStore::create(root, &metadata).unwrap();
         TaskMetadataEntry {

@@ -113,10 +113,9 @@ mod deps {
         AuditCodebaseFinding, AuditCodebaseGap, AuditCodebaseModule, AuditCodebaseModulesResult,
         AuditCodebaseSummaryResult, FeatureSuggestion, FeatureSuggestionsResult,
         ForEachItemsResult, GitConflictResolutionCheckpoint, HarnessImageAttachment, HarnessKind,
-        HarnessRole, ImplementationResult, LegacyReviewResult, PermissionPosture, ReviewArtifact,
-        RunTestsResult, Step, StepArtifactFormat, StepAutomationMode, StepCheckpointKind, StepKind,
-        StepMode, ToolSpec, UserQuestionOption, UserQuestionPresentation, WorkflowGraph,
-        WorkflowInput,
+        HarnessRole, ImplementationResult, PermissionPosture, ReviewResultV3, RunTestsResult, Step,
+        StepArtifactFormat, StepAutomationMode, StepCheckpointKind, StepKind, StepMode, ToolSpec,
+        UserQuestionOption, UserQuestionPresentation, WorkflowGraph, WorkflowInput,
     };
     pub(super) use crate::workflows::{
         AUDIT_CODEBASE_MODULES_STEP_ID, AUDIT_CODEBASE_MODULES_WORKFLOW_ID,
@@ -198,9 +197,6 @@ use self::messages::*;
 use self::model_labels::{model_label, model_labels};
 use self::onboarding::*;
 use self::output_buffer::*;
-#[cfg(test)]
-#[allow(unused_imports)]
-use self::owner::TuiOwnerInfo;
 use self::owner::TuiOwnerLock;
 use self::panes::*;
 use self::process::*;
@@ -230,7 +226,7 @@ pub(crate) use self::terminal::restore_terminal_after_panic;
 
 fn step_display_name(id: &str) -> &str {
     match id {
-        "checks" | "tests" => "Tests",
+        "tests" => "Tests",
         _ => id,
     }
 }

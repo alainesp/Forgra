@@ -955,29 +955,11 @@ impl TuiApp {
             );
     }
 
-    fn selected_prompt_has_alias_conflict(&self) -> bool {
-        self.settings
-            .prompts
-            .catalog
-            .as_ref()
-            .is_some_and(|catalog| {
-                self.selected_prompt_id()
-                    .is_some_and(|id| catalog.alias_conflict(&id))
-            })
-    }
-
     fn save_prompt_draft(&mut self, action: PromptSave) -> Result<()> {
         let id = self
             .selected_prompt_id()
             .ok_or_else(|| anyhow!("no prompt is selected"))?;
-        if !self.settings.prompts.pending_family_draft()
-            && !self
-                .settings
-                .prompts
-                .catalog
-                .as_ref()
-                .is_some_and(|catalog| catalog.has_legacy_override(&id))
-        {
+        if !self.settings.prompts.pending_family_draft() {
             return Ok(());
         }
         if self.settings.prompts.validation_error.is_some() {
@@ -1038,7 +1020,6 @@ impl TuiApp {
         if self.settings.prompts.external_conflict
             || self.settings.prompts.source_mixed
             || !self.settings.prompts.dirty()
-            || self.selected_prompt_has_alias_conflict()
             || last_edit.elapsed() < PROMPT_AUTOSAVE_DEBOUNCE
             || self.settings.prompts.validation_error.is_some()
             || !self.settings.prompts.draft_warnings.is_empty()
@@ -1115,8 +1096,7 @@ impl TuiApp {
         if signature == self.settings.prompts.external_signature {
             return;
         }
-        if self.settings.prompts.pending_family_draft() || self.selected_prompt_has_alias_conflict()
-        {
+        if self.settings.prompts.pending_family_draft() {
             let Some(id) = self.selected_prompt_id() else {
                 self.settings.prompts.external_conflict = true;
                 return;
@@ -1883,11 +1863,6 @@ impl TuiApp {
                 ),
                 Style::default().fg(Color::Yellow),
             ));
-        } else if self.selected_prompt_has_alias_conflict() {
-            spans.push(Span::styled(
-                "  Conflicting overrides. Ctrl+S confirms this version",
-                Style::default().fg(Color::Yellow),
-            ));
         } else if self.settings.prompts.source_mixed {
             spans.push(Span::styled(
                 "  Mixed family · Ctrl+S to unify, or reset/abandon",
@@ -2344,7 +2319,6 @@ fn prompt_confirmation_label(confirmation: &PromptSettingsConfirmation) -> &'sta
 #[cfg(test)]
 mod tests {
     use ratatui::backend::TestBackend;
-    use serde_json::{Value, json};
 
     use super::*;
     use crate::test_support::temp_git_repo;
@@ -3336,158 +3310,6 @@ mod tests {
         write_json(path, &file).unwrap();
         app.detect_external_prompt_change();
         assert!(app.settings.prompts.external_conflict);
-    }
-
-    #[test]
-    fn prompt_settings_external_alias_edit_stops_autosave_until_overwrite() {
-        let id = "callsite.task.tests_rework";
-        for key in [id, "callsite.task.checks_rework"] {
-            let (_temp, root) = temp_git_repo();
-            let path = crate::prompt_catalog::prompts_path(&root);
-            let mut app = TuiApp::new(root).unwrap();
-            app.open_prompt_settings();
-            app.settings.prompts.filter = id.into();
-            app.load_selected_prompt_draft(0).unwrap();
-            app.insert_prompt_text(" local");
-            let draft = app.settings.prompts.draft.clone();
-            let doc = json!({"version":crate::prompt_catalog::PROMPT_OVERRIDES_VERSION,"overrides":{
-                (key):{"template":"external {{prompt}} {{tests_rework_feedback}}","base_hash":"a"}
-            }});
-            write_json(&path, &doc).unwrap();
-            app.settings.prompts.last_edit =
-                Some(std::time::Instant::now() - PROMPT_AUTOSAVE_DEBOUNCE);
-            app.detect_external_prompt_change();
-            assert!(app.settings.prompts.external_conflict);
-            app.maybe_autosave_prompt_draft();
-            assert_eq!(read_json::<Value>(&path).unwrap(), doc);
-            app.handle_prompt_settings_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
-            assert!(!app.settings.prompts.external_conflict);
-            assert_eq!(
-                read_json::<Value>(&path).unwrap()["overrides"][id]["template"],
-                draft
-            );
-        }
-    }
-
-    #[test]
-    fn prompt_settings_explicit_save_consolidates_unchanged_aliases() {
-        let id = "callsite.task.tests_rework";
-        let old = "callsite.task.checks_rework";
-        let template = "same {{prompt}} {{tests_rework_feedback}}";
-        for pair in [false, true] {
-            let (_temp, root) = temp_git_repo();
-            let path = crate::prompt_catalog::prompts_path(&root);
-            let mut doc = json!({"version":crate::prompt_catalog::PROMPT_OVERRIDES_VERSION,"overrides":{
-                (old):{"template":"same {{prompt}} {{checks_rework_feedback}}","base_hash":"a"}
-            }});
-            if pair {
-                doc["overrides"][id] = json!({"template":template,"base_hash":"b"});
-            }
-            write_json(&path, &doc).unwrap();
-            let mut app = TuiApp::new(root).unwrap();
-            app.open_prompt_settings();
-            app.settings.prompts.filter = id.into();
-            app.load_selected_prompt_draft(0).unwrap();
-            assert!(!app.selected_prompt_has_alias_conflict());
-            assert!(!app.settings.prompts.dirty());
-            assert_eq!(read_json::<Value>(&path).unwrap(), doc);
-            app.handle_prompt_settings_key(KeyEvent::new(
-                KeyCode::Char('s'),
-                KeyModifiers::CONTROL,
-            ));
-            let saved: Value = read_json(&path).unwrap();
-            assert!(saved["overrides"].get(old).is_none());
-            assert_eq!(saved["overrides"][id]["template"], template);
-        }
-    }
-
-    #[test]
-    fn prompt_settings_test_alias_conflict_requires_explicit_save() {
-        let (_temp, root) = temp_git_repo();
-        let path = crate::prompt_catalog::prompts_path(&root);
-        let id = "callsite.task.tests_rework";
-        let old = "callsite.task.checks_rework";
-        let doc = json!({"version":crate::prompt_catalog::PROMPT_OVERRIDES_VERSION,"overrides":{
-            (id):{"template":"new {{prompt}} {{tests_rework_feedback}}","base_hash":"a"},
-            (old):{"template":"old {{prompt}} {{checks_rework_feedback}}","base_hash":"b"}
-        }});
-        write_json(&path, &doc).unwrap();
-        let mut app = TuiApp::new(root).unwrap();
-        app.open_prompt_settings();
-        app.settings.prompts.filter = id.into();
-        app.load_selected_prompt_draft(0).unwrap();
-        assert!(app.selected_prompt_has_alias_conflict());
-        app.settings.prompts.region = PromptSettingsRegion::Editor;
-        app.insert_prompt_text(" edit");
-        app.settings.prompts.last_edit = Some(std::time::Instant::now() - PROMPT_AUTOSAVE_DEBOUNCE);
-        app.maybe_autosave_prompt_draft();
-        assert_eq!(read_json::<Value>(&path).unwrap(), doc);
-        app.load_selected_prompt_draft(0).unwrap();
-        assert!(!app.settings.prompts.dirty());
-        app.handle_prompt_settings_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
-        let saved: Value = read_json(&path).unwrap();
-        assert!(saved["overrides"].get(old).is_none());
-        assert_eq!(
-            saved["overrides"][id]["template"],
-            doc["overrides"][id]["template"]
-        );
-    }
-
-    #[test]
-    fn prompt_settings_legacy_autosave_replaces_the_document_without_conflict() {
-        let (_temp, root) = temp_git_repo();
-        let path = crate::prompt_catalog::prompts_path(&root);
-        write_json(
-            &path,
-            &json!({
-                "version": 2,
-                "unknown_field": "discard",
-                "overrides": {
-                    "retired.prompt": {
-                        "template": "legacy orphan",
-                        "base_hash": "legacy"
-                    }
-                }
-            }),
-        )
-        .unwrap();
-        let mut app = TuiApp::new(root).unwrap();
-        app.open_prompt_settings();
-        assert!(
-            app.settings
-                .prompts
-                .catalog
-                .as_ref()
-                .unwrap()
-                .warnings()
-                .iter()
-                .any(|warning| warning.contains("next successful save or reset"))
-        );
-        app.settings.prompts.filter = "workflow.ask.ask".to_owned();
-        app.load_selected_prompt_draft(0).unwrap();
-        app.settings.prompts.region = PromptSettingsRegion::Editor;
-        app.insert_prompt_text("Be concise.\n");
-        app.settings.prompts.last_edit =
-            Some(std::time::Instant::now() - PROMPT_AUTOSAVE_DEBOUNCE - Duration::from_millis(1));
-
-        app.maybe_autosave_prompt_draft();
-
-        assert!(!app.settings.prompts.external_conflict);
-        assert!(app.error_message.is_none());
-        let document: Value = read_json(path).unwrap();
-        assert_eq!(
-            document["version"],
-            crate::prompt_catalog::PROMPT_OVERRIDES_VERSION
-        );
-        assert_eq!(document.as_object().unwrap().len(), 2);
-        assert!(document.get("unknown_field").is_none());
-        assert!(document["overrides"].get("retired.prompt").is_none());
-        assert!(
-            document["overrides"]["workflow.ask.ask"]["template"]
-                .as_str()
-                .unwrap()
-                .contains("Be concise.")
-        );
     }
 
     #[test]

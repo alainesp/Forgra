@@ -12,6 +12,7 @@ use crate::workflows::types::{
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StepHarnessOverride {
     pub harness: Option<HarnessKind>,
     pub model: Option<String>,
@@ -36,26 +37,35 @@ impl StepHarnessOverride {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum StepSkillOverride {
     None,
     Skill(String),
 }
 
+fn step_map<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> std::result::Result<BTreeMap<String, T>, D::Error> {
+    let map = BTreeMap::<String, T>::deserialize(d)?;
+    if map.contains_key("checks") {
+        return Err(serde::de::Error::custom(
+            "unsupported step identifier checks",
+        ));
+    }
+    Ok(map)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskOptions {
+    #[serde(deserialize_with = "step_map")]
     step_harness_overrides: BTreeMap<String, StepHarnessOverride>,
+    #[serde(deserialize_with = "step_map")]
     step_automation_overrides: BTreeMap<String, StepAutomationMode>,
-    #[serde(alias = "run_check_commands")]
+    #[serde(deserialize_with = "step_map")]
     run_test_commands: BTreeMap<String, Vec<Vec<String>>>,
     role_overrides: BTreeMap<HarnessRole, HarnessProfile>,
     automation: TaskAutomationMode,
-    #[serde(
-        default,
-        rename = "auto_triage",
-        skip_serializing_if = "legacy_auto_triage_disabled"
-    )]
-    legacy_auto_triage: bool,
-    #[serde(default)]
     serial: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     depends_on: Vec<Uuid>,
@@ -72,22 +82,6 @@ pub struct TaskOptions {
 }
 
 impl TaskOptions {
-    pub(crate) fn align_tests_step(&mut self, id: &str) {
-        fn align<T>(map: &mut BTreeMap<String, T>, id: &str, old: &str) {
-            if let Some(value) = map.remove(old) {
-                map.entry(id.to_owned()).or_insert(value);
-            }
-        }
-        // Prefer an exact saved ID, then canonical settings, then legacy settings.
-        for source in ["tests", "checks"] {
-            if source != id {
-                align(&mut self.run_test_commands, id, source);
-                align(&mut self.step_automation_overrides, id, source);
-                align(&mut self.step_harness_overrides, id, source);
-            }
-        }
-    }
-
     pub fn serial() -> Self {
         Self::default().with_serial(true)
     }
@@ -213,10 +207,6 @@ impl TaskOptions {
         self.automation
     }
 
-    pub(crate) fn legacy_auto_triage(&self) -> bool {
-        self.legacy_auto_triage
-    }
-
     pub fn step_automation_override(&self, step_id: &str) -> Option<StepAutomationMode> {
         self.step_automation_overrides.get(step_id).copied()
     }
@@ -238,11 +228,7 @@ impl TaskOptions {
     }
 
     pub fn tracker_source_cloned(&self) -> Option<crate::connectors::TrackerItemSource> {
-        self.tracker_source.clone().or_else(|| {
-            self.github_source.as_ref().map(|source| {
-                crate::connectors::TrackerItemSource::from_default_github_task_source(source)
-            })
-        })
+        self.tracker_source.clone()
     }
 
     pub fn github_source(&self) -> Option<&crate::github::GitHubTaskSource> {
@@ -279,10 +265,6 @@ impl TaskOptions {
         metadata.serial = self.is_serial();
         Ok(())
     }
-}
-
-fn legacy_auto_triage_disabled(value: &bool) -> bool {
-    !*value
 }
 
 pub fn restore_task_options(metadata: &TaskMetadata) -> TaskOptions {
@@ -349,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn service_tier_override_round_trips_and_legacy_json_defaults() {
+    fn service_tier_override_is_optional_and_round_trips() {
         let options = TaskOptions::with_step_harness_overrides([(
             "plan".to_owned(),
             StepHarnessOverride {
@@ -366,7 +348,7 @@ mod tests {
             Some(CodexServiceTierOverride::Fast)
         );
 
-        let legacy: StepHarnessOverride = serde_json::from_value(serde_json::json!({
+        let sparse: StepHarnessOverride = serde_json::from_value(serde_json::json!({
             "harness": null,
             "model": null,
             "effort": null,
@@ -375,11 +357,18 @@ mod tests {
             "skill": null
         }))
         .unwrap();
-        assert_eq!(legacy.codex_service_tier, None);
+        assert_eq!(sparse.codex_service_tier, None);
     }
 
     #[test]
-    fn github_source_fallback_derives_default_tracker_source() {
+    fn missing_serial_setting_is_rejected() {
+        let mut value = serde_json::to_value(TaskOptions::default()).unwrap();
+        value.as_object_mut().unwrap().remove("serial");
+        assert!(serde_json::from_value::<TaskOptions>(value).is_err());
+    }
+
+    #[test]
+    fn github_source_alone_does_not_identify_a_tracker() {
         let github_source = GitHubTaskSource {
             repo: GitHubRepo::parse("owner/repo").unwrap(),
             issue_id: 123,
@@ -393,15 +382,7 @@ mod tests {
             github_source: Some(github_source.clone()),
             ..TaskOptions::default()
         };
-        let tracker_source = options.tracker_source_cloned().unwrap();
-
-        assert_eq!(tracker_source.connector_id.as_deref(), Some("github"));
-        assert_eq!(tracker_source.provider, TrackerProvider::GitHub);
-        assert_eq!(tracker_source.remote_id, "123");
-        assert_eq!(tracker_source.remote_key, "42");
-        assert_eq!(tracker_source.url, github_source.issue_url);
-        assert_eq!(tracker_source.original_labels, vec!["bug"]);
-        assert_eq!(tracker_source.labels, vec!["bug"]);
+        assert!(options.tracker_source_cloned().is_none());
     }
 
     #[test]
@@ -501,38 +482,6 @@ mod tests {
                 .with_automation(TaskAutomationMode::Automatic)
                 .resolved_step_automation(&step),
             StepAutomationMode::Automatic
-        );
-    }
-
-    #[test]
-    fn legacy_auto_triage_flag_remains_wire_compatible_but_is_absent_by_default() {
-        let mut legacy_value = serde_json::to_value(TaskOptions::default()).unwrap();
-        legacy_value
-            .as_object_mut()
-            .unwrap()
-            .insert("auto_triage".to_owned(), serde_json::Value::Bool(true));
-        let legacy: TaskOptions = serde_json::from_value(legacy_value).unwrap();
-        assert!(legacy.legacy_auto_triage());
-        assert_eq!(serde_json::to_value(&legacy).unwrap()["auto_triage"], true);
-
-        let current = serde_json::to_value(TaskOptions::default()).unwrap();
-        assert!(current.get("auto_triage").is_none());
-    }
-
-    #[test]
-    fn legacy_bypass_steps_field_is_ignored_on_deserialization() {
-        let mut legacy_value = serde_json::to_value(TaskOptions::default()).unwrap();
-        legacy_value.as_object_mut().unwrap().insert(
-            "bypass_steps".to_owned(),
-            serde_json::json!(["plan", "review"]),
-        );
-        let parsed: TaskOptions = serde_json::from_value(legacy_value).unwrap();
-        assert_eq!(parsed, TaskOptions::default());
-        assert!(
-            serde_json::to_value(&parsed)
-                .unwrap()
-                .get("bypass_steps")
-                .is_none()
         );
     }
 }

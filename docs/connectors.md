@@ -62,6 +62,8 @@ Checked December 15, 2026 against the provider references.
 - Forgra passes the trimmed Linear token as the Authorization header. [Linear GraphQL](https://linear.app/developers/graphql) expects a personal API key directly or the `Bearer` prefix for an OAuth access token.
 - Jira Cloud [basic authentication](https://developer.atlassian.com/cloud/jira/platform/basic-auth-for-rest-apis/) uses an account email and API token. Forgra follows [enhanced JQL search](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-search/) pagination and supplies an Atlassian Document Format description on [issue creation](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/). Check the project's create screen for required custom fields. Trusting a custom host does not verify API compatibility.
 
+Tracker launches pause when an unsupported record prevents checking ownership or detecting duplicates. Saved tracker links require explicit identities.
+
 ## HTTP bounds
 
 Provider clients use shared bounded HTTP defaults: 10-second connect timeout, 30-second read budget, 60-second total request attempt, 10 MiB maximum response body, and 8 KiB retained error body. Idempotent reads receive up to three attempts with exponential backoff starting at 250 ms, honoring bounded `Retry-After` up to 30 seconds. Connect/timeout failures and HTTP `408`, `429`, and `5xx` are retryable.

@@ -70,13 +70,12 @@ pub enum HarnessStreamEvent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum HarnessQuestionKind {
     Clarification,
     CodexUpdate,
     CodexAppServerUserInput,
     CodexAppServerApproval,
-    // Interrupted sessions from the legacy PTY adapter can still have this question.
-    AntigravityWorkspaceTrust,
     AcpPermission,
     AcpForm,
     AcpQuestion { other_index: usize },
@@ -101,6 +100,7 @@ pub struct HarnessLiveAnswer {
 pub type HarnessLiveAnswerReceiver = Arc<Mutex<std::sync::mpsc::Receiver<HarnessLiveAnswer>>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HarnessUserQuestion {
     pub question: String,
     pub options: Vec<UserQuestionOption>,

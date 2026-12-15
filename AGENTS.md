@@ -53,7 +53,7 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 | Interactive Codex sessions | `src/tui/codex_session.rs` runs turns. `src/tui/interactive_sessions.rs` persists session and turn records and restores them on startup. |
 | Per-request Codex usage | `src/harness_adapters/codex_app/usage.rs` captures usage. `src/artifacts/metadata.rs` defines the durable request record. |
 | Antigravity ACP | `src/acp.rs` owns the connection. `src/acp/dialog.rs` handles provider requests, `src/harness_adapters/acp_workflow.rs` handles workflow recovery, `src/harness_adapters/acp_workflow/plan.rs` owns Plan interviews, and `src/tui/codex_session/acp_chat.rs` runs native chats. |
-| Harness routing and shared adapter helpers | `src/harness_adapters/routing.rs`, `src/harness_adapters/common.rs`, `src/harness_adapters/pty.rs` |
+| Harness routing and shared adapter helpers | `src/harness_adapters/routing.rs`, `src/harness_adapters/common.rs` |
 | TUI application and scheduler | `src/tui/app.rs`, `src/tui/mod.rs`, `src/tui/owner.rs`, `src/tui/scheduler.rs`, `src/tui/active_task.rs` |
 | TUI state and surfaces | `src/tui/config.rs`, `src/tui/state.rs`, `src/tui/workspace_state.rs`, `src/tui/composer.rs`, `src/tui/panes.rs`, `src/tui/tabs.rs` |
 | Usage and pricing | `src/acp/live_usage.rs`, `src/acp/usage.rs`, `src/tui/task_cost.rs`, `src/tui/task_cost/`. See [live estimates](docs/tui.md#api-equivalent-cost-estimates). |
@@ -65,7 +65,7 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 ## Repository-wide rules
 
 - Preserve resumability. Keep task metadata, logs, artifacts, and histories. Failed, stopped, waiting, and interrupted runs retain their worktrees. A blocked workflow saves its editable recovery files under the task directory before releasing its worktree. Preserve the original checkout if capture fails.
-- Resume and retry use the task's stored graph, frozen prompt snapshot, and saved `TaskOptions`, including Codex service-tier overrides. New Ask graphs use the dedicated `ask` role. Older Ask graphs keep using their saved Plan selector for profile lookup only.
+- Resume and retry use the task's stored graph, frozen prompt snapshot, and saved `TaskOptions`, including Codex service-tier overrides. Ask uses the dedicated `ask` role. Require current formats recursively, including Tests identifiers, ReviewResultV3 and readable v3 transcripts. Unsupported records stay untouched. Block unsafe launches, recovery and delivery, and report skipped paths.
 - Preserve `TaskOptions` when handling checkpoints and harness questions, including dependencies, labels, tracker source, serial/subtask state, and TUI overrides.
 - Keep durable JSON, patch, and state writes atomic, flushed, and failure-reporting. Numbered histories are append-only.
 - Do not add dangerous harness permission bypasses by default. Repository-local trust gates remain explicit.

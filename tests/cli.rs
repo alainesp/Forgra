@@ -214,11 +214,15 @@ fn removed_harness_settings_block_cli_launch_until_manually_corrected() {
         r#"{"roles":{"ask":"quick"},"harness_profiles":{"quick":{"harness":"antigravity"}}}"#,
     )
     .unwrap();
-    // An unreadable optional TUI document keeps its existing CLI fallback.
     let tui_path = dir.join("tui.json");
     std::fs::write(&tui_path, [0xff]).unwrap();
+    launch()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("tui.json"));
+    assert_eq!(std::fs::read(&tui_path).unwrap(), [0xff]);
+    std::fs::write(tui_path, "{}").unwrap();
     launch().assert().success();
-    assert_eq!(std::fs::read(tui_path).unwrap(), [0xff]);
     assert!(std::fs::read_to_string(records).unwrap().contains("agy"));
 }
 
@@ -238,14 +242,10 @@ fn removed_harness_saved_runs_reject_resume_and_retry_in_place() {
             vec!["task", "resume", &id],
             vec!["task", "retry-step", &id, "ask"],
         ] {
-            workspace
-                .command()
-                .args(args)
-                .assert()
-                .failure()
-                .stderr(predicate::str::contains(format!(
-                    "unsupported harness '{harness}'"
-                )));
+            workspace.command().args(args).assert().failure().stderr(
+                predicate::str::contains("unsupported record")
+                    .and(predicate::str::contains(harness)),
+            );
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
     }
@@ -359,6 +359,38 @@ fn queue_list_is_inspect_only_and_handles_empty_queue() {
         .assert()
         .success()
         .stdout(predicate::str::contains("[]"));
+}
+
+#[test]
+fn skipped_records_are_reported_on_stderr_without_changing_json() {
+    let workspace = CliWorkspace::new();
+    let queue = QueueStore::new(workspace.root().to_owned());
+    let path = queue.item_path(Uuid::new_v4());
+    forgra::artifacts::write_json(&path, &serde_json::json!({"future":true})).unwrap();
+    let result = workspace
+        .command()
+        .env_remove("RUST_LOG")
+        .args(["queue", "list", "--json"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("skipped 1").and(predicate::str::contains(path.as_str())));
+    let output: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(output, serde_json::json!([]));
+    assert!(path.exists());
+
+    let task = workspace.create_task("ask");
+    let path = ArtifactStore::open(workspace.root(), task.id)
+        .unwrap()
+        .metadata_path();
+    forgra::artifacts::write_json(&path, &serde_json::json!({"future":true})).unwrap();
+    workspace
+        .command()
+        .env_remove("RUST_LOG")
+        .args(["task", "cleanup", "--older-than", "1d"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("skipped 1").and(predicate::str::contains(path.as_str())));
+    assert!(path.exists());
 }
 
 #[test]
@@ -1611,10 +1643,11 @@ fn seed_conflict_resolution_question(root: &camino::Utf8Path) -> Uuid {
     git_step.prompt_catalog_id = "workflow.plan_implement_review.git".to_owned();
     let mut metadata =
         TaskMetadata::new("workflow", root.to_path_buf(), None, TaskKind::Workflow, 1);
+    metadata.runtime_options = Some(Default::default());
     metadata.prompt_snapshot = Some(Box::new(
         PromptCatalog::load_from_owner(root)
             .unwrap()
-            .snapshot_for_workflow("workflow"),
+            .snapshot_for_workflow("plan_implement_review"),
     ));
     metadata.status = TaskStatus::WaitingForUser;
     metadata.steps = vec![
@@ -1633,7 +1666,7 @@ fn seed_conflict_resolution_question(root: &camino::Utf8Path) -> Uuid {
     store
         .write_artifact(
             "tests",
-            &serde_json::json!({"passed": true, "commands": []}),
+            &serde_json::json!({"passed": true, "summary": "ok", "commands": []}),
             &serde_json::json!({"type": "object"}),
         )
         .unwrap();
@@ -1659,7 +1692,7 @@ fn seed_blocked_generic_checkpoint(root: &camino::Utf8Path) -> Uuid {
     let source_step = Step::harness::<GateResult>(
         "source",
         HarnessKind::FakeCodex,
-        "source",
+        "workflow.ask.audit",
         Vec::new(),
         StepMode::ReadOnly,
         std::time::Duration::from_secs(1),
@@ -1678,10 +1711,11 @@ fn seed_blocked_generic_checkpoint(root: &camino::Utf8Path) -> Uuid {
     .with_automation(StepAutomationMode::Manual);
     let mut metadata =
         TaskMetadata::new("workflow", root.to_path_buf(), None, TaskKind::Workflow, 1);
+    metadata.runtime_options = Some(Default::default());
     metadata.prompt_snapshot = Some(Box::new(
         PromptCatalog::load_from_owner(root)
             .unwrap()
-            .snapshot_for_workflow("workflow"),
+            .snapshot_for_workflow("ask"),
     ));
     metadata.status = TaskStatus::Blocked;
     metadata.steps = vec![

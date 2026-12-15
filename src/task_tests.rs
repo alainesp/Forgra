@@ -429,17 +429,38 @@ fn save_delivery_rework_patch(
     Ok(())
 }
 
-/// Older queues recorded the failed tests after Git completed, without pinning its patch.
-pub(crate) fn recover_pending_delivery_rework(
+/// Verify the submitted patch reference before acquiring a worktree.
+pub(crate) fn validate_delivery_rework(
     store: &ArtifactStore,
-    metadata: &mut TaskMetadata,
+    metadata: &TaskMetadata,
     graph: &WorkflowGraph,
     step: &Step,
 ) -> Result<()> {
     let implement = metadata.step(&step.id).context("missing step metadata")?;
+    if let Some(sequence) = implement.retry_state.delivery_rework_execution {
+        let tests = queue_rework_tests_step(graph)?;
+        anyhow::ensure!(
+            metadata
+                .latest_step_execution(&tests.id)
+                .is_some_and(|e| e.sequence == sequence)
+                && test_rework_implement_step(graph, tests)? == step.id,
+            "stale or mismatched delivery rework execution {sequence} for step {}",
+            step.id
+        );
+        let execution = store.execution(sequence)?;
+        let path = execution.delivery_rework_patch_path();
+        anyhow::ensure!(
+            step.mode == crate::workflows::types::StepMode::Mutating
+                && std::fs::metadata(&path)
+                    .with_context(|| format!("reading submitted delivery patch {path}"))?
+                    .len()
+                    > 0,
+            "invalid submitted delivery patch {path}"
+        );
+        return Ok(());
+    }
     if step.mode != crate::workflows::types::StepMode::Mutating
         || implement.status != StepStatus::Pending
-        || implement.retry_state.delivery_rework_execution.is_some()
     {
         return Ok(());
     }
@@ -469,9 +490,7 @@ pub(crate) fn recover_pending_delivery_rework(
         && rework.tests_step == *tests
         && rework.requested_at >= completed
     {
-        let patch = store.execution(git.sequence)?.patch_path();
-        save_delivery_rework_patch(store, metadata, tests, &step.id, &patch)?;
-        store.write_runtime_metadata_preserving_user_fields(metadata)?;
+        anyhow::bail!("missing delivery rework execution for step {}", step.id);
     }
     Ok(())
 }
@@ -532,14 +551,7 @@ fn apply_test_rework(
     let tests = tests
         .map(Ok)
         .unwrap_or_else(|| store.read_artifact(&prepared.tests_step))?;
-    let mut feedback = user_feedback.unwrap_or_default().trim().to_owned();
-    if !metadata.compact_implementation_rework() {
-        let report = legacy_tests_rework_feedback(&tests)?;
-        if !feedback.is_empty() {
-            feedback.push_str("\n\n");
-        }
-        feedback.push_str(&report);
-    }
+    let feedback = user_feedback.unwrap_or_default().trim().to_owned();
     store.append_test_rework_from_value(
         &prepared.tests_step,
         &prepared.implement_step,
@@ -591,19 +603,6 @@ pub(crate) fn tests_rework_feedback(rework: &crate::artifacts::TestRework) -> Re
         parts.push(report);
     }
     Ok(parts.join("\n\n"))
-}
-
-fn legacy_tests_rework_feedback(tests: &Value) -> Result<String> {
-    let summary = tests
-        .get("summary")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|summary| !summary.is_empty())
-        .unwrap_or("Workflow tests failed.");
-    let tests = serde_json::to_string_pretty(tests)?;
-    Ok(format!(
-        "{summary}\n\nComplete failed tests artifact:\n{tests}"
-    ))
 }
 
 const MAX_AUTOMATIC_TEST_REWORKS_PER_TASK: usize = 3;
@@ -833,6 +832,53 @@ mod tests {
     }
 
     #[test]
+    fn delivery_rework_requires_the_latest_tests_execution() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let implement = Step::tool::<CollectPatchResult>(
+            "implement",
+            ToolSpec::CollectPatch,
+            vec![],
+            StepMode::Mutating,
+        )
+        .unwrap();
+        let tests = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests { commands: vec![] },
+            vec!["implement".into()],
+            StepMode::ReadOnly,
+        )
+        .unwrap();
+        let graph = WorkflowGraph::new(vec![implement.clone(), tests]).unwrap();
+        let mut metadata = TaskMetadata::new("workflow", root.clone(), None, TaskKind::Workflow, 1);
+        metadata.set_test_graph(graph.clone());
+        metadata.steps = graph
+            .steps()
+            .iter()
+            .map(crate::artifacts::StepTaskMetadata::pending)
+            .collect();
+        let store = ArtifactStore::create(&root, &metadata).unwrap();
+        for attempt in [1, 2] {
+            let execution = store
+                .acquire_execution_for_write("tests", Some(attempt))
+                .unwrap();
+            crate::artifacts::write_atomic_text(execution.delivery_rework_patch_path(), "patch")
+                .unwrap();
+        }
+        let mut metadata = store.read_metadata().unwrap();
+        for (sequence, valid) in [(1, false), (2, true)] {
+            metadata
+                .step_mut("implement")
+                .unwrap()
+                .retry_state
+                .delivery_rework_execution = Some(sequence);
+            assert_eq!(
+                validate_delivery_rework(&store, &metadata, &graph, &implement).is_ok(),
+                valid
+            );
+        }
+    }
+
+    #[test]
     fn classify_failed_test_distinguishes_failed_from_passed_without_mutation() {
         let temp = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
@@ -852,7 +898,7 @@ mod tests {
         .unwrap();
         let graph = WorkflowGraph::new(vec![implement, tests]).unwrap();
         let mut metadata = TaskMetadata::new("workflow", root.clone(), None, TaskKind::Workflow, 1);
-        metadata.graph = Some(graph.clone());
+        metadata.set_test_graph(graph.clone());
         let store = ArtifactStore::create(&root, &metadata).unwrap();
 
         store

@@ -1,6 +1,13 @@
 use super::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GitConflictResolutionContinuation {
+    pub accepted_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlanRevision {
     pub index: usize,
     pub plan_step: String,
@@ -19,8 +26,8 @@ pub enum ReworkDestination {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReviewRework {
-    #[serde(default)]
     pub destination: ReworkDestination,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_execution: Option<u32>,
@@ -30,7 +37,6 @@ pub struct ReviewRework {
     pub review_step: String,
     pub implement_step: String,
     pub feedback: String,
-    #[serde(default)]
     pub automatic: bool,
     pub review: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -39,30 +45,30 @@ pub struct ReviewRework {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TestRework {
     pub index: usize,
-    #[serde(alias = "check_step")]
     pub tests_step: String,
     pub implement_step: String,
     pub feedback: String,
     pub automatic: bool,
-    #[serde(alias = "checks")]
     pub tests: Value,
     pub requested_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FailureRetry {
     pub index: usize,
     pub step: String,
     pub feedback: String,
     pub error: String,
-    #[serde(default)]
     pub automatic: bool,
     pub requested_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StepRetryFeedback {
     pub index: usize,
     pub step: String,
@@ -72,18 +78,19 @@ pub struct StepRetryFeedback {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StepUserAnswer {
     pub index: usize,
     pub step: String,
     pub question: String,
     pub answer: Value,
-    #[serde(default)]
     pub kind: StepUserAnswerKind,
     pub answered_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum StepUserAnswerKind {
     #[default]
     Clarification,
@@ -98,6 +105,7 @@ impl StepUserAnswerKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskHistoryEvent {
     pub timestamp: OffsetDateTime,
     pub kind: String,
@@ -193,7 +201,14 @@ pub(super) fn scan_numbered_files(
             let Some((kind, digits)) = numbered_json_name(original) else {
                 continue;
             };
-            if kind != prefix && !(prefix == TestRework::PREFIX && kind == "check-rework") {
+            if !quarantined && kind == "check-rework" {
+                return Err(UnsupportedRecord(format!(
+                    "obsolete history file {}",
+                    entry.path().display()
+                ))
+                .into());
+            }
+            if kind != prefix {
                 continue;
             }
             let index = digits

@@ -15,81 +15,11 @@ pub(crate) fn check_repo_launch_harness_settings(
     check_launch_harness_settings(repo_root)
 }
 
-/// A stale provider selection cannot use the defaults normally offered by the TUI
-/// when a settings document fails validation. Check the on-disk selectors before
-/// starting a harness, including when another section of the document is invalid.
 pub(crate) fn check_launch_harness_settings(base: &camino::Utf8Path) -> anyhow::Result<()> {
-    use crate::workflows::types::removed_harness_id;
-    use serde_json::Value;
-
-    for path in [
-        crate::harness_config::config_path(base),
-        tui_document::tui_config_path(base),
-    ] {
-        // Each settings loader owns its normal handling of unreadable files.
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        // Leave malformed JSON to the document's existing error handling.
-        let Ok(doc) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        let check = |id: Option<&str>, setting: &str| -> anyhow::Result<()> {
-            if let Some(id) = id.filter(|id| removed_harness_id(id.trim())) {
-                anyhow::bail!(
-                    "unsupported harness '{id}' in {path} at {setting}. Edit this setting manually before launching."
-                );
-            }
-            Ok(())
-        };
-        if path.file_name() == Some("config.json") {
-            for (index, id) in doc["harnesses"]["enabled"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .enumerate()
-            {
-                check(id.as_str(), &format!("harnesses.enabled[{index}]"))?;
-            }
-            for (name, profile) in doc["harness_profiles"].as_object().into_iter().flatten() {
-                check(
-                    profile["harness"].as_str(),
-                    &format!("harness_profiles.{name}.harness"),
-                )?;
-            }
-        } else {
-            let composer = &doc["composer"];
-            check(
-                composer["interactive_harness"].as_str(),
-                "composer.interactive_harness",
-            )?;
-            for target in composer["targets"]
-                .as_object()
-                .into_iter()
-                .flat_map(|map| map.keys())
-            {
-                check(Some(target), &format!("composer.targets.{target}"))?;
-            }
-            for (workflow, steps) in doc["workflow_overrides"].as_object().into_iter().flatten() {
-                for (step, settings) in steps.as_object().into_iter().flatten() {
-                    if workflow.trim() == "plan_implement_review"
-                        && step.trim() == "checks"
-                        && steps.as_object().is_some_and(|nodes| {
-                            nodes.iter().any(|(id, node)| {
-                                id.trim() == "tests" && node["harness"].is_string()
-                            })
-                        })
-                    {
-                        continue;
-                    }
-                    check(
-                        settings["harness"].as_str(),
-                        &format!("workflow_overrides.{workflow}.{step}.harness"),
-                    )?;
-                }
-            }
-        }
-    }
+    crate::harness_config::load_validated_forgra_config(base)
+        .map_err(|e| anyhow::anyhow!("correct config.json manually before launch: {e:#}"))?;
+    tui_document::read_strict(base)
+        .map_err(|e| anyhow::anyhow!("correct tui.json manually before launch: {e:#}"))?;
     Ok(())
 }
 
@@ -113,17 +43,17 @@ mod tests {
     }
 
     #[test]
-    fn launch_respects_trimmed_tests_harness_precedence() {
+    fn launch_rejects_ambiguous_tests_settings_without_rewriting() {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let path = tui_document::tui_config_path(&root);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let raw = r#"{"workflow_overrides":{"plan_implement_review":{
-            " checks ":{"harness":"claude"}," tests ":{"harness":"codex"}
+            "tests":{"commands":[["cargo","test"]]},"tests ":{"commands":[]}
         }}}"#;
         std::fs::write(&path, raw).unwrap();
-        check_launch_harness_settings(&root).unwrap();
+        assert!(check_launch_harness_settings(&root).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
-        std::fs::write(&path, raw.replace(" tests ", " run_tests ")).unwrap();
+        std::fs::write(&path, raw.replace("tests ", "checks")).unwrap();
         assert!(check_launch_harness_settings(&root).is_err());
     }
 
@@ -164,8 +94,12 @@ mod tests {
             let error = check_launch_harness_settings(&root)
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("unsupported harness 'claude'"), "{error}");
-            assert!(error.contains(setting), "{error}");
+            assert!(
+                error.contains("claude")
+                    && error.contains(file_name)
+                    && error.contains(setting.split('.').next().unwrap()),
+                "{error}"
+            );
         }
     }
 }

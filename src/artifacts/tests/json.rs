@@ -74,23 +74,17 @@ fn unsupported_harness_remains_inspectable_but_cannot_be_mutated() {
     value["steps"][0]["harness"] = json!("opencode");
     write_json(&path, &value).unwrap();
     assert!(read_execution_task_metadata_or_quarantine(&path, "test").is_none());
-    assert!(
-        store
-            .read_metadata()
-            .unwrap_err()
-            .is::<UnsupportedHarness>()
-    );
+    assert!(store.read_metadata().unwrap_err().is::<UnsupportedRecord>());
     assert!(
         store
             .set_favorite(true)
             .unwrap_err()
-            .is::<UnsupportedHarness>()
+            .is::<UnsupportedRecord>()
     );
     assert!(
         read_task_dependency_metadata(&target, metadata.id)
-            .unwrap()
-            .execution_blocker()
-            .is_some()
+            .unwrap_err()
+            .is::<UnsupportedRecord>()
     );
     assert_eq!(read_json::<Value>(&path).unwrap(), value);
     assert!(!store.root().join(".corrupt").exists());

@@ -109,7 +109,7 @@ Queue tests come from `.forgra/config.json`:
 }
 ```
 
-Queue settings accept `checks` and `check_timeout_seconds` indefinitely as independent aliases for `tests` and `test_timeout_seconds`. Duplicate values must match. Saving queue settings keeps the configured timeout and writes only canonical keys. New transcript command events use `forgra/test-command` and item IDs starting with `test:`.
+Queue settings use `tests` and `test_timeout_seconds`. Invalid settings block delivery. Unsupported queue items pause processing across the workspace. Valid items remain inspectable. Pushes require persisted delivery and branch identities.
 
 Workflow, queue, and onboarding tests run directly without cross-process slot locking. The Tests step streams each command's start and result into the step's semantic transcript, and waiting or running tests can be interrupted.
 
@@ -119,7 +119,7 @@ For a task targeting a subdirectory, rehearsal tests and agents use the correspo
 
 The queue snapshots `final.patch` before rehearsal. When delivery tests send a task back to Implement, the Tests execution saves that same snapshot as `delivery-rework.patch`. If another task attempt is active or has superseded the checked attempt, the queue blocks the stale rework request.
 
-Implement replays the snapshot onto the current target `HEAD` in its isolated worktree, using its usual conflict resolver if needed. A handoff queued by an older version recovers the original Git execution's patch if Implement has yet to start rework. Once replay succeeds, retries preserve the worktree's latest edits, including across an interruption between reset and apply. The original Git execution keeps its patch.
+Implement replays the snapshot onto the current target `HEAD` in its isolated worktree, using its usual conflict resolver if needed. A missing rework reference blocks replay. Once replay succeeds, retries preserve the worktree's latest edits, including across an interruption between reset and apply. The original Git execution keeps its patch.
 
 After a successful current-branch rehearsal, the queue verifies that the target is still clean and still at the rehearsed `HEAD`, applies the rehearsed patch, stages it, and runs `git commit` with normal hooks. Queue tests are not rerun in the target checkout. If the target head changes, Forgra rehearses once more against the new head; a second race blocks for retry or cancellation.
 

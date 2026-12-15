@@ -60,7 +60,7 @@ fn prepare(
     let mut steps = metadata.graph.as_ref().unwrap().steps().to_vec();
     steps[0].retries.process_retries = 2;
     steps[0].retries.structured_repair_retries = 2;
-    metadata.graph = Some(
+    metadata.set_test_graph(
         WorkflowGraph::builder()
             .steps(steps)
             .final_step("git")

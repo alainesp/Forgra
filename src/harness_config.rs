@@ -88,6 +88,7 @@ pub struct ForgraConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HarnessProfile {
     pub harness: HarnessKind,
     pub model: Option<String>,
@@ -163,11 +164,7 @@ struct RawQueueConfig {
     #[serde(default, deserialize_with = "present_queue_value")]
     tests: Option<Vec<Vec<String>>>,
     #[serde(default, deserialize_with = "present_queue_value")]
-    checks: Option<Vec<Vec<String>>>,
-    #[serde(default, deserialize_with = "present_queue_value")]
     test_timeout_seconds: Option<u64>,
-    #[serde(default, deserialize_with = "present_queue_value")]
-    check_timeout_seconds: Option<u64>,
 }
 
 // A missing key inherits its default, but an explicit null is invalid.
@@ -183,18 +180,10 @@ impl TryFrom<RawQueueConfig> for QueueConfig {
     type Error = anyhow::Error;
 
     fn try_from(raw: RawQueueConfig) -> Result<Self> {
-        if matches!((&raw.tests, &raw.checks), (Some(a), Some(b)) if a != b) {
-            bail!("queue.tests and queue.checks differ");
-        }
-        if matches!((raw.test_timeout_seconds, raw.check_timeout_seconds), (Some(a), Some(b)) if a != b)
-        {
-            bail!("queue.test_timeout_seconds and queue.check_timeout_seconds differ");
-        }
         Ok(Self {
-            tests: raw.tests.or(raw.checks).unwrap_or_default(),
+            tests: raw.tests.unwrap_or_default(),
             test_timeout_seconds: raw
                 .test_timeout_seconds
-                .or(raw.check_timeout_seconds)
                 .unwrap_or_else(default_queue_test_timeout_seconds),
         })
     }
@@ -251,6 +240,7 @@ impl ProjectEnvironmentSetup {
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum ProjectEnvironmentSetupKind {
     VisualStudioDevShell,
 }
@@ -388,9 +378,13 @@ fn validate_queue_config(config: &QueueConfig) -> Result<()> {
 
 fn parse_harnesses_config(raw: RawHarnessesConfig) -> Result<HarnessesConfig> {
     let mut enabled = Vec::new();
-    for harness in raw.enabled {
-        let harness = HarnessKind::from_harness_id(harness.trim())
-            .ok_or_else(|| anyhow!("unknown enabled harness '{}' in harnesses.enabled", harness))?;
+    for (index, harness) in raw.enabled.into_iter().enumerate() {
+        let harness = HarnessKind::from_harness_id(harness.trim()).ok_or_else(|| {
+            anyhow!(
+                "unknown enabled harness '{}' in harnesses.enabled[{index}]",
+                harness
+            )
+        })?;
         if !enabled.contains(&harness) {
             enabled.push(harness);
         }
@@ -567,10 +561,6 @@ fn write_queue_tests_to_root(
     queue_tests: &[Vec<String>],
 ) -> Result<()> {
     let queue = writable_config_object(root, "queue")?;
-    queue.remove("checks");
-    if let Some(timeout) = queue.remove("check_timeout_seconds") {
-        queue.insert("test_timeout_seconds".to_owned(), timeout);
-    }
     queue.insert("tests".to_owned(), serde_json::json!(queue_tests));
     Ok(())
 }
@@ -795,7 +785,6 @@ pub fn default_effort_for_role(role: HarnessRole) -> &'static str {
         HarnessRole::ConflictResolution => GIT_CONFLICT_REASONING_EFFORT,
         HarnessRole::Fast
         | HarnessRole::Git
-        | HarnessRole::LegacyTriage
         | HarnessRole::WorkflowAsk
         | HarnessRole::WorkflowPlan
         | HarnessRole::WorkflowImplement
@@ -811,7 +800,6 @@ pub fn codex_default_effort_for_role(role: HarnessRole) -> &'static str {
         }
         HarnessRole::WorkflowImplement | HarnessRole::Git => "high",
         HarnessRole::ConflictResolution => GIT_CONFLICT_REASONING_EFFORT,
-        HarnessRole::LegacyTriage => DEFAULT_REASONING_EFFORT,
     }
 }
 
@@ -825,11 +813,7 @@ pub fn default_effort_for_harness_role(harness: HarnessKind, role: HarnessRole) 
 
 pub fn default_profile_for_role(role: HarnessRole) -> HarnessProfile {
     HarnessProfile {
-        harness: if role == HarnessRole::LegacyTriage {
-            DEFAULT_ROLE_HARNESS
-        } else {
-            harness_role_info(role).default_harness
-        },
+        harness: harness_role_info(role).default_harness,
         model: None,
         effort: None,
         codex_service_tier: None,
@@ -846,11 +830,7 @@ pub fn parse_harness_role(value: &str) -> Result<HarnessRole> {
 }
 
 pub fn role_id(role: HarnessRole) -> &'static str {
-    if role == HarnessRole::LegacyTriage {
-        "triage"
-    } else {
-        harness_role_info(role).id
-    }
+    harness_role_info(role).id
 }
 
 fn harness_role_info(role: HarnessRole) -> &'static HarnessRoleInfo {
@@ -1026,44 +1006,15 @@ mod tests {
         )
         .unwrap();
 
-        update_role_profile(&root, HarnessRole::WorkflowPlan, |_| {}).unwrap();
+        assert!(update_role_profile(&root, HarnessRole::WorkflowPlan, |_| {}).is_err());
 
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(saved["automation"]["auto_learn"], obsolete);
     }
 
     #[test]
-    fn queue_test_keys_are_independent_and_consolidate_on_save() {
-        let mut root = serde_json::json!({"queue":{
-            "tests":[["one"]], "checks":[["one"]],
-            "check_timeout_seconds":42, "test_timeout_seconds":42
-        }});
-        let config = parse_forgra_config(&root.to_string()).unwrap();
-        assert_eq!(config.queue.test_timeout_seconds, 42);
-        for (key, other, value) in [
-            ("tests", "checks", serde_json::json!([])),
-            (
-                "check_timeout_seconds",
-                "test_timeout_seconds",
-                serde_json::json!(1),
-            ),
-        ] {
-            let mut bad = root.clone();
-            bad["queue"][key] = value;
-            let error = parse_forgra_config(&bad.to_string())
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains(key) && error.contains(other), "{error}");
-        }
-        root["queue"]
-            .as_object_mut()
-            .unwrap()
-            .remove("test_timeout_seconds");
-        write_queue_tests_to_root(&mut root, &[]).unwrap();
-        assert_eq!(
-            root["queue"],
-            serde_json::json!({"tests":[], "test_timeout_seconds":42})
-        );
+    fn queue_test_keys_reject_obsolete_aliases() {
+        assert!(parse_forgra_config(r#"{"queue":{"tests":[],"checks":[]}}"#).is_err());
         assert!(parse_forgra_config(r#"{"queue":{"check_timeout_seconds":0}}"#).is_err());
         assert!(parse_forgra_config(r#"{"queue":{"tests":null}}"#).is_err());
     }
@@ -1372,7 +1323,6 @@ mod tests {
             "roles": {"plan": "plan"},
             "queue": {"tests": [], "test_timeout_seconds": 60},
             "automation": {
-                "auto_learn": {"interval": "none"},
                 "rules": [{
                     "id": "hourly",
                     "trigger": {"type": "schedule", "every": "1h"},
@@ -1613,7 +1563,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_harness_profile_json_defaults_service_tier() {
+    fn harness_profile_service_tier_is_optional() {
         let profile: HarnessProfile = serde_json::from_value(serde_json::json!({
             "harness": "codex",
             "model": null,
@@ -1775,13 +1725,6 @@ mod tests {
         assert_effective_role(
             &config,
             &catalog,
-            HarnessRole::LegacyTriage,
-            Some("gpt-6.3-astra"),
-            Some("medium"),
-        );
-        assert_effective_role(
-            &config,
-            &catalog,
             HarnessRole::WorkflowAsk,
             Some("gpt-6.3-astra"),
             Some("xhigh"),
@@ -1826,10 +1769,6 @@ mod tests {
         assert_eq!(
             codex_default_effort_for_role(HarnessRole::WorkflowImplement),
             "high"
-        );
-        assert_eq!(
-            codex_default_effort_for_role(HarnessRole::LegacyTriage),
-            "medium"
         );
         assert_eq!(codex_default_effort_for_role(HarnessRole::Git), "high");
         assert_eq!(

@@ -21,11 +21,6 @@ pub(super) enum TuiMessage {
     GeneratedCommitMessage {
         result: Result<GeneratedGitCommitPrefill, String>,
     },
-    #[allow(dead_code)]
-    FileMentionCandidatesLoaded {
-        request_id: u64,
-        candidates: Vec<FileMentionCandidate>,
-    },
     WorktreePruneFinished {
         result: Result<WorktreePruneReport, String>,
     },
@@ -177,7 +172,6 @@ impl TuiMessage {
             | Self::Refresh(_)
             | Self::Projection(_)
             | Self::GeneratedCommitMessage { .. }
-            | Self::FileMentionCandidatesLoaded { .. }
             | Self::WorktreePruneFinished { .. }
             | Self::Onboarding(_) => TuiMessageEffects::redraw(),
         }
@@ -249,7 +243,7 @@ pub(super) fn quiet_audit_codebase_group_child(metadata: &TaskMetadata) -> bool 
 }
 
 impl TuiApp {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn handle_tui_message(&mut self, message: TuiMessage) {
         self.handle_tui_message_inner(message, None);
     }
@@ -332,12 +326,6 @@ impl TuiApp {
                         self.error_message = Some(error);
                     }
                 }
-            }
-            TuiMessage::FileMentionCandidatesLoaded {
-                request_id,
-                candidates,
-            } => {
-                self.handle_file_mention_candidates_loaded(request_id, candidates);
             }
             TuiMessage::WorktreePruneFinished { result } => {
                 self.handle_worktree_prune_finished(result);

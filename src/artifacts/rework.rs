@@ -87,16 +87,7 @@ mod tests {
             step.artifact = Some(format!("artifacts/{}.json", step.id));
         }
         let implement = metadata.step_mut("implement").unwrap();
-        let mut legacy = serde_json::to_value(&*implement).unwrap();
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("eta_threshold_reached");
-        assert!(
-            !serde_json::from_value::<StepTaskMetadata>(legacy)
-                .unwrap()
-                .eta_threshold_reached
-        );
+        assert!(!implement.eta_threshold_reached);
         implement.eta_threshold_reached = true;
         let store = ArtifactStore::create(&target, &metadata).unwrap();
         for step_id in ["implement", "tests", "review"] {

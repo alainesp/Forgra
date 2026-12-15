@@ -1,5 +1,3 @@
-#![cfg_attr(all(test, not(feature = "tui-harness-tests")), allow(dead_code))]
-
 pub(crate) mod acp;
 mod antigravity_limits;
 pub mod artifacts;
@@ -7,7 +5,6 @@ pub mod automation;
 pub(crate) mod bounded_http;
 pub(crate) mod bounded_process;
 pub mod cli;
-#[allow(dead_code)]
 pub(crate) mod codex_app_server;
 pub(crate) mod codex_process_pool;
 pub(crate) mod codex_semantic;
@@ -38,13 +35,11 @@ pub(crate) mod rate_limits;
 pub mod registry;
 pub(crate) mod remote_tracker_prompt;
 pub(crate) mod runtime_config;
-#[allow(dead_code)]
 pub(crate) mod skills;
 pub(crate) mod structured_output;
 pub(crate) mod task_delivery;
 pub(crate) mod task_dependencies;
 pub mod task_options;
-#[allow(dead_code)]
 pub(crate) mod task_runner;
 pub(crate) mod task_tests;
 pub(crate) mod task_titles;

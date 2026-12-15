@@ -561,7 +561,7 @@ impl TuiApp {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(in crate::tui) fn handle_mouse_event(&mut self, mouse: MouseEvent) {
         let (app_tx, _) = mpsc::unbounded_channel();
         let (log_tx, _) = mpsc::unbounded_channel();
@@ -804,11 +804,9 @@ impl TuiApp {
         match visible_modal_dialog {
             VisibleModalDialog::ProtectedUserQuestion | VisibleModalDialog::UserQuestion => {
                 self.clear_transient_overlays();
-                if self.handle_review_filter_mouse_down(column, row) {
-                    self.sync_modal_dialog_reveal_override();
-                    return Ok(Some(false));
-                }
-                if self.handle_dialog_body_selection_mouse_down(column, row) {
+                if self.handle_review_checkbox_mouse_down(column, row)
+                    || self.handle_dialog_body_selection_mouse_down(column, row)
+                {
                     self.sync_modal_dialog_reveal_override();
                     return Ok(Some(false));
                 }
@@ -1784,33 +1782,6 @@ impl TuiApp {
             MainContentHitKind::SettingsAction(action) => {
                 self.dispatch_settings_action(action, app_tx, SettingsActionTrigger::Mouse);
             }
-            MainContentHitKind::RunStep(index) => match hit.scope {
-                TaskDetailHitScope::Dashboard => {
-                    self.set_dashboard_task_detail_step(index);
-                }
-                TaskDetailHitScope::ArchivedTasks => {}
-                TaskDetailHitScope::Tab => {
-                    self.set_task_detail_step_for_tab(hit.tab_id, index);
-                }
-            },
-            MainContentHitKind::RunAction(focus) => match hit.scope {
-                TaskDetailHitScope::Dashboard => {
-                    self.set_dashboard_task_detail_focus(focus);
-                    if double_click {
-                        self.activate_dashboard_task_action(focus, app_tx);
-                    }
-                }
-                TaskDetailHitScope::ArchivedTasks => {}
-                TaskDetailHitScope::Tab => {
-                    self.set_task_detail_focus_for_tab(hit.tab_id, focus);
-                    if double_click {
-                        self.handle_tabbed_task_details_key(
-                            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-                            app_tx,
-                        );
-                    }
-                }
-            },
         }
         Ok(())
     }
@@ -1864,61 +1835,6 @@ impl TuiApp {
 
     fn select_archived_task_card(&mut self, selection: TaskCardSelection) {
         self.archived_task_card = Some(selection);
-    }
-
-    fn set_dashboard_task_detail_step(&mut self, selected_step: usize) {
-        if let Some(TaskCardSelection::Active(task_key)) = self.resolved_task_card_selection()
-            && let Some(active) = self.active_tasks.get_mut(&task_key)
-        {
-            active.selected_step = selected_step;
-            active.detail_focus = DetailFocus::Steps;
-        }
-    }
-
-    fn set_dashboard_task_detail_focus(&mut self, focus: DetailFocus) {
-        if let Some(TaskCardSelection::Active(task_key)) = self.resolved_task_card_selection()
-            && let Some(active) = self.active_tasks.get_mut(&task_key)
-        {
-            active.detail_focus = focus;
-        }
-    }
-
-    fn activate_dashboard_task_action(
-        &mut self,
-        focus: DetailFocus,
-        app_tx: &mpsc::UnboundedSender<TuiMessage>,
-    ) {
-        match focus {
-            DetailFocus::Steps => {}
-            DetailFocus::Label => {
-                if let Some(selection) = self.resolved_task_card_selection() {
-                    self.open_label_editor_for_task_selection(selection);
-                }
-            }
-            DetailFocus::Abort => self.confirm_abort_selected_dashboard_task(),
-            DetailFocus::Resume => self.resume_selected_dashboard_task(app_tx),
-            DetailFocus::Apply => self.confirm_apply_selected_run(),
-            DetailFocus::Queue => self.open_queue_for_selected_dashboard_task(),
-            DetailFocus::Cleanup => self.confirm_cleanup_selected_run(),
-        }
-        let _ = app_tx;
-    }
-
-    fn set_task_detail_step_for_tab(&mut self, tab_id: u64, selected_step: usize) {
-        if let Some(tab) = self.tab_mut_by_id(tab_id)
-            && let MainTabKind::ActiveTask(run) = &mut tab.kind
-        {
-            run.selected_step = selected_step;
-            run.detail_focus = DetailFocus::Steps;
-        }
-    }
-
-    fn set_task_detail_focus_for_tab(&mut self, tab_id: u64, focus: DetailFocus) {
-        if let Some(tab) = self.tab_mut_by_id(tab_id)
-            && let MainTabKind::ActiveTask(run) = &mut tab.kind
-        {
-            run.detail_focus = focus;
-        }
     }
 
     fn scroll_tab_by_id(&mut self, tab_id: u64, delta: isize) {

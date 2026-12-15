@@ -476,6 +476,7 @@ impl CodexAppServerInterleavedError {
         }
     }
 
+    #[cfg(test)]
     pub fn interleaved(&self) -> &[CodexAppServerMessage] {
         self.interleaved.messages()
     }

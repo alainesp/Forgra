@@ -152,7 +152,7 @@ impl Default for IconMode {
 }
 
 impl IconMode {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn from_id(id: &str) -> Option<Self> {
         ICON_MODE_INFOS
             .iter()
@@ -531,7 +531,7 @@ pub(super) enum FooterField {
 }
 
 impl FooterField {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn from_id(id: &str) -> Option<Self> {
         if id == "run_status" {
             return Some(Self::TaskStatus);

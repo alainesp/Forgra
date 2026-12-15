@@ -3,11 +3,12 @@ use crate::command_display::{shell_name_for_display, shell_quote_command_line};
 
 pub(super) const PROCESS_SCROLLBACK_LIMIT: usize = PTY_SCROLLBACK_LIMIT;
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ShellKind {
     PowerShell,
+    #[cfg(any(windows, test))]
     Cmd,
+    #[cfg(any(not(windows), test))]
     Sh,
 }
 
@@ -336,9 +337,11 @@ pub(super) fn shell_args_for(kind: ShellKind, command_text: Option<&str>) -> Vec
         (ShellKind::PowerShell, None) => {
             vec!["-NoLogo".to_owned(), "-NoProfile".to_owned()]
         }
+        #[cfg(any(windows, test))]
         (ShellKind::Cmd, Some(command)) => vec!["/C".to_owned(), command.to_owned()],
+        #[cfg(any(not(windows), test))]
         (ShellKind::Sh, Some(command)) => vec!["-lc".to_owned(), command.to_owned()],
-        (ShellKind::Cmd | ShellKind::Sh, None) => Vec::new(),
+        (_, None) => Vec::new(),
     }
 }
 

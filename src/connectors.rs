@@ -1471,6 +1471,48 @@ mod tests {
     }
 
     #[test]
+    fn missing_tracker_launch_history_blocks_state_writes() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = connector_state_path(&root, "linear-main").unwrap();
+        for field in ["started_item_links", "ignored_remote_ids"] {
+            let mut state = serde_json::to_value(ConnectorState::default()).unwrap();
+            state.as_object_mut().unwrap().remove(field);
+            crate::artifacts::write_json(&path, &state).unwrap();
+            let bytes = fs::read(&path).unwrap();
+            assert!(load_connector_state(&root, "linear-main").is_err());
+            assert!(
+                save_connector_state(&root, "linear-main", &ConnectorState::default()).is_err()
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn unsupported_nested_tracker_link_blocks_writes_and_preserves_state() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = connector_state_path(&root, "linear-main").unwrap();
+        let id = uuid::Uuid::new_v4();
+        let mut state = serde_json::to_value(ConnectorState::default()).unwrap();
+        state["created_item_links"][id.to_string()] = serde_json::json!({
+            "provider": "linear",
+            "remote_id": "issue",
+            "remote_key": "ENG-1",
+            "url": "https://example.test/ENG-1",
+            "linked_at": time::OffsetDateTime::UNIX_EPOCH
+        });
+        crate::artifacts::write_json(&path, &state).unwrap();
+        assert!(load_connector_state(&root, "linear-main").is_ok());
+        state["created_item_links"][id.to_string()]["unexpected"] = serde_json::json!(true);
+        crate::artifacts::write_json(&path, &state).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let error = load_connector_state(&root, "linear-main").unwrap_err();
+        assert!(error.is::<crate::artifacts::UnsupportedRecord>());
+        assert!(save_connector_state(&root, "linear-main", &ConnectorState::default()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(!path.parent().unwrap().join(".corrupt").exists());
+    }
+
+    #[test]
     fn corrupt_connector_state_is_quarantined_reset_and_reported() {
         let (_temp, root) = temp_utf8_dir();
         let path = connector_state_path(&root, "linear-main").unwrap();
@@ -1526,7 +1568,14 @@ mod tests {
             vec![CONNECTOR_STATE_RESET_WARNING.to_owned()]
         );
 
-        write_json(&path, &json!({ "version": 99 })).unwrap();
+        write_json(
+            &path,
+            &ConnectorState {
+                version: 99,
+                ..ConnectorState::default()
+            },
+        )
+        .unwrap();
         let error = load_connector_state(&root, "linear-main").unwrap_err();
         assert!(format!("{error:#}").contains("unsupported connector state version 99"));
         assert!(path.exists());

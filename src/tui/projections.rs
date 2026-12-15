@@ -1,33 +1,33 @@
 use super::*;
 use crate::acp::live_usage::InvocationKey;
 use crate::task_delivery::final_patch_path_is_real;
-#[cfg(test)]
+#[cfg(all(test, feature = "tui-harness-tests"))]
 use std::cell::Cell;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tui-harness-tests"))]
 thread_local! {
     static PROJECTION_LOAD_COUNT: Cell<usize> = const { Cell::new(0) };
     static DASHBOARD_AUDIT_LOAD_COUNT: Cell<usize> = const { Cell::new(0) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(in crate::tui) fn reset_projection_load_counts() {
     PROJECTION_LOAD_COUNT.with(|count| count.set(0));
     DASHBOARD_AUDIT_LOAD_COUNT.with(|count| count.set(0));
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(in crate::tui) fn projection_load_count() -> usize {
     PROJECTION_LOAD_COUNT.with(Cell::get)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(in crate::tui) fn dashboard_audit_load_count() -> usize {
     DASHBOARD_AUDIT_LOAD_COUNT.with(Cell::get)
 }
 
 fn record_projection_load() {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     PROJECTION_LOAD_COUNT.with(|count| count.set(count.get().saturating_add(1)));
 }
 
@@ -234,7 +234,6 @@ struct DashboardInvocationCost {
 #[derive(Debug, Clone, Default)]
 pub(super) struct DashboardExecutionProjection {
     pub(super) cost: UsageCostResult,
-    pub(super) invocation: Option<crate::artifacts::StepHarnessInvocationSummary>,
     pub(super) ended: Option<OffsetDateTime>,
 }
 
@@ -441,7 +440,7 @@ fn load_dashboard_task_projection(
         .zip(signature.iter().skip(1))
         .enumerate()
     {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "tui-harness-tests"))]
         DASHBOARD_AUDIT_LOAD_COUNT.with(|count| count.set(count.get().saturating_add(1)));
         let mut detail = presentation.split(&execution.step_id).then(|| {
             let entry = projection.executions.entry(execution.sequence).or_default();
@@ -486,7 +485,6 @@ fn load_dashboard_task_projection(
             step.cost.add_invocation(cost.as_ref());
             if let Some(detail) = &mut detail {
                 detail.cost.merge_invocation(cost.clone());
-                detail.invocation = Some(invocation.into());
             }
             if active {
                 let key = InvocationKey {

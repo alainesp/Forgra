@@ -37,7 +37,7 @@ Graph construction rejects empty graphs, invalid or duplicate IDs, missing artif
 
 The verification step is now **Tests**. This rename breaks Rust source compatibility. Use `ToolSpec::RunTests`, `RunTestsResult`, `TestCommandResult`, `run_test_commands`, `tests_step`, `tests_artifact` and `test_summary`. Test commands include formatting, linting and builds. Implement captures edits without running a formatter.
 
-Forgra indefinitely accepts historical inputs. Loading does not migrate tasks or settings. Normal writes use canonical field names and the `run_tests` tool ID, preserving saved step IDs, dependencies, option keys, schemas, frozen templates and execution directories. A saved finalizer schema that requires `check_summary` still gets that field. Newly prepared tasks align overrides to the chosen graph. Existing prepared tasks keep their saved options.
+**Breaking change.** Only current formats are supported, regardless of when a task was created. Forgra validates nested execution records and saved history before resuming, retrying or delivering a task. Unsupported records remain in place. There is no migration command. Use `tests` for the step and `run_tests` for the tool. Keep the original graph, options, skill pins, and frozen prompts with the task.
 
 The built-in Tests tool starts with an empty command list and a 30-minute timeout. An empty batch passes without running commands. Configured commands run in order against a shared deadline. Ordinary nonzero exits are recorded and later workflow tests still run. During Implement, run focused tests and leave scheduled commands to Tests.
 
@@ -48,15 +48,15 @@ The built-in Tests tool starts with an empty command list and a 30-minute timeou
 
 To change workflow tests, select `plan_implement_review` in the [TUI composer](tui.md#composer-workflows) and click the **Tests** title. Select a command to edit it or choose **Add command**. Press `Enter` to save each command. Use the delete icon to remove a command. Launch a fresh task from the composer to run the revised tests.
 
-After validating an Implement response, Forgra captures the patch, changed files, and line statistics directly from the worktree. This applies to new attempts, resumes, retries, and rework, including tasks saved with automatic Rust formatting enabled. Forgra ignores the old setting.
+After validating an Implement response, Forgra captures the patch, changed files, and line statistics directly from the worktree. This applies to new attempts, resumes, retries, and rework.
 
 If the Tests step includes `cargo fmt --check`, it runs against the edits as submitted. A formatting failure follows the usual test-failure recovery path. Automatic rework can send the failure back to Implement to correct the edits before the Tests step runs again.
 
 New Ask tasks from the CLI, TUI, `/for-each`, trackers and automation use the same two steps. Plan uses `roles.plan` and the exact `workflow.plan_implement_review.plan` interview prompt, including project overrides. Its Markdown supplies the task title. Both steps receive attached images. A manual Plan checkpoint allows approval or revision with feedback. A manual Ask checkpoint opens after the answer is saved.
 
-The `workflow.ask.ask` template receives the latest completed `plan.md` as `{{plan}}`. The legacy `{{user_prompt}}` placeholder also receives the plan. Forgra does not append the original question. Each value is limited to 65,536 characters with a truncation notice. If a project override omits both placeholders, Forgra warns and uses the built-in answer template without changing `.forgra/prompts.json`.
+The `workflow.ask.ask` template receives the latest completed `plan.md` as `{{plan}}`. Forgra does not append the original question. Each value is limited to 65,536 characters with a truncation notice. If a project override omits `{{plan}}`, Forgra warns and uses the built-in answer template without changing `.forgra/prompts.json`.
 
-Preparation freezes the prompts and graph. Saved one-step Ask tasks still use their original request and frozen prompt. Generated `/audit-codebase` inventory and audit children, including deep audits, keep the `ask` ID and run a single direct Ask step using the separately editable `workflow.ask.audit` template.
+Preparation freezes the prompts and graph. Generated `/audit-codebase` inventory and audit children, including deep audits, keep the `ask` ID and run a single direct Ask step using the separately editable `workflow.ask.audit` template.
 
 The Plan step and the interactive Plan preset share a default template. It places the user's request under `## User Prompt` and the guidance for asking questions under `## Interview Instructions`.
 
@@ -90,9 +90,9 @@ The answer step has a standalone `roles.ask` mapping. When that mapping is absen
 
 `TaskOptions` can override a single task's step harness, model, effort, Codex sandbox, automation mode, skill, tests, and role profile. It also carries dependencies, labels, serial/subtask state, tracker source, images, and delivery settings. The durable options snapshot is restored for start, resume, retry, checkpoint answers, and harness-question answers. Effective invocation metadata records runtime overrides.
 
-Current Ask answer steps carry `harness_role: "ask"`. Existing task graphs that persisted the former Plan profile-selector retain their lookup-only behavior, including stripped inherited approval/sandbox policy; loading configuration or task state does not migrate or reinterpret them.
+Ask answer steps require `harness_role: "ask"`. The Plan profile applies only to the interview.
 
-The registry excludes `triage`, `__auto_learn` and `__subtask_planner`. Historical planner tasks may resume from their embedded graph and render `workflow.__subtask_planner.plan_subtasks` only from their persisted prompt snapshot. The current prompt catalog has no active definition for that ID, so old configured overrides are inert orphan entries. Planner completion has no review or group-creation follow-up.
+Unregistered workflow IDs and retired planner metadata are unsupported. Hidden audit, extraction and summary workflows remain available through their owning actions.
 
 Structured schemas are normalized once when a structured step or direct contract is built: local references are inlined, unsupported annotations/defaults are removed, every object is closed, every property is required, and optional values are represented by required nullable keys. Every adapter receives that identical schema, and Forgra validates the response with it before typed parsing and semantic validation. One repair attempt is allowed; it repeats the authoritative objective and includes a bounded head/tail excerpt of the rejected output as untrusted evidence. Markdown output must be non-empty.
 
@@ -144,7 +144,7 @@ A dependency is satisfied when:
 
 Failed, stopped, blocked, target-mismatched, or missing dependencies block the dependent task. Failed, blocked, conflicted, or cancelled required delivery also blocks it. Dependency checks and outcomes are written to an append-only audit history.
 
-Subtask groups use a `__subtask_group` parent plus normal child tasks. Ordered groups add previous-sibling dependencies; parallel groups do not. The parent aggregates the final patch and delivery state, so direct delivery of an individual child is rejected. Persisted `subtask_planner` metadata remains a read-only compatibility field on historical groups and children; it does not activate planner behavior. TUI audit fanout is deliberately not a subtask group: its visible audit tasks are independent and its structured summary depends on them directly.
+Subtask groups use a `__subtask_group` parent plus normal child tasks. Ordered groups add previous-sibling dependencies; parallel groups do not. The parent aggregates the final patch and delivery state, so direct delivery of an individual child is rejected. TUI audit fanout is deliberately not a subtask group: its visible audit tasks are independent and its structured summary depends on them directly.
 
 ## Artifacts and persistence
 
@@ -165,11 +165,11 @@ Auxiliary artifact names must be safe single path components. [Path validation](
 
 Use the execution sequence in metadata to find the latest attempt. Directory names, modification times and step order alone can mislead after rework. A broken selected patch raises an error instead of silently selecting an older patch. On read, Forgra checks JSON against the saved step schema when available and rejects blank Markdown. A bad handoff stays in place with its step and path in the error. Inspect the file and repair it or retry the producer.
 
-The append-only `test-rework-NNNN.json` history includes historical `check-rework-NNNN.json` files across all execution and history directories. Quarantined numbers stay reserved. Duplicate live indexes block history operations and report both paths. New records use `TestRework` with `tests_step` and `tests`. Git records new post-conflict results in `post_conflict_tests.json`. Older `post_conflict_checks.json` files remain accessible.
+The append-only `test-rework-NNNN.json` history stores `TestRework` with `tests_step` and `tests`. Mixed formats and duplicate live indexes block recovery. Quarantined numbers stay reserved. Git stores post-conflict results in `post_conflict_tests.json`.
 
 Questions use local names such as `question-0001.json` in their execution. Answers, revisions, review and test reworks, retries and retry feedback each have their own task-wide numbering across executions. Appends reserve the next index above the highest known number and refuse collisions or overflow. Readers of numbered history can move malformed JSON to a sibling `.corrupt/` directory and skip it while reserving its number. I/O failures propagate and leave the file in place. See [artifact regression tests](../src/artifacts/tests/store.rs).
 
-Newly prepared tasks write `transcript_format = readable_v3` in `task.json`. Resume and retry preserve the task's recorded format so one task never mixes semantic record formats.
+Tasks require `transcript_format = readable_v3`. Preview and replay recover readable sections when a v3 record is damaged.
 
 Readable v3 semantic transcript records use a compact JSON header followed by the verbatim UTF-8 body:
 
@@ -184,27 +184,27 @@ JSON, patch, and state writes use same-directory atomic persistence with flush/s
 
 Labels are normalized once and stored without a leading `#`; matching and deduplication are case-insensitive. Tracker-backed tasks preserve both original provider labels and sanitized task labels together with provider, connector ID, remote ID/key, and source URL. See [Connectors](connectors.md).
 
-Task preparation snapshots the version-2 effective prompt dependency closure into `prompt_snapshot` metadata. The [catalog](../src/prompt_catalog.rs) captures `workflow.<workflow_id>.*`, `callsite.task.*`, `context.*`, `transport.*` and `queue.*` with default hashes, capture time and warnings. Rendering rejects unsupported snapshot versions. A saved entry wins over the current template. An absent active entry can fall back to the catalog, while retired prompts require a saved template. Resume and retry keep using that snapshot even if `.forgra/prompts.json` changes. Standalone queue items capture their queue/transport closure when first persisted. Immediate TUI utilities intentionally resolve the current catalog at dispatch. Inspect `prompt.md` for the rendered execution prompt. A continuation can update it within that execution. Use the transcript and numbered answers for the conversation.
+Task preparation snapshots the version-2 effective prompt dependency closure into `prompt_snapshot` metadata. The [catalog](../src/prompt_catalog.rs) captures `workflow.<workflow_id>.*`, `callsite.task.*`, `context.*`, `transport.*` and `queue.*` with default hashes, capture time and warnings. Rendering rejects unsupported snapshot versions. A saved entry wins over the current template. Missing frozen templates block execution. Resume and retry keep using that snapshot even if `.forgra/prompts.json` changes. Standalone queue items capture their queue/transport closure when first persisted. Immediate TUI utilities intentionally resolve the current catalog at dispatch. Inspect `prompt.md` for the rendered execution prompt. A continuation can update it within that execution. Use the transcript and numbered answers for the conversation.
 
 Every current model-facing workflow step requires a registered catalog ID in its workflow namespace. Most built-in semantic prompts use non-empty sections ordered from Objective through Authoritative Context, Evidence/Data Context, Constraints, Uncertainty, and Output Contract.
 
 ### Implementation and review prompts
 
-The default `workflow.plan_implement_review.implement` template inserts the accepted Markdown plan with `{{plan}}`, followed by one blank line and `## Output Contract`. The prompt stays the same whether or not the Tests step has commands to run. Project overrides and frozen snapshots can use the optional `{{test_commands}}` placeholder to list scheduled commands with sensitive arguments redacted. The runner looks for a runnable `RunTests` tool named `tests` or `checks`. If both exist, Git must identify one unambiguously. If neither exists, only a unique `RunTests` tool qualifies. Saved command overrides take precedence over the graph. It renders as an empty string when no commands are scheduled.
+The default `workflow.plan_implement_review.implement` template inserts the accepted Markdown plan with `{{plan}}`, followed by one blank line and `## Output Contract`. The prompt stays the same whether or not the Tests step has commands to run. Project overrides and frozen snapshots can use the optional `{{test_commands}}` placeholder to list scheduled commands with sensitive arguments redacted. The runner looks for a runnable `RunTests` tool named `tests`. If both exist, Git must identify one unambiguously. If neither exists, only a unique `RunTests` tool qualifies. Saved command overrides take precedence over the graph. It renders as an empty string when no commands are scheduled.
 
 For newly prepared tasks, the default implementation rework prompt keeps the original plan text and its existing output contract first. A single `## Rework feedback` section follows when there is feedback. The latest test or review request for that implementation step supplies its content.
 
 - Failed tests include the operator's feedback, the test summary, and each failed command with its exit status and nonempty stdout and stderr. The `{{test_commands}}` placeholder is empty during this rework. The numbered test artifact retains every command and its captured output, including passing commands.
-- Review rework includes the checked findings in dialog order followed by the operator note. Rated findings have an impact label. V2 findings remain plain text. Automatic rework and CLI rejection include all findings.
+- Review rework includes the checked findings in dialog order followed by the operator note. Rated findings have an impact label. Automatic rework and CLI rejection include all findings.
 - Process retries include the available error and operator retry note within the 1,200-character diagnostic limit. A process failure during test or review rework appends its diagnostic to that request's feedback. The execution saves retry input in `implementation-retry.json` so resume can recover it after an interruption or rate-limit stop. Resumed repairs include any subsequent clarification answers. Retrying a completed implementation starts with its resolved diagnostics cleared.
 
 Project overrides can include `{{tests_result}}` in `callsite.task.tests_rework`. In `callsite.task.review_rework`, `{{review_result}}` contains the review JSON filtered to the checked findings. `{{review_rework_feedback}}` contains the selected text and any note. If any finding is unchecked, `{{review_history}}` is empty so earlier rounds cannot reintroduce skipped issues. With a note alone, the filtered JSON contains an empty `blockers` array. Forgra respects omitted variables and adds no fallback text. Prepared tasks retain their frozen templates.
 
-Numbered rework history keeps the complete original review and, for checklist submissions, the selected zero-based indices in the original array. Resume and retry use the recorded selection. Older records without indices retain their previous behavior. A later Review examines the work afresh and can report skipped issues again.
+Numbered rework history keeps the complete original review and, for checklist submissions, the selected zero-based indices in the original array. Resume and retry use the recorded selection. A later Review examines the work afresh and can report skipped issues again.
 
-The [Review checklist](tui.md#review-checkpoint) also offers same-session editing. Forgra stages the submitted selection and note under the task execution lock. It verifies the originating Review execution, workspace and provider session before appending the numbered rework record and resetting Implement and its descendants. A failed reopen restores the checklist. Older records default to the Implement destination. A manual submission leaves the automatic Review budget unchanged.
+The [Review checklist](tui.md#review-checkpoint) also offers same-session editing. Forgra stages the submitted selection and note under the task execution lock. It verifies the originating Review execution, workspace and provider session before appending the numbered rework record and resetting Implement and its descendants. A failed reopen restores the checklist. Each rework record must specify its destination. A manual submission leaves the automatic Review budget unchanged.
 
-The frozen `callsite.task.review_session_rework` template receives `{{review_rework_feedback}}` with only the checked findings and operator note. If an older snapshot lacks this template, Forgra saves the current version when staging the first session request and leaves the other templates intact. It switches the reviewer to editing, asks for an `ImplementationResult` and requires an explanation if no edits are needed. The session already contains the plan and initial context. Forgra omits attachments and skills from the continuation.
+The frozen `callsite.task.review_session_rework` template receives `{{review_rework_feedback}}` with only the checked findings and operator note. If the snapshot lacks this template, Forgra blocks same-session rework and leaves the snapshot untouched. The template switches the reviewer to editing, asks for an `ImplementationResult` and requires an explanation if no edits are needed. The session already contains the plan and initial context. Forgra omits attachments and skills from the continuation.
 
 **Review rework** has a separate execution directory, transcript, usage and implementation artifact. It belongs to Implement in the saved graph. A valid result captures the cumulative patch and bypasses only that successful Implement approval. Tests run even if the patch is unchanged. Failed Tests use normal Implement recovery. A fresh read-only Review follows passing Tests.
 
@@ -218,7 +218,7 @@ The default review prompt `workflow.plan_implement_review.review_v3` receives th
 
 Describe the failure, triggering conditions, consequences and location when known. Exclude style preferences and optional improvements. Use `high` for data loss, security exposure or broken core functionality, `medium` for a meaningful malfunction with limited consequences, and `low` for a minor concrete defect that still requires fixing. Lower the rating one level for clearly rare triggers, even for severe failures. Stop at Low. Unknown frequency alone does not lower impact.
 
-Saved workflows retain their frozen prompt and schema. The retired `review_v2` template uses `ReviewResultV2` with plain strings. The original `review` template keeps its verdict, summary and advisory findings. See the [Review checkpoint controls](tui.md#review-checkpoint).
+Only `ReviewResultV3` is supported. See the [Review checkpoint controls](tui.md#review-checkpoint).
 
 The workflow Git step, queue delivery, and TUI commit generator share a two-section default. Objective asks for a commit message for the current changes. Output Contract specifies the JSON `subject` and `body`. Project overrides and frozen snapshots can include `{{commit_context}}` to render the implementation artifact for the workflow Git step, staged delivery metadata, paths, and diff for the queue, or the selected scope, paths, and diff for the TUI.
 

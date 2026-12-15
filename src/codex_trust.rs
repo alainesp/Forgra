@@ -8,6 +8,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 use time::OffsetDateTime;
 
 use crate::artifacts::{read_json, write_json};
@@ -387,38 +388,12 @@ fn read_codex_trust_acknowledgement(path: &Utf8Path) -> Result<Option<CodexTrust
         }
         result => result?,
     };
-    if value.get("profiles").is_some() {
-        return serde_json::from_value(value)
-            .with_context(|| format!("parsing Codex trust acknowledgement at {path}"))
-            .map(Some);
+    if !value.get("profiles").is_some_and(Value::is_object) {
+        anyhow::bail!("unsupported trust record at {path}");
     }
-    // A repository acknowledgement and per-profile acknowledgements could
-    // coexist. Each must be complete when present.
-    let legacy = match value.get("ui_profiles") {
-        Some(profiles) => {
-            let has_repo_record =
-                value.get("fingerprint").is_some() || value.get("acknowledged_at").is_some();
-            (!has_repo_record || is_legacy_trust_record(&value))
-                && profiles
-                    .as_object()
-                    .is_some_and(|map| map.values().all(is_legacy_trust_record))
-        }
-        None => is_legacy_trust_record(&value),
-    };
-    if !legacy {
-        bail!("unrecognized Codex trust acknowledgement at {path}");
-    }
-    Ok(None)
-}
-
-fn is_legacy_trust_record(value: &Value) -> bool {
-    value
-        .get("fingerprint")
-        .and_then(Value::as_str)
-        .is_some_and(|text| !text.trim().is_empty())
-        && value
-            .get("acknowledged_at")
-            .is_some_and(|timestamp| OffsetDateTime::deserialize(timestamp).is_ok())
+    serde_json::from_value(value)
+        .with_context(|| format!("parsing Codex trust acknowledgement at {path}"))
+        .map(Some)
 }
 
 fn dangerous_codex_config(config: &ForgraConfig) -> Result<Option<DangerousCodexConfig>> {
@@ -792,7 +767,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_acknowledgements_grant_no_trust_and_are_replaceable() {
+    fn unsupported_acknowledgements_grant_no_trust_and_remain_untouched() {
         let (_temp, repo_root) = temp_git_repo();
         let config = dangerous_config();
         let trust_path = trust_path_for_repo(&repo_root).unwrap();
@@ -831,18 +806,10 @@ mod tests {
                     .unwrap()
                     .has_untrusted_dangerous_config()
             );
-            assert!(trust_codex_config(&repo_root, &config).unwrap().written);
-            assert!(
-                !evaluate_codex_trust(&repo_root, &config)
-                    .unwrap()
-                    .has_untrusted_dangerous_config()
-            );
-            write_json(&trust_path, &legacy).unwrap();
-            assert!(trust_codex_profile(&repo_root, &config, "danger").unwrap());
+            assert!(trust_codex_config(&repo_root, &config).is_err());
+            assert!(trust_codex_profile(&repo_root, &config, "danger").is_err());
+            assert_eq!(read_json::<Value>(&trust_path).unwrap(), legacy);
         }
-        let stored: serde_json::Value = read_json(&trust_path).unwrap();
-        assert_eq!(stored.as_object().unwrap().len(), 1);
-        assert!(stored["profiles"]["danger"].is_string());
     }
 
     #[test]

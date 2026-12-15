@@ -2,7 +2,7 @@ use super::*;
 use crate::artifacts::BlockedWorktreeRecovery;
 use crate::git::recovery;
 
-/// Called under the execution lock, including when migrating a retained worktree.
+/// Called under the execution lock.
 fn save_and_release(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
@@ -18,25 +18,8 @@ fn save_and_release(
             paths.len() <= 1,
             "multiple retained worktrees require manual inspection"
         );
-        let path = if let Some(path) = paths.into_iter().next() {
-            path
-        } else if let Some(path) = repo.restoring_worktree(metadata.id, TASK_WORKTREE_STEP_ID)? {
-            // Early versions could fail while preparing the first step, before
-            // writing its checkout. Attach only a verified workflow run lease.
-            let blocked_step = metadata
-                .steps
-                .iter()
-                .position(|s| matches!(s.status, StepStatus::Blocked | StepStatus::Failed))
-                .unwrap_or(0);
-            if let Some(step) = metadata.steps.get_mut(blocked_step) {
-                step.worktree = Some(path.clone());
-                store.write_runtime_metadata_preserving_user_fields(metadata)?;
-            }
-            path
-        } else {
-            metadata.blocked_worktree_checked = true;
-            metadata.worktree_recovery_error = None;
-            return store.write_runtime_metadata_preserving_user_fields(metadata);
+        let Some(path) = paths.into_iter().next() else {
+            return Ok(());
         };
         let release_step = retained_worktree_owner(metadata, repo, &path)?;
         let temp = tempfile::Builder::new()
@@ -209,9 +192,6 @@ pub(crate) fn needs_reconciliation(metadata: &TaskMetadata) -> bool {
 
 fn needs_worktree_check(metadata: &TaskMetadata) -> bool {
     metadata.steps.iter().any(|s| s.worktree.is_some())
-        || (!metadata.blocked_worktree_checked
-            && metadata.worktree_recovery.is_none()
-            && metadata.kind == TaskKind::Workflow)
         || metadata
             .worktree_recovery
             .as_ref()

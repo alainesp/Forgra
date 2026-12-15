@@ -219,8 +219,6 @@ pub(in crate::tui) fn task_output_entries(
             key,
             label: if review_rework {
                 format!("{:02}-{REVIEW_REWORK}", execution.sequence)
-            } else if execution.step_id == "checks" {
-                format!("{:02}-Tests", execution.sequence)
             } else {
                 execution.execution_dir.clone()
             },
@@ -262,7 +260,7 @@ pub(in crate::tui) fn task_output_entries(
     entries
 }
 
-pub(super) fn execution_visible_files(
+fn execution_visible_files(
     run: &RecentTask,
     execution: &crate::artifacts::StepExecutionRecord,
 ) -> Vec<(String, String)> {

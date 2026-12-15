@@ -254,6 +254,11 @@ mod tests {
             original_labels: vec![],
             labels: vec![],
         });
+        metadata.tracker_source = Some(
+            crate::connectors::TrackerItemSource::from_default_github_task_source(
+                metadata.github_source.as_ref().unwrap(),
+            ),
+        );
         store.replace_metadata(&metadata).unwrap();
         let state_path = crate::connectors::connector_state_path(&root, "github").unwrap();
         let lock_path = forgra_root(&root)
@@ -278,7 +283,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_backlog_fields_are_ignored_and_removed_on_rewrite() {
+    fn unsupported_backlog_fields_block_rewrite() {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let dependency = Uuid::new_v4();
         let item = add_backlog_item(
@@ -305,15 +310,9 @@ mod tests {
         );
         crate::artifacts::write_json(&path, &value).unwrap();
 
-        let loaded = load_backlog_items(&root).unwrap().remove(0);
-        assert_eq!(loaded.workflow_id, "ask");
-        assert_eq!(loaded.depends_on, [dependency]);
-        assert_eq!(loaded.labels, ["review"]);
-        write_backlog_task(&root, &loaded).unwrap();
-
-        let rewritten: serde_json::Value = crate::artifacts::read_json(&path).unwrap();
-        assert!(rewritten.get("priority").is_none());
-        assert!(rewritten.get("triage").is_none());
-        assert!(rewritten.get("duplicate_of").is_none());
+        let original = fs::read(&path).unwrap();
+        assert!(load_backlog_items(&root).unwrap().is_empty());
+        assert!(write_backlog_task(&root, &item).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 }

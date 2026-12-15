@@ -199,7 +199,8 @@ impl TuiApp {
             Err(_) if git_warning.is_some() => current_dir.clone(),
             Err(error) => return Err(error).with_context(|| "resolving Forgra state root"),
         };
-        crate::runtime_config::check_launch_harness_settings(&state_dir)?;
+        let launch_settings_valid =
+            crate::runtime_config::check_launch_harness_settings(&state_dir).is_ok();
         let git_status_dir = git_dir.as_deref().unwrap_or(base_dir.as_path());
         let ownership = TuiOwnerLock::acquire(&state_dir, &base_dir);
         let workspace_owner_warning = ownership.warning;
@@ -219,7 +220,7 @@ impl TuiApp {
         } else {
             None
         };
-        if owns_workspace {
+        if owns_workspace && launch_settings_valid {
             match reconcile_pending_task_deliveries(&state_dir) {
                 Ok(report) if !report.errors.is_empty() => {
                     let message = format!(
@@ -253,7 +254,8 @@ impl TuiApp {
         let (model_catalog, model_catalog_warning) = load_tui_model_catalog(&state_dir);
         let tui_config_present = tui_config_path(&state_dir).exists();
         let model_catalog_present = tui_model_catalog_path(&state_dir).exists();
-        let (forgra_config, _) = load_forgra_config(&state_dir);
+        let (forgra_config, forgra_warning) = load_forgra_config(&state_dir);
+        let config_warning = config_warning.or(forgra_warning);
         let codex_trust_evaluation = evaluate_codex_trust(&state_dir, &forgra_config).ok();
         let (ui_state, ui_state_warning) = load_tui_state(&state_dir);
         let composer = ComposerState::from_config_with_history(

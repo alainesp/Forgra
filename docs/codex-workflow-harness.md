@@ -98,7 +98,7 @@ Codex profiles may also set `codex_service_tier` to `"standard"` or `"fast"`; om
 
 Fresh Codex threads omit `serviceTier` for Codex default. Existing interactive threads cannot safely infer that default from the original launch, so Forgra calls `config/read` for the current working directory before every resumed Codex-default turn and sends the returned runtime-effective tier; a missing global tier becomes explicit `null`. Resolution failure leaves the existing thread intact and fails the turn visibly.
 
-Model discovery treats modern `serviceTiers` and deprecated `additionalSpeedTiers` as capability evidence. Metadata containing Fast marks it supported; explicit tier metadata without Fast marks it unsupported; absent metadata remains unknown and launchable. The UI disables Fast only for known-unsupported models. A user-driven model or harness edit resets an incompatible Fast selection, while catalog refresh and launch never rewrite stale or hand-authored configuration.
+Model discovery treats `serviceTiers` as capability evidence. Metadata containing Fast marks it supported; explicit tier metadata without Fast marks it unsupported; absent metadata remains unknown and launchable. The UI disables Fast only for known-unsupported models. A user-driven model or harness edit resets an incompatible Fast selection, while catalog refresh and launch never rewrite stale or hand-authored configuration.
 
 Workflow Git steps, queue-generated commit messages, and the TUI Git panel use the Codex Git role, which prefers `gpt-6.2-sol` with `high` effort. The Fast forecast role prefers `gpt-6.2-sol` with `low` effort. Other Codex roles prefer `gpt-6.3-astra`. Conflict resolution, Ask, Plan, and Review default to `xhigh` effort, and Implement defaults to `high`.
 
@@ -108,7 +108,7 @@ For workflow roles with selectable approvals, the app-server request uses `appro
 
 TUI and CLI resume/retry must restore step harness, model, effort, Codex service tier, Codex sandbox, automation, skill, test-command, role-profile, serial, dependency, label, and tracker-source options. The stored graph remains the source shape, so verify effective behavior from invocation and step metadata rather than expecting runtime overrides to rewrite the graph snapshot. Invocation audits and summaries store both the requested and app-server-effective service tier. Unrecognized reported strings are preserved; missing telemetry is shown as unknown and never changes an otherwise successful turn.
 
-Invocation audits, step summaries, interactive turns, and terminal recovery records store optional per-request usage alongside aggregate counters. These fields are additive and default when older JSON is loaded; historical files are neither rewritten nor reconstructed from logs.
+Invocation audits, step summaries, interactive turns, and terminal recovery records store optional per-request usage alongside aggregate counters. Optional usage fields can be absent. Forgra leaves saved files untouched.
 
 Forgra records numbered questions and answers beside the owning execution. Before the first live dialog opens, the pending question file already contains the rest of the batch. Each answer advances the numbered file while the task stays in `waiting_for_user`. The TUI checks that file's identity under the execution lock so a stale dialog cannot answer a later question.
 

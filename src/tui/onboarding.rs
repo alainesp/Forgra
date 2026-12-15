@@ -86,7 +86,7 @@ pub(super) enum OnboardingAutomationChoice {
 }
 
 impl OnboardingAutomationChoice {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn id(self) -> &'static str {
         match self {
             Self::Manual => "manual",

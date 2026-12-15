@@ -8,13 +8,12 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::artifacts::{
-    ArtifactStore, TaskKind, TaskMetadata, TaskStatus, read_execution_task_metadata_or_quarantine,
-    task_metadata_path, tasks_root, write_json,
+    ArtifactStore, TaskKind, TaskMetadata, TaskStatus, task_metadata_path, tasks_root, write_json,
 };
 use crate::github::{GitHubBacklogSource, GitHubRepo, GitHubTaskSource};
 use crate::workflows::types::{HarnessImageAttachment, WorkflowInput};
 
-use super::config::{DEFAULT_GITHUB_CONNECTOR_ID, TrackerProvider};
+use super::config::TrackerProvider;
 use super::source::TrackerItemSource;
 use super::state::{ConnectorState, load_connector_state, open_connector_lock};
 
@@ -48,14 +47,7 @@ pub struct ConnectorBacklogItem {
 
 impl ConnectorBacklogItem {
     pub fn tracker_source(&self) -> Option<TrackerItemSource> {
-        self.source.clone().or_else(|| {
-            self.github.as_ref().map(|source| {
-                TrackerItemSource::from_github_backlog_source(
-                    Some(DEFAULT_GITHUB_CONNECTOR_ID.to_owned()),
-                    source,
-                )
-            })
-        })
+        self.source.clone()
     }
 }
 
@@ -132,11 +124,11 @@ fn for_each_backlog_task(base: &Utf8Path, mut visit: impl FnMut(TaskMetadata)) -
         if !metadata_path.exists() {
             continue;
         }
-        let Some(metadata) =
-            read_execution_task_metadata_or_quarantine(&metadata_path, "backlog task metadata")
-        else {
-            continue;
-        };
+        let metadata = crate::artifacts::read_task_for_scan(&metadata_path)?;
+        anyhow::ensure!(
+            task_dir.file_name() == Some(metadata.id.to_string().as_str()),
+            "uncertain tracker ownership at {metadata_path}"
+        );
         if metadata.status == TaskStatus::Backlog {
             visit(metadata);
         }
@@ -259,10 +251,7 @@ impl<'a> TrackerBacklog<'a> {
         {
             return None;
         }
-        let Some(source) = &metadata.tracker_source else {
-            // Legacy GitHub tasks have only a repository and issue ID to match on.
-            return github.map(|source| source.issue_id.to_string());
-        };
+        let source = metadata.tracker_source.as_ref()?;
         if source.provider != self.provider || source.connector_state_id() != self.connector_id {
             return None;
         }
@@ -290,13 +279,6 @@ impl<'a> TrackerBacklog<'a> {
                 issue.apply(&mut metadata, workflow_id);
                 write_json(task_metadata_path(root), &metadata)?;
             } else {
-                // A named connector can adopt a legacy GitHub link on a positive match.
-                // Only the default connector owns it for removal until then.
-                if metadata.tracker_source.is_none()
-                    && self.connector_id != DEFAULT_GITHUB_CONNECTOR_ID
-                {
-                    return Ok(false);
-                }
                 fs::remove_dir_all(root).with_context(|| format!("removing {root}"))?;
             }
             Ok(true)
@@ -490,7 +472,7 @@ mod tests {
         metadata.favorite = true;
         let registry = crate::workflows::built_in_registry().unwrap();
         let workflow = registry.require(&metadata.workflow_id).unwrap();
-        metadata.graph = Some(workflow.graph(metadata.input.as_ref().unwrap()).unwrap());
+        metadata.set_test_graph(workflow.graph(metadata.input.as_ref().unwrap()).unwrap());
         let catalog = crate::prompt_catalog::PromptCatalog::load_for_target(&root).unwrap();
         metadata.prompt_snapshot = Some(Box::new(catalog.snapshot_for_workflow(workflow.id())));
         store.replace_metadata(&metadata).unwrap();
@@ -649,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn backlog_scan_skips_missing_metadata_and_quarantines_malformed_metadata() {
+    fn unsupported_metadata_blocks_tracker_sync_and_is_preserved() {
         let (_temp, root) = temp_utf8_dir();
         let missing_dir = task_root(&root, Uuid::new_v4());
         fs::create_dir_all(&missing_dir).unwrap();
@@ -664,10 +646,13 @@ mod tests {
         )
         .unwrap();
 
-        assert!(load_backlog_for_sync(&root).unwrap().is_empty());
+        let bytes = fs::read(&malformed_path).unwrap();
+        assert!(
+            load_backlog_for_sync(&root)
+                .unwrap_err()
+                .is::<crate::artifacts::UnsupportedRecord>()
+        );
         assert!(missing_dir.exists());
-        assert!(!malformed_path.exists());
-        let quarantine = malformed_dir.join(".corrupt");
-        assert_eq!(fs::read_dir(quarantine).unwrap().count(), 1);
+        assert_eq!(fs::read(&malformed_path).unwrap(), bytes);
     }
 }

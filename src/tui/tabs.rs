@@ -108,7 +108,6 @@ pub(super) struct ActiveTaskTab {
     pub(super) workflow_id: String,
     pub(super) task_id: Option<Uuid>,
     pub(super) selected_step: usize,
-    pub(super) detail_focus: DetailFocus,
     pub(super) output: TaskOutputViewState,
     pub(super) output_selection_locked: bool,
     pub(super) follow_tail: bool,

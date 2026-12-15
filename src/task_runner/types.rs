@@ -8,7 +8,9 @@ use uuid::Uuid;
 
 use crate::artifacts::{ArtifactStore, TaskMetadata, TaskStatus, TranscriptEvent};
 use crate::harness_adapters::{HarnessLiveAnswer, HarnessStreamEvent};
+#[cfg(test)]
 use crate::task_options::TaskOptions;
+#[cfg(test)]
 use crate::workflows::types::WorkflowInput;
 
 #[derive(Debug, Clone, Serialize)]
@@ -21,6 +23,7 @@ pub struct TaskOutcome {
 }
 
 #[derive(Debug, Clone)]
+#[cfg(test)]
 pub struct SubtaskSpec {
     pub title: String,
     pub workflow_id: String,
@@ -29,6 +32,7 @@ pub struct SubtaskSpec {
     pub options: TaskOptions,
 }
 
+#[cfg(test)]
 impl SubtaskSpec {
     pub fn new(
         title: impl Into<String>,
@@ -51,12 +55,14 @@ impl SubtaskSpec {
 }
 
 #[derive(Debug, Clone)]
+#[cfg(test)]
 pub struct PreparedSubtaskGroup {
     pub parent: TaskOutcome,
     pub children: Vec<TaskOutcome>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) enum SubtaskGroupExecutionMode {
     Serial,
     Parallel,

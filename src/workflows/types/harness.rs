@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum HarnessKind {
     #[default]
     Codex,
@@ -13,14 +14,6 @@ pub enum HarnessKind {
     FakeCodex,
     #[serde(rename = "fake_antigravity")]
     FakeAntigravity,
-}
-
-/// IDs used by older saved graphs and settings. They must never resolve to an adapter.
-pub(crate) fn removed_harness_id(id: &str) -> bool {
-    matches!(
-        id,
-        "opencode" | "fake_opencode" | "fake-opencode" | "claude" | "fake_claude" | "fake-claude"
-    )
 }
 
 impl HarnessKind {
@@ -71,12 +64,9 @@ impl HarnessKind {
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum HarnessRole {
     Git,
-    #[doc(hidden)]
-    #[serde(rename = "triage")]
-    #[schemars(skip)]
-    LegacyTriage,
     #[serde(rename = "git_conflict_resolution")]
     ConflictResolution,
     #[serde(rename = "ask")]
@@ -92,6 +82,7 @@ pub enum HarnessRole {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum StepMode {
     ReadOnly,
     Mutating,
@@ -99,6 +90,7 @@ pub enum StepMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum PermissionPosture {
     ReadOnly,
     WorkspaceWrite,
@@ -106,6 +98,7 @@ pub enum PermissionPosture {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum StepArtifactFormat {
     #[default]
     Json,
@@ -114,6 +107,7 @@ pub enum StepArtifactFormat {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum StepAutomationMode {
     Manual,
     #[default]
@@ -133,6 +127,7 @@ impl StepAutomationMode {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum TaskAutomationMode {
     #[default]
     Default,
@@ -210,10 +205,6 @@ mod tests {
 
     #[test]
     fn harness_role_serde_uses_current_wire_ids() {
-        assert_eq!(
-            serde_json::to_value(HarnessRole::LegacyTriage).unwrap(),
-            json!("triage")
-        );
         assert_eq!(
             serde_json::to_value(HarnessRole::ConflictResolution).unwrap(),
             json!("git_conflict_resolution")
@@ -302,7 +293,6 @@ mod tests {
             "fake_claude",
             "fake-claude",
         ] {
-            assert!(removed_harness_id(id), "{id}");
             assert_eq!(HarnessKind::from_harness_id(id), None);
             assert!(serde_json::from_value::<HarnessKind>(json!(id)).is_err());
             assert!(!variants.contains(&json!(id)));

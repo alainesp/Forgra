@@ -75,7 +75,7 @@ Allowed placeholders are `{{issue.key}}`, `{{issue.id}}`, `{{issue.title}}`, `{{
 
 Tracker rules query the provider separately from [Backlog synchronization](connectors.md#synchronization). The rule's fire keys and the connector's auto-start links are separate. Avoid overlapping triggers for the same issue unless both launches are intentional. Each matching remote issue has a stable fire key. A key already present in rule state is skipped until an explicit reset removes it.
 
-Define triggers in `automation.rules`. The legacy `automation.auto_learn` field is accepted and ignored. It creates no fires or new rule state. Previously prepared launches can still recover from their saved graphs and prompts. See [configuration parsing](../src/automation/types.rs) and [launch recovery](../src/automation/launch.rs).
+Define triggers in `automation.rules`. Unsupported fields block the worker. See [configuration parsing](../src/automation/types.rs) and [launch recovery](../src/automation/launch.rs).
 
 ## Cycle and concurrency
 
@@ -111,8 +111,8 @@ The operator first creates a queued task with automation source metadata. It wri
 The operator tries to acquire each task's execution lock and re-reads the metadata before changing any recovery record. It keeps the lock through execution and manifest cleanup. A live owner's records remain untouched.
 
 - For a repeated `(rule_id, fire_key)`, a live owner takes priority. Otherwise the earliest creation time wins, with the UUID breaking ties. The operator blocks idle duplicates and reports the task IDs.
-- A queued task without a manifest or a recoverable task with a malformed manifest is blocked for explicit recovery. Before blocking, the operator saves the fire key and appends a diagnostic to task history. Existing manifests and earlier history remain available.
-- A newer manifest version is left intact and continues to reserve capacity. The report identifies the incompatible task. Retired harness records keep their existing handling.
+- A malformed or unsupported manifest pauses launches for the affected rule and stays untouched. A queued task without a manifest is blocked for explicit recovery. Before blocking, the operator saves the fire key and appends a diagnostic to task history. Existing manifests and earlier history remain available.
+- An unsupported task or manifest pauses its owning rule and reserves capacity. Unknown ownership pauses launches for the cycle. The worker leaves the record intact.
 - The operator restores fire keys and schedule timing for live and deferred work before evaluating new fires. An existing last-fire key wins a timestamp tie between sibling tracker issues. Eligible `Running` and `Stopped` tasks get resume manifests when admitted for execution.
 - When a stored task ID disagrees with its directory, the operator reports both IDs and skips the record. It leaves the files in place and continues with unrelated rules and the queue.
 
@@ -122,7 +122,7 @@ This boundary prevents a crash between preparation and state persistence from pr
 
 The operator and reset command hold an exclusive OS lock on `.forgra/automation/operator.guard` for their entire lifetime. Administrative unlock takes the same guard. The guard file stays in place after release. Its presence alone says nothing about ownership.
 
-The operator publishes `operator.lock` atomically without overwriting an existing file. This diagnostic record contains the PID, start time, executable, working directory, and owner token. Older operators coordinate through this token file alone.
+The operator publishes `operator.lock` atomically without overwriting an existing file. This diagnostic record contains the PID, start time, executable, working directory, and owner token.
 
 `automation status` is read-only and reports:
 

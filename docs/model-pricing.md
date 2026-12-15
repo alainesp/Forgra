@@ -1,6 +1,6 @@
 # Text inference pricing audit
 
-**December 15, 2026** · Targeted review of documented rates, defaults, dates and gaps. The original three-catalog audit was **November 21, 2026**. Forgra added the GPT-6.3 Astra verification on **December 12, 2026**. The historical counts below describe catalog coverage, not current model availability.
+**December 15, 2026** · Targeted review of documented rates, defaults, dates and gaps. The original three-catalog audit was **November 21, 2026**. Forgra added the GPT-6.3 Astra verification on **December 12, 2026**.
 
 Rates are USD per million text tokens. Pairs give input/output. [Forgra’s estimator](../src/tui/task_cost.rs) uses bundled rates effective **when the estimate is displayed**, so even an old task can change price or become unpriced. It uses the observed provider, model, service tier, request input size and cache categories where available. Missing request boundaries imply short context. Missing or automatic OpenAI tiers use Standard with an uncertainty marker. Unknown tiers can leave a request unpriced.
 
@@ -8,7 +8,7 @@ See [TUI cost display](tui.md#api-equivalent-cost-estimates) for partial totals,
 
 ## OpenAI
 
-The [bundled OpenAI table](../src/tui/task_cost/openai/catalog.rs) has 82 explicit identifiers including aliases, snapshots and fine-tuned bases. The November review added 13 Audio and Realtime identifiers and removed 87 retired IDs. [Lookup rules](../src/tui/task_cost/openai.rs) use verified fine-tuned bases and mark estimates for unknown dated snapshots of recognized families as approximate. Explicit retirement exclusions take precedence.
+The [bundled OpenAI table](../src/tui/task_cost/openai/catalog.rs) includes currently served aliases, snapshots and fine-tuned bases. Expired promotional rates and retired IDs through December 15, 2026 have been removed. [Lookup rules](../src/tui/task_cost/openai.rs) use verified fine-tuned bases and mark estimates for unknown dated snapshots of recognized families as approximate. Explicit retirement exclusions take precedence.
 
 The [OpenAI price sheet](https://developers.openai.com/api/docs/pricing.md) checked December 15 agrees with Standard pricing for both [Codex role preferences](codex-workflow-harness.md#overrides-and-resume). Long context starts **above** 272,000 input tokens per request.
 
@@ -20,7 +20,7 @@ The [OpenAI price sheet](https://developers.openai.com/api/docs/pricing.md) chec
 
 **GPT-5.6 Sol discrepancy.** On December 15, 2026, the [model page](https://developers.openai.com/api/docs/models/gpt-5.6-sol.md) listed the short-context rates and the [price sheet](https://developers.openai.com/api/docs/pricing.md) listed both bands. The sheet lists cached reads at $0.50/$1, Fast at twice Standard and Batch and Flex at half Standard.
 
-Forgra's bundled Standard rates of $4/$20 short and $8/$30 long applied only through November 30 Pacific time. After that cutoff, `gpt-5.6-sol`, `gpt-5.6` and `gpt-daybreak-blue-latest` return `promotion_rate_unconfirmed` for previously priced tiers. The exact effective date of the published rates and pricing of the aliases remain unverified.
+The bundled rates for `gpt-5.6-sol`, `gpt-5.6` and `gpt-daybreak-blue-latest` yield `promotion_rate_unconfirmed` for previously priced tiers. The exact effective date of the published rates and pricing of the aliases remain unverified.
 
 [OpenAI’s promotion notes](https://developers.openai.com/api/docs/pricing.md) confirm GPT-6.2 Astra and Sol Ultrafast move from 3× to 6× Standard on March 1, 2027 Pacific time. GPT-6 Rosalind and GPT-6 and 6.2 Astra for Law have promotional rates **at least** through December 31, 2026. Later rates remain unresolved. Forgra conservatively stops pricing those configurations at midnight Pacific on January 1.
 
@@ -34,7 +34,7 @@ The [Claude lifecycle table](https://platform.claude.com/docs/en/about-claude/mo
 
 ## Google Gemini Developer API
 
-The [bundled Google table](../src/tui/task_cost/google.rs) covers 25 identifiers including redirects, with model-specific Standard, Batch, Flex, Priority, Contributor and free rates. [Google pricing](https://aistudio.google.com/docs/pricing) checked December 15 confirms Gemini 4 Neon, Forgra’s preferred Antigravity model when advertised, at $3/$15 Standard with $0.15 cached reads. Carbon and Argon use $4/$20 in the bundle from December 1. Gemini 3.1 Pro Preview changes bands above 200,000 input tokens.
+The [bundled Google table](../src/tui/task_cost/google.rs) covers 25 identifiers including redirects, with model-specific Standard, Batch, Flex, Priority, Contributor and free rates. [Google pricing](https://aistudio.google.com/docs/pricing) checked December 15 confirms Gemini 4 Neon, Forgra’s preferred Antigravity model when advertised, at $3/$15 Standard with $0.15 cached reads. Carbon and Argon use $4/$20. Gemini 3.1 Pro Preview changes bands above 200,000 input tokens.
 
 [Google’s lifecycle notices](https://aistudio.google.com/docs/deprecations) confirm Flash 3.5 routes to 3.6 and Flash 3.7 to 3.8. Since December 1, 2026, 2.5 Pro routes to 3.8 Flash and 2.5 Flash to 3.5 Flash-Lite. The redirect supersedes the old 2.5 Pro long-context band.
 

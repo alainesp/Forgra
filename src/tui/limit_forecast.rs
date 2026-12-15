@@ -40,7 +40,7 @@ impl TaskCostForecastInput {
     }
 
     #[cfg(test)]
-    fn legacy(metadata: TaskMetadata) -> Self {
+    fn with_defaults(metadata: TaskMetadata) -> Self {
         Self::new(
             metadata,
             TaskOptions::default(),
@@ -469,7 +469,7 @@ pub(super) fn estimate_candidate_task_cost_bands(
     metadata: &TaskMetadata,
     now: OffsetDateTime,
 ) -> Vec<HarnessCostBand> {
-    let input = TaskCostForecastInput::legacy(metadata.clone());
+    let input = TaskCostForecastInput::with_defaults(metadata.clone());
     estimate_remaining_task_cost_bands(&limit_task_metadata(tasks, []), &input, now)
 }
 
@@ -953,7 +953,11 @@ mod tests {
             attachments: Vec::new(),
             live_tab_id: None,
             turns,
-            prompt_snapshot: None,
+            prompt_snapshot: Box::new(
+                crate::prompt_catalog::PromptCatalog::load_from_owner(camino::Utf8Path::new("."))
+                    .unwrap()
+                    .snapshot_for_interactive(),
+            ),
         }
     }
 
@@ -1071,7 +1075,7 @@ mod tests {
         );
         let snapshot = UsageLimitEstimateSnapshot::from_estimates(at, &estimates);
         let runs = history(at, [10; 5]);
-        let candidate = TaskCostForecastInput::legacy(metadata(
+        let candidate = TaskCostForecastInput::with_defaults(metadata(
             "wf",
             TaskStatus::Queued,
             at,
@@ -1124,7 +1128,7 @@ mod tests {
         assert_close(before.upper_usd, 10.0);
         task.status = TaskStatus::Running;
         task.steps[0].status = StepStatus::Running;
-        let active = TaskCostForecastInput::legacy(task);
+        let active = TaskCostForecastInput::with_defaults(task);
         let tasks = limit_task_metadata(&runs, []);
         let reserved = active_limit_reservations(&tasks, &[active], Uuid::new_v4(), now);
         assert_close(reserved[&HarnessKind::Codex], 10.0);
@@ -1246,13 +1250,13 @@ mod tests {
         let now = OffsetDateTime::UNIX_EPOCH;
         let history = history(now, [10; 5]);
         let runs = limit_task_metadata(&history, []);
-        let active = TaskCostForecastInput::legacy(metadata(
+        let active = TaskCostForecastInput::with_defaults(metadata(
             "wf",
             TaskStatus::Running,
             now,
             vec![dollar_step("plan", 0, StepStatus::Running)],
         ));
-        let mut candidate = TaskCostForecastInput::legacy(metadata(
+        let mut candidate = TaskCostForecastInput::with_defaults(metadata(
             "wf",
             TaskStatus::WaitingForUser,
             now,
@@ -1665,7 +1669,7 @@ mod tests {
             run.metadata.steps.push(antigravity(StepStatus::Completed));
         }
         let task = |progress, status| {
-            TaskCostForecastInput::legacy(metadata(
+            TaskCostForecastInput::with_defaults(metadata(
                 "wf",
                 TaskStatus::Running,
                 now,

@@ -1,7 +1,6 @@
 use camino::Utf8PathBuf;
 use serde_json::json;
 
-use crate::artifacts::ArtifactStore;
 use crate::test_support::temp_utf8_dir;
 use crate::workflows::types::{GateResult, Step};
 
@@ -21,7 +20,7 @@ fn read_only_plan_step() -> Step {
 }
 
 #[test]
-fn task_transcript_format_defaults_legacy_but_new_metadata_persists_readable_v3() {
+fn task_transcript_format_requires_readable_v3() {
     let (_temp, target) = temp_utf8_dir();
     let metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
     let mut value = serde_json::to_value(&metadata).unwrap();
@@ -30,22 +29,9 @@ fn task_transcript_format_defaults_legacy_but_new_metadata_persists_readable_v3(
     assert_eq!(value["transcript_format"], json!("readable_v3"));
 
     value.as_object_mut().unwrap().remove("transcript_format");
-    let legacy: TaskMetadata = serde_json::from_value(value).unwrap();
-    assert_eq!(legacy.transcript_format, TaskTranscriptFormat::LegacyV2);
-
-    let store = ArtifactStore::create(&target, &metadata).unwrap();
-    let mut changed = metadata.clone();
-    changed.transcript_format = TaskTranscriptFormat::LegacyV2;
-    for error in [
-        store.replace_metadata(&changed).unwrap_err(),
-        ArtifactStore::create(&target, &changed).unwrap_err(),
-    ] {
-        assert!(error.to_string().contains("transcript format"), "{error:#}");
-    }
-    assert_eq!(
-        store.read_metadata().unwrap().transcript_format,
-        TaskTranscriptFormat::ReadableV3
-    );
+    assert!(serde_json::from_value::<TaskMetadata>(value.clone()).is_err());
+    value["transcript_format"] = json!("legacy_v2");
+    assert!(serde_json::from_value::<TaskMetadata>(value).is_err());
 }
 
 #[test]
@@ -168,15 +154,21 @@ fn step_task_metadata_running_transition_preserves_failed_attempt_elapsed_time()
 }
 
 #[test]
-fn step_task_metadata_timestamps_deserialize_legacy_runs() {
-    let parsed: StepTaskMetadata = serde_json::from_value(json!({
-        "id": "plan",
-        "harness": "fake_codex",
-        "mode": "read_only",
-        "status": "pending",
-        "attempts": 0
-    }))
-    .unwrap();
+fn pending_step_omits_optional_fields_but_requires_recovery_state() {
+    let value = serde_json::to_value(StepTaskMetadata::pending(&read_only_plan_step())).unwrap();
+    for field in [
+        "eta_threshold_reached",
+        "retry_state",
+        "accumulated_elapsed_ms",
+    ] {
+        let mut partial = value.clone();
+        partial.as_object_mut().unwrap().remove(field);
+        assert!(
+            serde_json::from_value::<StepTaskMetadata>(partial).is_err(),
+            "{field}"
+        );
+    }
+    let parsed: StepTaskMetadata = serde_json::from_value(value).unwrap();
 
     assert!(parsed.started_at.is_none());
     assert!(parsed.completed_at.is_none());
@@ -190,16 +182,13 @@ fn step_task_metadata_timestamps_deserialize_legacy_runs() {
 }
 
 #[test]
-fn step_retry_state_deserializes_legacy_and_serializes_used_counters() {
-    let legacy: StepRetryState = serde_json::from_value(json!({
-        "process_retries_used": 2
-    }))
-    .unwrap();
-    assert_eq!(legacy.process_retries_used, 2);
-    assert_eq!(legacy.structured_repair_retries_used, 0);
-    assert_eq!(legacy.lifecycle_refresh_stale_head_retries_used, 0);
-    assert_eq!(legacy.implement_preflight_stale_head_retries_used, 0);
-    assert_eq!(legacy.git_patch_replay_stale_head_retries_used, 0);
+fn step_retry_state_requires_all_counters() {
+    assert!(
+        serde_json::from_value::<StepRetryState>(json!({
+            "process_retries_used": 2
+        }))
+        .is_err()
+    );
 
     let step = read_only_plan_step();
     let mut pending = StepTaskMetadata::pending(&step);
@@ -218,18 +207,15 @@ fn step_retry_state_deserializes_legacy_and_serializes_used_counters() {
 }
 
 #[test]
-fn historical_tests_timing_retains_execution_identity() {
-    let record: StepExecutionRecord = serde_json::from_value(json!({
-        "sequence":3, "step_id":"checks", "attempt":1, "execution_dir":"03-checks",
-        "started_at": OffsetDateTime::UNIX_EPOCH,
-        "check_batches":[{"execution_ms":7,"commands":[]}]
-    }))
-    .unwrap();
-    let value = serde_json::to_value(record).unwrap();
-    assert_eq!(value["step_id"], "checks");
-    assert_eq!(value["execution_dir"], "03-checks");
-    assert_eq!(value["test_batches"][0]["execution_ms"], 7);
-    assert!(value.get("check_batches").is_none());
+fn rejects_historical_timing_records() {
+    assert!(
+        serde_json::from_value::<StepExecutionRecord>(json!({
+            "sequence":3, "step_id":"checks", "attempt":1, "execution_dir":"03-checks",
+            "started_at": OffsetDateTime::UNIX_EPOCH,
+            "check_batches":[{"execution_ms":7,"commands":[]}]
+        }))
+        .is_err()
+    );
 }
 
 #[test]
@@ -248,16 +234,15 @@ fn step_execution_record_rejects_missing_execution_directory() {
 
 #[test]
 fn step_usage_metrics_serialize_sparsely() {
-    let legacy_usage: StepUsageMetrics = serde_json::from_value(json!({
+    let sparse_usage: StepUsageMetrics = serde_json::from_value(json!({
         "tool_calls": 1,
         "context_window_compactions": 2,
-        "inferred_context_window_compactions": 99,
         "tokens_read": 100
     }))
     .unwrap();
-    assert_eq!(legacy_usage.context_window_compactions, 2);
-    assert_eq!(legacy_usage.tokens_read, 100);
-    assert_eq!(legacy_usage.tokens_cache_written, 0);
+    assert_eq!(sparse_usage.context_window_compactions, 2);
+    assert_eq!(sparse_usage.tokens_read, 100);
+    assert_eq!(sparse_usage.tokens_cache_written, 0);
 
     let step = read_only_plan_step();
     let pending = StepTaskMetadata::pending(&step);
@@ -287,23 +272,22 @@ fn step_usage_metrics_serialize_sparsely() {
 }
 
 #[test]
-fn harness_invocation_usage_deserializes_legacy_and_serializes_sparsely() {
-    let legacy: HarnessInvocationAudit = serde_json::from_value(json!({
+fn harness_invocation_usage_round_trips_sparse_fields() {
+    let sparse: HarnessInvocationAudit = serde_json::from_value(json!({
         "step_id": "plan",
         "invocation_index": 1,
         "attempt": 1,
         "harness": "fake_codex",
-        "strategy": "prompt",
         "mode": "read_only",
         "cwd": ".",
         "started_at": OffsetDateTime::UNIX_EPOCH,
         "status": "completed"
     }))
     .unwrap();
-    assert!(legacy.usage.is_empty());
-    assert!(legacy.request_usage.is_empty());
+    assert!(sparse.usage.is_empty());
+    assert!(sparse.request_usage.is_empty());
 
-    let mut populated = legacy;
+    let mut populated = sparse;
     populated.usage = StepUsageMetrics {
         tool_calls: 1,
         context_window_compactions: 1,
@@ -350,22 +334,6 @@ fn harness_invocation_usage_deserializes_legacy_and_serializes_sparsely() {
 }
 
 #[test]
-fn step_task_metadata_deserializes_legacy_auxiliary_artifacts_default() {
-    let parsed: StepTaskMetadata = serde_json::from_value(json!({
-        "id": "implement",
-        "harness": "fake_codex",
-        "mode": "mutating",
-        "status": "completed",
-        "attempts": 1,
-        "artifact": "artifacts/implement.json"
-    }))
-    .unwrap();
-
-    assert!(parsed.auxiliary_artifacts.is_empty());
-    assert!(parsed.warnings.is_empty());
-}
-
-#[test]
 fn step_task_metadata_skipped_freezes_only_started_steps() {
     let step = read_only_plan_step();
     let mut pending = StepTaskMetadata::pending(&step);
@@ -381,27 +349,12 @@ fn step_task_metadata_skipped_freezes_only_started_steps() {
 }
 
 #[test]
-fn stale_step_task_metadata_legacy_key_is_ignored() {
-    let parsed: StepTaskMetadata = serde_json::from_value(json!({
-        "id": "plan",
-        "harness": "fake_antigravity",
-        "agent": "fake_opencode",
-        "mode": "read_only",
-        "status": "pending",
-        "attempts": 0
-    }))
-    .unwrap();
-    assert_eq!(parsed.harness, Some(HarnessKind::FakeAntigravity));
-
-    let parsed: StepTaskMetadata = serde_json::from_value(json!({
-        "id": "plan",
-        "agent": "fake_claude",
-        "mode": "read_only",
-        "status": "pending",
-        "attempts": 0
-    }))
-    .unwrap();
-    assert_eq!(parsed.harness, None);
+fn rejects_unknown_step_metadata_fields() {
+    let mut step = serde_json::to_value(StepTaskMetadata::pending(&read_only_plan_step())).unwrap();
+    step["agent"] = json!("fake_opencode");
+    assert!(serde_json::from_value::<StepTaskMetadata>(step.clone()).is_err());
+    step.as_object_mut().unwrap().remove("harness");
+    assert!(serde_json::from_value::<StepTaskMetadata>(step).is_err());
 }
 
 #[test]
@@ -454,18 +407,17 @@ fn task_metadata_step_updates_touch_parent_metadata() {
 }
 
 #[test]
-fn task_metadata_serial_defaults_false_and_is_persisted() {
+fn task_metadata_requires_serial_but_allows_omitted_labels() {
     let target = Utf8PathBuf::from("repo");
     let metadata = TaskMetadata::new("test", target, None, TaskKind::Workflow, 1);
     let mut value = serde_json::to_value(&metadata).unwrap();
 
     assert_eq!(value["serial"], json!(false));
-    value.as_object_mut().unwrap().remove("serial");
-    value.as_object_mut().unwrap().remove("labels");
-
-    let parsed: TaskMetadata = serde_json::from_value(value).unwrap();
+    let parsed: TaskMetadata = serde_json::from_value(value.clone()).unwrap();
     assert!(!parsed.serial);
     assert!(parsed.labels.is_empty());
+    value.as_object_mut().unwrap().remove("serial");
+    assert!(serde_json::from_value::<TaskMetadata>(value).is_err());
 }
 
 #[test]
@@ -475,7 +427,7 @@ fn task_metadata_subtasks_default_and_round_trip() {
     let previous_sibling_id = Uuid::new_v4();
     let mut value = json!({
         "task_id": parent_id,
-        "storage_layout": "execution_v1",
+        "storage_layout":"execution_v1","transcript_format":"readable_v3",
         "title": "Parent task",
         "prompt": "Parent task",
         "workflow_id": "test",

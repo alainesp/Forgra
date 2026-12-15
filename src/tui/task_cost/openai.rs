@@ -10,10 +10,6 @@ mod catalog;
 pub(in crate::tui) enum PricingPeriod {
     #[default]
     Verified,
-    SonnetRetired,
-    DecemberRates,
-    SolPromotionEnded,
-    Gpt5Retired,
     JanuaryRates,
     SpecializedPromotionUnconfirmed,
     Gpt4Retired,
@@ -25,10 +21,6 @@ pub(in crate::tui) enum PricingPeriod {
 
 impl PricingPeriod {
     pub(in crate::tui) const CHANGES: &[(OffsetDateTime, Self)] = &[
-        (datetime!(2026-11-30 00:00 UTC), Self::SonnetRetired),
-        (datetime!(2026-12-01 00:00 UTC), Self::DecemberRates),
-        (datetime!(2026-12-01 08:00 UTC), Self::SolPromotionEnded),
-        (datetime!(2026-12-11 00:00 UTC), Self::Gpt5Retired),
         (datetime!(2027-01-01 00:00 UTC), Self::JanuaryRates),
         (
             datetime!(2027-01-01 08:00 UTC),
@@ -167,13 +159,21 @@ pub(super) fn rates_for_request(
         .next()?
         .to_ascii_lowercase()
         .replace('_', "-");
-    // Current deployments use ft:base:org:..., older deployments used base:ft-org-....
-    let fine_tuned_id = if let Some(deployment) = id.strip_prefix("ft:") {
-        Some(format!("ft:{}", deployment.split(':').next()?))
-    } else {
-        id.split_once(":ft-").map(|(base, _)| format!("ft:{base}"))
-    };
+    let fine_tuned_id = id
+        .strip_prefix("ft:")
+        .and_then(|deployment| deployment.split(':').next())
+        .map(|base| format!("ft:{base}"));
     let id = fine_tuned_id.as_deref().unwrap_or(&id);
+    if matches!(id, "gpt-5.6-sol" | "gpt-5.6" | "gpt-daybreak-blue-latest") {
+        let reason = match ServiceTier::observed(service_tier, result)? {
+            ServiceTier::Standard | ServiceTier::Batch | ServiceTier::Flex | ServiceTier::Fast => {
+                "promotion_rate_unconfirmed"
+            }
+            _ => "model_tier_or_context_unpriced",
+        };
+        result.add_incomplete_reason(reason);
+        return None;
+    }
     let model = if let Some(model) = BY_ID.get(id) {
         model
     } else {
@@ -195,9 +195,6 @@ pub(super) fn rates_for_request(
     };
     let base = model.ids[0].trim_start_matches("ft:");
     let shutdown = match base {
-        "gpt-5" | "gpt-5-mini" | "gpt-5-nano" | "gpt-5-pro" | "o3" | "o3-pro" => {
-            Some(PricingPeriod::Gpt5Retired)
-        }
         "gpt-4o"
         | "gpt-4o-mini"
         | "gpt-4.1"

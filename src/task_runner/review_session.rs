@@ -6,12 +6,7 @@ pub(super) fn retain_review(
     store: &ArtifactStore,
     options: &TaskOptions,
 ) -> Result<bool> {
-    if step.checkpoint_kind() != Some(StepCheckpointKind::ReviewResult)
-        || !matches!(
-            step.output_type_title(),
-            Some("ReviewResultV2" | "ReviewResultV3")
-        )
-    {
+    if step.checkpoint_kind() != Some(StepCheckpointKind::ReviewResult) {
         return Ok(false);
     }
     let Ok(implement) = review_rework_implement_step(graph, step) else {
@@ -127,15 +122,12 @@ pub(super) fn request_options(
     let grant_valid = !codex_grant_required
         || (saved.harness.real_kind() == HarnessKind::Codex
             && harness.real_kind() == HarnessKind::Codex
-            && step
-                .harness_profile_role
-                .or(step.harness_role)
-                .is_none_or(|role| {
-                    configured_role_profile(role, &settings.run_options, &settings.harness_config)
-                        .harness
-                        .real_kind()
-                        == HarnessKind::Codex
-                }));
+            && step.harness_role.is_none_or(|role| {
+                configured_role_profile(role, &settings.run_options, &settings.harness_config)
+                    .harness
+                    .real_kind()
+                    == HarnessKind::Codex
+            }));
     let mut options = edit.session.options.clone();
     options.approval_policy = saved.approval_policy;
     options.codex_sandbox = saved.codex_sandbox;

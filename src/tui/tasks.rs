@@ -859,189 +859,9 @@ impl TuiApp {
         Some(cache.parser.screen())
     }
 
-    #[allow(dead_code)]
-    pub(super) fn render_task_detail_content(
-        &mut self,
-        frame: &mut Frame<'_>,
-        area: Rect,
-        render: RunDetailRender<'_>,
-    ) {
-        let selected_step = render.selected_step;
-        let detail_focus = render.detail_focus;
-        let Some(run) = render.run else {
-            frame.render_widget(
-                Paragraph::new("Task metadata is not available yet.").block(focused_panel_block(
-                    render.title,
-                    render.pane_focused,
-                    self.palette,
-                )),
-                area,
-            );
-            return;
-        };
-
-        let columns = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(36), Constraint::Percentage(64)])
-            .split(area);
-        let show_dependencies = !run.metadata.depends_on.is_empty();
-        let dependency_lines = show_dependencies.then(|| dependency_detail_lines(run));
-        let dependency_height = dependency_lines
-            .as_ref()
-            .map(|lines| (lines.len() as u16).saturating_add(2).clamp(3, 6))
-            .unwrap_or(0);
-        let subtask_lines = subtask_detail_lines(self, run);
-        let subtask_height = subtask_lines
-            .as_ref()
-            .map(|lines| (lines.len() as u16).saturating_add(2).clamp(3, 8))
-            .unwrap_or(0);
-        let mut actions = vec![
-            (DetailFocus::Label, "Label"),
-            (DetailFocus::Abort, "Abort active task"),
-            (DetailFocus::Resume, "Resume"),
-        ];
-        if self.task_has_visible_apply_queue_action(run) {
-            actions.push((DetailFocus::Queue, "Open Queue"));
-        } else if self.task_delivery_action_available_in_tui(run) {
-            actions.push((DetailFocus::Apply, "Apply final patch"));
-        }
-        actions.push((DetailFocus::Cleanup, "Cleanup"));
-        let actions_height = (actions.len() as u16).saturating_add(2);
-        let metadata_height = if run.metadata.labels.is_empty() { 8 } else { 9 };
-        let mut left_constraints = vec![Constraint::Length(metadata_height)];
-        if subtask_lines.is_some() {
-            left_constraints.push(Constraint::Length(subtask_height));
-        }
-        if show_dependencies {
-            left_constraints.push(Constraint::Length(dependency_height));
-        }
-        left_constraints.extend([Constraint::Min(5), Constraint::Length(actions_height)]);
-        let left = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints(left_constraints)
-            .split(columns[0]);
-        let mut left_index = 0;
-        let mut metadata_lines = vec![
-            Line::from(format!("id: {}", run.metadata.id)),
-            Line::from(format!("workflow: {}", run.metadata.workflow_id)),
-            Line::from(format!("status: {}", self.task_status_label_for_task(run))),
-            Line::from(format!("serial: {}", run.metadata.serial)),
-            Line::from(format!("target: {}", run.metadata.target)),
-            Line::from(format!("updated: {}", format_time(run.metadata.updated_at))),
-        ];
-        if !run.metadata.labels.is_empty() {
-            metadata_lines.push(task_labels_line(
-                &run.metadata.labels,
-                &self.label_definitions,
-                self.palette,
-            ));
-        }
-        let meta = Paragraph::new(metadata_lines)
-            .block(panel_block("Metadata", self.palette))
-            .wrap(Wrap { trim: false });
-        frame.render_widget(meta, left[left_index]);
-        left_index += 1;
-
-        if let Some(subtask_lines) = subtask_lines {
-            frame.render_widget(
-                Paragraph::new(subtask_lines)
-                    .block(panel_block("Subtasks", self.palette))
-                    .wrap(Wrap { trim: false }),
-                left[left_index],
-            );
-            left_index += 1;
-        }
-
-        if let Some(dependency_lines) = dependency_lines {
-            frame.render_widget(
-                Paragraph::new(dependency_lines)
-                    .block(panel_block("Dependencies", self.palette))
-                    .wrap(Wrap { trim: false }),
-                left[left_index],
-            );
-            left_index += 1;
-        }
-
-        let presentation = ReviewPresentation::new(&run.metadata);
-        let items = run
-            .metadata
-            .steps
-            .iter()
-            .map(|step| {
-                let (status, attempts) = presentation.state(step);
-                let editing = presentation.is_editing(&step.id);
-                ListItem::new(Line::from(vec![
-                    Span::styled(
-                        if editing && run.metadata.status == TaskStatus::Stopped {
-                            "Stopped".into()
-                        } else {
-                            format!("{status:?}")
-                        },
-                        Style::default().fg(step_color(status, self.palette)),
-                    ),
-                    Span::raw(format!(
-                        "  {}  attempts: {}",
-                        if editing {
-                            REVIEW_REWORK
-                        } else {
-                            step_display_name(&step.id)
-                        },
-                        attempts
-                    )),
-                ]))
-            })
-            .collect::<Vec<_>>();
-        let mut state = ListState::default();
-        if !items.is_empty() {
-            state.select(Some(selected_step.min(items.len() - 1)));
-        }
-        let steps_area = left[left_index];
-        left_index += 1;
-        self.push_task_step_hits(steps_area, render.hit, items.len());
-        let steps = List::new(if items.is_empty() {
-            vec![ListItem::new("No steps")]
-        } else {
-            items
-        })
-        .block(focused_panel_block(
-            "Steps",
-            render.pane_focused && detail_focus == DetailFocus::Steps,
-            self.palette,
-        ))
-        .highlight_style(self.palette.selection_style())
-        .highlight_symbol("> ");
-        frame.render_stateful_widget(steps, steps_area, &mut state);
-
-        let action_lines = actions
-            .iter()
-            .map(|(focus, label)| {
-                let style = if render.pane_focused && detail_focus == *focus {
-                    self.palette.selection_style()
-                } else {
-                    self.palette.text_style()
-                };
-                Line::from(Span::styled(*label, style))
-            })
-            .collect::<Vec<_>>();
-        let actions_area = left[left_index];
-        self.push_task_action_hits(actions_area, render.hit, &actions);
-        frame.render_widget(
-            Paragraph::new(action_lines).block(panel_block("Actions", self.palette)),
-            actions_area,
-        );
-
-        let artifact = selected_step_artifact_text_for(run, selected_step, Some(self));
-        frame.render_widget(
-            Paragraph::new(artifact)
-                .block(panel_block("Artifact / patch", self.palette))
-                .wrap(Wrap { trim: false }),
-            columns[1],
-        );
-    }
-
     pub(super) fn active_selected_step(&self) -> usize {
         self.active_detail_state()
-            .map_or(0, |(_, selected_step, _)| selected_step)
+            .map_or(0, |(_, selected_step)| selected_step)
     }
 
     pub(super) fn active_task_terminal_size_for_launch(
@@ -1077,7 +897,7 @@ impl TuiApp {
     }
 
     pub(super) fn active_task_metadata(&self) -> Option<&RecentTask> {
-        match self.active_detail_state().map(|(task_id, _, _)| task_id) {
+        match self.active_detail_state().map(|(task_id, _)| task_id) {
             Some(Some(task_id)) => self.recent_task(task_id),
             Some(None) => None,
             None => self.selected_task_card_metadata(),
@@ -1103,7 +923,7 @@ impl TuiApp {
     fn report_unsupported_task(&mut self, task_id: Uuid) -> bool {
         if self.recent_task(task_id).is_none()
             && let Err(error) = ArtifactStore::open(&self.state_dir, task_id)
-            && error.is::<crate::artifacts::UnsupportedHarness>()
+            && error.is::<crate::artifacts::UnsupportedRecord>()
         {
             self.error_message = Some(format!("task '{task_id}': {error}"));
             return true;
@@ -1274,7 +1094,7 @@ impl TuiApp {
     pub(super) fn handle_tabbed_task_details_key(
         &mut self,
         key: KeyEvent,
-        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        _app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
         let Some(tab_id) = self.active_pane_tab_id() else {
             return;
@@ -1291,94 +1111,21 @@ impl TuiApp {
             }
             KeyCode::Down => self.move_task_detail_step_for_tab(tab_id, 1),
             KeyCode::Up => self.move_task_detail_step_for_tab(tab_id, -1),
-            KeyCode::Enter => {
-                let focus = self
-                    .tab_by_id(tab_id)
-                    .and_then(|tab| detail_tab_state(&tab.kind))
-                    .map(|(_, _, focus)| focus)
-                    .unwrap_or(DetailFocus::Steps);
-                self.activate_task_detail_focus_for_tab(tab_id, focus, app_tx);
-            }
             _ => {}
-        }
-    }
-
-    fn activate_task_detail_focus_for_tab(
-        &mut self,
-        tab_id: u64,
-        focus: DetailFocus,
-        app_tx: &mpsc::UnboundedSender<TuiMessage>,
-    ) {
-        match focus {
-            DetailFocus::Steps => {}
-            DetailFocus::Label => {
-                if let Some(task_id) = self.task_id_for_detail_tab(tab_id) {
-                    self.open_task_label_editor(task_id);
-                }
-            }
-            DetailFocus::Abort => {
-                let task_key = self.tab_by_id(tab_id).and_then(|tab| match &tab.kind {
-                    MainTabKind::ActiveTask(run) => run.task_key,
-                    _ => None,
-                });
-                if let Some(task_key) = task_key {
-                    self.selected_task_card = Some(TaskCardSelection::Active(task_key));
-                    self.confirm_abort_selected_task();
-                } else {
-                    self.error_message = Some("selected task is not active".to_owned());
-                }
-            }
-            DetailFocus::Resume => {
-                if let Some(task_id) = self.task_id_for_detail_tab(tab_id)
-                    && let Err(error) = self.resume_task_or_reopen_user_input(task_id, app_tx)
-                {
-                    self.error_message = Some(format!("{error:#}"));
-                }
-            }
-            DetailFocus::Apply => {
-                if let Some(task_id) = self.task_id_for_detail_tab(tab_id)
-                    && let Some(run) = self.recent_task(task_id)
-                {
-                    if self.task_has_outstanding_apply_item(task_id) {
-                        self.error_message = Some("task is already in the git queue".to_owned());
-                    } else if self.task_delivery_action_available_in_tui(run) {
-                        self.confirmation = Some((
-                            format!("Queue final patch application from task {task_id}?"),
-                            ConfirmAction::ApplyFinal { task_id },
-                        ));
-                    } else {
-                        self.error_message =
-                            Some("selected task does not have a final patch ready".to_owned());
-                    }
-                }
-            }
-            DetailFocus::Queue => {
-                if let Some(task_id) = self.task_id_for_detail_tab(tab_id) {
-                    self.open_queue_for_task(task_id);
-                }
-            }
-            DetailFocus::Cleanup => {
-                if let Some(task_id) = self.task_id_for_detail_tab(tab_id) {
-                    self.confirmation = Some((
-                        "Confirm cleanup?".to_owned(),
-                        ConfirmAction::CleanupSelected { task_id },
-                    ));
-                }
-            }
         }
     }
 
     fn task_id_for_detail_tab(&self, tab_id: u64) -> Option<Uuid> {
         self.tab_by_id(tab_id)
             .and_then(|tab| detail_tab_state(&tab.kind))
-            .and_then(|(task_id, _, _)| task_id)
+            .and_then(|(task_id, _)| task_id)
     }
 
     fn move_task_detail_step_for_tab(&mut self, tab_id: u64, delta: isize) {
         let step_count = self
             .tab_by_id(tab_id)
             .and_then(|tab| detail_tab_state(&tab.kind))
-            .and_then(|(task_id, _, _)| task_id)
+            .and_then(|(task_id, _)| task_id)
             .and_then(|task_id| self.recent_task(task_id))
             .map(|run| run.metadata.steps.len())
             .unwrap_or(0);
@@ -1389,7 +1136,6 @@ impl TuiApp {
             && let MainTabKind::ActiveTask(run) = &mut tab.kind
         {
             run.selected_step = move_index(run.selected_step, step_count, delta);
-            run.detail_focus = DetailFocus::Steps;
         }
     }
 
@@ -2204,7 +1950,7 @@ impl TuiApp {
         self.active_pane_tab()
     }
 
-    fn active_detail_state(&self) -> Option<(Option<Uuid>, usize, DetailFocus)> {
+    fn active_detail_state(&self) -> Option<(Option<Uuid>, usize)> {
         self.active_detail_tab()
             .and_then(|tab| detail_tab_state(&tab.kind))
     }
@@ -2387,6 +2133,7 @@ impl TuiApp {
                 let semantic_source = (!transcript_events.is_empty() || transcript_had_omissions)
                     .then(|| SemanticTranscriptSource {
                         events: transcript_events,
+                        terminal_bytes: None,
                         event_offsets: Vec::new(),
                         warning: transcript_had_omissions
                             .then(|| TRANSCRIPT_RECORD_OMISSION_WARNING.to_owned()),
@@ -2563,7 +2310,7 @@ impl TuiApp {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn refresh_active_tasks(&mut self) {
         if self.active_tasks.is_empty() {
             return;
@@ -2590,7 +2337,7 @@ impl TuiApp {
         self.upsert_recent_tasks(refreshed);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     fn upsert_recent_tasks(&mut self, tasks: Vec<RecentTask>) {
         for task in tasks {
             if let Some(existing) = self
@@ -2629,6 +2376,7 @@ impl TuiApp {
         self.clear_transient_overlays();
     }
 
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn open_label_editor_for_task_selection(&mut self, selection: TaskCardSelection) {
         let task_id = match selection {
             TaskCardSelection::Active(task_key) => self
@@ -2676,13 +2424,6 @@ impl TuiApp {
     }
 
     pub(super) fn task_has_visible_apply_queue_action_for_card(&self, run: &RecentTask) -> bool {
-        matches!(
-            self.task_delivery_state_for_run_in_memory(run),
-            Some(TaskDeliveryState::InFlight { .. } | TaskDeliveryState::Blocked { .. })
-        )
-    }
-
-    pub(super) fn task_has_visible_apply_queue_action(&self, run: &RecentTask) -> bool {
         matches!(
             self.task_delivery_state_for_run_in_memory(run),
             Some(TaskDeliveryState::InFlight { .. } | TaskDeliveryState::Blocked { .. })
@@ -2810,57 +2551,6 @@ impl TuiApp {
                 Some(task_key)
             }
             _ => None,
-        }
-    }
-
-    #[allow(dead_code)]
-    fn push_task_step_hits(&mut self, area: Rect, hit: ContentHitContext, len: usize) {
-        let inner = inner_panel_rect(area);
-        for index in 0..len {
-            let y = inner.y.saturating_add(index as u16);
-            if y >= inner.y.saturating_add(inner.height) {
-                break;
-            }
-            self.layout.main_content_hits.push(MainContentHit {
-                pane_id: hit.pane_id,
-                tab_id: hit.tab_id,
-                scope: hit.scope,
-                area: Rect {
-                    x: inner.x,
-                    y,
-                    width: inner.width,
-                    height: 1,
-                },
-                kind: MainContentHitKind::RunStep(index),
-            });
-        }
-    }
-
-    #[allow(dead_code)]
-    fn push_task_action_hits(
-        &mut self,
-        area: Rect,
-        hit: ContentHitContext,
-        actions: &[(DetailFocus, &str)],
-    ) {
-        let inner = inner_panel_rect(area);
-        for (index, (focus, _)) in actions.iter().enumerate() {
-            let y = inner.y.saturating_add(index as u16);
-            if y >= inner.y.saturating_add(inner.height) {
-                break;
-            }
-            self.layout.main_content_hits.push(MainContentHit {
-                pane_id: hit.pane_id,
-                tab_id: hit.tab_id,
-                scope: hit.scope,
-                area: Rect {
-                    x: inner.x,
-                    y,
-                    width: inner.width,
-                    height: 1,
-                },
-                kind: MainContentHitKind::RunAction(*focus),
-            });
         }
     }
 
@@ -3288,7 +2978,6 @@ pub(super) fn active_task_tab(
         workflow_id,
         task_id,
         selected_step: 0,
-        detail_focus: DetailFocus::Steps,
         output: TaskOutputViewState::active_default(),
         output_selection_locked: false,
         follow_tail: true,
@@ -3358,9 +3047,9 @@ fn tab_displays_task(tab: &MainTab, task_id: Uuid) -> bool {
         || matches!(&tab.kind, MainTabKind::ActiveTask(run) if run.task_id == Some(task_id))
 }
 
-fn detail_tab_state(kind: &MainTabKind) -> Option<(Option<Uuid>, usize, DetailFocus)> {
+fn detail_tab_state(kind: &MainTabKind) -> Option<(Option<Uuid>, usize)> {
     match kind {
-        MainTabKind::ActiveTask(run) => Some((run.task_id, run.selected_step, run.detail_focus)),
+        MainTabKind::ActiveTask(run) => Some((run.task_id, run.selected_step)),
         _ => None,
     }
 }

@@ -76,7 +76,7 @@ impl ComposerMode {
         COMPOSER_MODE_INFOS.iter().map(|info| info.mode)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn from_id(id: &str) -> Option<Self> {
         COMPOSER_MODE_INFOS
             .iter()
@@ -232,6 +232,7 @@ pub(super) struct ComposerState {
     pub(super) selection: Option<ComposerTextSelection>,
     pub(super) collapsed_pastes: Vec<CollapsedPasteBlock>,
     pub(super) prompt_render_cache: Option<ComposerPromptRenderCache>,
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) prompt_render_cache_generation: u64,
     pub(super) image_attachments: Vec<ComposerImageAttachment>,
     pub(super) focus: ComposerFocus,
@@ -262,6 +263,7 @@ impl ComposerState {
             selection: None,
             collapsed_pastes: Vec::new(),
             prompt_render_cache: None,
+            #[cfg(all(test, feature = "tui-harness-tests"))]
             prompt_render_cache_generation: 0,
             image_attachments: Vec::new(),
             focus: ComposerFocus::Prompt,
@@ -860,6 +862,7 @@ enum ComposerWorkflowTitleMenuAction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct InteractiveLaunchOptions {
     pub(super) prompt: String,
     pub(super) skill: Option<String>,
@@ -1218,10 +1221,13 @@ impl TuiApp {
             mention_ranges,
             syntax_ranges,
         };
-        self.composer.prompt_render_cache_generation = self
-            .composer
-            .prompt_render_cache_generation
-            .saturating_add(1);
+        #[cfg(all(test, feature = "tui-harness-tests"))]
+        {
+            self.composer.prompt_render_cache_generation = self
+                .composer
+                .prompt_render_cache_generation
+                .saturating_add(1);
+        }
         self.composer.prompt_render_cache = Some(ComposerPromptRenderCache {
             key: ComposerPromptRenderCacheKey {
                 prompt: self.composer.prompt.clone(),
@@ -1231,7 +1237,7 @@ impl TuiApp {
                 skill_names,
             },
             data: data.clone(),
-            #[cfg(test)]
+            #[cfg(all(test, feature = "tui-harness-tests"))]
             generation: self.composer.prompt_render_cache_generation,
         });
         data
@@ -3239,6 +3245,7 @@ impl TuiApp {
         self.file_mention_candidate_refresh_session = None;
     }
 
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn handle_file_mention_candidates_loaded(
         &mut self,
         request_id: u64,

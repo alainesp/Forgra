@@ -962,7 +962,7 @@ pub(super) fn highlighted_file_text_without_line_numbers(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(super) fn load_git_diff_content(base: &Utf8Path, entry: &GitChangeEntry) -> GitDiffContent {
     load_git_diff_target_content(base, &GitDiffTarget::Worktree(entry.clone()))
 }

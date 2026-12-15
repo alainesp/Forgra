@@ -183,6 +183,7 @@ impl FallbackHarnessModelInfo {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HarnessCatalog {
     #[serde(default)]
     pub harnesses: BTreeMap<HarnessKind, HarnessCatalogEntry>,
@@ -218,9 +219,6 @@ impl HarnessCatalog {
     }
 
     pub fn ensure_static_fallbacks(&mut self) {
-        if let Some(entry) = self.harnesses.get_mut(&HarnessKind::Antigravity) {
-            entry.normalize_antigravity_cache();
-        }
         for harness in HarnessKind::REAL_HARNESSES {
             self.harnesses
                 .entry(*harness)
@@ -335,8 +333,6 @@ impl HarnessCatalog {
             return Ok(());
         };
         if let Some(inputs) = &model.input_modalities
-            // Older caches could store the keys of a modalities object instead of its inputs.
-            && !inputs.iter().any(|input| matches!(input.as_str(), "input" | "output"))
             && !inputs
                 .iter()
                 .any(|input| input.eq_ignore_ascii_case("image"))
@@ -371,6 +367,7 @@ impl HarnessCatalog {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HarnessCatalogEntry {
     #[serde(default)]
     pub models: Vec<HarnessModel>,
@@ -393,6 +390,7 @@ impl HarnessCatalogEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HarnessModel {
     pub value: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -471,12 +469,7 @@ pub fn load_tui_model_catalog(base: &Utf8Path) -> (HarnessCatalog, Option<String
         }
     };
 
-    let parsed = serde_json::from_str::<Value>(&text).and_then(|mut value| {
-        if let Some(harnesses) = value.get_mut("harnesses").and_then(Value::as_object_mut) {
-            harnesses.retain(|id, _| !crate::workflows::types::removed_harness_id(id));
-        }
-        serde_json::from_value::<HarnessCatalog>(value)
-    });
+    let parsed = serde_json::from_str::<HarnessCatalog>(&text);
     match parsed {
         Ok(mut catalog) => {
             catalog.ensure_static_fallbacks();
@@ -520,7 +513,11 @@ pub async fn refresh_tui_model_catalog(
     for harness in HarnessKind::REAL_HARNESSES.iter().copied() {
         results.push((harness, discover_harness_catalog(&base, harness).await));
     }
+    let discovered = results.iter().any(|(_, result)| result.is_ok());
     let (catalog, mut warnings) = merge_catalog_results(cached, results);
+    if !discovered {
+        return CatalogRefresh { catalog, warnings };
+    }
     let catalog = match save_tui_model_catalog(&base, &catalog) {
         Ok(()) => catalog,
         Err(error) => {
@@ -886,12 +883,7 @@ fn discovered_model(
 }
 
 fn codex_fast_capability_from_object(object: &Map<String, Value>) -> CodexFastCapability {
-    const KEYS: &[&str] = &[
-        "serviceTiers",
-        "service_tiers",
-        "additionalSpeedTiers",
-        "additional_speed_tiers",
-    ];
+    const KEYS: &[&str] = &["serviceTiers", "service_tiers"];
     let tier_metadata = KEYS.iter().find_map(|key| object.get(*key)).or_else(|| {
         ["model", "metadata", "capabilities"]
             .iter()
@@ -1382,13 +1374,13 @@ mod tests {
         );
         assert_eq!(
             capabilities["deprecated-fast"],
-            CodexFastCapability::Supported
+            CodexFastCapability::Unknown
         );
         assert_eq!(capabilities["legacy-cache"], CodexFastCapability::Unknown);
     }
 
     #[test]
-    fn older_cached_catalog_defaults_fast_capability_to_unknown() {
+    fn omitted_fast_capability_is_unknown() {
         let model: HarnessModel = serde_json::from_value(serde_json::json!({
             "value": "cached",
             "efforts": []
@@ -1772,79 +1764,6 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_cli_and_legacy_cache_agree_on_models_and_efforts() {
-        let discovered = parse_antigravity_models(antigravity::OBSERVED_MODELS).unwrap();
-        let (_temp, root) = temp_utf8_dir();
-        let cached = serde_json::json!({"harnesses": {"antigravity": {"models": [
-            {"value": "gemini-4-neon-high\tGemini 4 Neon", "efforts": ["High"]},
-            {"value": "gemini-4-neon-xhigh\tGemini 4 Neon", "efforts": ["XHigh"]},
-            {"value": "gemini-4-neon-medium\tGemini 4 Neon", "efforts": ["Medium"]},
-            {"value": "gemini-4-neon-low\tGemini 4 Neon", "efforts": ["Low"]},
-            {"value": "gemini-4-argon-medium\tGemini 4 Argon", "efforts": ["Medium"]},
-            {"value": "gemini-4-argon-high\tGemini 4 Argon", "efforts": ["High"]},
-            {"value": "gemini-4-argon-low\tGemini 4 Argon", "efforts": ["Low"]},
-            {"value": "gemini-pro-orchestrator-neon\tOrchestrator", "efforts": ["Neon"]},
-            {"value": "gemini-pro-orchestrator-g1-pro\tOrchestrator", "efforts": ["Argon"]}
-        ]}}});
-        write_json(tui_model_catalog_path(&root), &cached).unwrap();
-        let (loaded, warning) = load_tui_model_catalog(&root);
-        assert!(warning.is_none());
-        let entry = loaded.harness(HarnessKind::Antigravity);
-        assert_eq!(entry, discovered);
-        let names: Vec<_> = entry.models.iter().map(|m| m.value.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "Gemini 4 Neon",
-                "Gemini 4 Argon",
-                "Orchestrator (Neon)",
-                "Orchestrator (Argon)"
-            ]
-        );
-        assert_eq!(entry.models[0].efforts, ["Low", "Medium", "High", "XHigh"]);
-        assert!(entry.models[2..].iter().all(|m| m.efforts.is_empty()));
-        let saved = Some("gemini-4-neon-xhigh\tGemini 4 Neon");
-        assert_eq!(
-            entry.antigravity_selection(saved, None),
-            (Some("Gemini 4 Neon".into()), Some("XHigh".into()))
-        );
-        assert_eq!(
-            entry.antigravity_selection(saved, Some("Low")).1.as_deref(),
-            Some("Low")
-        );
-        assert_eq!(
-            entry.antigravity_selection(
-                Some("gemini-pro-orchestrator-g1-pro\tOrchestrator"),
-                Some("Argon")
-            ),
-            (Some("Orchestrator (Argon)".into()), None)
-        );
-        save_tui_model_catalog(&root, &loaded).unwrap();
-        assert_eq!(load_tui_model_catalog(&root).0, loaded);
-    }
-
-    #[test]
-    fn antigravity_single_column_cache_restores_qualified_models_and_saved_pairs() {
-        let (_temp, root) = temp_utf8_dir();
-        let cache = serde_json::json!({"harnesses": {"antigravity": {"models": [
-            {"value": "Orchestrator", "efforts": ["Neon", "Argon"]}
-        ]}}});
-        write_json(tui_model_catalog_path(&root), &cache).unwrap();
-        let (catalog, warning) = load_tui_model_catalog(&root);
-        assert!(warning.is_none());
-        let entry = catalog.harness(HarnessKind::Antigravity);
-        let choices =
-            parse_antigravity_models("Orchestrator (Neon)\nOrchestrator (Argon)").unwrap();
-        assert_eq!(entry, choices);
-        for qualifier in ["Neon", "Argon"] {
-            assert_eq!(
-                entry.antigravity_selection(Some("Orchestrator"), Some(qualifier)),
-                (Some(format!("Orchestrator ({qualifier})")), None)
-            );
-        }
-    }
-
-    #[test]
     fn parses_antigravity_models_by_final_parenthesized_effort() {
         let catalog = parse_antigravity_models(
             r#"
@@ -1896,58 +1815,10 @@ mod tests {
     }
 
     #[test]
-    fn cached_antigravity_variant_ids_are_merged_on_load() {
-        let (_temp, root) = temp_utf8_dir();
-        write_json(
-            tui_model_catalog_path(&root),
-            &serde_json::json!({"harnesses":{"antigravity":{"models":[
-                {"value":"gpt-oss-120b-medium\tGPT-OSS 120B","efforts":["Medium"]},
-                {"value":"gemini-4-neon-low\tGemini 4 Neon","efforts":["Low"]},
-                {"value":"gemini-4-neon-high\tGemini 4 Neon","efforts":["High"]},
-                {"value":"Gemini 4 Neon","efforts":["High"]},
-                {"value":"Orchestrator","efforts":["Neon", "Argon"]}
-            ]}}}),
-        )
-        .unwrap();
-        let (catalog, warning) = load_tui_model_catalog(&root);
-        assert!(warning.is_none());
-        let harness = HarnessKind::Antigravity;
-        let models = catalog.selectable_models_for_harness(harness, None);
-        assert_eq!(models.len(), 4);
-        assert_eq!(models[0].value, "GPT-OSS 120B");
-        assert_eq!(models[0].efforts, ["Medium"]);
-        assert_eq!(models[2].value, "Orchestrator (Neon)");
-        assert_eq!(models[3].value, "Orchestrator (Argon)");
-        assert_eq!(
-            catalog.default_model_for_harness(harness, None).as_deref(),
-            Some("Gemini 4 Neon")
-        );
-        assert_eq!(models[1].efforts, ["Low", "High"]);
-        assert_eq!(models[1].default_effort.as_deref(), Some("High"));
-    }
-
-    #[test]
-    fn cached_antigravity_static_fallback_is_upgraded() {
-        let mut catalog = HarnessCatalog::with_static_fallbacks();
-        let prior = &mut catalog
-            .harnesses
-            .get_mut(&HarnessKind::Antigravity)
-            .unwrap()
-            .models;
-        prior.truncate(6); // The old fallback ended with GPT-OSS.
-        prior.remove(0);
-        prior[0].is_default = true;
-        catalog.ensure_static_fallbacks();
-        assert_eq!(
-            catalog.models_for_harness(HarnessKind::Antigravity),
-            fallback_harness_catalog(HarnessKind::Antigravity).models
-        );
-    }
-
-    #[test]
-    fn stale_legacy_catalog_key_is_ignored() {
-        let catalog: HarnessCatalog = serde_json::from_str(
-            r#"{
+    fn rejects_unknown_catalog_fields() {
+        assert!(
+            serde_json::from_str::<HarnessCatalog>(
+                r#"{
                 "agents": {
                     "codex": {
                         "models": [{ "value": "old-codex" }],
@@ -1962,13 +1833,8 @@ mod tests {
                 },
                 "unknown": true
             }"#,
-        )
-        .unwrap();
-
-        assert!(!catalog.harnesses.contains_key(&HarnessKind::Codex));
-        assert_eq!(
-            catalog.harnesses[&HarnessKind::Antigravity].models[0].value,
-            "new-agy"
+            )
+            .is_err()
         );
     }
 
@@ -1998,6 +1864,10 @@ mod tests {
         old_cache["harnesses"]["opencode"] = serde_json::json!({"models":[]});
         old_cache["harnesses"]["claude"] = serde_json::json!({"models":[{"value":"sonnet"}]});
         write_json(tui_model_catalog_path(&root), &old_cache).unwrap();
+        let before = fs::read(tui_model_catalog_path(&root)).unwrap();
+        assert!(load_tui_model_catalog(&root).1.is_some());
+        assert_eq!(fs::read(tui_model_catalog_path(&root)).unwrap(), before);
+        save_tui_model_catalog(&root, &cached).unwrap();
         let (loaded, warning) = load_tui_model_catalog(&root);
         assert!(warning.is_none());
         assert_eq!(

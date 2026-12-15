@@ -7,7 +7,7 @@ pub(in crate::tui) enum SettingsActionTrigger {
 }
 
 impl TuiApp {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(in crate::tui) fn handle_settings_key(&mut self, key: KeyEvent) {
         let (app_tx, _) = mpsc::unbounded_channel();
         self.handle_settings_key_with_tx(key, &app_tx);

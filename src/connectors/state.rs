@@ -21,6 +21,7 @@ pub(super) const CONNECTOR_STATE_RESET_WARNING: &str =
 const CONNECTOR_STATE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrackerLastSyncStatus {
     pub synced_at: OffsetDateTime,
     pub provider: TrackerProvider,
@@ -34,11 +35,10 @@ pub struct TrackerLastSyncStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConnectorState {
     pub version: u32,
-    #[serde(default)]
     pub ignored_remote_ids: BTreeSet<String>,
-    #[serde(default)]
     pub started_item_links: BTreeMap<String, TrackerStartedTaskLink>,
     #[serde(default)]
     pub created_item_links: BTreeMap<Uuid, TrackerIssueLink>,
@@ -99,6 +99,7 @@ fn read_state(path: &Utf8Path) -> Result<ConnectorState> {
     }
     let state: ConnectorState = match read_json(path) {
         Ok(state) => state,
+        Err(error) if !error.is::<serde_json::Error>() => return Err(error),
         Err(error) => {
             crate::artifacts::quarantine_corrupt_json(path, "connector state", &error);
             let mut state = ConnectorState::default();
@@ -134,7 +135,9 @@ pub fn save_connector_state(
     state: &ConnectorState,
 ) -> Result<()> {
     let _lock = lock_state(base, connector_id)?;
-    write_json(connector_state_path(base, connector_id)?, state)
+    let path = connector_state_path(base, connector_id)?;
+    read_state(&path)?;
+    write_json(path, state)
 }
 
 pub(crate) fn update_connector_state<T>(

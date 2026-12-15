@@ -4,8 +4,6 @@ use serde_json::Value;
 
 use crate::harness_output::BoundedTextTail;
 
-use super::TaskTranscriptFormat;
-
 pub(crate) fn transcript_stdout_for_harness_response(
     stdout: &str,
     output: Option<&serde_json::Value>,
@@ -20,11 +18,7 @@ pub(crate) fn transcript_stdout_for_harness_response(
     }
 }
 
-pub(crate) const TRANSCRIPT_STDOUT_MARKER: &str = "<!-- forgra:transcript stdout -->";
-pub(crate) const TRANSCRIPT_STDERR_MARKER: &str = "<!-- forgra:transcript stderr -->";
-pub(crate) const TRANSCRIPT_V2_MARKER_PREFIX: &str = "<!-- forgra:transcript-v2 ";
 pub(crate) const TRANSCRIPT_V3_MARKER_PREFIX: &str = "<!-- forgra:transcript-v3 ";
-pub(crate) const TRANSCRIPT_END_MARKER: &str = "<!-- /forgra:transcript -->";
 pub(crate) const TRANSCRIPT_CONTEXT_COMPACTION_METHOD: &str = "context_compaction";
 pub(crate) const TRANSCRIPT_CONTEXT_COMPACTION_NAME: &str = "context_compaction";
 pub(crate) const TRANSCRIPT_CONTEXT_COMPACTION_BODY: &str = "Context compacted\n";
@@ -68,13 +62,8 @@ pub enum TranscriptEventKind {
     ToolOutput,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TranscriptBodyEncoding {
-    Hex,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TranscriptEventMetadata {
     #[serde(rename = "type")]
     pub kind: TranscriptEventKind,
@@ -84,8 +73,6 @@ pub struct TranscriptEventMetadata {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body_encoding: Option<TranscriptBodyEncoding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -225,7 +212,6 @@ impl TranscriptEvent {
                 method: None,
                 name: None,
                 params: None,
-                body_encoding: None,
                 body_bytes: None,
                 item_id: None,
                 command: None,
@@ -244,7 +230,6 @@ impl TranscriptEvent {
                 method: Some(method.clone()),
                 name: name.clone(),
                 params: Some(params.clone()),
-                body_encoding: None,
                 body_bytes: None,
                 item_id: item_id.clone(),
                 command: command.clone(),
@@ -262,7 +247,6 @@ impl TranscriptEvent {
                 method: method.clone(),
                 name: name.clone(),
                 params: None,
-                body_encoding: None,
                 body_bytes: None,
                 item_id: item_id.clone(),
                 command: command.clone(),
@@ -328,15 +312,6 @@ impl TranscriptEventMetadata {
                 command: self.command,
                 status: self.status,
             },
-        }
-    }
-}
-
-impl TranscriptStreamKind {
-    pub(crate) fn marker(self) -> &'static str {
-        match self {
-            Self::Stdout => TRANSCRIPT_STDOUT_MARKER,
-            Self::Stderr => TRANSCRIPT_STDERR_MARKER,
         }
     }
 }
@@ -422,16 +397,6 @@ fn longest_suffix_prefix_overlap(left: &str, right: &str) -> usize {
         .fold(0, |matched, &byte| advance(pattern, &prefix, matched, byte))
 }
 
-pub(crate) fn transcript_source_has_markers(source: &str) -> bool {
-    transcript_source_has_legacy_markers(source) || transcript_source_has_semantic_markers(source)
-}
-
-pub(crate) fn transcript_source_has_legacy_markers(source: &str) -> bool {
-    source.contains(TRANSCRIPT_STDOUT_MARKER)
-        || source.contains(TRANSCRIPT_STDERR_MARKER)
-        || source.contains(TRANSCRIPT_END_MARKER)
-}
-
 pub(crate) fn transcript_source_has_semantic_markers(source: &str) -> bool {
     first_semantic_marker(source).is_some()
 }
@@ -446,59 +411,17 @@ pub(crate) fn transcript_probe_body_range(probe: &str) -> Option<std::ops::Range
     let mut position = 0;
     while let Some(marker) = next_semantic_transcript_marker(probe, position) {
         position = marker.start + 1;
-        match marker.format {
-            TaskTranscriptFormat::LegacyV2 => {
-                if let Ok(block) = marker.decode_block(probe) {
-                    position = block.range.end;
-                }
+        if let Ok((_, body)) = decode_v3_body_range(probe, marker.start) {
+            if body.end >= probe.len() {
+                return Some(body);
             }
-            TaskTranscriptFormat::ReadableV3 => {
-                if let Ok((_, body)) = decode_v3_body_range(probe, marker.start) {
-                    if body.end >= probe.len() {
-                        return Some(body);
-                    }
-                    position = body.end;
-                }
-            }
+            position = body.end;
         }
     }
     None
 }
 
 pub fn encode_transcript_event(event: &TranscriptEvent) -> Result<String> {
-    encode_transcript_event_for_format(event, TaskTranscriptFormat::ReadableV3)
-}
-
-pub(crate) fn encode_transcript_event_for_format(
-    event: &TranscriptEvent,
-    format: TaskTranscriptFormat,
-) -> Result<String> {
-    match format {
-        TaskTranscriptFormat::LegacyV2 => encode_transcript_event_v2(event),
-        TaskTranscriptFormat::ReadableV3 => encode_transcript_event_v3(event),
-    }
-}
-
-fn encode_transcript_event_v2(event: &TranscriptEvent) -> Result<String> {
-    let mut metadata = event.metadata();
-    metadata.body_encoding = Some(TranscriptBodyEncoding::Hex);
-    let body = hex_encode(event.body().as_bytes());
-    let metadata = serde_json::to_vec(&metadata)?;
-    let mut encoded = format!(
-        "{}{} -->\n",
-        TRANSCRIPT_V2_MARKER_PREFIX,
-        hex_encode(&metadata)
-    );
-    encoded.push_str(&body);
-    if !encoded.ends_with('\n') {
-        encoded.push('\n');
-    }
-    encoded.push_str(TRANSCRIPT_END_MARKER);
-    encoded.push('\n');
-    Ok(encoded)
-}
-
-fn encode_transcript_event_v3(event: &TranscriptEvent) -> Result<String> {
     let mut metadata = event.metadata();
     metadata.body_bytes = Some(event.body().len());
     let metadata = serde_json::to_string(&metadata)?.replace("--", "\\u002d\\u002d");
@@ -519,7 +442,6 @@ pub fn decode_transcript_events(source: &str) -> Result<Option<Vec<TranscriptEve
 pub(crate) struct DecodedTranscriptEventBlock {
     pub(crate) event: TranscriptEvent,
     pub(crate) range: std::ops::Range<usize>,
-    pub(crate) lossless_body: bool,
 }
 
 #[derive(Debug, Default)]
@@ -533,16 +455,34 @@ pub(crate) struct LossyDecodedTranscript {
 #[derive(Debug, Clone, Copy)]
 struct TranscriptRecordMarker {
     start: usize,
-    format: TaskTranscriptFormat,
 }
 
 impl TranscriptRecordMarker {
     fn decode_block(self, source: &str) -> Result<DecodedTranscriptEventBlock> {
-        match self.format {
-            TaskTranscriptFormat::LegacyV2 => decode_v2_transcript_block(source, self.start),
-            TaskTranscriptFormat::ReadableV3 => decode_v3_transcript_block(source, self.start),
+        if !source[self.start..].starts_with(TRANSCRIPT_V3_MARKER_PREFIX) {
+            bail!("unsupported transcript format");
         }
+        decode_v3_transcript_block(source, self.start)
     }
+}
+
+// Skip complete v3 bodies, which may quote markers verbatim. Damaged v3
+// records remain readable through the lossy decoder.
+pub(super) fn validate_transcript_format(source: &str, path: &camino::Utf8Path) -> Result<()> {
+    let mut position = 0;
+    while let Some(marker) = next_semantic_transcript_marker(source, position) {
+        let header = &source[marker.start..];
+        if !header.starts_with(TRANSCRIPT_V3_MARKER_PREFIX)
+            && !TRANSCRIPT_V3_MARKER_PREFIX.starts_with(header)
+        {
+            return Err(
+                super::UnsupportedRecord(format!("{path}: unsupported transcript format")).into(),
+            );
+        }
+        position = decode_v3_body_range(source, marker.start)
+            .map_or(marker.start + 1, |(_, body)| body.end);
+    }
+    Ok(())
 }
 
 pub(crate) fn decode_transcript_event_blocks(
@@ -573,7 +513,7 @@ pub(crate) fn decode_transcript_events_lossy(source: &str) -> Option<LossyDecode
                 decoded.had_omissions = true;
                 let next = next_semantic_transcript_marker(source, marker.start + 1);
                 let end = next.map_or(source.len(), |marker| marker.start);
-                if marker.format == TaskTranscriptFormat::ReadableV3
+                if source[marker.start..].starts_with(TRANSCRIPT_V3_MARKER_PREFIX)
                     && let Some(recovered) = recover_readable_v3_body(&source[marker.start..end])
                 {
                     decoded.append(recovered.event, marker.start, coalesce_with_previous);
@@ -594,72 +534,12 @@ fn next_semantic_transcript_marker(
     source: &str,
     position: usize,
 ) -> Option<TranscriptRecordMarker> {
-    // Scan once, even when the rest of the file contains only one format.
     source
         .get(position..)?
-        .match_indices("<!--")
-        .find_map(|(offset, _)| {
-            let start = position + offset;
-            let record = &source[start..];
-            let format = if record.starts_with(TRANSCRIPT_V3_MARKER_PREFIX) {
-                TaskTranscriptFormat::ReadableV3
-            } else if record.starts_with(TRANSCRIPT_V2_MARKER_PREFIX) {
-                TaskTranscriptFormat::LegacyV2
-            } else {
-                return None;
-            };
-            Some(TranscriptRecordMarker { start, format })
+        .find("<!-- forgra:transcript-v")
+        .map(|offset| TranscriptRecordMarker {
+            start: position + offset,
         })
-}
-
-fn decode_v2_transcript_block(
-    source: &str,
-    marker_start: usize,
-) -> Result<DecodedTranscriptEventBlock> {
-    let metadata_start = marker_start + TRANSCRIPT_V2_MARKER_PREFIX.len();
-    let marker_end = source[metadata_start..]
-        .find(" -->")
-        .map(|offset| metadata_start + offset)
-        .ok_or_else(|| anyhow!("malformed transcript-v2 marker: missing marker close"))?;
-    let metadata_hex = &source[metadata_start..marker_end];
-    let metadata_bytes = hex_decode(metadata_hex)
-        .with_context(|| "malformed transcript-v2 marker: metadata is not hex")?;
-    let metadata: TranscriptEventMetadata = serde_json::from_slice(&metadata_bytes)
-        .with_context(|| "malformed transcript-v2 marker: metadata is not valid JSON")?;
-    let body_start = marker_end + " -->".len();
-    let body_start = source[body_start..]
-        .strip_prefix('\n')
-        .map_or(body_start, |_| body_start + 1);
-    let end_offset = source[body_start..]
-        .find(TRANSCRIPT_END_MARKER)
-        .ok_or_else(|| anyhow!("malformed transcript-v2 marker: missing end marker"))?;
-    let body_end = body_start + end_offset;
-    let raw_body = &source[body_start..body_end];
-    let unencoded_body_ended_with_newline = raw_body.ends_with('\n');
-    let mut body = raw_body.to_owned();
-    if body.ends_with('\n') {
-        body.pop();
-    }
-    let body_encoding = metadata.body_encoding;
-    let lossless_body = match body_encoding {
-        Some(TranscriptBodyEncoding::Hex) => true,
-        None => !unencoded_body_ended_with_newline,
-    };
-    let body = match body_encoding {
-        Some(TranscriptBodyEncoding::Hex) => {
-            let bytes = hex_decode(&body)
-                .with_context(|| "malformed transcript-v2 marker: body is not hex")?;
-            String::from_utf8(bytes)
-                .with_context(|| "malformed transcript-v2 marker: body is not UTF-8")?
-        }
-        None => body,
-    };
-    let record_end = body_end + TRANSCRIPT_END_MARKER.len();
-    Ok(DecodedTranscriptEventBlock {
-        event: metadata.into_event(body),
-        range: marker_start..record_end,
-        lossless_body,
-    })
 }
 
 fn decode_v3_transcript_block(
@@ -680,7 +560,6 @@ fn decode_v3_transcript_block(
     Ok(DecodedTranscriptEventBlock {
         event: metadata.into_event(body.to_owned()),
         range: marker_start..record_end,
-        lossless_body: true,
     })
 }
 
@@ -688,8 +567,11 @@ fn decode_v3_body_range(
     source: &str,
     marker_start: usize,
 ) -> Result<(TranscriptEventMetadata, std::ops::Range<usize>)> {
+    let header = source[marker_start..]
+        .strip_prefix(TRANSCRIPT_V3_MARKER_PREFIX)
+        .context("incomplete transcript-v3 marker")?;
     let metadata_start = marker_start + TRANSCRIPT_V3_MARKER_PREFIX.len();
-    let marker_end = source[metadata_start..]
+    let marker_end = header
         .find(" -->")
         .map(|offset| metadata_start + offset)
         .ok_or_else(|| anyhow!("malformed transcript-v3 marker: missing marker close"))?;
@@ -699,9 +581,6 @@ fn decode_v3_body_range(
     let body_start = marker_end + " -->".len();
     if source.as_bytes().get(body_start) != Some(&b'\n') {
         bail!("malformed transcript-v3 marker: missing header newline");
-    }
-    if metadata.body_encoding.is_some() {
-        bail!("malformed transcript-v3 marker: body encoding is not supported");
     }
     let body_bytes = metadata
         .body_bytes
@@ -741,39 +620,6 @@ impl LossyDecodedTranscript {
     }
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        encoded.push(DIGITS[(byte >> 4) as usize] as char);
-        encoded.push(DIGITS[(byte & 0x0f) as usize] as char);
-    }
-    encoded
-}
-
-fn hex_decode(source: &str) -> Result<Vec<u8>> {
-    if !source.len().is_multiple_of(2) {
-        bail!("hex length must be even");
-    }
-    let mut bytes = Vec::with_capacity(source.len() / 2);
-    let raw = source.as_bytes();
-    for index in (0..raw.len()).step_by(2) {
-        let high = hex_value(raw[index]).ok_or_else(|| anyhow!("invalid hex digit"))?;
-        let low = hex_value(raw[index + 1]).ok_or_else(|| anyhow!("invalid hex digit"))?;
-        bytes.push((high << 4) | low);
-    }
-    Ok(bytes)
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn visible_transcript_text(source: &str) -> String {
     let mut visible = String::new();
@@ -796,43 +642,18 @@ pub(crate) fn for_each_visible_transcript_segment(
     source: &str,
     mut visit: impl FnMut(Option<TranscriptStreamKind>, &str),
 ) {
-    let mut position = 0;
-    let mut stream_kind = None;
-    while let Some(marker) = next_transcript_marker(source, position) {
-        if marker.start > position {
-            visit(stream_kind, &source[position..marker.start]);
+    if let Some(decoded) = decode_transcript_events_lossy(source) {
+        for event in decoded.events {
+            let stream = match &event {
+                TranscriptEvent::ToolOutput {
+                    method: Some(method),
+                    ..
+                } if method == "harness/stderr" => TranscriptStreamKind::Stderr,
+                _ => TranscriptStreamKind::Stdout,
+            };
+            visit(Some(stream), event.body());
         }
-        stream_kind = marker.kind;
-        position = marker.end;
     }
-    if position < source.len() {
-        visit(stream_kind, &source[position..]);
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct TranscriptMarkerMatch {
-    start: usize,
-    end: usize,
-    kind: Option<TranscriptStreamKind>,
-}
-
-fn next_transcript_marker(source: &str, position: usize) -> Option<TranscriptMarkerMatch> {
-    let rest = &source[position..];
-    [
-        (TRANSCRIPT_STDOUT_MARKER, Some(TranscriptStreamKind::Stdout)),
-        (TRANSCRIPT_STDERR_MARKER, Some(TranscriptStreamKind::Stderr)),
-        (TRANSCRIPT_END_MARKER, None),
-    ]
-    .into_iter()
-    .filter_map(|(marker, kind)| {
-        rest.find(marker).map(|offset| TranscriptMarkerMatch {
-            start: position + offset,
-            end: position + offset + marker.len(),
-            kind,
-        })
-    })
-    .min_by_key(|marker| marker.start)
 }
 
 pub(crate) fn transcript_stderr_for_harness_response(
@@ -1046,167 +867,6 @@ mod tests {
     }
 
     #[test]
-    fn transcript_strict_decode_accepts_adjacent_v2_and_v3_records() {
-        let legacy = encode_transcript_event_for_format(
-            &TranscriptEvent::agent("legacy\n"),
-            TaskTranscriptFormat::LegacyV2,
-        )
-        .unwrap();
-        let readable = encode_transcript_event(&TranscriptEvent::agent("readable")).unwrap();
-
-        assert_eq!(
-            decode_transcript_events(&format!("{legacy}{readable}")).unwrap(),
-            Some(vec![
-                TranscriptEvent::agent("legacy\n"),
-                TranscriptEvent::agent("readable")
-            ])
-        );
-    }
-
-    #[test]
-    fn lossy_transcript_decode_keeps_valid_records_and_readable_truncated_v3_body() {
-        let valid_v2 = encode_transcript_event_for_format(
-            &TranscriptEvent::tool_output(None, Some("legacy".to_owned()), "decoded legacy"),
-            TaskTranscriptFormat::LegacyV2,
-        )
-        .unwrap();
-        let valid_v3 =
-            encode_transcript_event(&TranscriptEvent::agent("decoded readable")).unwrap();
-        let source =
-            format!("{valid_v2}<!-- forgra:transcript-v2 not-hex -->\nhex fragment\n{valid_v3}");
-        let decoded = decode_transcript_events_lossy(&source).unwrap();
-
-        assert!(decoded.had_omissions);
-        assert_eq!(
-            decoded.events,
-            vec![
-                TranscriptEvent::tool_output(None, Some("legacy".to_owned()), "decoded legacy"),
-                TranscriptEvent::agent("decoded readable")
-            ]
-        );
-
-        let truncated =
-            "<!-- forgra:transcript-v3 {\"type\":\"agent\",\"body_bytes\":20} -->\nreadable tail";
-        let decoded = decode_transcript_events_lossy(truncated).unwrap();
-        assert!(decoded.had_omissions);
-        assert_eq!(
-            decoded.events,
-            vec![TranscriptEvent::agent("readable tail")]
-        );
-    }
-
-    #[test]
-    fn lossy_transcript_decode_resynchronizes_to_v2_or_v3_after_overdeclared_v3_body() {
-        for format in [
-            TaskTranscriptFormat::LegacyV2,
-            TaskTranscriptFormat::ReadableV3,
-        ] {
-            let valid = TranscriptEvent::tool_output(
-                Some("item/commandExecution/outputDelta".to_owned()),
-                Some("cargo test".to_owned()),
-                "valid tool output",
-            );
-            let source = format!(
-                "<!-- forgra:transcript-v3 {{\"type\":\"agent\",\"body_bytes\":10000}} -->\nmalformed readable body\n{}",
-                encode_transcript_event_for_format(&valid, format).unwrap()
-            );
-
-            let decoded = decode_transcript_events_lossy(&source).unwrap();
-
-            assert!(decoded.had_omissions);
-            assert_eq!(
-                decoded.events,
-                vec![TranscriptEvent::agent("malformed readable body\n"), valid]
-            );
-            assert!(decoded.events.iter().all(|event| {
-                !event.body().contains(TRANSCRIPT_V2_MARKER_PREFIX)
-                    && !event.body().contains(TRANSCRIPT_V3_MARKER_PREFIX)
-            }));
-        }
-    }
-
-    #[test]
-    fn lossy_transcript_decode_coalesces_ambiguous_plain_v2_blocks() {
-        fn legacy_plain_transcript_event(event: &TranscriptEvent) -> String {
-            let metadata = serde_json::to_vec(&event.metadata()).unwrap();
-            let mut encoded = format!(
-                "{}{} -->\n{}",
-                TRANSCRIPT_V2_MARKER_PREFIX,
-                hex_encode(&metadata),
-                event.body()
-            );
-            if !encoded.ends_with('\n') {
-                encoded.push('\n');
-            }
-            encoded.push_str(TRANSCRIPT_END_MARKER);
-            encoded.push('\n');
-            encoded
-        }
-
-        let source = [
-            legacy_plain_transcript_event(&TranscriptEvent::tool_output(
-                Some("process/outputDelta".to_owned()),
-                Some("process".to_owned()),
-                "line 1\n",
-            )),
-            legacy_plain_transcript_event(&TranscriptEvent::tool_output(
-                Some("process/outputDelta".to_owned()),
-                Some("process".to_owned()),
-                "line 2",
-            )),
-        ]
-        .join("");
-
-        let decoded = decode_transcript_events_lossy(&source).unwrap();
-
-        assert!(!decoded.had_omissions);
-        assert_eq!(
-            decoded.events,
-            vec![TranscriptEvent::tool_output(
-                Some("process/outputDelta".to_owned()),
-                Some("process".to_owned()),
-                "line 1line 2",
-            )]
-        );
-    }
-
-    #[test]
-    fn lossy_transcript_decode_coalesces_lossless_v2_newline_boundaries() {
-        let source = [
-            encode_transcript_event_for_format(
-                &TranscriptEvent::tool_output(
-                    Some("process/outputDelta".to_owned()),
-                    Some("process".to_owned()),
-                    "line 1\n",
-                ),
-                TaskTranscriptFormat::LegacyV2,
-            )
-            .unwrap(),
-            encode_transcript_event_for_format(
-                &TranscriptEvent::tool_output(
-                    Some("process/outputDelta".to_owned()),
-                    Some("process".to_owned()),
-                    "line 2",
-                ),
-                TaskTranscriptFormat::LegacyV2,
-            )
-            .unwrap(),
-        ]
-        .join("");
-
-        let decoded = decode_transcript_events_lossy(&source).unwrap();
-
-        assert_eq!(
-            decoded.events,
-            vec![TranscriptEvent::tool_output(
-                Some("process/outputDelta".to_owned()),
-                Some("process".to_owned()),
-                "line 1\nline 2",
-            )]
-        );
-    }
-
-    #[test]
     fn lossy_transcript_decode_coalesces_present_recovered_v3_text() {
         let source = format!(
             "{}<!-- forgra:transcript-v3 {{\"type\":\"agent\",\"body_bytes\":10000}} -->\nrecovered {}",
@@ -1287,7 +947,7 @@ mod tests {
     #[test]
     fn lossy_v3_recovery_omits_encoded_and_unreadable_bodies_before_legacy_records() {
         let before = encode_transcript_event(&TranscriptEvent::agent("before")).unwrap();
-        let after = encode_transcript_event_v2(&TranscriptEvent::agent("after")).unwrap();
+        let after = encode_transcript_event(&TranscriptEvent::agent("after")).unwrap();
         for record in [
             "{\"type\":\"agent\",\"body_bytes\":6,\"body_encoding\":\"hex\"} -->\n616263\n",
             "{\"type\":\"agent\",\"body_bytes\":1} -->\n🦀",
@@ -1351,22 +1011,8 @@ mod tests {
             decoded
                 .events
                 .iter()
-                .all(|event| !event.body().contains(TRANSCRIPT_V2_MARKER_PREFIX))
+                .all(|event| !event.body().contains("<!-- forgra:transcript-v2 "))
         );
-    }
-
-    #[test]
-    fn transcript_without_v2_markers_uses_legacy_visibility() {
-        let legacy = format!(
-            "{}out{}{}err{}",
-            TRANSCRIPT_STDOUT_MARKER,
-            TRANSCRIPT_END_MARKER,
-            TRANSCRIPT_STDERR_MARKER,
-            TRANSCRIPT_END_MARKER
-        );
-
-        assert_eq!(decode_transcript_events(&legacy).unwrap(), None);
-        assert_eq!(visible_transcript_text(&legacy), "outerr");
     }
 
     #[test]

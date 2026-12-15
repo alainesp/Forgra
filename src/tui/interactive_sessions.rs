@@ -9,6 +9,7 @@ const INTERACTIVE_SESSION_TERMINAL_RESULT_FORMAT_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[serde(deny_unknown_fields)]
 pub(super) enum InteractiveSessionStatus {
     Running,
     Completed,
@@ -18,6 +19,7 @@ pub(super) enum InteractiveSessionStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[serde(deny_unknown_fields)]
 pub(super) enum InteractiveSessionTurnStatus {
     Pending,
     Running,
@@ -27,6 +29,7 @@ pub(super) enum InteractiveSessionTurnStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct InteractiveSessionTurnRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) acp_launch: Option<InteractiveLaunchOptions>,
@@ -51,6 +54,7 @@ pub(super) struct InteractiveSessionTurnRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct InteractiveSessionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) acp: Option<bool>,
@@ -76,11 +80,11 @@ pub(super) struct InteractiveSessionRecord {
     pub(super) live_tab_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) turns: Vec<InteractiveSessionTurnRecord>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) prompt_snapshot: Option<Box<PromptSnapshot>>,
+    pub(super) prompt_snapshot: Box<PromptSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct InteractiveSessionTerminalResult {
     pub(super) format_version: u32,
     pub(super) session_id: Uuid,
@@ -216,6 +220,7 @@ impl InteractiveSessionTerminalResult {
 }
 
 impl InteractiveSessionRecord {
+    #[cfg(test)]
     pub(super) fn new(
         harness: InteractiveHarness,
         title: String,
@@ -225,9 +230,33 @@ impl InteractiveSessionRecord {
         attachments: Vec<HarnessImageAttachment>,
         live_tab_id: u64,
     ) -> Self {
+        let snapshot = crate::prompt_catalog::PromptCatalog::load_from_owner(&cwd)
+            .unwrap()
+            .snapshot_for_interactive();
+        Self::with_snapshot(
+            harness,
+            title,
+            cwd,
+            (transcript_path, log_paths),
+            attachments,
+            live_tab_id,
+            Box::new(snapshot),
+        )
+    }
+
+    pub(super) fn with_snapshot(
+        harness: InteractiveHarness,
+        title: String,
+        cwd: Utf8PathBuf,
+        paths: (Option<Utf8PathBuf>, Vec<Utf8PathBuf>),
+        attachments: Vec<HarnessImageAttachment>,
+        live_tab_id: u64,
+        prompt_snapshot: Box<PromptSnapshot>,
+    ) -> Self {
+        let (transcript_path, log_paths) = paths;
         let now = OffsetDateTime::now_utc();
         Self {
-            acp: None,
+            acp: (harness == InteractiveHarness::Antigravity).then_some(true),
             linked_session: None,
             id: Uuid::new_v4(),
             harness,
@@ -243,7 +272,7 @@ impl InteractiveSessionRecord {
             attachments,
             live_tab_id: Some(live_tab_id),
             turns: Vec::new(),
-            prompt_snapshot: None,
+            prompt_snapshot,
         }
     }
 
@@ -510,18 +539,49 @@ pub(super) fn interactive_sessions_dir(base: &Utf8Path) -> Utf8PathBuf {
 }
 
 fn read_interactive_session(path: &Utf8Path) -> Result<InteractiveSessionRecord> {
-    let mut value = read_json(path)?;
-    let mut harnesses = crate::artifacts::SavedHarnessValidation::default();
-    harnesses.inspect(&mut value);
-    let record = serde_json::from_value(value).with_context(|| format!("parsing {path}"))?;
-    harnesses.require_supported()?;
+    let record: InteractiveSessionRecord = read_json(path)?;
+    if path.parent().and_then(Utf8Path::file_name) != Some(record.id.to_string().as_str()) {
+        return Err(
+            crate::artifacts::UnsupportedRecord(format!("{path}: session ID mismatch")).into(),
+        );
+    }
+    if record.acp != (record.harness == InteractiveHarness::Antigravity).then_some(true) {
+        return Err(crate::artifacts::UnsupportedRecord(format!(
+            "{path}: invalid acp marker for {}",
+            record.harness.id()
+        ))
+        .into());
+    }
+    let session = path.with_file_name("acp.json");
+    if record.acp == Some(true) && session.try_exists()? {
+        read_json::<crate::acp::Session>(session)?;
+    }
     Ok(record)
+}
+
+fn read_terminal_result(
+    path: &Utf8Path,
+    session_id: Uuid,
+) -> Result<Option<InteractiveSessionTerminalResult>> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let result: InteractiveSessionTerminalResult = read_json(path)?;
+    if result.format_version != INTERACTIVE_SESSION_TERMINAL_RESULT_FORMAT_VERSION
+        || result.session_id != session_id
+    {
+        return Err(crate::artifacts::UnsupportedRecord(format!(
+            "{path}: incompatible terminal result version or session ID"
+        ))
+        .into());
+    }
+    Ok(Some(result))
 }
 
 fn scan_interactive_session(path: &Utf8Path) -> Result<Option<InteractiveSessionRecord>> {
     match read_interactive_session(path) {
         Ok(record) => Ok(Some(record)),
-        Err(error) if error.is::<crate::artifacts::UnsupportedHarness>() => Ok(None),
+        Err(error) if error.is::<crate::artifacts::UnsupportedRecord>() => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -554,12 +614,17 @@ fn interactive_session_metadata_paths(base: &Utf8Path) -> Result<Vec<Utf8PathBuf
 
 pub(super) fn load_interactive_sessions(base: &Utf8Path) -> Result<Vec<InteractiveSessionRecord>> {
     let mut sessions = Vec::new();
+    let mut skipped = Vec::new();
     for path in interactive_session_metadata_paths(base)? {
         let Some(mut record) = scan_interactive_session(&path)? else {
+            skipped.push(path);
             continue;
         };
         record.live_tab_id = None;
         sessions.push(record);
+    }
+    if !skipped.is_empty() {
+        tracing::warn!("skipped {} session records: {skipped:?}", skipped.len());
     }
     sessions.sort_by_key(|record| std::cmp::Reverse(record.updated_at));
     Ok(sessions)
@@ -569,17 +634,20 @@ pub(super) fn save_interactive_session(
     base: &Utf8Path,
     record: &InteractiveSessionRecord,
 ) -> Result<()> {
-    crate::artifacts::write_json(interactive_session_metadata_path(base, record.id), record)
+    let path = interactive_session_metadata_path(base, record.id);
+    if path.try_exists()? {
+        read_interactive_session(&path)?;
+    }
+    crate::artifacts::write_json(path, record)
 }
 
 pub(super) fn save_interactive_session_terminal_result(
     base: &Utf8Path,
     terminal_result: &InteractiveSessionTerminalResult,
 ) -> Result<()> {
-    crate::artifacts::write_json(
-        interactive_session_terminal_result_path(base, terminal_result.session_id),
-        terminal_result,
-    )
+    let path = interactive_session_terminal_result_path(base, terminal_result.session_id);
+    read_terminal_result(&path, terminal_result.session_id)?;
+    crate::artifacts::write_json(path, terminal_result)
 }
 
 pub(super) fn recover_running_interactive_sessions_on_startup(base: &Utf8Path) -> Result<usize> {
@@ -591,10 +659,15 @@ pub(super) fn recover_running_interactive_sessions_on_startup(base: &Utf8Path) -
         if record.status != InteractiveSessionStatus::Running {
             continue;
         }
-        let terminal_result = read_json::<InteractiveSessionTerminalResult>(
-            metadata_path.with_file_name(INTERACTIVE_SESSION_TERMINAL_RESULT_FILE),
-        )
-        .ok();
+        let result_path = metadata_path.with_file_name(INTERACTIVE_SESSION_TERMINAL_RESULT_FILE);
+        let terminal_result = match read_terminal_result(&result_path, record.id) {
+            Ok(result) => result,
+            Err(error) if error.is::<crate::artifacts::UnsupportedRecord>() => {
+                tracing::warn!("{error:#}");
+                continue;
+            }
+            Err(_) => None,
+        };
         let completed = terminal_result
             .as_ref()
             .is_some_and(|result| record.apply_successful_terminal_result(result, None));
@@ -613,6 +686,8 @@ pub(super) fn cleanup_interactive_session(base: &Utf8Path, session_id: Uuid) -> 
     let path = interactive_session_metadata_path(base, session_id);
     let record = read_interactive_session(&path)
         .with_context(|| format!("reading interactive session {session_id}"))?;
+    let terminal_result_path = interactive_session_terminal_result_path(base, session_id);
+    read_terminal_result(&terminal_result_path, session_id)?;
     let artifact_roots = interactive_session_cleanup_artifact_roots(base)?;
     let attachment_roots = interactive_session_cleanup_attachment_roots(base);
     let mut artifact_paths = BTreeSet::new();
@@ -689,7 +764,6 @@ pub(super) fn cleanup_interactive_session(base: &Utf8Path, session_id: Uuid) -> 
     for dir in attachment_dirs {
         let _ = fs::remove_dir(&dir);
     }
-    let terminal_result_path = interactive_session_terminal_result_path(base, session_id);
     crate::artifacts::remove_file_if_exists(&terminal_result_path).with_context(|| {
         format!("removing interactive session terminal result {terminal_result_path}")
     })?;
@@ -1098,18 +1172,54 @@ mod tests {
             Vec::new(),
             7,
         );
-        record.prompt_snapshot = Some(snapshot);
+        record.prompt_snapshot = snapshot;
         save_interactive_session(&root, &record).unwrap();
         let loaded: InteractiveSessionRecord =
             read_json(interactive_session_metadata_path(&root, record.id)).unwrap();
         assert!(
             loaded
                 .prompt_snapshot
-                .as_deref()
-                .unwrap()
                 .templates
                 .contains_key("tui.interactive.plan")
         );
+    }
+
+    #[test]
+    fn unsupported_interactive_inputs_survive_startup_without_recovery() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut record = InteractiveSessionRecord::new(
+            InteractiveHarness::Antigravity,
+            "chat".into(),
+            root.clone(),
+            None,
+            vec![],
+            vec![],
+            1,
+        );
+        record.push_pending_turn(None, None);
+        record.turns[0].acp_launch = Some(InteractiveLaunchOptions {
+            prompt: "test".into(),
+            preset: InteractivePreset::Default,
+            skill: None,
+            harness_options: HarnessOptions::default(),
+            image_attachments: vec![],
+        });
+        let path = interactive_session_metadata_path(&root, record.id);
+        let mut missing = serde_json::to_value(&record).unwrap();
+        let mut unknown = missing.clone();
+        missing.as_object_mut().unwrap().remove("prompt_snapshot");
+        unknown["turns"][0]["acp_launch"]["future"] = serde_json::json!(true);
+        for value in [missing, unknown] {
+            crate::artifacts::write_json(&path, &value).unwrap();
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(
+                recover_running_interactive_sessions_on_startup(&root).unwrap(),
+                0
+            );
+            assert!(load_interactive_sessions(&root).unwrap().is_empty());
+            assert!(save_interactive_session(&root, &record).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[test]
@@ -1205,15 +1315,15 @@ mod tests {
         let claude_chat_bytes = fs::read(&claude_chat_path).unwrap();
 
         assert_eq!(recover_running_tasks_on_startup(&root).unwrap(), 1);
-        assert!(!corrupt_path.exists());
         assert_eq!(
-            fs::read_dir(corrupt_dir.join(".corrupt")).unwrap().count(),
-            1
+            read_json::<serde_json::Value>(&corrupt_path).unwrap(),
+            corrupt
         );
+        assert!(!corrupt_dir.join(".corrupt").exists());
         assert!(
             ArtifactStore::open(&root, older.id)
                 .unwrap_err()
-                .is::<crate::artifacts::UnsupportedHarness>()
+                .is::<crate::artifacts::UnsupportedRecord>()
         );
         assert_eq!(fs::read(&manifest_path).unwrap(), manifest_bytes);
         assert_eq!(fs::read(older_store.metadata_path()).unwrap(), older_bytes);
@@ -1250,26 +1360,11 @@ mod tests {
             .collect();
         assert_eq!(restored_tasks, [task.id]);
         app.open_task_tab(id);
-        assert!(
-            app.error_message
-                .take()
-                .unwrap()
-                .contains("unsupported harness 'fake_opencode'")
-        );
+        assert!(app.error_message.take().unwrap().contains("fake_opencode"));
         app.open_interactive_session_card(chat_id);
-        assert!(
-            app.error_message
-                .take()
-                .unwrap()
-                .contains("unsupported harness 'opencode'")
-        );
+        assert!(app.error_message.take().unwrap().contains("opencode"));
         app.open_interactive_session_card(claude_chat_id);
-        assert!(
-            app.error_message
-                .take()
-                .unwrap()
-                .contains("unsupported harness 'claude'")
-        );
+        assert!(app.error_message.take().unwrap().contains("claude"));
         cleanup_interactive_session(&root, chat.id).unwrap();
         assert_eq!(fs::read_to_string(transcript).unwrap(), "chat history");
         assert_eq!(fs::read(image_path).unwrap(), b"image");
@@ -1593,17 +1688,17 @@ mod tests {
         )
         .unwrap();
 
-        let mut legacy = InteractiveSessionRecord::new(
+        let mut interrupted = InteractiveSessionRecord::new(
             InteractiveHarness::Antigravity,
-            "Legacy".to_owned(),
+            "Interrupted".to_owned(),
             root.clone(),
             None,
             Vec::new(),
             Vec::new(),
             13,
         );
-        legacy.push_running_turn(Some("gemini-3.1-pro-high".to_owned()), None);
-        save_interactive_session(&root, &legacy).unwrap();
+        interrupted.push_running_turn(Some("gemini-3.1-pro-high".to_owned()), None);
+        save_interactive_session(&root, &interrupted).unwrap();
 
         let terminal_statuses = [
             InteractiveSessionStatus::Completed,
@@ -1648,7 +1743,7 @@ mod tests {
         assert_eq!(recovered_matching.turns[0].usage, usage);
         assert_eq!(recovered_matching.turns[0].request_usage, request_usage);
 
-        for session_id in [mismatched.id, legacy.id] {
+        for session_id in [mismatched.id, interrupted.id] {
             let recovered: InteractiveSessionRecord =
                 read_json(interactive_session_metadata_path(&root, session_id)).unwrap();
             assert_eq!(recovered.status, InteractiveSessionStatus::Killed);
@@ -1659,6 +1754,58 @@ mod tests {
                 read_json(interactive_session_metadata_path(&root, session_id)).unwrap();
             assert_eq!(recovered.status, status);
         }
+    }
+
+    #[test]
+    fn unsupported_interactive_records_block_recovery_and_cleanup_in_place() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let record = InteractiveSessionRecord::new(
+            InteractiveHarness::Antigravity,
+            "Chat".into(),
+            root.clone(),
+            None,
+            vec![],
+            vec![],
+            1,
+        );
+        let path = interactive_session_metadata_path(&root, record.id);
+        let mut value = serde_json::to_value(&record).unwrap();
+        value.as_object_mut().unwrap().remove("acp");
+        crate::artifacts::write_json(&path, &value).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert!(load_interactive_sessions(&root).unwrap().is_empty());
+        assert_eq!(
+            recover_running_interactive_sessions_on_startup(&root).unwrap(),
+            0
+        );
+        assert!(cleanup_interactive_session(&root, record.id).is_err());
+        assert!(save_interactive_session(&root, &record).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        crate::artifacts::write_json(&path, &record).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let result = InteractiveSessionTerminalResult::successful(
+            record.id,
+            1,
+            1,
+            None,
+            OffsetDateTime::UNIX_EPOCH,
+            StepUsageMetrics::default(),
+            vec![],
+        );
+        let terminal = interactive_session_terminal_result_path(&root, record.id);
+        let mut value = serde_json::to_value(&result).unwrap();
+        value["format_version"] = serde_json::json!(0);
+        crate::artifacts::write_json(&terminal, &value).unwrap();
+        let original = fs::read(&terminal).unwrap();
+        assert_eq!(
+            recover_running_interactive_sessions_on_startup(&root).unwrap(),
+            0
+        );
+        assert!(cleanup_interactive_session(&root, record.id).is_err());
+        assert!(save_interactive_session_terminal_result(&root, &result).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read(&terminal).unwrap(), original);
     }
 
     #[test]

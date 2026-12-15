@@ -21,20 +21,6 @@ pub enum TaskDependencyState {
 }
 
 impl TaskDependencyState {
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Satisfied(_) => "satisfied",
-            Self::Waiting(_) => "waiting",
-            Self::Problem(_) => "problem",
-        }
-    }
-
-    pub fn detail(&self) -> &str {
-        match self {
-            Self::Satisfied(detail) | Self::Waiting(detail) | Self::Problem(detail) => detail,
-        }
-    }
-
     fn is_satisfied(&self) -> bool {
         matches!(self, Self::Satisfied(_))
     }
@@ -182,14 +168,15 @@ fn evaluate_one_dependency(
     owner: &TaskMetadata,
     dependency: Uuid,
 ) -> TaskDependencyState {
-    let Ok(metadata) = read_task_dependency_metadata(base, dependency) else {
-        return TaskDependencyState::Problem("is missing".to_owned());
+    let metadata = match read_task_dependency_metadata(base, dependency) {
+        Ok(m) => m,
+        Err(error) if error.is::<crate::artifacts::UnsupportedRecord>() => {
+            return TaskDependencyState::Problem(format!("{error:#}"));
+        }
+        Err(_) => return TaskDependencyState::Problem("is missing".to_owned()),
     };
     if metadata.target != owner.target {
         return TaskDependencyState::Problem(format!("targets '{}'", metadata.target));
-    }
-    if let Some(error) = metadata.execution_blocker() {
-        return TaskDependencyState::Problem(format!("requires an {error}"));
     }
 
     if is_previous_sibling_dependency(owner, &metadata, dependency) {
@@ -347,27 +334,15 @@ mod tests {
 
     #[test]
     fn metadata_serde_defaults_and_omits_empty_dependencies() {
-        let old = json!({
-            "title": "ask",
-            "prompt": "ask",
-            "task_id": Uuid::new_v4(),
-            "storage_layout": "execution_v1",
-            "workflow_id": "ask",
-            "target": "repo",
-            "kind": { "kind": "workflow" },
-            "status": "completed",
-            "created_at": OffsetDateTime::UNIX_EPOCH,
-            "updated_at": OffsetDateTime::UNIX_EPOCH,
-            "jobs": 1,
-            "steps": [],
-            "step_executions": []
-        });
-
-        let metadata: TaskMetadata = serde_json::from_value(old).unwrap();
+        let (_temp, root) = temp_utf8_dir();
+        let task = write_task(&root, &root, TaskStatus::Completed, Vec::new());
+        let mut serialized = serde_json::to_value(task).unwrap();
+        assert!(serialized.get("depends_on").is_none());
+        let metadata: TaskMetadata = serde_json::from_value(serialized.clone()).unwrap();
         assert!(metadata.depends_on.is_empty());
 
-        let serialized = serde_json::to_value(&metadata).unwrap();
-        assert!(serialized.get("depends_on").is_none());
+        serialized.as_object_mut().unwrap().remove("serial");
+        assert!(serde_json::from_value::<TaskMetadata>(serialized).is_err());
     }
 
     #[test]
@@ -443,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn completed_removed_harness_dependency_retains_delivery_state() {
+    fn dependencies_with_unknown_harnesses_block_without_changes() {
         for removed in ["opencode", "claude", "fake_claude"] {
             let (_temp, root) = temp_utf8_dir();
             let mut owner = TaskMetadata::new("owner", root.clone(), None, TaskKind::Workflow, 1);
@@ -453,20 +428,15 @@ mod tests {
             let mut saved = serde_json::to_value(dependency).unwrap();
             saved["graph"]["steps"][0]["harness"] = json!(removed);
             crate::artifacts::write_json(store.metadata_path(), &saved).unwrap();
-            validate_task_dependencies(&root, &root, owner.id, &owner.depends_on).unwrap();
-            let pending = evaluate_task_dependencies(&root, &owner);
-            assert!(matches!(
-                pending.dependencies[0].state,
-                TaskDependencyState::Waiting(_)
-            ));
+            assert!(validate_task_dependencies(&root, &root, owner.id, &owner.depends_on).is_err());
             saved["git_commit"] = json!({"sha":"abc", "committed_at": OffsetDateTime::UNIX_EPOCH});
             crate::artifacts::write_json(store.metadata_path(), &saved).unwrap();
             let bytes = fs::read(store.metadata_path()).unwrap();
-            assert!(evaluate_task_dependencies(&root, &owner).is_satisfied());
+            assert!(!evaluate_task_dependencies(&root, &owner).is_satisfied());
             assert!(
                 ArtifactStore::open(&root, store.task_id())
                     .unwrap_err()
-                    .is::<crate::artifacts::UnsupportedHarness>()
+                    .is::<crate::artifacts::UnsupportedRecord>()
             );
             assert_eq!(fs::read(store.metadata_path()).unwrap(), bytes);
             saved["status"] = json!("running");
@@ -475,7 +445,7 @@ mod tests {
                 evaluate_task_dependencies(&root, &owner)
                     .problem_message()
                     .unwrap()
-                    .contains(&format!("unsupported harness '{removed}'"))
+                    .contains(removed)
             );
         }
     }
@@ -732,7 +702,7 @@ mod tests {
             PermissionPosture::WorkspaceWrite,
         )
         .unwrap();
-        metadata.graph = Some(WorkflowGraph::new(vec![step]).unwrap());
+        metadata.set_test_graph(WorkflowGraph::new(vec![step]).unwrap());
         let store = ArtifactStore::open(root, metadata.id).unwrap();
         store.replace_metadata(&metadata).unwrap();
         if write_final_patch {

@@ -46,18 +46,6 @@ pub(super) enum FocusPane {
     Composer,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-pub(super) enum DetailFocus {
-    Steps,
-    Label,
-    Abort,
-    Resume,
-    Apply,
-    Queue,
-    Cleanup,
-}
-
 pub(super) type TaskKey = u64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,8 +280,6 @@ pub(super) enum ConfirmAction {
     ContinueLimitRisk {
         task_key: TaskKey,
     },
-    #[allow(dead_code)]
-    AbortAllTasks,
     QuitAfterAbortAllTasks,
 }
 
@@ -317,7 +303,6 @@ impl ConfirmAction {
             | Self::DeleteUntrackedPaths { .. }
             | Self::PruneIdleWorktrees
             | Self::ContinueLimitRisk { .. }
-            | Self::AbortAllTasks
             | Self::QuitAfterAbortAllTasks => None,
         }
     }
@@ -344,7 +329,6 @@ impl ConfirmAction {
             | Self::RunAuditCodebaseFanout { .. }
             | Self::DeleteUntrackedPaths { .. }
             | Self::PruneIdleWorktrees
-            | Self::AbortAllTasks
             | Self::QuitAfterAbortAllTasks => None,
         }
     }
@@ -370,7 +354,6 @@ impl ConfirmAction {
             | Self::DeleteUntrackedPaths { .. }
             | Self::PruneIdleWorktrees
             | Self::ContinueLimitRisk { .. }
-            | Self::AbortAllTasks
             | Self::QuitAfterAbortAllTasks => None,
         }
     }
@@ -390,7 +373,7 @@ impl ConfirmAction {
             Self::CleanupSelected { .. } => Some("clean up tasks"),
             Self::AbortInteractiveSession { .. } => Some("abort interactive sessions"),
             Self::CleanupInteractiveSession { .. } => Some("clean up interactive sessions"),
-            Self::AbortTask { .. } | Self::AbortAllTasks => Some("abort tasks"),
+            Self::AbortTask { .. } => Some("abort tasks"),
             Self::RunForEachBatch { .. } => Some("run /for-each batches"),
             Self::RunAuditCodebaseFanout { .. } => Some("run /audit-codebase fanout"),
             Self::AddVisibleFeatureSuggestions { .. } => Some("add feature suggestions to backlog"),
@@ -520,7 +503,6 @@ pub(super) struct UserQuestionDraftState {
     pub(super) approval_body_scroll: usize,
     pub(super) editing_notes: bool,
     pub(super) notes: DialogTextEditState,
-    pub(super) review_filter: ReviewFindingFilter,
     pub(super) review: Option<ReviewDraft>,
 }
 
@@ -542,22 +524,6 @@ impl ReviewDraft {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum ReviewFindingFilter {
-    MustFix,
-    #[default]
-    All,
-}
-
-impl ReviewFindingFilter {
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::MustFix => "must-fix",
-            Self::All => "all",
-        }
-    }
-}
-
 impl UserQuestionDraftState {
     pub(super) fn new() -> Self {
         Self {
@@ -566,7 +532,6 @@ impl UserQuestionDraftState {
             acp_request: None,
             editing_notes: false,
             notes: DialogTextEditState::new(),
-            review_filter: ReviewFindingFilter::All,
             review: None,
         }
     }

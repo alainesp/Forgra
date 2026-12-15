@@ -11,6 +11,7 @@ use super::config::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrackerItemSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connector_id: Option<String>,
@@ -156,6 +157,7 @@ fn branch_slug(title: &str) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrackerIssueLink {
     pub provider: TrackerProvider,
     pub remote_id: String,
@@ -167,6 +169,7 @@ pub struct TrackerIssueLink {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrackerStartedTaskLink {
     pub source: TrackerItemSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,6 +181,7 @@ pub struct TrackerStartedTaskLink {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CodeHostPullRequestLink {
     pub provider: CodeHostProvider,
     pub repo: GitHubRepo,

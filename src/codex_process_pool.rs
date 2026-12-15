@@ -1492,8 +1492,9 @@ fn json_id(line: &str) -> Option<String> {
                 paths.extend(env::split_paths(original_path));
             }
             let joined_path = env::join_paths(paths).expect("join PATH entries");
-            #[cfg_attr(not(windows), allow(unused_mut))]
-            let mut originals = vec![
+            let originals = vec![
+                #[cfg(windows)]
+                ("PATHEXT", env::var_os("PATHEXT")),
                 ("PATH", original_path),
                 (
                     "FORGRA_CODEX_PROCESS_POOL_RECORD",
@@ -1504,11 +1505,6 @@ fn json_id(line: &str) -> Option<String> {
                     env::var_os("FORGRA_CODEX_PROCESS_POOL_MODE"),
                 ),
             ];
-
-            #[cfg(windows)]
-            {
-                originals.push(("PATHEXT", env::var_os("PATHEXT")));
-            }
 
             // SAFETY: ENV_LOCK serializes environment mutation for tests and
             // this guard restores the original values before releasing it.

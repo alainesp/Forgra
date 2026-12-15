@@ -1,4 +1,4 @@
-#[cfg(test)]
+#[cfg(all(test, feature = "tui-harness-tests"))]
 use super::*;
 
 pub(in crate::tui) use crate::git::WorktreeCounts;
@@ -9,12 +9,12 @@ pub(in crate::tui) struct WorktreeSnapshot {
     pub(in crate::tui) idle_reclaimable_bytes: Option<u64>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(in crate::tui) fn forgra_worktree_counts(base: &Utf8Path) -> WorktreeCounts {
     forgra_worktree_snapshot(base, false).counts
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(in crate::tui) fn forgra_worktree_snapshot(
     base: &Utf8Path,
     include_sizes: bool,

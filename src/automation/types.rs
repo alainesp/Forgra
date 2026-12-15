@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use camino::Utf8PathBuf;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -41,8 +40,6 @@ struct AutomationConfigWire {
     #[serde(default = "default_automation_max_active_tasks")]
     max_active_tasks: usize,
     #[serde(default)]
-    auto_learn: Option<Value>,
-    #[serde(default)]
     rules: Vec<AutomationRuleConfig>,
 }
 
@@ -52,7 +49,6 @@ impl<'de> Deserialize<'de> for AutomationConfig {
         D: Deserializer<'de>,
     {
         let wire = AutomationConfigWire::deserialize(deserializer)?;
-        let _ = wire.auto_learn;
         Ok(Self {
             enabled: wire.enabled,
             poll_interval_seconds: wire.poll_interval_seconds,
@@ -214,11 +210,11 @@ pub enum WeeklyAtConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AutomationState {
     pub version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_evaluated_at: Option<OffsetDateTime>,
-    #[serde(default)]
     pub rules: BTreeMap<String, AutomationRuleState>,
 }
 
@@ -243,6 +239,7 @@ impl AutomationState {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AutomationRuleState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_evaluated_at: Option<OffsetDateTime>,
@@ -468,24 +465,19 @@ mod tests {
     }
 
     #[test]
-    fn automation_config_silently_ignores_arbitrary_legacy_auto_learn_values() {
+    fn automation_config_rejects_obsolete_fields() {
         for value in [
             serde_json::json!(null),
             serde_json::json!("obsolete"),
             serde_json::json!({"interval": "nonsense", "extra": [1, 2]}),
         ] {
-            let config: AutomationConfig = serde_json::from_value(serde_json::json!({
-                "enabled": true,
-                "auto_learn": value,
-                "rules": []
-            }))
-            .unwrap();
-            assert!(config.enabled);
             assert!(
-                serde_json::to_value(config)
-                    .unwrap()
-                    .get("auto_learn")
-                    .is_none()
+                serde_json::from_value::<AutomationConfig>(serde_json::json!({
+                    "enabled": true,
+                    "auto_learn": value,
+                    "rules": []
+                }))
+                .is_err()
             );
         }
     }

@@ -5,7 +5,7 @@ use super::{
 
 const EFFORTS: &[&str] = &["Low", "Medium", "High", "XHigh", "Max", "Thinking"];
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(crate) const OBSERVED_MODELS: &str = "\
 gemini-4-neon-high\tGemini 4 Neon (High)
 gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)
@@ -81,60 +81,6 @@ impl HarnessCatalogEntry {
                     .iter()
                     .find(|e| e.eq_ignore_ascii_case(ANTIGRAVITY_DEFAULT_EFFORT))
                     .cloned();
-            }
-        }
-    }
-
-    pub(super) fn normalize_antigravity_cache(&mut self) {
-        // Older caches split off every final parenthesis (including qualifiers)
-        // and stored the tab and provider ID in the model field.
-        if !self.antigravity_model_labels.is_empty() {
-            self.set_antigravity_defaults();
-            return;
-        }
-        let old_flash_default = self
-            .models
-            .first()
-            .is_some_and(|m| m.is_default && m.value == "Gemini 3.5 Flash");
-        for model in std::mem::take(&mut self.models) {
-            let (id, name) = model.value.split_once('\t').unwrap_or(("", &model.value));
-            if id.is_empty()
-                && model_choice(id, name).1.is_none()
-                && model.efforts.iter().all(|e| effort_rank(e).is_some())
-            {
-                if let Some(existing) = self.models.iter_mut().find(|m| m.value == name) {
-                    for effort in model.efforts {
-                        push_unique(&mut existing.efforts, &effort);
-                    }
-                    existing.efforts.sort_by_key(|e| effort_rank(e));
-                } else {
-                    self.models.push(model);
-                }
-            } else if model.efforts.is_empty() {
-                self.add_antigravity_choice(if id.is_empty() { name } else { id }, name);
-            } else {
-                for suffix in &model.efforts {
-                    let label = format!("{name} ({suffix})");
-                    self.add_antigravity_choice(if id.is_empty() { &label } else { id }, &label);
-                }
-            }
-        }
-        self.set_antigravity_defaults();
-        // Upgrade only an exact match for a previous built-in catalog.
-        if self
-            .models
-            .last()
-            .is_some_and(|m| m.value == "GPT-OSS 120B")
-        {
-            let fallback = super::fallback_harness_catalog(super::HarnessKind::Antigravity);
-            let start = usize::from(old_flash_default);
-            if let Some(end) = fallback
-                .models
-                .iter()
-                .position(|m| m.value == "GPT-OSS 120B")
-                && self.models.as_slice() == &fallback.models[start..=end]
-            {
-                self.models = fallback.models;
             }
         }
     }

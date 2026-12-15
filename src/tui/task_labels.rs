@@ -71,19 +71,6 @@ pub(in crate::tui) fn task_label_spans(
     spans
 }
 
-pub(in crate::tui) fn task_labels_line(
-    labels: &[String],
-    definitions: &[ConfiguredLabel<Color>],
-    palette: ThemePalette,
-) -> Line<'static> {
-    if labels.is_empty() {
-        return Line::from(Span::styled("labels: none", palette.muted_style()));
-    }
-    let mut spans = vec![Span::styled("labels: ", palette.muted_style())];
-    spans.extend(task_label_spans(labels, definitions, palette));
-    Line::from(spans)
-}
-
 fn task_label_style(
     label: &str,
     definitions: &[ConfiguredLabel<Color>],
@@ -146,11 +133,9 @@ fn plan_title_for_task(run: &RecentTask) -> Option<String> {
 }
 
 fn plan_step_ids(run: &RecentTask) -> Vec<String> {
-    graph_then_legacy_step_ids(
-        run,
-        |step| step.checkpoint_kind() == Some(StepCheckpointKind::WorkflowPlan),
-        legacy_plan_step_ids,
-    )
+    graph_step_ids(run, |step| {
+        step.checkpoint_kind() == Some(StepCheckpointKind::WorkflowPlan)
+    })
 }
 
 fn commit_subject_for_task(run: &RecentTask) -> Option<String> {
@@ -165,16 +150,7 @@ fn commit_subject_for_task(run: &RecentTask) -> Option<String> {
 }
 
 fn commit_step_ids(run: &RecentTask) -> Vec<String> {
-    graph_then_legacy_step_ids(
-        run,
-        |step| step.harness_role == Some(HarnessRole::Git),
-        |run| {
-            legacy_artifact_step_ids(run, ".json", |id| {
-                let id = id.to_lowercase();
-                id.contains("commit") || id == "git"
-            })
-        },
-    )
+    graph_step_ids(run, |step| step.harness_role == Some(HarnessRole::Git))
 }
 
 fn first_title_from_candidate_steps(
@@ -190,49 +166,21 @@ fn first_title_from_candidate_steps(
     })
 }
 
-fn graph_then_legacy_step_ids(
+fn graph_step_ids(
     run: &RecentTask,
     graph_matches: impl Fn(&crate::workflows::types::Step) -> bool,
-    legacy_step_ids: impl FnOnce(&RecentTask) -> Vec<String>,
-) -> Vec<String> {
-    if let Some(graph) = &run.metadata.graph {
-        let ids = graph
-            .steps()
-            .iter()
-            .filter(|step| graph_matches(step))
-            .map(|step| step.id.clone())
-            .collect::<Vec<_>>();
-        if !ids.is_empty() {
-            return ids;
-        }
-    }
-    legacy_step_ids(run)
-}
-
-fn legacy_plan_step_ids(run: &RecentTask) -> Vec<String> {
-    let ids = legacy_artifact_step_ids(run, ".md", |id| id.to_lowercase().contains("plan"));
-    if ids.is_empty() {
-        legacy_artifact_step_ids(run, ".md", |_| true)
-    } else {
-        ids
-    }
-}
-
-fn legacy_artifact_step_ids(
-    run: &RecentTask,
-    artifact_extension: &str,
-    mut include_step_id: impl FnMut(&str) -> bool,
 ) -> Vec<String> {
     run.metadata
-        .steps
+        .graph
         .iter()
-        .filter(|step| {
-            step.artifact
-                .as_deref()
-                .is_some_and(|artifact| artifact.ends_with(artifact_extension))
+        .flat_map(|graph| {
+            graph
+                .steps()
+                .iter()
+                .filter(|step| graph_matches(step))
+                .map(|step| step.id.clone())
+                .collect::<Vec<_>>()
         })
-        .filter(|step| include_step_id(&step.id))
-        .map(|step| step.id.clone())
         .collect()
 }
 

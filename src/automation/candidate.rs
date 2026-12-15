@@ -64,7 +64,6 @@ impl AutomationCandidate {
                 }),
                 Self::Schedule { .. } => None,
             },
-            github_issue: None,
         }
     }
 
@@ -424,7 +423,6 @@ mod tests {
         );
 
         assert_eq!(candidate.tracker_source(), Some(&source));
-        assert!(automation_source.github_issue.is_none());
         let tracker_issue = automation_source.tracker_issue.unwrap();
         assert_eq!(tracker_issue.connector_id, "jira-main");
         assert_eq!(tracker_issue.provider, TrackerProvider::Jira);

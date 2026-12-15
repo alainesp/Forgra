@@ -61,6 +61,7 @@ pub struct TuiLaunchManifest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum TuiLaunchOperation {
     Start {
         workflow_id: String,
@@ -269,17 +270,6 @@ pub(crate) async fn execute_tui_launch_manifest_with_lock(
     }
 }
 
-#[cfg(test)]
-pub(crate) async fn execute_tui_launch_manifest_with_test_adapters(
-    base: Utf8PathBuf,
-    task_id: Uuid,
-    manifest: TuiLaunchManifest,
-    control: TaskControl,
-    adapters: HarnessAdapterMap,
-) -> Result<TaskOutcome> {
-    execute_tui_launch_manifest_with_lock(base, task_id, manifest, control, adapters, None).await
-}
-
 fn tui_launch_manifest_after_run(
     outcome: &TaskOutcome,
     manifest: TuiLaunchManifest,
@@ -339,18 +329,13 @@ pub(crate) fn resume_tui_launch_manifest(
 pub fn read_tui_launch_manifest(task_dir: &Utf8Path) -> Result<TuiLaunchManifest> {
     let path = tui_launch_manifest_path(task_dir);
     let bytes = fs::read(&path).with_context(|| format!("reading {path}"))?;
-    let mut value: serde_json::Value =
+    let value: serde_json::Value =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {path}"))?;
     // A future version may use an entirely different operation or options schema.
     if let Some(version) = value.get("version").and_then(serde_json::Value::as_u64)
         && version > u64::from(TUI_LAUNCH_MANIFEST_VERSION)
     {
         return Err(NewerLaunchManifest(version).into());
-    }
-    normalize_historical_launch_manifest(&mut value);
-    let mut harnesses = crate::artifacts::SavedHarnessValidation::default();
-    if let Some(options) = value.get_mut("options") {
-        harnesses.inspect_options(options);
     }
     let manifest: TuiLaunchManifest =
         serde_json::from_value(value).with_context(|| format!("parsing {path}"))?;
@@ -360,30 +345,7 @@ pub fn read_tui_launch_manifest(task_dir: &Utf8Path) -> Result<TuiLaunchManifest
             manifest.version
         );
     }
-    harnesses.require_supported()?;
     Ok(manifest)
-}
-
-/// Leave unrelated manifest errors to the existing launch/recovery path. A
-/// manifest error must never cause its sibling task.json to be quarantined.
-pub(crate) fn unsupported_manifest_harness(
-    task_dir: &Utf8Path,
-) -> Option<crate::artifacts::UnsupportedHarness> {
-    if tui_launch_manifest_path(task_dir).is_file() {
-        return read_tui_launch_manifest(task_dir).err()?.downcast().ok();
-    }
-    None
-}
-
-fn normalize_historical_launch_manifest(value: &mut serde_json::Value) {
-    if value
-        .pointer("/options/automation")
-        .and_then(serde_json::Value::as_str)
-        == Some("automatic")
-        && let Some(automation) = value.pointer_mut("/options/automation")
-    {
-        *automation = serde_json::Value::String("auto".to_owned());
-    }
 }
 
 pub fn remove_tui_launch_manifest(task_dir: &Utf8Path) -> Result<()> {
@@ -509,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn historical_subtask_planner_state_is_ignored() {
+    fn retired_planner_is_rejected() {
         let manifest = TuiLaunchManifest::start_workflow(
             "ask".to_owned(),
             sample_workflow_input("Question"),
@@ -519,14 +481,11 @@ mod tests {
         let mut value = serde_json::to_value(manifest).unwrap();
         value["subtask_planner"] = serde_json::json!({"source_goal": "split the work"});
 
-        let parsed: TuiLaunchManifest = serde_json::from_value(value).unwrap();
-        let serialized = serde_json::to_value(parsed).unwrap();
-
-        assert!(serialized.get("subtask_planner").is_none());
+        assert!(serde_json::from_value::<TuiLaunchManifest>(value).is_err());
     }
 
     #[test]
-    fn launch_manifest_accepts_legacy_automatic_task_automation_mode() {
+    fn launch_manifest_rejects_obsolete_automation_mode() {
         let temp = tempfile::tempdir().unwrap();
         let task_dir = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let manifest = TuiLaunchManifest::resume_workflow(
@@ -543,14 +502,6 @@ mod tests {
         .unwrap();
 
         assert!(serde_json::from_value::<TuiLaunchManifest>(value).is_err());
-        let parsed = read_tui_launch_manifest(&task_dir).unwrap();
-
-        let TuiLaunchOperation::Resume { options } = parsed.operation else {
-            panic!("expected resume manifest");
-        };
-        assert_eq!(
-            options.automation(),
-            crate::workflows::types::TaskAutomationMode::Automatic
-        );
+        assert!(read_tui_launch_manifest(&task_dir).is_err());
     }
 }

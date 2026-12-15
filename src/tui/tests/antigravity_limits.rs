@@ -176,7 +176,7 @@ fn antigravity_limits_include_resolver_audits_throughout_a_detached_run() {
     app.active_tasks.remove(&key);
     let store = ArtifactStore::open(&root, id).unwrap();
     let mut metadata = store.read_metadata().unwrap();
-    metadata.graph = Some(app.workflow_graph_for_id("plan_implement_review").unwrap());
+    metadata.set_test_graph(app.workflow_graph_for_id("plan_implement_review").unwrap());
     metadata.steps[0].id = "implement".into();
     metadata.record_step_execution_start("implement", 1, OffsetDateTime::now_utc());
     store
@@ -284,7 +284,7 @@ fn antigravity_limits_track_composer_detached_mixed_run_and_active_chat() {
     let (key, task_id) = seed_detached_active_task(&mut app, &root, &id);
     let metadata_path = task_metadata_path(&task_root(&root, task_id));
     let mut metadata: TaskMetadata = read_json(&metadata_path).unwrap();
-    metadata.graph = Some(graph);
+    metadata.set_test_graph(graph);
     metadata.runtime_options = Some(saved_options);
     write_json(metadata_path, &metadata).unwrap();
     app.refresh_tasks();
@@ -350,7 +350,7 @@ fn antigravity_limits_use_projected_settings_for_a_running_task_in_another_check
     app.active_tasks.remove(&key);
     let path = task_metadata_path(&task_root(&root, task_id));
     let mut metadata: TaskMetadata = read_json(&path).unwrap();
-    metadata.graph = Some(app.workflow_graph_for_id("ask").unwrap());
+    metadata.set_test_graph(app.workflow_graph_for_id("ask").unwrap());
     metadata.target = target.clone();
     write_json(path, &metadata).unwrap();
     let role = HarnessRole::WorkflowAsk;

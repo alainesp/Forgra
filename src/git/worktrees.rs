@@ -24,12 +24,14 @@ const PRUNE_LEASE_STEP_ID: &str = "worktree_prune";
 const CORRUPT_JSON_QUARANTINE_DIR: &str = ".corrupt";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WorktreeLeaseOwner {
     task_id: Uuid,
     step_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WorktreeSlotMetadata {
     id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -355,6 +357,7 @@ fn read_pool_slot_lease_owner_recovering(path: &Utf8Path) -> SlotLeaseRecovery {
     match read_json::<WorktreeLeaseOwner>(path) {
         Ok(owner) => SlotLeaseRecovery::Present(owner),
         Err(error) if is_not_found_error(&error) => SlotLeaseRecovery::Missing,
+        Err(error) if !error.is::<serde_json::Error>() => SlotLeaseRecovery::RetainedUnreadable,
         Err(error) => {
             if quarantine_corrupt_json(path, "pooled worktree lease", &error).is_some() {
                 SlotLeaseRecovery::Quarantined
@@ -1418,6 +1421,43 @@ mod tests {
             repo.release_pooled_worktree(&other, other_task_id, other_step_id)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn unsupported_pool_records_cannot_be_reused_or_reset() {
+        let (_temp, repo) = temp_git_repo();
+        let task = Uuid::new_v4();
+        let slot = repo.acquire_pooled_worktree(task, "implement").unwrap();
+        repo.release_pooled_worktree(&slot, task, "implement")
+            .unwrap();
+        let id = repo.pool_slot_id_for_path(&slot).unwrap();
+        let path = repo.pool_slot_metadata_path(&id);
+        let mut value: serde_json::Value = read_json(&path).unwrap();
+        value["future"] = serde_json::json!(true);
+        write_json(&path, &value).unwrap();
+        let before = fs::read(&path).unwrap();
+        let marker = slot.join("kept.txt");
+        fs::write(&marker, "keep").unwrap();
+        assert!(
+            repo.acquire_pooled_worktree(Uuid::new_v4(), "implement")
+                .is_err()
+        );
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert_eq!(fs::read_to_string(marker).unwrap(), "keep");
+
+        let lease = repo.pool_slot_lease_path(&id);
+        write_json(
+            &lease,
+            &serde_json::json!({
+                "task_id":task, "step_id":"implement", "future":true
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            read_pool_slot_lease_owner_recovering(&lease),
+            SlotLeaseRecovery::RetainedUnreadable
+        ));
+        assert!(lease.exists());
     }
 
     #[test]

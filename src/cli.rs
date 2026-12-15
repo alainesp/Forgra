@@ -67,8 +67,6 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    #[command(name = "__agy-status-line", hide = true)]
-    AgyStatusLine,
     Tui,
     Doctor(DoctorArgs),
     Workflow {
@@ -495,7 +493,6 @@ where
     Fut: Future<Output = Result<()>>,
 {
     match cli.command {
-        Some(Command::AgyStatusLine) => crate::antigravity_limits::status_line_callback(),
         None => {
             if io::stdin().is_terminal() && io::stdout().is_terminal() {
                 run_tui_with_crash_report(tui_launcher).await
@@ -803,7 +800,7 @@ fn run_queue_command(command: QueueCommand) -> Result<()> {
     let store = QueueStore::new(base);
     match command {
         QueueCommand::List(args) => {
-            let items = store.list_items()?;
+            let items = store.list_items_for_cli()?;
             print_value_or_text(args.json, &items, || format_queue_items(&items))
         }
         QueueCommand::Show(args) => {

@@ -197,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_implement_format_flag_is_ignored_on_graph_round_trip() {
+    fn removed_format_flag_is_rejected() {
         let current = serde_json::to_value(workflow_graph()).unwrap();
         let mut saved = current.clone();
         let implement = saved["steps"]
@@ -210,12 +210,11 @@ mod tests {
         assert!(implement.get(flag).is_none());
         implement[flag] = true.into();
 
-        let restored: WorkflowGraph = serde_json::from_value(saved).unwrap();
-        assert_eq!(serde_json::to_value(restored).unwrap(), current);
+        assert!(serde_json::from_value::<WorkflowGraph>(saved).is_err());
     }
 
     #[test]
-    fn historical_tests_graph_keeps_identity_and_schema_but_writes_new_fields() {
+    fn obsolete_tests_graph_is_rejected() {
         let current = serde_json::to_string(&workflow_graph()).unwrap();
         let old = current
             .replace("\"tests\"", "\"checks\"")
@@ -223,17 +222,7 @@ mod tests {
             .replace("tests_step", "checks_step")
             .replace("RunTestsResult", "RunChecksResult")
             .replace("TestCommandResult", "CheckCommandResult");
-        let graph: WorkflowGraph = serde_json::from_str(&old).unwrap();
-        let step = graph.step("checks").unwrap();
-        assert_eq!(step.output_type_title(), Some("RunChecksResult"));
-        assert_eq!(step.tool_spec().unwrap().id(), "run_tests");
-        let saved = serde_json::to_value(graph).unwrap();
-        let expected: serde_json::Value = serde_json::from_str(
-            &old.replace("run_checks", "run_tests")
-                .replace("checks_step", "tests_step"),
-        )
-        .unwrap();
-        assert_eq!(saved, expected);
+        assert!(serde_json::from_str::<WorkflowGraph>(&old).is_err());
     }
 
     #[test]

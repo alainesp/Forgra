@@ -29,7 +29,7 @@ impl InteractiveHarness {
         INTERACTIVE_AGENT_INFOS.iter().map(|info| info.harness)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn from_id(id: &str) -> Option<Self> {
         match id {
             "codex" => Some(Self::Codex),
@@ -42,7 +42,7 @@ impl InteractiveHarness {
         self.harness_kind().harness_id()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn command(self) -> &'static str {
         self.harness_kind().command_name()
     }
@@ -102,7 +102,7 @@ impl InteractivePreset {
         INTERACTIVE_PRESET_INFOS.iter().map(|info| info.preset)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn from_id(id: &str) -> Option<Self> {
         INTERACTIVE_PRESET_INFOS
             .iter()

@@ -37,6 +37,17 @@ pub struct AcpRecovery {
 }
 
 impl AcpRecovery {
+    pub(crate) fn validate_record(path: &camino::Utf8Path) -> Result<()> {
+        if path.as_str().ends_with(".session.json") {
+            read_json::<Session>(path)?;
+        } else if path.as_str().ends_with(".answer.json") {
+            read_json::<QueueAnswer>(path)?;
+        } else {
+            read_json::<Pause>(path)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn continues_in_workspace(
         store: &ArtifactStore,
         step: &str,
@@ -175,14 +186,15 @@ impl AcpRecovery {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct QueueAnswer {
     question: String,
     raw: String,
     value: Value,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Pause {
-    #[serde(default)]
     step: String,
     session: String,
     workspace: Utf8PathBuf,
@@ -847,7 +859,7 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
     } else {
         recovery.map(|r| r.path.with_extension("session.json"))
     };
-    let prior = prior.filter(|p| !p.completed && (p.step.is_empty() || p.step == request.step_id));
+    let prior = prior.filter(|p| !p.completed && p.step == request.step_id);
     let resume = continuing || prior.is_some();
     let mut prompt = prompt_with_requested_skill(&request)?;
     if let Some(pause) = prior.as_ref().filter(|p| {

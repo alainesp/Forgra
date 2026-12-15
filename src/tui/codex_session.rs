@@ -154,7 +154,7 @@ impl CodexQueuedTurns {
         Self::default()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn push_back(&mut self, options: InteractiveLaunchOptions) {
         self.push_back_with_turn_index(options, None);
     }
@@ -228,10 +228,6 @@ pub(super) enum CodexSessionEvent {
     Output {
         chunk: String,
     },
-    #[allow(dead_code)]
-    SemanticTranscript {
-        event: crate::artifacts::TranscriptEvent,
-    },
     UserQuestion {
         question: String,
         options: Vec<UserQuestionOption>,
@@ -260,7 +256,7 @@ pub(super) struct CodexSessionPendingQuestion {
 }
 
 impl TuiApp {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn open_codex_session_tab(
         &mut self,
         options: InteractiveLaunchOptions,
@@ -348,18 +344,19 @@ impl TuiApp {
             log_paths.jsonl,
             codex_process_owner,
         );
-        let mut record = InteractiveSessionRecord::new(
+        let mut record = InteractiveSessionRecord::with_snapshot(
             harness,
             session_title,
             cwd,
-            Some(tab.markdown_log_path.clone()),
-            vec![tab.jsonl_log_path.clone()],
+            (
+                Some(tab.markdown_log_path.clone()),
+                vec![tab.jsonl_log_path.clone()],
+            ),
             session_attachments,
             tab_id,
+            prompt_snapshot,
         );
         record.linked_session = linked.map(|(id, _)| id);
-        record.acp = (harness == InteractiveHarness::Antigravity).then_some(true);
-        record.prompt_snapshot = Some(prompt_snapshot);
         let turn_index = record.push_pending_turn(
             options.harness_options.model.clone(),
             (harness == InteractiveHarness::Codex)
@@ -416,40 +413,25 @@ impl TuiApp {
         }
         let acp_launch = (harness == InteractiveHarness::Antigravity).then(|| options.clone());
         let session_title = interactive_session_title(harness, &options);
-        let existing_snapshot = self
+        let Some(record) = self
             .interactive_sessions
             .iter()
             .find(|record| record.id == session_id)
-            .and_then(|record| record.prompt_snapshot.clone());
-        let captured_new_snapshot = existing_snapshot.is_none();
-        let prepared = match existing_snapshot {
-            Some(snapshot) => {
-                catalog_interactive_launch_options_from_snapshot(&cwd, options, snapshot)
-            }
-            None => catalog_interactive_launch_options(&cwd, options),
+        else {
+            self.error_message = Some("Cannot continue without the saved session".into());
+            return true;
         };
-        let (options, prompt_snapshot) = match prepared {
+        let (options, _) = match catalog_interactive_launch_options_from_snapshot(
+            &cwd,
+            options,
+            record.prompt_snapshot.clone(),
+        ) {
             Ok(prepared) => prepared,
             Err(error) => {
                 self.error_message = Some(format!("{error:#}"));
                 return true;
             }
         };
-        if captured_new_snapshot {
-            let state_dir = self.state_dir.clone();
-            if let Some(record) = self
-                .interactive_sessions
-                .iter_mut()
-                .find(|record| record.id == session_id)
-            {
-                record.prompt_snapshot = Some(prompt_snapshot);
-                if let Err(error) = save_interactive_session(&state_dir, record) {
-                    self.error_message = Some(format!("{error:#}"));
-                    return true;
-                }
-                self.invalidate_task_dashboard_projection(None);
-            }
-        }
         let turn_index = self.add_interactive_session_pending_turn(
             session_id,
             options.harness_options.model.clone(),
@@ -605,11 +587,6 @@ impl TuiApp {
             CodexSessionEvent::Output { chunk } => {
                 let before = codex_session_retention_marker(tab);
                 append_codex_session_chunk(tab, &chunk);
-                clear_transcript_selection = codex_session_retention_marker(tab) != before;
-            }
-            CodexSessionEvent::SemanticTranscript { event } => {
-                let before = codex_session_retention_marker(tab);
-                append_codex_session_semantic_event(tab, event);
                 clear_transcript_selection = codex_session_retention_marker(tab) != before;
             }
             CodexSessionEvent::UserQuestion {
@@ -2371,7 +2348,7 @@ pub(super) fn codex_session_thread_start_params(
     params
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(super) fn codex_session_turn_start_params(
     base_dir: &Utf8Path,
     options: &InteractiveLaunchOptions,

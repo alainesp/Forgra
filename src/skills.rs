@@ -26,6 +26,7 @@ pub struct DiscoveredSkill {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PinnedSkillSource {
     pub name: String,
     pub path: Utf8PathBuf,
@@ -242,7 +243,7 @@ fn skill_name_from_text(text: &str, fallback: &str) -> Result<String> {
     let Some(frontmatter) = frontmatter(text)? else {
         return Ok(fallback.to_owned());
     };
-    let metadata: SkillMetadata = serde_yaml::from_str(&frontmatter)?;
+    let metadata: SkillMetadata = yaml_serde::from_str(&frontmatter)?;
     Ok(metadata
         .name
         .filter(|name| !name.trim().is_empty())

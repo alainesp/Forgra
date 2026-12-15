@@ -4,6 +4,7 @@ const USAGE_LIMIT_ESTIMATE_CACHE_FILE: &str = "usage-limit-estimates.json";
 const USAGE_LIMIT_ESTIMATE_CACHE_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct UsageLimitEstimateSnapshot {
     version: u32,
     updated_at: OffsetDateTime,
@@ -12,6 +13,7 @@ pub(super) struct UsageLimitEstimateSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UsageLimitEstimateHarnessSnapshot {
     harness: HarnessKind,
     #[serde(default)]
@@ -19,6 +21,7 @@ struct UsageLimitEstimateHarnessSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UsageLimitEstimateWindowSnapshot {
     window: LimitWindowKind,
     full_limit_usd: f64,
@@ -96,7 +99,7 @@ impl UsageLimitEstimateSnapshot {
         interactive_sessions: &[InteractiveSessionRecord],
         now: OffsetDateTime,
     ) -> Vec<LimitDollarEstimate> {
-        if !(1..=USAGE_LIMIT_ESTIMATE_CACHE_VERSION).contains(&self.version) {
+        if self.version != USAGE_LIMIT_ESTIMATE_CACHE_VERSION {
             return Vec::new();
         }
         let period = PricingPeriod::at(now);
@@ -110,21 +113,11 @@ impl UsageLimitEstimateSnapshot {
                     .filter(|window| window.is_valid_at(now))
                     .filter_map(|window| {
                         let observation = window.observation();
-                        let current_price = self.version == USAGE_LIMIT_ESTIMATE_CACHE_VERSION
-                            && PricingPeriod::at(window.estimated_at) == period;
+                        let current_price = PricingPeriod::at(window.estimated_at) == period;
                         let (full_limit_usd, original_remaining) = if current_price {
                             (window.full_limit_usd, window.remaining_usd)
                         } else {
-                            let spend = window.spend_at_price(period).unwrap_or_else(|| {
-                                // Legacy snapshots can only reconstruct the original window.
-                                observation.spend(
-                                    tasks,
-                                    interactive_sessions,
-                                    harness,
-                                    window.estimated_at,
-                                    period,
-                                )
-                            });
+                            let spend = window.spend_at_price(period)?;
                             observation.allowance(spend)?
                         };
                         let spent =
@@ -187,7 +180,7 @@ pub(super) fn load_usage_limit_estimate_snapshot(
         return (None, None);
     }
     match read_json::<UsageLimitEstimateSnapshot>(&path) {
-        Ok(snapshot) if (1..=USAGE_LIMIT_ESTIMATE_CACHE_VERSION).contains(&snapshot.version) => {
+        Ok(snapshot) if snapshot.version == USAGE_LIMIT_ESTIMATE_CACHE_VERSION => {
             (Some(snapshot), None)
         }
         Ok(snapshot) => (

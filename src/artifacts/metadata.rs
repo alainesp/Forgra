@@ -5,6 +5,7 @@ use crate::skills::PinnedSkillSource;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum TaskStatus {
     Backlog,
     Queued,
@@ -20,15 +21,16 @@ pub enum TaskStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum TaskStorageLayout {
     ExecutionV1,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum TaskTranscriptFormat {
     #[default]
-    LegacyV2,
     ReadableV3,
 }
 
@@ -47,6 +49,7 @@ impl TaskStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum StepStatus {
     Pending,
     Running,
@@ -59,6 +62,7 @@ pub enum StepStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum TaskKind {
     Workflow,
     SubtaskGroup { title: String },
@@ -66,6 +70,7 @@ pub enum TaskKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum StepAuxiliaryArtifactKind {
     Transcript,
     Log,
@@ -75,6 +80,7 @@ pub enum StepAuxiliaryArtifactKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StepAuxiliaryArtifact {
     pub label: String,
     pub path: String,
@@ -83,6 +89,7 @@ pub struct StepAuxiliaryArtifact {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum HarnessInvocationStatus {
     Running,
     Completed,
@@ -91,6 +98,7 @@ pub enum HarnessInvocationStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct HarnessInvocationActual {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
@@ -137,6 +145,7 @@ impl HarnessInvocationActual {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StepUsageMetrics {
     #[serde(default, skip_serializing_if = "is_default")]
     pub tool_calls: u64,
@@ -172,6 +181,7 @@ impl StepUsageMetrics {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RequestUsageWatermark {
     #[serde(default, skip_serializing_if = "is_default")]
     pub input_tokens: u64,
@@ -184,6 +194,7 @@ pub struct RequestUsageWatermark {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RequestUsageRecord {
     /// Full USD amount for this Forgra turn, carried once across its ACP prompt reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -273,6 +284,7 @@ pub(crate) enum ConflictReviewDecision {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ConflictReview {
     pub execution: u32,
     pub digest: [u8; 32],
@@ -286,11 +298,10 @@ pub(crate) struct ConflictReview {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StepRetryState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) conflict_review: Option<ConflictReview>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) recover_conflict_review: bool,
     /// Tests execution holding the submitted patch until implementation preflight succeeds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_rework_execution: Option<u32>,
@@ -298,19 +309,15 @@ pub struct StepRetryState {
     pub implementation_retry_execution: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_success_at: Option<OffsetDateTime>,
-    #[serde(default)]
     pub process_retries_used: u32,
-    #[serde(default)]
     pub structured_repair_retries_used: u32,
-    #[serde(default)]
     pub lifecycle_refresh_stale_head_retries_used: u32,
-    #[serde(default)]
     pub implement_preflight_stale_head_retries_used: u32,
-    #[serde(default)]
     pub git_patch_replay_stale_head_retries_used: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HarnessInvocationAudit {
     pub step_id: String,
     pub invocation_index: u32,
@@ -351,6 +358,7 @@ pub struct HarnessInvocationAudit {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StepHarnessInvocationSummary {
     pub step_id: String,
     pub invocation_index: u32,
@@ -428,6 +436,7 @@ impl From<&HarnessInvocationAudit> for StepHarnessInvocationSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StepTaskMetadata {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -435,7 +444,6 @@ pub struct StepTaskMetadata {
     pub mode: StepMode,
     pub status: StepStatus,
     pub attempts: u32,
-    #[serde(default)]
     pub eta_threshold_reached: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<Utf8PathBuf>,
@@ -455,11 +463,9 @@ pub struct StepTaskMetadata {
     pub usage: StepUsageMetrics,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub request_usage: Vec<RequestUsageRecord>,
-    #[serde(default)]
     pub retry_state: StepRetryState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    #[serde(default)]
     pub accumulated_elapsed_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<OffsetDateTime>,
@@ -499,7 +505,6 @@ impl StepTaskMetadata {
         }
         self.retry_state.implementation_retry_execution = None;
         self.retry_state.conflict_review = None;
-        self.retry_state.recover_conflict_review = false;
         self.reset_for_resume();
     }
 
@@ -597,6 +602,7 @@ impl StepTaskMetadata {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskSubtasks {
     #[serde(default, skip_serializing_if = "is_default")]
     pub parallel: bool,
@@ -610,6 +616,7 @@ impl TaskSubtasks {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskSubtaskRef {
     #[serde(rename = "task_id")]
     pub task_id: Uuid,
@@ -618,6 +625,7 @@ pub struct TaskSubtaskRef {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskParentSubtask {
     pub parent_task_id: Uuid,
     pub index: usize,
@@ -630,15 +638,14 @@ pub struct TaskParentSubtask {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum AutomationTriggerKind {
     Schedule,
     TrackerIssue,
-    GithubIssue,
-    #[doc(hidden)]
-    AutoLearn,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AutomationTrackerIssueIdentity {
     pub connector_id: String,
     pub provider: crate::connectors::TrackerProvider,
@@ -648,14 +655,7 @@ pub struct AutomationTrackerIssueIdentity {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AutomationGithubIssueIdentity {
-    pub repo: crate::github::GitHubRepo,
-    pub issue_id: u64,
-    pub issue_number: u64,
-    pub issue_url: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AutomationTaskSource {
     pub rule_id: String,
     pub trigger_kind: AutomationTriggerKind,
@@ -663,74 +663,11 @@ pub struct AutomationTaskSource {
     pub fired_at: OffsetDateTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracker_issue: Option<AutomationTrackerIssueIdentity>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub github_issue: Option<AutomationGithubIssueIdentity>,
-}
-
-#[cfg(test)]
-mod automation_compatibility_tests {
-    use super::*;
-
-    #[test]
-    fn legacy_auto_learn_trigger_kind_round_trips() {
-        let source = AutomationTaskSource {
-            rule_id: "__auto_learn".to_owned(),
-            trigger_kind: AutomationTriggerKind::AutoLearn,
-            fire_key: "auto_learn:legacy".to_owned(),
-            fired_at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
-            tracker_issue: None,
-            github_issue: None,
-        };
-
-        let value = serde_json::to_value(&source).unwrap();
-        assert_eq!(value["trigger_kind"], "auto_learn");
-        assert_eq!(
-            serde_json::from_value::<AutomationTaskSource>(value).unwrap(),
-            source
-        );
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskSubtaskPlannerMetadata {
-    #[serde(rename = "planner_task_id")]
-    pub planner_task_id: Uuid,
-    pub source_goal: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group_title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group_overview: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stage_index: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stage_title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_index: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stage_task_index: Option<usize>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TestCommandTiming {
-    pub command: Vec<String>,
-    pub started_at: OffsetDateTime,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<u64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TestBatchTiming {
-    pub slot_wait_ms: Option<u64>,
-    pub execution_ms: Option<u64>,
-    pub commands: Vec<TestCommandTiming>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StepExecutionRecord {
-    /// Timing history from tasks created before tests were recorded in the transcript.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[serde(alias = "check_batches")]
-    pub test_batches: Vec<TestBatchTiming>,
     pub sequence: u32,
     pub step_id: String,
     pub attempt: u32,
@@ -758,6 +695,7 @@ impl StepExecutionRecord {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum TaskDeliveryBranchMode {
     #[default]
     CurrentBranch,
@@ -765,6 +703,7 @@ pub enum TaskDeliveryBranchMode {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskDeliveryOptions {
     pub branch_mode: TaskDeliveryBranchMode,
     pub push: bool,
@@ -828,6 +767,7 @@ impl TaskDeliveryOptions {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BlockedWorktreeRecovery {
     pub folder: Utf8PathBuf,
     pub steps: Vec<String>,
@@ -842,6 +782,7 @@ pub struct BlockedWorktreeRecovery {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_session: Option<ReviewSession>,
@@ -852,7 +793,6 @@ pub struct TaskMetadata {
     #[serde(rename = "task_id")]
     pub id: Uuid,
     pub storage_layout: TaskStorageLayout,
-    #[serde(default)]
     pub transcript_format: TaskTranscriptFormat,
     pub workflow_id: String,
     pub target: Utf8PathBuf,
@@ -864,9 +804,6 @@ pub struct TaskMetadata {
     pub worktree_recovery: Option<BlockedWorktreeRecovery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_recovery_error: Option<String>,
-    /// A legacy blocked step with no recorded path has already been checked for an orphan lease.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub blocked_worktree_checked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dependency_blocker: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -886,14 +823,11 @@ pub struct TaskMetadata {
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
     pub jobs: usize,
-    #[serde(default)]
     pub serial: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtasks: Option<TaskSubtasks>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_subtask: Option<TaskParentSubtask>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subtask_planner: Option<TaskSubtaskPlannerMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_delivery: Option<TaskDeliveryOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -910,9 +844,8 @@ pub struct TaskMetadata {
     pub graph: Option<WorkflowGraph>,
 }
 
-/// Historical facts used by dependents, including after a harness is retired.
+#[derive(Debug)]
 pub(crate) struct TaskDependencyMetadata {
-    pub unsupported_harness: Option<UnsupportedHarness>,
     pub target: Utf8PathBuf,
     pub status: TaskStatus,
     pub depends_on: Vec<Uuid>,
@@ -921,22 +854,7 @@ pub(crate) struct TaskDependencyMetadata {
     pub pull_request: Option<TaskPullRequest>,
 }
 
-impl TaskDependencyMetadata {
-    pub(crate) fn execution_blocker(&self) -> Option<&UnsupportedHarness> {
-        match self.status {
-            TaskStatus::Completed | TaskStatus::CompletedPendingDelivery => None,
-            _ => self.unsupported_harness.as_ref(),
-        }
-    }
-}
-
 impl TaskMetadata {
-    pub(crate) fn compact_implementation_rework(&self) -> bool {
-        self.prompt_snapshot
-            .as_deref()
-            .is_none_or(|snapshot| snapshot.compact_implementation_rework)
-    }
-
     pub fn new(
         workflow_id: impl Into<String>,
         target: Utf8PathBuf,
@@ -966,7 +884,6 @@ impl TaskMetadata {
             status: TaskStatus::Backlog,
             worktree_recovery: None,
             worktree_recovery_error: None,
-            blocked_worktree_checked: false,
             dependency_blocker: None,
             depends_on: Vec::new(),
             labels: Vec::new(),
@@ -981,7 +898,6 @@ impl TaskMetadata {
             serial: false,
             subtasks: None,
             parent_subtask: None,
-            subtask_planner: None,
             git_delivery: None,
             git_commit: None,
             pull_request: None,
@@ -998,17 +914,12 @@ impl TaskMetadata {
     }
 
     pub fn tracker_source(&self) -> Option<crate::connectors::TrackerItemSource> {
-        self.tracker_source.clone().or_else(|| {
-            self.github_source.as_ref().map(|source| {
-                crate::connectors::TrackerItemSource::from_default_github_task_source(source)
-            })
-        })
+        self.tracker_source.clone()
     }
 
     pub fn set_status(&mut self, status: TaskStatus) {
         self.status = status;
         if status != TaskStatus::Blocked {
-            self.blocked_worktree_checked = false;
             self.dependency_blocker = None;
         }
         self.touch();
@@ -1124,7 +1035,6 @@ impl TaskMetadata {
         let directory_label = display_label.as_deref().unwrap_or(step_id);
         let execution_dir = execution_directory_name(sequence, directory_label);
         self.step_executions.push(StepExecutionRecord {
-            test_batches: Vec::new(),
             sequence,
             step_id: step_id.to_owned(),
             attempt,
@@ -1270,6 +1180,7 @@ where
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskGitCommit {
     pub sha: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1280,6 +1191,7 @@ pub struct TaskGitCommit {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskPullRequest {
     pub url: String,
     pub number: u64,
@@ -1299,6 +1211,7 @@ fn task_title_from_prompt(prompt: &str) -> String {
 mod ownership_tests;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReviewSession {
     pub execution: u32,
     pub id: String,
@@ -1309,6 +1222,7 @@ pub struct ReviewSession {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReviewSessionSubmission {
     pub review_step: String,
     pub implement_step: String,
@@ -1338,8 +1252,6 @@ impl TaskMetadata {
 
 #[cfg(test)]
 mod tests {
-    use crate::connectors::TrackerProvider;
-    use crate::github::GitHubRepo;
     use serde_json::json;
 
     use super::*;
@@ -1458,17 +1370,8 @@ mod tests {
             "total": 2,
             "title": "child"
         }))
-        .expect("legacy parent subtask");
+        .expect("current parent subtask");
         assert_eq!(parent.parent_task_id, parent_task_id);
-
-        let planner_task_id = Uuid::new_v4();
-        assert!(
-            serde_json::from_value::<TaskSubtaskPlannerMetadata>(json!({
-                "planner_run_id": planner_task_id,
-                "source_goal": "split work"
-            }))
-            .is_err()
-        );
     }
 
     #[test]
@@ -1476,7 +1379,6 @@ mod tests {
         let task_id = Uuid::new_v4();
         let subtask_id = Uuid::new_v4();
         let parent_task_id = Uuid::new_v4();
-        let planner_task_id = Uuid::new_v4();
         let mut metadata =
             TaskMetadata::new("ask", Utf8PathBuf::from("."), None, TaskKind::Workflow, 1);
         metadata.id = task_id;
@@ -1495,16 +1397,6 @@ mod tests {
             title: "child".to_owned(),
             previous_sibling_id: None,
         });
-        metadata.subtask_planner = Some(TaskSubtaskPlannerMetadata {
-            planner_task_id,
-            source_goal: "split work".to_owned(),
-            group_title: None,
-            group_overview: None,
-            stage_index: None,
-            stage_title: None,
-            task_index: None,
-            stage_task_index: None,
-        });
 
         let value = serde_json::to_value(metadata).expect("metadata json");
         assert_eq!(value["task_id"], json!(task_id));
@@ -1519,11 +1411,6 @@ mod tests {
             json!(parent_task_id)
         );
         assert!(value["parent_subtask"].get("parent_run_id").is_none());
-        assert_eq!(
-            value["subtask_planner"]["planner_task_id"],
-            json!(planner_task_id)
-        );
-        assert!(value["subtask_planner"].get("planner_run_id").is_none());
     }
 
     #[test]
@@ -1551,7 +1438,6 @@ mod tests {
             metadata.step_executions,
             vec![
                 StepExecutionRecord {
-                    test_batches: Vec::new(),
                     sequence: 1,
                     step_id: "plan".to_owned(),
                     attempt: 1,
@@ -1563,7 +1449,6 @@ mod tests {
                     completed_at: None,
                 },
                 StepExecutionRecord {
-                    test_batches: Vec::new(),
                     sequence: 2,
                     step_id: "review".to_owned(),
                     attempt: 2,
@@ -1650,9 +1535,9 @@ mod tests {
         let mut value = serde_json::to_value(&metadata).expect("metadata json");
         assert!(value.get("favorite").is_none());
 
-        let legacy: TaskMetadata =
-            serde_json::from_value(value.clone()).expect("legacy metadata without favorite");
-        assert!(!legacy.favorite);
+        let parsed: TaskMetadata =
+            serde_json::from_value(value.clone()).expect("metadata without favorite");
+        assert!(!parsed.favorite);
 
         metadata.favorite = true;
         value = serde_json::to_value(&metadata).expect("metadata json");
@@ -1696,7 +1581,7 @@ mod tests {
     }
 
     #[test]
-    fn task_metadata_runtime_options_round_trips_and_defaults_for_legacy_metadata() {
+    fn task_metadata_runtime_options_round_trips_when_present_or_absent() {
         let mut metadata =
             TaskMetadata::new("ask", Utf8PathBuf::from("."), None, TaskKind::Workflow, 1);
         let options = TaskOptions::serial().with_labels(["review".to_owned()]);
@@ -1712,13 +1597,13 @@ mod tests {
             .as_object_mut()
             .expect("metadata object")
             .remove("runtime_options");
-        let legacy: TaskMetadata =
-            serde_json::from_value(value).expect("legacy metadata without runtime options");
-        assert!(legacy.runtime_options.is_none());
+        let parsed: TaskMetadata =
+            serde_json::from_value(value).expect("metadata without runtime options");
+        assert!(parsed.runtime_options.is_none());
     }
 
     #[test]
-    fn task_metadata_pinned_skill_sources_round_trip_and_default_legacy_empty() {
+    fn task_metadata_pinned_skill_sources_round_trip_and_default_empty() {
         let mut metadata =
             TaskMetadata::new("ask", Utf8PathBuf::from("."), None, TaskKind::Workflow, 1);
         metadata.pinned_skill_sources.insert(
@@ -1741,33 +1626,8 @@ mod tests {
             .as_object_mut()
             .expect("metadata object")
             .remove("pinned_skill_sources");
-        let legacy: TaskMetadata =
-            serde_json::from_value(value).expect("legacy metadata without pinned skill sources");
-        assert!(legacy.pinned_skill_sources.is_empty());
-    }
-
-    #[test]
-    fn task_metadata_tracker_source_falls_back_to_default_github_source() {
-        let github_source = GitHubTaskSource {
-            repo: GitHubRepo::parse("owner/repo").unwrap(),
-            issue_id: 123,
-            issue_number: 42,
-            issue_url: "https://github.com/owner/repo/issues/42".to_owned(),
-            original_labels: vec!["bug".to_owned()],
-            labels: vec!["bug".to_owned()],
-        };
-        let mut metadata =
-            TaskMetadata::new("ask", Utf8PathBuf::from("."), None, TaskKind::Workflow, 1);
-        metadata.github_source = Some(github_source.clone());
-
-        let tracker_source = metadata.tracker_source().unwrap();
-
-        assert_eq!(tracker_source.connector_id.as_deref(), Some("github"));
-        assert_eq!(tracker_source.provider, TrackerProvider::GitHub);
-        assert_eq!(tracker_source.remote_id, "123");
-        assert_eq!(tracker_source.remote_key, "42");
-        assert_eq!(tracker_source.url, github_source.issue_url);
-        assert_eq!(tracker_source.original_labels, vec!["bug"]);
-        assert_eq!(tracker_source.labels, vec!["bug"]);
+        let parsed: TaskMetadata =
+            serde_json::from_value(value).expect("metadata without pinned skill sources");
+        assert!(parsed.pinned_skill_sources.is_empty());
     }
 }

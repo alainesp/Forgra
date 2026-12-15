@@ -185,10 +185,6 @@ impl TuiApp {
                     self.error_message = Some("task is no longer active".to_owned());
                 }
             }
-            ConfirmAction::AbortAllTasks => {
-                self.abort_all_active_tasks();
-                self.set_abort_all_tasks_status();
-            }
             ConfirmAction::QuitAfterAbortAllTasks => {
                 self.abort_all_active_tasks();
                 self.kill_all_codex_session_tabs();
@@ -373,15 +369,6 @@ impl TuiApp {
         self.refresh_tasks();
         self.refresh_project_state();
         Ok(true)
-    }
-
-    fn set_abort_all_tasks_status(&mut self) {
-        if !self.active_tasks.is_empty() {
-            self.status_message = Some(format!(
-                "abort requested for {} task(s)",
-                self.active_tasks.len()
-            ));
-        }
     }
 
     pub(in crate::tui) fn reload_tui_config(&mut self) {

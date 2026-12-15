@@ -42,6 +42,7 @@ fn validate_version(path: &Utf8Path, state: &AutomationState) -> Result<()> {
 pub fn save_automation_state(base: &Utf8Path, state: &AutomationState) -> Result<()> {
     let path = automation_state_path(base);
     validate_version(&path, state)?;
+    load_automation_state(base)?;
     write_json(path, state)
 }
 
@@ -125,6 +126,17 @@ mod tests {
     }
 
     #[test]
+    fn missing_rule_history_blocks_overwrite() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let path = automation_state_path(&root);
+        write_json(&path, &serde_json::json!({"version":1})).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(load_automation_state(&root).is_err());
+        assert!(save_automation_state(&root, &AutomationState::default()).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
     fn status_omits_auto_learn_and_reports_enabled_empty_rules() {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         write_json(
@@ -132,7 +144,6 @@ mod tests {
             &serde_json::json!({
                 "automation": {
                     "enabled": true,
-                    "auto_learn": {"interval": "daily"},
                     "rules": []
                 }
             }),

@@ -176,8 +176,6 @@ pub(in crate::tui) enum MainContentHitKind {
         column: SettingsColumn,
     },
     SettingsAction(SettingsAction),
-    RunStep(usize),
-    RunAction(DetailFocus),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,15 +190,6 @@ pub(in crate::tui) struct ContentHitContext {
     pub(in crate::tui) pane_id: u64,
     pub(in crate::tui) tab_id: u64,
     pub(in crate::tui) scope: TaskDetailHitScope,
-}
-
-pub(in crate::tui) struct RunDetailRender<'b> {
-    pub(in crate::tui) hit: ContentHitContext,
-    pub(in crate::tui) run: Option<&'b RecentTask>,
-    pub(in crate::tui) selected_step: usize,
-    pub(in crate::tui) detail_focus: DetailFocus,
-    pub(in crate::tui) title: &'b str,
-    pub(in crate::tui) pane_focused: bool,
 }
 
 pub(in crate::tui) struct ListPopoverRender<'b> {
@@ -549,7 +538,6 @@ pub(in crate::tui) struct ApprovalBodyHit {
     pub(in crate::tui) scroll: usize,
     pub(in crate::tui) wrapped_row_count: usize,
     pub(in crate::tui) max_scroll: usize,
-    pub(in crate::tui) review_filter_row: Option<usize>,
     pub(in crate::tui) review_checkbox_rows: Vec<usize>,
 }
 

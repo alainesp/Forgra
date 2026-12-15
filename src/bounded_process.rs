@@ -524,7 +524,6 @@ async fn read_async_stream(
 enum ProcessRoot<'a> {
     Blocking(&'a StdChild),
     Async(&'a TokioChild),
-    Pty(&'a dyn portable_pty::Child),
 }
 
 struct ProcessTreeCore {
@@ -547,15 +546,6 @@ impl ProcessTreeCore {
             let job = attach_windows_job(label, termination, |job| match root {
                 ProcessRoot::Blocking(child) => job.assign_std(child),
                 ProcessRoot::Async(child) => job.assign_tokio(child),
-                ProcessRoot::Pty(child) => {
-                    let handle = child.as_raw_handle().ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::NotFound,
-                            "process exited before Windows job assignment",
-                        )
-                    })?;
-                    job.assign_raw_handle(handle)
-                }
             });
             Self { job }
         }
@@ -711,7 +701,6 @@ fn unix_process_group_id(root: ProcessRoot<'_>) -> Option<libc::pid_t> {
     let process_id = match root {
         ProcessRoot::Blocking(child) => Some(child.id()),
         ProcessRoot::Async(child) => child.id(),
-        ProcessRoot::Pty(child) => child.process_id(),
     }?;
     libc::pid_t::try_from(process_id)
         .ok()
@@ -763,30 +752,6 @@ fn terminate_tokio_child(child: &mut TokioChild) -> io::Result<()> {
         child.start_kill()
     } else {
         Ok(())
-    }
-}
-
-pub(crate) struct PtyProcessTree {
-    core: ProcessTreeCore,
-}
-
-impl PtyProcessTree {
-    pub(crate) fn attach(
-        child: &dyn portable_pty::Child,
-        label: &str,
-        termination: ProcessTermination,
-    ) -> Self {
-        Self {
-            core: ProcessTreeCore::attach(ProcessRoot::Pty(child), label, termination),
-        }
-    }
-
-    pub(crate) fn terminate(
-        &mut self,
-        killer: &mut dyn portable_pty::ChildKiller,
-        label: &str,
-    ) -> io::Result<()> {
-        self.core.terminate(label, || killer.kill())
     }
 }
 
@@ -1327,59 +1292,6 @@ mod tests {
         assert!(
             !marker_path.exists(),
             "descendant survived process-tree owner drop"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn unix_pty_process_tree_termination_kills_group() {
-        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-
-        let temp = tempfile::tempdir().expect("temp dir");
-        let ready_path = temp.path().join("ready.txt");
-        let marker_path = temp.path().join("descendant-alive.txt");
-        let pty_system = native_pty_system();
-        let pair = pty_system
-            .openpty(PtySize {
-                rows: 24,
-                cols: 80,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .expect("open pty");
-        let mut command = CommandBuilder::new(
-            std::env::current_exe()
-                .expect("test binary path")
-                .as_os_str(),
-        );
-        command.args([
-            "--ignored",
-            "--exact",
-            "bounded_process::tests::process_tree_parent_helper",
-        ]);
-        command.env("FORGRA_BOUNDED_PROCESS_READY", &ready_path);
-        command.env("FORGRA_BOUNDED_PROCESS_MARKER", &marker_path);
-        command.env("FORGRA_BOUNDED_PROCESS_DELAY_MS", "1000");
-        let mut child = pair
-            .slave
-            .spawn_command(command)
-            .expect("spawn pty parent helper");
-        let mut process_tree = PtyProcessTree::attach(
-            child.as_ref(),
-            "Unix pty process tree test",
-            ProcessTermination::ProcessTree,
-        );
-        let mut killer = child.clone_killer();
-        wait_for_path(&ready_path);
-
-        process_tree
-            .terminate(killer.as_mut(), "Unix pty process tree test")
-            .expect("terminate pty process group");
-        child.wait().expect("wait for terminated pty parent");
-        thread::sleep(Duration::from_millis(1500));
-        assert!(
-            !marker_path.exists(),
-            "descendant survived pty process-group termination"
         );
     }
 

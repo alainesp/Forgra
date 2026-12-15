@@ -23,13 +23,6 @@ impl BacklogItem {
     pub(in crate::tui::backlog) fn tracker_source(
         &self,
     ) -> Option<crate::connectors::TrackerItemSource> {
-        self.source.clone().or_else(|| {
-            self.github.as_ref().map(|source| {
-                crate::connectors::TrackerItemSource::from_github_backlog_source(
-                    Some(crate::connectors::DEFAULT_GITHUB_CONNECTOR_ID.to_owned()),
-                    source,
-                )
-            })
-        })
+        self.source.clone()
     }
 }

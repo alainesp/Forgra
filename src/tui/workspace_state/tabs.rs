@@ -133,7 +133,7 @@ pub(super) fn main_tab_from_state(
                 }
                 selected_output = selected_output.min(entries.len().saturating_sub(1));
             } else if ArtifactStore::open(context.state_dir, *task_id)
-                .is_err_and(|error| error.is::<crate::artifacts::UnsupportedHarness>())
+                .is_err_and(|error| error.is::<crate::artifacts::UnsupportedRecord>())
             {
                 return None;
             }
@@ -363,7 +363,7 @@ mod tests {
                 output_focus: None,
                 selected_output: 0,
                 selected_output_key: Some(WorkspaceTaskOutputSelectionKey::Folder {
-                    key: "checks".to_owned(),
+                    key: "tests".to_owned(),
                 }),
                 expanded_output_steps: BTreeSet::new(),
             },
@@ -374,7 +374,7 @@ mod tests {
         assert_eq!(value["task_id"], json!(task_id));
         assert!(value.get("run_id").is_none());
         assert_eq!(value["selected_output_key"]["kind"], "folder");
-        assert_eq!(value["selected_output_key"]["key"], "checks");
+        assert_eq!(value["selected_output_key"]["key"], "tests");
 
         let live_transcript =
             serde_json::to_value(WorkspaceTaskOutputSelectionKey::LiveTranscript {

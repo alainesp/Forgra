@@ -40,6 +40,7 @@ string_enum!(FindingSeverity {
 });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct FindingLocation {
     #[schemars(length(min = 1))]
     pub path: String,
@@ -62,6 +63,7 @@ impl std::fmt::Display for FindingLocation {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ImplementationResult {
     #[schemars(length(min = 1))]
     pub summary: String,
@@ -73,6 +75,7 @@ pub struct ImplementationResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ImplementationFileLineStats {
     pub path: String,
     pub deleted: u32,
@@ -80,83 +83,11 @@ pub struct ImplementationFileLineStats {
     pub modified: u32,
 }
 
-string_enum!(ReviewCategory {
-    Correctness => "correctness",
-    Security => "security",
-    DataLoss => "data_loss",
-    Contract => "contract",
-    MaterialRegression => "material_regression",
-    Performance => "performance",
-    Testing => "testing",
-    Usability => "usability",
-    Accessibility => "accessibility",
-    Maintainability => "maintainability",
-    Style => "style",
-    Documentation => "documentation",
-    OptionalImprovement => "optional_improvement",
-});
-
-impl ReviewCategory {
-    pub const fn can_block(self) -> bool {
-        matches!(
-            self,
-            Self::Correctness
-                | Self::Security
-                | Self::DataLoss
-                | Self::Contract
-                | Self::MaterialRegression
-                | Self::Performance
-                | Self::Testing
-                | Self::Usability
-                | Self::Accessibility
-                | Self::Maintainability
-        )
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ReviewFinding {
-    pub category: ReviewCategory,
-    pub severity: FindingSeverity,
-    pub blocking: bool,
-    pub location: Option<FindingLocation>,
-    #[schemars(length(min = 1))]
-    pub issue: String,
-    #[schemars(length(min = 1))]
-    pub evidence: String,
-    #[schemars(length(min = 1))]
-    pub recommendation: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewVerdict {
-    Pass,
-    Block,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[schemars(rename = "ReviewResult")]
-pub struct LegacyReviewResult {
-    pub verdict: ReviewVerdict,
-    #[schemars(length(max = 20))]
-    pub findings: Vec<ReviewFinding>,
-    #[schemars(length(min = 1))]
-    pub summary: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(rename = "ReviewResultV2")]
-pub struct ReviewResult {
-    #[schemars(length(max = 20))]
-    pub blockers: Vec<String>,
-}
-
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "lowercase")]
+#[serde(deny_unknown_fields)]
 pub enum ReviewImpact {
     High,
     Medium,
@@ -190,88 +121,47 @@ pub struct ReviewResultV3 {
 
 pub(crate) struct ReviewRow<'a> {
     pub index: usize,
-    pub impact: Option<ReviewImpact>,
+    pub impact: ReviewImpact,
     pub issue: &'a str,
 }
 
 impl ReviewRow<'_> {
     pub(crate) fn feedback(&self) -> String {
-        match self.impact {
-            Some(impact) => format!("[{}] {}", impact.label(), self.issue.trim()),
-            None => self.issue.trim().to_owned(),
-        }
+        format!("[{}] {}", self.impact.label(), self.issue.trim())
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ReviewArtifact {
-    Rated(ReviewResultV3),
-    Current(ReviewResult),
-    Legacy(LegacyReviewResult),
-}
-
-impl ReviewArtifact {
+impl ReviewResultV3 {
     /// Display and rework share the same stable order and original artifact indices.
-    pub(crate) fn checklist(&self) -> Option<Vec<ReviewRow<'_>>> {
-        match self {
-            Self::Rated(review) => {
-                let mut rows: Vec<_> = review
-                    .blockers
-                    .iter()
-                    .enumerate()
-                    .map(|(index, blocker)| ReviewRow {
-                        index,
-                        impact: Some(blocker.impact),
-                        issue: &blocker.issue,
-                    })
-                    .collect();
-                rows.sort_by_key(|row| row.impact);
-                Some(rows)
-            }
-            Self::Current(review) => Some(
-                review
-                    .blockers
-                    .iter()
-                    .enumerate()
-                    .map(|(index, issue)| ReviewRow {
-                        index,
-                        impact: None,
-                        issue,
-                    })
-                    .collect(),
-            ),
-            Self::Legacy(_) => None,
-        }
+    pub(crate) fn checklist(&self) -> Vec<ReviewRow<'_>> {
+        let mut rows: Vec<_> = self
+            .blockers
+            .iter()
+            .enumerate()
+            .map(|(index, blocker)| ReviewRow {
+                index,
+                impact: blocker.impact,
+                issue: &blocker.issue,
+            })
+            .collect();
+        rows.sort_by_key(|row| row.impact);
+        rows
     }
 
     pub(crate) fn is_blocking(&self) -> bool {
-        match self {
-            Self::Rated(review) => !review.blockers.is_empty(),
-            Self::Current(review) => !review.blockers.is_empty(),
-            Self::Legacy(review) => review.verdict == ReviewVerdict::Block,
-        }
+        !self.blockers.is_empty()
     }
 
     pub(crate) fn blocker_texts(&self) -> Vec<&str> {
-        match self {
-            Self::Rated(review) => review
-                .blockers
-                .iter()
-                .map(|blocker| blocker.issue.as_str())
-                .collect(),
-            Self::Current(review) => review.blockers.iter().map(String::as_str).collect(),
-            Self::Legacy(review) => review
-                .findings
-                .iter()
-                .filter(|finding| finding.blocking)
-                .map(|finding| finding.issue.trim())
-                .filter(|issue| !issue.is_empty())
-                .collect(),
-        }
+        self.blockers
+            .iter()
+            .map(|blocker| blocker.issue.as_str())
+            .collect()
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TestCommandResult {
     pub command: Vec<String>,
     pub status_code: Option<i32>,
@@ -283,6 +173,7 @@ pub struct TestCommandResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RunTestsResult {
     pub passed: bool,
     pub summary: String,
@@ -290,6 +181,7 @@ pub struct RunTestsResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GitConflictResolutionCheckpoint {
     pub summary: String,
     pub originally_conflicted_paths: Vec<String>,
@@ -297,6 +189,7 @@ pub struct GitConflictResolutionCheckpoint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CollectPatchResult {
     pub changed_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -304,6 +197,7 @@ pub struct CollectPatchResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GateResult {
     pub passed: bool,
     pub summary: String,
@@ -315,6 +209,7 @@ string_enum!(ConflictBlockerKind {
 });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ConflictBlocker {
     pub kind: ConflictBlockerKind,
     #[schemars(length(min = 1))]
@@ -323,6 +218,7 @@ pub struct ConflictBlocker {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ConflictResolutionResult {
     pub resolved: bool,
     #[schemars(length(min = 1))]
@@ -391,6 +287,7 @@ pub fn validate_conflict_resolution_contract(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ForEachItemsResult {
     pub items: Vec<String>,
 }
@@ -407,6 +304,7 @@ string_enum!(ResearchEvidenceKind {
 });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct FeatureEvidence {
     pub kind: ResearchEvidenceKind,
     #[schemars(length(min = 1))]
@@ -415,6 +313,7 @@ pub struct FeatureEvidence {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct FeatureSuggestionsResult {
     pub research_status: ResearchStatus,
     #[schemars(length(min = 1))]
@@ -424,6 +323,7 @@ pub struct FeatureSuggestionsResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct FeatureSuggestion {
     #[schemars(length(min = 1))]
     pub title: String,
@@ -444,12 +344,14 @@ pub fn feature_suggestion_title_key(title: &str) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AuditCodebaseModulesResult {
     #[schemars(length(min = 1))]
     pub modules: Vec<AuditCodebaseModule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AuditCodebaseModule {
     #[schemars(length(min = 1))]
     pub name: String,
@@ -462,6 +364,7 @@ pub struct AuditCodebaseModule {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AuditCodebasePromptResult {
     #[schemars(length(min = 1))]
     pub improved_prompt: String,
@@ -476,6 +379,7 @@ string_enum!(AuditConfidence {
 });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AuditCodebaseSummaryResult {
     #[schemars(length(min = 1))]
     pub summary: String,
@@ -486,6 +390,7 @@ pub struct AuditCodebaseSummaryResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AuditCodebaseFinding {
     #[schemars(length(min = 1))]
     pub title: String,
@@ -508,6 +413,7 @@ pub struct AuditCodebaseFinding {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AuditCodebaseGap {
     #[schemars(length(min = 1))]
     pub title: String,
@@ -527,6 +433,7 @@ pub struct AuditCodebaseGap {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CommitMessage {
     #[schemars(length(min = 1, max = 72))]
     pub subject: String,
@@ -559,12 +466,12 @@ pub fn validate_commit_message_contract(message: &CommitMessage) -> Result<(), S
 pub type CommitIntent = CommitMessage;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct FinalWorkflowResult {
     pub changed_files: Vec<String>,
     pub patch_artifact: String,
     pub commit_message: CommitMessage,
     pub summary: String,
-    #[serde(alias = "check_summary")]
     pub test_summary: String,
 }
 
@@ -600,8 +507,6 @@ mod tests {
                 "ImplementationResult",
                 output_schema::<ImplementationResult>(),
             ),
-            ("ReviewResult", output_schema::<LegacyReviewResult>()),
-            ("ReviewResultV2", output_schema::<ReviewResult>()),
             ("ReviewResultV3", output_schema::<ReviewResultV3>()),
             ("RunTestsResult", output_schema::<RunTestsResult>()),
             (

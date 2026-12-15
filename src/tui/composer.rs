@@ -2431,7 +2431,7 @@ impl TuiApp {
         }
     }
 
-    fn composer_workflow_dropdown_rect(
+    pub(super) fn composer_workflow_dropdown_rect(
         &self,
         step_id: &str,
         field: ComposerWorkflowField,
@@ -2446,7 +2446,7 @@ impl TuiApp {
             .find(|hit| hit.step_id == step_id && hit.field == field)
             .map(|hit| hit.area)
         else {
-            return centered_rect(width.min(area.width), height.min(area.height), area);
+            return self.composer_workflow_title_dropdown_rect(step_id, width, height, area);
         };
         anchored_rect(anchor, width, height, area)
     }

@@ -45245,10 +45245,23 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
         Some(ComposerPopover::WorkflowHarness { ref step_id, .. }) if step_id == "plan"
     ));
 
+    let assert_harness_picker = |app: &TuiApp, anchor: Rect, width| {
+        let codex = popover_hit(app, |kind| {
+            matches!(kind, PopoverHitKind::ComposerWorkflowHarnessEntry(0))
+        });
+        let popup = anchored_rect(anchor, 24, 4, Rect::new(0, 0, width, 30));
+        assert_eq!(codex.area, Rect::new(popup.x + 1, popup.y + 1, 22, 1));
+        codex
+    };
     render_to_text(&mut app, terminal_width, 30);
-    let codex = popover_hit(&app, |kind| {
-        matches!(kind, PopoverHitKind::ComposerWorkflowHarnessEntry(0))
-    });
+    assert_harness_picker(&app, title.area, terminal_width);
+
+    render_to_text(&mut app, 260, 30);
+    let inline = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Harness);
+    assert_harness_picker(&app, inline.area, 260);
+
+    render_to_text(&mut app, terminal_width, 30);
+    let codex = assert_harness_picker(&app, title.area, terminal_width);
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
         codex.area.x,
@@ -45270,6 +45283,47 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
 }
 
 #[test]
+fn workflow_composer_field_pickers_fall_back_to_their_step_title_then_center() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let area = Rect::new(0, 0, 260, 30);
+    render_to_text(&mut app, area.width, area.height);
+
+    let fields = [
+        ComposerWorkflowField::Harness,
+        ComposerWorkflowField::Model,
+        ComposerWorkflowField::Effort,
+    ];
+    let step = "implement";
+    let rect = |app: &TuiApp, field| app.composer_workflow_dropdown_rect(step, field, 32, 5, area);
+    for field in fields {
+        let inline = composer_workflow_field_hit(&app, step, field);
+        assert_eq!(rect(&app, field), anchored_rect(inline.area, 32, 5, area));
+    }
+
+    app.layout
+        .composer_workflow_field_hits
+        .retain(|hit| hit.step_id != step);
+    let title = app
+        .layout
+        .composer_workflow_title_hits
+        .iter_mut()
+        .find(|hit| hit.step_id == step)
+        .unwrap();
+    title.area = Rect::new(257, 1, 3, 1);
+    for field in fields {
+        assert_eq!(rect(&app, field), Rect::new(228, 2, 32, 5));
+    }
+
+    app.layout
+        .composer_workflow_title_hits
+        .retain(|hit| hit.step_id != step);
+    for field in fields {
+        assert_eq!(rect(&app, field), centered_rect(32, 5, area));
+    }
+}
+
+#[test]
 fn workflow_composer_title_menu_treats_partial_field_hits_as_visible() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
@@ -45286,6 +45340,12 @@ fn workflow_composer_title_menu_treats_partial_field_hits_as_visible() {
         .first_mut()
         .expect("visible model hit");
     model_hit.area.width = 1;
+    let anchor = model_hit.area;
+    let area = Rect::new(0, 0, 260, 30);
+    assert_eq!(
+        app.composer_workflow_dropdown_rect("plan", ComposerWorkflowField::Model, 32, 5, area),
+        anchored_rect(anchor, 32, 5, area)
+    );
 
     let entries = format!(
         "{:?}",

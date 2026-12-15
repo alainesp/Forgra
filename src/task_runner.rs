@@ -4741,7 +4741,7 @@ impl TaskRunner {
                     }
                     conflict_scope::finish(store, metadata, step)?;
                     resolved_conflicts = true;
-                    if git_conflict_resolution_checkpoint_enabled(graph, &options.run_options) {
+                    if git_conflict_resolution_checkpoint_enabled(step, &options.run_options) {
                         record_git_conflict_resolution_checkpoint(
                             store,
                             metadata,
@@ -7529,14 +7529,8 @@ fn complete_step(
     store.write_runtime_metadata_preserving_user_fields(metadata)
 }
 
-fn git_conflict_resolution_checkpoint_enabled(
-    graph: &WorkflowGraph,
-    run_options: &TaskOptions,
-) -> bool {
-    graph
-        .steps()
-        .iter()
-        .any(|step| run_options.resolved_step_automation(step) == StepAutomationMode::Manual)
+fn git_conflict_resolution_checkpoint_enabled(step: &Step, run_options: &TaskOptions) -> bool {
+    run_options.resolved_step_automation(step) == StepAutomationMode::Manual
 }
 
 fn git_conflict_resolution_continuation_pending(
@@ -26314,22 +26308,6 @@ exit 1
         let conflicted = fs::read_to_string(&partial).unwrap();
         fs::write(&partial, format!("partial resolver edit\n{conflicted}")).unwrap();
         answer_user_step(&target, waiting.task_id, "git", json!("confirm")).unwrap();
-        let waiting = runner
-            .resume_controlled_with_options(
-                &target,
-                waiting.task_id,
-                TaskControl::default(),
-                options.clone(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(waiting.status, TaskStatus::WaitingForUser);
-        assert_eq!(
-            fs::read(git_execution.auxiliary_path("original.patch").unwrap()).unwrap(),
-            original
-        );
-        accept_plan_approval(&target, waiting.task_id, "git").unwrap();
-
         let completed = runner
             .resume_controlled_with_options(
                 &target,
@@ -26341,6 +26319,10 @@ exit 1
             .unwrap();
 
         assert_eq!(completed.status, TaskStatus::Completed);
+        assert_eq!(
+            fs::read(git_execution.auxiliary_path("original.patch").unwrap()).unwrap(),
+            original
+        );
         assert_eq!(
             fake.calls(),
             [
@@ -26777,9 +26759,15 @@ exit 1
         );
     }
 
+    fn assert_no_git_confirmation(store: &ArtifactStore) {
+        assert!(!store.question_path("git").exists());
+        assert!(!latest_step_execution_file(store, "git", "question-0001.json").exists());
+        assert!(!latest_step_execution_file(store, "git", GIT_CONFLICT_RESULT_FILE).exists());
+    }
+
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn default_manual_checkpoint_git_conflict_resolution_queues_when_git_step_auto() {
+    async fn manual_review_does_not_pause_automatic_git_after_conflict_resolution() {
         let (_temp, target) = temp_git_repo();
         let marker = target.join(".forgra/git-default-check-count");
         let command = recording_test_command(&target, "git-default-check", &marker, false);
@@ -26854,7 +26842,7 @@ exit 1
         assert_eq!(waiting.status, TaskStatus::WaitingForUser);
         advance_target(&target, "README.md", "target advanced\n", "advance readme").unwrap();
         accept_plan_approval(&target, waiting.task_id, "review").unwrap();
-        let waiting = runner
+        let completed = runner
             .resume_controlled_with_options(
                 &target,
                 waiting.task_id,
@@ -26863,35 +26851,42 @@ exit 1
             )
             .await
             .unwrap();
-        assert_eq!(waiting.status, TaskStatus::WaitingForUser);
+        assert_eq!(completed.status, TaskStatus::Completed);
         assert_eq!(
             fake.calls(),
-            ["plan", "implement", "review", "git_conflict_resolution"]
+            [
+                "plan",
+                "implement",
+                "review",
+                "git_conflict_resolution",
+                "git"
+            ]
         );
-        let store = ArtifactStore::open(&target, waiting.task_id).unwrap();
-        assert!(store.question_path("git").exists());
-        assert!(latest_step_execution_file(&store, "git", GIT_CONFLICT_RESULT_FILE).exists());
+        let store = ArtifactStore::open(&target, completed.task_id).unwrap();
+        assert_no_git_confirmation(&store);
         let marker_runs = fs::read_to_string(marker).unwrap();
-        assert_eq!(marker_runs.lines().count(), 1);
+        assert_eq!(marker_runs.lines().count(), 2);
+        let post_conflict_tests: RunTestsResult =
+            read_latest_auxiliary_json(&store, "git", GIT_POST_CONFLICT_TESTS_FILE);
+        assert!(post_conflict_tests.passed);
+        assert_eq!(
+            store.read_artifact("git").unwrap()["subject"],
+            "Use default resolved patch"
+        );
         assert!(
-            !store
-                .read_metadata()
+            fs::read_to_string(store.final_patch_path())
                 .unwrap()
-                .step("git")
-                .unwrap()
-                .auxiliary_artifacts
-                .iter()
-                .any(|artifact| artifact.label == GIT_POST_CONFLICT_TESTS_FILE)
+                .contains("+resolved in default mode")
         );
     }
 
-    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
-    #[tokio::test]
-    async fn automatic_git_conflict_resolution_skips_result_checkpoint() {
-        let (_temp, target) = temp_git_repo();
-        let marker = target.join(".forgra/git-auto-check-count");
-        let command = recording_test_command(&target, "git-auto-check", &marker, false);
-        let target_for_review = target.clone();
+    async fn run_conflict_with_manual_git_override(
+        target: &Utf8Path,
+        marker: &Utf8Path,
+        automation: TaskAutomationMode,
+    ) -> (TaskOutcome, Arc<ScriptedHarnessAdapter>) {
+        let command = recording_test_command(target, "git-auto-check", marker, false);
+        let target_for_review = target.to_owned();
         let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([
             (
                 "plan".into(),
@@ -26944,19 +26939,20 @@ exit 1
         ]));
         let runner = scripted_runner(
             Box::new(ReviewApprovalWorkflow {
-                review_automation: StepAutomationMode::Manual,
+                review_automation: StepAutomationMode::Automatic,
             }),
             adapter.clone(),
         );
         let options = TaskOptions::with_run_test_commands([("tests".to_owned(), vec![command])])
-            .with_automation(TaskAutomationMode::Automatic);
+            .with_step_automation_overrides([("git".to_owned(), StepAutomationMode::Manual)])
+            .with_automation(automation);
 
-        let completed = runner
+        let outcome = runner
             .start_controlled_with_options(
                 "review_approval",
                 WorkflowInput {
                     user_prompt: "test".into(),
-                    target: target.clone(),
+                    target: target.to_owned(),
                     input: None,
                     image_attachments: Vec::new(),
                 },
@@ -26966,6 +26962,40 @@ exit 1
             )
             .await
             .unwrap();
+        (outcome, adapter)
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn manual_git_override_can_stop_after_conflict_resolution_with_automatic_review() {
+        let (_temp, target) = temp_git_repo();
+        let marker = target.join(".forgra/git-manual-check-count");
+        let (waiting, adapter) =
+            run_conflict_with_manual_git_override(&target, &marker, TaskAutomationMode::Default)
+                .await;
+        assert_eq!(waiting.status, TaskStatus::WaitingForUser);
+        let store = ArtifactStore::open(&target, waiting.task_id).unwrap();
+        assert!(matches!(
+            read_queued_user_question(&store, "git").unwrap().presentation,
+            UserQuestionPresentation::GitConflictResolution { step } if step == "git"
+        ));
+        let blocked = dismiss_plan_approval(&target, waiting.task_id, "git").unwrap();
+        assert_eq!(blocked.status, TaskStatus::Blocked);
+        assert_eq!(fs::read_to_string(marker).unwrap().lines().count(), 1);
+        assert_eq!(
+            adapter.calls(),
+            ["plan", "implement", "review", "git_conflict_resolution"]
+        );
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn automatic_git_conflict_resolution_skips_result_checkpoint() {
+        let (_temp, target) = temp_git_repo();
+        let marker = target.join(".forgra/git-auto-check-count");
+        let (completed, adapter) =
+            run_conflict_with_manual_git_override(&target, &marker, TaskAutomationMode::Automatic)
+                .await;
 
         assert_eq!(completed.status, TaskStatus::Completed);
         assert_eq!(
@@ -26979,8 +27009,7 @@ exit 1
             ]
         );
         let store = ArtifactStore::open(&target, completed.task_id).unwrap();
-        assert!(!store.question_path("git").exists());
-        assert!(!latest_step_execution_file(&store, "git", GIT_CONFLICT_RESULT_FILE).exists());
+        assert_no_git_confirmation(&store);
         let marker_runs = fs::read_to_string(marker).unwrap();
         assert_eq!(marker_runs.lines().count(), 2);
     }
@@ -27557,20 +27586,6 @@ exit 1
         commit_path(&target, "README.md", "advance readme");
         accept_plan_approval(&target, waiting.task_id, "review").unwrap();
 
-        let waiting = runner.resume(&target, waiting.task_id).await.unwrap();
-
-        assert_eq!(waiting.status, TaskStatus::WaitingForUser);
-        assert_eq!(
-            adapter.calls(),
-            [
-                "plan",
-                "implement",
-                "review",
-                "git_conflict_resolution",
-                "git_conflict_resolution"
-            ]
-        );
-        accept_plan_approval(&target, waiting.task_id, "git").unwrap();
         let completed = runner.resume(&target, waiting.task_id).await.unwrap();
         assert_eq!(completed.status, TaskStatus::Completed);
         assert_eq!(
@@ -27585,6 +27600,7 @@ exit 1
             ]
         );
         let store = ArtifactStore::open(&target, completed.task_id).unwrap();
+        assert_no_git_confirmation(&store);
         let invocations = store.read_harness_invocations("git").unwrap();
         assert_eq!(invocations.len(), 3);
         assert_eq!(invocations[0].step_id, "git_conflict_resolution");
@@ -27910,30 +27926,24 @@ exit 1
             )
             .await
             .unwrap();
+        let original_patch =
+            GitRepo::diff_binary_without_index_mutation(&fake.requests().last().unwrap().cwd)
+                .unwrap();
+        assert!(original_patch.contains("implementation"));
+        assert!(!original_patch.contains("<<<<<<<"));
         fs::write(target.join("README.md"), "target advanced\n").unwrap();
         commit_path(&target, "README.md", "advance readme");
         accept_plan_approval(&target, waiting.task_id, "review").unwrap();
 
-        let waiting = runner.resume(&target, waiting.task_id).await.unwrap();
-        assert_eq!(waiting.status, TaskStatus::WaitingForUser);
-        let store = ArtifactStore::open(&target, waiting.task_id).unwrap();
+        let completed = runner.resume(&target, waiting.task_id).await.unwrap();
+        assert_eq!(completed.status, TaskStatus::Completed);
+        let store = ArtifactStore::open(&target, completed.task_id).unwrap();
         let original_patch_path = latest_step_execution_file(&store, "git", "original.patch");
-        let original_patch = fs::read_to_string(&original_patch_path).unwrap();
-        assert!(original_patch.contains("implementation"));
-        assert!(!original_patch.contains("<<<<<<<"));
-        let question: QueuedUserQuestion = read_json(store.question_path("git")).unwrap();
-        assert!(matches!(
-            question.presentation,
-            UserQuestionPresentation::GitConflictResolution { step } if step == "git"
-        ));
+        assert_no_git_confirmation(&store);
         let retries = store.failure_retries_for_step("git").unwrap();
         assert_eq!(retries.len(), 1);
         assert!(retries[0].automatic);
         assert!(retries[0].error.contains("reported unresolved conflicts"));
-        accept_plan_approval(&target, waiting.task_id, "git").unwrap();
-
-        let completed = runner.resume(&target, waiting.task_id).await.unwrap();
-        assert_eq!(completed.status, TaskStatus::Completed);
         assert_eq!(
             fake.calls(),
             [
@@ -28039,23 +28049,14 @@ exit 1
         commit_path(&target, "README.md", "advance readme");
         accept_plan_approval(&target, waiting.task_id, "review").unwrap();
 
-        let waiting = runner.resume(&target, waiting.task_id).await.unwrap();
-
-        assert_eq!(waiting.status, TaskStatus::WaitingForUser);
-        let store = ArtifactStore::open(&target, waiting.task_id).unwrap();
-        let question: QueuedUserQuestion = read_json(store.question_path("git")).unwrap();
-        assert!(matches!(
-            question.presentation,
-            UserQuestionPresentation::GitConflictResolution { step } if step == "git"
-        ));
+        let completed = runner.resume(&target, waiting.task_id).await.unwrap();
+        assert_eq!(completed.status, TaskStatus::Completed);
+        let store = ArtifactStore::open(&target, completed.task_id).unwrap();
+        assert_no_git_confirmation(&store);
         let retries = store.failure_retries_for_step("git").unwrap();
         assert_eq!(retries.len(), 1);
         assert!(retries[0].automatic);
         assert!(retries[0].error.contains("reported unresolved conflicts"));
-        accept_plan_approval(&target, waiting.task_id, "git").unwrap();
-
-        let completed = runner.resume(&target, waiting.task_id).await.unwrap();
-        assert_eq!(completed.status, TaskStatus::Completed);
         assert_eq!(
             fake.calls(),
             [
@@ -28156,18 +28157,6 @@ exit 1
         fs::write(target.join("README.md"), "target advanced\n").unwrap();
         commit_path(&target, "README.md", "advance readme");
         accept_plan_approval(&target, waiting.task_id, "review").unwrap();
-
-        let waiting = runner
-            .resume_controlled_with_options(
-                &target,
-                waiting.task_id,
-                TaskControl::default(),
-                options.clone(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(waiting.status, TaskStatus::WaitingForUser);
-        accept_plan_approval(&target, waiting.task_id, "git").unwrap();
 
         let waiting = runner
             .resume_controlled_with_options(

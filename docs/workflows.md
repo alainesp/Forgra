@@ -224,6 +224,8 @@ Lifecycle revision, review/test rework, retry feedback, clarification answers, a
 
 A [review of extra conflict changes](worktrees.md#reviewing-extra-conflict-changes) pauses the interrupted step before it completes. This approval applies in both manual and automatic workflows. Neither a harness answer nor step automation approves additional files.
 
+After Git resolves a conflict, only a Manual Git step pauses at **Conflict Resolution** for **Continue** or **Stop** before post-conflict tests. Auto Git proceeds directly to those tests and, if they pass, generates the commit message. A task-wide Manual or Auto setting takes precedence over a Git step override, which takes precedence over the workflow's Git default. Other steps' modes have no effect on this confirmation. The TUI, CLI, and unattended runs honor already saved checkpoints.
+
 Manual checkpoints are attached to completed steps, after the artifact is durable. When you request an Ask revision with feedback, the retry receives the prior Markdown answer and your feedback. Plan, review, tests/failure, conflict-resolution, and generic checkpoints use distinct presentations but the same durable question mechanism. A blocking automatic Review can send work back to Implement once per review step. Another blocking result opens a checkpoint. Automatic test rework allows one automatic rework per review-rework cycle (capped at three per task), and failed-tests checkpoints warn when configured delivery queue tests include the same failing command.
 
 - CLI checkpoint `--accept` resumes after a successful decision. It skips a failed step. A blocking review refuses plain acceptance. Choose rework or explicitly override in the TUI, which records a delivery warning.

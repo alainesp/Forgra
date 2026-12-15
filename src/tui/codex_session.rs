@@ -735,11 +735,22 @@ impl TuiApp {
         let animation_frame = tui_running_status_frame();
         let embed_composer = self.focused_codex_session_embeds_composer()
             && self.active_pane_tab_id() == Some(tab_id);
+        let stop_width = if embed_composer
+            && let Some(MainTabKind::CodexSession(tab)) = self.tab_by_id(tab_id).map(|t| &t.kind)
+            && matches!(
+                codex_session_agent_state(tab),
+                AgentSessionState::Working | AgentSessionState::WaitingForInput
+            ) {
+            let width = display_width(codex_session_stop_button_text(icon_mode));
+            width.min(usize::from(area.width)) as u16
+        } else {
+            0
+        };
         let composer_height = if embed_composer {
             dynamic_composer_height_for_area(
                 &self.composer,
                 ComposerMode::Interactive,
-                area.width,
+                area.width - stop_width,
                 area.height,
                 COMPOSER_CONTEXT_RESERVE_ROWS,
                 3,
@@ -816,7 +827,7 @@ impl TuiApp {
         self.push_codex_session_transcript_body_hit(inner, tab_id, scroll, row_count);
         self.push_transcript_fold_hits(inner, tab_id, scroll, &header_lines);
         if let Some(composer_area) = composer_area {
-            self.render_codex_session_embedded_composer(frame, composer_area, tab_id);
+            self.render_codex_session_embedded_composer(frame, composer_area, tab_id, stop_width);
         }
     }
 
@@ -825,34 +836,14 @@ impl TuiApp {
         frame: &mut Frame<'_>,
         area: Rect,
         tab_id: u64,
+        stop_width: u16,
     ) {
         self.composer.mode = ComposerMode::Interactive;
         if let Some(MainTabKind::CodexSession(s)) = self.tab_by_id(tab_id).map(|t| &t.kind) {
             self.composer.interactive_harness = s.harness;
         }
 
-        let Some(state) = self.tab_by_id(tab_id).and_then(|tab| match &tab.kind {
-            MainTabKind::CodexSession(session) => Some(codex_session_agent_state(session)),
-            _ => None,
-        }) else {
-            return;
-        };
-        let show_stop = matches!(
-            state,
-            AgentSessionState::Working | AgentSessionState::WaitingForInput
-        );
-        let stop_label = codex_session_stop_button_label(self.icon_mode);
-        let stop_text = format!(" {stop_label} ");
-        let stop_width = if show_stop {
-            display_width(stop_text.as_str()).min(usize::from(u16::MAX)) as u16
-        } else {
-            0
-        };
-        let stop_width = stop_width.min(area.width);
         let prompt_area = self.render_composer_with_prompt_right_gutter(frame, area, stop_width);
-        if !show_stop || stop_width == 0 || prompt_area.width == 0 || prompt_area.height == 0 {
-            return;
-        }
         let Some(hit_area) = codex_session_stop_button_area(prompt_area, stop_width) else {
             return;
         };
@@ -866,6 +857,7 @@ impl TuiApp {
             height: 1,
             ..hit_area
         };
+        let stop_text = codex_session_stop_button_text(self.icon_mode);
         frame.render_widget(
             Paragraph::new(Span::styled(stop_text, button_style)),
             label_area,
@@ -2556,10 +2548,10 @@ fn codex_session_title(options: &InteractiveLaunchOptions) -> String {
     }
 }
 
-fn codex_session_stop_button_label(mode: IconMode) -> &'static str {
+fn codex_session_stop_button_text(mode: IconMode) -> &'static str {
     match mode {
-        IconMode::Ascii => "Stop",
-        IconMode::Unicode | IconMode::Nerd => "■ Stop",
+        IconMode::Ascii => " Stop ",
+        IconMode::Unicode | IconMode::Nerd => " ■ Stop ",
     }
 }
 

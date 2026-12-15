@@ -4836,7 +4836,8 @@ impl TuiApp {
                     column,
                 )
             } else {
-                let current_row = cursor_visual_row(&prompt_render.visual_rows, display_focus);
+                let (current_row, _) =
+                    cursor_visual_position(&prompt_render.visual_rows, display_focus);
                 let target_row = if row < prompt_area.y {
                     current_row.saturating_sub(1)
                 } else {

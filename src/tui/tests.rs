@@ -44570,6 +44570,265 @@ fn composer_four_visible_prompt_rows_expand_instead_of_scrolling() {
 }
 
 #[test]
+fn composer_wrap_reuses_continuations_and_preserves_separator_offsets() {
+    for (text, rows, row, col) in [
+        ("abcd", ["", "abcd", ""], 1, 4),
+        ("abcde", ["abcde", "", ""], 1, 0),
+        ("abcdef", ["abcde", "f", ""], 1, 1),
+        ("abcde ", ["abcde", "", ""], 1, 0),
+        ("abcd  ", ["abcd ", "", ""], 1, 0),
+        ("      ", ["     ", "", ""], 1, 0),
+        ("abcde f", ["abcde", "f", ""], 1, 1),
+        ("abcde\n", ["abcde", "", ""], 1, 0),
+        ("abcde \nf", ["abcde", "f", ""], 1, 1),
+        ("abcdefghij", ["abcde", "fghij", ""], 2, 0),
+        ("abcde\nfghij", ["abcde", "fghij", ""], 2, 0),
+        ("ab cde", ["ab", "cde", ""], 1, 3),
+        ("abc界", ["abc界", "", ""], 1, 0),
+        ("abc👩‍💻", ["abc👩‍💻", "", ""], 1, 0),
+    ] {
+        let view = dialog_text_viewport_at(text, 5, text.len());
+        assert_eq!(view.rows, rows, "{text:?}");
+        assert_eq!((view.cursor_row, view.cursor_col), (row, col), "{text:?}");
+        assert_eq!(composer_cursor_for_click(text, &view, row, col), text.len());
+    }
+
+    for text in ["abcde", "abcdef", "abcde f", "abcde\nf", "abcd  "] {
+        let boundary = dialog_text_viewport_at(text, 5, 5);
+        let before = dialog_text_viewport_at(text, 5, 4);
+        assert_eq!(boundary.row_ranges, before.row_ranges);
+        assert_eq!((boundary.cursor_row, boundary.cursor_col), (1, 0));
+        assert_eq!((before.cursor_row, before.cursor_col), (0, 4));
+    }
+}
+
+#[test]
+fn workflow_composer_wrap_tracks_typing_navigation_and_newlines() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.composer.mode = ComposerMode::Workflow;
+    render_to_text(&mut app, 100, 24);
+    let area = rendered_composer_prompt_area(&app);
+    let x = area.x + COMPOSER_PROMPT_PREFIX_WIDTH as u16;
+    let width = usize::from(area.right() - x);
+    let prefix = "a".repeat(width - 2);
+    app.composer.set_prompt(prefix.clone());
+
+    for (key, suffix, row, col) in [
+        (KeyCode::Char('b'), "b", 1, width - 1),
+        (KeyCode::Char('c'), "bc", 1, 0),
+        (KeyCode::Left, "bc", 0, width - 1),
+        (KeyCode::Right, "bc", 1, 0),
+        (KeyCode::Char('d'), "bcd", 1, 1),
+        (KeyCode::Left, "bcd", 1, 0),
+        (KeyCode::End, "bcd", 1, 1),
+        (KeyCode::Backspace, "bc", 1, 0),
+        (KeyCode::Char(' '), "bc ", 1, 0),
+        (KeyCode::Char('d'), "bc d", 1, 1),
+        (KeyCode::Backspace, "bc ", 1, 0),
+        (KeyCode::Backspace, "bc", 1, 0),
+        (KeyCode::Enter, "bc\n", 1, 0),
+        (KeyCode::Backspace, "bc", 1, 0),
+        (KeyCode::Backspace, "b", 1, width - 1),
+    ] {
+        let modifiers = if key == KeyCode::Enter {
+            KeyModifiers::SHIFT
+        } else {
+            KeyModifiers::NONE
+        };
+        app.handle_key(KeyEvent::new(key, modifiers), &app_tx, &log_tx)
+            .unwrap();
+        app.composer.caret_epoch = Instant::now() + Duration::from_secs(60);
+        let (buffer, visible, position) = render_to_backend_state(&mut app, 100, 24);
+        assert_eq!(app.composer.prompt, format!("{prefix}{suffix}"));
+        assert!(visible);
+        assert_eq!(position, (x + col as u16, area.y + row), "{key:?}");
+        if suffix.starts_with("bc") {
+            assert_eq!(buffer[(area.right() - 1, area.y)].symbol(), "c");
+        }
+    }
+}
+
+#[test]
+fn composer_wrap_clicks_and_drag_select_across_a_full_row() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    render_to_text(&mut app, 100, 24);
+    let area = rendered_composer_prompt_area(&app);
+    let x = area.x + COMPOSER_PROMPT_PREFIX_WIDTH as u16;
+    let width = usize::from(area.right() - x);
+    let prompt = "a".repeat(width);
+    app.composer.set_prompt(prompt.clone());
+    render_to_text(&mut app, 100, 24);
+    app.handle_composer_mouse_down(x, area.y + 1);
+    assert_eq!(app.composer.cursor, width);
+    assert!(app.handle_composer_mouse_drag(area.right() - 2, area.y));
+    assert_eq!(composer_selection_bounds(&app), Some((width - 2, width)));
+    app.finish_composer_selection_drag();
+
+    let prompt = format!("{prompt} bc");
+    app.composer.set_prompt(prompt.clone());
+    render_to_text(&mut app, 100, 24);
+    app.handle_composer_mouse_down(area.right() - 1, area.y);
+    assert!(app.handle_composer_mouse_drag(x + 1, area.y + 1));
+    let (start, end) = composer_selection_bounds(&app).unwrap();
+    assert_eq!(&app.composer.prompt[start..end], "a b");
+    let buffer = render_to_buffer(&mut app, 100, 24);
+    for cell in [(area.right() - 1, area.y), (x, area.y + 1)] {
+        assert_eq!(Some(buffer[cell].bg), app.palette.selection_style().bg);
+    }
+    assert_eq!(app.composer.prompt, prompt);
+}
+
+#[test]
+fn composer_wrap_drag_above_viewport_advances_past_wide_row_endings() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let area = Rect::new(2, 1, COMPOSER_PROMPT_PREFIX_WIDTH as u16 + 5, 3);
+    app.layout.composer_prompt = Some(area);
+    let row = "abc界";
+    let prompt = row.repeat(6);
+    app.composer.set_prompt(prompt.clone());
+    app.handle_composer_mouse_down(area.right() - 5, area.y);
+    let anchor = 4 * row.len();
+    assert_eq!(app.composer.cursor, anchor);
+
+    for target in (0..4).rev() {
+        assert!(app.handle_composer_mouse_drag(area.right() - 1, area.y - 1));
+        let focus = target * row.len() + "abc".len();
+        assert_eq!(composer_selection_bounds(&app), Some((focus, anchor)));
+        let view = dialog_text_viewport_at(&prompt, 5, app.composer.cursor);
+        assert_eq!((view.cursor_row, view.cursor_col), (0, 3));
+        assert_eq!(view.row_ranges[0].unwrap().0, target * row.len());
+    }
+    assert_eq!(app.composer.prompt, prompt);
+}
+
+#[test]
+fn composer_wrap_uses_collapsed_paste_width_and_keeps_raw_cursor() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    render_to_text(&mut app, 100, 24);
+    let area = rendered_composer_prompt_area(&app);
+    let x = area.x + COMPOSER_PROMPT_PREFIX_WIDTH as u16;
+    let marker = "[3 lines pasted]";
+    let prefix = "a".repeat(usize::from(area.right() - x) - marker.len());
+    app.composer.set_prompt(prefix.clone());
+    app.handle_composer_paste_text("one\ntwo\nthree");
+    app.composer.caret_epoch = Instant::now() + Duration::from_secs(60);
+    let (buffer, visible, position) = render_to_backend_state(&mut app, 100, 24);
+    let marker_x = x + prefix.len() as u16;
+    assert_eq!(
+        buffer_row_text(&buffer, area.y, marker_x, marker.len() as u16),
+        marker
+    );
+    assert!(visible);
+    assert_eq!(position, (x, area.y + 1));
+    app.handle_composer_mouse_down(x, area.y + 1);
+    assert_eq!(app.composer.prompt, format!("{prefix}one\ntwo\nthree"));
+    assert_eq!(app.composer.cursor, app.composer.prompt.len());
+}
+
+#[test]
+fn composer_wrap_resizes_and_scrolls_at_the_height_limit() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.composer.mode = ComposerMode::Interactive;
+    render_to_text(&mut app, 100, 16);
+    let area = rendered_composer_prompt_area(&app);
+    let width = usize::from(area.width) - COMPOSER_PROMPT_PREFIX_WIDTH;
+    let prompt = format!("{}界", "a".repeat(width - 2));
+    app.composer.set_prompt(prompt.clone());
+    for (terminal_width, col) in [(100, 0), (110, width), (100, 0)] {
+        app.composer.caret_epoch = Instant::now() + Duration::from_secs(60);
+        let (_, visible, position) = render_to_backend_state(&mut app, terminal_width, 16);
+        let area = rendered_composer_prompt_area(&app);
+        let x = area.x + COMPOSER_PROMPT_PREFIX_WIDTH as u16;
+        assert!(visible);
+        assert_eq!(position, (x + col as u16, area.y + 1));
+        assert_eq!(app.composer.prompt, prompt);
+    }
+
+    let prompt = format!("first\n{}{}", "middle\n".repeat(16), "z".repeat(width));
+    app.composer.set_prompt(prompt.clone());
+    app.composer.caret_epoch = Instant::now() + Duration::from_secs(60);
+    let (buffer, visible, position) = render_to_backend_state(&mut app, 100, 16);
+    let area = rendered_composer_prompt_area(&app);
+    let x = area.x + COMPOSER_PROMPT_PREFIX_WIDTH as u16;
+    assert_eq!(
+        app.layout.main_content.unwrap().height,
+        COMPOSER_CONTEXT_RESERVE_ROWS
+    );
+    assert!(visible);
+    assert_eq!(position, (x, area.bottom() - 1));
+    assert_eq!(buffer[(area.right() - 1, area.bottom() - 2)].symbol(), "z");
+    assert_eq!(buffer[(x, area.bottom() - 1)].symbol(), " ");
+    app.composer.cursor = 0;
+    let (buffer, _, position) = render_to_backend_state(&mut app, 100, 16);
+    assert_eq!(position, (x, area.y));
+    assert_eq!(buffer_row_text(&buffer, area.y, x, 5), "first");
+    assert_eq!(app.composer.prompt, prompt);
+}
+
+#[test]
+fn dialog_text_box_wrap_keeps_cursor_on_continuation_inside_final_grapheme() {
+    let mut terminal = Terminal::new(TestBackend::new(16, 8)).unwrap();
+    let area = Rect::new(2, 1, COMPOSER_PROMPT_PREFIX_WIDTH as u16 + 5, 3);
+    let x = area.x + COMPOSER_PROMPT_PREFIX_WIDTH as u16;
+    let palette = ThemePalette::default();
+    for text in ["abc👩‍💻", "abcde\u{301}"] {
+        let mut edit = DialogTextEditState::new();
+        edit.insert_str_at_cursor(text);
+        edit.move_cursor_left();
+        let view = dialog_text_viewport_at(text, 5, edit.cursor);
+        assert_eq!((view.cursor_row, view.cursor_col), (1, 0), "{text:?}");
+        assert_eq!(view.rows[0], text);
+        edit.caret_epoch = Instant::now() + Duration::from_secs(60);
+        terminal
+            .draw(|frame| {
+                let target = render_dialog_text_box(frame, area, &edit, None, palette);
+                frame.set_cursor_position(target.unwrap());
+            })
+            .unwrap();
+        assert_eq!(
+            terminal.backend().cursor_position(),
+            Position::new(x, area.y + 1)
+        );
+        assert_eq!(edit.text, text);
+    }
+}
+
+#[test]
+fn dialog_text_box_wrap_places_backend_cursor_after_a_full_row() {
+    let mut edit = DialogTextEditState::new();
+    let mut terminal = Terminal::new(TestBackend::new(16, 8)).unwrap();
+    let area = Rect::new(2, 1, COMPOSER_PROMPT_PREFIX_WIDTH as u16 + 5, 3);
+    let x = area.x + COMPOSER_PROMPT_PREFIX_WIDTH as u16;
+    let palette = ThemePalette::default();
+    for (text, row) in [
+        ("abcde", 1),
+        ("abcde ", 1),
+        ("abcde\n", 1),
+        ("abcde\n\n", 2),
+        ("abcde\n12345", 2),
+    ] {
+        edit.text = text.to_owned();
+        edit.cursor = text.len();
+        edit.caret_epoch = Instant::now() + Duration::from_secs(60);
+        terminal
+            .draw(|frame| {
+                let target = render_dialog_text_box(frame, area, &edit, None, palette);
+                frame.set_cursor_position(target.unwrap());
+            })
+            .unwrap();
+        let backend = terminal.backend();
+        assert_eq!(backend.cursor_position(), Position::new(x, area.y + row));
+        assert_eq!(buffer_row_text(backend.buffer(), area.y, x, 5), "abcde");
+        assert_eq!(edit.text, text);
+    }
+}
+
+#[test]
 fn composer_long_prompt_wraps_and_auto_follows_visual_rows() {
     let viewport =
         composer_prompt_viewport_with_rows("alpha beta gamma delta epsilon zeta theta", 12, 4);
@@ -52624,6 +52883,35 @@ fn focused_codex_session_composer_renders_stop_button_in_prompt_gutter() {
     let text = render_to_text(&mut app, 100, 24);
     assert!(app.layout.codex_composer_control_hits.is_empty());
     assert!(!text.contains("■ Stop"), "{text}");
+}
+
+#[test]
+fn focused_codex_session_wrap_sizes_prompt_with_stop_button_gutter() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    app.push_tab(MainTabKind::CodexSession(Box::new(codex_session_stub(
+        "Codex session",
+    ))));
+    app.focus_pane = FocusPane::Composer;
+    render_to_text(&mut app, 100, 24);
+    let area = rendered_composer_prompt_area(&app);
+    let width = usize::from(area.width) - COMPOSER_PROMPT_PREFIX_WIDTH;
+    let prompt = "a".repeat(width * 3);
+    app.composer.set_prompt(prompt.clone());
+    app.composer.caret_epoch = Instant::now() + Duration::from_secs(60);
+    let (buffer, visible, position) = render_to_backend_state(&mut app, 100, 24);
+    let area = rendered_composer_prompt_area(&app);
+    let x = area.x + COMPOSER_PROMPT_PREFIX_WIDTH as u16;
+    let stop = app.layout.codex_composer_control_hits[0].area;
+    assert_eq!(area.right(), stop.x);
+    assert_eq!(area.height, 4);
+    assert!(visible);
+    assert_eq!(position, (x, area.y + 3));
+    assert_eq!(buffer[(area.right() - 1, area.y + 2)].symbol(), "a");
+    app.handle_composer_mouse_down(x, area.y + 3);
+    assert_eq!(app.composer.cursor, prompt.len());
+    assert_eq!(app.composer.prompt, prompt);
 }
 
 #[test]

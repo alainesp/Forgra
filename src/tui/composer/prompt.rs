@@ -1,5 +1,5 @@
 use super::*;
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct ComposerPromptViewport {
@@ -987,6 +987,7 @@ pub(in crate::tui) fn prompt_visual_rows_for_viewport(
             text: empty_hint.unwrap_or_default().to_owned(),
             start: 0,
             end: 0,
+            max_width: text_width,
         }]
     } else {
         prompt_visual_rows(text, text_width)
@@ -1014,7 +1015,7 @@ pub(in crate::tui) fn composer_prompt_viewport_from_visual_rows(
         };
     }
     let visual_len = visual_rows.len();
-    let cursor_visual_row = cursor_visual_row(visual_rows, cursor);
+    let (cursor_visual_row, cursor_col) = cursor_visual_position(visual_rows, cursor);
     let (start, marker_row, end_row, cursor_row) = match visual_len {
         0 | 1 if center_single_row => {
             let row = (row_count / 2).min(row_count.saturating_sub(1));
@@ -1055,13 +1056,6 @@ pub(in crate::tui) fn composer_prompt_viewport_from_visual_rows(
         }
     }
 
-    let cursor_col = row_ranges
-        .get(cursor_row)
-        .and_then(|range| *range)
-        .map_or(0, |(start, end)| {
-            prompt_display_width_between(text, start, cursor.clamp(start, end))
-        });
-
     ComposerPromptViewport {
         rows,
         row_ranges,
@@ -1077,43 +1071,17 @@ pub(in crate::tui) struct ComposerVisualRow {
     text: String,
     start: usize,
     end: usize,
+    max_width: usize,
 }
 
-#[derive(Debug, Clone, Default)]
-struct CurrentPromptRow {
-    chars: Vec<(usize, char)>,
-}
-
-impl CurrentPromptRow {
-    fn is_empty(&self) -> bool {
-        self.chars.is_empty()
-    }
-
-    fn width(&self) -> usize {
-        self.chars
-            .iter()
-            .map(|(_, ch)| ch.width().unwrap_or(0))
-            .sum()
-    }
-
-    fn push(&mut self, index: usize, ch: char) {
-        self.chars.push((index, ch));
-    }
-
-    fn clear(&mut self) {
-        self.chars.clear();
-    }
-
-    fn last_space_index(&self) -> Option<usize> {
-        self.chars.iter().rposition(|(_, ch)| ch.is_whitespace())
-    }
-
-    fn trimmed_end_row(&self) -> Option<ComposerVisualRow> {
-        row_from_chars(trim_trailing_whitespace(self.chars.clone()))
-    }
-
-    fn full_row(&self) -> Option<ComposerVisualRow> {
-        row_from_chars(self.chars.clone())
+impl ComposerVisualRow {
+    fn new(text: &str, start: usize, max_width: usize) -> Self {
+        Self {
+            text: text.to_owned(),
+            start,
+            end: start + text.len(),
+            max_width,
+        }
     }
 }
 
@@ -1121,130 +1089,96 @@ fn prompt_visual_rows(prompt: &str, max_width: usize) -> Vec<ComposerVisualRow> 
     let mut rows = Vec::new();
     let mut line_start = 0;
     for line in prompt.split('\n') {
-        rows.extend(wrap_prompt_line(line, line_start, max_width));
-        line_start += line.len().saturating_add(1);
+        wrap_prompt_line(&mut rows, line, line_start, max_width);
+        line_start += line.len() + 1;
+    }
+
+    // Only the end of the prompt needs a synthetic row. Earlier lines already
+    // have a successor, including when a separator overflowed or Enter was used.
+    if max_width > 0
+        && let Some(last) = rows.last()
+        && (last.end < prompt.len() || prompt_display_width(&last.text) >= max_width)
+    {
+        rows.push(ComposerVisualRow::new("", prompt.len(), max_width));
     }
     rows
 }
 
-fn wrap_prompt_line(line: &str, line_start: usize, max_width: usize) -> Vec<ComposerVisualRow> {
-    if line.is_empty() {
-        return vec![ComposerVisualRow {
-            text: String::new(),
-            start: line_start,
-            end: line_start,
-        }];
-    }
-    if max_width == 0 {
-        return vec![ComposerVisualRow {
-            text: String::new(),
-            start: line_start,
-            end: line_start,
-        }];
-    }
-
-    let mut rows = Vec::new();
-    let mut current = CurrentPromptRow::default();
-    for (offset, ch) in line.char_indices() {
-        append_wrapped_char(&mut rows, &mut current, line_start + offset, ch, max_width);
-    }
-    if let Some(row) = current.full_row() {
-        rows.push(row);
-    }
-    rows
-}
-
-fn append_wrapped_char(
+fn wrap_prompt_line(
     rows: &mut Vec<ComposerVisualRow>,
-    current: &mut CurrentPromptRow,
-    index: usize,
-    ch: char,
+    line: &str,
+    line_start: usize,
     max_width: usize,
 ) {
-    let char_width = ch.width().unwrap_or(0);
-    if current.width().saturating_add(char_width) <= max_width || current.is_empty() {
-        current.push(index, ch);
-        return;
-    }
-
-    if ch.is_whitespace() {
-        if let Some(row) = current.trimmed_end_row()
-            && !row.text.is_empty()
-        {
-            rows.push(row);
+    let first_row = rows.len();
+    let mut start = 0;
+    while max_width > 0 && start < line.len() {
+        let (text, consumed) = next_prompt_row(&line[start..], max_width);
+        if !text.is_empty() {
+            rows.push(ComposerVisualRow::new(text, line_start + start, max_width));
         }
-        current.clear();
-        return;
+        start += consumed;
     }
+    if rows.len() == first_row {
+        rows.push(ComposerVisualRow::new("", line_start + start, max_width));
+    }
+}
 
-    if let Some(space_index) = current.last_space_index() {
-        let row_chars = trim_trailing_whitespace(current.chars[..space_index].to_vec());
-        if let Some(row) = row_from_chars(row_chars)
-            && !row.text.is_empty()
-        {
-            rows.push(row);
+// Return the visible slice and the number of source bytes it consumes.
+fn next_prompt_row(line: &str, max_width: usize) -> (&str, usize) {
+    let mut width = 0;
+    let mut last_space = None;
+    for (offset, grapheme) in line.grapheme_indices(true) {
+        let cells = prompt_grapheme_width(grapheme);
+        let space = grapheme.starts_with(char::is_whitespace);
+        if offset > 0 && width + cells > max_width {
+            // Hide only the overflowing separator. Spaces that already fit
+            // still occupy cells, including on a row made entirely of spaces.
+            if space {
+                return (&line[..offset], offset + grapheme.len());
+            }
+            let (end, next) = last_space.unwrap_or((offset, offset));
+            return (line[..end].trim_end(), next);
         }
-        current.chars = trim_leading_whitespace(current.chars[space_index + 1..].to_vec());
-        append_wrapped_char(rows, current, index, ch, max_width);
-        return;
-    }
-
-    if let Some(row) = current.full_row() {
-        rows.push(row);
-    }
-    current.clear();
-    current.push(index, ch);
-}
-
-fn trim_trailing_whitespace(mut chars: Vec<(usize, char)>) -> Vec<(usize, char)> {
-    while chars.last().is_some_and(|(_, ch)| ch.is_whitespace()) {
-        chars.pop();
-    }
-    chars
-}
-
-fn trim_leading_whitespace(chars: Vec<(usize, char)>) -> Vec<(usize, char)> {
-    chars
-        .into_iter()
-        .skip_while(|(_, ch)| ch.is_whitespace())
-        .collect()
-}
-
-fn row_from_chars(chars: Vec<(usize, char)>) -> Option<ComposerVisualRow> {
-    let start = chars.first().map(|(index, _)| *index)?;
-    let end = chars
-        .last()
-        .map(|(index, ch)| index.saturating_add(ch.len_utf8()))?;
-    Some(ComposerVisualRow {
-        text: chars.iter().map(|(_, ch)| *ch).collect(),
-        start,
-        end,
-    })
-}
-
-pub(in crate::tui) fn cursor_visual_row(rows: &[ComposerVisualRow], cursor: usize) -> usize {
-    if rows.is_empty() {
-        return 0;
-    }
-    for (index, row) in rows.iter().enumerate() {
-        if cursor >= row.start && cursor <= row.end {
-            return index;
+        if space {
+            last_space = Some((offset, offset + grapheme.len()));
         }
-        if cursor < row.start {
-            return index.saturating_sub(1);
-        }
+        width += cells;
     }
-    rows.len() - 1
+    (line, line.len())
 }
 
-fn prompt_display_width_between(prompt: &str, start: usize, end: usize) -> usize {
-    if start >= end || start >= prompt.len() {
-        return 0;
+pub(in crate::tui) fn cursor_visual_position(
+    rows: &[ComposerVisualRow],
+    cursor: usize,
+) -> (usize, usize) {
+    let index = rows
+        .partition_point(|row| row.start <= cursor)
+        .saturating_sub(1);
+    let Some(row) = rows.get(index) else {
+        return (0, 0);
+    };
+    // Left and Right can stop inside a grapheme whose visible cells already
+    // fill the row, or before a hidden separator or newline.
+    let offset = cursor.clamp(row.start, row.end) - row.start;
+    let column = prompt_display_width(&row.text[..offset]);
+    if index + 1 < rows.len() && row.max_width > 0 && column >= row.max_width {
+        (index + 1, 0)
+    } else {
+        (index, column)
     }
-    prompt[start..end.min(prompt.len())]
-        .chars()
-        .map(|ch| ch.width().unwrap_or(0))
-        .sum()
+}
+
+fn prompt_grapheme_width(grapheme: &str) -> usize {
+    if grapheme.starts_with(char::is_control) {
+        0
+    } else {
+        display_width(grapheme)
+    }
+}
+
+fn prompt_display_width(text: &str) -> usize {
+    text.graphemes(true).map(prompt_grapheme_width).sum()
 }
 
 pub(in crate::tui) fn normalized_physical_line_count(text: &str) -> usize {
@@ -1294,7 +1228,18 @@ pub(in crate::tui) fn composer_cursor_for_visual_row_column(
     let Some(row) = visual_rows.get(row_index.min(visual_rows.len().saturating_sub(1))) else {
         return prompt.len();
     };
-    byte_index_for_display_column(prompt, row.start, row.end, column)
+    let cursor = byte_index_for_display_column(prompt, row.start, row.end, column);
+    // An out-of-viewport drag must land on the target row. Its end may
+    // belong to the following row, even when the pointer is over a wide cell.
+    if cursor == row.end && cursor_visual_position(visual_rows, cursor).0 > row_index {
+        return row
+            .text
+            .grapheme_indices(true)
+            .rev()
+            .find(|(_, grapheme)| prompt_grapheme_width(grapheme) > 0)
+            .map_or(row.start, |(offset, _)| row.start + offset);
+    }
+    cursor
 }
 
 pub(in crate::tui) fn composer_display_index_for_click_char(
@@ -1314,13 +1259,13 @@ fn byte_index_for_display_column(
     target_col: usize,
 ) -> usize {
     let mut col = 0;
-    for (offset, ch) in prompt[start..end].char_indices() {
+    for (offset, grapheme) in prompt[start..end].grapheme_indices(true) {
         if target_col <= col {
             return start + offset;
         }
-        col += ch.width().unwrap_or(0);
+        col += prompt_grapheme_width(grapheme);
         if target_col <= col {
-            return start + offset + ch.len_utf8();
+            return start + offset + grapheme.len();
         }
     }
     end
@@ -1333,8 +1278,8 @@ fn byte_index_for_display_character_at_column(
     target_col: usize,
 ) -> Option<usize> {
     let mut col = 0usize;
-    for (offset, ch) in prompt[start..end].char_indices() {
-        let width = ch.width().unwrap_or(0);
+    for (offset, grapheme) in prompt[start..end].grapheme_indices(true) {
+        let width = prompt_grapheme_width(grapheme);
         if target_col < col.saturating_add(width.max(1)) {
             return Some(start + offset);
         }

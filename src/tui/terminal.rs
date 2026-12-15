@@ -13,7 +13,7 @@ const TERMINAL_MOUSE_CAPTURE_DISABLE_SEQUENCE: &str =
 #[cfg(any(windows, test))]
 const SGR_MOUSE_REPORT_PREFIX: &[u8] = b"\x1b[<";
 #[cfg(any(windows, test))]
-const MAX_SGR_MOUSE_REPORT_LEN: usize = 64;
+const MAX_VT_REPORT_LEN: usize = 64;
 #[cfg(any(windows, test))]
 const FOCUS_LOST_REPORT: &[u8] = b"\x1b[O";
 #[cfg(any(windows, test))]
@@ -290,6 +290,9 @@ pub(in crate::tui) struct WindowsVtInputConverter {
     parser: termwiz::input::InputParser,
     mouse: WindowsVtMouseState,
     pending_utf16_surrogate: Option<u16>,
+    // The ASCII framing of the next Win32 report is itself read as UTF-16.
+    #[cfg(windows)]
+    pending_win32_surrogate: Option<u16>,
     pending_vt_report: Vec<u8>,
     bracketed_paste_active: bool,
     bracketed_paste_marker_match: usize,
@@ -309,6 +312,8 @@ impl WindowsVtInputConverter {
             parser: termwiz::input::InputParser::new(),
             mouse: WindowsVtMouseState::default(),
             pending_utf16_surrogate: None,
+            #[cfg(windows)]
+            pending_win32_surrogate: None,
             pending_vt_report: Vec::new(),
             bracketed_paste_active: false,
             bracketed_paste_marker_match: 0,
@@ -329,31 +334,15 @@ impl WindowsVtInputConverter {
         modifiers: KeyModifiers,
         maybe_more: bool,
     ) -> Vec<Event> {
-        match unit {
-            0xD800..=0xDBFF => {
-                self.pending_utf16_surrogate = Some(unit);
-                Vec::new()
-            }
-            0xDC00..=0xDFFF => {
-                let Some(high) = self.pending_utf16_surrogate.take() else {
-                    return Vec::new();
-                };
-                let Some(ch) = std::char::decode_utf16([high, unit])
-                    .next()
-                    .and_then(|result| result.ok())
-                else {
-                    return Vec::new();
-                };
-                self.parse_decoded_char_with_key_modifiers(ch, maybe_more, modifiers)
-            }
-            scalar => {
-                self.pending_utf16_surrogate = None;
-                let Some(ch) = char::from_u32(scalar as u32) else {
-                    return Vec::new();
-                };
-                self.parse_decoded_char_with_key_modifiers(ch, maybe_more, modifiers)
-            }
-        }
+        let Some(ch) = decode_utf16_unit(&mut self.pending_utf16_surrogate, unit) else {
+            return Vec::new();
+        };
+        let mut buffer = [0_u8; 4];
+        self.parse_bytes_with_key_modifiers(
+            ch.encode_utf8(&mut buffer).as_bytes(),
+            maybe_more,
+            modifiers,
+        )
     }
 
     pub(in crate::tui) fn flush(&mut self) -> Vec<Event> {
@@ -390,17 +379,7 @@ impl WindowsVtInputConverter {
     #[cfg(windows)]
     fn clear_pending_utf16_surrogate(&mut self) {
         self.pending_utf16_surrogate = None;
-    }
-
-    fn parse_decoded_char_with_key_modifiers(
-        &mut self,
-        ch: char,
-        maybe_more: bool,
-        modifiers: KeyModifiers,
-    ) -> Vec<Event> {
-        let mut buffer = [0_u8; 4];
-        let bytes = ch.encode_utf8(&mut buffer).as_bytes();
-        self.parse_bytes_with_key_modifiers(bytes, maybe_more, modifiers)
+        self.pending_win32_surrogate = None;
     }
 
     fn parse_bytes_with_key_modifiers(
@@ -472,11 +451,17 @@ impl WindowsVtInputConverter {
                     termwiz_bytes.append(&mut self.pending_vt_report);
                 }
                 VtReport::Complete(event) => {
-                    events.extend(self.parse_termwiz_bytes(&termwiz_bytes, false, modifiers));
-                    self.reset_inactive_bracketed_paste_marker();
-                    termwiz_bytes.clear();
-                    self.pending_vt_report.clear();
+                    self.finish_vt_report(&mut termwiz_bytes, modifiers, &mut events);
+                    #[cfg(windows)]
+                    self.clear_pending_utf16_surrogate();
                     events.push(event);
+                }
+                #[cfg(windows)]
+                VtReport::Win32Key(key) => {
+                    self.finish_vt_report(&mut termwiz_bytes, modifiers, &mut events);
+                    if let Some(key) = key.into_event(&mut self.pending_win32_surrogate) {
+                        events.push(Event::Key(key));
+                    }
                 }
                 VtReport::Partial => continue,
                 VtReport::Unrecognized => {
@@ -502,12 +487,28 @@ impl WindowsVtInputConverter {
         events
     }
 
+    fn finish_vt_report(
+        &mut self,
+        preceding: &mut Vec<u8>,
+        modifiers: KeyModifiers,
+        events: &mut Vec<Event>,
+    ) {
+        events.extend(self.parse_termwiz_bytes(preceding, false, modifiers));
+        self.reset_inactive_bracketed_paste_marker();
+        preceding.clear();
+        self.pending_vt_report.clear();
+    }
+
     fn parse_termwiz_bytes(
         &mut self,
         bytes: &[u8],
         maybe_more: bool,
         modifiers: KeyModifiers,
     ) -> Vec<Event> {
+        #[cfg(windows)]
+        if !bytes.is_empty() {
+            self.pending_win32_surrogate = None;
+        }
         let events = self.parser.parse_as_vec(bytes, maybe_more);
         self.convert_events(events, modifiers)
     }
@@ -581,9 +582,24 @@ impl WindowsVtInputConverter {
 }
 
 #[cfg(any(windows, test))]
+fn decode_utf16_unit(pending: &mut Option<u16>, unit: u16) -> Option<char> {
+    let high = pending.take();
+    match unit {
+        0xD800..=0xDBFF => {
+            *pending = Some(unit);
+            None
+        }
+        0xDC00..=0xDFFF => char::decode_utf16([high?, unit]).next()?.ok(),
+        _ => char::from_u32(unit.into()),
+    }
+}
+
+#[cfg(any(windows, test))]
 enum VtReport {
     Partial,
     Complete(Event),
+    #[cfg(windows)]
+    Win32Key(windows_terminal_events::Win32KeyReport),
     SgrMouse(u16),
     Unrecognized,
 }
@@ -624,15 +640,16 @@ const KEYPAD_CODES: &[(&[u8], KeyCode)] = &[
 
 #[cfg(any(windows, test))]
 fn decode_vt_report(pending: &[u8], native_modifiers: KeyModifiers) -> VtReport {
+    if pending.len() > MAX_VT_REPORT_LEN {
+        return VtReport::Unrecognized;
+    }
     match pending {
         FOCUS_LOST_REPORT => return VtReport::Complete(Event::FocusLost),
         FOCUS_GAINED_REPORT => return VtReport::Complete(Event::FocusGained),
         b"\x1b" | b"\x1b[" => return VtReport::Partial,
         _ => {}
     }
-    if let Some(report) = pending.strip_prefix(SGR_MOUSE_REPORT_PREFIX)
-        && pending.len() <= MAX_SGR_MOUSE_REPORT_LEN
-    {
+    if let Some(report) = pending.strip_prefix(SGR_MOUSE_REPORT_PREFIX) {
         if matches!(report.last(), None | Some(b'0'..=b'9' | b';')) {
             return VtReport::Partial;
         }
@@ -647,10 +664,16 @@ fn decode_vt_report(pending: &[u8], native_modifiers: KeyModifiers) -> VtReport 
     let Some(report) = pending.strip_prefix(b"\x1b[") else {
         return VtReport::Unrecognized;
     };
+    // Win32 keys, Kitty keys and bracketed paste share numeric CSI prefixes.
+    if matches!(report.last(), Some(b'0'..=b'9' | b';')) {
+        return VtReport::Partial;
+    }
+    #[cfg(windows)]
+    if let Some(params) = report.strip_suffix(b"_") {
+        return windows_terminal_events::Win32KeyReport::parse(params)
+            .map_or(VtReport::Unrecognized, VtReport::Win32Key);
+    }
     for &(digits, key) in KEYPAD_CODES {
-        if digits.starts_with(report) {
-            return VtReport::Partial;
-        }
         if let Some(suffix) = report.strip_prefix(digits) {
             return decode_keypad_suffix(key, suffix, native_modifiers);
         }
@@ -669,9 +692,6 @@ fn decode_keypad_suffix(key: KeyCode, suffix: &[u8], native_modifiers: KeyModifi
                 return VtReport::Unrecognized;
             };
             value - 1
-        }
-        [b';', digits @ ..] if digits.len() <= 3 && digits.iter().all(u8::is_ascii_digit) => {
-            return VtReport::Partial;
         }
         _ => return VtReport::Unrecognized,
     };
@@ -1196,7 +1216,7 @@ mod windows_terminal_events {
 
             self.converter.clear_pending_utf16_surrogate();
             if !self.converter.bracketed_paste_active
-                && let Some(event) = native_key_event(key)
+                && let Some(event) = native_key_event(key.wVirtualKeyCode, key.dwControlKeyState)
             {
                 events.extend(std::iter::repeat_n(
                     Event::Key(event),
@@ -1320,16 +1340,78 @@ mod windows_terminal_events {
             .min(DWORD::MAX as u128) as DWORD
     }
 
-    fn native_key_event(key: &KEY_EVENT_RECORD) -> Option<KeyEvent> {
-        let mut code = native_key_code(key.wVirtualKeyCode)?;
-        let modifiers = windows_control_key_modifiers(key.dwControlKeyState);
-        if code == KeyCode::Tab && modifiers.contains(KeyModifiers::SHIFT) {
-            code = KeyCode::BackTab;
+    pub(super) struct Win32KeyReport {
+        virtual_key: u16,
+        unicode: u16,
+        key_down: bool,
+        control_state: DWORD,
+    }
+
+    impl Win32KeyReport {
+        // ConPTY win32-input-mode: CSI Vk ; Sc ; Uc ; Kd ; Cs ; Rc _
+        pub(super) fn parse(params: &[u8]) -> Option<Self> {
+            let mut parts = std::str::from_utf8(params).ok()?.split(';');
+            let mut fields = [0, 0, 0, 0, 0, 1];
+            for value in &mut fields {
+                let field = parts.next()?;
+                if !field.is_empty() {
+                    *value = field.parse::<u32>().ok()?;
+                }
+            }
+            let [vk, scan, unicode, down, control_state, repeat] = fields;
+            // Only a key-down report produces a press. Never expand a repeat
+            // count from a terminal sequence into a burst of TUI actions.
+            if parts.next().is_some()
+                || scan > u32::from(u16::MAX)
+                || down > 1
+                || repeat > u32::from(u16::MAX)
+            {
+                return None;
+            }
+            Some(Self {
+                virtual_key: vk.try_into().ok()?,
+                unicode: unicode.try_into().ok()?,
+                key_down: down == 1,
+                control_state,
+            })
         }
-        Some(KeyEvent::new_with_kind(
-            code,
-            modifiers,
-            KeyEventKind::Press,
+
+        pub(super) fn into_event(self, surrogate: &mut Option<u16>) -> Option<KeyEvent> {
+            if !self.key_down {
+                return None;
+            }
+            if let Some(key) = native_key_event(self.virtual_key, self.control_state) {
+                *surrogate = None;
+                return Some(key);
+            }
+
+            // Decode translated text directly. A reported Escape must never
+            // become the prefix of another terminal sequence.
+            let ch = decode_utf16_unit(surrogate, self.unicode)?;
+            let modifiers = windows_control_key_modifiers(self.control_state);
+            let code = match ch {
+                '\0'..='\x1f'
+                    if modifiers.contains(KeyModifiers::CONTROL)
+                        && (0x41..=0x5a).contains(&self.virtual_key) =>
+                {
+                    KeyCode::Char((self.virtual_key as u8 as char).to_ascii_lowercase())
+                }
+                '\x08' | '\x7f' => KeyCode::Backspace,
+                '\t' => KeyCode::Tab,
+                '\r' | '\n' => KeyCode::Enter,
+                '\x1b' => KeyCode::Esc,
+                '\0' if self.virtual_key == winuser::VK_SPACE as u16 => KeyCode::Char(' '),
+                ch if ch.is_control() => return None,
+                ch => KeyCode::Char(ch),
+            };
+            Some(apply_native_key_modifiers(code.into(), modifiers))
+        }
+    }
+
+    fn native_key_event(virtual_key: u16, state: DWORD) -> Option<KeyEvent> {
+        Some(apply_native_key_modifiers(
+            native_key_code(virtual_key)?.into(),
+            windows_control_key_modifiers(state),
         ))
     }
 
@@ -1510,6 +1592,140 @@ mod windows_terminal_events {
             assert!(events.is_empty());
             reader.convert_key_record(&enter, &mut events);
             assert_eq!(events, [Event::Key(KeyCode::Enter.into())]);
+        }
+
+        #[test]
+        fn windows_vt_win32_backspace_survives_split_reads_and_ignores_release() {
+            let mut reader = idle_reader();
+            let mut events = Vec::new();
+            send_keys(&mut reader, "\x1b[8;14;", &mut events);
+            assert!(events.is_empty());
+            assert!(!reader.poll(Duration::ZERO).unwrap());
+            send_keys(&mut reader, "8;1;0;1_\x1b[8;14;8;0;0;1_", &mut events);
+            assert!(!reader.poll(VT_INPUT_GAP).unwrap());
+            assert_eq!(events, [Event::Key(KeyCode::Backspace.into())]);
+        }
+
+        #[test]
+        fn windows_vt_win32_keys_use_translated_text_and_native_shortcuts() {
+            let mut reader = idle_reader();
+            let mut events = Vec::new();
+            for (report, code, modifiers) in [
+                (
+                    "\x1b[65;30;97;1;32;1_",
+                    KeyCode::Char('a'),
+                    KeyModifiers::NONE,
+                ),
+                (
+                    "\x1b[69;18;233;1;0;1_",
+                    KeyCode::Char('é'),
+                    KeyModifiers::NONE,
+                ),
+                (
+                    "\x1b[67;46;3;1;8;1_",
+                    KeyCode::Char('c'),
+                    KeyModifiers::CONTROL,
+                ),
+                (
+                    "\x1b[72;35;8;1;4;1_",
+                    KeyCode::Char('h'),
+                    KeyModifiers::CONTROL,
+                ),
+                ("\x1b[9;15;9;1;16;1_", KeyCode::BackTab, KeyModifiers::SHIFT),
+                ("\x1b[13;28;13;1;16;1_", KeyCode::Enter, KeyModifiers::SHIFT),
+                ("\x1b[37;75;0;1;257;1_", KeyCode::Left, KeyModifiers::ALT),
+                ("\x1b[46;83;0;1;256;1_", KeyCode::Delete, KeyModifiers::NONE),
+                ("\x1b[123;;0;1;;_", KeyCode::F(12), KeyModifiers::NONE),
+                ("\x1b[27;1;27;1;0;1_", KeyCode::Esc, KeyModifiers::NONE),
+                ("\x1b[8;14;8;1;0;5_", KeyCode::Backspace, KeyModifiers::NONE),
+            ] {
+                send_keys(&mut reader, report, &mut events);
+                assert_eq!(
+                    events,
+                    [Event::Key(KeyEvent::new(code, modifiers))],
+                    "{report:?}"
+                );
+                events.clear();
+            }
+            // A release, a modifier alone, and an unknown non-text key.
+            send_keys(
+                &mut reader,
+                "\x1b[65;30;97;0;0;1_\x1b[16;42;0;1;16;1_\x1b[255;0;0;1;0;1_",
+                &mut events,
+            );
+            events.extend(reader.converter.flush());
+            assert!(events.is_empty());
+        }
+
+        #[test]
+        fn windows_vt_win32_surrogates_span_key_reports_but_not_unrelated_text() {
+            let mut reader = idle_reader();
+            let mut events = Vec::new();
+            let high = "\x1b[0;0;55357;1;0;1_\x1b[0;0;55357;0;0;1_";
+            let low = "\x1b[0;0;56832;1;0;1_\x1b[0;0;56832;0;0;1_";
+            send_keys(&mut reader, high, &mut events);
+            assert!(events.is_empty());
+            send_keys(&mut reader, low, &mut events);
+            send_keys(&mut reader, high, &mut events);
+            send_keys(&mut reader, "x", &mut events);
+            send_keys(&mut reader, low, &mut events);
+            events.extend(reader.converter.flush());
+            assert_eq!(
+                events,
+                [
+                    Event::Key(KeyCode::Char('😀').into()),
+                    Event::Key(KeyCode::Char('x').into()),
+                ]
+            );
+        }
+
+        #[test]
+        fn windows_vt_win32_keys_preserve_paste_literal_text_and_event_order() {
+            let mut converter = WindowsVtInputConverter::new();
+            let report = "\x1b[8;14;8;1;0;1_";
+            let input = format!("x\x1b[200~{report}\x1b[201~{report}\x1b[57400;129u\x1b[O");
+            assert_eq!(
+                converter.parse_bytes(input.as_bytes(), false),
+                [
+                    Event::Key(KeyCode::Char('x').into()),
+                    Event::Paste(report.to_owned()),
+                    Event::Key(KeyCode::Backspace.into()),
+                    Event::Key(KeyCode::Char('1').into()),
+                    Event::FocusLost,
+                ]
+            );
+            let literal = &report[1..];
+            assert_eq!(
+                converter.parse_bytes(literal.as_bytes(), false),
+                literal
+                    .chars()
+                    .map(|ch| Event::Key(KeyCode::Char(ch).into()))
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        #[test]
+        fn windows_vt_win32_invalid_reports_fall_back_without_losing_the_next_key() {
+            for invalid in [
+                "\x1b[8_",
+                "\x1b[8;14;8;2;0;1_",
+                "\x1b[8;14;8;1;0;1;2_",
+                "\x1b[8;14;65536;1;0;1_",
+                "\x1b[1;5A",
+            ] {
+                let mut converter = WindowsVtInputConverter::new();
+                let mut expected =
+                    converter.parse_termwiz_bytes(invalid.as_bytes(), false, KeyModifiers::NONE);
+                expected.push(Event::Key(KeyCode::Backspace.into()));
+                let input = format!("{invalid}\x1b[8;14;8;1;0;1_");
+                assert_eq!(converter.parse_bytes(input.as_bytes(), false), expected);
+            }
+            let mut converter = WindowsVtInputConverter::new();
+            converter.parse_bytes(
+                format!("\x1b[{}", "1".repeat(MAX_VT_REPORT_LEN)).as_bytes(),
+                true,
+            );
+            assert!(converter.pending_vt_report.is_empty());
         }
 
         #[test]

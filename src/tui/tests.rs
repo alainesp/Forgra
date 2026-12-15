@@ -37127,6 +37127,27 @@ async fn large_composer_paste_collapses_until_plain_enter_submits_full_prompt() 
     active.cancellation_token.cancel();
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_vt_win32_backspace_edits_the_prompt_once_per_press() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let mut converter = WindowsVtInputConverter::new();
+    app.composer.prompt = "abc".to_owned();
+    app.composer.cursor = app.composer.prompt.len();
+    for expected in ["ab", "a"] {
+        let mut events = Vec::new();
+        for unit in "\x1b[8;14;8;1;0;1_\x1b[8;14;8;0;0;1_".encode_utf16() {
+            events.extend(converter.parse_utf16_unit(unit, KeyModifiers::NONE, true));
+        }
+        events.extend(converter.flush());
+        handle_terminal_event_batch_direct(&mut app, &app_tx, &log_tx, events, Instant::now())
+            .unwrap();
+        assert_eq!(app.composer.prompt, expected);
+        assert_eq!(app.composer.cursor, expected.len());
+    }
+}
+
 #[test]
 fn windows_vt_keypad_types_arithmetic_into_prompt() {
     let (_temp, root) = temp_root();

@@ -232,7 +232,6 @@ Read-only. Never ask follow-up questions. Separate facts from assumptions. Never
 Return TriageClassificationResult V2."#;
 
 pub(crate) mod blocked_worktree;
-mod rust_format;
 mod types;
 pub(crate) use self::types::SubtaskGroupExecutionMode;
 pub use self::types::{PreparedSubtaskGroup, SubtaskSpec, TaskControl, TaskEvent, TaskOutcome};
@@ -3512,37 +3511,6 @@ impl TaskRunner {
                 input: validation_input.as_ref(),
             };
             let validated = validate_response(step, &response, &validation_context);
-            if validated.is_ok()
-                && step.mode == StepMode::Mutating
-                && step.format_edited_rust_files
-                && let Some((checks, commands)) = scheduled_checks(graph, metadata)
-            {
-                let inherited_patch = metadata
-                    .parent_subtask
-                    .as_ref()
-                    .map(|_| store.inherited_patch_path());
-                rust_format::format_edited_files(
-                    run_worktree,
-                    process_cwd,
-                    inherited_patch.as_deref(),
-                    commands,
-                    step_timeout_or_default(checks),
-                    &options.project_environment,
-                    &control.cancellation_token,
-                    |note| {
-                        store.append_attempt_transcript_event(
-                            &step.id,
-                            attempt,
-                            &TranscriptEvent::tool_output(
-                                Some("forgra/rust-format".into()),
-                                Some("cargo fmt".into()),
-                                note,
-                            ),
-                        )
-                    },
-                )
-                .await?;
-            }
             match validated.and_then(|mut output| {
                 if step.mode == StepMode::Mutating {
                     let value = output.as_json()?.clone();
@@ -7443,7 +7411,7 @@ fn should_run_step(metadata: &TaskMetadata, step_id: &str, retry_step: Option<&s
 fn scheduled_checks<'a>(
     graph: &'a WorkflowGraph,
     metadata: &'a TaskMetadata,
-) -> Option<(&'a Step, &'a [Vec<String>])> {
+) -> Option<&'a [Vec<String>]> {
     let checks = graph.step("checks").or_else(|| {
         let mut steps = graph
             .steps()
@@ -7456,12 +7424,11 @@ fn scheduled_checks<'a>(
         return None;
     };
     should_run_step(metadata, &checks.id, None).then(|| {
-        let commands = metadata
+        metadata
             .runtime_options
             .as_ref()
             .and_then(|options| options.run_check_commands_for_step(&checks.id))
-            .unwrap_or(commands);
-        (checks, commands)
+            .unwrap_or(commands)
     })
 }
 
@@ -9828,7 +9795,7 @@ fn apply_subtask_parent_patch_to_worktree(
     let parent_store = ArtifactStore::find_from(&store.storage_base()?, parent.parent_task_id)?;
     let patch_path = parent_store.final_patch_path();
     // Siblings may replace the aggregate as soon as it has been read. Keep the
-    // very same snapshot for replay and for formatting, including an empty baseline.
+    // same snapshot for replay and recovery, including an empty baseline.
     let patch = read_optional_preflight_patch(&patch_path)?.unwrap_or_default();
     let inherited = store.inherited_patch_path();
     crate::artifacts::write_atomic_text(&inherited, &patch)?;
@@ -10422,7 +10389,7 @@ fn catalog_step_prompt(
     values.insert("required_artifacts", required_artifacts.clone());
     if id == "workflow.plan_implement_review.implement"
         && include_scheduled_checks
-        && let Some((_, commands)) = scheduled_checks(graph, &metadata)
+        && let Some(commands) = scheduled_checks(graph, &metadata)
     {
         values.insert(
             "check_commands",
@@ -11540,8 +11507,6 @@ fn next_diff_name_status_field(fields: &[&[u8]], index: &mut usize, label: &str)
 
 #[cfg(test)]
 mod tests {
-    mod rust_format;
-
     use std::collections::{BTreeMap, VecDeque};
     use std::fs;
     use std::io::Write as _;
@@ -15810,6 +15775,88 @@ mod tests {
         assert!(format!("{error:#}").contains("not parent target"));
     }
 
+    fn implementation_edit(path: &str, contents: &str) -> FakeAction {
+        FakeAction::json_with_effects(
+            json!({
+                "changed_files": [],
+                "summary": "Edited file",
+                "validation_summary": "Scheduled Checks"
+            }),
+            [FakeEffect::write_file(path.into(), contents.into())],
+        )
+    }
+
+    fn builtin_with_edits(edits: Vec<FakeAction>) -> (TaskRunner, Arc<FakeHarnessAdapter>) {
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("plan".into(), vec![FakeAction::text("Edit file".into())]),
+            ("implement".into(), edits),
+            (
+                "review".into(),
+                vec![FakeAction::json(json!({"blockers": []}))],
+            ),
+            (
+                "git".into(),
+                vec![FakeAction::json(commit_message_value("Apply edits"))],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake.clone())
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        (runner, fake)
+    }
+
+    #[tokio::test]
+    async fn parallel_subtask_restores_its_original_inherited_patch_after_plan() {
+        for inherited in [false, true] {
+            let (_temp, target) = temp_git_repo();
+            let edit = implementation_edit("child.txt", "child\n");
+            let (runner, _) = builtin_with_edits(vec![edit]);
+            let child = SubtaskSpec::new(
+                "child",
+                "plan_implement_review",
+                workflow_input(&target, "child edit"),
+            );
+            let children = vec![child.clone(), child];
+            let group = runner
+                .prepare_parallel_subtask_group("parent", target.clone(), children)
+                .unwrap();
+            let parent = ArtifactStore::open(&target, group.parent.task_id).unwrap();
+            let readme = target.join("README.md");
+            let original = fs::read(&readme).unwrap();
+            if inherited {
+                fs::write(&readme, "inherited\n").unwrap();
+            }
+            let baseline = GitRepo::diff_binary(&target).unwrap();
+            parent.write_final_patch(&baseline).unwrap();
+            fs::write(&readme, "later sibling\n").unwrap();
+            let sibling_patch = GitRepo::diff_binary(&target).unwrap();
+            fs::write(&readme, original).unwrap();
+
+            let id = group.children[0].task_id;
+            let plan = runner.resume(&target, id).await.unwrap();
+            assert_eq!(plan.status, TaskStatus::WaitingForUser);
+            let store = ArtifactStore::open(&target, id).unwrap();
+            let snapshot = fs::read_to_string(store.inherited_patch_path()).unwrap();
+            assert_eq!(snapshot, baseline);
+
+            // Force recovery to restore the snapshot even if the checkout was retained.
+            let metadata = store.read_metadata().unwrap();
+            let worktree = metadata.step("plan").unwrap().worktree.as_ref().unwrap();
+            fs::write(worktree.join("README.md"), "discard this edit\n").unwrap();
+            parent.write_final_patch(&sibling_patch).unwrap();
+            accept_plan_approval(&target, id, "plan").unwrap();
+            let implement = runner.resume(&target, id).await.unwrap();
+            assert_eq!(implement.status, TaskStatus::WaitingForUser);
+            let patch = fs::read_to_string(store.patch_path("implement")).unwrap();
+            assert!(patch.contains("+child\n"), "{patch}");
+            assert!(!patch.contains("later sibling"), "{patch}");
+            if inherited {
+                assert!(patch.contains("+inherited\n"), "{patch}");
+            } else {
+                assert!(!patch.contains("README.md"), "{patch}");
+            }
+        }
+    }
+
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn subtask_children_use_cumulative_patches_and_queue_parent_only_when_complete() {
@@ -19762,6 +19809,55 @@ exit 1
                 .contains("mutating step 'git' edited paths outside its allowed scope: src.rs")),
             "{git:?}"
         );
+    }
+
+    const UNFORMATTED_RUST: &str = "pub fn answer( )->u8{42}\n";
+
+    fn crate_with_format_check() -> (TempDir, Utf8PathBuf, TaskOptions) {
+        let (temp, target) = temp_git_repo();
+        fs::write(
+            target.join("Cargo.toml"),
+            "[workspace]\n[package]\nname = 'fixture'\nversion = '0.1.0'\nedition = '2024'\n",
+        )
+        .unwrap();
+        fs::create_dir(target.join("src")).unwrap();
+        fs::write(target.join("src/lib.rs"), "").unwrap();
+        commit_all(&target, "Seed crate");
+        let options = TaskOptions::with_run_check_commands([(
+            "checks".into(),
+            vec![["cargo", "fmt", "--check"].map(str::to_owned).to_vec()],
+        )]);
+        (temp, target, options)
+    }
+
+    #[tokio::test]
+    async fn implement_captures_unformatted_rust_before_checks() {
+        let (_temp, target, options) = crate_with_format_check();
+        let edit = implementation_edit("src/lib.rs", UNFORMATTED_RUST);
+        let (runner, _) = builtin_with_edits(vec![edit]);
+        let plan = ("plan".into(), StepAutomationMode::Automatic);
+        let task = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "add function"),
+                1,
+                TaskControl::default(),
+                options.with_step_automation_overrides([plan]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(task.status, TaskStatus::WaitingForUser);
+        let store = ArtifactStore::open(&target, task.task_id).unwrap();
+        let patch = fs::read_to_string(store.patch_path("implement")).unwrap();
+        assert!(patch.contains(&format!("+{UNFORMATTED_RUST}")), "{patch}");
+        let output = store.read_artifact("implement").unwrap();
+        assert_eq!(output["changed_files"], json!(["src/lib.rs"]));
+        assert_eq!(
+            output["file_line_stats"],
+            json!([{"path": "src/lib.rs", "added": 1, "deleted": 0, "modified": 0}])
+        );
+        let transcript = fs::read_to_string(store.step_transcript_path("implement")).unwrap();
+        assert!(!transcript.contains("forgra/rust-format"));
     }
 
     #[tokio::test]
@@ -23966,6 +24062,44 @@ exit 1
                 .status,
             StepStatus::WaitingForUser
         );
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn cargo_fmt_check_failure_automatically_reworks_unformatted_rust() {
+        let (_temp, target, options) = crate_with_format_check();
+        let corrected = "pub fn answer() -> u8 {\n    42\n}\n";
+        let (runner, fake) = builtin_with_edits(vec![
+            implementation_edit("src/lib.rs", UNFORMATTED_RUST),
+            implementation_edit("src/lib.rs", corrected),
+        ]);
+        let task = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "add function"),
+                1,
+                TaskControl::default(),
+                options.with_automation(TaskAutomationMode::Automatic),
+            )
+            .await
+            .unwrap();
+        assert_eq!(task.status, TaskStatus::Completed);
+        assert_eq!(
+            fake.calls(),
+            ["plan", "implement", "implement", "review", "git"]
+        );
+        let store = ArtifactStore::open(&target, task.task_id).unwrap();
+        assert_archived_attempt_contains(&store, "implement", 1, "patch.patch", UNFORMATTED_RUST);
+        let reworks = store.check_reworks_for_step("checks").unwrap();
+        assert_eq!(reworks.len(), 1);
+        assert!(reworks[0].automatic);
+        assert_eq!(reworks[0].checks["passed"], false);
+        let stdout = reworks[0].checks["commands"][0]["stdout"].as_str().unwrap();
+        assert!(stdout.contains(UNFORMATTED_RUST.trim_end()), "{stdout}");
+        let patch = fs::read_to_string(store.patch_path("implement")).unwrap();
+        let expected = "+pub fn answer() -> u8 {\n+    42\n+}";
+        assert!(patch.contains(expected), "{patch}");
+        assert_eq!(store.read_artifact("checks").unwrap()["passed"], true);
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]

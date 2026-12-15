@@ -49,14 +49,6 @@ impl ProjectCommandEnvironment {
     }
 
     #[cfg(test)]
-    pub(crate) fn for_test_variable(key: &str, value: OsString) -> Self {
-        Self {
-            variables: vec![(key.to_owned(), value)],
-            ..Default::default()
-        }
-    }
-
-    #[cfg(test)]
     pub(crate) fn for_test_fingerprint(fingerprint: &str) -> Self {
         Self {
             variables: vec![(

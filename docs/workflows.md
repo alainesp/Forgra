@@ -44,11 +44,9 @@ The built-in Checks tool starts with an empty command list and a 30-minute timeo
 
 To change workflow checks, select `plan_implement_review` in the [TUI composer](tui.md#composer-workflows) and click the **Checks** title. Select a command to edit it or choose **Add command**. Press `Enter` to save each command. Use the delete icon to remove a command. Launch a fresh task from the composer to run the revised checks.
 
-New `plan_implement_review` graphs save `format_edited_rust_files` on Implement. After a valid Implement response, including during rework, the runner looks for `cargo fmt --check` or `cargo fmt -- --check` in the Checks step. It honors `--all`, `-p` or `--package`, and worktree-contained `--manifest-path` selectors. Saved graphs without the setting default to `false`.
+After validating an Implement response, Forgra captures the patch, changed files, and line statistics directly from the worktree. This applies to new attempts, resumes, retries, and rework, including tasks saved with automatic Rust formatting enabled. Forgra ignores the old setting.
 
-When the Git diff includes added or edited regular Rust files, the runner creates a private source copy beside the task worktree. This preserves ancestor rustfmt configuration. The copy includes Git-ignored Rust modules and preserves links to sources inside the worktree. From the mirrored task directory, Cargo uses the project environment and emits formatted source to stdout. Forgra applies the result only to edited files in Cargo’s selected scope, then records the patch and line statistics.
-
-The Implement transcript records how many files changed or why formatting was skipped. Before invoking rustfmt, Forgra checks every selected Cargo target, including declared local dependencies for `--all`. If a target is outside the copy or a formatter configuration link cannot be mirrored safely, formatting is skipped. A formatter error or timeout also leaves the original edits available to Checks. Cancellation stops the task. Scheduled Checks still run the saved commands and can report existing formatting issues in untouched files.
+If Checks includes `cargo fmt --check`, it runs against the edits as submitted. A formatting failure follows the usual check-failure recovery path. Automatic rework can send the failure back to Implement to correct the edits before Checks runs again.
 
 Newly prepared Ask tasks use the built-in `workflow.ask.ask` template unless a project override in `.forgra/prompts.json` takes precedence. The template places the user's text verbatim under `## User Prompt`, followed by `## Constraints` (read only, no repository edits) and `## Output Contract` (a non-empty Markdown answer). Resumed and retried tasks use the template frozen at preparation.
 

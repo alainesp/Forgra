@@ -2,6 +2,7 @@ mod antigravity;
 mod antigravity_limits;
 mod banked_reset;
 mod question_dialogs;
+mod step_preview;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -2430,7 +2431,7 @@ fn dashboard_task_delivery_queue_item_keeps_old_apply_ready_run_visible() {
 }
 
 #[test]
-fn archived_task_card_double_click_and_step_click_open_task_output() {
+fn archived_task_card_double_click_opens_output_and_completed_step_previews_it() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
     let mut fresh = dashboard_recent_task(&root, "fresh-dashboard", TaskStatus::Completed);
@@ -2497,6 +2498,22 @@ fn archived_task_card_double_click_and_step_click_open_task_output() {
         step.area.y,
     ));
 
+    let text = render_to_text(&mut app, 140, 36);
+    assert!(text.contains("Result unavailable"), "{text}");
+    assert_eq!(
+        app.archived_task_card,
+        Some(TaskCardSelection::Recent(archived_id))
+    );
+    assert!(matches!(
+        active_tab_kind(&app),
+        Some(MainTabKind::Core(MainView::ArchivedTasks))
+    ));
+    let open = completion_result_button_hit(&app, CompletionResultDialogButton::OpenRun);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        open.area.x,
+        open.area.y,
+    ));
     assert!(matches!(
         active_tab_kind(&app),
         Some(MainTabKind::Task(tab)) if tab.task_id == archived_id
@@ -5778,7 +5795,7 @@ fn dashboard_step_output_click_opens_output_artifacts_for_step() {
 }
 
 #[test]
-fn dashboard_no_output_step_click_opens_default_task_output() {
+fn dashboard_no_output_step_preview_opens_default_task_output() {
     let (_temp, root) = temp_root();
     let mut metadata = TaskMetadata::new("mixed output", root.clone(), None, TaskKind::Workflow, 1);
     metadata.status = TaskStatus::Completed;
@@ -5861,6 +5878,9 @@ fn dashboard_no_output_step_click_opens_default_task_output() {
         review_hit.area.y,
     ));
 
+    let text = render_to_text(&mut app, 130, 25);
+    assert!(text.contains("Result unavailable"), "{text}");
+    app.handle_completion_result_dialog_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(
         active_tab_kind(&app),
         Some(MainTabKind::Task(tab))
@@ -11223,6 +11243,11 @@ mod review_rework {
         let frame = click(&mut app, id, 0, 140);
         assert!(frame.contains("result 9"), "{frame}");
         assert!(!frame.contains("harness-invocations.json"), "{frame}");
+        assert_eq!(
+            app.pending_completion_result_dialog().unwrap().execution,
+            Some(9)
+        );
+        app.handle_completion_result_dialog_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
         metadata.complete_step_execution(12, metadata.updated_at);
         metadata.status = TaskStatus::Running;
@@ -11262,6 +11287,7 @@ mod review_rework {
             "{frame}"
         );
         app.open_dashboard_step_output(TaskCardSelection::Recent(id), 2);
+        assert!(app.pending_completion_result_dialog().is_none());
         let frame = render_to_text(&mut app, 160, 60);
         assert!(
             frame.contains("Review rework/output.json") && frame.contains("fixed findings"),
@@ -11420,12 +11446,18 @@ mod review_rework {
         assert!(failure.reason.contains(REVIEW_REWORK));
         assert!(failure.reason.contains("edit failed"));
         app.step_failure_dialogs.clear();
+        show_dashboard_for_modal(&mut app);
         app.open_dashboard_step_output(TaskCardSelection::Recent(id), 0);
         let original = render_to_text(&mut app, 160, 60);
+        assert_eq!(
+            app.pending_completion_result_dialog().unwrap().execution,
+            Some(9)
+        );
         assert!(
             original.contains("result 9") && !original.contains("edit failed"),
             "{original}"
         );
+        app.handle_completion_result_dialog_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
         metadata.review_submission = None;
         metadata.status = TaskStatus::Completed;
@@ -11447,8 +11479,37 @@ mod review_rework {
             "{frame}"
         );
         app.open_archived_step_output(TaskCardSelection::Recent(id), 2);
+        assert_eq!(
+            app.pending_completion_result_dialog().unwrap().execution,
+            Some(12)
+        );
+        assert!(matches!(
+            app.pending_completion_result_dialog().unwrap().result,
+            CompletionResult::Unavailable(_)
+        ));
+        app.handle_completion_result_dialog_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let frame = render_to_text(&mut app, 160, 60);
         assert!(frame.contains("Review rework/transcript.md"), "{frame}");
+
+        write_json(
+            store.root().join("12-review-rework/output.json"),
+            &implementation_output("Addressed findings"),
+        )
+        .unwrap();
+        app.open_core_tab(MainView::ArchivedTasks);
+        app.open_archived_step_output(TaskCardSelection::Recent(id), 2);
+        let frame = render_to_text(&mut app, 160, 60);
+        assert!(
+            frame.contains("Addressed findings") && frame.contains("Validation summary"),
+            "{frame}"
+        );
+        app.handle_completion_result_dialog_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let state = app
+            .task_output_state_for_tab(app.active_tab_id().unwrap())
+            .unwrap();
+        assert!(
+            matches!(&state.entries[state.selected_output], TaskOutputEntry::File {path, ..} if path == "12-review-rework/output.json")
+        );
     }
 }
 
@@ -15457,7 +15518,7 @@ async fn completed_ask_run_enqueues_and_renders_markdown_result_dialog() {
     assert!(!text.contains("Explain the diff"), "{text}");
     assert!(text.contains("Result Heading"), "{text}");
     assert!(text.contains("markdown bullet"), "{text}");
-    assert!(text.contains("[ Open Task ]"), "{text}");
+    assert!(text.contains("[ View Artifacts ]"), "{text}");
     assert!(text.contains("[ Close ]"), "{text}");
     assert!(
         body.dialog_area.y > owner_card.area.y.saturating_add(owner_card.area.height),
@@ -15507,7 +15568,7 @@ fn completion_result_dialog_is_centered_when_dashboard_owner_is_unavailable() {
         .expect("completion result body");
 
     assert!(text.contains("Centered result"), "{text}");
-    assert!(text.contains("[ Open Task ]"), "{text}");
+    assert!(text.contains("[ View Artifacts ]"), "{text}");
     assert!(text.contains("[ Close ]"), "{text}");
     assert_eq!(
         body.dialog_area,

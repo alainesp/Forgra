@@ -342,11 +342,30 @@ pub(in crate::tui) struct CompletionResultDialogHits {
 }
 
 #[derive(Debug, Clone)]
+pub(in crate::tui) enum CompletionResult {
+    Markdown(String),
+    Implementation(ImplementationResult),
+    Tests(RunTestsResult),
+    Review(ReviewResultV3),
+    Git(crate::workflows::types::CommitMessage),
+    Json(String),
+    Unavailable(String),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::tui) struct TaskCardDialogOwner {
+    pub(in crate::tui) scope: TaskDetailHitScope,
+    pub(in crate::tui) selection: TaskCardSelection,
+}
+
+#[derive(Debug, Clone)]
 pub(in crate::tui) struct CompletionResultDialog {
     pub(in crate::tui) task_id: Uuid,
     pub(in crate::tui) step_id: String,
     pub(in crate::tui) title: String,
-    pub(in crate::tui) artifact: String,
+    pub(in crate::tui) execution: Option<u32>,
+    pub(in crate::tui) origin: Option<TaskCardDialogOwner>,
+    pub(in crate::tui) result: CompletionResult,
     pub(in crate::tui) body_scroll: usize,
 }
 

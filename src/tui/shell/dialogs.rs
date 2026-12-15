@@ -13,6 +13,8 @@ use ratatui::buffer::CellWidth;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+mod completion;
+
 const CONFIRM_LABEL: &str = "[ Confirm ]";
 const CANCEL_LABEL: &str = "[ Cancel ]";
 const CONFIRM_BUTTON_GAP: &str = "   ";
@@ -25,7 +27,7 @@ const STEP_FAILURE_DIALOG_MIN_WIDTH: u16 = 52;
 const STEP_FAILURE_DIALOG_MAX_WIDTH: u16 = 110;
 const STEP_FAILURE_DIALOG_MAX_HEIGHT: u16 = 32;
 const STEP_FAILURE_BODY_MAX_HEIGHT: u16 = 14;
-const COMPLETION_RESULT_OPEN_LABEL: &str = "[ Open Task ]";
+const COMPLETION_RESULT_OPEN_LABEL: &str = "[ View Artifacts ]";
 const COMPLETION_RESULT_CLOSE_LABEL: &str = "[ Close ]";
 const COMPLETION_RESULT_BUTTON_GAP: &str = "   ";
 const COMPLETION_RESULT_DIALOG_MIN_WIDTH: u16 = 56;
@@ -772,24 +774,40 @@ pub(in crate::tui) fn render_completion_result_dialog(
         icon_mode,
         anchor,
     } = options;
-    let width = area.width.saturating_sub(4).clamp(
-        COMPLETION_RESULT_DIALOG_MIN_WIDTH,
-        COMPLETION_RESULT_DIALOG_MAX_WIDTH,
-    );
-    let body_width = width.saturating_sub(6).max(1);
-    let body = completion_result_dialog_body(dialog, body_width, palette, icon_mode);
+    let width = area
+        .width
+        .saturating_sub(4)
+        .clamp(
+            COMPLETION_RESULT_DIALOG_MIN_WIDTH,
+            COMPLETION_RESULT_DIALOG_MAX_WIDTH,
+        )
+        .min(area.width);
+    let kind = TaskStepDialogKind::CompletionResult;
+    let padding = if width < kind.button_row_width() + 6 {
+        0
+    } else {
+        2
+    };
+    let body_width = width.saturating_sub(2 + 2 * padding).max(1);
+    let stacked = body_width < kind.button_row_width();
+    let body = dialog.result.body(body_width, palette, icon_mode);
     let rendered_row_count = body.row_count();
-    let centered_popup = completion_result_popup_rect(area, width, rendered_row_count);
+    let centered_popup =
+        completion_result_popup_rect(area, width, rendered_row_count + usize::from(stacked));
     let popup = anchored_or_centered_popup_rect(area, centered_popup, anchor.as_ref());
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
     frame.render_widget(Clear, popup);
 
-    let inner = inset_rect(inner_panel_rect(popup), 2, 1);
+    let inner = inset_rect(
+        inner_panel_rect(popup),
+        padding,
+        u16::from(popup.height >= 7),
+    );
     if inner.width == 0 || inner.height < 3 {
         return CompletionResultDialogHits::default();
     }
 
-    let button_y = inner.y.saturating_add(inner.height).saturating_sub(1);
+    let button_y = inner.bottom() - 1 - u16::from(stacked);
     let body_height = button_y
         .saturating_sub(inner.y)
         .saturating_sub(u16::from(button_y.saturating_sub(inner.y) > 1))
@@ -824,15 +842,47 @@ pub(in crate::tui) fn render_completion_result_dialog(
         palette,
     );
 
-    let button_areas = render_task_step_dialog_button_row(
-        frame,
-        inner,
-        button_y,
-        TaskStepDialogKind::CompletionResult,
-        focused_button == CompletionResultDialogButton::OpenRun,
-        focused_button == CompletionResultDialogButton::Close,
-        palette,
-    );
+    let open_focused = focused_button == CompletionResultDialogButton::OpenRun;
+    let button_areas = if stacked {
+        let mut button = |label: &str, y, focused, style| {
+            let width = inner.width.min(label.len() as u16);
+            let rect = Rect::new(
+                centered_paragraph_x(inner.x, inner.width, width),
+                y,
+                width,
+                1,
+            );
+            frame.render_widget(
+                Paragraph::new(label).style(dialog_button_style(focused, style, palette)),
+                rect,
+            );
+            rect
+        };
+        TaskStepDialogButtonRowAreas {
+            open_run: button(
+                kind.open_label(),
+                button_y,
+                open_focused,
+                primary_dialog_button_style(palette),
+            ),
+            secondary: button(
+                kind.secondary_label(),
+                button_y + 1,
+                !open_focused,
+                palette.muted_style(),
+            ),
+        }
+    } else {
+        render_task_step_dialog_button_row(
+            frame,
+            inner,
+            button_y,
+            kind,
+            open_focused,
+            !open_focused,
+            palette,
+        )
+    };
 
     CompletionResultDialogHits {
         buttons: vec![
@@ -1238,11 +1288,11 @@ fn completion_result_popup_rect(area: Rect, width: u16, rendered_row_count: usiz
     let available_height = area
         .height
         .saturating_sub(4)
-        .clamp(1, COMPLETION_RESULT_DIALOG_MAX_HEIGHT);
-    let desired_height = (rendered_row_count as u16).saturating_add(6);
-    let min_height = 8_u16.min(available_height);
-    let height = desired_height.clamp(min_height, available_height);
-    centered_rect(width, height, area)
+        .clamp(8, COMPLETION_RESULT_DIALOG_MAX_HEIGHT);
+    let desired_height = u16::try_from(rendered_row_count)
+        .unwrap_or(u16::MAX)
+        .saturating_add(6);
+    centered_rect(width, desired_height.clamp(8, available_height), area)
 }
 
 fn feature_suggestions_popup_rect(area: Rect, width: u16, rendered_row_count: usize) -> Rect {
@@ -1337,17 +1387,13 @@ fn audit_findings_title_line(
     title
 }
 
-fn completion_result_dialog_body(
-    dialog: &CompletionResultDialog,
+fn completion_markdown_body(
+    markdown: &str,
     body_width: u16,
     palette: ThemePalette,
     icon_mode: IconMode,
 ) -> SelectableDialogBody {
-    let lines = dialog
-        .artifact
-        .lines()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
+    let lines = markdown.lines().map(str::to_owned).collect::<Vec<_>>();
     SelectableDialogBody::from_markdown_preview(
         markdown_preview_text_with_source_map(
             &lines,
@@ -2148,16 +2194,15 @@ fn completion_result_dialog_for_run(run: &RecentTask) -> Option<CompletionResult
     if step.status != crate::artifacts::StepStatus::Completed {
         return None;
     }
-    let artifact = step.artifact.as_ref()?;
-    let artifact_text = fs::read_to_string(run.task_dir.join(artifact))
-        .unwrap_or_else(|error| format!("Could not read result artifact '{}': {error}", artifact));
-    Some(CompletionResultDialog {
-        task_id: run.metadata.id,
-        step_id: completion_step_id.to_owned(),
-        title: completion.title.to_owned(),
-        artifact: artifact_text,
-        body_scroll: 0,
-    })
+    step.artifact.as_ref()?;
+    let mut dialog = CompletionResultDialog::for_step(
+        run,
+        completion_step_id,
+        run.metadata.latest_step_execution(completion_step_id),
+        None,
+    );
+    dialog.title = completion.title.to_owned();
+    Some(dialog)
 }
 
 fn anchored_or_centered_popup_rect(
@@ -5205,12 +5250,9 @@ impl TuiApp {
                 let hit = self.layout.completion_result_body_hit.as_ref()?;
                 let identity = TaskStepDialogIdentity::from_dialog(dialog);
                 let target = task_step_body_selection_target(kind, &identity);
-                let body = completion_result_dialog_body(
-                    dialog,
-                    hit.text_area.width,
-                    self.palette,
-                    self.icon_mode,
-                );
+                let body = dialog
+                    .result
+                    .body(hit.text_area.width, self.palette, self.icon_mode);
                 let row_count = body.row_count();
                 Some((target, body, hit.text_area, hit.scroll, row_count))
             }
@@ -5354,7 +5396,13 @@ impl TuiApp {
     }
 
     fn restore_composer_focus_after_modal_dismissal(&mut self) {
-        if self.pending_modal_dialog_count() != 0 || self.composer.prompt.trim().is_empty() {
+        if self.pending_modal_dialog_count() == 0 {
+            self.restore_composer_draft_focus();
+        }
+    }
+
+    fn restore_composer_draft_focus(&mut self) {
+        if self.composer.prompt.trim().is_empty() {
             return;
         }
         self.focus_pane = FocusPane::Composer;
@@ -5561,24 +5609,37 @@ impl TuiApp {
     }
 
     fn dismiss_task_step_dialog(&mut self, kind: TaskStepDialogKind) {
+        let preview =
+            kind == TaskStepDialogKind::CompletionResult && self.visible_step_preview().is_some();
         let Some(identity) = self.remove_active_task_step_dialog(kind) else {
             return;
         };
         self.clear_removed_task_step_dialog_state(kind, &identity);
         self.sync_modal_dialog_reveal_override();
-        self.restore_composer_focus_after_modal_dismissal();
+        if preview && !self.modal_dialogs_visible() {
+            self.restore_composer_draft_focus();
+        } else {
+            self.restore_composer_focus_after_modal_dismissal();
+        }
     }
 
-    fn open_task_step_dialog_run(&mut self, kind: TaskStepDialogKind) {
+    fn open_task_step_dialog_run(&mut self, kind: TaskStepDialogKind, execution: Option<u32>) {
         let Some(identity) = self.remove_active_task_step_dialog(kind) else {
             return;
         };
         self.clear_removed_task_step_dialog_state(kind, &identity);
-        let step_id = self
-            .recent_task(identity.task_id)
-            .and_then(|run| run.metadata.review_edit(&identity.step_id))
-            .map_or(identity.step_id, |s| s.review_step.clone());
-        self.open_dashboard_task_step_output_tab(identity.task_id, &step_id);
+        match kind {
+            TaskStepDialogKind::CompletionResult => {
+                self.open_task_execution_output(identity.task_id, execution);
+            }
+            TaskStepDialogKind::StepFailure => {
+                let step_id = self
+                    .recent_task(identity.task_id)
+                    .and_then(|run| run.metadata.review_edit(&identity.step_id))
+                    .map_or(identity.step_id, |s| s.review_step.clone());
+                self.open_dashboard_task_step_output_tab(identity.task_id, &step_id);
+            }
+        }
         self.sync_modal_dialog_reveal_override();
     }
 
@@ -5839,7 +5900,7 @@ impl TuiApp {
     }
 
     fn open_step_failure_dialog_run(&mut self) {
-        self.open_task_step_dialog_run(TaskStepDialogKind::StepFailure);
+        self.open_task_step_dialog_run(TaskStepDialogKind::StepFailure, None);
     }
 
     pub(in crate::tui) fn handle_step_failure_dialog_key(&mut self, key: KeyEvent) {
@@ -5898,6 +5959,25 @@ impl TuiApp {
         self.set_task_step_dialog_scroll(TaskStepDialogKind::StepFailure, scroll);
     }
 
+    pub(in crate::tui) fn show_step_preview(&mut self, dialog: CompletionResultDialog) {
+        self.completion_result_dialogs
+            .retain(|pending| !pending.same_result(&dialog));
+        self.clear_dialog_button_focus();
+        self.clear_dialog_body_selection();
+        self.visible_non_question_modal = Some(completion_result_dialog_modal_key(&dialog));
+        self.completion_result_dialogs.push_front(dialog);
+    }
+
+    fn visible_step_preview(&self) -> Option<&CompletionResultDialog> {
+        let dialog = self.completion_result_dialogs.front()?;
+        let visible = match dialog.origin?.scope {
+            TaskDetailHitScope::Dashboard => self.dashboard_visible_in_any_pane(),
+            TaskDetailHitScope::ArchivedTasks => self.archived_tasks_visible_in_any_pane(),
+            TaskDetailHitScope::Tab => false,
+        };
+        visible.then_some(dialog)
+    }
+
     pub(in crate::tui) fn enqueue_completion_result_dialog_for_task(&mut self, task_id: Uuid) {
         let Some(dialog) = self
             .recent_task(task_id)
@@ -5905,7 +5985,13 @@ impl TuiApp {
         else {
             return;
         };
-        self.completion_result_dialogs.push_back(dialog);
+        if !self
+            .completion_result_dialogs
+            .iter()
+            .any(|d| d.same_result(&dialog))
+        {
+            self.completion_result_dialogs.push_back(dialog);
+        }
     }
 
     pub(in crate::tui) fn pending_completion_result_dialog(
@@ -5936,7 +6022,10 @@ impl TuiApp {
     }
 
     fn open_completion_result_dialog_run(&mut self) {
-        self.open_task_step_dialog_run(TaskStepDialogKind::CompletionResult);
+        let execution = self
+            .pending_completion_result_dialog()
+            .and_then(|d| d.execution);
+        self.open_task_step_dialog_run(TaskStepDialogKind::CompletionResult, execution);
     }
 
     pub(in crate::tui) fn handle_completion_result_dialog_key(&mut self, key: KeyEvent) {
@@ -7140,6 +7229,10 @@ impl TuiApp {
         if self.protected_user_question_key.is_some() {
             self.protected_user_question_key = None;
         }
+        if let Some(dialog) = self.visible_step_preview() {
+            self.visible_non_question_modal = Some(completion_result_dialog_modal_key(dialog));
+            return Some(VisibleModalDialog::CompletionResult);
+        }
 
         let confirmation_visible = self.confirmation_host_visible(dashboard_visible);
 
@@ -7206,6 +7299,9 @@ impl TuiApp {
         let confirmation_visible = self.confirmation_host_visible(dashboard_visible);
         if self.protected_user_question_dialog().is_some() {
             return Some(VisibleModalDialog::ProtectedUserQuestion);
+        }
+        if self.visible_step_preview().is_some() {
+            return Some(VisibleModalDialog::CompletionResult);
         }
         if let Some(latched) = self.visible_non_question_modal.as_ref()
             && self.visible_non_question_modal_backed(latched)
@@ -7314,6 +7410,10 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn modal_dialogs_visible(&self) -> bool {
+        if self.visible_step_preview().is_some() && self.protected_user_question_dialog().is_none()
+        {
+            return true;
+        }
         self.pending_modal_dialog_count() > 0
             && self.pending_modal_dialog_host_visible()
             && (self.modal_dialog_reveal_override || self.composer.prompt.trim().is_empty())

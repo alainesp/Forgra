@@ -24,12 +24,6 @@ fn queue_warning_parts(warning: &str) -> (&str, String, &str) {
     (prefix, format!("[ {label} ]"), rest)
 }
 
-#[derive(Debug, Clone, Copy)]
-struct TaskCardDialogOwner {
-    scope: TaskDetailHitScope,
-    selection: TaskCardSelection,
-}
-
 #[derive(Debug, Clone)]
 struct FooterRenderedField {
     view: LimitsView,
@@ -547,6 +541,13 @@ impl TuiApp {
     fn visible_task_card_dialog_owner(&mut self) -> Option<TaskCardDialogOwner> {
         if !self.modal_dialogs_visible() {
             return None;
+        }
+        if self.current_visible_modal_dialog() == Some(VisibleModalDialog::CompletionResult)
+            && let Some(origin) = self.pending_completion_result_dialog()?.origin
+        {
+            return self
+                .task_card_selection_present_in_frame_scope(origin.scope, origin.selection)
+                .then_some(origin);
         }
         if let Some(selection) = self.visible_dashboard_task_dialog_owner() {
             return Some(TaskCardDialogOwner {

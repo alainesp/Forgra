@@ -2507,8 +2507,7 @@ impl TuiApp {
         selection: TaskCardSelection,
         step_index: usize,
     ) {
-        self.selected_task_card = Some(selection);
-        self.open_task_card_step_output(selection, step_index);
+        self.open_task_card_step_output(TaskDetailHitScope::Dashboard, selection, step_index);
     }
 
     pub(super) fn open_archived_step_output(
@@ -2516,21 +2515,38 @@ impl TuiApp {
         selection: TaskCardSelection,
         step_index: usize,
     ) {
-        self.archived_task_card = Some(selection);
-        self.open_task_card_step_output(selection, step_index);
+        self.open_task_card_step_output(TaskDetailHitScope::ArchivedTasks, selection, step_index);
     }
 
-    fn open_task_card_step_output(&mut self, selection: TaskCardSelection, step_index: usize) {
+    fn open_task_card_step_output(
+        &mut self,
+        scope: TaskDetailHitScope,
+        selection: TaskCardSelection,
+        step_index: usize,
+    ) {
+        self.select_task_card_in_scope(scope, selection);
         if let TaskCardSelection::Session(session_id) = selection {
-            let _ = step_index;
             self.open_interactive_session_card(session_id);
             return;
         }
-        let Some((task_id, step_id)) = self.task_card_step_output_target(selection, step_index)
-        else {
+        let Some((run, step_id)) = self.task_card_step_output_target(selection, step_index) else {
             return;
         };
-        self.open_dashboard_task_step_output_tab(task_id, &step_id);
+        let presentation = ReviewPresentation::new(&run.metadata);
+        if let Some(step) = run.metadata.step(&step_id)
+            && presentation.state(step).0 == crate::artifacts::StepStatus::Completed
+        {
+            let execution = presentation.executions(&step_id).next_back();
+            let dialog = CompletionResultDialog::for_step(
+                run,
+                &step_id,
+                execution,
+                Some(TaskCardDialogOwner { scope, selection }),
+            );
+            self.show_step_preview(dialog);
+        } else {
+            self.open_dashboard_task_step_output_tab(run.metadata.id, &step_id);
+        }
     }
 
     pub(super) fn toggle_selected_dashboard_favorite(&mut self) {
@@ -2589,7 +2605,7 @@ impl TuiApp {
         &self,
         selection: TaskCardSelection,
         step_index: usize,
-    ) -> Option<(Uuid, String)> {
+    ) -> Option<(&RecentTask, String)> {
         let run = match selection {
             TaskCardSelection::Active(task_key) => self
                 .active_tasks
@@ -2604,7 +2620,7 @@ impl TuiApp {
             TaskCardSelection::Session(_) => None,
         }?;
         let step_id = dashboard_step_ids(run).get(step_index).cloned()?;
-        Some((run.metadata.id, step_id))
+        Some((run, step_id))
     }
 
     pub(super) fn open_selected_dashboard_terminal(&mut self) {

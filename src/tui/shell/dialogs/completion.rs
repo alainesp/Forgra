@@ -1,0 +1,174 @@
+use super::*;
+use crate::artifacts::{StepExecutionRecord, validate_json};
+use crate::path_containment::ContainmentRoots;
+use crate::workflows::types::validate_commit_message_contract;
+
+impl CompletionResultDialog {
+    pub(in crate::tui) fn for_step(
+        run: &RecentTask,
+        step_id: &str,
+        execution: Option<&StepExecutionRecord>,
+        origin: Option<TaskCardDialogOwner>,
+    ) -> Self {
+        let title = match step_id {
+            _ if execution.is_some_and(|e| e.step_id != step_id) => REVIEW_REWORK,
+            "ask" => "Ask",
+            "plan" => "Plan",
+            "implement" => "Implement",
+            "review" => "Review",
+            "git" => "Git",
+            _ => step_display_name(step_id),
+        };
+        let result = execution
+            .context("No execution was recorded for this step.")
+            .and_then(|execution| CompletionResult::load(run, execution))
+            .unwrap_or_else(|error| {
+                CompletionResult::Unavailable(format!("Result unavailable. {error:#}"))
+            });
+        Self {
+            task_id: run.metadata.id,
+            step_id: step_id.to_owned(),
+            execution: execution.map(|e| e.sequence),
+            origin,
+            title: title.to_owned(),
+            result,
+            body_scroll: 0,
+        }
+    }
+
+    pub(super) fn same_result(&self, other: &Self) -> bool {
+        self.task_id == other.task_id
+            && self.step_id == other.step_id
+            && self.execution == other.execution
+    }
+}
+
+impl CompletionResult {
+    fn load(run: &RecentTask, execution: &StepExecutionRecord) -> Result<Self> {
+        // A step's current artifact pointer can belong to a different Review cycle.
+        let id = execution.step_id.as_str();
+        let step = run.metadata.graph.as_ref().and_then(|graph| graph.step(id));
+        let dir = Utf8Path::new(&execution.execution_dir);
+        let markdown_name = if id == "plan" { "plan.md" } else { "output.md" };
+        let markdown = step.map_or_else(
+            || matches!(id, "ask" | "plan") || run.task_dir.join(dir).join(markdown_name).is_file(),
+            |step| step.artifact_format == StepArtifactFormat::Markdown,
+        );
+        let relative = dir.join(if markdown {
+            markdown_name
+        } else {
+            "output.json"
+        });
+        let roots =
+            ContainmentRoots::from_existing_dirs([(run.task_dir.as_path(), "task directory")])?;
+        let path =
+            roots.resolve_existing_relative_file(&run.task_dir, &relative, "result artifact")?;
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("Could not read result artifact '{relative}'"))?;
+        if text.trim().is_empty() {
+            bail!("Result artifact '{relative}' is empty.");
+        }
+        if markdown {
+            return Ok(Self::Markdown(text));
+        }
+        Self::parse_json(&text, step, id)
+            .with_context(|| format!("Invalid result artifact '{relative}'"))
+    }
+
+    fn parse_json(text: &str, step: Option<&Step>, id: &str) -> Result<Self> {
+        let value = serde_json::from_str(text)?;
+        if let Some(step) = step
+            && !step.output_schema.is_null()
+        {
+            validate_json(&value, &step.output_schema)
+                .map_err(|_| anyhow!("The result does not match the saved step schema."))?;
+        }
+        let title = match step {
+            Some(step) => step.output_type_title(),
+            None => match id {
+                "implement" => Some("ImplementationResult"),
+                "tests" => Some("RunTestsResult"),
+                "review" => Some("ReviewResultV3"),
+                "git" => Some("CommitMessage"),
+                _ => None,
+            },
+        };
+        Ok(match title {
+            Some("ImplementationResult") => {
+                let result: ImplementationResult = serde_json::from_value(value)?;
+                if result.summary.trim().is_empty() || result.validation_summary.trim().is_empty() {
+                    bail!("Implementation and validation summaries must be non-empty.");
+                }
+                Self::Implementation(result)
+            }
+            Some("RunTestsResult") => Self::Tests(serde_json::from_value(value)?),
+            Some("ReviewResultV3") => Self::Review(match step {
+                Some(step) => parse_review_artifact(step, value)?,
+                None => serde_json::from_value(value)?,
+            }),
+            Some("CommitMessage") => {
+                let message = serde_json::from_value(value)?;
+                validate_commit_message_contract(&message).map_err(anyhow::Error::msg)?;
+                Self::Git(message)
+            }
+            _ => Self::Json(serde_json::to_string_pretty(&value)?),
+        })
+    }
+
+    pub(super) fn body(
+        &self,
+        width: u16,
+        palette: ThemePalette,
+        icon_mode: IconMode,
+    ) -> SelectableDialogBody {
+        let text = match self {
+            Self::Markdown(markdown) => {
+                return completion_markdown_body(markdown, width, palette, icon_mode);
+            }
+            Self::Implementation(result) => implementation_checkpoint_body_text(result, palette),
+            Self::Tests(result) => {
+                let outcome = |passed| {
+                    if passed {
+                        Span::styled("Passed", palette.success)
+                    } else {
+                        Span::styled("Failed", palette.error)
+                    }
+                };
+                let mut text = Text::from(Line::from(outcome(result.passed)));
+                text.extend(Text::from(result.summary.clone()));
+                for command in &result.commands {
+                    let status = command.status_code.map_or_else(
+                        || " (no exit code)".to_owned(),
+                        |code| format!(" (exit {code})"),
+                    );
+                    text.push_line(Line::from(vec![
+                        outcome(command.success),
+                        Span::raw(status),
+                        Span::raw(format!("  {}", run_test_command_display(&command.command))),
+                    ]));
+                }
+                text
+            }
+            Self::Review(review) => {
+                let (verdict, icon, style) =
+                    review_checkpoint_verdict_parts(review, palette, icon_mode);
+                let mut text = Text::from(Line::styled(format!("{icon} {verdict}"), style));
+                for row in review.checklist() {
+                    text.push_line(Line::default());
+                    text.extend(Text::from(row.feedback()));
+                }
+                text
+            }
+            Self::Git(message) => {
+                let mut text = Text::from(Line::styled(message.subject.clone(), Modifier::BOLD));
+                if let Some(body) = &message.body {
+                    text.push_line(Line::default());
+                    text.extend(Text::from(body.clone()));
+                }
+                text
+            }
+            Self::Json(text) | Self::Unavailable(text) => Text::from(text.clone()),
+        };
+        SelectableDialogBody::from_exact_text(text, usize::from(width))
+    }
+}

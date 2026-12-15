@@ -990,10 +990,17 @@ impl TuiApp {
             }
             return;
         }
+        self.open_task_execution_output(task_id, target.map(|(sequence, _)| sequence));
+    }
+
+    pub(super) fn open_task_execution_output(&mut self, task_id: Uuid, sequence: Option<u32>) {
         let Some(tab_id) = self.open_dashboard_task_output_tab(task_id) else {
             return;
         };
-        if let Some((sequence, _)) = target {
+        // Selection scans the execution directory again. A reused tab may still
+        // cache the transcript-only list from before the result was written.
+        self.task_output_entries_cache.remove(&tab_id);
+        if let Some(sequence) = sequence {
             self.expand_execution_and_select_primary_output(tab_id, sequence);
         } else {
             self.select_default_task_output(tab_id);

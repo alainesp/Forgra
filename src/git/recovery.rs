@@ -41,7 +41,7 @@ fn working_paths(worktree: &Utf8Path) -> Result<BTreeSet<Utf8PathBuf>> {
         .collect()
 }
 
-fn has_non_directory_parent(root: &Utf8Path, path: &Utf8Path) -> bool {
+pub(super) fn has_non_directory_parent(root: &Utf8Path, path: &Utf8Path) -> bool {
     path.ancestors()
         .skip(1)
         .any(|p| fs::symlink_metadata(root.join(p)).is_ok_and(|m| !m.file_type().is_dir()))
@@ -323,18 +323,18 @@ fn restore_files(worktree: &Utf8Path, files: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
-fn remove_working_file(path: &Utf8Path) -> Result<()> {
+pub(super) fn remove_working_file(path: &Utf8Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileTypeExt;
         if fs::symlink_metadata(path)?.file_type().is_symlink_dir() {
-            return Ok(fs::remove_dir(path)?);
+            return fs::remove_dir(path);
         }
     }
-    Ok(fs::remove_file(path)?)
+    fs::remove_file(path)
 }
 
-fn validate_relative(path: &Utf8Path) -> Result<()> {
+pub(super) fn validate_relative(path: &Utf8Path) -> Result<()> {
     for component in path.components() {
         let Utf8Component::Normal(part) = component else {
             bail!("invalid recovery path {path}")
@@ -354,7 +354,7 @@ fn validate_relative(path: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_entry(source: &Utf8Path, dest: &Utf8Path) -> Result<()> {
+pub(super) fn copy_entry(source: &Utf8Path, dest: &Utf8Path) -> Result<()> {
     let meta = fs::symlink_metadata(source)?;
     fs::create_dir_all(dest.parent().context("missing recovery file parent")?)?;
     if meta.is_symlink() {

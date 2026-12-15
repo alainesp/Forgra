@@ -75,12 +75,21 @@ pub(crate) struct ProcessOptions<I> {
 }
 
 pub(crate) fn run_blocking_command(
-    mut command: StdCommand,
+    command: StdCommand,
     label: impl Into<String>,
     options: ProcessOptions<StdInstant>,
 ) -> Result<Output> {
+    run_blocking_command_with_stdin(command, label, options, Stdio::null())
+}
+
+pub(crate) fn run_blocking_command_with_stdin(
+    mut command: StdCommand,
+    label: impl Into<String>,
+    options: ProcessOptions<StdInstant>,
+    stdin: Stdio,
+) -> Result<Output> {
     let label = label.into();
-    configure_blocking_command(&mut command, options.termination);
+    configure_blocking_command(&mut command, options.termination, stdin);
     let child = command
         .spawn()
         .with_context(|| format!("running {label}"))?;
@@ -196,9 +205,13 @@ async fn wait_for_async_output(
     })
 }
 
-fn configure_blocking_command(command: &mut StdCommand, termination: ProcessTermination) {
+fn configure_blocking_command(
+    command: &mut StdCommand,
+    termination: ProcessTermination,
+    stdin: Stdio,
+) {
     command
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     configure_blocking_process_group(command, termination);
@@ -1170,7 +1183,7 @@ mod tests {
         command.env("FORGRA_BOUNDED_PROCESS_MARKER", &marker_path);
         let label = "blocking process tree test";
         let termination = ProcessTermination::ProcessTree;
-        configure_blocking_command(&mut command, termination);
+        configure_blocking_command(&mut command, termination, Stdio::null());
         let mut child = command.spawn().expect("spawn parent helper");
         let tree = BlockingProcessTree::attach(&child, label, termination);
         // The descendant inherits stdout. Its write handle keeps the pipe open while it lives.

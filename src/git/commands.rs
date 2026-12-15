@@ -1,13 +1,14 @@
 use std::ffi::OsStr;
 use std::future::Future;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use camino::Utf8Path;
 
 use crate::bounded_process::{
-    LOCAL_GIT_TIMEOUT, ProcessOptions, ProcessTermination, REMOTE_GIT_TIMEOUT, run_blocking_command,
+    LOCAL_GIT_TIMEOUT, ProcessOptions, ProcessTermination, REMOTE_GIT_TIMEOUT,
+    run_blocking_command_with_stdin,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -191,12 +192,36 @@ where
     run_git_command(command, &args)
 }
 
-fn run_git_command(mut command: Command, args: &[std::ffi::OsString]) -> Result<Output> {
+pub(super) fn git_with_input_file<const N: usize>(
+    cwd: &Utf8Path,
+    args: [&str; N],
+    input: std::fs::File,
+    index: Option<&Utf8Path>,
+) -> Result<()> {
+    let mut command = git_command(cwd);
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", git_env_path(index).as_ref());
+    }
+    command.args(args);
+    let args = args.map(std::ffi::OsString::from);
+    ensure_output_success(run_git_command_with_stdin(command, &args, input.into())?)?;
+    Ok(())
+}
+
+fn run_git_command(command: Command, args: &[std::ffi::OsString]) -> Result<Output> {
+    run_git_command_with_stdin(command, args, Stdio::null())
+}
+
+fn run_git_command_with_stdin(
+    mut command: Command,
+    args: &[std::ffi::OsString],
+    stdin: Stdio,
+) -> Result<Output> {
     if active_git_execution_context().is_none() {
-        return command.output().with_context(|| "running git");
+        return command.stdin(stdin).output().with_context(|| "running git");
     }
     let timeout = queue_git_timeout(args);
-    run_blocking_command(
+    run_blocking_command_with_stdin(
         command,
         git_command_label(args),
         ProcessOptions {
@@ -204,6 +229,7 @@ fn run_git_command(mut command: Command, args: &[std::ffi::OsString]) -> Result<
             timeout,
             termination: ProcessTermination::ChildOnly,
         },
+        stdin,
     )
     .with_context(|| "running git in queue context")
 }

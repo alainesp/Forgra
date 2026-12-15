@@ -103,6 +103,21 @@ pub(crate) fn dead_test_pid() -> u32 {
     }
 }
 
+pub(crate) fn supports_direct_tree_merge(root: &Utf8Path) -> bool {
+    crate::git::run_git_raw_at(
+        root,
+        [
+            "merge-tree",
+            "--write-tree",
+            "--merge-base=HEAD",
+            "HEAD",
+            "HEAD^{tree}",
+        ],
+    )
+    .unwrap()
+    .success
+}
+
 pub(crate) fn temp_git_repo() -> (TempDir, Utf8PathBuf) {
     let (temp, root) = temp_utf8_dir();
     for (path, contents) in fixtures::GIT_SEED {

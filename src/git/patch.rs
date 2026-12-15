@@ -1,17 +1,18 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::process::Stdio;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::artifacts::utf8_path_buf;
 
 use super::commands::{
-    GitCommandOutput, checked_git_output_with_index, git_command, run_git_at,
-    run_git_at_with_index, run_git_bytes_at, run_git_checked_at, run_git_raw_at, run_git_status_at,
+    GitCommandOutput, checked_git_output_with_index, git_command, git_output, git_with_input_file,
+    run_git_at, run_git_at_with_index, run_git_bytes_at, run_git_checked_at, run_git_raw_at,
+    run_git_status_at,
 };
 use super::repo::GitRepo;
 use super::status::{
@@ -44,6 +45,12 @@ impl fmt::Display for UntrackedPathCaptureBudgetExceeded {
 }
 
 impl std::error::Error for UntrackedPathCaptureBudgetExceeded {}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReplayPatch<'a> {
+    Text(&'a str),
+    File(&'a Utf8Path),
+}
 
 impl GitRepo {
     pub(crate) fn diff_binary(worktree: &Utf8Path) -> Result<String> {
@@ -141,6 +148,47 @@ impl GitRepo {
         })
     }
 
+    /// Only for isolated, freshly reset workflow and rehearsal worktrees.
+    pub(crate) fn replay_patch_at(
+        worktree: &Utf8Path,
+        target_head: &str,
+        patch: ReplayPatch<'_>,
+        scope: &BTreeSet<String>,
+    ) -> Result<(GitCommandOutput, Vec<String>)> {
+        let mut apply = match patch {
+            ReplayPatch::Text(text) => Self::apply_patch_three_way_stdin_at(worktree, text)?,
+            ReplayPatch::File(path) => Self::apply_patch_three_way_at(worktree, path)?,
+        };
+        if apply.success {
+            return Ok((apply, Vec::new()));
+        }
+        let conflicts = Self::conflicted_paths_at(worktree)?;
+        if !conflicts.is_empty() {
+            return Ok((apply, conflicts));
+        }
+
+        // A missing preimage can abort the entire apply, including other files
+        // for which Git already reported content conflicts on stderr.
+        let conflicts = match reconstruct_merge(worktree, target_head, patch, scope) {
+            Ok(paths) => {
+                apply.success = paths.is_empty();
+                apply.status_code = Some(if apply.success { 0 } else { 1 });
+                apply.stderr.push_str(&format!(
+                    "\nReconstructed patch with git merge-tree ({} unmerged paths).\n",
+                    paths.len()
+                ));
+                paths
+            }
+            Err(error) => {
+                apply.stderr.push_str(&format!(
+                    "\nPatch replay reconstruction failed: {error:#}\n"
+                ));
+                Vec::new()
+            }
+        };
+        Ok((apply, conflicts))
+    }
+
     pub(crate) fn conflicted_paths_at(worktree: &Utf8Path) -> Result<Vec<String>> {
         run_git_nul_path_list(worktree, ["diff", "--name-only", "-z", "--diff-filter=U"])
     }
@@ -207,6 +255,359 @@ impl GitRepo {
     pub(crate) fn conflicted_paths(&self) -> Result<Vec<String>> {
         run_git_nul_path_list(&self.root, ["diff", "--name-only", "-z", "--diff-filter=U"])
     }
+}
+
+fn ensure_replay_base(worktree: &Utf8Path, head: &str) -> Result<()> {
+    GitRepo::ensure_head_at(worktree, head, "patch replay worktree")?;
+    let status = run_git_bytes_at(
+        worktree,
+        [
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    ensure!(status.is_empty(), "patch replay worktree is not clean");
+    Ok(())
+}
+
+struct TreeChange {
+    before: String,
+    after: String,
+    added: bool,
+}
+
+fn tree_changes(worktree: &Utf8Path, from: &str, to: &str) -> Result<BTreeMap<String, TreeChange>> {
+    let output = run_git_bytes_at(
+        worktree,
+        [
+            "diff-tree",
+            "-r",
+            "--raw",
+            "--no-abbrev",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+            from,
+            to,
+            "--",
+        ],
+    )?;
+    let mut changes = BTreeMap::new();
+    let mut fields = std::str::from_utf8(&output)?.split_terminator('\0');
+    while let Some(header) = fields.next() {
+        let path = fields.next().context("incomplete tree diff")?;
+        let parts = header.split(' ').collect::<Vec<_>>();
+        let [_, _, before, after, status] = parts.as_slice() else {
+            bail!("unexpected tree diff record {header}");
+        };
+        ensure!(
+            matches!(*status, "A" | "M" | "D" | "T"),
+            "unexpected tree diff status {status}"
+        );
+        changes.insert(
+            path.to_owned(),
+            TreeChange {
+                before: (*before).to_owned(),
+                after: (*after).to_owned(),
+                added: *status == "A",
+            },
+        );
+    }
+    Ok(changes)
+}
+
+fn complete_ancestor(
+    worktree: &Utf8Path,
+    index: &Utf8Path,
+    head: &str,
+    scope: &BTreeSet<String>,
+) -> Result<String> {
+    // The fake index only has preimages. Carry unrelated files through both
+    // synthetic trees so a patch directory rename cannot relocate them.
+    // Keep possible target renames visible to merge-tree and the scope check.
+    let sparse = run_git_at_with_index(worktree, ["write-tree"], index)?;
+    let renames = run_git_bytes_at(
+        worktree,
+        [
+            "diff-tree",
+            "-r",
+            "-M",
+            "--diff-filter=R",
+            "--name-only",
+            "-z",
+            sparse.trim(),
+            head,
+            "--",
+        ],
+    )?;
+    let destinations = std::str::from_utf8(&renames)?.split_terminator('\0');
+    let preimages = checked_git_output_with_index(worktree, ["ls-files", "-s", "-z"], index)?;
+    let info = index.with_file_name("preimages");
+    let mut file = fs::File::create(&info)?;
+    let zero = "0".repeat(head.len());
+    for path in scope.iter().map(String::as_str).chain(destinations) {
+        write!(file, "0 {zero}\t{path}\0")?;
+    }
+    file.write_all(&preimages.stdout)?;
+    drop(file);
+    run_git_at_with_index(worktree, ["read-tree", head], index)?;
+    git_with_input_file(
+        worktree,
+        ["update-index", "-z", "--index-info"],
+        fs::File::open(info)?,
+        Some(index),
+    )?;
+    run_git_at_with_index(worktree, ["write-tree"], index)
+}
+
+fn verify_reconstructed_patch(
+    patch: &str,
+    scope: &BTreeSet<String>,
+    changes: &BTreeMap<String, TreeChange>,
+) -> Result<()> {
+    ensure!(
+        changes.keys().eq(scope),
+        "reconstructed changes do not match the original patch scope"
+    );
+    // Git accepts a patch truncated between hunks. Check each advertised
+    // blob against the actual tree, including abbreviated IDs and renames.
+    let patch = patch
+        .strip_prefix("diff --git ")
+        .context("missing Git patch header")?;
+    for section in patch.split("\ndiff --git ") {
+        let mut lines = section.lines();
+        let paths = diff_git_path_tokens(lines.next().context("missing diff paths")?);
+        let [from, to] = paths.as_slice() else {
+            bail!("invalid Git patch paths");
+        };
+        let from = normalize_patch_path(from, true).context("missing source path")?;
+        let to = normalize_patch_path(to, true).context("missing destination path")?;
+        let before = &changes.get(&from).context("missing source change")?.before;
+        let after = &changes
+            .get(&to)
+            .context("missing destination change")?
+            .after;
+        let mut indexed = false;
+        for line in lines.take_while(|line| !line.starts_with("@@") && *line != "GIT binary patch")
+        {
+            if let Some(index) = line.strip_prefix("index ") {
+                let (old, new) = index
+                    .split_whitespace()
+                    .next()
+                    .and_then(|ids| ids.split_once(".."))
+                    .context("invalid patch index header")?;
+                ensure!(
+                    !indexed && old.len() >= 4 && before.starts_with(old),
+                    "invalid patch preimage for {from}"
+                );
+                ensure!(
+                    new.len() >= 4 && after.starts_with(new),
+                    "reconstructed postimage does not match patch for {to}"
+                );
+                indexed = true;
+            }
+        }
+        // Pure renames and mode changes have no index header.
+        ensure!(
+            indexed || before == after,
+            "missing patch postimage for {to}"
+        );
+    }
+    Ok(())
+}
+
+fn reconstruct_merge(
+    worktree: &Utf8Path,
+    head: &str,
+    patch: ReplayPatch<'_>,
+    scope: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    ensure_replay_base(worktree, head)?;
+    ensure!(!scope.is_empty(), "missing patch scope");
+    for path in scope {
+        ensure!(
+            !path.contains(['\\', '\0']) && !path.split('/').any(|p| matches!(p, "" | "." | "..")),
+            "unsafe patch path {path:?}"
+        );
+        let relative = Utf8Path::new(path);
+        super::recovery::validate_relative(relative)?;
+        ensure!(
+            !super::recovery::has_non_directory_parent(worktree, relative)
+                && !worktree.join(path).is_dir(),
+            "file/directory collision at patch path {path}"
+        );
+    }
+
+    let temp = tempfile::Builder::new()
+        .prefix("forgra-replay-")
+        .tempdir()?;
+    let dir = utf8_path_buf(temp.path().to_owned(), "temporary replay directory")?;
+    let index = dir.join("index");
+    let input = dir.join("original.patch");
+    match patch {
+        ReplayPatch::Text(text) => fs::write(&input, text)?,
+        ReplayPatch::File(path) => {
+            fs::copy(path, &input)?;
+        }
+    }
+    run_git_status_at(
+        worktree,
+        [
+            "apply",
+            &format!("--build-fake-ancestor={index}"),
+            input.as_str(),
+        ],
+    )
+    .context("building temporary ancestor index")?;
+    let base = complete_ancestor(worktree, &index, head, scope)?;
+    run_git_at_with_index(worktree, ["apply", "--cached", input.as_str()], &index)
+        .context("applying complete patch to ancestor index")?;
+    let patched = run_git_at_with_index(worktree, ["write-tree"], &index)?;
+    verify_reconstructed_patch(
+        &fs::read_to_string(&input)?,
+        scope,
+        &tree_changes(worktree, base.trim(), patched.trim())?,
+    )?;
+
+    let output = git_output(
+        worktree,
+        [
+            "merge-tree",
+            "--write-tree",
+            "-z",
+            "--no-messages",
+            &format!("--merge-base={}", base.trim()),
+            head,
+            patched.trim(),
+        ],
+    )?;
+    let (tree, stages, conflicts) = parse_tree_merge(&output, scope, head.len())?;
+    let changes = tree_changes(worktree, head, tree)?;
+    let backup = dir.join("backup");
+    for (path, change) in &changes {
+        ensure!(
+            scope.contains(path),
+            "merged path outside original patch scope: {path}"
+        );
+        // read-tree can silently overwrite ignored files in a recycled slot.
+        if change.added {
+            ensure!(
+                matches!(fs::symlink_metadata(worktree.join(path)), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+                "cannot safely add merged path {path}"
+            );
+        } else {
+            super::recovery::copy_entry(&worktree.join(path), &backup.join(path))?;
+        }
+    }
+
+    // Drop stage zero before restoring Git's exact higher-stage records.
+    let info = dir.join("index-info");
+    if !conflicts.is_empty() {
+        let mut file = fs::File::create(&info)?;
+        let zero = "0".repeat(head.len());
+        for path in &conflicts {
+            write!(file, "0 {zero}\t{path}\0")?;
+        }
+        file.write_all(stages.as_bytes())?;
+    }
+
+    ensure_replay_base(worktree, head)?;
+    let checkout = || -> Result<()> {
+        run_git_status_at(worktree, ["read-tree", "-m", "-u", head, tree])
+            .context("checking out reconstructed merge")?;
+        if !conflicts.is_empty() {
+            git_with_input_file(
+                worktree,
+                ["update-index", "-z", "--index-info"],
+                fs::File::open(info)?,
+                None,
+            )
+            .context("restoring merge conflict stages")?;
+            ensure!(
+                run_git_bytes_at(worktree, ["ls-files", "-u", "-z"])? == stages.as_bytes(),
+                "incomplete conflict stages after merge"
+            );
+        }
+        GitRepo::ensure_head_at(worktree, head, "patch replay worktree")
+    };
+    if let Err(error) = checkout() {
+        rollback_checkout(worktree, head, &changes, &backup)
+            .with_context(|| format!("rollback failed after {error:#}"))?;
+        return Err(error);
+    }
+    Ok(conflicts.into_iter().collect())
+}
+
+fn rollback_checkout(
+    worktree: &Utf8Path,
+    head: &str,
+    changes: &BTreeMap<String, TreeChange>,
+    backup: &Utf8Path,
+) -> Result<()> {
+    // read-tree can write files before committing its index. Restore the
+    // verified paths directly, without rerunning a failing checkout filter.
+    GitRepo::ensure_head_at(worktree, head, "patch replay worktree")?;
+    for (path, change) in changes {
+        let dest = worktree.join(path);
+        ensure!(
+            !super::recovery::has_non_directory_parent(worktree, Utf8Path::new(path)),
+            "unsafe parent while restoring {path}"
+        );
+        match super::recovery::remove_working_file(&dest) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            result => result?,
+        }
+        if !change.added {
+            super::recovery::copy_entry(&backup.join(path), &dest)?;
+        }
+    }
+    run_git_status_at(worktree, ["read-tree", "--reset", head])?;
+    ensure_replay_base(worktree, head)
+}
+
+fn parse_tree_merge<'a>(
+    output: &'a std::process::Output,
+    scope: &BTreeSet<String>,
+    oid_len: usize,
+) -> Result<(&'a str, &'a str, BTreeSet<String>)> {
+    ensure!(
+        matches!(output.status.code(), Some(0 | 1)),
+        "git merge-tree with an explicit base requires Git 2.45 or newer: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let (tree, stages) = std::str::from_utf8(&output.stdout)?
+        .split_once('\0')
+        .context("missing merge-tree result (direct tree merging requires Git 2.45 or newer)")?;
+    let valid_oid = |s: &str| s.len() == oid_len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    ensure!(valid_oid(tree), "invalid merge-tree result");
+    ensure!(
+        if output.status.success() {
+            stages.is_empty()
+        } else {
+            stages.ends_with('\0')
+        },
+        "merge-tree status and conflict stages disagree"
+    );
+    let mut conflicts = BTreeSet::new();
+    for record in stages.split_terminator('\0') {
+        let (fields, path) = record
+            .split_once('\t')
+            .context("invalid merge-tree record")?;
+        let fields = fields.split(' ').collect::<Vec<_>>();
+        ensure!(
+            matches!(&fields[..], ["100644" | "100755" | "120000", oid, "1" | "2" | "3"] if valid_oid(oid)),
+            "invalid or unsupported merge-tree stage"
+        );
+        ensure!(
+            scope.contains(path),
+            "conflict outside original patch scope: {path}"
+        );
+        conflicts.insert(path.to_owned());
+    }
+    Ok((tree, stages, conflicts))
 }
 
 fn untracked_paths(worktree: &Utf8Path) -> Result<Vec<String>> {
@@ -285,13 +686,17 @@ fn ensure_patch_exists(patch_path: &Utf8Path) -> Result<()> {
 
 fn patch_touched_paths_from_text(patch: &str) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
+    let mut in_body = false;
     for line in patch.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
+            in_body = false;
             for token in diff_git_path_tokens(rest) {
                 if let Some(path) = normalize_patch_path(&token, true) {
                     paths.insert(path);
                 }
             }
+        } else if in_body || line.starts_with("@@") || line == "GIT binary patch" {
+            in_body = true;
         } else if let Some(path) = line
             .strip_prefix("--- ")
             .or_else(|| line.strip_prefix("+++ "))
@@ -535,6 +940,286 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    fn replay(repo: &GitRepo, patch: &str) -> (GitCommandOutput, Vec<String>) {
+        GitRepo::replay_patch_at(
+            &repo.root,
+            &repo.head_sha().unwrap(),
+            ReplayPatch::Text(patch),
+            &GitRepo::patch_touched_paths_from_text(patch),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn replay_reconstructs_modify_delete_and_preserves_patch_rename() {
+        let (_temp, repo) = temp_git_repo();
+        let root = &repo.root;
+        fs::write(root.join("old file"), "keep this\n").unwrap();
+        test_support::commit_all(root, "add rename source");
+        fs::rename(root.join("old file"), root.join("new file")).unwrap();
+        fs::write(root.join("README.md"), "modified\n").unwrap();
+        let patch = GitRepo::diff_binary(root).unwrap();
+        assert!(patch.contains("rename from old file"));
+        GitRepo::reset_worktree_to(root, "HEAD").unwrap();
+        fs::remove_file(root.join("README.md")).unwrap();
+        test_support::commit_all(root, "delete");
+        let (apply, conflicts) = replay(&repo, &patch);
+        assert!(!apply.success);
+        if !test_support::supports_direct_tree_merge(root) {
+            assert!(apply.stderr.contains("Git 2.45"), "{apply:?}");
+            assert!(conflicts.is_empty());
+            repo.ensure_clean().unwrap();
+            return;
+        }
+        assert_eq!(conflicts, ["README.md"], "{apply:?}");
+        assert_eq!(
+            fs::read_to_string(root.join("README.md")).unwrap(),
+            "modified\n"
+        );
+        assert!(!root.join("old file").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("new file")).unwrap(),
+            "keep this\n"
+        );
+        let entries = run_git_at(root, ["ls-files", "-u"]).unwrap();
+        assert!(entries.contains(" 1\tREADME.md"));
+        assert!(entries.contains(" 3\tREADME.md"));
+        assert!(!entries.contains(" 2\tREADME.md"));
+    }
+
+    #[test]
+    fn replay_rejects_truncation_after_a_complete_hunk() {
+        let (_temp, repo) = temp_git_repo();
+        let root = &repo.root;
+        let padding = "unchanged\n".repeat(16);
+        let original = format!("first\n{padding}last\n");
+        fs::write(root.join("two"), &original).unwrap();
+        test_support::commit_all(root, "seed two hunks");
+        fs::remove_file(root.join("README.md")).unwrap();
+        fs::write(root.join("two"), format!("one\n{padding}two\n")).unwrap();
+        let patch = GitRepo::diff_binary(root).unwrap();
+        let (truncated, _) = patch.rsplit_once("\n@@ -").unwrap();
+        assert!(truncated.contains("+one") && !truncated.contains("+two"));
+        GitRepo::reset_worktree_to(root, "HEAD").unwrap();
+        fs::remove_file(root.join("README.md")).unwrap();
+        test_support::commit_all(root, "already deleted");
+
+        let (apply, conflicts) = replay(&repo, &format!("{truncated}\n"));
+        assert!(!apply.success && conflicts.is_empty(), "{apply:?}");
+        assert!(apply.stderr.contains("postimage"), "{apply:?}");
+        assert_eq!(fs::read_to_string(root.join("two")).unwrap(), original);
+        repo.ensure_clean().unwrap();
+    }
+
+    #[test]
+    fn replay_preserves_untouched_sibling_of_renamed_file() {
+        let (_temp, repo) = temp_git_repo();
+        let root = &repo.root;
+        if !test_support::supports_direct_tree_merge(root) {
+            return;
+        }
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/x"), "moving\n").unwrap();
+        fs::write(root.join("src/y"), "unrelated\n").unwrap();
+        fs::write(root.join("README.md"), "-- Previous\n").unwrap();
+        test_support::commit_all(root, "seed siblings");
+        fs::create_dir(root.join("lib")).unwrap();
+        fs::rename(root.join("src/x"), root.join("lib/x")).unwrap();
+        fs::write(root.join("README.md"), "++ Next\n").unwrap();
+        let patch = GitRepo::diff_binary(root).unwrap();
+        assert!(patch.contains("rename from src/x"));
+        assert!(patch.contains("--- Previous\n+++ Next"));
+        assert_eq!(
+            GitRepo::patch_touched_paths_from_text(&patch),
+            BTreeSet::from(["README.md".into(), "src/x".into(), "lib/x".into()])
+        );
+        GitRepo::reset_worktree_to(root, "HEAD").unwrap();
+        fs::remove_file(root.join("README.md")).unwrap();
+        test_support::commit_all(root, "delete on target");
+        let (apply, conflicts) = replay(&repo, &patch);
+        assert_eq!(conflicts, ["README.md"], "{apply:?}");
+        assert_eq!(
+            fs::read_to_string(root.join("src/y")).unwrap(),
+            "unrelated\n"
+        );
+        assert!(!root.join("lib/y").exists());
+        assert!(!root.join("src/x").exists());
+        assert_eq!(fs::read_to_string(root.join("lib/x")).unwrap(), "moving\n");
+    }
+
+    #[test]
+    fn replay_rolls_back_partial_checkout_when_required_smudge_fails() {
+        let (_temp, repo) = temp_git_repo();
+        let root = &repo.root;
+        if !test_support::supports_direct_tree_merge(root) {
+            return;
+        }
+        fs::write(root.join("before"), "original\n").unwrap();
+        fs::write(root.join("z-broken"), "original last\n").unwrap();
+        test_support::commit_all(root, "seed checkout");
+        fs::remove_file(root.join("README.md")).unwrap();
+        fs::write(root.join("added"), "new\n").unwrap();
+        fs::write(root.join("before"), "modified\n").unwrap();
+        fs::write(root.join("z-broken"), "modified last\n").unwrap();
+        let patch = GitRepo::diff_binary(root).unwrap();
+        GitRepo::reset_worktree_to(root, "HEAD").unwrap();
+        fs::remove_file(root.join("README.md")).unwrap();
+        test_support::commit_all(root, "already deleted");
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        fs::write(root.join(".git/info/attributes"), "z-broken filter=fail\n").unwrap();
+        for (key, value) in [
+            ("filter.fail.clean", "cat"),
+            ("filter.fail.smudge", "echo ran > .git/smudge-ran; exit 1"),
+            ("filter.fail.required", "true"),
+        ] {
+            run_git_status_at(root, ["config", key, value]).unwrap();
+        }
+
+        let (apply, conflicts) = replay(&repo, &patch);
+        assert!(!apply.success && conflicts.is_empty(), "{apply:?}");
+        assert!(
+            apply.stderr.contains("checking out reconstructed merge"),
+            "{apply:?}"
+        );
+        assert!(root.join(".git/smudge-ran").exists());
+        assert!(!root.join("added").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("before")).unwrap(),
+            "original\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("z-broken")).unwrap(),
+            "original last\n"
+        );
+        repo.ensure_clean().unwrap();
+    }
+
+    #[test]
+    fn replay_already_deleted_path_merges_cleanly_with_other_edits() {
+        let (_temp, repo) = temp_git_repo();
+        let root = &repo.root;
+        if !test_support::supports_direct_tree_merge(root) {
+            return;
+        }
+        fs::remove_file(root.join("README.md")).unwrap();
+        fs::write(root.join("added"), "addition\n").unwrap();
+        let patch = GitRepo::diff_binary(root).unwrap();
+        GitRepo::reset_worktree_to(root, "HEAD").unwrap();
+        fs::remove_file(root.join("README.md")).unwrap();
+        fs::write(root.join("target"), "unrelated\n").unwrap();
+        test_support::commit_all(root, "already deleted");
+        let (apply, conflicts) = replay(&repo, &patch);
+        assert!(apply.success && conflicts.is_empty(), "{apply:?}");
+        assert!(apply.stderr.contains("merge-tree"));
+        assert_eq!(GitRepo::changed_files(root).unwrap(), ["added"]);
+        assert_eq!(
+            fs::read_to_string(root.join("added")).unwrap(),
+            "addition\n"
+        );
+    }
+
+    #[test]
+    fn replay_rejects_unsupported_merge_tree_and_invalid_stage_output() {
+        let (_temp, repo) = temp_git_repo();
+        let scope = BTreeSet::from(["README.md".to_owned()]);
+        let mut output = git_output(&repo.root, ["merge-tree", "--unknown-option"]).unwrap();
+        let error = parse_tree_merge(&output, &scope, 40).unwrap_err();
+        assert!(error.to_string().contains("Git 2.45"));
+
+        output.status = git_output(&repo.root, ["diff", "--quiet", "HEAD", "HEAD"])
+            .unwrap()
+            .status;
+        let oid = "1".repeat(40);
+        output.stdout = format!("{oid}\0").into_bytes();
+        assert!(parse_tree_merge(&output, &scope, 40).is_ok());
+        fs::write(repo.root.join("README.md"), "new\n").unwrap();
+        output.status = git_output(&repo.root, ["diff", "--quiet"]).unwrap().status;
+        for stages in ["", "broken\0", "100644 123 1\tREADME.md\0"] {
+            output.stdout = format!("{oid}\0{stages}").into_bytes();
+            assert!(parse_tree_merge(&output, &scope, 40).is_err());
+        }
+        output.stdout = format!("{oid}\x00100644 {oid} 2\toutside\0").into_bytes();
+        let error = parse_tree_merge(&output, &scope, 40).unwrap_err();
+        assert!(error.to_string().contains("outside original patch scope"));
+    }
+
+    #[test]
+    fn replay_refuses_target_rename_outside_scope_and_ignored_collisions() {
+        let (_temp, repo) = temp_git_repo();
+        let root = &repo.root;
+        if !test_support::supports_direct_tree_merge(root) {
+            return;
+        }
+        fs::write(root.join("README.md"), "change\n").unwrap();
+        fs::write(root.join("added"), "task\n").unwrap();
+        let patch = GitRepo::diff_binary(root).unwrap();
+        GitRepo::reset_worktree_to(root, "HEAD").unwrap();
+        fs::rename(root.join("README.md"), root.join("outside")).unwrap();
+        test_support::commit_all(root, "rename on target");
+        let (apply, conflicts) = replay(&repo, &patch);
+        assert!(!apply.success && conflicts.is_empty(), "{apply:?}");
+        assert!(
+            apply.stderr.contains("outside original patch scope"),
+            "{apply:?}"
+        );
+        repo.ensure_clean().unwrap();
+
+        fs::remove_file(root.join("outside")).unwrap();
+        test_support::commit_all(root, "delete on target");
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        fs::write(root.join(".git/info/exclude"), "added\n").unwrap();
+        fs::write(root.join("added"), "ignored\n").unwrap();
+        let (apply, conflicts) = replay(&repo, &patch);
+        assert!(!apply.success && conflicts.is_empty(), "{apply:?}");
+        assert!(apply.stderr.contains("cannot safely add"), "{apply:?}");
+        assert_eq!(fs::read_to_string(root.join("added")).unwrap(), "ignored\n");
+        repo.ensure_clean().unwrap();
+    }
+
+    #[test]
+    fn replay_refuses_unsafe_incomplete_and_dirty_reconstruction() {
+        let (_temp, repo) = temp_git_repo();
+        let root = &repo.root;
+        let original = repo.head_sha().unwrap();
+        fs::write(root.join("README.md"), "change\n").unwrap();
+        let patch = GitRepo::diff_binary(root).unwrap();
+        fs::remove_file(root.join("README.md")).unwrap();
+        test_support::commit_all(root, "deleted");
+        let oid = patch
+            .split_once("index ")
+            .unwrap()
+            .1
+            .split_once("..")
+            .unwrap()
+            .0;
+        for invalid in [
+            patch.replace(oid, &"f".repeat(40)),
+            patch.replace("README.md", "../outside"),
+            patch.replace("README.md", ".forgra/private"),
+            patch.replace("@@", "@bad@"),
+            format!("{patch}diff --git a/missing b/missing\n"),
+        ] {
+            let (apply, conflicts) = replay(&repo, &invalid);
+            assert!(!apply.success && conflicts.is_empty(), "{apply:?}");
+            assert!(apply.stderr.contains("reconstruction failed"), "{apply:?}");
+            repo.ensure_clean().unwrap();
+        }
+
+        let (apply, conflicts) = GitRepo::replay_patch_at(
+            root,
+            &original,
+            ReplayPatch::Text(&patch),
+            &GitRepo::patch_touched_paths_from_text(&patch),
+        )
+        .unwrap();
+        assert!(conflicts.is_empty() && apply.stderr.contains("HEAD changed"));
+        fs::write(root.join("local"), "keep\n").unwrap();
+        let (apply, conflicts) = replay(&repo, &patch);
+        assert!(conflicts.is_empty() && apply.stderr.contains("not clean"));
+        assert_eq!(fs::read_to_string(root.join("local")).unwrap(), "keep\n");
+        assert!(!root.join("README.md").exists());
+    }
 
     fn write_untracked_paths_with_measured_size(root: &Utf8Path, measured_bytes: usize) {
         const PATH_CONTRIBUTION: usize = 96;

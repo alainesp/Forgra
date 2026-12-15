@@ -28,6 +28,12 @@ Lifecycle artifacts use `worktree_refresh_` names in the owning execution so the
 
 Workflow implementation attempts and final workflow git steps keep their own replay preflights. Those later checks protect against target movement while the workflow itself is running.
 
+Lifecycle refresh, Implement preflight, final Git replay, and queue delivery rehearsal normally use the result of `git apply --3way` directly. If Git aborts without recording any unmerged index entries, for example when the target deleted a file the patch modifies, Forgra checks that the isolated worktree is still clean at the captured target `HEAD`. It makes one recovery attempt using [Git's temporary ancestor index](https://git-scm.com/docs/git-apply) and [git merge-tree](https://git-scm.com/docs/git-merge-tree/2.45.0) with an explicit base. This requires Git 2.45 or newer and the original blobs.
+
+Forgra combines the patch's original file versions with unrelated target files, applies the patch to the temporary index, and verifies the resulting blob IDs against the patch headers. This catches incomplete edits even when Git accepts the remaining hunks. Forgra checks the reconstructed changes, merged paths, and conflict stages against the original patch scope before updating the worktree.
+
+A clean merge proceeds without a resolver call. Otherwise, the configured resolver receives the unmerged paths with Git's conflict stages intact, alongside the cleanly merged edits. If checkout or conflict staging fails, Forgra restores the affected files and index at the verified target `HEAD`. The apply log retains the original error and explains any recovery failure. Direct Git commands, application to the target checkout, and strict read-only restoration skip this recovery.
+
 ## Pooling
 
 Pooling is enabled by default:

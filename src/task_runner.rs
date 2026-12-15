@@ -40,7 +40,8 @@ use crate::conflict_resolution_prompt::{
     ConflictResolutionPromptInput, conflict_resolution_prompt_values, task_conflict_context,
 };
 use crate::git::{
-    GitRepo, UntrackedPathCaptureBudgetExceeded, ensure_task_process_cwd, mirrored_task_process_cwd,
+    GitRepo, ReplayPatch, UntrackedPathCaptureBudgetExceeded, ensure_task_process_cwd,
+    mirrored_task_process_cwd,
 };
 use crate::harness_adapters::{
     CodexJsonlDisplayFormatter, CodexServiceTierOverride, HarnessAdapterMap, HarnessExecution,
@@ -978,26 +979,16 @@ impl PatchReplay {
     }
 
     fn apply(
-        &self,
-        apply: impl FnOnce() -> Result<crate::git::GitCommandOutput>,
-    ) -> Result<crate::git::GitCommandOutput> {
-        match &self.pending {
-            Some(saved) => Ok(saved.apply.clone()),
-            None => apply(),
-        }
-    }
-
-    fn conflicts(
         &mut self,
         cwd: &Utf8Path,
         target_head: &str,
-        apply: &crate::git::GitCommandOutput,
-        patch: Option<&str>,
-    ) -> Result<Vec<String>> {
+        patch: ReplayPatch<'_>,
+        touched_paths: &BTreeSet<String>,
+    ) -> Result<(crate::git::GitCommandOutput, Vec<String>)> {
         if let Some(saved) = self.pending.take() {
-            return Ok(saved.conflicts);
+            return Ok((saved.apply, saved.conflicts));
         }
-        let conflicts = GitRepo::conflicted_paths_at(cwd)?;
+        let (apply, conflicts) = GitRepo::replay_patch_at(cwd, target_head, patch, touched_paths)?;
         if !conflicts.is_empty() {
             crate::artifacts::write_json(
                 &self.phase_file,
@@ -1010,11 +1001,14 @@ impl PatchReplay {
                         stderr: redact_secrets(&apply.stderr),
                         ..apply.clone()
                     },
-                    original_patch: patch.map(str::to_owned),
+                    original_patch: match patch {
+                        ReplayPatch::Text(text) => Some(text.to_owned()),
+                        ReplayPatch::File(_) => None,
+                    },
                 },
             )?;
         }
-        Ok(conflicts)
+        Ok((apply, conflicts))
     }
 }
 
@@ -3710,7 +3704,8 @@ impl TaskRunner {
             }
 
             logs.push_stdout("workflow lifecycle refresh: replaying retained task edits");
-            let apply = replay.apply(|| GitRepo::apply_patch_three_way_stdin_at(cwd, &patch))?;
+            let (apply, conflicts) =
+                replay.apply(cwd, &target_head, ReplayPatch::Text(&patch), &touched_paths)?;
             logs.push_git_output(&apply);
             let apply_log_text = git_command_output_text(&apply);
             if apply.success {
@@ -3751,7 +3746,6 @@ impl TaskRunner {
                 return Ok(LifecycleWorktreeRefreshOutcome::Ready);
             }
 
-            let conflicts = replay.conflicts(cwd, &target_head, &apply, Some(&patch))?;
             if conflicts.is_empty() {
                 record_step_auxiliary_text(
                     store,
@@ -3898,7 +3892,8 @@ impl TaskRunner {
             logs.push_stdout(
                 "workflow implement preflight: replaying existing implementation edits",
             );
-            let apply = replay.apply(|| GitRepo::apply_patch_three_way_stdin_at(cwd, &patch))?;
+            let (apply, conflicts) =
+                replay.apply(cwd, &target_head, ReplayPatch::Text(&patch), &touched_paths)?;
             logs.push_git_output(&apply);
             let apply_log_text = git_command_output_text(&apply);
             if apply.success {
@@ -3939,7 +3934,6 @@ impl TaskRunner {
                 });
             }
 
-            let conflicts = replay.conflicts(cwd, &target_head, &apply, Some(&patch))?;
             if conflicts.is_empty() {
                 record_step_auxiliary_text(
                     store,
@@ -4574,8 +4568,12 @@ impl TaskRunner {
                     let Some(patch_path) = original_patch_path.as_ref() else {
                         break;
                     };
-                    let apply =
-                        replay.apply(|| GitRepo::apply_patch_three_way_at(cwd, patch_path))?;
+                    let (apply, conflicts) = replay.apply(
+                        cwd,
+                        &target_head,
+                        ReplayPatch::File(patch_path),
+                        &touched_paths,
+                    )?;
                     logs.push_git_output(&apply);
                     let apply_log_text = git_command_output_text(&apply);
                     if apply.success {
@@ -4620,7 +4618,6 @@ impl TaskRunner {
                     }
 
                     logs.flush_attempt_transcript(store, &step.id, attempt)?;
-                    let conflicts = replay.conflicts(cwd, &target_head, &apply, None)?;
                     if conflicts.is_empty() {
                         record_step_auxiliary_text(
                             store,
@@ -21245,7 +21242,20 @@ exit 1
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn workflow_lifecycle_refresh_resolves_replay_conflict_before_resumed_review() {
+        check_lifecycle_conflict(false).await;
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn lifecycle_refresh_reconstructs_modify_delete() {
+        check_lifecycle_conflict(true).await;
+    }
+
+    async fn check_lifecycle_conflict(deleted: bool) {
         let (_temp, target) = temp_git_repo();
+        if deleted && !crate::test_support::supports_direct_tree_merge(&target) {
+            return;
+        }
         let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([
             (
                 "plan".into(),
@@ -21267,6 +21277,7 @@ exit 1
             (
                 "review_worktree_refresh_conflict_resolution".into(),
                 vec![scripted_action(|request| {
+                    assert_eq!(GitRepo::conflicted_paths_at(&request.cwd)?, ["README.md"]);
                     fs::write(request.cwd.join("README.md"), "resolved lifecycle\n")?;
                     crate::git::run_git_status_at(&request.cwd, ["add", "--", "README.md"])?;
                     scripted_json_response(json!({
@@ -21308,7 +21319,12 @@ exit 1
             )
             .await
             .unwrap();
-        advance_target(&target, "README.md", "target advanced\n", "advance readme").unwrap();
+        if deleted {
+            fs::remove_file(target.join("README.md")).unwrap();
+            commit_path(&target, "README.md", "delete readme");
+        } else {
+            advance_target(&target, "README.md", "target advanced\n", "advance readme").unwrap();
+        }
         accept_plan_approval(&target, waiting.task_id, "implement").unwrap();
         let completed = runner.resume(&target, waiting.task_id).await.unwrap();
 
@@ -21325,6 +21341,7 @@ exit 1
         let store = ArtifactStore::open(&target, waiting.task_id).unwrap();
         let patch = fs::read_to_string(store.final_patch_path()).unwrap();
         assert!(patch.contains("resolved lifecycle"));
+        assert_eq!(target.join("README.md").exists(), !deleted);
         let metadata = store.read_metadata().unwrap();
         let resolver = metadata
             .step_executions
@@ -25461,17 +25478,34 @@ exit 1
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn implement_preflight_resolves_replay_conflict_before_normal_retry() {
-        check_implement_preflight_retry(false).await;
+        check_implement_preflight_retry(false, false).await;
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn implement_preflight_explicit_retry_restores_original_patch_after_resolver_pause() {
-        check_implement_preflight_retry(true).await;
+        check_implement_preflight_retry(true, false).await;
     }
 
-    async fn check_implement_preflight_retry(explicit: bool) {
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn implement_preflight_reconstructs_mixed_conflicts() {
+        check_implement_preflight_retry(false, true).await;
+    }
+
+    async fn check_implement_preflight_retry(explicit: bool, mixed: bool) {
         let (_temp, target) = temp_git_repo();
+        if mixed {
+            if !crate::test_support::supports_direct_tree_merge(&target) {
+                return;
+            }
+            for n in 0..8 {
+                // A deleted SQL comment produces a line starting with "--- ".
+                let path = target.join(format!("file{n}"));
+                fs::write(path, format!("-- Previous {n}\n")).unwrap();
+            }
+            commit_all(&target, "seed conflict files");
+        }
         let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([
             (
                 "plan".into(),
@@ -25486,12 +25520,20 @@ exit 1
                         let target = target.clone();
                         move |request| {
                             fs::write(request.cwd.join("README.md"), "implementation\n")?;
-                            advance_target(
-                                &target,
-                                "README.md",
-                                "target advanced\n",
-                                "advance readme",
-                            )?;
+                            if mixed {
+                                for n in 0..8 {
+                                    let path = format!("file{n}");
+                                    fs::write(request.cwd.join(&path), format!("edit {n}\n"))?;
+                                    if n < 6 {
+                                        fs::write(target.join(path), format!("target {n}\n"))?;
+                                    } else {
+                                        fs::remove_file(target.join(path))?;
+                                    }
+                                }
+                                fs::write(request.cwd.join("clean"), "preserved\n")?;
+                            }
+                            fs::write(target.join("README.md"), "target advanced\n")?;
+                            commit_all(&target, "advance target");
                             anyhow::bail!("process failed before JSON response")
                         }
                     }),
@@ -25517,7 +25559,24 @@ exit 1
                         Ok(scripted_user_question_response("Review this resolution?"))
                     }));
                 }
-                actions.push(scripted_action(|request| {
+                actions.push(scripted_action(move |request| {
+                    if mixed {
+                        let stages = crate::git::run_git_at(&request.cwd, ["ls-files", "-u"])?;
+                        assert_eq!(stages.lines().count(), 7 * 3 + 2 * 2);
+                        assert_eq!(GitRepo::conflicted_paths_at(&request.cwd)?.len(), 9);
+                        assert!(!request.prompt.lines().any(|line| line == "- Previous 6"));
+                        assert_eq!(
+                            fs::read_to_string(request.cwd.join("clean"))?,
+                            "preserved\n"
+                        );
+                        for n in 0..8 {
+                            fs::write(
+                                request.cwd.join(format!("file{n}")),
+                                format!("resolved {n}\n"),
+                            )?;
+                        }
+                        crate::git::run_git_status_at(&request.cwd, ["add", "--", "file*"])?;
+                    }
                     let conflicted = fs::read_to_string(request.cwd.join("README.md"))?;
                     assert!(
                         conflicted.contains("implementation")
@@ -25593,6 +25652,11 @@ exit 1
         )
         .unwrap();
         assert!(patch.contains("resolved preflight"));
+        if mixed {
+            assert!(patch.contains("+preserved"));
+            assert!(!target.join("file6").exists());
+            assert!(!target.join("clean").exists());
+        }
         let store = ArtifactStore::open(&target, completed.task_id).unwrap();
         let metadata = store.read_metadata().unwrap();
         let resolver = metadata
@@ -26165,7 +26229,40 @@ exit 1
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn git_step_resolves_replay_conflict_runs_checks_and_writes_message() {
+        check_git_step_pause(false).await;
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn git_step_resumes_reconstructed_conflicts_without_reapplying() {
+        check_git_step_pause(true).await;
+    }
+
+    async fn check_git_step_pause(mixed: bool) {
         let (_temp, target) = temp_git_repo();
+        let mut edits = vec![FakeEffect::write_file(
+            "README.md".into(),
+            "implementation\n".into(),
+        )];
+        let mut resolutions = vec![FakeEffect::write_file_and_stage(
+            "README.md".into(),
+            "resolved\n".into(),
+        )];
+        if mixed {
+            if !crate::test_support::supports_direct_tree_merge(&target) {
+                return;
+            }
+            advance_target(&target, "removed", "base\n", "add file").unwrap();
+            edits.push(FakeEffect::write_file(
+                "removed".into(),
+                "modified\n".into(),
+            ));
+            edits.push(FakeEffect::write_file("unrelated".into(), "kept\n".into()));
+            resolutions.push(FakeEffect::write_file_and_stage(
+                "removed".into(),
+                "restored\n".into(),
+            ));
+        }
         let marker = target.join(".forgra/git-check-count");
         let check = recording_check_command(&target, "git-replay-check", &marker, false);
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
@@ -26181,10 +26278,7 @@ exit 1
                         "summary": "implementation complete",
                         "validation_summary": "not run"
                     }),
-                    [FakeEffect::write_file(
-                        "README.md".into(),
-                        "implementation\n".into(),
-                    )],
+                    edits,
                 )],
             ),
             (
@@ -26206,10 +26300,7 @@ exit 1
                             "blocker": null,
                             "summary": "resolved README"
                         }),
-                        [FakeEffect::write_file_and_stage(
-                            "README.md".into(),
-                            "resolved\n".into(),
-                        )],
+                        resolutions,
                     ),
                 ],
             ),
@@ -26242,7 +26333,10 @@ exit 1
             .await
             .unwrap();
         fs::write(target.join("README.md"), "target advanced\n").unwrap();
-        commit_path(&target, "README.md", "advance readme");
+        if mixed {
+            fs::remove_file(target.join("removed")).unwrap();
+        }
+        commit_all(&target, "advance readme");
         accept_plan_approval(&target, waiting.task_id, "review").unwrap();
 
         let waiting = runner
@@ -26266,6 +26360,17 @@ exit 1
             .worktree
             .clone()
             .unwrap();
+        if mixed {
+            assert_eq!(
+                GitRepo::conflicted_paths_at(&worktree).unwrap(),
+                ["README.md", "removed"]
+            );
+            assert_eq!(
+                fs::read_to_string(worktree.join("unrelated")).unwrap(),
+                "kept\n"
+            );
+            crate::git::run_git_status_at(&worktree, ["add", "--", "removed"]).unwrap();
+        }
         let partial = worktree.join("README.md");
         let conflicted = fs::read_to_string(&partial).unwrap();
         fs::write(&partial, format!("partial resolver edit\n{conflicted}")).unwrap();
@@ -26347,6 +26452,16 @@ exit 1
         assert!(prompt.contains("Changed files:\n- README.md"));
         assert!(prompt.contains("Conflicted paths:\n- README.md"));
         assert!(prompt.contains("Patch-touched paths:\n- README.md"));
+        if mixed {
+            assert!(prompt.contains("Conflicted paths:\n- README.md\n- removed"));
+            assert!(
+                fs::read_to_string(store.final_patch_path())
+                    .unwrap()
+                    .contains("+kept")
+            );
+            assert!(!target.join("removed").exists());
+            assert!(!target.join("unrelated").exists());
+        }
         assert!(prompt.contains("partial resolver edit"));
         assert!(prompt.contains("Conflict diff:"));
         assert!(prompt.contains("diff --cc README.md"));

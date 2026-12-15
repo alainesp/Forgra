@@ -31,7 +31,7 @@ use crate::connectors::{
     tracker_pr_body_with_github_closing_issue,
 };
 use crate::git::{
-    GitCommandOutput, GitRepo, GitStatusEntry, existing_task_process_cwd,
+    GitCommandOutput, GitRepo, GitStatusEntry, ReplayPatch, existing_task_process_cwd,
     mirrored_task_process_cwd, run_git_at, run_git_checked_at, run_git_raw_at,
 };
 use crate::github::{
@@ -4990,10 +4990,14 @@ impl QueueExecutor {
         let rehearsal_process_cwd =
             mirrored_task_process_cwd(&repo.root, &rehearsal_worktree, &metadata.target)?;
 
-        let apply = GitRepo::apply_patch_three_way_at(&rehearsal_worktree, patch_path)?;
+        let (apply, conflicts) = GitRepo::replay_patch_at(
+            &rehearsal_worktree,
+            base_head,
+            ReplayPatch::File(patch_path),
+            touched_paths,
+        )?;
         self.log_git_output(item, &apply)?;
         if !apply.success {
-            let conflicts = GitRepo::conflicted_paths_at(&rehearsal_worktree)?;
             if conflicts.is_empty() {
                 item.status = QueueItemStatus::Failed;
                 item.error = Some(format!("patch did not apply: {}", apply.stderr.trim()));
@@ -12339,7 +12343,54 @@ mod tests {
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_delivery_conflict_resolution_uses_isolated_worktree_and_commits() {
+        check_delivery_conflict(false).await;
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn task_delivery_rejects_empty_reconstructed_merge_without_ai() {
         let (_temp, root) = temp_git_repo();
+        if !crate::test_support::supports_direct_tree_merge(&root) {
+            return;
+        }
+        let (store, metadata) = completed_task_delivery_fixture(&root, "unused\n");
+        fs::remove_file(root.join("README.md")).unwrap();
+        let deletion = GitRepo::diff_binary(&root).unwrap();
+        fs::write(store.final_patch_path(), deletion).unwrap();
+        commit_all(&root, "already deleted");
+        let repo = GitRepo::require(&root).unwrap();
+        let head = repo.head_sha().unwrap();
+        enqueue_task_commit(&root, metadata.id, crate::artifacts::FINAL_PATCH_SELECTOR).unwrap();
+        let fake = Arc::new(FakeHarnessAdapter::new());
+        let mut adapters = HarnessAdapterMap::new();
+        adapters.insert(HarnessKind::Codex, fake.clone());
+        let report = QueueExecutor::new(root.clone(), adapters)
+            .drain()
+            .await
+            .unwrap();
+        let item = report.blocked.unwrap();
+        assert_eq!(
+            item.error.as_deref(),
+            Some("rehearsed patch produced no changes")
+        );
+        assert!(fake.calls().is_empty());
+        let item = QueueStore::new(root.clone()).read_item(item.id).unwrap();
+        assert!(item.conflict_resolution.is_none());
+        assert_eq!(repo.head_sha().unwrap(), head);
+        repo.ensure_clean().unwrap();
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn task_delivery_reconstructs_modify_delete_in_rehearsal() {
+        check_delivery_conflict(true).await;
+    }
+
+    async fn check_delivery_conflict(deleted: bool) {
+        let (_temp, root) = temp_git_repo();
+        if deleted && !crate::test_support::supports_direct_tree_merge(&root) {
+            return;
+        }
         let (store, mut metadata) = completed_task_delivery_fixture(&root, "run side\n");
         let plan_step = Step::harness_markdown(
             "plan",
@@ -12392,7 +12443,11 @@ mod tests {
         metadata.step_executions = persisted.step_executions;
         metadata.steps = persisted.steps;
         store.replace_metadata(&metadata).unwrap();
-        fs::write(root.join("README.md"), "target side\n").unwrap();
+        if deleted {
+            fs::remove_file(root.join("README.md")).unwrap();
+        } else {
+            fs::write(root.join("README.md"), "target side\n").unwrap();
+        }
         commit_all(&root, "advance target");
         enqueue_task_commit(&root, metadata.id, crate::artifacts::FINAL_PATCH_SELECTOR).unwrap();
 
@@ -12512,7 +12567,11 @@ mod tests {
                 .contains("Patch-touched paths:\n- README.md")
         );
         assert!(resolver_request.prompt.contains("Conflict diff:"));
-        assert!(resolver_request.prompt.contains("diff --cc README.md"));
+        if deleted {
+            assert!(resolver_request.prompt.contains("Reconstructed patch"));
+        } else {
+            assert!(resolver_request.prompt.contains("diff --cc README.md"));
+        }
         let commit_request = requests
             .iter()
             .find(|request| request.step_id == "queue_commit_message")

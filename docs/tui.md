@@ -134,11 +134,15 @@ Dashboard automatic archiving uses `TaskMetadata.updated_at`. Only completed, de
 
 ### Implement estimates
 
-After 10 active minutes of Implement, Forgra asks Codex or Antigravity for an estimate in the running session. It asks again every 10 active minutes, even if you close the task tab or leave the dashboard. This runs automatically for workflows started or resumed by the TUI. Estimates are model predictions and may use additional provider tokens. They exclude Checks, Review and Git. Chats, CLI runs, automation and output repair attempts skip these requests.
+After 10 active minutes of Implement, Forgra asks Codex or Antigravity how much time remains in the running session. The estimate includes focused validation and expected fixes and excludes the separate Checks, Review and Git steps. These predictions may use additional provider tokens. Requests continue if you close the task tab or leave the dashboard. Only workflows started or resumed by the TUI qualify. Chats, CLI runs, automation and output repair attempts skip these requests.
 
-The bottom-right border of a dashboard card shows the latest estimate, rounded up to whole minutes (for example, `ETA ~12m`). At zero it shows `ETA overdue` until a refresh or removal. A grouped card follows its displayed child. The label stays blank until an estimate arrives and disappears if the card is too narrow. One missed refresh keeps the old countdown until the next check is due.
+The bottom-right border of a dashboard card shows the latest estimate, rounded up to whole minutes (for example, `ETA ~12m`). At zero it shows `ETA overdue` until a refresh or removal. A grouped card follows its displayed child. The label stays blank until an estimate arrives and disappears if the card is too narrow.
 
-Questions, approvals and provider rate-limit waits pause both clocks and hide the label. Leaving Implement clears the estimate. Once a step has reached the 10-minute threshold, each new attempt requests a fresh estimate immediately, including after rework or a restart. Earlier tasks without the flag start with a fresh interval.
+Each valid reply starts both the countdown and the wait until the next request. For estimates under 10 minutes, Forgra waits one minute longer than the estimate, with a minimum of 5 minutes. Otherwise it waits one third of the estimate, rounded up to a whole minute and limited to 10–30 minutes. Two short waits cannot occur in a row. Repeated 2-minute estimates produce waits of 5, 10, 5 and 10 minutes.
+
+Each request has 10 active minutes to receive a valid reply. After one miss, Forgra retries immediately and keeps the countdown. After two consecutive misses, it clears the countdown and waits 10 minutes before trying once more. A third miss or a declined request stops estimates for this run. A successful retry resets the schedule and allows a short wait again.
+
+Questions, approvals and provider rate-limit waits freeze all estimate timers and hide the label. Leaving Implement clears the estimate. Once a step reaches the 10-minute threshold, each new attempt requests a fresh estimate immediately, including after a retry, rework or restart. Earlier tasks without the flag start with a fresh 10-minute wait.
 
 ## Interaction safety
 

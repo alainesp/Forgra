@@ -94,6 +94,7 @@ mod tests {
         EtaReply,
         EtaSummary,
         EtaDeclined,
+        EtaDelayedDecline,
         EtaOnly,
         SuccessJson,
         AcpQuestions,
@@ -139,6 +140,7 @@ mod tests {
                 Self::EtaReply => "eta-reply",
                 Self::EtaSummary => "eta-summary",
                 Self::EtaDeclined => "eta-declined",
+                Self::EtaDelayedDecline => "eta-delayed-decline",
                 Self::EtaOnly => "eta-only",
                 Self::AcpQuestions => "acp-questions",
                 Self::AsyncInterrupt => "async-interrupt",
@@ -1295,6 +1297,60 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn eta_codex_delayed_decline_clears_countdown_after_retry_ack() {
+        async fn advance_minutes(minutes: u64) {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(minutes * 60)).await;
+            tokio::time::resume();
+        }
+
+        let shim = HarnessCliShim::new(ShimMode::EtaDelayedDecline);
+        let mut request = harness_request_for_command_contract(
+            workdir(&shim),
+            Some(HarnessRole::WorkflowImplement),
+            HarnessOptions::default(),
+            PermissionPosture::ReadOnly,
+            StepArtifactFormat::Json,
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        request.execution = execution_with_event_sender(tx);
+        request.execution.output.eta_threshold_reached = Some(true);
+        request.execution.idle_recovery.policy.idle_timeout = Duration::ZERO;
+        request.timeout = Duration::from_secs(20 * 60);
+        let observe = async {
+            let mut order = Vec::new();
+            while let Some(event) = tokio::time::timeout(SHIM_COMPLETION_TIMEOUT, rx.recv())
+                .await
+                .unwrap()
+            {
+                match event {
+                    HarnessStreamEvent::Eta { update, .. } => match update {
+                        EtaUpdate::Countdown(_) => {
+                            assert!(order.is_empty(), "unexpected retry estimate");
+                            order.push("countdown");
+                            advance_minutes(5).await;
+                        }
+                        EtaUpdate::Clear => order.push("clear"),
+                        EtaUpdate::ThresholdReached => panic!("already qualified"),
+                    },
+                    HarnessStreamEvent::Stdout { chunk, .. } if chunk == "Still working" => {
+                        order.push("refresh");
+                        advance_minutes(10).await;
+                    }
+                    HarnessStreamEvent::Usage { .. } => assert_eq!(order.last(), Some(&"clear")),
+                    _ => {}
+                }
+            }
+            order
+        };
+        let (response, order) = tokio::join!(CodexAdapter.execute(request), observe);
+        let response = response.unwrap();
+        assert_eq!(response.usage.tokens_written, 5);
+        assert_eq!(response.request_usage.len(), 1);
+        assert_eq!(order, ["countdown", "refresh", "clear"]);
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -941,7 +941,10 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 TurnEvent::Prompt(PromptKind::Recovery, continuation)
             },
             _=async { tokio::time::sleep_until(eta_deadline.unwrap()).await }, if !finished && eta_deadline.is_some() => {
-                TurnEvent::Prompt(PromptKind::Eta, eta.due().expect("ETA timer elapsed"))
+                let Some(prompt) = eta.due() else {
+                    continue;
+                };
+                TurnEvent::Prompt(PromptKind::Eta, prompt)
             },
             _=async { tokio::time::sleep_until(drain_deadline.unwrap()).await }, if draining_eta => {
                 outstanding_prompts.clear();

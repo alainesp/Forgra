@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use super::super::common::{
     append_harness_stderr_note, harness_idle_recovery_continuation, harness_idle_recovery_note,
@@ -76,7 +76,7 @@ pub(super) async fn run_codex_app_server_turn(
         let mut runtime = CodexTurnRuntime {
             client: &mut client,
             eta: EtaController::start(request),
-            steer_id: None,
+            pending_steers: HashSet::new(),
             agent_item: None,
             request,
             original_prompt,
@@ -222,7 +222,7 @@ struct PendingCodexTurnMessage {
 
 struct CodexTurnRuntime<'a> {
     eta: EtaController,
-    steer_id: Option<u64>,
+    pending_steers: HashSet<u64>,
     agent_item: Option<String>,
     client: &'a mut CodexPooledClient,
     request: &'a mut HarnessRequest,
@@ -261,8 +261,10 @@ impl CodexTurnRuntime<'_> {
             "expectedTurnId": self.turn_id.as_str(),
             "input": [{"type":"text","text":prompt}]
         });
-        self.steer_id = self.client.begin_turn_steer(params).await.ok();
-        if self.steer_id.is_none() {
+        // An estimate can time out before its steering RPC is acknowledged.
+        if let Ok(id) = self.client.begin_turn_steer(params).await {
+            self.pending_steers.insert(id);
+        } else {
             self.eta.disable();
         }
     }
@@ -506,12 +508,11 @@ async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<Codex
             }
         };
 
-        if runtime
-            .steer_id
-            .is_some_and(|id| pending.message.matches_response_id(id))
+        if let CodexAppServerMessage::Response { id, error, .. } = &pending.message
+            && let Some(id) = id.as_u64()
+            && runtime.pending_steers.remove(&id)
         {
-            runtime.steer_id = None;
-            if let CodexAppServerMessage::Response { error: Some(_), .. } = pending.message {
+            if error.is_some() {
                 runtime.eta.disable();
             }
             continue;
@@ -578,7 +579,6 @@ async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<Codex
                     && super::messages::parse_codex_app_json_output(&text)
                         .is_ok_and(|value| value.is_some_and(|v| v.is_object()));
                 if let Some(prompt) = runtime.eta.continuation(has_result) {
-                    runtime.request.execution.output.eta_threshold_reached = None;
                     let input = vec![serde_json::json!({"type":"text","text":prompt})];
                     start_continuation(runtime, input).await?;
                     continue;
@@ -1021,7 +1021,6 @@ async fn start_continuation(runtime: &mut CodexTurnRuntime<'_>, input: Vec<Value
     runtime.eta.new_turn();
     runtime.eta.pause(runtime.rate_limited);
     runtime.agent_item = None;
-    runtime.steer_id = None;
     runtime.last_activity = tokio::time::Instant::now();
     *runtime.turn_id = next_turn_id.clone();
     runtime.actual_invocation.turn_id = Some(next_turn_id);

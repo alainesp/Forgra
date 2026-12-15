@@ -1,6 +1,6 @@
 //! Attempt-local scheduling. Providers drive this from their own receive loop so
 //! a timer cannot outlive, interrupt or accidentally address another session.
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use serde::Deserialize;
 use tokio::{sync::mpsc::UnboundedSender, time::Instant};
@@ -8,8 +8,79 @@ use uuid::Uuid;
 
 use super::{EtaUpdate, HarnessRequest, HarnessStreamEvent};
 
-const INTERVAL: Duration = Duration::from_secs(600);
+const TEN_MINUTES: Duration = Duration::from_secs(600);
 const CONTINUE: &str = "Continue the original Implement step immediately. Return the required final output, without any more estimates.";
+
+fn refresh_interval(remaining_minutes: u64, accelerated_last: bool) -> Duration {
+    let minutes = if remaining_minutes < 10 {
+        (remaining_minutes + 1).max(5)
+    } else {
+        remaining_minutes.div_ceil(3).clamp(10, 30)
+    };
+    let interval = Duration::from_secs(minutes * 60);
+    if accelerated_last {
+        interval.max(TEN_MINUTES)
+    } else {
+        interval
+    }
+}
+
+fn estimate_prompt(elapsed: Duration, id: &str) -> String {
+    let elapsed = match elapsed.as_secs() / 60 {
+        0 => "less than a minute".to_owned(),
+        1 => "1 minute".to_owned(),
+        minutes => format!("{minutes} minutes"),
+    };
+    format!(
+        r#"You have spent {elapsed} of active time on this Implement run. Estimate the whole minutes remaining to complete implementation, including focused validation and expected fixes. Exclude the separate Checks, Review and Git steps.
+
+Send a separate progress message containing exactly `{{"forgra_eta":"{id}","remaining_minutes":N}}`. Replace N with an unquoted nonnegative whole number.
+
+Continue implementing immediately and preserve the original final output requirements."#
+    )
+}
+
+// Store all deadlines as active time since origin. Moving the origin on
+// resume also shifts deadlines created by a reply received while paused.
+struct ActiveClock {
+    origin: Instant,
+    paused: Option<Instant>,
+}
+
+impl Default for ActiveClock {
+    fn default() -> Self {
+        Self {
+            origin: Instant::now(),
+            paused: None,
+        }
+    }
+}
+
+impl ActiveClock {
+    fn elapsed(&self) -> Duration {
+        self.paused.unwrap_or_else(Instant::now) - self.origin
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    Initial,
+    ImmediateRetry,
+    AfterCooldown,
+}
+
+#[derive(Default)]
+enum Polling {
+    Scheduled(Duration),
+    Awaiting {
+        id: String,
+        deadline: Duration,
+        attempt: Attempt,
+    },
+    Cooldown(Duration),
+    #[default]
+    Disabled,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,10 +93,11 @@ struct Reply {
 pub(crate) struct EtaController {
     target: Option<(String, UnboundedSender<HarnessStreamEvent>)>,
     reached: bool,
-    next: Option<Instant>,
-    paused: Option<Instant>,
-    expires: Option<Instant>,
-    pending: Option<String>,
+    clock: ActiveClock,
+    polling: Polling,
+    accelerated_last: bool,
+    expires: Option<Duration>,
+    expired_ids: HashSet<String>,
     terminal_eta: bool,
     continued: bool,
     fragment: JsonFragment,
@@ -47,14 +119,14 @@ impl EtaController {
         sender: UnboundedSender<HarnessStreamEvent>,
         reached: bool,
     ) -> Self {
-        let now = Instant::now();
         Self {
             target: Some((step, sender)),
             reached,
-            next: Some(if reached { now } else { now + INTERVAL }),
-            paused: None,
+            clock: ActiveClock::default(),
+            polling: Polling::Scheduled(if reached { Duration::ZERO } else { TEN_MINUTES }),
+            accelerated_last: false,
             expires: None,
-            pending: None,
+            expired_ids: HashSet::new(),
             terminal_eta: false,
             continued: false,
             fragment: JsonFragment::default(),
@@ -80,19 +152,20 @@ impl EtaController {
     }
 
     pub(crate) fn pause(&mut self, paused: bool) {
-        if self.target.is_none() || paused == self.paused.is_some() {
+        if self.target.is_none() || paused == self.clock.paused.is_some() {
             return;
         }
         let now = Instant::now();
-        if let Some(start) = self.paused.take() {
-            let elapsed = now.saturating_duration_since(start);
-            self.next = self.next.and_then(|t| t.checked_add(elapsed));
-            self.expires = self.expires.and_then(|t| t.checked_add(elapsed));
-            if let Some(end) = self.expires {
+        if let Some(start) = self.clock.paused.take() {
+            self.clock.origin += now - start;
+            if let Some(end) = self
+                .expires
+                .and_then(|at| self.clock.origin.checked_add(at))
+            {
                 self.emit(EtaUpdate::Countdown(end.into_std()));
             }
         } else {
-            self.paused = Some(now);
+            self.clock.paused = Some(now);
             if self.expires.is_some() {
                 self.emit(EtaUpdate::Clear);
             }
@@ -100,7 +173,15 @@ impl EtaController {
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.next.filter(|_| self.paused.is_none())
+        if self.clock.paused.is_some() {
+            return None;
+        }
+        let at = match self.polling {
+            Polling::Scheduled(at) | Polling::Cooldown(at) => at,
+            Polling::Awaiting { deadline, .. } => deadline,
+            Polling::Disabled => return None,
+        };
+        self.clock.origin.checked_add(at)
     }
 
     // Idle recovery may take priority over sending a steer, or replace the
@@ -115,26 +196,51 @@ impl EtaController {
     }
 
     pub(crate) fn due(&mut self) -> Option<String> {
-        let now = Instant::now();
-        if self.deadline()? > now {
+        if self.deadline()? > Instant::now() {
             return None;
         }
         self.record_threshold();
-        if self.pending.is_some() && self.expires.take().is_some() {
-            self.emit(EtaUpdate::Clear);
-        }
+        let attempt = match std::mem::take(&mut self.polling) {
+            Polling::Scheduled(_) => Attempt::Initial,
+            Polling::Cooldown(_) => Attempt::AfterCooldown,
+            Polling::Awaiting {
+                id,
+                deadline,
+                attempt,
+            } => {
+                self.expired_ids.insert(id);
+                match attempt {
+                    Attempt::Initial => Attempt::ImmediateRetry,
+                    Attempt::ImmediateRetry => {
+                        self.clear_countdown();
+                        self.polling = Polling::Cooldown(deadline + TEN_MINUTES);
+                        return None;
+                    }
+                    Attempt::AfterCooldown => {
+                        self.disable();
+                        return None;
+                    }
+                }
+            }
+            Polling::Disabled => return None,
+        };
+        let elapsed = self.clock.elapsed();
         let id = Uuid::new_v4().to_string();
-        let prompt = format!(
-            r#"Estimate whole minutes remaining for the current Implement step, excluding Checks, Review and Git. Send a separate progress message exactly {{"forgra_eta":"{id}","remaining_minutes":12}}, replacing 12 with your estimate. Continue implementing immediately and preserve the original final output requirements."#
-        );
-        self.pending = Some(id);
-        self.next = Some(now + INTERVAL);
+        let prompt = estimate_prompt(elapsed, &id);
+        self.polling = Polling::Awaiting {
+            id,
+            deadline: elapsed + TEN_MINUTES,
+            attempt,
+        };
         Some(prompt)
     }
 
     pub(crate) fn disable(&mut self) {
-        self.next = None;
-        self.pending = None;
+        self.polling = Polling::Disabled;
+        self.clear_countdown();
+    }
+
+    fn clear_countdown(&mut self) {
         if self.expires.take().is_some() {
             self.emit(EtaUpdate::Clear);
         }
@@ -151,6 +257,48 @@ impl EtaController {
 
     pub(crate) fn reset_message(&mut self) {
         self.fragment = JsonFragment::default();
+    }
+
+    fn handle_reply(&mut self, reply: Reply) {
+        let elapsed = self.clock.elapsed();
+        let Some(seconds) = reply.remaining_minutes.checked_mul(60) else {
+            return;
+        };
+        let Some(expires) = elapsed.checked_add(Duration::from_secs(seconds)) else {
+            return;
+        };
+        let Some(end) = self.clock.origin.checked_add(expires) else {
+            return;
+        };
+        if self.expired_ids.contains(&reply.forgra_eta) {
+            self.terminal_eta = true;
+            return;
+        }
+        let Polling::Awaiting {
+            ref id,
+            deadline,
+            attempt,
+        } = self.polling
+        else {
+            return;
+        };
+        if id != &reply.forgra_eta {
+            return;
+        }
+        // A complete but late reply can still end the turn. The receive
+        // loop may not have serviced the timeout yet.
+        self.terminal_eta = true;
+        if elapsed >= deadline {
+            return;
+        }
+        let limit_acceleration = attempt == Attempt::Initial && self.accelerated_last;
+        let interval = refresh_interval(reply.remaining_minutes, limit_acceleration);
+        self.accelerated_last = interval < TEN_MINUTES;
+        self.polling = Polling::Scheduled(elapsed + interval);
+        self.expires = Some(expires);
+        if self.clock.paused.is_none() {
+            self.emit(EtaUpdate::Countdown(end.into_std()));
+        }
     }
 
     // Object boundaries are independent of provider chunks and line breaks.
@@ -179,20 +327,8 @@ impl EtaController {
                 && serde_json::from_str::<serde_json::Value>(&text)
                     .map_or(true, |value| value.get("forgra_eta").is_some());
             if after_control {
-                if let Ok(reply) = serde_json::from_str::<Reply>(&text)
-                    && self.pending.as_ref() == Some(&reply.forgra_eta)
-                    && let Some(seconds) = reply.remaining_minutes.checked_mul(60)
-                    && let Some(end) = self
-                        .paused
-                        .unwrap_or_else(Instant::now)
-                        .checked_add(Duration::from_secs(seconds))
-                {
-                    self.terminal_eta = true;
-                    self.pending = None;
-                    self.expires = Some(end);
-                    if self.paused.is_none() {
-                        self.emit(EtaUpdate::Countdown(end.into_std()));
-                    }
+                if let Ok(reply) = serde_json::from_str::<Reply>(&text) {
+                    self.handle_reply(reply);
                 }
             } else {
                 self.terminal_eta = false;
@@ -243,14 +379,60 @@ mod tests {
     use tokio::time::advance;
 
     fn reply(eta: &EtaController, minutes: &str) -> String {
-        format!(
-            r#"{{"forgra_eta":"{}","remaining_minutes":{minutes}}}"#,
-            eta.pending.as_ref().unwrap()
-        )
+        let Polling::Awaiting { id, .. } = &eta.polling else {
+            panic!("expected an outstanding ETA request");
+        };
+        format!(r#"{{"forgra_eta":"{id}","remaining_minutes":{minutes}}}"#)
+    }
+
+    fn minutes(n: u64) -> Duration {
+        Duration::from_secs(n * 60)
+    }
+
+    #[test]
+    fn eta_refresh_rounds_up_and_bounds_intervals() {
+        for (remaining, expected) in [
+            (0, 5),
+            (4, 5),
+            (5, 6),
+            (8, 9),
+            (9, 10),
+            (10, 10),
+            (30, 10),
+            (31, 11),
+            (45, 15),
+            (60, 20),
+            (90, 30),
+            (u64::MAX, 30),
+        ] {
+            assert_eq!(refresh_interval(remaining, false), minutes(expected));
+            assert_eq!(refresh_interval(remaining, true), minutes(expected.max(10)));
+        }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn eta_active_clock_ignores_traffic_pauses_and_expires_after_two_misses() {
+    async fn eta_short_refreshes_alternate_and_retry_success_resets_backoff() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut eta = EtaController::new("implement".into(), tx, true);
+        for interval in [5, 10, 5, 10, 5] {
+            eta.due().unwrap();
+            eta.filter(&reply(&eta, "2"));
+            assert_eq!(eta.deadline(), Some(Instant::now() + minutes(interval)));
+            advance(minutes(interval)).await;
+        }
+        eta.due().unwrap();
+        advance(TEN_MINUTES).await;
+        eta.due().unwrap();
+        eta.filter(&reply(&eta, "2"));
+        assert_eq!(eta.deadline(), Some(Instant::now() + minutes(5)));
+        advance(minutes(5)).await;
+        eta.due().unwrap();
+        advance(TEN_MINUTES).await;
+        assert!(eta.due().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eta_active_clock_ignores_traffic_and_pauses_during_backoff() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut eta = EtaController::new("implement".into(), tx, false);
         for _ in 0..599 {
@@ -259,11 +441,15 @@ mod tests {
             assert_eq!(eta.filter("progress"), "progress");
         }
         eta.pause(true);
-        advance(INTERVAL).await;
+        advance(TEN_MINUTES).await;
         assert!(eta.deadline().is_none() && eta.due().is_none());
         eta.pause(false);
         advance(Duration::from_secs(1)).await;
-        assert!(eta.due().is_some());
+        assert!(
+            eta.due()
+                .unwrap()
+                .contains("spent 10 minutes of active time")
+        );
         assert!(matches!(
             rx.try_recv().unwrap(),
             HarnessStreamEvent::Eta {
@@ -271,13 +457,13 @@ mod tests {
                 ..
             }
         ));
-        let msg = reply(&eta, "12");
+        let msg = reply(&eta, "60");
         advance(Duration::from_secs(45)).await;
         for c in msg.chars() {
             assert!(eta.filter(&c.to_string()).is_empty());
         }
-        let end = Instant::now() + Duration::from_secs(720);
-        assert_eq!(eta.expires, Some(end));
+        let end = Instant::now() + minutes(60);
+        assert_eq!(eta.deadline(), Some(Instant::now() + minutes(20)));
         let mut receive = || match rx.try_recv().unwrap() {
             HarnessStreamEvent::Eta { update, .. } => update,
             _ => panic!("unexpected stream event"),
@@ -285,28 +471,143 @@ mod tests {
         assert_eq!(receive(), EtaUpdate::Countdown(end.into_std()));
         eta.pause(true);
         assert_eq!(receive(), EtaUpdate::Clear);
-        advance(INTERVAL).await;
+        advance(TEN_MINUTES).await;
         eta.pause(false);
-        assert_eq!(receive(), EtaUpdate::Countdown((end + INTERVAL).into_std()));
-        advance(Duration::from_secs(555)).await;
-        assert!(eta.due().is_some());
+        assert_eq!(
+            receive(),
+            EtaUpdate::Countdown((end + TEN_MINUTES).into_std())
+        );
+        advance(minutes(20)).await;
+        assert!(
+            eta.due()
+                .unwrap()
+                .contains("spent 30 minutes of active time")
+        );
         assert!(eta.filter(&msg).is_empty());
-        assert!(eta.pending.is_some() && eta.expires.is_some());
-        advance(INTERVAL).await;
+        assert!(eta.expires.is_some());
+        advance(TEN_MINUTES).await;
         assert!(eta.due().is_some());
+        assert!(eta.expires.is_some());
+        advance(TEN_MINUTES).await;
+        assert!(eta.due().is_none());
         assert_eq!(receive(), EtaUpdate::Clear);
         assert!(eta.expires.is_none());
+        eta.pause(true);
+        advance(minutes(30)).await;
+        assert!(eta.deadline().is_none());
+        eta.pause(false);
+        assert_eq!(eta.deadline(), Some(Instant::now() + TEN_MINUTES));
+        advance(TEN_MINUTES).await;
+        assert!(
+            eta.due()
+                .unwrap()
+                .contains("spent 60 minutes of active time")
+        );
+        advance(TEN_MINUTES).await;
+        assert!(eta.due().is_none());
+        eta.new_turn();
+        assert!(eta.deadline().is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eta_reply_during_pause_uses_frozen_clock_and_publishes_on_resume() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut eta = EtaController::new("implement".into(), tx, true);
+        eta.due().unwrap();
+        advance(minutes(9)).await;
+        eta.pause(true);
+        advance(minutes(30)).await;
+        eta.pause(false);
+        assert_eq!(eta.deadline(), Some(Instant::now() + minutes(1)));
+        eta.pause(true);
+        advance(minutes(30)).await;
+        eta.filter(&reply(&eta, "5"));
+        advance(minutes(30)).await;
+        assert!(rx.try_recv().is_err());
+        assert!(eta.deadline().is_none());
+        eta.pause(false);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            HarnessStreamEvent::Eta {
+                update: EtaUpdate::Countdown(end),
+                ..
+            } if end == (Instant::now() + minutes(5)).into_std()
+        ));
+        assert_eq!(eta.deadline(), Some(Instant::now() + minutes(6)));
+        advance(minutes(6)).await;
+        assert!(
+            eta.due()
+                .unwrap()
+                .contains("spent 15 minutes of active time")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eta_deadline_applies_to_last_fragment_even_before_timer_runs() {
+        let tick = Duration::from_millis(1);
+        for delay in [TEN_MINUTES - tick, TEN_MINUTES, TEN_MINUTES + tick] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut eta = EtaController::new("implement".into(), tx, true);
+            eta.due().unwrap();
+            let deadline = eta.deadline();
+            let msg = reply(&eta, "45");
+            assert!(eta.filter(&msg[..msg.len() - 1]).is_empty());
+            advance(delay).await;
+            assert!(eta.filter("}").is_empty());
+            if delay < TEN_MINUTES {
+                assert_eq!(eta.deadline(), Some(Instant::now() + minutes(15)));
+                assert_eq!(eta.expires, Some(delay + minutes(45)));
+            } else {
+                assert_eq!(eta.deadline(), deadline);
+                assert!(rx.try_recv().is_err());
+                assert!(eta.continuation(false).is_some());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eta_expired_ids_allow_only_one_recovery_without_changing_polling() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut eta = EtaController::new("implement".into(), tx, true);
+        eta.due().unwrap();
+        let expired = reply(&eta, "3");
+        advance(TEN_MINUTES).await;
+        eta.due().unwrap();
+        let deadline = eta.deadline();
+        advance(minutes(1)).await;
+        assert!(eta.filter(&expired).is_empty());
+        assert_eq!(eta.deadline(), deadline);
+        assert!(eta.continuation(true).is_none());
+        advance(minutes(9)).await;
+        assert!(eta.due().is_none());
+        advance(TEN_MINUTES).await;
+        eta.due().unwrap();
+        advance(TEN_MINUTES).await;
+        assert!(eta.due().is_none());
+        eta.new_turn();
+        eta.filter(r#"{"forgra_eta":"unknown","remaining_minutes":3}"#);
+        eta.filter(&expired.replace(":3", ":-1"));
+        assert!(eta.continuation(false).is_none());
+        eta.filter(&expired);
+        assert!(eta.deadline().is_none());
+        assert!(eta.continuation(false).is_some());
+        eta.new_turn();
+        eta.filter(&expired);
+        assert!(eta.continuation(false).is_none());
+        assert!(eta.deadline().is_none());
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test(start_paused = true)]
     async fn eta_qualification_survives_recovery_before_the_first_send() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut first = EtaController::new("implement".into(), tx.clone(), false);
-        advance(INTERVAL).await;
+        advance(TEN_MINUTES).await;
         assert!(first.record_threshold());
         assert!(!first.record_threshold());
         assert_eq!(first.deadline(), Some(Instant::now()));
-        assert!(first.pending.is_none());
+        assert!(matches!(first.polling, Polling::Scheduled(_)));
         drop(first);
         let HarnessStreamEvent::Eta {
             update: EtaUpdate::ThresholdReached,
@@ -316,7 +617,15 @@ mod tests {
             panic!("missing threshold event");
         };
         let mut restarted = EtaController::new("implement".into(), tx, true);
-        assert!(restarted.due().is_some());
+        let prompt = restarted.due().unwrap();
+        assert!(prompt.contains("spent less than a minute of active time"));
+        assert!(prompt.contains("including focused validation and expected fixes"));
+        assert!(prompt.contains("Exclude the separate Checks, Review and Git steps"));
+        assert!(prompt.contains(&reply(&restarted, "N")));
+        assert_eq!(prompt.matches("remaining_minutes").count(), 1);
+        assert!(prompt.contains("unquoted nonnegative whole number"));
+        assert!(prompt.contains("preserve the original final output requirements"));
+        assert!(estimate_prompt(Duration::from_secs(119), "id").contains("spent 1 minute of"));
         assert!(rx.try_recv().is_err());
     }
 
@@ -340,7 +649,7 @@ mod tests {
                 };
                 let (a, b) = joined.split_at(cut.min(joined.len()));
                 assert_eq!(eta.filter(a) + &eta.filter(b), result);
-                assert_eq!(eta.expires, Some(Instant::now() + Duration::from_secs(480)));
+                assert_eq!(eta.expires, Some(minutes(8)));
             }
         }
     }
@@ -394,7 +703,7 @@ mod tests {
         assert!(retry.expires.is_none());
         assert!(retry.filter(&reply(&retry, "2")).is_empty());
         assert!(retry.continuation(false).is_some());
-        advance(INTERVAL).await;
+        advance(TEN_MINUTES).await;
         assert!(retry.continuation(false).is_none() && retry.due().is_none());
     }
 }

@@ -161,7 +161,9 @@ async fn eta_acp_steers_same_session_filters_fragments_and_recovers_only_once() 
             assert_eq!(steer["method"], "session/prompt");
             assert_eq!(steer["params"]["sessionId"], primary["params"]["sessionId"]);
             let text = steer["params"]["prompt"][0]["text"].as_str().unwrap();
-            let reply = &text[text.find('{').unwrap()..=text.find('}').unwrap()];
+            let id = text.split_once(r#""forgra_eta":""#).unwrap().1;
+            let id = id.split_once('"').unwrap().0;
+            let reply = format!(r#"{{"forgra_eta":"{id}","remaining_minutes":3}}"#);
             finish(
                 &mut server,
                 &primary,
@@ -345,6 +347,59 @@ async fn eta_acp_acknowledgement_does_not_postpone_idle_recovery() {
         script
     );
     result.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn eta_acp_silent_deadlines_preserve_idle_recovery_primary_and_usage() {
+    let (mut client, mut server) = wires();
+    let (_tmp, root) = crate::test_support::temp_utf8_dir();
+    let (mut host, _) = test_host();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    host.eta = Some((tx, true));
+    host.idle_timeout = Some(Duration::from_secs(45 * 60));
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = test_turn(&root, &env, &opts);
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let primary = server.read().await.unwrap();
+        let start = tokio::time::Instant::now();
+        for minute in [0, 10, 30] {
+            let steer = server.read().await.unwrap();
+            assert_eq!(start.elapsed().as_secs(), minute * 60);
+            assert!(
+                steer["params"]["prompt"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("forgra_eta")
+            );
+            finish(&mut server, &steer, json!({"inputTokens":2})).await;
+        }
+        let recovery = server.read().await.unwrap();
+        assert_eq!(start.elapsed().as_secs(), 45 * 60);
+        assert_eq!(recovery["params"]["prompt"][0]["text"], "continue");
+        finish(&mut server, &recovery, json!({"inputTokens":3})).await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"agent_message_chunk","content":{"text":"{\"ok\":true}"}}),
+        )
+        .await;
+        finish(&mut server, &primary, json!({"inputTokens":5})).await;
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(50 * 60), async {
+        tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    let result = result.unwrap();
+    assert_eq!(result.text, r#"{"ok":true}"#);
+    assert_eq!(result.usage.tokens_read, 14);
+    assert_eq!(result.request_usage.len(), 5);
+    assert_eq!(host.snapshots.last(), Some(&result.request_usage));
+    assert!(rx.try_recv().is_err());
 }
 
 #[tokio::test(start_paused = true)]

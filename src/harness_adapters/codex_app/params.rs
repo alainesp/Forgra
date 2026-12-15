@@ -34,7 +34,7 @@ pub(in crate::harness_adapters) fn codex_thread_start_params(request: &HarnessRe
         "approvalPolicy": if request.harness_role == Some(HarnessRole::Fast) { "never" } else { "on-request" },
         "approvalsReviewer": "user",
         "sandbox": codex_sandbox(request),
-        "ephemeral": true,
+        "ephemeral": request.execution.workspace.review_session_file.is_none(),
         "threadSource": "forgra",
         "reasoningEffort": codex_effort(request),
         "config": {

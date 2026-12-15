@@ -50,7 +50,7 @@ impl AcpRecovery {
         invocation: &str,
         cwd: &camino::Utf8Path,
     ) -> Result<bool> {
-        let path = Self::path(store, step);
+        let path = Self::path(store, step)?;
         if !path.try_exists()? {
             return Ok(false);
         }
@@ -68,10 +68,22 @@ impl AcpRecovery {
             .transpose()
     }
 
-    fn path(store: &ArtifactStore, step: &str) -> Utf8PathBuf {
-        store
+    fn path(store: &ArtifactStore, step: &str) -> Result<Utf8PathBuf> {
+        // Review edits run under Implement, but their pauses belong only to
+        // the originating reviewer. Handoff must leave those answers behind.
+        let metadata = store.read_metadata()?;
+        if let Some(edit) = metadata.review_edit(step) {
+            let origin = metadata
+                .execution(edit.session.execution)
+                .context("missing original Review execution")?;
+            return Ok(store
+                .root()
+                .join(&origin.execution_dir)
+                .join("review-edit.pause.json"));
+        }
+        Ok(store
             .root()
-            .join(format!("acp-{:x}.json", Sha256::digest(step.as_bytes())))
+            .join(format!("acp-{:x}.json", Sha256::digest(step.as_bytes()))))
     }
 
     pub(crate) fn validate_step_answer(
@@ -88,7 +100,7 @@ impl AcpRecovery {
             );
             return Ok(answer);
         }
-        let pause: Pause = read_json(Self::path(store, step))?;
+        let pause: Pause = read_json(Self::path(store, step)?)?;
         anyhow::ensure!(
             pause.question == question && !pause.consumed && !pause.completed,
             "This ACP request is no longer pending"
@@ -155,7 +167,7 @@ impl AcpRecovery {
             .pop()
             .map(|a| (a.question, a.answer));
         Ok(Self {
-            path: Self::path(store, step),
+            path: Self::path(store, step)?,
             answer,
             fresh,
         })
@@ -519,6 +531,15 @@ impl Host for WorkflowHost<'_> {
         harness_idle_recovery_continuation(self.request)
     }
     fn session(&mut self, s: &Session) -> Result<()> {
+        let workspace = &self.request.execution.workspace;
+        if let Some(saved) = &workspace.continuation {
+            anyhow::ensure!(
+                s.session_id == saved.id && s.cwd == saved.cwd,
+                "Review session identity changed"
+            );
+        } else if let Some(path) = &workspace.review_session_file {
+            write_json(path, s)?;
+        }
         if let Some(pause) = &self.prior
             && (pause.text_options.is_some() || pause.clarification_sent)
         {
@@ -760,6 +781,51 @@ fn workflow_prompt(request: &HarnessRequest, prompt: String) -> Result<(String, 
     Ok((prompt, markdown_plan))
 }
 
+fn continuation_file(request: &HarnessRequest) -> Result<&camino::Utf8Path> {
+    let workspace = &request.execution.workspace;
+    let saved = workspace
+        .continuation
+        .as_ref()
+        .context("missing Review session")?;
+    let path = workspace
+        .review_session_file
+        .as_deref()
+        .context("missing ACP session record")?;
+    let prior: Session = read_json(path)?;
+    anyhow::ensure!(
+        prior.session_id == saved.id && prior.cwd == saved.cwd && saved.cwd == request.cwd,
+        "ACP Review session or workspace changed"
+    );
+    Ok(path)
+}
+
+pub(super) async fn reopen(request: &HarnessRequest) -> Result<PreparedSession> {
+    let mut host = WorkflowHost {
+        request,
+        session: None,
+        prior: None,
+        clarification_sent: false,
+    };
+    let client = acp::prepare(
+        acp::Turn {
+            cwd: &request.cwd,
+            environment: &request.execution.workspace.project_environment,
+            options: &request.options,
+            read_only: request.permission == PermissionPosture::ReadOnly,
+            plan: false,
+            prompt: "",
+            images: &[],
+            session_file: Some(continuation_file(request)?),
+            resume: true,
+            cancellation: request.execution.control.cancellation_token.clone(),
+            steer: None,
+        },
+        &mut host,
+    )
+    .await?;
+    Ok(PreparedSession::new(OpenedSession::Antigravity(client)))
+}
+
 pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> {
     let recovery = request.execution.workspace.acp_recovery.as_ref();
     let mut prior: Option<Pause> = match recovery {
@@ -774,9 +840,15 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
         old.completed = true;
         write_json(&r.path, old)?;
     }
-    let session_file = recovery.map(|r| r.path.with_extension("session.json"));
+    let workspace = &request.execution.workspace;
+    let continuing = workspace.continuation.is_some();
+    let session_file = if continuing {
+        Some(continuation_file(&request)?.to_owned())
+    } else {
+        recovery.map(|r| r.path.with_extension("session.json"))
+    };
     let prior = prior.filter(|p| !p.completed && (p.step.is_empty() || p.step == request.step_id));
-    let resume = prior.is_some();
+    let resume = continuing || prior.is_some();
     let mut prompt = prompt_with_requested_skill(&request)?;
     if let Some(pause) = prior.as_ref().filter(|p| {
         !p.consumed && !p.live_form_field && (p.fingerprint.is_some() || p.form.is_some())
@@ -833,7 +905,7 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
         continuation = Some(plan_continuation(answer));
     }
     let mut options = request.options.clone();
-    if resume {
+    if resume && !continuing {
         options.model = None;
         options.effort = None;
     }
@@ -849,7 +921,12 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
         clarification_sent: prior.as_ref().is_some_and(|p| p.clarification_sent),
         prior,
     };
-    let result = acp::run(
+    let client = match workspace.prepared.as_ref().and_then(PreparedSession::take) {
+        Some(OpenedSession::Antigravity(client)) => Some(client),
+        Some(_) => bail!("wrong prepared session provider"),
+        None => None,
+    };
+    let result = acp::run_prepared(
         acp::Turn {
             cwd: &request.cwd,
             environment: &request.execution.workspace.project_environment,
@@ -865,6 +942,7 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
         },
         &mut host,
         request.timeout,
+        client,
     )
     .await?;
     if result.question.is_none()

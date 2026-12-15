@@ -10170,7 +10170,7 @@ fn checkpoint_approval_dialogs_hide_footer_prompts() {
             presentation,
             UserQuestionPresentation::ReviewApproval { .. }
         ) {
-            assert!(text.contains("[ Rework ]"));
+            assert!(text.contains("[ Rework in Implement ]"));
             assert!(text.contains("[ Block ]"));
         } else {
             assert!(text.contains("[ Retry ]"));
@@ -10853,7 +10853,11 @@ fn review_checklist_narrow_footer_keeps_buttons_on_their_hit_areas() {
         assert!(text.contains("PgUp/PgDn"), "{text}");
         for (button, label) in [
             (ApprovalButton::Continue, "[ Continue ]"),
-            (ApprovalButton::Retry, "[ Rework ]"),
+            (ApprovalButton::Retry, "[ Rework in Implement ]"),
+            (
+                ApprovalButton::ReviewSession,
+                "[ Rework in Review session ]",
+            ),
             (ApprovalButton::Block, "[ Block ]"),
         ] {
             let area = approval_button_hit(&app, button).area;
@@ -10865,6 +10869,147 @@ fn review_checklist_narrow_footer_keeps_buttons_on_their_hit_areas() {
             assert_eq!(area.width as usize, label.len());
         }
     }
+}
+
+#[test]
+fn review_session_checklist_keyboard_mouse_and_unavailable() {
+    let (_temp, root) = temp_root();
+    let run = seed_review_approval_run(&root, json!({"blockers": ["first", "second"]}));
+    let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
+    for available in [false, true] {
+        if available {
+            let mut metadata = store.read_metadata().unwrap();
+            metadata.prompt_snapshot = Some(Box::new(
+                crate::prompt_catalog::PromptCatalog::load_for_target(&root)
+                    .unwrap()
+                    .snapshot_for_workflow(&metadata.workflow_id),
+            ));
+            metadata.review_session = Some(crate::artifacts::ReviewSession {
+                execution: metadata.latest_step_execution("review").unwrap().sequence,
+                id: "saved".into(),
+                implement: Box::new(crate::harness_config::default_profile_for_role(
+                    HarnessRole::WorkflowImplement,
+                )),
+                cwd: root.clone(),
+                harness: HarnessKind::Codex,
+                options: crate::harness_adapters::HarnessOptions {
+                    model: Some("test-model".into()),
+                    ..Default::default()
+                },
+            });
+            store.replace_metadata(&metadata).unwrap();
+        }
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+        app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+        app.max_active_tasks = 0;
+        let press = |app: &mut TuiApp, code| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+                .unwrap()
+        };
+        render_to_buffer(&mut app, 40, 25);
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char('w'));
+        assert_eq!(app.plan_approval_feedback.is_some(), available);
+        if !available {
+            continue;
+        }
+        let text = render_to_text(&mut app, 40, 25);
+        assert!(
+            text.contains("Review session")
+                && text.contains("test-model")
+                && text.contains("1 selected"),
+            "{text}"
+        );
+        app.handle_user_question_paste("note");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.pending_user_question_dialog().is_none());
+        app.resume_task_or_reopen_user_input(run.metadata.id, &app_tx)
+            .unwrap();
+        render_to_buffer(&mut app, 40, 25);
+        let button = approval_button_hit(&app, ApprovalButton::ReviewSession);
+        app.handle_mouse_event_with_channels(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                button.area.x,
+                button.area.y,
+            ),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        press(&mut app, KeyCode::Enter);
+        let staged = store.read_metadata().unwrap().review_submission.unwrap();
+        assert_eq!(staged.note, "note");
+        assert_eq!(staged.selected_indices, [1]);
+        drop(app);
+        assert_review_session_failure_controls(&root, &store);
+    }
+}
+
+fn assert_review_session_failure_controls(root: &Utf8Path, store: &ArtifactStore) {
+    store
+        .write_question(
+            "implement",
+            &json!({
+                "task_id": store.task_id(),
+                "step_id": "implement",
+                "question": crate::task_runner::REVIEW_RECOVERY_ACTIONS,
+                "presentation": {"kind": "failure", "step": "implement"},
+                "options": [],
+                "output_schema": {"type":"object"}
+            }),
+        )
+        .unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    metadata.review_submission.as_mut().unwrap().phase =
+        crate::artifacts::ReviewSessionPhase::Editing;
+    metadata
+        .step_mut("implement")
+        .unwrap()
+        .mark_waiting_for_user();
+    metadata.set_status(TaskStatus::WaitingForUser);
+    store.replace_metadata(&metadata).unwrap();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.to_owned());
+    app.max_active_tasks = 0;
+    app.selected_task_card = Some(TaskCardSelection::Recent(metadata.id));
+    let buffer = render_to_buffer(&mut app, 40, 25);
+    assert_button_focused(
+        &buffer,
+        &app,
+        approval_button_hit(&app, ApprovalButton::Retry).area,
+    );
+    assert!(
+        !app.layout
+            .approval_button_hits
+            .iter()
+            .any(|hit| hit.button == ApprovalButton::Continue)
+    );
+    for key in ['a', 'c'] {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        assert_eq!(
+            store.read_metadata().unwrap().status,
+            TaskStatus::WaitingForUser
+        );
+    }
+    let handoff = approval_button_hit(&app, ApprovalButton::SendToImplement);
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            handoff.area.x,
+            handoff.area.y,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let queued = store.read_metadata().unwrap();
+    assert!(queued.review_submission.is_none());
+    assert_eq!(queued.status, TaskStatus::Queued);
 }
 
 #[test]

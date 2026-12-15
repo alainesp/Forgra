@@ -770,6 +770,7 @@ impl PromptCatalog {
             limits.insert("prompt".to_owned(), usize::MAX);
             let rework_values: &[&str] = match id {
                 "callsite.task.tests_rework" => &["tests_rework_feedback", "tests_result"],
+                "callsite.task.review_session_rework" => &["review_rework_feedback"],
                 "callsite.task.review_rework" => {
                     &["review_rework_feedback", "review_result", "review_history"]
                 }
@@ -1997,6 +1998,14 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. `it
         &["prompt", "plan_revision_feedback", "previous_plan"],
     );
     add(
+        "callsite.task.review_session_rework",
+        "Review session rework",
+        "Task lifecycle",
+        "Switch from read-only review to editing in the same workspace. Preserve existing changes. Address only the selected findings and operator note below. Do not repeat the review. Return ImplementationResult. If no edits are needed, explain why in the summary.\n\n{{review_rework_feedback}}",
+        PromptRiskLevel::Low,
+        &["review_rework_feedback"],
+    );
+    add(
         "callsite.task.review_rework",
         "Review rework",
         "Task lifecycle",
@@ -2958,8 +2967,13 @@ mod tests {
         let temp = tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let catalog = PromptCatalog::load_from_owner(&root).unwrap();
-        assert_eq!(catalog.definitions().count(), 35);
-        assert_eq!(catalog.family_entries().len(), 30);
+        assert_eq!(catalog.definitions().count(), 36);
+        assert_eq!(catalog.family_entries().len(), 31);
+        assert!(
+            catalog
+                .family_entry("callsite.task.review_session_rework")
+                .is_some()
+        );
         let expected = [
             (
                 "shared.plan",
@@ -3246,6 +3260,10 @@ mod tests {
     fn orphan_overrides_colliding_with_shared_family_ids_remain_visible() {
         let temp = tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let built_in_rows = PromptCatalog::load_from_owner(&root)
+            .unwrap()
+            .family_entries()
+            .len();
         let collisions = SHARED_FAMILIES
             .iter()
             .map(|family| {
@@ -3270,7 +3288,7 @@ mod tests {
 
         let catalog = PromptCatalog::load_from_owner(&root).unwrap();
         let rows = catalog.family_entries();
-        assert_eq!(rows.len(), 34);
+        assert_eq!(rows.len(), built_in_rows + SHARED_FAMILIES.len());
         for family in SHARED_FAMILIES {
             assert!(rows.iter().any(|(id, entry)| {
                 id == &PromptFamilyRowId::Family(family.id.to_owned()) && entry.definition.is_some()
@@ -4233,6 +4251,9 @@ Return exactly one JSON object with no Markdown fences or surrounding prose: {"s
             snapshot
                 .templates
                 .contains_key("callsite.task.plan_revision")
+                && snapshot
+                    .templates
+                    .contains_key("callsite.task.review_session_rework")
         );
         assert!(
             !snapshot

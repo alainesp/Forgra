@@ -45,6 +45,7 @@ const TASK_LIFECYCLE_PROMPT_ORDER: &[&str] = &[
     "callsite.task.implementation_retry",
     "callsite.task.mutating_no_diff_retry",
     "callsite.task.tests_rework",
+    "callsite.task.review_session_rework",
     "callsite.task.review_rework",
     "callsite.task.retry_feedback",
 ];
@@ -2680,7 +2681,10 @@ mod tests {
 
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.open_prompt_settings();
-        assert_eq!(app.filtered_prompt_entries().len(), 30);
+        assert_eq!(
+            app.filtered_prompt_entries().len(),
+            catalog.family_entries().len()
+        );
         app.settings.prompts.filter = "shared.plan".to_owned();
         app.load_selected_prompt_draft(0).unwrap();
         assert!(app.settings.prompts.source_mixed);

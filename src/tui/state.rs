@@ -524,6 +524,7 @@ pub(super) struct UserQuestionDraftState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReviewDraft {
+    pub(super) destination: crate::artifacts::ReworkDestination,
     pub(super) checkpoint: crate::task_runner::ReviewCheckpoint,
     pub(super) checked: Vec<bool>,
     pub(super) cursor: usize,

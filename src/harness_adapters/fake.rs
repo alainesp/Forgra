@@ -148,6 +148,8 @@ pub struct FakeHarnessAdapter {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeHarnessCall {
+    pub continuation: Option<String>,
+    pub persistent_review: bool,
     pub step_id: String,
     pub harness: HarnessKind,
     pub harness_role: Option<HarnessRole>,
@@ -189,6 +191,20 @@ impl FakeHarnessAdapter {
 
 #[async_trait]
 impl HarnessAdapter for FakeHarnessAdapter {
+    async fn reopen(&self, request: &HarnessRequest) -> Result<PreparedSession> {
+        let saved = request
+            .execution
+            .workspace
+            .continuation
+            .as_ref()
+            .context("no saved session")?;
+        anyhow::ensure!(
+            saved.id.starts_with("fake-review-") && saved.cwd == request.cwd,
+            "missing fake session"
+        );
+        Ok(PreparedSession::default())
+    }
+
     async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
         self.calls
             .lock()
@@ -199,6 +215,13 @@ impl HarnessAdapter for FakeHarnessAdapter {
             .lock()
             .expect("fake requests lock")
             .push(FakeHarnessCall {
+                continuation: request
+                    .execution
+                    .workspace
+                    .continuation
+                    .as_ref()
+                    .map(|c| c.id.clone()),
+                persistent_review: request.execution.workspace.review_session_file.is_some(),
                 step_id: request.step_id.clone(),
                 harness: request.harness,
                 harness_role: request.harness_role,
@@ -228,7 +251,29 @@ impl HarnessAdapter for FakeHarnessAdapter {
 
         let FakeAction { outcome, effects } = action;
         execute_fake_effects(&request, effects).await?;
-        fake_response(&request, final_prompt, outcome).await
+        let mut response = fake_response(&request, final_prompt, outcome).await?;
+        let workspace = &request.execution.workspace;
+        let id = if let Some(saved) = &workspace.continuation {
+            Some(saved.id.clone())
+        } else if let Some(path) = &workspace.review_session_file {
+            let id = format!("fake-review-{}", request.execution.control.attempt);
+            if request.harness.real_kind() == HarnessKind::Antigravity {
+                crate::artifacts::write_json(
+                    path,
+                    &serde_json::json!({"session_id":id, "cwd":request.cwd}),
+                )?;
+            }
+            Some(id)
+        } else {
+            None
+        };
+        if let Some(id) = id {
+            response.actual_invocation = Some(crate::artifacts::HarnessInvocationActual {
+                thread_id: Some(id),
+                ..Default::default()
+            });
+        }
+        Ok(response)
     }
 }
 

@@ -815,6 +815,10 @@ pub struct BlockedWorktreeRecovery {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_session: Option<ReviewSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_submission: Option<ReviewSessionSubmission>,
     pub title: String,
     pub prompt: String,
     #[serde(rename = "task_id")]
@@ -920,6 +924,8 @@ impl TaskMetadata {
             .unwrap_or_else(|| workflow_id.clone());
         let title = task_title_from_prompt(&prompt);
         Self {
+            review_session: None,
+            review_submission: None,
             title,
             prompt,
             id: Uuid::new_v4(),
@@ -1043,7 +1049,10 @@ impl TaskMetadata {
         if let Some(record) = self.step_execution(step_id, attempt) {
             return record.sequence;
         }
-        self.record_execution_start(step_id, attempt, None, None, Vec::new(), started_at)
+        let label = self
+            .review_edit(step_id)
+            .map(|_| "Review rework".to_owned());
+        self.record_execution_start(step_id, attempt, None, label, Vec::new(), started_at)
     }
 
     pub fn record_artifact_execution_start(
@@ -1260,6 +1269,44 @@ fn task_title_from_prompt(prompt: &str) -> String {
 #[cfg(test)]
 #[path = "tests/metadata.rs"]
 mod ownership_tests;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewSession {
+    pub execution: u32,
+    pub id: String,
+    pub cwd: Utf8PathBuf,
+    pub harness: HarnessKind,
+    pub options: crate::harness_adapters::HarnessOptions,
+    pub implement: Box<crate::harness_config::HarnessProfile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewSessionSubmission {
+    pub review_step: String,
+    pub implement_step: String,
+    pub session: ReviewSession,
+    pub selected_indices: Vec<usize>,
+    pub note: String,
+    pub feedback: String,
+    pub after_answer: usize,
+    pub phase: ReviewSessionPhase,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewSessionPhase {
+    Staged,
+    Unavailable(String),
+    Editing,
+}
+
+impl TaskMetadata {
+    pub fn review_edit(&self, step: &str) -> Option<&ReviewSessionSubmission> {
+        self.review_submission
+            .as_ref()
+            .filter(|s| s.implement_step == step && s.phase == ReviewSessionPhase::Editing)
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -202,6 +202,12 @@ Project overrides can include `{{tests_result}}` in `callsite.task.tests_rework`
 
 Numbered rework history keeps the complete original review and, for checklist submissions, the selected zero-based indices in the original array. Resume and retry use the recorded selection. Older records without indices retain their previous behavior. A later Review examines the work afresh and can report skipped issues again.
 
+The [Review checklist](tui.md#review-checkpoint) also offers same-session editing. Forgra stages the submitted selection and note under the task execution lock. It verifies the originating Review execution, workspace and provider session before appending the numbered rework record and resetting Implement and its descendants. A failed reopen restores the checklist. Older records default to the Implement destination. A manual submission leaves the automatic Review budget unchanged.
+
+The frozen `callsite.task.review_session_rework` template receives `{{review_rework_feedback}}` with only the checked findings and operator note. If an older snapshot lacks this template, Forgra saves the current version when staging the first session request and leaves the other templates intact. It switches the reviewer to editing, asks for an `ImplementationResult` and requires an explanation if no edits are needed. The session already contains the plan and initial context. Forgra omits attachments and skills from the continuation.
+
+**Review rework** has a separate execution directory, transcript, usage and implementation artifact. It belongs to Implement in the saved graph. A valid result captures the cumulative patch and bypasses only that successful Implement approval. Tests run even if the patch is unchanged. Failed Tests use normal Implement recovery. A fresh read-only Review follows passing Tests.
+
 The default review prompt `workflow.plan_implement_review.review_v3` receives the same approved plan as Implement. Its `ReviewResultV3` output contains one array of up to 20 distinct, nonblank issues. An empty array passes. Every finding blocks approval, regardless of impact.
 
 ```json

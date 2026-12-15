@@ -39,6 +39,15 @@ pub(crate) fn reset_rework_descendants(
             );
             saved.reset_for_retry();
         }
+        if let Some(submission) = &mut current.review_submission
+            && submission.implement_step == implement_step
+        {
+            if submission.phase == super::ReviewSessionPhase::Staged {
+                submission.phase = super::ReviewSessionPhase::Editing;
+            } else {
+                current.review_submission = None;
+            }
+        }
         current.touch();
         Ok(true)
     })?;

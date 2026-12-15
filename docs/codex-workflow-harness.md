@@ -31,6 +31,14 @@ Keep a fix at the observed boundary. Protocol framing or method support belongs 
 
 Antigravity uses the ACP client in `src/acp.rs` and a separate [Plan interview](workflows.md#antigravity-plan-interview).
 
+### Review session recovery
+
+Manual checklist Reviews and automatic Reviews with no automatic rework left start persistent Codex threads. Ordinary workflow threads remain ephemeral. Forgra saves the thread ID, execution number, working directory and model settings. It uses `thread/resume` before sending edits, checks the returned identity and workspace, and seeds token accounting from the latest recorded cumulative watermark for that thread. A process restart, repair or clarification continues the same thread.
+
+Antigravity saves `review.session.json` in the originating execution directory. Editing uses a separate copy to retain the original record and continue the session cost balance. The same directory holds `review-edit.pause.json` so handing off to Implement cannot resume a reviewer clarification or permission request. ACP must support `session/resume` or `session/load`.
+
+Both adapters keep the original Review read-only and use the trust-checked Implement permissions for edits. An Antigravity Implement profile cannot grant Full Access to a Codex reviewer. A missing session or workspace mismatch must never create a replacement session. See [Review checkpoint](tui.md#review-checkpoint) for recovery controls.
+
 ### Provider contract
 
 Checked December 15, 2026 against [OpenAI's app-server reference](https://developers.openai.com/codex/app-server/). It documents default stdio transport (`--listen stdio://`), newline framing, user-input requests and account rate limits. It describes omitting the JSON-RPC version field on the wire. [Forgra's client](../src/codex_app_server.rs) invokes `--stdio` and includes `jsonrpc` in outbound messages. Local `codex app-server --help` (codex-cli 0.177.4) confirms `--stdio` is equivalent to `--listen stdio://`. The asynchronous question format below remains unconfirmed in the public reference. Treat that format as adapter behavior and check the installed version when diagnosing compatibility.

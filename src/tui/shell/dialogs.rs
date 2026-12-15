@@ -1,4 +1,5 @@
 use super::*;
+use crate::artifacts::{ReviewSessionPhase, ReworkDestination};
 use crate::task_runner::{ReviewCheckpoint, parse_review_artifact};
 use crate::tui::expandable_cards::ExpandableCardController;
 use crate::user_questions::{
@@ -3635,6 +3636,9 @@ fn blocked_checkpoint_question(
         {
             "Ask requires a valid plan. Retry Plan or keep the task blocked.".to_owned()
         }
+        UserQuestionPresentation::Failure { .. } if run.metadata.review_edit(step_id).is_some() => {
+            crate::task_runner::REVIEW_RECOVERY_ACTIONS.to_owned()
+        }
         UserQuestionPresentation::Failure { .. } => format!(
             "Step failed: {block_reason}\nContinue to skip it, retry it, or keep the task blocked."
         ),
@@ -3808,8 +3812,18 @@ fn approval_button_label(question: &UserQuestionDialog, button: ApprovalButton) 
     match button {
         ApprovalButton::Continue => APPROVAL_CONTINUE_LABEL,
         ApprovalButton::ViewDiffs => APPROVAL_VIEW_DIFFS_LABEL,
-        ApprovalButton::Retry if checklist_review(question).is_some() => "[ Rework ]",
-        ApprovalButton::Block if checklist_review(question).is_some() => "[ Block ]",
+        ApprovalButton::Retry if checklist_review(question).is_some() => "[ Rework in Implement ]",
+        ApprovalButton::ReviewSession => "[ Rework in Review session ]",
+        ApprovalButton::SendToImplement => "[ Send to Implement ]",
+        ApprovalButton::Block
+            if checklist_review(question).is_some()
+                || matches!(
+                    question.checkpoint_body,
+                    Some(CheckpointBody::ReviewRecovery(_))
+                ) =>
+        {
+            "[ Block ]"
+        }
         ApprovalButton::Retry => APPROVAL_RETRY_LABEL,
         ApprovalButton::Block => APPROVAL_BLOCK_LABEL,
     }
@@ -3830,7 +3844,9 @@ fn approval_button_base_style(button: ApprovalButton, palette: ThemePalette) -> 
     match button {
         ApprovalButton::Continue => primary_dialog_button_style(palette),
         ApprovalButton::ViewDiffs => Style::default().fg(palette.accent),
-        ApprovalButton::Retry => Style::default().fg(palette.warning),
+        ApprovalButton::ReviewSession | ApprovalButton::SendToImplement | ApprovalButton::Retry => {
+            Style::default().fg(palette.warning)
+        }
         ApprovalButton::Block => Style::default().fg(palette.error),
     }
 }
@@ -3915,6 +3931,29 @@ pub(in crate::tui) struct ApprovalDialogBodyLayout {
     pub(in crate::tui) body_area: Rect,
 }
 
+fn wrapped_approval_buttons(
+    question: &UserQuestionDialog,
+    width: u16,
+) -> Vec<Vec<(ApprovalButton, &'static str)>> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut used = 0;
+    for &button in approval_dialog_buttons_for_question(question).unwrap_or_default() {
+        let label = approval_button_label(question, button);
+        let len = label.len() as u16;
+        if !row.is_empty() && used + len > width {
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+        }
+        row.push((button, label));
+        used += len + 1;
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
 pub(in crate::tui) fn render_approval_dialog(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -3948,7 +3987,23 @@ pub(in crate::tui) fn render_approval_dialog(
         state.as_deref(),
     );
     let show_question = approval_dialog_shows_footer_question(question);
-    let footer_height = approval_dialog_footer_height(feedback.is_some(), show_question);
+    let checklist = checklist_review(question);
+    let review_actions = checklist.is_some()
+        || matches!(
+            question.checkpoint_body,
+            Some(CheckpointBody::ReviewRecovery(_))
+        );
+    let button_rows = if review_actions && feedback.is_none() {
+        wrapped_approval_buttons(question, content_width)
+    } else {
+        Vec::new()
+    };
+    let extra = if feedback.is_some() && checklist.is_some() {
+        2
+    } else {
+        button_rows.len().saturating_sub(1) as u16 + u16::from(checklist.is_some())
+    };
+    let footer_height = approval_dialog_footer_height(feedback.is_some(), show_question) + extra;
     let wrapped_body_row_count = body.row_count();
     let desired_height = (wrapped_body_row_count as u16)
         .saturating_add(footer_height)
@@ -4036,7 +4091,36 @@ pub(in crate::tui) fn render_approval_dialog(
     if let Some(feedback) = feedback {
         let label_y = chunks[1]
             .y
-            .saturating_add(APPROVAL_DIALOG_FEEDBACK_LABEL_TOP_GAP);
+            .saturating_add(APPROVAL_DIALOG_FEEDBACK_LABEL_TOP_GAP)
+            .saturating_add(extra);
+        if let Some(draft) = state.as_deref().and_then(|s| s.review.as_ref()) {
+            let count = draft.checked.iter().filter(|v| **v).count();
+            let (destination, provider) = match draft.destination {
+                ReworkDestination::Implement => {
+                    ("Implement", draft.checkpoint.implement_label.clone())
+                }
+                ReworkDestination::ReviewSession => (
+                    "Review session",
+                    draft
+                        .checkpoint
+                        .session
+                        .as_ref()
+                        .map(|s| {
+                            format!(
+                                "{} / {}",
+                                s.harness.display_name(),
+                                s.options.model.as_deref().unwrap_or("default model")
+                            )
+                        })
+                        .unwrap_or_default(),
+                ),
+            };
+            frame.render_widget(
+                Paragraph::new(format!("{destination}  {count} selected\n{provider}"))
+                    .alignment(Alignment::Center),
+                Rect::new(chunks[1].x, chunks[1].y, chunks[1].width, extra),
+            );
+        }
         let label_area = Rect {
             x: chunks[1].x,
             y: label_y,
@@ -4102,18 +4186,22 @@ pub(in crate::tui) fn render_approval_dialog(
     if show_question {
         footer_lines.push(Line::from(question.question.clone()));
     }
-    footer_lines.push(if checklist_review(question).is_some() {
+    if let Some(review) = checklist {
         let hint = if footer.width < 50 {
-            "Up/Down Move Space Toggle PgUp/PgDn"
-        } else if icon_mode == IconMode::Ascii {
-            "Up/Down Navigate   Space Toggle   PgUp/PgDn Scroll"
+            "Space Toggle  PgUp/PgDn Scroll"
         } else {
-            "↑/↓ Navigate   Space Toggle   PgUp/PgDn Scroll"
+            "Up/Down Navigate   Space Toggle   PgUp/PgDn Scroll"
         };
-        Line::styled(hint, palette.muted_style())
+        footer_lines.push(Line::styled(hint, palette.muted_style()));
+        let status = match review.restored.as_ref().map(|s| &s.phase) {
+            Some(ReviewSessionPhase::Unavailable(message)) => message.as_str(),
+            _ if review.session.is_none() => "W unavailable - no saved session",
+            _ => "R Implement   W Review session",
+        };
+        footer_lines.push(Line::styled(status, palette.muted_style()));
     } else {
-        Line::from("")
-    });
+        footer_lines.push(Line::from(""));
+    }
     frame.render_widget(
         Paragraph::new(footer_lines)
             .style(palette.text_style())
@@ -4125,7 +4213,38 @@ pub(in crate::tui) fn render_approval_dialog(
     );
     // Paint each button in its hit rectangle, independently of hint clipping.
     let mut approval_buttons = Vec::with_capacity(buttons.len());
-    if footer.height > 0 && button_width <= footer.width {
+    if !button_rows.is_empty() {
+        let top = footer.bottom().saturating_sub(button_rows.len() as u16);
+        for (i, row) in button_rows.iter().enumerate() {
+            let y = top + i as u16;
+            if y < footer.y {
+                continue;
+            }
+            let width = row
+                .iter()
+                .map(|(_, label)| label.len() as u16 + 1)
+                .sum::<u16>()
+                .saturating_sub(1);
+            let mut x = centered_paragraph_x(footer.x, footer.width, width);
+            for &(button, label) in row {
+                let disabled = button == ApprovalButton::ReviewSession
+                    && checklist.is_none_or(|r| r.session.is_none());
+                let style = if disabled {
+                    palette.muted_style().add_modifier(Modifier::DIM)
+                } else {
+                    dialog_button_style(
+                        focused_button == button,
+                        approval_button_base_style(button, palette),
+                        palette,
+                    )
+                };
+                let area = Rect::new(x, y, (label.len() as u16).min(footer.width), 1);
+                frame.render_widget(Span::styled(label, style), area);
+                approval_buttons.push(ApprovalButtonHit { button, area });
+                x = area.right().saturating_add(1);
+            }
+        }
+    } else if footer.height > 0 && button_width <= footer.width {
         let mut x = centered_paragraph_x(footer.x, footer.width, button_width);
         for (button, label) in labels {
             let area = Rect::new(x, footer.bottom() - 1, label.len() as u16, 1);
@@ -4201,6 +4320,7 @@ fn approval_dialog_title_line(
                 Span::styled(label.to_owned(), style),
             ])
         }
+        Some(CheckpointBody::ReviewRecovery(_)) => Line::from("Review rework failed"),
         Some(CheckpointBody::Text(_) | CheckpointBody::RequiredPlanFailure(_)) | None => {
             let title = user_question_presentation_label(&question.presentation, has_active_tasks);
             Line::from(title)
@@ -4282,9 +4402,23 @@ fn approval_dialog_body(
                 ]));
                 lines.extend(issue.map(|line| Line::from(Span::styled(line.to_owned(), style))));
             }
+            if let Some(ReviewSessionPhase::Unavailable(message)) =
+                review.restored.as_ref().map(|r| &r.phase)
+            {
+                lines.push(Line::from(""));
+                lines.extend(
+                    message
+                        .lines()
+                        .map(|line| Line::styled(line.to_owned(), palette.error)),
+                );
+            }
             SelectableDialogBody::from_exact_text(Text::from(lines), body_width as usize)
         }
-        Some(CheckpointBody::Text(body) | CheckpointBody::RequiredPlanFailure(body)) => {
+        Some(
+            CheckpointBody::Text(body)
+            | CheckpointBody::RequiredPlanFailure(body)
+            | CheckpointBody::ReviewRecovery(body),
+        ) => {
             if matches!(
                 question.presentation,
                 UserQuestionPresentation::ReviewApproval { .. }
@@ -4957,6 +5091,24 @@ fn approval_dialog_buttons_for_question(
     ) {
         return Some(&[ApprovalButton::Retry, ApprovalButton::Block]);
     }
+    if checklist_review(question).is_some() {
+        return Some(&[
+            ApprovalButton::Continue,
+            ApprovalButton::Retry,
+            ApprovalButton::ReviewSession,
+            ApprovalButton::Block,
+        ]);
+    }
+    if matches!(
+        question.checkpoint_body,
+        Some(CheckpointBody::ReviewRecovery(_))
+    ) {
+        return Some(&[
+            ApprovalButton::Retry,
+            ApprovalButton::SendToImplement,
+            ApprovalButton::Block,
+        ]);
+    }
     match (
         approval_question_supports_view_diffs(question),
         approval_presentation_supports_retry(&question.presentation),
@@ -4969,6 +5121,12 @@ fn approval_dialog_buttons_for_question(
 }
 
 fn approval_dialog_default_button(question: &UserQuestionDialog) -> ApprovalButton {
+    if matches!(
+        question.checkpoint_body,
+        Some(CheckpointBody::ReviewRecovery(_))
+    ) {
+        return ApprovalButton::Retry;
+    }
     if matches!(
         question.presentation,
         UserQuestionPresentation::ReviewApproval { .. }
@@ -5549,12 +5707,19 @@ impl TuiApp {
             return;
         };
         let default_index = approval_dialog_default_button_index(question, buttons);
-        self.move_dialog_button_focus_from_default(
-            approval_dialog_focus_target(question),
-            buttons.len(),
-            default_index,
-            delta,
-        );
+        for _ in 0..buttons.len() {
+            self.move_dialog_button_focus_from_default(
+                approval_dialog_focus_target(question),
+                buttons.len(),
+                default_index,
+                delta,
+            );
+            if checklist_review(question).is_none_or(|review| review.session.is_some())
+                || self.focused_approval_action_button(question) != ApprovalButton::ReviewSession
+            {
+                break;
+            }
+        }
     }
 
     fn focused_approval_action_button(&mut self, question: &UserQuestionDialog) -> ApprovalButton {
@@ -7076,8 +7241,20 @@ impl TuiApp {
             if saved.is_none() && blocking_review(question).is_some() {
                 draft.review_filter = ReviewFindingFilter::MustFix;
                 draft.review = review.map(|checkpoint| ReviewDraft {
+                    destination: Default::default(),
                     checkpoint: checkpoint.clone(),
-                    checked: vec![true; checkpoint.artifact.blocker_texts().len()],
+                    checked: if let Some(saved) = &checkpoint.restored {
+                        draft.notes.insert_str_at_cursor(&saved.note);
+                        checkpoint
+                            .artifact
+                            .checklist()
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|row| saved.selected_indices.contains(&row.index))
+                            .collect()
+                    } else {
+                        vec![true; checkpoint.artifact.blocker_texts().len()]
+                    },
                     cursor: 0,
                     reveal_cursor: false,
                     error: None,
@@ -7841,6 +8018,8 @@ impl TuiApp {
                 Some(
                     if crate::task_runner::is_required_ask_plan(&run.metadata, step) {
                         CheckpointBody::RequiredPlanFailure(body)
+                    } else if run.metadata.review_edit(step).is_some() {
+                        CheckpointBody::ReviewRecovery(body)
                     } else {
                         CheckpointBody::Text(body)
                     },
@@ -8130,6 +8309,7 @@ impl TuiApp {
                         question.task_id,
                         &question.step_id,
                         crate::task_runner::ReviewSubmission {
+                            destination: draft.destination,
                             checkpoint: &draft.checkpoint,
                             selected_indices: &indices,
                             feedback: &feedback_text,
@@ -8161,6 +8341,14 @@ impl TuiApp {
                 self.launch_resume_task(question.task_id, app_tx)?;
             }
             return Ok(());
+        }
+        if matches!(key.code, KeyCode::Char('w' | 'W')) && checklist_review(&question).is_some() {
+            return self.handle_approval_button_action(
+                &question,
+                ApprovalButton::ReviewSession,
+                app_tx,
+                log_tx,
+            );
         }
         if matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Char(' '))
             && let Some(draft) = self.ensure_user_question_state(&question).review.as_mut()
@@ -8700,10 +8888,28 @@ impl TuiApp {
         }
         let key_id = user_question_key(question);
         match button {
+            ApprovalButton::SendToImplement => {
+                if let Err(error) = crate::task_runner::send_to_implement(
+                    &self.state_dir,
+                    question.task_id,
+                    &question.step_id,
+                    question.question_path.as_deref(),
+                ) {
+                    self.error_message = Some(format!("{error:#}"));
+                    return Ok(());
+                }
+                self.release_protected_user_question(&key_id);
+                self.user_question_state = None;
+                self.saved_user_question_drafts.remove(&key_id);
+                self.refresh_tasks();
+                self.launch_resume_task(question.task_id, app_tx)?;
+            }
             ApprovalButton::Continue => {
                 if matches!(
                     question.checkpoint_body,
-                    Some(CheckpointBody::RequiredPlanFailure(_))
+                    Some(
+                        CheckpointBody::RequiredPlanFailure(_) | CheckpointBody::ReviewRecovery(_)
+                    )
                 ) {
                     return Ok(());
                 }
@@ -8780,7 +8986,20 @@ impl TuiApp {
                     }
                 }
             }
-            ApprovalButton::Retry => {
+            ApprovalButton::Retry | ApprovalButton::ReviewSession => {
+                if button == ApprovalButton::ReviewSession
+                    && checklist_review(question).is_none_or(|r| r.session.is_none())
+                {
+                    self.status_message = Some("No saved Review session. Use Implement.".into());
+                    return Ok(());
+                }
+                if let Some(draft) = self.ensure_user_question_state(question).review.as_mut() {
+                    draft.destination = if button == ApprovalButton::ReviewSession {
+                        ReworkDestination::ReviewSession
+                    } else {
+                        ReworkDestination::Implement
+                    };
+                }
                 if !approval_presentation_supports_retry(&question.presentation) {
                     self.status_message =
                         Some("retry is unsupported for conflict resolution checkpoints".to_owned());

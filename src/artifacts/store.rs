@@ -639,7 +639,7 @@ impl ArtifactStore {
         update(self.read_metadata()?)
     }
 
-    pub(super) fn mutate_current_metadata(
+    pub(crate) fn mutate_current_metadata(
         &self,
         update: impl FnOnce(&mut TaskMetadata) -> Result<bool>,
     ) -> Result<TaskMetadata> {
@@ -1090,9 +1090,11 @@ impl ArtifactStore {
             automatic,
             review,
             None,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_review_rework(
         &self,
         review_step: &str,
@@ -1101,8 +1103,20 @@ impl ArtifactStore {
         automatic: bool,
         review: Value,
         selected_indices: Option<Vec<usize>>,
+        session: Option<&ReviewSession>,
     ) -> Result<ReviewRework> {
+        let review_execution = self
+            .read_metadata()?
+            .latest_step_execution(review_step)
+            .map(|e| e.sequence);
         self.append_numbered_json_record(review_step, |index| ReviewRework {
+            destination: if session.is_some() {
+                ReworkDestination::ReviewSession
+            } else {
+                ReworkDestination::Implement
+            },
+            review_execution,
+            session_id: session.map(|s| s.id.clone()),
             index,
             review_step: review_step.to_owned(),
             implement_step: implement_step.to_owned(),

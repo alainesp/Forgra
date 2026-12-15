@@ -45,7 +45,7 @@ pub(crate) use self::persistence::set_before_persist_fault_hook;
 pub(crate) use self::persistence::{copy_file_atomic, remove_file_if_exists, write_atomic_text};
 use self::records::NumberedJsonRecord;
 pub use self::records::{
-    FailureRetry, PlanRevision, ReviewRework, StepRetryFeedback, StepUserAnswer,
+    FailureRetry, PlanRevision, ReviewRework, ReworkDestination, StepRetryFeedback, StepUserAnswer,
     StepUserAnswerKind, TaskHistoryEvent, TestRework,
 };
 pub(crate) use self::rework::reset_rework_descendants;

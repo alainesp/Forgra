@@ -61,6 +61,9 @@ pub(super) async fn run_codex_app_server_turn(
     } = start_codex_app_server_turn(request, stderr).await?;
     let mut final_message = CodexFinalMessageTracker::default();
     let mut usage_tracker = CodexUsageTracker::continuing(retained_usage.0, retained_usage.1);
+    if let Some(session) = &request.execution.workspace.continuation {
+        usage_tracker.seed_continuation(session);
+    }
     usage_tracker.set_context(
         actual_invocation.model.as_deref(),
         actual_invocation.service_tier.as_deref(),
@@ -145,15 +148,13 @@ async fn start_codex_app_server_turn(
     request: &mut HarnessRequest,
     stderr: &mut BoundedTextTail,
 ) -> Result<CodexStartedTurn> {
-    let pool_owner = match request.execution.workspace.codex_process_owner.clone() {
-        Some(owner) => owner,
-        None => CodexProcessPool::global().acquire_owner_with_environment(
-            &request.cwd,
-            request.execution.workspace.project_environment.clone(),
-        )?,
+    let workspace = &request.execution.workspace;
+    let prepared = workspace.prepared.as_ref().and_then(PreparedSession::take);
+    let (mut client, resumed) = match prepared {
+        Some(OpenedSession::Codex(client, thread)) => (client, Some(thread)),
+        Some(_) => bail!("wrong prepared session provider"),
+        None => (checkout(request).await?, None),
     };
-    let pool = pool_owner.pool()?;
-    let mut client = pool.checkout_owned(pool_owner).await?;
     let initialize = client.initialize().await?;
     let process_info = client.process_info().await?;
     emit_semantic_transcript_event(
@@ -177,13 +178,22 @@ async fn start_codex_app_server_turn(
     )
     .await?;
 
-    let thread = client
-        .thread_start(
-            codex_thread_start_params(request),
-            CODEX_APP_SERVER_METHOD_TIMEOUT,
-        )
-        .await
-        .context("starting Codex app-server thread")?;
+    let thread = if let Some(session) = &workspace.continuation {
+        let thread = match resumed {
+            Some(thread) => thread,
+            None => resume_thread(&mut client, request, session).await?,
+        };
+        verify_thread(&thread, session, &request.cwd)?;
+        thread
+    } else {
+        client
+            .thread_start(
+                codex_thread_start_params(request),
+                CODEX_APP_SERVER_METHOD_TIMEOUT,
+            )
+            .await
+            .context("starting Codex app-server thread")?
+    };
     let thread_id = thread_id_from_start_response(&thread)?;
     let mut actual_invocation = actual_invocation_from_thread_start(&thread);
     actual_invocation.thread_id = Some(thread_id.clone());
@@ -1040,6 +1050,78 @@ fn effective_model_from_settings(params: &Value) -> Option<String> {
     nested_string_field(Some(settings), "model")
         .or_else(|| nested_string_field(Some(settings), "modelId"))
         .or_else(|| nested_string_field(Some(settings), "model_id"))
+}
+
+async fn checkout(request: &HarnessRequest) -> Result<CodexPooledClient> {
+    let pool_owner = match request.execution.workspace.codex_process_owner.clone() {
+        Some(owner) => owner,
+        None => CodexProcessPool::global().acquire_owner_with_environment(
+            &request.cwd,
+            request.execution.workspace.project_environment.clone(),
+        )?,
+    };
+    let pool = pool_owner.pool()?;
+    pool.checkout_owned(pool_owner).await
+}
+
+fn verify_thread(thread: &Value, session: &SessionContinuation, cwd: &Utf8Path) -> Result<()> {
+    anyhow::ensure!(
+        thread_id_from_start_response(thread)? == session.id,
+        "Codex reopened a different thread"
+    );
+    anyhow::ensure!(session.cwd == cwd, "Review workspace changed");
+    for path in [thread.get("cwd"), thread.pointer("/thread/cwd")]
+        .into_iter()
+        .flatten()
+    {
+        anyhow::ensure!(
+            path.as_str().map(Utf8Path::new) == Some(cwd),
+            "Codex reopened another workspace"
+        );
+    }
+    Ok(())
+}
+
+async fn resume_thread(
+    client: &mut CodexPooledClient,
+    request: &HarnessRequest,
+    session: &SessionContinuation,
+) -> Result<Value> {
+    anyhow::ensure!(session.cwd == request.cwd, "Review workspace changed");
+    let mut params = codex_thread_start_params(request);
+    params["threadId"] = Value::String(session.id.clone());
+    if let Some(object) = params.as_object_mut() {
+        object.remove("ephemeral");
+        object.remove("threadSource");
+    }
+    let thread = client
+        .thread_resume(params, CODEX_APP_SERVER_METHOD_TIMEOUT)
+        .await
+        .context("reopening Review thread")?;
+    verify_thread(&thread, session, &request.cwd)?;
+    Ok(thread)
+}
+
+pub(in crate::harness_adapters) async fn reopen(
+    request: &HarnessRequest,
+) -> Result<PreparedSession> {
+    let session = request
+        .execution
+        .workspace
+        .continuation
+        .as_ref()
+        .context("missing Review session")?;
+    // Worktree preflight shuts down the normal pooled worker. It and the
+    // rate-limit checks also need exclusive access to that worker.
+    let mut client = CodexProcessPool::new()
+        .borrow_with_environment(
+            &request.cwd,
+            request.execution.workspace.project_environment.clone(),
+        )
+        .await?;
+    client.initialize().await?;
+    let thread = resume_thread(&mut client, request, session).await?;
+    Ok(PreparedSession::new(OpenedSession::Codex(client, thread)))
 }
 
 #[cfg(test)]

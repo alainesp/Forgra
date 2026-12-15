@@ -8,6 +8,7 @@ mod params;
 mod requests;
 mod turn;
 mod usage;
+pub(super) use turn::reopen;
 
 use messages::{append_stdout, parse_codex_app_json_output};
 use turn::{CodexAppServerTurnResult, CodexTurnOutcome, codex_wall_deadline};

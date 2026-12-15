@@ -20,6 +20,12 @@ pub(crate) struct CodexUsageTracker {
 }
 
 impl CodexUsageTracker {
+    pub(super) fn seed_continuation(&mut self, session: &SessionContinuation) {
+        if let Some(total) = session.watermark {
+            self.watermarks.entry(session.id.clone()).or_insert(total);
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> StepUsageMetrics {
         self.usage
     }

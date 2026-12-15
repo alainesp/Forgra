@@ -76,7 +76,7 @@ For Antigravity, doctor checks that `agy acp --help` succeeds. This capability c
 
 Both `task create` and `task run` accept `--input-file <path>` for additional JSON, repeated `--label` and `--depends-on` flags, and `--jobs` (default `1`). Run `task start` from the task’s repository. See [execution order](workflows.md#task-lifecycle).
 
-Use the exact saved step ID from `forgra task show <task_id>` for both `task retry-step` and `task answer`. The TUI displays Tests for both generations. Use `checks` for a historical step saved under that ID and `tests` for the new step. For `task answer`, the ID must belong to the pending question. A mismatch fails before execution or any task status change. Neither `task checks migrate` nor `task tests migrate` exists.
+Use the exact saved step ID from `forgra task show <task_id>` for both `task retry-step` and `task answer`. Dashboard and Archived Tasks cards display both the current `tests` ID and the legacy `checks` ID as **tests**. Other TUI views label both **Tests**. For `task answer`, the ID must belong to the pending question. A mismatch fails before execution or any task status change. Neither `task checks migrate` nor `task tests migrate` exists.
 
 Existing tasks keep their saved workflow tests on start, resume, and retry. Changing `queue.tests` affects [delivery](worktrees.md#delivery-phases). To run different workflow tests, edit the **Tests** commands in the [TUI composer](workflows.md#built-in-workflows) and launch a fresh task there.
 

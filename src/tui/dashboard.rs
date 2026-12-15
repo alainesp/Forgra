@@ -4320,6 +4320,14 @@ pub(super) fn compact_name_part(text: &str, max_chars: usize) -> String {
     truncate_display_width(&compact, max_chars)
 }
 
+fn dashboard_step_label(id: &str) -> String {
+    let label = match id {
+        "tests" | "checks" => "tests",
+        _ => step_display_name(id),
+    };
+    compact_name_part(label, STEP_LABEL_CAP)
+}
+
 fn dashboard_step_summaries_for_task_with_projection(
     run: &RecentTask,
     projection: Option<&DashboardTaskProjection>,
@@ -4336,13 +4344,13 @@ fn dashboard_step_summaries_for_task_with_projection(
         .map(|id| {
             run.metadata.step(&id).map_or_else(
                 || DashboardStepSummary {
-                    label: compact_name_part(step_display_name(&id), STEP_LABEL_CAP),
+                    label: dashboard_step_label(&id),
                     timer: None,
                     cost: None,
                     synthetic_state: None,
                 },
                 |step| DashboardStepSummary {
-                    label: compact_name_part(step_display_name(&step.id), STEP_LABEL_CAP),
+                    label: dashboard_step_label(&step.id),
                     timer: dashboard_step_timer(step, missing_completed_at),
                     cost: live
                         .and_then(|steps| steps.get(&step.id))
@@ -4606,7 +4614,7 @@ fn dashboard_step_tokens(
                 .get(index)
                 .cloned()
                 .unwrap_or_else(|| DashboardStepSummary {
-                    label: compact_name_part(id, STEP_LABEL_CAP),
+                    label: dashboard_step_label(id),
                     timer: None,
                     cost: None,
                     synthetic_state: None,
@@ -6012,20 +6020,65 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tests_card_keeps_running_status_and_suppresses_idle_during_run_tests() {
-        use crate::artifacts::{StepStatus, StepTaskMetadata};
-        use crate::workflows::types::{RunTestsResult, Step, ToolSpec, WorkflowGraph};
-
-        let (_temp, root) = crate::test_support::temp_utf8_dir();
-        let mut run = dashboard_test_task(&root, "Tests", TaskStatus::Running);
-        let step = Step::tool::<RunTestsResult>(
-            "tests",
+    fn run_tests_step(id: &str) -> Step {
+        Step::tool::<RunTestsResult>(
+            id,
             ToolSpec::RunTests { commands: vec![] },
             vec![],
             StepMode::ReadOnly,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn dashboard_and_archived_cards_show_lowercase_tests_for_both_step_ids() {
+        use crate::artifacts::StepTaskMetadata;
+
+        for id in ["tests", "checks"] {
+            let (_temp, root) = crate::test_support::temp_utf8_dir();
+            let mut app = TuiApp::new(root.clone()).unwrap();
+            app.onboarding = None;
+            app.dashboard_max_age_hours = 1;
+            app.dashboard_max_age_hours_config = Some(1);
+            let step = run_tests_step(id);
+            let mut recent = dashboard_test_task(&root, "Recent", TaskStatus::Completed);
+            recent.metadata.steps.push(StepTaskMetadata::pending(&step));
+            let mut archived = dashboard_test_task(&root, "Archived", TaskStatus::Completed);
+            archived.metadata.updated_at = OffsetDateTime::now_utc() - time::Duration::hours(2);
+            archived.metadata.graph = Some(WorkflowGraph::new(vec![step]).unwrap());
+            app.recent_tasks = vec![recent, archived];
+
+            for view in [MainView::Dashboard, MainView::ArchivedTasks] {
+                app.open_core_tab(view);
+                let text = dashboard_buffer_text(&render_dashboard_test_buffer(&mut app, 120, 40));
+                assert!(
+                    text.split_whitespace().any(|s| s == "tests"),
+                    "{id}: {text}"
+                );
+            }
+            assert_eq!(step_display_name(id), "Tests");
+        }
+    }
+
+    #[test]
+    fn dashboard_step_tokens_without_summaries_use_card_labels() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut run = dashboard_test_task(&root, "Tests", TaskStatus::Running);
+        let palette = ThemePalette::default_theme();
+        for (id, expected) in [("tests", "tests"), ("checks", "tests"), ("plan", "plan")] {
+            run.metadata.graph = Some(WorkflowGraph::new(vec![run_tests_step(id)]).unwrap());
+            let tokens = dashboard_step_tokens(&run, &[], IconMode::Ascii, palette);
+            assert_eq!(tokens[0].label, expected);
+        }
+    }
+
+    #[test]
+    fn tests_card_keeps_running_status_and_suppresses_idle_during_run_tests() {
+        use crate::artifacts::{StepStatus, StepTaskMetadata};
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut run = dashboard_test_task(&root, "Tests", TaskStatus::Running);
+        let step = run_tests_step("tests");
         let mut state = StepTaskMetadata::pending(&step);
         state.status = StepStatus::Running;
         state.attempts = 1;

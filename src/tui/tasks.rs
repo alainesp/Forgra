@@ -2482,11 +2482,9 @@ impl TuiApp {
                         kind: user_question.kind,
                     };
                     if let Some(task_id) = active.task_id {
-                        self.dismissed_user_questions
-                            .remove(&UserQuestionKey::question(
-                                task_id,
-                                question.step_id.clone(),
-                            ));
+                        let key = UserQuestionKey::question(task_id, question.step_id.clone());
+                        self.dismissed_user_questions.remove(&key);
+                        self.saved_user_question_drafts.remove(&key);
                     }
                     if active.pending_live_question.is_some() {
                         active.queued_live_questions.push_back(question);

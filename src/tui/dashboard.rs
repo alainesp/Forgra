@@ -970,6 +970,7 @@ impl TuiApp {
                 step.id.hash(&mut hasher);
                 format!("{:?}", step.status).hash(&mut hasher);
                 step.attempts.hash(&mut hasher);
+                step.pending_question.hash(&mut hasher);
                 step.usage.tokens_read.hash(&mut hasher);
                 step.usage.tokens_written.hash(&mut hasher);
                 step.usage.context_window_compactions.hash(&mut hasher);
@@ -1002,6 +1003,8 @@ impl TuiApp {
             format!("{:?}", session.status).hash(&mut hasher);
             session.turns.len().hash(&mut hasher);
         }
+        self.modal_dialog_reveal_override.hash(&mut hasher);
+        self.composer.prompt.trim().is_empty().hash(&mut hasher);
         format!("{:?}", self.dismissed_user_questions).hash(&mut hasher);
         format!("{:?}", self.restored_blocked_questions).hash(&mut hasher);
         format!("{:?}", self.protected_user_question_key).hash(&mut hasher);
@@ -2707,6 +2710,13 @@ impl TuiApp {
             "Abort this interactive session?".to_owned(),
             ConfirmAction::AbortInteractiveSession { session_id },
         ));
+    }
+
+    pub(super) fn selected_dashboard_task_has_prompt(&self) -> bool {
+        self.selected_dashboard_action_selection()
+            .and_then(|selection| self.dashboard_resume_task_id_for_selection(selection))
+            .and_then(|task_id| self.pending_workflow_prompt(task_id))
+            .is_some()
     }
 
     pub(super) fn resume_selected_dashboard_task(

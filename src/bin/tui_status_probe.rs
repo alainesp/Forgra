@@ -1499,6 +1499,31 @@ fn run_manual_continue_workflow_scenario(ctx: &ProbeContext, state: &mut Report)
         ctx.timeout.min(Duration::from_secs(20)),
     )?;
 
+    session.send(b"\x1b")?;
+    wait_for_capture_step(
+        ctx,
+        state,
+        &mut scenario,
+        &session,
+        "plan dismissed with resume available",
+        &["r resume", "absent: [ Continue ]"],
+        true,
+        ctx.timeout.min(Duration::from_secs(5)),
+    )?;
+    if let Some((x, y)) = screen_text_position(&session, "resume", &["r resume"]) {
+        session.send(sgr_mouse_click(x, y).as_bytes())?;
+    }
+    wait_for_capture_step(
+        ctx,
+        state,
+        &mut scenario,
+        &session,
+        "resume reopened plan checkpoint",
+        &["## Plan", "[ Continue ]"],
+        true,
+        ctx.timeout.min(Duration::from_secs(5)),
+    )?;
+
     session.send(b"c")?;
     capture_nonblank_terminal_step(
         ctx,

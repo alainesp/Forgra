@@ -3014,7 +3014,14 @@ pub(in crate::tui) fn render_user_question_dialog(
                             .fg(palette.accent)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled("  Esc back  Up/Down select", palette.muted_style()),
+                    Span::styled(
+                        if question.key.workflow_task_id().is_some() {
+                            "  Esc dismiss  Up/Down select"
+                        } else {
+                            "  Esc back  Up/Down select"
+                        },
+                        palette.muted_style(),
+                    ),
                 ])),
                 Rect {
                     x: inner.x,
@@ -3544,23 +3551,6 @@ fn live_user_question_dialog_for_key(
         .find(|dialog| dialog.key == *key)
 }
 
-fn persisted_waiting_question_presentation(
-    run: &RecentTask,
-    step_id: &str,
-) -> Option<UserQuestionPresentation> {
-    let question_path = run
-        .metadata
-        .step(step_id)?
-        .pending_question
-        .as_deref()
-        .map(|path| run.task_dir.join(path))?;
-    let value: serde_json::Value = match read_json(question_path) {
-        Ok(value) => value,
-        Err(_) => return None,
-    };
-    Some(question_presentation_from_value(&value))
-}
-
 fn persisted_waiting_question_value(run: &RecentTask, step_id: &str) -> Option<serde_json::Value> {
     let question_path = run
         .metadata
@@ -4061,11 +4051,11 @@ pub(in crate::tui) fn render_approval_dialog(
             Span::styled(error, Style::default().fg(palette.error))
         } else if checklist_review(question).is_some() {
             Span::styled(
-                "Rework feedback (optional)  Esc Back",
+                "Rework feedback (optional)  Esc dismiss",
                 palette.muted_style(),
             )
         } else {
-            Span::styled("Reject feedback", palette.muted_style())
+            Span::styled("Reject feedback  Esc dismiss", palette.muted_style())
         };
         frame.render_widget(
             Paragraph::new(label)
@@ -7054,7 +7044,7 @@ impl TuiApp {
         let review = checklist_review(question);
         let reset = !matches!(
             self.user_question_state.as_ref(),
-            Some(state) if state.key == key && state.question_path == question.question_path
+            Some(state) if state.key == key
                 && state.review.as_ref().map(|d| &d.checkpoint) == review
                 && state.acp_request.as_deref() == question.acp_request_token()
         );
@@ -7062,7 +7052,6 @@ impl TuiApp {
             let saved = self
                 .saved_user_question_drafts
                 .get(&key)
-                .filter(|draft| draft.question_path == question.question_path)
                 .filter(|draft| draft.review.as_ref().map(|d| &d.checkpoint) == review)
                 .filter(|draft| draft.acp_request.as_deref() == question.acp_request_token())
                 .cloned();
@@ -7084,7 +7073,6 @@ impl TuiApp {
                 draft.editing_notes = true;
             }
             draft.acp_request = question.acp_request_token().map(str::to_owned);
-            draft.question_path.clone_from(&question.question_path);
             if saved.is_none() && blocking_review(question).is_some() {
                 draft.review_filter = ReviewFindingFilter::MustFix;
                 draft.review = review.map(|checkpoint| ReviewDraft {
@@ -7129,6 +7117,18 @@ impl TuiApp {
     fn dismiss_user_question_dialog(&mut self, question: &UserQuestionDialog) {
         let selection_target = approval_body_selection_target(question);
         self.clear_dialog_body_selection_target(&selection_target);
+        if question.key.workflow_task_id().is_some() {
+            let feedback = self.plan_approval_feedback.take();
+            let state = self.ensure_user_question_state(question);
+            state.editing_notes = false;
+            if let Some(feedback) = feedback.filter(|feedback| feedback.key == question.key) {
+                state.notes = feedback.edit;
+            }
+            if let Some(review) = state.review.as_mut() {
+                review.error = None;
+                review.reveal_cursor = false;
+            }
+        }
         self.stash_current_user_question_state();
         let key = user_question_key(question);
         if let Some(task_key) = question.live_task_key {
@@ -7143,38 +7143,16 @@ impl TuiApp {
     }
 
     fn dismiss_live_user_question_dialog(&mut self, task_key: TaskKey, key: &UserQuestionKey) {
-        let mut dismissed_pending_question = false;
-        let mut promoted_key = None;
-        if let Some(active) = self.active_tasks.get_mut(&task_key) {
-            let pending_key = active
-                .task_id
-                .zip(active.pending_live_question.as_ref())
-                .map(|(task_id, question)| {
-                    UserQuestionKey::question(task_id, question.step_id.clone())
-                });
-            if pending_key.as_ref() == Some(key) && !active.queued_live_questions.is_empty() {
-                dismissed_pending_question = true;
-                active.pending_live_question = active.queued_live_questions.pop_front();
-                promoted_key = active
-                    .task_id
-                    .zip(active.pending_live_question.as_ref())
-                    .map(|(task_id, question)| {
-                        UserQuestionKey::question(task_id, question.step_id.clone())
-                    });
-            }
-        }
-
-        if dismissed_pending_question {
-            if let Some(promoted_key) = promoted_key {
-                self.dismissed_user_questions.remove(&promoted_key);
-                if &promoted_key != key {
-                    self.dismissed_user_questions.insert(key.clone());
-                }
-            } else {
-                self.dismissed_user_questions.insert(key.clone());
-            }
-        } else {
-            self.dismissed_user_questions.insert(key.clone());
+        self.dismissed_user_questions.insert(key.clone());
+        if let Some(active) = self.active_tasks.get_mut(&task_key)
+            && let Some(task_id) = active.task_id
+            && let Some(next) = active.queued_live_questions.pop_front()
+        {
+            // A queued request can reuse the very same task and step.
+            let next_key = UserQuestionKey::question(task_id, next.step_id.clone());
+            self.dismissed_user_questions.remove(&next_key);
+            self.saved_user_question_drafts.remove(&next_key);
+            active.pending_live_question = Some(next);
         }
     }
 
@@ -7588,21 +7566,18 @@ impl TuiApp {
     fn pending_unprotected_user_question_dialog_count(&self) -> usize {
         let protected = self.protected_user_question_key.as_ref();
         let mut count = 0;
-        let mut active_live_keys = Vec::new();
         for active in self.active_tasks.values() {
             let Some(task_id) = active.task_id else {
                 continue;
             };
             if let Some(question) = &active.pending_live_question {
                 let key = UserQuestionKey::question(task_id, question.step_id.clone());
-                active_live_keys.push(key.clone());
                 if Some(&key) != protected && !self.dismissed_user_questions.contains(&key) {
                     count += 1;
                 }
             }
             for question in &active.queued_live_questions {
                 let key = UserQuestionKey::question(task_id, question.step_id.clone());
-                active_live_keys.push(key.clone());
                 if Some(&key) != protected && !self.dismissed_user_questions.contains(&key) {
                     count += 1;
                 }
@@ -7622,15 +7597,10 @@ impl TuiApp {
                 if step.status != crate::artifacts::StepStatus::WaitingForUser {
                     continue;
                 }
-                let Some(presentation) = persisted_waiting_question_presentation(run, &step.id)
-                else {
+                let Some(key) = self.waiting_question_key(run, step) else {
                     continue;
                 };
-                let key = UserQuestionKey::new(run.metadata.id, step.id.clone(), &presentation);
-                if Some(&key) != protected
-                    && !self.dismissed_user_questions.contains(&key)
-                    && !active_live_keys.contains(&key)
-                {
+                if Some(&key) != protected && !self.dismissed_user_questions.contains(&key) {
                     count += 1;
                 }
             }
@@ -7648,21 +7618,18 @@ impl TuiApp {
                 count += 1;
             }
         }
-        let mut active_live_keys = Vec::new();
         for active in self.active_tasks.values() {
             let Some(task_id) = active.task_id else {
                 continue;
             };
             if let Some(question) = &active.pending_live_question {
                 let key = UserQuestionKey::question(task_id, question.step_id.clone());
-                active_live_keys.push(key.clone());
                 if !self.dismissed_user_questions.contains(&key) && protected != &key {
                     count += 1;
                 }
             }
             for question in &active.queued_live_questions {
                 let key = UserQuestionKey::question(task_id, question.step_id.clone());
-                active_live_keys.push(key.clone());
                 if !self.dismissed_user_questions.contains(&key) || protected == &key {
                     count += 1;
                 }
@@ -7676,15 +7643,10 @@ impl TuiApp {
                 if step.status != crate::artifacts::StepStatus::WaitingForUser {
                     continue;
                 }
-                let Some(presentation) = persisted_waiting_question_presentation(run, &step.id)
-                else {
+                let Some(key) = self.waiting_question_key(run, step) else {
                     continue;
                 };
-                let key = UserQuestionKey::new(run.metadata.id, step.id.clone(), &presentation);
-                if !self.dismissed_user_questions.contains(&key)
-                    && protected != &key
-                    && !active_live_keys.contains(&key)
-                {
+                if !self.dismissed_user_questions.contains(&key) && protected != &key {
                     count += 1;
                 }
             }
@@ -7905,7 +7867,7 @@ impl TuiApp {
             UserQuestionPresentation::Question => None,
         };
         Some(UserQuestionDialog {
-            key: UserQuestionKey::new(run.metadata.id, step_id.to_owned(), &presentation),
+            key: UserQuestionKey::new(run.metadata.id, run.metadata.step(step_id)?, &presentation),
             question_path: run.metadata.step(step_id)?.pending_question.clone(),
             task_id: run.metadata.id,
             step_id: step_id.to_owned(),
@@ -7960,9 +7922,20 @@ impl TuiApp {
         if !self.ensure_workspace_owner("resume tasks") {
             bail!("passive TUI cannot resume tasks");
         }
-        if self.reopen_waiting_user_input(task_id) {
+        if let Some(key) = self.pending_workflow_prompt(task_id) {
+            if self
+                .recent_task(task_id)
+                .is_some_and(|run| run.metadata.status == TaskStatus::Blocked)
+            {
+                self.restored_blocked_questions.insert(key.clone());
+                self.status_message = Some(format!("blocked checkpoint waiting on {task_id}"));
+            } else {
+                self.status_message = Some(format!("waiting for user input on {task_id}"));
+            }
             self.confirmation = None;
-            self.status_message = Some(format!("waiting for user input on {task_id}"));
+            self.plan_approval_feedback = None;
+            self.restore_dismissed_user_question(&key);
+            self.protected_user_question_key = Some(key);
             return Ok(());
         }
         let Some(run) = self.recent_task(task_id) else {
@@ -7977,11 +7950,6 @@ impl TuiApp {
         match status {
             TaskStatus::Stopped | TaskStatus::Failed | TaskStatus::WaitingForDependencies => {
                 self.launch_resume_task(task_id, app_tx)
-            }
-            TaskStatus::Blocked if self.reopen_blocked_checkpoint(task_id) => {
-                self.confirmation = None;
-                self.status_message = Some(format!("blocked checkpoint waiting on {task_id}"));
-                Ok(())
             }
             TaskStatus::Blocked
                 if self
@@ -8001,61 +7969,60 @@ impl TuiApp {
         }
     }
 
-    fn reopen_waiting_user_input(&mut self, task_id: Uuid) -> bool {
-        let mut keys = Vec::new();
-        for active in self.active_tasks.values() {
-            if active.task_id == Some(task_id)
-                && let Some(question) = &active.pending_live_question
-            {
-                keys.push(UserQuestionKey::question(task_id, question.step_id.clone()));
-            }
-            if active.task_id == Some(task_id) {
-                keys.extend(
-                    active.queued_live_questions.iter().map(|question| {
-                        UserQuestionKey::question(task_id, question.step_id.clone())
-                    }),
-                );
-            }
+    fn waiting_question_key(
+        &self,
+        run: &RecentTask,
+        step: &crate::artifacts::StepTaskMetadata,
+    ) -> Option<UserQuestionKey> {
+        let value = persisted_waiting_question_value(run, &step.id)?;
+        let presentation = question_presentation_from_value(&value);
+        let task_id = run.metadata.id;
+        // Live requests have a durable copy for recovery. Only the live channel
+        // owns the prompt, including while the runner records a sent answer.
+        if presentation == UserQuestionPresentation::Question
+            && self.active_tasks.values().any(|active| {
+                active.task_id == Some(task_id)
+                    && (active.submitted_live_question_path == step.pending_question
+                        || active
+                            .pending_live_question
+                            .iter()
+                            .chain(&active.queued_live_questions)
+                            .any(|question| question.step_id == step.id))
+            })
+        {
+            return None;
         }
-        if let Some(run) = self.recent_task(task_id) {
-            for step in &run.metadata.steps {
-                if step.status == crate::artifacts::StepStatus::WaitingForUser
-                    && let Some(presentation) =
-                        persisted_waiting_question_presentation(run, &step.id)
-                {
-                    keys.push(UserQuestionKey::new(
-                        task_id,
-                        step.id.clone(),
-                        &presentation,
-                    ));
-                }
-            }
-        }
-        if keys.is_empty() {
-            return false;
-        }
-        for key in keys {
-            self.dismissed_user_questions.remove(&key);
-        }
-        self.plan_approval_feedback = None;
-        self.modal_dialog_reveal_override = true;
-        true
+        Some(UserQuestionKey::new(task_id, step, &presentation))
     }
 
-    fn reopen_blocked_checkpoint(&mut self, task_id: Uuid) -> bool {
-        let Some(run) = self.recent_task(task_id) else {
-            return false;
-        };
-        let Some((step_id, presentation)) = actionable_blocked_checkpoint_presentation(self, run)
-        else {
-            return false;
-        };
-        let key = UserQuestionKey::new(task_id, step_id, &presentation);
-        self.restored_blocked_questions.insert(key.clone());
-        self.dismissed_user_questions.remove(&key);
-        self.plan_approval_feedback = None;
-        self.modal_dialog_reveal_override = true;
-        true
+    pub(in crate::tui) fn pending_workflow_prompt(&self, task_id: Uuid) -> Option<UserQuestionKey> {
+        if let Some(question) = self
+            .active_tasks
+            .values()
+            .filter(|active| active.task_id == Some(task_id))
+            .find_map(|active| active.pending_live_question.as_ref())
+        {
+            return Some(UserQuestionKey::question(task_id, question.step_id.clone()));
+        }
+        let run = self.recent_task(task_id)?;
+        match run.metadata.status {
+            TaskStatus::WaitingForUser => run
+                .metadata
+                .steps
+                .iter()
+                .filter(|step| step.status == crate::artifacts::StepStatus::WaitingForUser)
+                .find_map(|step| self.waiting_question_key(run, step)),
+            TaskStatus::Blocked => {
+                let (step_id, presentation) =
+                    actionable_blocked_checkpoint_presentation(self, run)?;
+                Some(UserQuestionKey::new(
+                    task_id,
+                    run.metadata.step(&step_id)?,
+                    &presentation,
+                ))
+            }
+            _ => None,
+        }
     }
 
     pub(in crate::tui) fn visible_waiting_question_step<'b>(
@@ -8066,16 +8033,8 @@ impl TuiApp {
             if step.status != crate::artifacts::StepStatus::WaitingForUser {
                 return false;
             }
-            let Some(presentation) = persisted_waiting_question_presentation(run, &step.id) else {
-                return false;
-            };
-            !self
-                .dismissed_user_questions
-                .contains(&UserQuestionKey::new(
-                    run.metadata.id,
-                    step.id.clone(),
-                    &presentation,
-                ))
+            self.waiting_question_key(run, step)
+                .is_some_and(|key| !self.dismissed_user_questions.contains(&key))
         })
     }
 
@@ -8088,13 +8047,14 @@ impl TuiApp {
             return None;
         }
         let (step_id, presentation) = actionable_blocked_checkpoint_presentation(self, run)?;
-        let key = UserQuestionKey::new(run.metadata.id, step_id.clone(), &presentation);
+        let step = run.metadata.step(&step_id)?;
+        let key = UserQuestionKey::new(run.metadata.id, step, &presentation);
         if !self.restored_blocked_questions.contains(&key)
             || self.dismissed_user_questions.contains(&key)
         {
             return None;
         }
-        Some((key, run.metadata.step(&step_id)?))
+        Some((key, step))
     }
 
     pub(in crate::tui) fn handle_user_question_key(
@@ -8106,6 +8066,11 @@ impl TuiApp {
         let Some(question) = self.pending_user_question_dialog() else {
             return Ok(());
         };
+        // Releasing the protected prompt also cancels its unsent delayed answer.
+        if key.code == KeyCode::Esc && question.key.workflow_task_id().is_some() {
+            self.dismiss_user_question_dialog(&question);
+            return Ok(());
+        }
         if self.user_question_submission_pending_for(&question.key) {
             return Ok(());
         }
@@ -8115,9 +8080,7 @@ impl TuiApp {
         let editing_feedback = self
             .plan_approval_feedback
             .as_ref()
-            .is_some_and(|feedback| {
-                feedback.task_id == question.task_id && feedback.step_id == question.step_id
-            });
+            .is_some_and(|feedback| feedback.key == question.key);
         if editing_feedback {
             if matches!(
                 question.presentation,
@@ -8129,15 +8092,6 @@ impl TuiApp {
             ) && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
                 && self.handle_approval_scroll_key(&question, key, true)
             {
-                return Ok(());
-            }
-            if key.code == KeyCode::Esc {
-                self.plan_approval_feedback = None;
-                if let Some(draft) = self.ensure_user_question_state(&question).review.as_mut() {
-                    draft.error = None;
-                    return Ok(());
-                }
-                self.dismiss_user_question_dialog(&question);
                 return Ok(());
             }
             let action = if let Some(feedback) = self.plan_approval_feedback.as_mut() {
@@ -8390,9 +8344,7 @@ impl TuiApp {
         let editing_feedback = self
             .plan_approval_feedback
             .as_ref()
-            .is_some_and(|feedback| {
-                feedback.task_id == question.task_id && feedback.step_id == question.step_id
-            });
+            .is_some_and(|feedback| feedback.key == question.key);
         if editing_feedback {
             if let Some(feedback) = self.plan_approval_feedback.as_mut() {
                 handle_dialog_text_edit_paste(&mut feedback.edit, text);
@@ -8622,7 +8574,6 @@ impl TuiApp {
         {
             self.pending_user_question_submission = Some(PendingUserQuestionSubmission {
                 key: question.key.clone(),
-                question_path: question.question_path.clone(),
                 selected_option: index,
                 deadline: Instant::now() + USER_QUESTION_SUBMISSION_FEEDBACK,
             });
@@ -8650,9 +8601,9 @@ impl TuiApp {
         let Some(pending) = self.pending_user_question_submission.as_ref() else {
             return false;
         };
-        let still_current = self.pending_user_question_dialog().is_some_and(|question| {
-            question.key == pending.key && question.question_path == pending.question_path
-        });
+        let still_current = self
+            .pending_user_question_dialog()
+            .is_some_and(|question| question.key == pending.key);
         if still_current {
             return false;
         }
@@ -8835,14 +8786,9 @@ impl TuiApp {
                         Some("retry is unsupported for conflict resolution checkpoints".to_owned());
                     return Ok(());
                 }
-                let edit = if checklist_review(question).is_some() {
-                    self.ensure_user_question_state(question).notes.clone()
-                } else {
-                    DialogTextEditState::new()
-                };
+                let edit = self.ensure_user_question_state(question).notes.clone();
                 self.plan_approval_feedback = Some(PlanApprovalFeedback {
-                    task_id: question.task_id,
-                    step_id: question.step_id.clone(),
+                    key: question.key.clone(),
                     edit,
                 });
             }
@@ -8943,7 +8889,10 @@ impl TuiApp {
             return Ok(());
         }
         if let Some(task_key) = question.live_task_key {
-            let mut promoted_key = None;
+            let submitted_path = self
+                .recent_task(question.task_id)
+                .and_then(|run| run.metadata.step(&question.step_id))
+                .and_then(|step| step.pending_question.clone());
             if let Some(active) = self.active_tasks.get_mut(&task_key) {
                 let answer = HarnessLiveAnswer {
                     selected_index: index,
@@ -8956,20 +8905,10 @@ impl TuiApp {
                 sender
                     .send(answer)
                     .map_err(|_| anyhow!("live answer channel closed"))?;
+                active.submitted_live_question_path = submitted_path;
                 active.pending_live_question = active.queued_live_questions.pop_front();
-                promoted_key = active.pending_live_question.as_ref().map(|promoted| {
-                    UserQuestionKey::question(question.task_id, promoted.step_id.clone())
-                });
             }
             self.release_protected_user_question(&key_id);
-            if let Some(promoted_key) = promoted_key {
-                self.dismissed_user_questions.remove(&promoted_key);
-                if promoted_key != key_id {
-                    self.dismissed_user_questions.insert(key_id.clone());
-                }
-            } else {
-                self.dismissed_user_questions.insert(key_id.clone());
-            }
             self.user_question_state = None;
             self.saved_user_question_drafts.remove(&key_id);
             self.status_message = Some(match question.question_kind {

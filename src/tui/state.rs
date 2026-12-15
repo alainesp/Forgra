@@ -111,6 +111,7 @@ pub(super) enum UserQuestionKey {
         task_id: Uuid,
         step_id: String,
         kind: WorkflowQuestionKind,
+        question_path: Option<String>,
     },
     CodexSession {
         tab_id: u64,
@@ -119,40 +120,26 @@ pub(super) enum UserQuestionKey {
 }
 
 impl UserQuestionKey {
-    pub(super) fn workflow(
+    pub(super) fn new(
         task_id: Uuid,
-        step_id: impl Into<String>,
-        kind: WorkflowQuestionKind,
+        step: &crate::artifacts::StepTaskMetadata,
+        presentation: &UserQuestionPresentation,
     ) -> Self {
         Self::Workflow {
             task_id,
-            step_id: step_id.into(),
-            kind,
+            step_id: step.id.clone(),
+            kind: WorkflowQuestionKind::from(presentation),
+            question_path: step.pending_question.clone(),
         }
     }
 
-    pub(super) fn workflow_presentation(
-        task_id: Uuid,
-        step_id: impl Into<String>,
-        presentation: &UserQuestionPresentation,
-    ) -> Self {
-        Self::workflow(task_id, step_id, WorkflowQuestionKind::from(presentation))
-    }
-
-    pub(super) fn new(
-        task_id: Uuid,
-        step_id: impl Into<String>,
-        presentation: &UserQuestionPresentation,
-    ) -> Self {
-        Self::workflow_presentation(task_id, step_id, presentation)
-    }
-
-    pub(super) fn workflow_question(task_id: Uuid, step_id: impl Into<String>) -> Self {
-        Self::workflow(task_id, step_id, WorkflowQuestionKind::Question)
-    }
-
     pub(super) fn question(task_id: Uuid, step_id: impl Into<String>) -> Self {
-        Self::workflow_question(task_id, step_id)
+        Self::Workflow {
+            task_id,
+            step_id: step_id.into(),
+            kind: WorkflowQuestionKind::Question,
+            question_path: None,
+        }
     }
 
     pub(super) fn codex_session(tab_id: u64, turn_generation: u64) -> Self {
@@ -175,6 +162,7 @@ impl UserQuestionKey {
                 task_id,
                 step_id,
                 kind,
+                ..
             } => Some((*task_id, step_id.as_str(), *kind)),
             Self::CodexSession { .. } => None,
         }
@@ -425,8 +413,7 @@ impl ConfirmAction {
 
 #[derive(Debug, Clone)]
 pub(super) struct PlanApprovalFeedback {
-    pub(super) task_id: Uuid,
-    pub(super) step_id: String,
+    pub(super) key: UserQuestionKey,
     pub(super) edit: DialogTextEditState,
 }
 
@@ -527,7 +514,6 @@ impl DialogTextEditState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct UserQuestionDraftState {
     pub(super) acp_request: Option<String>,
-    pub(super) question_path: Option<String>,
     pub(super) selected_option: usize,
     pub(super) approval_body_scroll: usize,
     pub(super) editing_notes: bool,
@@ -575,7 +561,6 @@ impl UserQuestionDraftState {
             selected_option: 0,
             approval_body_scroll: 0,
             acp_request: None,
-            question_path: None,
             editing_notes: false,
             notes: DialogTextEditState::new(),
             review_filter: ReviewFindingFilter::All,
@@ -604,7 +589,6 @@ impl UserQuestionUiState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PendingUserQuestionSubmission {
     pub(super) key: UserQuestionKey,
-    pub(super) question_path: Option<String>,
     pub(super) selected_option: usize,
     pub(super) deadline: Instant,
 }

@@ -180,9 +180,7 @@ impl TuiApp {
             let feedback = self
                 .plan_approval_feedback
                 .as_ref()
-                .filter(|feedback| {
-                    feedback.task_id == question.task_id && feedback.step_id == question.step_id
-                })
+                .filter(|feedback| feedback.key == question.key)
                 .map(|feedback| feedback.edit.clone());
             let has_active_tasks = !self.active_tasks.is_empty();
             let focused_approval_button =
@@ -288,9 +286,7 @@ impl TuiApp {
             let feedback = self
                 .plan_approval_feedback
                 .as_ref()
-                .filter(|feedback| {
-                    feedback.task_id == question.task_id && feedback.step_id == question.step_id
-                })
+                .filter(|feedback| feedback.key == question.key)
                 .map(|feedback| feedback.edit.clone());
             let has_active_tasks = !self.active_tasks.is_empty();
             let focused_approval_button =

@@ -159,7 +159,7 @@ Questions, approvals and provider rate-limit waits freeze all estimate timers an
 ## Interaction safety
 
 - Handle keyboard actions only for key-press events, never release or repeat events.
-- On Windows, Forgra decodes Kitty CSI u keypad reports even when split across console reads. Digits and arithmetic keys type into the prompt, keypad Enter accepts the highlighted question option, and navigation keys retain their modifiers. Caps Lock and Num Lock state bits do not change shortcuts. Reports inside bracketed paste stay text.
+- On Windows, Forgra decodes Kitty CSI u Escape and keypad reports even when split across console reads. Digits and arithmetic keys type into the prompt, keypad Enter accepts the highlighted question option, and navigation keys retain their modifiers. Caps Lock and Num Lock state bits do not change shortcuts. Reports inside bracketed paste stay text.
 - File, diff, Backlog-detail, and task-detail views are read-only. Settings persists configuration, while Queue exposes confirm, retry, and cancel actions. Markdown opens in preview, persists source/preview mode per durable tab, and rebuilds width-aware preview caches transiently.
 - Antigravity chats open in the native composer. Enter queues a follow-up. Alt+Enter steers the active turn. If a permission dialog or form is open, Forgra delivers steering after the answer. The stop control asks for confirmation and clears queued follow-ups. Closing the tab detaches the view.
 - Full Access starts Antigravity chats and resumed turns with `agy acp --dangerously-skip-permissions`, including Plan and Review. Forgra answers tool permission requests without opening a dialog. It prefers Allow once, falls back to a provider-managed Always allow grant, and declines once or cancels when neither is offered. Forms and model questions still open in the TUI. [ACP permission options](https://agentclientprotocol.com/protocol/v1/tool-calls#permission-options)
@@ -233,13 +233,21 @@ Each workflow step title opens a menu for controls that do not fit in the compac
 
 Feature and audit results use expandable cards: the selected visible card expands and stays in view while other cards retain compact rank/disposition, title, and badges. Their filters preserve selection by stable item key where possible. Feature results can switch between sourced and all items, and audit results between actionable and all. Confirmed batch actions apply only to visible eligible cards and retain idempotent action markers. Audit gaps are evidence-only cards and never expose actions.
 
+### Workflow dialogs
+
+Press Esc once to hide a checkpoint, question or permission prompt, including while editing feedback or notes. The task keeps waiting. If you press Esc during the 400 ms delay before an answer is sent, Forgra cancels that submission. An answer already sent stays final. The next waiting prompt appears automatically.
+
+To reopen a prompt without restarting the workflow, click **Resume** on its task card. With the dashboard focused, you can also select the task and press `r`. Resume stays hidden while the dialog is open. Your composer draft stays intact.
+
+The dialog opens at the main choices with your selection, Review checklist, filter and scroll position restored. Reopen the editor to continue at the saved cursor position. Dismissals and drafts apply only to that request in the current TUI session.
+
 ### Review checkpoint
 
 Every finding blocks approval. The checklist starts fully checked and shows the selection count. It lists `HIGH`, `MEDIUM`, then `LOW`, preserving reviewer order within each level. Saved V2 reviews show `UNRATED` in reviewer order. Older verdict-based reviews keep the summary, detailed findings and must-fix/all advisory filter.
 
 - Use Up/Down to move the highlight and Space to toggle a finding, or click its checkbox. Page Up/Page Down and the mouse wheel scroll wrapped text. Drag to select text and use Ctrl+C to copy. Ctrl+A selects text for copying. Moving the highlight or toggling a finding clears the text selection.
 - Left/Right moves button focus independently. **Rework** starts focused. Enter or `R` opens optional feedback. Submit with Enter to send the checked issues and note to Implement. With no issues selected, enter a nonblank note.
-- Esc in the editor returns to the checklist. Esc again dismisses the dialog. Reopening the same pending checkpoint restores your choices and note for this TUI session. If the task is busy, the editor keeps your draft so you can retry with Enter. Restarting the TUI or reaching another Review starts a fresh draft, even if the same issues recur.
+- Esc hides the entire dialog. Choose **Resume** to return to the checklist, then **Rework** to continue editing your note. If the task is busy, the editor keeps your draft so you can retry with Enter. Restarting the TUI or reaching another Review starts a fresh draft, even if the same issues recur.
 - **Continue** (`C` or `A`) overrides the entire blocking review immediately, including unchecked findings. Its warning follows the task into queue delivery. **Block** (`S`) leaves the task blocked.
 
 Each new Review can report skipped findings again. [Workflow prompts](workflows.md#implementation-and-review-prompts) use the saved selection on retry and resume. Custom rework templates can omit findings or feedback. Review history is empty whenever any finding was unchecked.

@@ -604,9 +604,10 @@ enum VtReport {
     Unrecognized,
 }
 
-// Kitty CSI u keypad codes, matching Crossterm's Unix functional key mapping.
+// Decode Escape and keypad CSI u reports before Termwiz sees lock-state bits.
 #[cfg(any(windows, test))]
-const KEYPAD_CODES: &[(&[u8], KeyCode)] = &[
+const CSI_U_CODES: &[(&[u8], KeyCode)] = &[
+    (b"27", KeyCode::Esc),
     (b"57399", KeyCode::Char('0')),
     (b"57400", KeyCode::Char('1')),
     (b"57401", KeyCode::Char('2')),
@@ -673,16 +674,16 @@ fn decode_vt_report(pending: &[u8], native_modifiers: KeyModifiers) -> VtReport 
         return windows_terminal_events::Win32KeyReport::parse(params)
             .map_or(VtReport::Unrecognized, VtReport::Win32Key);
     }
-    for &(digits, key) in KEYPAD_CODES {
+    for &(digits, key) in CSI_U_CODES {
         if let Some(suffix) = report.strip_prefix(digits) {
-            return decode_keypad_suffix(key, suffix, native_modifiers);
+            return decode_csi_u_suffix(key, suffix, native_modifiers);
         }
     }
     VtReport::Unrecognized
 }
 
 #[cfg(any(windows, test))]
-fn decode_keypad_suffix(key: KeyCode, suffix: &[u8], native_modifiers: KeyModifiers) -> VtReport {
+fn decode_csi_u_suffix(key: KeyCode, suffix: &[u8], native_modifiers: KeyModifiers) -> VtReport {
     // Kitty CSI u encodes modifiers as a one-based bitmask, defaulting to 1.
     let mask = match suffix {
         b"u" => 0,
@@ -2014,6 +2015,32 @@ mod terminal_mode_tests {
         events.extend(converter.flush());
 
         assert_eq!(events, vec![Event::FocusLost, Event::FocusGained]);
+    }
+
+    #[test]
+    fn windows_vt_escape_reports_decode_once_across_reads_and_stay_literal_in_paste() {
+        for suffix in ["u", ";1u", ";65u", ";129u", ";193u", ";198u"] {
+            let report = format!("\x1b[27{suffix}");
+            let mut converter = WindowsVtInputConverter::new();
+            let modifiers = if suffix == ";198u" {
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            };
+            let expected = Event::Key(KeyEvent::new(KeyCode::Esc, modifiers));
+            for split in 0..report.len() {
+                let (start, end) = report.as_bytes().split_at(split);
+                assert!(converter.parse_bytes(start, true).is_empty());
+                let events = converter.parse_bytes(end, false);
+                assert_eq!(events, std::slice::from_ref(&expected));
+                assert!(converter.flush().is_empty());
+            }
+            let paste = format!("\x1b[200~{report}\x1b[201~");
+            assert_eq!(
+                converter.parse_bytes(paste.as_bytes(), false),
+                [Event::Paste(report)]
+            );
+        }
     }
 
     #[test]

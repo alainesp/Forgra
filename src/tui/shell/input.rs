@@ -354,6 +354,12 @@ impl TuiApp {
             && key.modifiers.is_empty()
             && self.refresh_key_allowed()
         {
+            if self.focus_pane == FocusPane::Main
+                && self.active_core_view() == Some(MainView::Dashboard)
+                && self.selected_dashboard_task_has_prompt()
+            {
+                return false;
+            }
             if self.active_core_view() == Some(MainView::Queue) {
                 self.refresh_queue();
                 self.status_message = Some("queue refreshed".to_owned());

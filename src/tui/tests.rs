@@ -10819,8 +10819,6 @@ fn rated_review_checklist_wraps_scrolls_and_submits_original_indices() {
     app.handle_user_question_paste("note");
     press(&mut app, KeyCode::Esc);
     assert!(app.plan_approval_feedback.is_none());
-    assert!(render_to_text(&mut app, 100, 32).contains("2 of 4 selected"));
-    press(&mut app, KeyCode::Esc);
     assert!(app.pending_user_question_dialog().is_none());
     app.resume_task_or_reopen_user_input(run.metadata.id, &app_tx)
         .unwrap();
@@ -11041,7 +11039,7 @@ fn blocking_review_approval_defaults_retry_and_enter_opens_feedback() {
 
     let key = UserQuestionKey::new(
         nav_run.metadata.id,
-        "review",
+        nav_run.metadata.step("review").unwrap(),
         &UserQuestionPresentation::ReviewApproval {
             review_step: "review".to_owned(),
         },
@@ -12836,13 +12834,17 @@ fn legacy_review_checkpoint_preserves_advisory_finding_details() {
     let body = app.layout.approval_body_hit.as_ref().unwrap().clone();
     assert!(body.max_scroll > 0);
     let scroll_before = body.scroll;
-    app.handle_key(
-        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
+    for code in [KeyCode::Down, KeyCode::Esc] {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+    }
+    assert!(app.pending_user_question_dialog().is_none());
+    app.resume_selected_dashboard_task(&app_tx);
     render_to_buffer(&mut app, 100, 18);
+    assert_eq!(
+        app.user_question_state.as_ref().unwrap().review_filter,
+        ReviewFindingFilter::All
+    );
     assert_eq!(
         app.layout.approval_body_hit.as_ref().unwrap().scroll,
         scroll_before + 1
@@ -13498,10 +13500,10 @@ fn protected_question_footer_reports_waiting_question_count_when_idle() {
 #[test]
 fn protected_live_question_footer_does_not_count_persisted_copy_as_waiter() {
     let (_temp, root) = temp_root();
-    let (mut app, _app_tx, _log_tx) = test_app_with_channels(root.clone());
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
     let (task_key, _) = seed_active_task_tab(&mut app, "live");
     let task_id = uuid::Uuid::new_v4();
-    let (answer_tx, _answer_rx) = mpsc::unbounded_channel();
+    let (answer_tx, mut answer_rx) = mpsc::unbounded_channel();
     seed_live_user_question(
         &mut app,
         task_key,
@@ -13519,7 +13521,7 @@ fn protected_live_question_footer_does_not_count_persisted_copy_as_waiter() {
     assert!(text.contains("Live question?"));
     assert!(app.protected_user_question_key.is_some());
 
-    let _persisted = waiting_question_task_with_id(
+    let persisted = waiting_question_task_with_id(
         &root,
         Some(task_id),
         "live",
@@ -13537,6 +13539,24 @@ fn protected_live_question_footer_does_not_count_persisted_copy_as_waiter() {
         app.footer_message(),
         Some(("1 user question waiting".to_owned(), FooterTone::Warning))
     );
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(answer_rx.try_recv().unwrap().selected_index, 0);
+    assert!(app.pending_user_question_dialog().is_none());
+    app.resume_selected_dashboard_task(&app_tx);
+    assert!(app.pending_user_question_dialog().is_none());
+    assert!(answer_rx.try_recv().is_err());
+
+    let store = ArtifactStore::open(&root, task_id).unwrap();
+    let question: serde_json::Value = read_json(pending_question_path(&persisted, "plan")).unwrap();
+    store.write_question("plan", &question).unwrap();
+    app.refresh_tasks();
+    assert!(app.pending_user_question_dialog().is_some());
 }
 
 #[test]
@@ -13644,10 +13664,7 @@ fn answered_live_question_does_not_hide_later_plan_approval_for_same_step() {
     )
     .unwrap();
     let _ = answer_rx.try_recv().unwrap();
-    assert!(
-        app.dismissed_user_questions
-            .contains(&UserQuestionKey::question(task_id, "plan"))
-    );
+    assert!(app.pending_user_question_dialog().is_none());
 
     let _run = waiting_question_task_with_id(
         &root,
@@ -13725,9 +13742,65 @@ fn selected_waiting_run_dialog_is_prioritized_for_recent_and_active_cards() {
     assert_eq!(dialog.question, "Selected active question?");
 }
 
+fn click_dashboard_resume(
+    app: &mut TuiApp,
+    selection: TaskCardSelection,
+    app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    log_tx: &mpsc::UnboundedSender<crate::task_runner::TaskEvent>,
+) {
+    render_to_text(app, 120, 40);
+    let resume = main_hit(app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::DashboardAction {
+                selection: owner,
+                action: DashboardCardAction::Resume,
+            } if *owner == selection
+        )
+    });
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            resume.area.x,
+            resume.area.y,
+        ),
+        app_tx,
+        log_tx,
+    )
+    .unwrap();
+    render_to_text(app, 120, 40);
+    assert_eq!(
+        app.visible_dashboard_user_question_dialog_owner(),
+        Some(selection)
+    );
+    assert!(!dashboard_action_hit_exists(
+        app,
+        selection,
+        DashboardCardAction::Resume
+    ));
+}
+
 #[test]
 fn dashboard_resume_reopens_hidden_checkpoint_dialogs() {
     for (presentation, title) in [
+        (
+            UserQuestionPresentation::Checkpoint {
+                step: "implement".to_owned(),
+            },
+            "Workflow Checkpoint",
+        ),
+        (
+            UserQuestionPresentation::Checkpoint {
+                step: "tests".to_owned(),
+            },
+            "Workflow Checkpoint",
+        ),
+        (
+            UserQuestionPresentation::Failure {
+                step: "approval".to_owned(),
+            },
+            "Step Failure",
+        ),
         (
             UserQuestionPresentation::Checkpoint {
                 step: "gate".to_owned(),
@@ -13768,24 +13841,33 @@ fn dashboard_resume_reopens_hidden_checkpoint_dialogs() {
 
         let text = render_to_text(&mut app, 100, 30);
         assert!(text.contains(title));
-        app.handle_user_question_key(
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-            &app_tx,
-            &log_tx,
-        )
-        .unwrap();
-        assert!(app.pending_user_question_dialog().is_none());
-
-        render_to_text(&mut app, 100, 30);
-        assert!(dashboard_action_hit_exists(
-            &app,
-            TaskCardSelection::Recent(run.metadata.id),
-            DashboardCardAction::Resume
-        ));
-
-        app.resume_selected_dashboard_task(&app_tx);
+        let selection = TaskCardSelection::Recent(run.metadata.id);
+        let press = |app: &mut TuiApp, code| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+                .unwrap();
+        };
+        let retry = title != "Conflict Resolution";
+        if retry {
+            press(&mut app, KeyCode::Char('r'));
+            app.handle_paste("draft").unwrap();
+            press(&mut app, KeyCode::Left);
+        }
+        for _ in 0..2 {
+            press(&mut app, KeyCode::Esc);
+            assert!(app.pending_user_question_dialog().is_none());
+            assert!(app.plan_approval_feedback.is_none());
+            app.refresh_tasks();
+            assert!(!render_to_text(&mut app, 100, 30).contains(title));
+            click_dashboard_resume(&mut app, selection, &app_tx, &log_tx);
+            assert!(app.plan_approval_feedback.is_none());
+            if retry {
+                press(&mut app, KeyCode::Char('r'));
+                let edit = &app.plan_approval_feedback.as_ref().unwrap().edit;
+                assert_eq!(edit.text, "draft");
+                assert_eq!(edit.cursor, 4);
+            }
+        }
         let text = render_to_text(&mut app, 100, 30);
-
         assert!(app.confirmation.is_none());
         assert!(app.active_tasks.is_empty());
         assert!(text.contains(title));
@@ -13814,18 +13896,19 @@ fn dashboard_resume_reopens_blocked_tests_and_review_dialogs() {
             "review" => reworkable_review_blocked_task(&root),
             _ => unreachable!(),
         };
-        let (mut app, app_tx, _log_tx) = test_app_with_channels(root);
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root);
         app.recent_tasks = vec![run.clone()];
-        app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
-
-        render_to_text(&mut app, 120, 40);
-        assert!(dashboard_action_hit_exists(
-            &app,
-            TaskCardSelection::Recent(run.metadata.id),
-            DashboardCardAction::Resume
-        ));
-
-        app.resume_selected_dashboard_task(&app_tx);
+        let selection = TaskCardSelection::Recent(run.metadata.id);
+        app.selected_task_card = Some(selection);
+        click_dashboard_resume(&mut app, selection, &app_tx, &log_tx);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        assert!(app.pending_user_question_dialog().is_none());
+        click_dashboard_resume(&mut app, selection, &app_tx, &log_tx);
         let dialog = app
             .pending_user_question_dialog()
             .expect("blocked checkpoint dialog");
@@ -15263,9 +15346,16 @@ fn dashboard_resume_waiting_run_reopens_hidden_user_input_without_launching() {
     .unwrap();
     assert!(app.pending_user_question_dialog().is_none());
 
-    app.resume_selected_dashboard_task(&app_tx);
+    app.composer.prompt = "keep this".into();
+    drive_core_tab_key(
+        &mut app,
+        MainView::Dashboard,
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+        &app_tx,
+    );
     let text = render_to_text(&mut app, 100, 30);
 
+    assert_eq!(app.composer.prompt, "keep this");
     assert!(app.confirmation.is_none());
     assert!(app.active_tasks.is_empty());
     assert!(text.contains("Question"));
@@ -22070,6 +22160,11 @@ fn dismissed_live_question_does_not_hide_next_question_on_same_or_different_step
         );
         let text = render_to_text(&mut app, 100, 30);
         assert!(text.contains("First question?"));
+        app.user_question_state
+            .as_mut()
+            .unwrap()
+            .notes
+            .insert_str_at_cursor("first draft");
 
         app.handle_key(
             KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
@@ -22104,6 +22199,12 @@ fn dismissed_live_question_does_not_hide_next_question_on_same_or_different_step
         assert_eq!(dialog.step_id, step);
         assert_eq!(dialog.question, "Second question?");
         assert_eq!(dialog.options[0].label, "Second answer");
+        assert!(
+            app.ensure_user_question_state(&dialog)
+                .notes
+                .text
+                .is_empty()
+        );
         assert_eq!(
             app.active_tasks
                 .get(&task_key)
@@ -23003,7 +23104,181 @@ fn live_user_question_arrows_leave_details_and_restore_number_shortcuts() {
 }
 
 #[test]
-fn live_user_question_escape_leaves_details_then_dismisses_and_preserves_draft() {
+fn workflow_prompt_escape_cancels_delayed_answer_before_resume() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let (task_key, _) = seed_active_task_tab(&mut app, "test");
+    let (answer_tx, mut answer_rx) = mpsc::unbounded_channel();
+    seed_live_user_question(
+        &mut app,
+        task_key,
+        uuid::Uuid::new_v4(),
+        answer_tx,
+        "Pick one.",
+        ["First", "Second"]
+            .map(|label| UserQuestionOption {
+                label: label.into(),
+                description: String::new(),
+                recommended: false,
+            })
+            .to_vec(),
+    );
+    render_to_text(&mut app, 120, 40);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let deadline = app.pending_user_question_submission_deadline().unwrap();
+    let mut converter = WindowsVtInputConverter::new();
+    for byte in b"\x1b[27;193u" {
+        for event in converter.parse_bytes(&[*byte], true) {
+            handle_terminal_event(&mut app, &app_tx, &log_tx, event).unwrap();
+        }
+    }
+    assert!(app.pending_user_question_dialog().is_none());
+    assert!(app.pending_user_question_submission.is_none());
+    assert!(app.composer.prompt.is_empty());
+    click_dashboard_resume(
+        &mut app,
+        TaskCardSelection::Active(task_key),
+        &app_tx,
+        &log_tx,
+    );
+    assert_eq!(app.user_question_state.as_ref().unwrap().selected_option, 1);
+    assert!(
+        !app.service_pending_user_question_submission(deadline, &app_tx, &log_tx)
+            .unwrap()
+    );
+    assert!(answer_rx.try_recv().is_err());
+}
+
+#[test]
+fn workflow_prompt_permissions_reopen_without_answering() {
+    for kind in [
+        HarnessQuestionKind::AcpPermission,
+        HarnessQuestionKind::CodexAppServerApproval,
+    ] {
+        let (_temp, root) = temp_root();
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+        let (task_key, _) = seed_active_task_tab(&mut app, "test");
+        let (answer_tx, mut answer_rx) = mpsc::unbounded_channel();
+        let mut question = "Allow this action?".to_owned();
+        if kind.is_acp() {
+            crate::acp::tag_question_request(&mut question);
+        }
+        seed_live_user_question(
+            &mut app,
+            task_key,
+            uuid::Uuid::new_v4(),
+            answer_tx,
+            &question,
+            vec![UserQuestionOption {
+                label: "Allow once".into(),
+                description: String::new(),
+                recommended: false,
+            }],
+        );
+        app.active_tasks
+            .get_mut(&task_key)
+            .unwrap()
+            .pending_live_question
+            .as_mut()
+            .unwrap()
+            .kind = kind;
+        render_to_text(&mut app, 120, 40);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        assert!(app.pending_user_question_dialog().is_none());
+        click_dashboard_resume(
+            &mut app,
+            TaskCardSelection::Active(task_key),
+            &app_tx,
+            &log_tx,
+        );
+        assert_eq!(
+            app.pending_user_question_dialog().unwrap().question,
+            question
+        );
+        assert!(answer_rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn workflow_prompt_dismissal_tracks_each_numbered_request_across_refreshes() {
+    let (_temp, root) = temp_root();
+    let seed = |prompt| {
+        waiting_question_task_with_id(
+            &root,
+            None,
+            "ask",
+            "confirm",
+            prompt,
+            UserQuestionPresentation::Question,
+            OffsetDateTime::UNIX_EPOCH,
+        )
+    };
+    let first = seed("First question?");
+    let second = seed("Second question?");
+    let id = first.metadata.id;
+    let selection = TaskCardSelection::Recent(id);
+    let store = ArtifactStore::open(&root, id).unwrap();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.selected_task_card = Some(selection);
+    let dismiss = |app: &mut TuiApp| {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        app.refresh_tasks();
+        render_to_text(app, 120, 40);
+    };
+    assert!(render_to_text(&mut app, 120, 40).contains("First question?"));
+    app.user_question_state
+        .as_mut()
+        .unwrap()
+        .notes
+        .insert_str_at_cursor("old draft");
+    dismiss(&mut app);
+    assert_eq!(
+        app.pending_user_question_dialog().unwrap().task_id,
+        second.metadata.id
+    );
+    dismiss(&mut app);
+    assert!(app.pending_user_question_dialog().is_none());
+    click_dashboard_resume(&mut app, selection, &app_tx, &log_tx);
+    assert_eq!(
+        app.user_question_state.as_ref().unwrap().notes.text,
+        "old draft"
+    );
+    dismiss(&mut app);
+    assert!(app.pending_user_question_dialog().is_none());
+
+    let same_question: serde_json::Value =
+        read_json(pending_question_path(&first, "confirm")).unwrap();
+    store.write_question("confirm", &same_question).unwrap();
+    app.refresh_tasks();
+    assert!(render_to_text(&mut app, 120, 40).contains("First question?"));
+    assert!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .notes
+            .text
+            .is_empty()
+    );
+    assert_eq!(app.pending_modal_dialog_count(), 1);
+}
+
+#[test]
+fn live_user_question_escape_dismisses_details_and_preserves_draft() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     let (task_key, _) = seed_active_task_tab(&mut app, "test");
@@ -23065,27 +23340,24 @@ fn live_user_question_escape_leaves_details_then_dismisses_and_preserves_draft()
     .unwrap();
 
     assert!(answer_rx.try_recv().is_err());
-    let text = render_to_text(&mut app, 100, 30);
-    assert!(text.contains("> 2."));
-    assert!(!text.contains("Details (optional)"));
-    assert!(!app.user_question_state.as_ref().unwrap().editing_notes);
-    app.handle_user_question_key(
-        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
     assert!(app.pending_user_question_dialog().is_none());
     assert!(
         app.dismissed_user_questions
             .contains(&UserQuestionKey::question(task_id, "plan"))
     );
 
-    app.selected_task_card = Some(TaskCardSelection::Active(task_key));
-    app.resume_selected_dashboard_task(&app_tx);
+    app.composer.prompt = "keep my draft".into();
+    click_dashboard_resume(
+        &mut app,
+        TaskCardSelection::Active(task_key),
+        &app_tx,
+        &log_tx,
+    );
     let text = render_to_text(&mut app, 100, 30);
 
+    assert_eq!(app.composer.prompt, "keep my draft");
     assert!(app.confirmation.is_none());
+    assert!(text.contains("> 2."));
     assert!(text.contains("Question"));
     assert!(!text.contains("Details (optional)"));
     app.handle_user_question_key(
@@ -23096,7 +23368,7 @@ fn live_user_question_escape_leaves_details_then_dismisses_and_preserves_draft()
     .unwrap();
     let text = render_to_text(&mut app, 100, 30);
     assert!(text.contains("Details (optional)"));
-    assert!(text.contains("Esc back  Up/Down select"));
+    assert!(text.contains("Esc dismiss  Up/Down select"));
     assert!(text.contains("draft detail"));
     assert!(app.user_question_state.as_ref().is_some_and(|state| {
         state.selected_option == 1

@@ -432,7 +432,7 @@ fn waiting_plan_approval_entries(run: &RecentTask, has_active_tasks: bool) -> Ve
             Some(PaletteEntry::with_search_terms(
                 format!("{label}: {}  {}", task_display_name(run), run.metadata.id),
                 PaletteEntryKind::PlanApproval {
-                    key: UserQuestionKey::new(run.metadata.id, step.id.clone(), &presentation),
+                    key: UserQuestionKey::new(run.metadata.id, step, &presentation),
                 },
                 [task_full_title(run), task_labels],
             ))

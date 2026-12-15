@@ -501,6 +501,8 @@ pub(super) struct UserQuestionDraftState {
     pub(super) acp_request: Option<String>,
     pub(super) selected_option: usize,
     pub(super) approval_body_scroll: usize,
+    // Logical line and character, independent of the last rendered width.
+    pub(super) question_position: (usize, usize),
     pub(super) editing_notes: bool,
     pub(super) notes: DialogTextEditState,
     pub(super) review: Option<ReviewDraft>,
@@ -529,6 +531,7 @@ impl UserQuestionDraftState {
         Self {
             selected_option: 0,
             approval_body_scroll: 0,
+            question_position: (0, 0),
             acp_request: None,
             editing_notes: false,
             notes: DialogTextEditState::new(),
@@ -540,6 +543,7 @@ impl UserQuestionDraftState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct UserQuestionUiState {
     pub(super) key: UserQuestionKey,
+    pub(super) question_row_starts: Vec<(usize, usize)>,
     pub(super) initial_selected_option: usize,
     pub(super) show_missing_review_session: bool,
     pub(super) draft: UserQuestionDraftState,
@@ -549,6 +553,7 @@ impl UserQuestionUiState {
     pub(super) fn new(key: UserQuestionKey, draft: UserQuestionDraftState) -> Self {
         Self {
             key,
+            question_row_starts: Vec::new(),
             initial_selected_option: draft.selected_option,
             show_missing_review_session: false,
             draft,

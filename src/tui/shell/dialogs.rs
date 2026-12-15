@@ -9,6 +9,8 @@ use crate::user_questions::{
     user_question_answer_payload, user_question_option_is_recommended,
 };
 use crate::workflows::types::{ImplementationFileLineStats, ReviewImpact};
+use ratatui::buffer::CellWidth;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const CONFIRM_LABEL: &str = "[ Confirm ]";
@@ -261,6 +263,7 @@ fn render_selectable_body(
 
 #[derive(Debug, Clone)]
 struct DialogWrapChar {
+    byte_start: usize,
     ch: char,
     width: usize,
 }
@@ -272,11 +275,11 @@ struct DialogWrapBreak {
 }
 
 fn dialog_wrap_plain_lines(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    let mut lines = text
-        .lines()
-        .flat_map(|line| dialog_wrap_line(line, width))
-        .collect::<Vec<_>>();
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let chars = dialog_wrap_chars(line);
+        dialog_wrap_line(line, &chars, width, |_, row| lines.push(row));
+    }
     if lines.is_empty() {
         lines.push(String::new());
     }
@@ -284,23 +287,46 @@ fn dialog_wrap_plain_lines(text: &str, width: usize) -> Vec<String> {
 }
 
 fn dialog_wrap_chars(line: &str) -> Vec<DialogWrapChar> {
-    line.chars()
-        .map(|ch| DialogWrapChar {
+    line.char_indices()
+        .map(|(byte_start, ch)| DialogWrapChar {
+            byte_start,
             ch,
             width: UnicodeWidthChar::width(ch).unwrap_or(0),
         })
         .collect()
 }
 
-fn dialog_wrap_line(line: &str, width: usize) -> Vec<String> {
+fn question_wrap_graphemes(line: &str) -> Vec<DialogWrapChar> {
+    // Match Paragraph's cell widths and keep each grapheme intact at row breaks.
+    line.grapheme_indices(true)
+        .map(|(byte_start, symbol)| {
+            let ch = symbol.chars().next().expect("nonempty grapheme");
+            DialogWrapChar {
+                byte_start,
+                ch,
+                width: if ch.is_control() {
+                    0
+                } else {
+                    usize::from(symbol.cell_width())
+                },
+            }
+        })
+        .collect()
+}
+
+fn dialog_wrap_line(
+    line: &str,
+    chars: &[DialogWrapChar],
+    width: usize,
+    mut push: impl FnMut(usize, String),
+) {
     let width = width.max(1);
-    let chars = dialog_wrap_chars(line);
     if chars.is_empty() {
-        return vec![String::new()];
+        push(0, String::new());
+        return;
     }
 
-    let continuation_indent = dialog_continuation_indent_width(&chars, width);
-    let mut rows = Vec::new();
+    let continuation_indent = dialog_continuation_indent_width(chars, width);
     let mut start = 0_usize;
     let mut continuation = false;
     while start < chars.len() {
@@ -310,23 +336,22 @@ fn dialog_wrap_line(line: &str, width: usize) -> Vec<String> {
             0
         };
         let available_width = width.saturating_sub(prefix_width).max(1);
-        let line_break = dialog_wrap_next_break(&chars, start, available_width);
+        let line_break = dialog_wrap_next_break(chars, start, available_width);
         if line_break.row_end <= start && line_break.next_start <= start {
             break;
         }
-        rows.push(dialog_wrapped_line_from_chars(
-            &chars,
-            start,
-            line_break.row_end.max(start + 1).min(chars.len()),
-            prefix_width,
-        ));
+        let end = chars
+            .get(line_break.row_end)
+            .map_or(line.len(), |item| item.byte_start);
+        let mut text = " ".repeat(prefix_width);
+        text.push_str(&line[chars[start].byte_start..end]);
+        push(start, text);
         start = line_break
             .next_start
             .max(line_break.row_end)
             .min(chars.len());
         continuation = true;
     }
-    rows
 }
 
 fn dialog_wrap_next_break(
@@ -395,17 +420,6 @@ fn skip_dialog_whitespace(chars: &[DialogWrapChar], mut index: usize) -> usize {
 
 fn is_dialog_separator(ch: char) -> bool {
     matches!(ch, '/' | '\\' | '-' | '_' | '.')
-}
-
-fn dialog_wrapped_line_from_chars(
-    chars: &[DialogWrapChar],
-    start: usize,
-    end: usize,
-    prefix_width: usize,
-) -> String {
-    let mut text = " ".repeat(prefix_width);
-    text.extend(chars[start..end].iter().map(|item| item.ch));
-    text
 }
 
 fn dialog_continuation_indent_width(chars: &[DialogWrapChar], width: usize) -> usize {
@@ -2741,20 +2755,17 @@ pub(in crate::tui) fn render_user_question_dialog(
         };
     }
 
-    let question_text = codex_question_title_and_body(question.question_kind, &question.question);
-    let question_body = question_text
-        .map(|(_, body)| body)
-        .unwrap_or(question.question.as_str());
-    let centered_popup =
-        ordinary_question_popup_rect(area, question, question_body, state.as_deref(), icon_mode);
-    let popup = anchored_or_centered_popup_rect(area, centered_popup, anchor.as_ref());
+    let selected = state
+        .as_deref()
+        .map_or(0, |state| state.selected_option)
+        .min(question.options.len().saturating_sub(1));
+    let editing = state.as_deref().is_some_and(|state| state.editing_notes);
+    let layout = ordinary_question_layout(area, question, selected, editing, palette, icon_mode);
+    let popup = anchored_or_centered_popup_rect(area, layout.popup, anchor.as_ref());
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
     frame.render_widget(Clear, popup);
-    let title_text = question_text.map(|(title, _)| title).unwrap_or_else(|| {
-        user_question_presentation_label(&question.presentation, has_active_tasks)
-    });
     let title = Line::from(Span::styled(
-        title_text,
+        layout.title,
         Style::default()
             .fg(palette.accent)
             .add_modifier(Modifier::BOLD),
@@ -2767,53 +2778,30 @@ pub(in crate::tui) fn render_user_question_dialog(
         popup,
     );
 
-    let inner = inset_rect(inner_panel_rect(popup), 2, 1);
+    let inner = inset_rect(inner_panel_rect(popup), 2, layout.padding);
     if inner.width == 0 || inner.height == 0 {
         return UserQuestionDialogHits::default();
     }
 
-    let question_lines = dialog_wrap_plain_lines(question_body, inner.width as usize)
-        .into_iter()
-        .map(Line::from)
-        .collect::<Vec<_>>();
-    let max_question_lines = ordinary_question_body_line_cap(question.question_kind);
-    let acp_question = matches!(
-        question.question_kind,
-        Some(HarnessQuestionKind::AcpQuestion { .. })
-    );
-    let custom_answer = acp_question && state.as_deref().is_some_and(|s| s.editing_notes);
-    // Leave space for the selected choice and editor even with a long interview preamble.
-    let reserved = if custom_answer {
-        4 + DIALOG_TEXT_BOX_ROWS
-    } else if acp_question {
-        2
-    } else {
-        0
-    };
-    let question_height = (question_lines.len().min(max_question_lines) as u16)
-        .min(inner.height.saturating_sub(reserved))
-        .max(1);
+    let question_height = layout.question_height;
     let question_area = Rect {
-        x: inner.x,
-        y: inner.y,
-        width: inner.width,
         height: question_height,
+        ..inner
     };
-    let scrollable = question
-        .question_kind
-        .is_some_and(HarnessQuestionKind::is_acp);
-    let max_scroll = question_lines
-        .len()
-        .saturating_sub(usize::from(question_height));
-    let scroll = if scrollable {
-        state.as_deref_mut().map_or(0, |state| {
-            state.approval_body_scroll = state.approval_body_scroll.min(max_scroll);
-            state.approval_body_scroll
-        })
-    } else {
-        0
-    };
-    let approval_body = (scrollable && max_scroll > 0).then(|| ApprovalBodyHit {
+    let question_lines = layout.lines;
+    let max_scroll = question_lines.len().saturating_sub(question_height.into());
+    let scroll = state.as_deref_mut().map_or(0, |state| {
+        // Only navigation changes the source position. A larger viewport can
+        // temporarily clamp the scroll, even to zero, without losing the draft.
+        state.question_row_starts = layout.row_starts;
+        state.approval_body_scroll = state
+            .question_row_starts
+            .partition_point(|&start| start <= state.question_position)
+            .saturating_sub(1)
+            .min(max_scroll);
+        state.approval_body_scroll
+    });
+    let approval_body = (max_scroll > 0).then(|| ApprovalBodyHit {
         key: question.key.clone(),
         task_id: question.task_id,
         step_id: question.step_id.clone(),
@@ -2848,6 +2836,7 @@ pub(in crate::tui) fn render_user_question_dialog(
                 .into_iter()
                 .skip(scroll)
                 .take(question_height.into())
+                .map(Line::from)
                 .collect::<Vec<_>>(),
         )
         .style(
@@ -2859,11 +2848,8 @@ pub(in crate::tui) fn render_user_question_dialog(
     );
 
     let mut option_hits = Vec::new();
-    let mut y = question_area
-        .y
-        .saturating_add(question_area.height)
-        .saturating_add(1);
-    let content_bottom = inner.y.saturating_add(inner.height);
+    let mut y = question_area.bottom().saturating_add(layout.question_gap);
+    let content_bottom = inner.bottom();
     let mut cursor_target = None;
     if question.options.is_empty() {
         if y < content_bottom {
@@ -2881,41 +2867,19 @@ pub(in crate::tui) fn render_user_question_dialog(
             );
         }
     } else {
-        let option_layout = question_option_layout(&question.options, inner.width, icon_mode);
-        let selected = state
-            .as_deref()
-            .map(|state| state.selected_option)
-            .unwrap_or(0)
-            .min(question.options.len().saturating_sub(1));
-        let options_bottom = if custom_answer {
-            content_bottom.saturating_sub(2 + DIALOG_TEXT_BOX_ROWS)
-        } else {
-            content_bottom
-        };
-        let mut first_visible = 0;
-        if acp_question {
-            // Keep arrow-key selection and the inline editor visible in short dialogs.
-            let mut remaining = options_bottom.saturating_sub(y);
-            first_visible = selected;
-            for i in (0..=selected).rev().take(9) {
-                let rows = question_option_line_count(i, &question.options[i], option_layout);
-                let Some(space) = remaining.checked_sub(rows) else {
-                    break;
-                };
-                remaining = space;
-                first_visible = i;
+        let options_bottom =
+            content_bottom.saturating_sub(layout.editor_height + layout.editor_gap);
+        let mut remaining = options_bottom.saturating_sub(y);
+        let mut first_visible = selected;
+        for index in (0..=selected).rev() {
+            let rows = layout.options[index].len();
+            if rows > usize::from(remaining) {
+                break;
             }
+            remaining -= rows as u16;
+            first_visible = index;
         }
-        for (index, option) in question
-            .options
-            .iter()
-            .enumerate()
-            .skip(first_visible)
-            .take(9)
-        {
-            let selected_row = index == selected;
-            let row_lines =
-                question_option_lines(index, option, selected_row, palette, option_layout);
+        for (index, row_lines) in layout.options.into_iter().enumerate().skip(first_visible) {
             let available = options_bottom.saturating_sub(y);
             let row_height = u16::try_from(row_lines.len()).unwrap_or(u16::MAX);
             if available == 0 || (row_height > available && index != first_visible) {
@@ -2942,11 +2906,15 @@ pub(in crate::tui) fn render_user_question_dialog(
             y = y.saturating_add(row_height);
         }
 
-        if let Some(state) = state.as_deref()
-            && state.editing_notes
-            && y.saturating_add(2 + DIALOG_TEXT_BOX_ROWS) <= content_bottom
+        if let Some(state) = state
+            && layout.editor_height > 0
         {
-            y = y.saturating_add(1);
+            let custom_answer = matches!(
+                question.question_kind,
+                Some(HarnessQuestionKind::AcpQuestion { .. })
+            );
+            y = y.saturating_add(layout.editor_gap);
+            let label_height = u16::from(layout.editor_height > 1);
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled(
@@ -2972,17 +2940,17 @@ pub(in crate::tui) fn render_user_question_dialog(
                     x: inner.x,
                     y,
                     width: inner.width,
-                    height: 1,
+                    height: label_height,
                 },
             );
-            y = y.saturating_add(1);
+            y = y.saturating_add(label_height);
             cursor_target = render_dialog_text_box(
                 frame,
                 Rect {
                     x: inner.x,
                     y,
                     width: inner.width,
-                    height: DIALOG_TEXT_BOX_ROWS,
+                    height: layout.editor_height - label_height,
                 },
                 &state.notes,
                 Some(if custom_answer {
@@ -3013,41 +2981,106 @@ pub(in crate::tui) struct UserQuestionDialogRenderOptions<'a> {
     pub(in crate::tui) focused_approval_button: Option<ApprovalButton>,
 }
 
-fn ordinary_question_popup_rect(
+struct OrdinaryQuestionLayout<'a> {
+    popup: Rect,
+    title: &'a str,
+    lines: Vec<String>,
+    row_starts: Vec<(usize, usize)>,
+    options: Vec<Vec<Line<'static>>>,
+    padding: u16,
+    question_height: u16,
+    question_gap: u16,
+    editor_height: u16,
+    editor_gap: u16,
+}
+
+fn ordinary_question_layout(
     area: Rect,
     question: &UserQuestionDialog,
-    question_body: &str,
-    state: Option<&UserQuestionUiState>,
+    selected: usize,
+    editing: bool,
+    palette: ThemePalette,
     icon_mode: IconMode,
-) -> Rect {
-    let width = area.width.saturating_sub(4).clamp(
-        USER_QUESTION_DIALOG_MIN_WIDTH,
-        USER_QUESTION_DIALOG_MAX_WIDTH,
-    );
-    let content_width = width.saturating_sub(6).max(1);
-    let max_question_lines = ordinary_question_body_line_cap(question.question_kind);
-    let question_height = (wrapped_message_line_count(question_body, content_width as usize)
-        .min(max_question_lines) as u16)
-        .max(1);
-    let option_layout = question_option_layout(&question.options, content_width, icon_mode);
-    let option_height = question
-        .options
-        .iter()
-        .take(9)
-        .enumerate()
-        .map(|(i, option)| question_option_line_count(i, option, option_layout))
-        .fold(0u16, u16::saturating_add);
-    let notes_height = if state.is_some_and(|state| state.editing_notes) {
-        2 + DIALOG_TEXT_BOX_ROWS
-    } else {
-        0
-    };
-    let desired_height = question_height
-        .saturating_add(option_height)
-        .saturating_add(notes_height)
-        .saturating_add(6);
-    let height = desired_height.min(area.height.saturating_sub(2)).max(8);
-    centered_rect(width, height, area)
+) -> OrdinaryQuestionLayout<'_> {
+    let (title, body) = ordinary_question_title_and_body(question);
+    let available_width = area
+        .width
+        .saturating_sub(4)
+        .max(USER_QUESTION_DIALOG_MIN_WIDTH)
+        .min(area.width);
+    let mut width = available_width.min(USER_QUESTION_DIALOG_MAX_WIDTH);
+    loop {
+        let content_width = width.saturating_sub(6);
+        let title_overflows = UnicodeWidthStr::width(title) > usize::from(width.saturating_sub(2));
+        let mut lines = Vec::new();
+        let mut row_starts = Vec::new();
+        // Reserve source line zero for the title even when it fits in the border.
+        let mut wrap = |index, line: &str| {
+            let graphemes = question_wrap_graphemes(line);
+            dialog_wrap_line(line, &graphemes, content_width.into(), |start, text| {
+                lines.push(text);
+                row_starts.push((index, start));
+            });
+        };
+        if title_overflows {
+            wrap(0, title);
+        }
+        for (index, line) in body.lines().enumerate() {
+            wrap(index + 1, line);
+        }
+        if body.is_empty() {
+            wrap(1, "");
+        }
+
+        let option_layout = question_option_layout(&question.options, content_width, icon_mode);
+        let options = question
+            .options
+            .iter()
+            .enumerate()
+            .map(|(i, option)| {
+                question_option_lines(i, option, i == selected, palette, option_layout)
+            })
+            .collect::<Vec<_>>();
+        let option_rows = options.iter().map(Vec::len).sum::<usize>().max(1);
+        let editor_rows = if editing { 1 + DIALOG_TEXT_BOX_ROWS } else { 0 };
+        let content_rows = lines.len() + option_rows + usize::from(editor_rows);
+        // Keep the usual borders, spacing and outer margins when possible.
+        let desired = (content_rows + 6 + usize::from(editing)).max(8);
+        if width < available_width && (title_overflows || desired + 2 > usize::from(area.height)) {
+            width = available_width;
+            continue;
+        }
+
+        let height = desired.min(usize::from(area.height)) as u16;
+        let rows = height.saturating_sub(2);
+        let spare = usize::from(rows).saturating_sub(content_rows);
+        let question_gap = u16::from(spare > 0);
+        let editor_gap = u16::from(editing && spare > 1);
+        let padding = u16::from(spare >= usize::from(question_gap + editor_gap) + 2);
+
+        // Keep a question row and the selected option even in a reduced editor.
+        let option_rows = u16::try_from(option_rows).unwrap_or(u16::MAX);
+        let editor_height = editor_rows
+            .min(rows.saturating_sub(1).saturating_sub(option_rows).max(2))
+            .min(rows.saturating_sub(2));
+        let question_height = rows
+            .saturating_sub(option_rows)
+            .saturating_sub(editor_height)
+            .max(1)
+            .min(u16::try_from(lines.len()).unwrap_or(u16::MAX));
+        return OrdinaryQuestionLayout {
+            popup: centered_rect(width, height, area),
+            title: if title_overflows { "Question" } else { title },
+            lines,
+            row_starts,
+            options,
+            padding,
+            question_height,
+            question_gap,
+            editor_height,
+            editor_gap,
+        };
+    }
 }
 
 pub(in crate::tui) fn render_dialog_text_box(
@@ -3066,8 +3099,10 @@ pub(in crate::tui) fn render_dialog_text_box(
     let box_style = Style::default().bg(palette.composer_bg);
     let text_style = palette.composer_style();
     let hint_style = palette.composer_hint_style();
-    for row_index in 0..DIALOG_TEXT_BOX_ROWS.min(area.height) {
-        let viewport_row = row_index as usize;
+    let height = DIALOG_TEXT_BOX_ROWS.min(area.height);
+    let first_row = (viewport.cursor_row + 1).saturating_sub(usize::from(height));
+    for row_index in 0..height {
+        let viewport_row = first_row + usize::from(row_index);
         let mut spans = Vec::new();
         if viewport_row == viewport.marker_row {
             spans.push(Span::styled(" ", box_style));
@@ -3099,15 +3134,15 @@ pub(in crate::tui) fn render_dialog_text_box(
             },
         );
     }
-    if composer_caret_visible(edit.caret_epoch, Instant::now())
-        && viewport.cursor_row < usize::from(area.height.min(DIALOG_TEXT_BOX_ROWS))
-    {
+    if composer_caret_visible(edit.caret_epoch, Instant::now()) {
         let x = area
             .x
             .saturating_add(prefix_width)
             .saturating_add(viewport.cursor_col as u16)
             .min(area.x.saturating_add(area.width.saturating_sub(1)));
-        let y = area.y.saturating_add(viewport.cursor_row as u16);
+        let y = area
+            .y
+            .saturating_add((viewport.cursor_row - first_row) as u16);
         return Some(Position::new(x, y));
     }
     None
@@ -3184,7 +3219,6 @@ fn question_option_layout(
     let width = usize::from(width);
     let recommended_marker = options
         .iter()
-        .take(9)
         .any(user_question_option_is_recommended)
         .then(|| question_option_recommended_marker(icon_mode));
     let recommended_marker_prefix_width = recommended_marker
@@ -3192,7 +3226,6 @@ fn question_option_layout(
         .unwrap_or(0);
     let widest_prefix = options
         .iter()
-        .take(9)
         .enumerate()
         .filter_map(|(index, option)| {
             let description = sanitized_user_question_description(&option.description);
@@ -3217,21 +3250,6 @@ fn question_option_layout(
         recommended_marker,
         recommended_marker_prefix_width,
     }
-}
-
-fn question_option_line_count(
-    index: usize,
-    option: &UserQuestionOption,
-    layout: QuestionOptionLayout,
-) -> u16 {
-    let description = sanitized_user_question_description(&option.description);
-    let count = if description.is_empty() {
-        let label = sanitized_user_question_label(&option.label);
-        question_option_label_lines(index, &label, layout).len()
-    } else {
-        question_option_description_lines(&description, layout).len()
-    };
-    u16::try_from(count).unwrap_or(u16::MAX)
 }
 
 fn question_option_label_lines(
@@ -3813,25 +3831,14 @@ fn option_opens_notes(
             && matches!(option.label.as_str(), "Enter value" | "Submit form"))
 }
 
-fn ordinary_question_body_line_cap(kind: Option<HarnessQuestionKind>) -> usize {
-    if kind.is_some_and(HarnessQuestionKind::is_acp) {
-        12
+fn ordinary_question_title_and_body(question: &UserQuestionDialog) -> (&str, &str) {
+    let kind = question.question_kind;
+    let text = if kind.is_some_and(HarnessQuestionKind::is_acp) {
+        crate::acp::strip_question_request_token(&question.question)
     } else {
-        3
-    }
-}
-
-pub(in crate::tui) fn codex_question_title_and_body(
-    kind: Option<HarnessQuestionKind>,
-    question: &str,
-) -> Option<(&str, &str)> {
-    if matches!(kind, Some(HarnessQuestionKind::AcpQuestion { .. })) {
-        return Some((
-            "Question",
-            crate::acp::strip_question_request_token(question),
-        ));
-    }
-    if !matches!(
+        question.question.as_str()
+    };
+    if matches!(
         kind,
         Some(
             HarnessQuestionKind::CodexAppServerUserInput
@@ -3839,19 +3846,11 @@ pub(in crate::tui) fn codex_question_title_and_body(
                 | HarnessQuestionKind::AcpPermission
                 | HarnessQuestionKind::AcpForm
         )
-    ) {
-        return None;
+    ) && let Some((title, body)) = text.trim().split_once('\n')
+    {
+        return (title.trim(), body.trim());
     }
-    let question = if kind.is_some_and(HarnessQuestionKind::is_acp) {
-        crate::acp::strip_question_request_token(question)
-    } else {
-        question
-    }
-    .trim();
-    let (title, body) = question.split_once('\n')?;
-    let title = title.trim();
-    let body = body.trim();
-    (!title.is_empty() && !body.is_empty()).then_some((title, body))
+    ("Question", text)
 }
 
 pub(in crate::tui) struct ApprovalDialogRenderResult {
@@ -8206,6 +8205,9 @@ impl TuiApp {
             return Ok(());
         }
         match (&question.presentation, key.code) {
+            (UserQuestionPresentation::Question, KeyCode::PageUp | KeyCode::PageDown) => {
+                self.handle_approval_scroll_key(&question, key, true);
+            }
             (UserQuestionPresentation::Question, _) if !question.options.is_empty() => {
                 self.handle_ordinary_user_question_key(&question, key, app_tx, log_tx)?;
             }
@@ -8337,14 +8339,6 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<()> {
-        if question
-            .question_kind
-            .is_some_and(HarnessQuestionKind::is_acp)
-            && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
-            && self.handle_approval_scroll_key(question, key, true)
-        {
-            return Ok(());
-        }
         let state = self.ensure_user_question_state(question);
         match key.code {
             KeyCode::Esc if state.editing_notes => state.editing_notes = false,
@@ -8386,21 +8380,16 @@ impl TuiApp {
         let Some(question) = self.pending_user_question_dialog() else {
             return;
         };
-        if !matches!(
-            question.presentation,
-            UserQuestionPresentation::Checkpoint { .. }
-                | UserQuestionPresentation::PlanApproval { .. }
-                | UserQuestionPresentation::ReviewApproval { .. }
-                | UserQuestionPresentation::Failure { .. }
-                | UserQuestionPresentation::ConflictScopeApproval { .. }
-                | UserQuestionPresentation::GitConflictResolution { .. }
-        ) && !question
-            .question_kind
-            .is_some_and(HarnessQuestionKind::is_acp)
-        {
+        let Some(hit) = &self.layout.approval_body_hit else {
             return;
-        }
-        self.scroll_approval_body_by_rows(&question, delta.saturating_mul(3));
+        };
+        // A wheel step must not skip text in a one- or two-row question.
+        let rows = if matches!(question.presentation, UserQuestionPresentation::Question) {
+            hit.viewport_height.min(3)
+        } else {
+            3
+        };
+        self.scroll_approval_body_by_rows(&question, delta.saturating_mul(rows as isize));
     }
 
     pub(in crate::tui) fn handle_review_checkbox_mouse_down(
@@ -8490,6 +8479,15 @@ impl TuiApp {
         } else {
             current.saturating_add(delta as usize).min(max_scroll)
         };
+        if let Some(&position) = state.question_row_starts.get(state.approval_body_scroll)
+            && state.approval_body_scroll != current
+        {
+            state.question_position = if state.approval_body_scroll == 0 {
+                (0, 0)
+            } else {
+                position
+            };
+        }
     }
 
     fn set_approval_body_scroll(&mut self, question: &UserQuestionDialog, scroll: usize) {

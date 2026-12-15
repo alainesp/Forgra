@@ -235,6 +235,8 @@ Feature and audit results use expandable cards: the selected visible card expand
 
 ### Workflow dialogs
 
+Questions and permission prompts grow to show the full text, choices and active answer editor. If the usual 120-column width is too narrow, the dialog uses the available terminal width. When the question still overflows, use Page Up, Page Down or the mouse wheel over the question, even while typing an answer. The bottom border shows the visible line range. Up and Down keep the selected choice in view.
+
 Press Esc once to hide a checkpoint, question or permission prompt, including while editing feedback or notes. The task keeps waiting. If you press Esc during the 400 ms delay before an answer is sent, Forgra cancels that submission. An answer already sent stays final. The next waiting prompt appears automatically.
 
 To reopen a prompt without restarting the workflow, click **Resume** on its task card. With the dashboard focused, you can also select the task and press `r`. Resume stays hidden while the dialog is open. Your composer draft stays intact.

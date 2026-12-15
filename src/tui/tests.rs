@@ -1,6 +1,7 @@
 mod antigravity;
 mod antigravity_limits;
 mod banked_reset;
+mod question_dialogs;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -335,17 +336,19 @@ fn acp_form_notes_entry_and_permission_dialog_render_body_without_request_traile
     );
     assert!(rendered.contains("cargo test --lib"), "{rendered}");
     assert!(!rendered.contains(&perm_token), "{rendered}");
+    assert!(rendered.contains("last location"));
+    assert!(!rendered.contains("PgUp/PgDn"));
+
+    let rendered = render_to_text(&mut app, 110, 29);
     assert!(!rendered.contains("last location"));
-    for _ in 0..3 {
-        app.handle_key(
-            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
-            &app_tx,
-            &log_tx,
-        )
-        .unwrap();
-        render_to_text(&mut app, 110, 30);
-    }
-    assert!(render_to_text(&mut app, 110, 30).contains("last location"));
+    assert!(rendered.contains("PgUp/PgDn"));
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(render_to_text(&mut app, 110, 29).contains("last location"));
 
     app.handle_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -60374,6 +60377,26 @@ fn seed_live_user_question(
     question: &str,
     options: Vec<UserQuestionOption>,
 ) {
+    seed_live_harness_question(
+        app,
+        task_key,
+        task_id,
+        answer_tx,
+        HarnessUserQuestion {
+            question: question.to_owned(),
+            options,
+            kind: HarnessQuestionKind::CodexUpdate,
+        },
+    );
+}
+
+fn seed_live_harness_question(
+    app: &mut TuiApp,
+    task_key: TaskKey,
+    task_id: uuid::Uuid,
+    answer_tx: mpsc::UnboundedSender<HarnessLiveAnswer>,
+    question: HarnessUserQuestion,
+) {
     let active = app.active_tasks.get_mut(&task_key).unwrap();
     active.task_id = Some(task_id);
     active.live_answer_sender = Some(answer_tx);
@@ -60382,12 +60405,7 @@ fn seed_live_user_question(
         event: crate::task_runner::TaskEvent::Harness(
             crate::harness_adapters::HarnessStreamEvent::UserQuestion {
                 step_id: "plan".to_owned(),
-                batch: HarnessUserQuestion {
-                    question: question.to_owned(),
-                    options,
-                    kind: crate::harness_adapters::HarnessQuestionKind::CodexUpdate,
-                }
-                .into(),
+                batch: question.into(),
             },
         ),
     }));

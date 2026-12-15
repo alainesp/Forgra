@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.92"
 build = "tests/fixtures/build.rs"
 
+[profile.dev]
+debug = "line-tables-only"
+
 [features]
 default = []
 full-test-suite = [

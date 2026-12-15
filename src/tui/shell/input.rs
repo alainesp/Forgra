@@ -1143,19 +1143,9 @@ impl TuiApp {
                 self.reveal_git_diff_tab_fold(hit.tab_id, hit.display_index, hit.direction);
                 return Ok(false);
             }
-            if let Some(hit) = self.git_diff_rail_marker_hit_at(column, row) {
-                self.activate_tab_by_id(hit.tab_id);
-                self.jump_git_diff_tab_to_hunk(hit.tab_id, hit.hunk_index);
-                return Ok(false);
-            }
             if let Some(hit) = self.git_diff_row_hit_at(column, row) {
                 self.activate_tab_by_id(hit.tab_id);
                 self.select_git_diff_tab_row(hit.tab_id, hit.display_index);
-                return Ok(false);
-            }
-            if let Some(hit) = self.git_diff_rail_hit_at(column, row) {
-                self.activate_tab_by_id(hit.tab_id);
-                self.scroll_git_diff_tab_to_rail_position(hit.tab_id, row, hit.area);
                 return Ok(false);
             }
             if self.handle_codex_session_transcript_mouse_down(column, row) {
@@ -1445,22 +1435,6 @@ impl TuiApp {
             .iter()
             .find(|hit| point_in_rect(column, row, hit.area))
             .copied()
-    }
-
-    fn git_diff_rail_marker_hit_at(&self, column: u16, row: u16) -> Option<GitDiffRailMarkerHit> {
-        self.layout
-            .git_diff_rail_marker_hits
-            .iter()
-            .find(|hit| column == hit.x && row >= hit.y_start && row < hit.y_end)
-            .cloned()
-    }
-
-    fn git_diff_rail_hit_at(&self, column: u16, row: u16) -> Option<GitDiffRailHit> {
-        self.layout
-            .git_diff_rail_hits
-            .iter()
-            .find(|hit| point_in_rect(column, row, hit.area))
-            .cloned()
     }
 
     fn main_content_hit_at(&self, column: u16, row: u16) -> Option<MainContentHit> {
@@ -1953,20 +1927,19 @@ impl TuiApp {
             return;
         }
         let options = self.markdown_preview_options_for_tab(tab_id);
-        let visible_width = self
+        let pane_width = self
             .layout
             .pane_hits
             .iter()
             .find(|pane| pane.tab_id == Some(tab_id))
-            .map(|pane| pane.content.width.saturating_sub(2) as usize)
-            .unwrap_or_default();
-        let diff_widths = self.git_diff_pane_widths_for_tab(tab_id);
+            .map_or(0, |pane| pane.content.width);
         match self.tabs.get_mut(index).map(|tab| &mut tab.kind) {
             Some(MainTabKind::File(file)) => {
+                let visible_width = usize::from(pane_width.saturating_sub(2));
                 scroll_file_tab(file, delta, 3, self.palette, options, visible_width);
             }
             Some(MainTabKind::GitDiff(diff)) => {
-                scroll_git_diff_tab_for_widths(diff, delta, 3, diff_widths);
+                scroll_git_diff_tab(diff, delta, 3, pane_width);
             }
             Some(MainTabKind::Core(view)) => match view {
                 MainView::Dashboard => {

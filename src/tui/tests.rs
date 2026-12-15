@@ -32108,33 +32108,31 @@ fn git_diff_hunks_use_contiguous_changed_rows() {
         &["same-0", "new-1", "same-1", "new-2", "same-2"],
     );
 
-    assert_eq!(
-        diff_hunks(&document.rows),
-        vec![DiffHunk { start: 1, end: 2 }, DiffHunk { start: 3, end: 4 }]
-    );
-    assert_eq!(current_hunk_index(&document, 0, 2), Some(0));
-    assert_eq!(current_hunk_index(&document, 2, 1), Some(1));
-    assert_eq!(current_hunk_index(&document, 4, 2), Some(1));
+    assert!(diff_hunk_starts(&document.rows).eq([1, 3]));
 }
 
 #[test]
 fn git_diff_no_hunk_starts_at_top_and_reports_no_current_hunk() {
     let document = synthetic_diff_document(&["same"], &["same"]);
-    let content = GitDiffContent::Diff(document.clone());
-
-    assert!(diff_hunks(&document.rows).is_empty());
-    assert_eq!(initial_git_diff_scroll(&content), 0);
-    assert_eq!(current_hunk_index(&document, 0, 10), None);
+    assert!(diff_hunk_starts(&document.rows).next().is_none());
+    let mut tab = synthetic_diff_tab(document);
+    navigate_git_diff_hunk(&mut tab, 1, 120);
+    assert_eq!((tab.cursor, tab.scroll, tab.hunk_index), (0, 0, None));
+    assert_eq!(tab.cursor_anchor, tab.viewport_anchor);
+    assert_eq!(tab.cursor_anchor.unwrap().old_line, Some(1));
 }
 
 #[test]
 fn git_diff_initial_scroll_opens_with_context_before_first_hunk() {
     let document = synthetic_diff_document(
-        &["same-0", "same-1", "same-2", "old", "same-3"],
-        &["same-0", "same-1", "same-2", "new", "same-3"],
+        &["same-0", "same-1", "same-2", "same-3", "old"],
+        &["same-0", "same-1", "same-2", "same-3", "new"],
     );
+    let tab = synthetic_diff_tab(document);
 
-    assert_eq!(initial_git_diff_scroll(&GitDiffContent::Diff(document)), 0);
+    assert_eq!((tab.cursor, tab.scroll, tab.hunk_index), (4, 1, Some(0)));
+    assert_eq!(tab.cursor_anchor.unwrap().old_line, Some(5));
+    assert_eq!(tab.viewport_anchor.unwrap().old_line, Some(2));
 }
 
 #[test]
@@ -32145,16 +32143,16 @@ fn git_diff_hunk_navigation_clamps_to_edges() {
     );
     let mut tab = synthetic_diff_tab(document);
 
-    navigate_git_diff_hunk(&mut tab, -1, 1);
+    navigate_git_diff_hunk(&mut tab, -1, 120);
     assert_eq!(tab.scroll, 0);
     assert_eq!(tab.hunk_index, Some(0));
-    navigate_git_diff_hunk(&mut tab, 1, 1);
+    navigate_git_diff_hunk(&mut tab, 1, 120);
     assert_eq!(tab.cursor, 3);
     assert_eq!(tab.hunk_index, Some(1));
-    navigate_git_diff_hunk(&mut tab, 1, 1);
+    navigate_git_diff_hunk(&mut tab, 1, 120);
     assert_eq!(tab.cursor, 3);
     assert_eq!(tab.hunk_index, Some(1));
-    navigate_git_diff_hunk(&mut tab, -1, 1);
+    navigate_git_diff_hunk(&mut tab, -1, 120);
     assert_eq!(tab.scroll, 0);
     assert_eq!(tab.hunk_index, Some(0));
 }
@@ -32188,11 +32186,11 @@ fn git_diff_hunk_navigation_advances_through_context_overlap() {
     let mut tab = synthetic_diff_tab(document);
 
     for expected in 1..hunk_count {
-        navigate_git_diff_hunk(&mut tab, 1, 1);
+        navigate_git_diff_hunk(&mut tab, 1, 120);
         assert_eq!(tab.hunk_index, Some(expected));
     }
     assert_eq!(tab.cursor, (hunk_count - 1) * 2);
-    navigate_git_diff_hunk(&mut tab, 1, 1);
+    navigate_git_diff_hunk(&mut tab, 1, 120);
     assert_eq!(tab.hunk_index, Some(hunk_count - 1));
     assert_eq!(tab.cursor, (hunk_count - 1) * 2);
 }
@@ -32206,7 +32204,7 @@ fn git_diff_changed_background_fills_affected_pane_width() {
     )));
 
     let buffer = render_to_buffer(&mut app, 120, 24);
-    let (left_inner, right_inner, _) = diff_content_areas(&app);
+    let (left_inner, right_inner) = diff_content_areas(&app);
     let y = left_inner.y;
     let row_background =
         diff_row_background(DiffRowKind::Modified, DiffSide::Left, app.palette).unwrap();
@@ -32274,7 +32272,7 @@ fn git_diff_wraps_changed_rows_and_preserves_backgrounds() {
     app.push_tab(MainTabKind::GitDiff(tab));
 
     let buffer = render_to_buffer(&mut app, 76, 36);
-    let (left_inner, right_inner, _) = diff_content_areas(&app);
+    let (left_inner, right_inner) = diff_content_areas(&app);
     let delete_y =
         find_buffer_row_containing(&buffer, left_inner, "deleted").unwrap_or_else(|| {
             panic!(
@@ -32337,7 +32335,7 @@ fn git_diff_wrap_keeps_side_by_side_rows_aligned() {
     app.push_tab(MainTabKind::GitDiff(tab));
 
     let buffer = render_to_buffer(&mut app, 76, 36);
-    let (left_inner, right_inner, _) = diff_content_areas(&app);
+    let (left_inner, right_inner) = diff_content_areas(&app);
     let first_y =
         find_buffer_row_containing(&buffer, right_inner, "long new").unwrap_or_else(|| {
             panic!(
@@ -32371,7 +32369,7 @@ fn git_diff_wrap_keeps_side_by_side_rows_aligned() {
 }
 
 #[test]
-fn git_diff_header_controls_and_rail_render_hunk_state() {
+fn git_diff_header_controls_render_hunk_state() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.push_tab(MainTabKind::GitDiff(synthetic_diff_tab(
@@ -32382,7 +32380,7 @@ fn git_diff_header_controls_and_rail_render_hunk_state() {
     )));
 
     let buffer = render_to_buffer(&mut app, 120, 24);
-    let (_, right_inner, _) = diff_content_areas(&app);
+    let (_, right_inner) = diff_content_areas(&app);
     let toolbar = buffer_row_text(&buffer, right_inner.y.saturating_sub(2), 0, 120);
     assert!(toolbar.contains("1/2"));
     assert!(
@@ -32408,50 +32406,6 @@ fn git_diff_header_controls_and_rail_render_hunk_state() {
             .iter()
             .any(|hit| hit.action == GitDiffControlAction::NextHunk && hit.enabled)
     );
-    assert_eq!(app.layout.git_diff_rail_hits.len(), 1);
-    assert_eq!(app.layout.git_diff_rail_marker_hits.len(), 2);
-    let rail = app.layout.git_diff_rail_hits[0].area;
-    assert!((rail.y..rail.y + rail.height).any(|y| buffer[(rail.x, y)].symbol() == "█"));
-}
-
-#[test]
-fn git_diff_rail_splits_mixed_hunk_marker_colors() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root);
-    let document = GitDiffDocument {
-        left_title: "left.rs".to_owned(),
-        right_title: "right.rs".to_owned(),
-        left_path: Some(Utf8PathBuf::from("left.rs")),
-        right_path: Some(Utf8PathBuf::from("right.rs")),
-        rows: vec![
-            DiffRow {
-                left: Some(diff_line_for_test(1, "delete")),
-                right: None,
-                kind: DiffRowKind::Deleted,
-            },
-            DiffRow {
-                left: None,
-                right: Some(diff_line_for_test(1, "add")),
-                kind: DiffRowKind::Added,
-            },
-            DiffRow {
-                left: Some(diff_line_for_test(2, "old")),
-                right: Some(diff_line_for_test(2, "new")),
-                kind: DiffRowKind::Modified,
-            },
-        ],
-    };
-    app.push_tab(MainTabKind::GitDiff(synthetic_diff_tab(document)));
-
-    let buffer = render_to_buffer(&mut app, 120, 24);
-    let rail = app.layout.git_diff_rail_hits[0].area;
-    let marker_colors = (rail.y..rail.y + rail.height)
-        .map(|y| buffer[(rail.x, y)].fg)
-        .collect::<Vec<_>>();
-
-    assert!(marker_colors.contains(&app.palette.diff_delete_bg));
-    assert!(marker_colors.contains(&app.palette.diff_add_bg));
-    assert!(marker_colors.contains(&app.palette.diff_modify_bg));
 }
 
 #[test]
@@ -32464,7 +32418,6 @@ fn git_diff_no_hunk_header_controls_disable_arrows() {
 
     let text = render_to_text(&mut app, 100, 20);
     assert!(text.contains("0/0"));
-    assert!(app.layout.git_diff_rail_marker_hits.is_empty());
     assert!(
         app.layout
             .git_diff_control_hits
@@ -32547,6 +32500,27 @@ fn git_diff_compact_toolbar_and_row_selection_have_exact_hits() {
 }
 
 #[test]
+fn git_diff_wheel_uses_the_rendered_width_at_the_auto_threshold() {
+    for (width, last_row) in [(91, 3), (92, 1)] {
+        let (_temp, root) = temp_root();
+        let mut app = test_app(root);
+        app.side_panel_visible = false;
+        app.push_tab(MainTabKind::GitDiff(synthetic_diff_tab(
+            synthetic_diff_document(&["old-1", "old-2"], &["new-1", "new-2"]),
+        )));
+        render_to_buffer(&mut app, 120, 20);
+        let frame_width = 120 - app.layout.pane_hits[0].content.width;
+        render_to_buffer(&mut app, width + frame_width, 20);
+        assert_eq!(app.layout.pane_hits[0].content.width, width);
+        assert_eq!(app.layout.git_diff_row_hits.len(), last_row + 1);
+        let row = app.layout.git_diff_row_hits[0].area;
+        app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, row.right() - 1, row.y));
+        assert_eq!(active_git_diff_scroll(&app), Some(last_row));
+        assert_eq!(active_git_diff_cursor(&app), Some(0));
+    }
+}
+
+#[test]
 fn git_diff_placeholder_exposes_upper_all_and_lower_mouse_targets() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
@@ -32619,38 +32593,6 @@ fn git_diff_header_control_mouse_click_navigates_hunks() {
 }
 
 #[test]
-fn git_diff_rail_marker_click_jumps_to_hunk_with_context() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root);
-    app.push_tab(MainTabKind::GitDiff(synthetic_diff_tab(
-        synthetic_diff_document(
-            &[
-                "same-0", "old-1", "same-1", "same-2", "same-3", "old-2", "same-4",
-            ],
-            &[
-                "same-0", "new-1", "same-1", "same-2", "same-3", "new-2", "same-4",
-            ],
-        ),
-    )));
-    render_to_buffer(&mut app, 120, 24);
-    let second = app
-        .layout
-        .git_diff_rail_marker_hits
-        .iter()
-        .find(|hit| hit.hunk_index == 1)
-        .cloned()
-        .unwrap();
-
-    app.handle_mouse_event(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        second.x,
-        second.y_start,
-    ));
-
-    assert_eq!(active_git_diff_scroll(&app), Some(3));
-}
-
-#[test]
 fn git_diff_initial_and_restored_hunk_anchors_remap_to_wrapped_visual_position() {
     let document = synthetic_diff_document(
         &[
@@ -32692,6 +32634,33 @@ fn git_diff_initial_and_restored_hunk_anchors_remap_to_wrapped_visual_position()
 }
 
 #[test]
+fn git_diff_restores_the_hunk_at_the_saved_cursor_and_keeps_viewport_context() {
+    let document = synthetic_diff_document(
+        &["old-1", "a", "b", "c", "d", "old-2"],
+        &["new-1", "a", "b", "c", "d", "new-2"],
+    );
+    let mut saved = synthetic_diff_tab(document.clone());
+    saved.layout_mode = GitDiffLayoutMode::Unified;
+    navigate_git_diff_hunk(&mut saved, 1, 120);
+
+    let mut restored = synthetic_diff_tab(document);
+    restore_git_diff_tab_position(
+        &mut restored,
+        saved.layout_mode,
+        saved.collapse_unchanged,
+        saved.cursor_anchor.clone(),
+        saved.viewport_anchor.clone(),
+    );
+    assert_eq!(restored.cursor_anchor, saved.cursor_anchor);
+    assert_eq!(restored.viewport_anchor, saved.viewport_anchor);
+    assert_eq!((restored.cursor, restored.scroll), (6, 3));
+    assert_eq!(restored.hunk_index, Some(1));
+    navigate_git_diff_hunk(&mut restored, -1, 120);
+    assert_eq!((restored.cursor, restored.scroll), (0, 0));
+    assert_eq!(restored.hunk_index, Some(0));
+}
+
+#[test]
 fn git_diff_hunk_navigation_lands_on_wrapped_visual_position() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
@@ -32726,57 +32695,52 @@ fn git_diff_hunk_navigation_lands_on_wrapped_visual_position() {
 }
 
 #[test]
-fn git_diff_empty_rail_click_selects_corresponding_source_row() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root);
-    app.push_tab(MainTabKind::GitDiff(synthetic_diff_tab(
-        synthetic_diff_document(
-            &["same-0", "same-1", "same-2", "same-3", "same-4", "old"],
-            &["same-0", "same-1", "same-2", "same-3", "same-4", "new"],
-        ),
-    )));
-    render_to_buffer(&mut app, 120, 24);
-    let rail = app.layout.git_diff_rail_hits[0].area;
+fn git_diff_uses_full_width_and_right_border_only_focuses_the_pane() {
+    for mode in [GitDiffLayoutMode::Split, GitDiffLayoutMode::Unified] {
+        let (_temp, root) = temp_root();
+        let mut app = test_app(root);
+        let mut tab = synthetic_diff_tab(synthetic_diff_document(
+            &["old-1", "a", "b", "c", "d", "old-2"],
+            &["new-1", "a", "b", "c", "d", "new-2"],
+        ));
+        tab.layout_mode = mode;
+        app.push_tab(MainTabKind::GitDiff(tab));
+        render_to_buffer(&mut app, 120, 24);
+        app.handle_git_diff_tab_key(KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE));
+        app.focus_pane = FocusPane::Side;
+        let buffer = render_to_buffer(&mut app, 120, 24);
+        let pane = app
+            .layout
+            .pane_hits
+            .iter()
+            .find(|pane| pane.id == app.active_pane_id)
+            .unwrap();
+        let border = pane.content.right() - 1;
+        let row = app.layout.git_diff_row_hits[0];
+        assert_eq!(row.area.right(), border);
+        assert_eq!(buffer[(border, row.area.y)].symbol(), "│");
+        let offset = usize::from(mode == GitDiffLayoutMode::Unified);
+        assert_eq!(row.display_index, 2 + offset);
+        assert_eq!(app.focus_pane, FocusPane::Side);
 
-    app.handle_mouse_event(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        rail.x,
-        rail.y + rail.height - 1,
-    ));
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            border,
+            row.area.y,
+        ));
+        assert_eq!(app.focus_pane, FocusPane::Main);
+        assert_eq!(active_git_diff_hunk_index(&app), Some(1));
+        assert_eq!(active_git_diff_cursor(&app), Some(5 + offset));
+        assert_eq!(active_git_diff_scroll(&app), Some(2 + offset));
 
-    assert!(active_git_diff_cursor(&app).is_some_and(|cursor| cursor >= 2));
-}
-
-#[test]
-fn git_diff_rail_click_is_independent_of_wrapped_visual_rows() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root);
-    let document = synthetic_diff_document(
-        &[
-            "same long context that wraps wraps wraps wraps wraps wraps wraps",
-            "same-1",
-            "same-2",
-            "old",
-        ],
-        &[
-            "same long context that wraps wraps wraps wraps wraps wraps wraps",
-            "same-1",
-            "same-2",
-            "new",
-        ],
-    );
-    let logical_rows = document.rows.len();
-    app.push_tab(MainTabKind::GitDiff(synthetic_diff_tab(document)));
-    render_to_buffer(&mut app, 76, 18);
-    let rail = app.layout.git_diff_rail_hits[0].area;
-
-    app.handle_mouse_event(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        rail.x,
-        rail.y + rail.height - 1,
-    ));
-
-    assert!(active_git_diff_cursor(&app).is_some_and(|cursor| cursor < logical_rows));
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            border - 1,
+            row.area.y,
+        ));
+        assert_eq!(active_git_diff_cursor(&app), Some(row.display_index));
+        assert_eq!(active_git_diff_hunk_index(&app), Some(0));
+    }
 }
 
 #[test]
@@ -60323,27 +60287,15 @@ fn synthetic_diff_document(left: &[&str], right: &[&str]) -> GitDiffDocument {
 }
 
 fn synthetic_diff_tab(document: GitDiffDocument) -> GitDiffTab {
-    let content = GitDiffContent::Diff(document);
-    let scroll = initial_git_diff_scroll(&content);
-    let hunk_index = initial_git_diff_hunk_index(&content);
-    let mut tab = GitDiffTab {
-        target: GitDiffTarget::Worktree(GitChangeEntry {
+    let mut tab = GitDiffTab::new(
+        GitDiffTarget::Worktree(GitChangeEntry {
             path: "synthetic.rs".to_owned(),
             old_path: None,
             status: GitFileStatus::Unstaged,
         }),
-        title: "Diff: synthetic.rs".to_owned(),
-        content,
-        scroll,
-        hunk_index,
-        layout_mode: GitDiffLayoutMode::Auto,
-        collapse_unchanged: true,
-        cursor: scroll,
-        cursor_anchor: None,
-        viewport_anchor: None,
-        revealed_ranges: Vec::new(),
-    };
-    initialize_git_diff_anchors(&mut tab, 120);
+        GitDiffContent::Diff(document),
+    );
+    tab.title = "Diff: synthetic.rs".to_owned();
     tab
 }
 
@@ -60380,10 +60332,6 @@ fn set_active_git_diff_scroll(app: &mut TuiApp, scroll: usize) {
         app.tabs.get_mut(app.active_tab).map(|tab| &mut tab.kind)
     {
         diff.scroll = scroll;
-        diff.hunk_index = match &diff.content {
-            GitDiffContent::Diff(document) => current_hunk_index(document, scroll, 1),
-            _ => None,
-        };
     }
 }
 
@@ -60430,7 +60378,7 @@ fn git_branch_action_hit(app: &TuiApp, action: GitPanelAction) -> GitActionHit {
         .expect("git branch action hit")
 }
 
-fn diff_content_areas(app: &TuiApp) -> (Rect, Rect, Rect) {
+fn diff_content_areas(app: &TuiApp) -> (Rect, Rect) {
     let outer = app
         .layout
         .pane_hits
@@ -60445,25 +60393,10 @@ fn diff_content_areas(app: &TuiApp) -> (Rect, Rect, Rect) {
     let content = vertical[1];
     let panes = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(50),
-            Constraint::Percentage(50),
-            Constraint::Length(1),
-        ])
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(content);
-    let left_inner = Rect {
-        x: panes[0].x.saturating_add(1),
-        y: panes[0].y.saturating_add(1),
-        width: panes[0].width.saturating_sub(2),
-        height: panes[0].height.saturating_sub(2),
-    };
-    let right_inner = Rect {
-        x: panes[1].x.saturating_add(1),
-        y: panes[1].y.saturating_add(1),
-        width: panes[1].width.saturating_sub(2),
-        height: panes[1].height.saturating_sub(2),
-    };
-    (left_inner, right_inner, panes[2])
+    let block = ratatui::widgets::Block::bordered();
+    (block.inner(panes[0]), block.inner(panes[1]))
 }
 
 fn pane_tab_strip(app: &TuiApp, pane_id: u64) -> Rect {

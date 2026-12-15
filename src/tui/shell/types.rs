@@ -735,21 +735,6 @@ pub(in crate::tui) struct GitDiffControlHit {
     pub(in crate::tui) enabled: bool,
 }
 
-#[derive(Debug, Clone)]
-pub(in crate::tui) struct GitDiffRailHit {
-    pub(in crate::tui) tab_id: u64,
-    pub(in crate::tui) area: Rect,
-}
-
-#[derive(Debug, Clone)]
-pub(in crate::tui) struct GitDiffRailMarkerHit {
-    pub(in crate::tui) tab_id: u64,
-    pub(in crate::tui) hunk_index: usize,
-    pub(in crate::tui) x: u16,
-    pub(in crate::tui) y_start: u16,
-    pub(in crate::tui) y_end: u16,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) struct GitDiffRowHit {
     pub(in crate::tui) tab_id: u64,
@@ -837,8 +822,6 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) displayed_acp_request: Option<String>,
     pub(in crate::tui) displayed_question_path: Option<String>,
     pub(in crate::tui) git_diff_control_hits: Vec<GitDiffControlHit>,
-    pub(in crate::tui) git_diff_rail_hits: Vec<GitDiffRailHit>,
-    pub(in crate::tui) git_diff_rail_marker_hits: Vec<GitDiffRailMarkerHit>,
     pub(in crate::tui) git_diff_row_hits: Vec<GitDiffRowHit>,
     pub(in crate::tui) git_diff_fold_hits: Vec<GitDiffFoldHit>,
     pub(in crate::tui) codex_composer_control_hits: Vec<CodexComposerControlHit>,

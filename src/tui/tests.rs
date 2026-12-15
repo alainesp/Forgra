@@ -10703,8 +10703,25 @@ fn rated_review_checklist_wraps_scrolls_and_submits_original_indices() {
         let text = buffer_to_text(&buffer);
         assert!(text.contains("4 of 4 selected"), "{text}");
         assert!(text.contains("[x] [HIGH]"));
+        let area = app.layout.approval_body_hit.as_ref().unwrap().text_area;
         let continuation = text_position(&buffer, "second line").unwrap();
-        assert_eq!(buffer[continuation].bg, app.palette.selection_bg);
+        assert_eq!(continuation.0, area.x + 14);
+        assert!(continuation.1 > area.y + 1);
+        for y in area.y..=continuation.1 {
+            for x in area.x..area.right() {
+                assert_eq!(buffer[(x, y)].bg, app.palette.review_focus.background);
+            }
+        }
+        let second = text_position(&buffer, "Second high").unwrap().1;
+        let medium = text_position(&buffer, "Medium defect").unwrap().1;
+        let low = text_position(&buffer, "Low defect").unwrap().1;
+        assert_eq!(second, continuation.1 + 2);
+        assert_eq!(medium, second + 2);
+        assert_eq!(low, medium + 2);
+        assert_eq!(low + 1, area.bottom());
+        for y in [second - 1, medium - 1, low - 1] {
+            assert_review_gap(&buffer, area, y);
+        }
         assert!(text.find("First high").unwrap() < text.find("Second high").unwrap());
         assert!(text.find("Second high").unwrap() < text.find("[MEDIUM]").unwrap());
         assert!(text.find("[MEDIUM]").unwrap() < text.find("[LOW]").unwrap());
@@ -10724,13 +10741,16 @@ fn rated_review_checklist_wraps_scrolls_and_submits_original_indices() {
     press(&mut app, KeyCode::Down);
     let buffer = render_to_buffer(&mut app, 68, 16);
     let position = text_position(&buffer, "Second high").unwrap();
-    assert_eq!(buffer[position].bg, app.palette.selection_bg);
+    assert_eq!(buffer[position].bg, app.palette.review_focus.background);
     press(&mut app, KeyCode::Up);
     render_to_text(&mut app, 68, 16);
     assert_eq!(approval_body_scroll(&app), 0);
-    let buffer = render_to_buffer(&mut app, 100, 32);
+    press(&mut app, KeyCode::End);
+    let buffer = render_to_buffer(&mut app, 68, 16);
+    assert!(approval_body_scroll(&app) > 0);
     let row = text_position(&buffer, "Medium defect").unwrap().1;
     let x = app.layout.approval_body_hit.as_ref().unwrap().text_area.x;
+    assert!(!app.handle_review_checkbox_mouse_down(x + 1, row - 1));
     app.handle_mouse_event_with_channels(
         mouse(MouseEventKind::Down(MouseButton::Left), x + 1, row),
         &app_tx,
@@ -10744,22 +10764,29 @@ fn rated_review_checklist_wraps_scrolls_and_submits_original_indices() {
     app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
     app.handle_key(ctrl_key('c'), &app_tx, &log_tx).unwrap();
     let copy = take_test_clipboard_text().unwrap();
-    assert!(copy.contains(&long));
-    assert!(copy.contains("[ ] [MEDIUM]"));
+    assert_eq!(
+        copy,
+        format!(
+            "[ ] [HIGH]    {long}\n\n[x] [HIGH]    Second high\n\n[ ] [MEDIUM]  Medium defect\n\n[x] [LOW]     Low defect"
+        )
+    );
     app.palette = ThemePalette::high_contrast();
     press(&mut app, KeyCode::Down);
     let buffer = render_to_buffer(&mut app, 100, 32);
     assert!(app.dialog_body_selection.is_none());
     assert_eq!(
         buffer[text_position(&buffer, "Low defect").unwrap()].bg,
-        app.palette.selection_bg
+        Color::LightYellow
     );
     press(&mut app, KeyCode::Up);
     let buffer = render_to_buffer(&mut app, 100, 32);
     let medium = &buffer[text_position(&buffer, "[MEDIUM]").unwrap()];
-    assert_eq!(medium.bg, app.palette.selection_bg);
-    assert_ne!(medium.fg, medium.bg);
+    assert_eq!(medium.bg, Color::LightYellow);
+    assert_eq!(medium.fg, Color::Black);
     press(&mut app, KeyCode::Char('r'));
+    let feedback = render_to_text(&mut app, 100, 32);
+    assert!(feedback.contains("Rework feedback (optional)"));
+    assert!(!feedback.contains("Esc dismiss"));
     app.handle_user_question_paste("note");
     press(&mut app, KeyCode::Esc);
     assert!(app.plan_approval_feedback.is_none());
@@ -10779,6 +10806,144 @@ fn rated_review_checklist_wraps_scrolls_and_submits_original_indices() {
     );
 }
 
+fn assert_review_gap(buffer: &Buffer, area: Rect, y: u16) {
+    for x in area.x..area.right() {
+        assert_eq!(buffer[(x, y)].symbol(), " ");
+        assert_eq!(buffer[(x, y)].bg, Color::Reset);
+    }
+}
+
+#[test]
+fn review_checklist_focus_and_text_selection_use_independent_colors() {
+    let (_temp, root) = temp_root();
+    let run = seed_review_approval_run(
+        &root,
+        json!({"blockers": [
+            {"impact":"high","issue":"First issue"},
+            {"impact":"medium","issue":"Second issue"},
+            {"impact":"low","issue":"Third issue"}
+        ]}),
+    );
+    let dark = (
+        Color::Rgb(48, 71, 102),
+        Color::Rgb(244, 248, 255),
+        [
+            Color::Rgb(255, 180, 180),
+            Color::Rgb(255, 224, 137),
+            Color::Rgb(193, 221, 255),
+        ],
+    );
+    let light = (
+        Color::Rgb(207, 228, 255),
+        Color::Rgb(17, 35, 57),
+        [
+            Color::Rgb(152, 33, 47),
+            Color::Rgb(116, 67, 0),
+            Color::Rgb(49, 76, 103),
+        ],
+    );
+    let contrast = (Color::LightYellow, Color::Black, [Color::Black; 3]);
+    for (palette, (bg, fg, labels)) in [
+        (ThemePalette::default_theme(), dark),
+        (ThemePalette::dark(), dark),
+        (ThemePalette::light(), light),
+        (ThemePalette::high_contrast(), contrast),
+    ] {
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+        app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+        app.palette = palette;
+        app.palette.selection_fg = Color::Magenta;
+        app.palette.selection_bg = Color::Green;
+        for focused in 0..3 {
+            let buffer = render_to_buffer(&mut app, 100, 30);
+            let area = app.layout.approval_body_hit.as_ref().unwrap().text_area;
+            assert_eq!(area.height, 5);
+            for (i, normal) in [palette.error, palette.warning, palette.muted]
+                .into_iter()
+                .enumerate()
+            {
+                let y = area.y + i as u16 * 2;
+                let label = &buffer[(area.x + 5, y)];
+                if i == focused {
+                    assert_eq!(label.fg, labels[i]);
+                    for x in area.x..area.right() {
+                        assert_eq!(buffer[(x, y)].bg, bg);
+                    }
+                    for x in [area.x, area.x + 14] {
+                        assert_eq!(buffer[(x, y)].fg, fg);
+                        assert!(buffer[(x, y)].modifier.contains(Modifier::BOLD));
+                    }
+                } else {
+                    assert_eq!(label.fg, normal);
+                    assert_eq!(label.bg, Color::Reset);
+                }
+            }
+            if focused < 2 {
+                app.handle_key(
+                    KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                    &app_tx,
+                    &log_tx,
+                )
+                .unwrap();
+            }
+        }
+        app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
+        for (selection_fg, selection_bg) in
+            [(Color::Magenta, Color::Green), (fg, bg), (labels[2], bg)]
+        {
+            app.palette.selection_fg = selection_fg;
+            app.palette.selection_bg = selection_bg;
+            let buffer = render_to_buffer(&mut app, 100, 30);
+            let area = app.layout.approval_body_hit.as_ref().unwrap().text_area;
+            let y = area.bottom() - 1;
+            for (x, underlying) in [(area.x + 5, labels[2]), (area.x + 14, fg)] {
+                let cell = &buffer[(x, y)];
+                assert_eq!((cell.fg, cell.bg), (selection_fg, selection_bg));
+                assert_eq!(
+                    cell.modifier.contains(Modifier::UNDERLINED),
+                    selection_fg == underlying && selection_bg == bg
+                );
+            }
+            assert_eq!(buffer[(area.right() - 1, y)].bg, bg);
+            assert_review_gap(&buffer, area, y - 1);
+            assert!(
+                !buffer[(area.x, area.y)]
+                    .modifier
+                    .contains(Modifier::UNDERLINED)
+            );
+        }
+    }
+}
+
+#[test]
+fn review_checklist_narrow_body_keeps_wide_characters_visible() {
+    let (_temp, root) = temp_root();
+    let run = seed_review_approval_run(
+        &root,
+        json!({"blockers": [{"impact":"high","issue":"中文描述\n第二行"}]}),
+    );
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    for width in [18, 19, 20] {
+        let buffer = render_to_buffer(&mut app, width, 30);
+        let area = app.layout.approval_body_hit.as_ref().unwrap().text_area;
+        assert_eq!(area.width, width - 4);
+        let visible: String = (area.y..area.bottom())
+            .map(|y| buffer_row_text(&buffer, y, area.x, area.width))
+            .collect::<String>()
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert_eq!(visible, "[x][HIGH]中文描述第二行");
+    }
+    app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
+    app.handle_key(ctrl_key('c'), &app_tx, &log_tx).unwrap();
+    assert_eq!(
+        take_test_clipboard_text().as_deref(),
+        Some("[x] [HIGH]    中文描述\n第二行")
+    );
+}
+
 #[test]
 fn review_checklist_narrow_footer_keeps_buttons_on_their_hit_areas() {
     let (_temp, root) = temp_root();
@@ -10792,7 +10957,22 @@ fn review_checklist_narrow_footer_keeps_buttons_on_their_hit_areas() {
     for width in [100, 40, 41, 54] {
         let buffer = render_to_buffer(&mut app, width, 25);
         let text = buffer_to_text(&buffer);
-        assert!(text.contains("PgUp/PgDn"), "{text}");
+        for hint in [
+            "PgUp/PgDn",
+            "Space Toggle",
+            "Up/Down Navigate",
+            "W unavailable",
+            "R Implement",
+        ] {
+            assert!(!text.contains(hint), "{text}");
+        }
+        let area = app.layout.approval_body_hit.as_ref().unwrap().text_area;
+        assert_eq!(area.height, 1);
+        assert_review_gap(&buffer, area, area.bottom());
+        assert_eq!(
+            approval_button_hit(&app, ApprovalButton::Retry).area.y,
+            area.bottom() + 1
+        );
         for (button, label) in [
             (ApprovalButton::Continue, "[ Continue ]"),
             (ApprovalButton::Retry, "[ Rework in Implement ]"),
@@ -10809,6 +10989,12 @@ fn review_checklist_narrow_footer_keeps_buttons_on_their_hit_areas() {
                 "{text}"
             );
             assert_eq!(area.width as usize, label.len());
+            for x in area.x..area.right() {
+                assert_eq!(
+                    app.approval_button_hit_at(x, area.y).unwrap().button,
+                    button
+                );
+            }
         }
     }
 }
@@ -11292,6 +11478,109 @@ mod review_rework {
 }
 
 #[test]
+fn review_checklist_shows_recovery_error_once_after_restored_findings() {
+    use crate::artifacts::{ReviewSession, ReviewSessionPhase, ReviewSessionSubmission};
+
+    let (_temp, root) = temp_root();
+    let run = seed_review_approval_run(
+        &root,
+        json!({"blockers": [{"impact":"low","issue":"first"}, {"impact":"high","issue":"second"}]}),
+    );
+    let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    let message = "Cannot reopen Review session: expired";
+    metadata.review_submission = Some(ReviewSessionSubmission {
+        review_step: "review".into(),
+        implement_step: "implement".into(),
+        session: ReviewSession {
+            execution: metadata.latest_step_execution("review").unwrap().sequence,
+            id: "expired".into(),
+            implement: Box::new(crate::harness_config::default_profile_for_role(
+                HarnessRole::WorkflowImplement,
+            )),
+            cwd: root.clone(),
+            harness: HarnessKind::Codex,
+            options: Default::default(),
+        },
+        selected_indices: vec![0],
+        note: "saved note".into(),
+        feedback: "[LOW] first\nsaved note".into(),
+        after_answer: 0,
+        phase: ReviewSessionPhase::Unavailable(message.into()),
+    });
+    store.replace_metadata(&metadata).unwrap();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    let buffer = render_to_buffer(&mut app, 100, 30);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("[ ] [HIGH]    second"));
+    assert!(text.contains("[x] [LOW]     first"));
+    assert!(text.contains("1 of 2 selected"));
+    assert_eq!(text.matches(message).count(), 1);
+    let error = text_position(&buffer, message).unwrap();
+    let area = app.layout.approval_body_hit.as_ref().unwrap().text_area;
+    assert_eq!(error, (area.x, area.y + 4));
+    assert_eq!(buffer[error].fg, app.palette.error);
+    assert_eq!(buffer[error].bg, Color::Reset);
+    assert_review_gap(&buffer, area, error.1 - 1);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(render_to_text(&mut app, 100, 30).contains("saved note"));
+}
+
+#[test]
+fn review_checklist_explains_missing_session_in_dialog_only_after_attempt() {
+    let (_temp, root) = temp_root();
+    write_tui_config(&root, r#"{"footer":{"fields":["workspace"]}}"#);
+    let run = seed_review_approval_run(
+        &root,
+        json!({"blockers": [{"impact":"high","issue":"long finding ".repeat(50)}]}),
+    );
+    for click in [false, true] {
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+        app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+        let buffer = render_to_buffer(&mut app, 40, 18);
+        assert!(!buffer_to_text(&buffer).contains("No saved"));
+        if click {
+            let button = approval_button_hit(&app, ApprovalButton::ReviewSession).area;
+            app.handle_mouse_event_with_channels(
+                mouse(MouseEventKind::Down(MouseButton::Left), button.x, button.y),
+                &app_tx,
+                &log_tx,
+            )
+            .unwrap();
+        } else {
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE),
+                &app_tx,
+                &log_tx,
+            )
+            .unwrap();
+        }
+        assert!(app.plan_approval_feedback.is_none());
+        let buffer = render_to_buffer(&mut app, 40, 18);
+        let hit = app.layout.approval_body_hit.as_ref().unwrap();
+        assert!(hit.max_scroll > 0);
+        let area = hit.text_area;
+        let buttons_y = approval_button_hit(&app, ApprovalButton::Retry).area.y;
+        assert_review_gap(&buffer, area, buttons_y - 1);
+        let notice = (area.bottom()..buttons_y - 1)
+            .map(|y| {
+                buffer_row_text(&buffer, y, area.x, area.width)
+                    .trim()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(notice, "No saved Review session. Use Implement.");
+    }
+}
+
+#[test]
 fn review_session_checklist_keyboard_mouse_and_unavailable() {
     let (_temp, root) = temp_root();
     let run = seed_review_approval_run(
@@ -11329,14 +11618,29 @@ fn review_session_checklist_keyboard_mouse_and_unavailable() {
             app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
                 .unwrap()
         };
-        render_to_buffer(&mut app, 40, 25);
+        let buffer = render_to_buffer(&mut app, 40, 25);
+        let button = approval_button_hit(&app, ApprovalButton::ReviewSession);
+        assert_eq!(
+            buffer[(button.area.x, button.area.y)]
+                .modifier
+                .contains(Modifier::DIM),
+            !available
+        );
+        let text = buffer_to_text(&buffer);
+        assert!(!text.contains("saved session"));
+        assert!(!text.contains("R Implement"));
         press(&mut app, KeyCode::Char(' '));
         press(&mut app, KeyCode::Char('w'));
         assert_eq!(app.plan_approval_feedback.is_some(), available);
         if !available {
+            assert_eq!(
+                app.status_message.as_deref(),
+                Some("No saved Review session. Use Implement.")
+            );
             continue;
         }
         let text = render_to_text(&mut app, 40, 25);
+        assert!(!text.contains("Esc dismiss"));
         assert!(
             text.contains("Review session")
                 && text.contains("test-model")

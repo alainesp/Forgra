@@ -1,10 +1,12 @@
 use super::*;
+use std::ops::Range;
 use unicode_width::UnicodeWidthChar;
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct SelectableTextBody {
     pub(in crate::tui) rows: Vec<SelectableTextRow>,
     copy_source: SelectableTextCopySource,
+    pub(in crate::tui) focus: Option<(Range<usize>, Style)>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,34 +58,64 @@ struct ExactTextPosition {
     column: usize,
 }
 
+pub(in crate::tui) struct ExactTextBuilder {
+    width: usize,
+    rows: Vec<SelectableTextRow>,
+    source_lines: Vec<String>,
+}
+
+impl ExactTextBuilder {
+    pub(in crate::tui) fn new(width: usize) -> Self {
+        Self {
+            width: width.max(1),
+            rows: Vec::new(),
+            source_lines: Vec::new(),
+        }
+    }
+
+    /// Return the wrapped row range while keeping display indentation out of copied text.
+    pub(in crate::tui) fn push_block(
+        &mut self,
+        lines: impl IntoIterator<Item = Line<'static>>,
+        hanging_indent: Option<usize>,
+    ) -> Range<usize> {
+        let start = self.rows.len();
+        // A hanging indent must leave room for a double-width character.
+        let indent = hanging_indent.filter(|&indent| self.width.saturating_sub(indent) >= 2);
+        for (index, line) in lines.into_iter().enumerate() {
+            let source_line = self.source_lines.len();
+            self.source_lines.push(line_plain_text(&line));
+            self.rows.extend(wrap_line_with_source(
+                line,
+                self.width,
+                indent.map(|width| (if index == 0 { 0 } else { width }, width)),
+                |start_column, end_column| SelectableTextRowSource::Exact {
+                    line: source_line,
+                    start_column,
+                    end_column,
+                },
+            ));
+        }
+        start..self.rows.len()
+    }
+
+    pub(in crate::tui) fn finish(mut self) -> SelectableTextBody {
+        if self.rows.is_empty() {
+            self.push_block([Line::default()], None);
+        }
+        SelectableTextBody {
+            rows: self.rows,
+            copy_source: SelectableTextCopySource::Exact(self.source_lines),
+            focus: None,
+        }
+    }
+}
+
 impl SelectableTextBody {
     pub(in crate::tui) fn from_exact_text(text: Text<'static>, width: usize) -> Self {
-        let width = width.max(1);
-        let mut rows = Vec::new();
-        let mut source_lines = Vec::new();
-        if text.lines.is_empty() {
-            source_lines.push(String::new());
-            rows.push(SelectableTextRow {
-                spans: Vec::new(),
-                text: String::new(),
-                display_width: 0,
-                source_text_display_start: 0,
-                source: SelectableTextRowSource::Exact {
-                    line: 0,
-                    start_column: 0,
-                    end_column: 0,
-                },
-            });
-        } else {
-            for (line_index, line) in text.lines.into_iter().enumerate() {
-                source_lines.push(line_plain_text(&line));
-                rows.extend(wrap_exact_line(line, line_index, width));
-            }
-        }
-        Self {
-            rows,
-            copy_source: SelectableTextCopySource::Exact(source_lines),
-        }
+        let mut builder = ExactTextBuilder::new(width);
+        builder.push_block(text.lines, None);
+        builder.finish()
     }
 
     pub(in crate::tui) fn from_markdown_preview(
@@ -111,6 +143,7 @@ impl SelectableTextBody {
         Self {
             rows,
             copy_source: SelectableTextCopySource::Markdown(preview.source_lines),
+            focus: None,
         }
     }
 
@@ -354,13 +387,19 @@ pub(in crate::tui) fn render_selectable_text_body(
             continue;
         };
         let selection_columns = body.selected_columns_for_row(range, row_index);
+        let focus = body
+            .focus
+            .as_ref()
+            .filter(|(rows, _)| rows.contains(&row_index))
+            .map(|(_, style)| *style);
         frame.render_widget(
             Paragraph::new(Line::from(selectable_row_spans(
                 row,
                 selection_columns,
                 palette,
+                focus,
             )))
-            .style(palette.text_style()),
+            .style(focus.unwrap_or_else(|| palette.text_style())),
             Rect {
                 x: area.x,
                 y: area.y.saturating_add(viewport_row),
@@ -371,22 +410,12 @@ pub(in crate::tui) fn render_selectable_text_body(
     }
 }
 
-fn wrap_exact_line(line: Line<'static>, line_index: usize, width: usize) -> Vec<SelectableTextRow> {
-    wrap_line_with_source(line, width, |start_column, end_column| {
-        SelectableTextRowSource::Exact {
-            line: line_index,
-            start_column,
-            end_column,
-        }
-    })
-}
-
 fn wrap_markdown_line(
     line: Line<'static>,
     source_span: Option<MarkdownSourceLineSpan>,
     width: usize,
 ) -> Vec<SelectableTextRow> {
-    wrap_line_with_source(line, width, move |_, _| {
+    wrap_line_with_source(line, width, None, move |_, _| {
         SelectableTextRowSource::Markdown(source_span)
     })
 }
@@ -394,13 +423,14 @@ fn wrap_markdown_line(
 fn wrap_line_with_source<F>(
     line: Line<'static>,
     width: usize,
+    indents: Option<(usize, usize)>,
     mut source_for_row: F,
 ) -> Vec<SelectableTextRow>
 where
     F: FnMut(usize, usize) -> SelectableTextRowSource,
 {
     let width = width.max(1);
-    selectable_wrap_styled_line(line, width)
+    selectable_wrap_styled_line(line, width, indents)
         .into_iter()
         .map(|row| SelectableTextRow {
             source: source_for_row(row.source_start_column, row.source_end_column),
@@ -436,7 +466,11 @@ struct SelectableWrapBreak {
     next_start: usize,
 }
 
-fn selectable_wrap_styled_line(line: Line<'static>, width: usize) -> Vec<WrappedSelectableLine> {
+fn selectable_wrap_styled_line(
+    line: Line<'static>,
+    width: usize,
+    indents: Option<(usize, usize)>,
+) -> Vec<WrappedSelectableLine> {
     let width = width.max(1);
     let chars = selectable_wrap_chars(line);
     if chars.is_empty() {
@@ -450,7 +484,8 @@ fn selectable_wrap_styled_line(line: Line<'static>, width: usize) -> Vec<Wrapped
         }];
     }
 
-    let continuation_indent = continuation_indent_width(&chars, width);
+    let (first_indent, continuation_indent) =
+        indents.unwrap_or_else(|| (0, continuation_indent_width(&chars, width)));
     let mut rows = Vec::new();
     let mut start = 0_usize;
     let mut continuation = false;
@@ -458,7 +493,7 @@ fn selectable_wrap_styled_line(line: Line<'static>, width: usize) -> Vec<Wrapped
         let prefix_width = if continuation {
             continuation_indent.min(width.saturating_sub(1))
         } else {
-            0
+            first_indent
         };
         let available_width = width.saturating_sub(prefix_width).max(1);
         let line_break = wrap_next_break(&chars, start, available_width);
@@ -677,6 +712,7 @@ fn selectable_row_spans(
     row: &SelectableTextRow,
     selection_columns: Option<(usize, usize)>,
     palette: ThemePalette,
+    focus: Option<Style>,
 ) -> Vec<Span<'static>> {
     let Some((selection_start, selection_end)) = selection_columns else {
         return row.spans.clone();
@@ -685,6 +721,13 @@ fn selectable_row_spans(
     let mut display_column = 0_usize;
     for span in &row.spans {
         let base_style = span.style;
+        let mut selected_style = base_style.patch(palette.selection_style());
+        if let Some(focus) = focus {
+            let underlying = focus.patch(base_style);
+            if underlying.fg == selected_style.fg && underlying.bg == selected_style.bg {
+                selected_style = selected_style.add_modifier(Modifier::UNDERLINED);
+            }
+        }
         for ch in span.content.chars() {
             let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
             let selected = if char_width == 0 {
@@ -693,11 +736,7 @@ fn selectable_row_spans(
                 display_column < selection_end
                     && display_column.saturating_add(char_width) > selection_start
             };
-            let style = if selected {
-                base_style.patch(palette.selection_style())
-            } else {
-                base_style
-            };
+            let style = if selected { selected_style } else { base_style };
             push_span_char(&mut spans, ch, style);
             display_column = display_column.saturating_add(char_width);
         }

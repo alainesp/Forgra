@@ -312,6 +312,15 @@ impl OnboardingConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReviewFocusColors {
+    pub(super) background: Color,
+    pub(super) text: Color,
+    pub(super) high: Color,
+    pub(super) medium: Color,
+    pub(super) low: Color,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ThemePalette {
     pub(super) text: Color,
     pub(super) muted: Color,
@@ -323,6 +332,7 @@ pub(super) struct ThemePalette {
     pub(super) footer_bg: Color,
     pub(super) selection_fg: Color,
     pub(super) selection_bg: Color,
+    pub(super) review_focus: ReviewFocusColors,
     pub(super) success: Color,
     pub(super) warning: Color,
     pub(super) error: Color,
@@ -365,6 +375,13 @@ impl ThemePalette {
             footer_bg: Color::Rgb(16, 16, 16),
             selection_fg: Color::Black,
             selection_bg: Color::Cyan,
+            review_focus: ReviewFocusColors {
+                background: Color::Rgb(48, 71, 102),
+                text: Color::Rgb(244, 248, 255),
+                high: Color::Rgb(255, 180, 180),
+                medium: Color::Rgb(255, 224, 137),
+                low: Color::Rgb(193, 221, 255),
+            },
             success: Color::Green,
             warning: Color::Yellow,
             error: Color::Red,
@@ -409,6 +426,13 @@ impl ThemePalette {
             footer_bg: Color::Rgb(230, 230, 230),
             selection_fg: Color::White,
             selection_bg: Color::Blue,
+            review_focus: ReviewFocusColors {
+                background: Color::Rgb(207, 228, 255),
+                text: Color::Rgb(17, 35, 57),
+                high: Color::Rgb(152, 33, 47),
+                medium: Color::Rgb(116, 67, 0),
+                low: Color::Rgb(49, 76, 103),
+            },
             diff_add_bg: Color::Rgb(211, 242, 218),
             diff_modify_bg: Color::Rgb(250, 236, 190),
             diff_delete_bg: Color::Rgb(255, 218, 218),
@@ -427,6 +451,13 @@ impl ThemePalette {
             composer_hint: Color::White,
             footer_bg: Color::Black,
             selection_bg: Color::LightYellow,
+            review_focus: ReviewFocusColors {
+                background: Color::LightYellow,
+                text: Color::Black,
+                high: Color::Black,
+                medium: Color::Black,
+                low: Color::Black,
+            },
             success: Color::LightGreen,
             warning: Color::LightYellow,
             error: Color::LightRed,

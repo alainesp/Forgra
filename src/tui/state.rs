@@ -541,6 +541,7 @@ impl UserQuestionDraftState {
 pub(super) struct UserQuestionUiState {
     pub(super) key: UserQuestionKey,
     pub(super) initial_selected_option: usize,
+    pub(super) show_missing_review_session: bool,
     pub(super) draft: UserQuestionDraftState,
 }
 
@@ -549,6 +550,7 @@ impl UserQuestionUiState {
         Self {
             key,
             initial_selected_option: draft.selected_option,
+            show_missing_review_session: false,
             draft,
         }
     }

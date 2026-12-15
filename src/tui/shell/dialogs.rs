@@ -8,7 +8,7 @@ use crate::user_questions::{
     sanitized_user_question_option_label as sanitized_user_question_label,
     user_question_answer_payload, user_question_option_is_recommended,
 };
-use crate::workflows::types::ImplementationFileLineStats;
+use crate::workflows::types::{ImplementationFileLineStats, ReviewImpact};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const CONFIRM_LABEL: &str = "[ Confirm ]";
@@ -51,6 +51,7 @@ const APPROVAL_DIALOG_MAX_HEIGHT: u16 = 34;
 const APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN: u16 = 1;
 const APPROVAL_DIALOG_CONTENT_VERTICAL_MARGIN: u16 = 1;
 const APPROVAL_DIALOG_FEEDBACK_LABEL_TOP_GAP: u16 = 1;
+const MISSING_REVIEW_SESSION: &str = "No saved Review session. Use Implement.";
 const DIALOG_TEXT_BOX_ROWS: u16 = 3;
 const CONFIRMATION_BUTTONS: [ConfirmationButton; 2] =
     [ConfirmationButton::Confirm, ConfirmationButton::Cancel];
@@ -3931,7 +3932,8 @@ pub(in crate::tui) fn render_approval_dialog(
     let content_width = inner_width
         .saturating_sub(APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN.saturating_mul(2))
         .max(1);
-    let body = approval_dialog_body(question, content_width, palette, state.as_deref());
+    let (body, review_checkbox_rows) =
+        approval_dialog_body(question, content_width, palette, state.as_deref());
     let show_question = approval_dialog_shows_footer_question(question);
     let checklist = blocking_review(question);
     let review_actions = checklist.is_some()
@@ -3944,10 +3946,20 @@ pub(in crate::tui) fn render_approval_dialog(
     } else {
         Vec::new()
     };
+    let session_notice = if feedback.is_none()
+        && checklist.is_some_and(|review| review.session.is_none())
+        && state
+            .as_deref()
+            .is_some_and(|s| s.show_missing_review_session)
+    {
+        soft_wrap_line(&Line::from(MISSING_REVIEW_SESSION), content_width)
+    } else {
+        Vec::new()
+    };
     let extra = if feedback.is_some() && checklist.is_some() {
         2
     } else {
-        button_rows.len().saturating_sub(1) as u16 + u16::from(checklist.is_some())
+        (button_rows.len().saturating_sub(1) + session_notice.len()) as u16
     };
     let footer_height = approval_dialog_footer_height(feedback.is_some(), show_question) + extra;
     let wrapped_body_row_count = body.row_count();
@@ -3975,7 +3987,6 @@ pub(in crate::tui) fn render_approval_dialog(
         .constraints([Constraint::Min(1), Constraint::Length(footer_height)])
         .split(content);
     let body_layout = approval_dialog_body_layout(chunks[0], wrapped_body_row_count);
-    let review_checkbox_rows = review_checkbox_rows(question, &body);
     let scroll = if let Some(state) = state.as_deref_mut() {
         if let Some(draft) = state.review.as_mut()
             && std::mem::take(&mut draft.reveal_cursor)
@@ -4072,11 +4083,8 @@ pub(in crate::tui) fn render_approval_dialog(
             .and_then(|draft| draft.error.as_deref());
         let label = if let Some(error) = error {
             Span::styled(error, Style::default().fg(palette.error))
-        } else if blocking_review(question).is_some() {
-            Span::styled(
-                "Rework feedback (optional)  Esc dismiss",
-                palette.muted_style(),
-            )
+        } else if checklist.is_some() {
+            Span::styled("Rework feedback (optional)", palette.muted_style())
         } else {
             Span::styled("Reject feedback  Esc dismiss", palette.muted_style())
         };
@@ -4121,36 +4129,29 @@ pub(in crate::tui) fn render_approval_dialog(
         }
     }
     let button_width = label_width + gaps * gap;
-    let mut footer_lines = Vec::new();
     if show_question {
-        footer_lines.push(Line::from(question.question.clone()));
+        frame.render_widget(
+            Paragraph::new(Line::from(question.question.as_str()))
+                .style(palette.text_style())
+                .alignment(Alignment::Center),
+            Rect {
+                height: footer.height.saturating_sub(1),
+                ..footer
+            },
+        );
     }
-    if let Some(review) = checklist {
-        let hint = if footer.width < 50 {
-            "Space Toggle  PgUp/PgDn Scroll"
-        } else {
-            "Up/Down Navigate   Space Toggle   PgUp/PgDn Scroll"
-        };
-        footer_lines.push(Line::styled(hint, palette.muted_style()));
-        let status = match review.restored.as_ref().map(|s| &s.phase) {
-            Some(ReviewSessionPhase::Unavailable(message)) => message.as_str(),
-            _ if review.session.is_none() => "W unavailable - no saved session",
-            _ => "R Implement   W Review session",
-        };
-        footer_lines.push(Line::styled(status, palette.muted_style()));
-    } else {
-        footer_lines.push(Line::from(""));
+    if !session_notice.is_empty() {
+        frame.render_widget(
+            Paragraph::new(session_notice)
+                .style(Style::default().fg(palette.warning))
+                .alignment(Alignment::Center),
+            Rect {
+                height: footer.height.saturating_sub(button_rows.len() as u16 + 1),
+                ..footer
+            },
+        );
     }
-    frame.render_widget(
-        Paragraph::new(footer_lines)
-            .style(palette.text_style())
-            .alignment(Alignment::Center),
-        Rect {
-            height: footer.height.saturating_sub(1),
-            ..footer
-        },
-    );
-    // Paint each button in its hit rectangle, independently of hint clipping.
+    // Paint each button in its hit rectangle.
     let mut approval_buttons = Vec::with_capacity(buttons.len());
     if !button_rows.is_empty() {
         let top = footer.bottom().saturating_sub(button_rows.len() as u16);
@@ -4298,8 +4299,8 @@ fn approval_dialog_body(
     body_width: u16,
     palette: ThemePalette,
     state: Option<&UserQuestionUiState>,
-) -> SelectableDialogBody {
-    match question.checkpoint_body.as_ref() {
+) -> (SelectableDialogBody, Vec<usize>) {
+    let body = match question.checkpoint_body.as_ref() {
         Some(CheckpointBody::Implementation(result)) => SelectableDialogBody::from_exact_text(
             implementation_checkpoint_body_text(result, palette),
             body_width as usize,
@@ -4312,44 +4313,7 @@ fn approval_dialog_body(
         }
         Some(CheckpointBody::Review(review)) => {
             let draft = state.and_then(|state| state.review.as_ref());
-            let mut lines = Vec::new();
-            let rows = review.artifact.checklist();
-            for (position, row) in rows.iter().enumerate() {
-                let checked = draft
-                    .and_then(|d| d.checked.get(position))
-                    .copied()
-                    .unwrap_or(true);
-                let style = if position == draft.map_or(0, |d| d.cursor) {
-                    palette.selection_style()
-                } else {
-                    Style::default()
-                };
-                let label = row.impact.label();
-                let severity = review_severity_style(label, palette);
-                let label_style = if severity.fg == style.bg {
-                    style
-                } else {
-                    style.patch(severity)
-                };
-                let mut issue = row.issue.trim().lines();
-                lines.push(Line::from(vec![
-                    Span::styled(if checked { "[x] " } else { "[ ] " }, style),
-                    Span::styled(format!("{:<9} ", format!("[{label}]")), label_style),
-                    Span::styled(issue.next().unwrap_or_default().to_owned(), style),
-                ]));
-                lines.extend(issue.map(|line| Line::from(Span::styled(line.to_owned(), style))));
-            }
-            if let Some(ReviewSessionPhase::Unavailable(message)) =
-                review.restored.as_ref().map(|r| &r.phase)
-            {
-                lines.push(Line::from(""));
-                lines.extend(
-                    message
-                        .lines()
-                        .map(|line| Line::styled(line.to_owned(), palette.error)),
-                );
-            }
-            SelectableDialogBody::from_exact_text(Text::from(lines), body_width as usize)
+            return review_dialog_body(review, body_width, palette, draft);
         }
         Some(
             CheckpointBody::Text(body)
@@ -4384,7 +4348,8 @@ fn approval_dialog_body(
             Text::from("Checkpoint artifact could not be loaded."),
             body_width as usize,
         ),
-    }
+    };
+    (body, Vec::new())
 }
 
 fn git_conflict_resolution_checkpoint_body_text(
@@ -4632,24 +4597,68 @@ fn implementation_line_stat_badge(text: String, foreground: Color) -> Span<'stat
     Span::styled(text, Style::default().fg(foreground))
 }
 
-fn review_checkbox_rows(question: &UserQuestionDialog, body: &SelectableDialogBody) -> Vec<usize> {
-    let Some(rows) = blocking_review(question).map(|review| review.artifact.checklist()) else {
-        return Vec::new();
-    };
-    let mut source_line = 0;
-    let mut wrapped = body.rows.iter().enumerate();
-    rows.iter()
-        .filter_map(|row| {
-            let (index, _) = wrapped.find(|(_, rendered)| {
-                matches!(
-                    rendered.source,
-                    SelectableTextRowSource::Exact { line, .. } if line == source_line
-                )
-            })?;
-            source_line += row.issue.trim().lines().count();
-            Some(index)
-        })
-        .collect()
+fn review_dialog_body(
+    review: &ReviewCheckpoint,
+    body_width: u16,
+    palette: ThemePalette,
+    draft: Option<&ReviewDraft>,
+) -> (SelectableDialogBody, Vec<usize>) {
+    let mut builder = ExactTextBuilder::new(usize::from(body_width));
+    let mut checkbox_rows = Vec::new();
+    let mut focus = None;
+    let colors = palette.review_focus;
+    for (position, row) in review.artifact.checklist().iter().enumerate() {
+        if position > 0 {
+            builder.push_block([Line::default()], None);
+        }
+        let checked = draft
+            .and_then(|d| d.checked.get(position))
+            .copied()
+            .unwrap_or(true);
+        let focused = position == draft.map_or(0, |d| d.cursor);
+        let severity = match (row.impact, focused) {
+            (ReviewImpact::High, true) => colors.high,
+            (ReviewImpact::Medium, true) => colors.medium,
+            (ReviewImpact::Low, true) => colors.low,
+            (ReviewImpact::High, false) => palette.error,
+            (ReviewImpact::Medium, false) => palette.warning,
+            (ReviewImpact::Low, false) => palette.muted,
+        };
+        let mut issue = row.issue.trim().lines();
+        let mut first = Line::from(vec![
+            Span::raw(if checked { "[x] " } else { "[ ] " }),
+            Span::styled(
+                format!("{:<10}", format!("[{}]", row.impact.label())),
+                severity,
+            ),
+        ]);
+        let indent = first.width();
+        first.push_span(issue.next().unwrap_or_default().to_owned());
+        let lines = std::iter::once(first).chain(issue.map(|line| Line::from(line.to_owned())));
+        let rows = builder.push_block(lines, Some(indent));
+        checkbox_rows.push(rows.start);
+        if focused {
+            let style = Style::default()
+                .fg(colors.text)
+                .bg(colors.background)
+                .add_modifier(Modifier::BOLD);
+            focus = Some((rows, style));
+        }
+    }
+    if let Some(ReviewSessionPhase::Unavailable(message)) =
+        review.restored.as_ref().map(|r| &r.phase)
+    {
+        builder.push_block([Line::default()], None);
+        builder.push_block(
+            message
+                .lines()
+                .map(|line| Line::from(Span::styled(line.to_owned(), palette.error))),
+            None,
+        );
+    }
+    let mut body = builder.finish();
+    body.focus = focus;
+    (body, checkbox_rows)
 }
 
 fn review_checkpoint_verdict_parts(
@@ -4673,17 +4682,6 @@ fn review_checkpoint_verdict_parts(
                 .fg(palette.success)
                 .add_modifier(Modifier::BOLD),
         )
-    }
-}
-
-fn review_severity_style(severity: &str, palette: ThemePalette) -> Style {
-    match severity.trim().to_ascii_lowercase().as_str() {
-        "blocker" | "blocking" | "critical" | "high" | "error" => {
-            Style::default().fg(palette.error)
-        }
-        "medium" | "warning" | "warn" => Style::default().fg(palette.warning),
-        "low" | "info" | "note" => palette.muted_style(),
-        _ => palette.text_style(),
     }
 }
 
@@ -5259,7 +5257,7 @@ impl TuiApp {
                 {
                     let hit = self.layout.approval_body_hit.as_ref()?;
                     let target = approval_body_selection_target(&question);
-                    let body = approval_dialog_body(
+                    let (body, _) = approval_dialog_body(
                         &question,
                         hit.text_area.width,
                         self.palette,
@@ -8786,7 +8784,9 @@ impl TuiApp {
                 if button == ApprovalButton::ReviewSession
                     && blocking_review(question).is_none_or(|r| r.session.is_none())
                 {
-                    self.status_message = Some("No saved Review session. Use Implement.".into());
+                    self.ensure_user_question_state(question)
+                        .show_missing_review_session = true;
+                    self.status_message = Some(MISSING_REVIEW_SESSION.into());
                     return Ok(());
                 }
                 if let Some(draft) = self.ensure_user_question_state(question).review.as_mut() {

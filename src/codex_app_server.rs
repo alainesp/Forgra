@@ -14,9 +14,10 @@ use tokio::task::JoinHandle;
 
 use crate::bounded_process::{AsyncProcessTree, ProcessTermination, configure_async_process_group};
 use crate::codex_semantic::{codex_item_is_agent_or_plan_output, codex_notification_item};
-use crate::commands::resolve_command;
+use crate::commands::{background_harness_command, resolve_command};
 use crate::harness_output::HARNESS_OUTPUT_TAIL_CAP;
 use crate::project_environment::ProjectCommandEnvironment;
+use crate::workflows::types::HarnessKind;
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const CODEX_APP_SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1255,7 +1256,7 @@ fn bounded_utf8_tail(text: &str, cap: usize) -> (&str, usize) {
 
 pub fn codex_app_server_command() -> Result<Command> {
     let invocation = codex_invocation()?;
-    let mut command = Command::new(invocation.executable);
+    let mut command = background_harness_command(HarnessKind::Codex, invocation.executable);
     command.args(invocation.prefix_args);
     command.args(["app-server", "--stdio"]);
     Ok(command)
@@ -1329,6 +1330,49 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn direct_and_npm_limit_reads_have_hidden_consoles() {
+        use std::fs;
+
+        let Some(record) = crate::test_support::fake_harness_record(
+            "codex_app_server::tests::direct_and_npm_limit_reads_have_hidden_consoles",
+            "codex",
+            "console-probe",
+        ) else {
+            return;
+        };
+        let dir = record.parent().unwrap();
+        for npm in [false, true] {
+            if npm {
+                let bin = dir.join("node_modules/@openai/codex/bin");
+                fs::create_dir_all(&bin).unwrap();
+                fs::write(bin.join("codex.js"), []).unwrap();
+                fs::copy(dir.join("codex.exe"), dir.join("node.exe")).unwrap();
+            }
+            let mut client = CodexAppServerClient::spawn_in_with_environment(
+                dir,
+                &ProjectCommandEnvironment::default(),
+            )
+            .await
+            .unwrap();
+            client.initialize().await.unwrap();
+            let timeout = Duration::from_secs(5);
+            let limits = client.read_rate_limits(timeout).await.unwrap();
+            assert_eq!(limits["rateLimits"]["primary"]["usedPercent"], 1);
+            let error = client.read_rate_limits(timeout).await.unwrap_err();
+            assert!(error.to_string().contains("limits unavailable"), "{error}");
+            let error = client
+                .read_rate_limits(Duration::from_millis(100))
+                .await
+                .unwrap_err();
+            assert!(error.is::<CodexAppServerMethodTimeout>(), "{error}");
+            client.shutdown().await.unwrap();
+            let roles: &[&str] = if npm { &["node", "codex"] } else { &["codex"] };
+            crate::test_support::assert_hidden_consoles(&record, roles);
+        }
+    }
 
     #[tokio::test]
     async fn unexpected_exit_can_collect_stderr_then_shutdown() {

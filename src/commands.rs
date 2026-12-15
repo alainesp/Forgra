@@ -1,6 +1,28 @@
+use std::ffi::OsStr;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
+use tokio::process::Command;
+
+use crate::workflows::types::HarnessKind;
+
+pub(crate) const AGY_DISABLE_AUTO_UPDATE: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
+
+/// Give background harnesses a private, windowless console on Windows.
+/// Ordinary descendants (including the npm wrapper's Codex binary) inherit it.
+pub(crate) fn background_harness_command(
+    harness: HarnessKind,
+    executable: impl AsRef<OsStr>,
+) -> Command {
+    let mut command = Command::new(executable);
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    // agy --bg-updater launches agy --version with a new, visible console.
+    if cfg!(windows) && harness.real_kind() == HarnessKind::Antigravity {
+        command.env(AGY_DISABLE_AUTO_UPDATE, "true");
+    }
+    command
+}
 
 pub fn resolve_command(name: &str) -> Result<PathBuf> {
     which::which(name).with_context(|| format!("resolving command '{name}'"))

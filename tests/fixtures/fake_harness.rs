@@ -5,6 +5,9 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
+#[cfg(windows)]
+mod windows_console;
+
 const LARGE_NOISE_SIZE: usize = 1024 * 1024 + 8192;
 
 fn json_string(value: &str) -> String {
@@ -237,6 +240,7 @@ fn run_fake_codex_app_server(mode: &str) {
     let mut pending_permissions_approval = false;
     let mut pending_mcp_elicitation = false;
     let mut turn_start_count = 0_u32;
+    let mut limit_reads = 0;
     let mut interrupted = false;
     for line in stdin.lock().lines() {
         let line = line.expect("read app-server stdin");
@@ -263,6 +267,16 @@ fn run_fake_codex_app_server(mode: &str) {
             )
             .unwrap();
         } else if line.contains("\"method\":\"account/rateLimits/read\"") {
+            if mode == "console-probe" {
+                limit_reads += 1;
+                if limit_reads == 2 {
+                    println!(r#"{{"id":{id},"error":{{"code":-1,"message":"limits unavailable"}}}}"#);
+                    continue;
+                }
+                if limit_reads > 2 {
+                    continue;
+                }
+            }
             writeln!(
                 stdout,
                 "{{\"id\":{},\"result\":{{\"rateLimits\":{{\"primary\":{{\"usedPercent\":1,\"windowDurationMins\":300}},\"secondary\":{{\"usedPercent\":2,\"windowDurationMins\":10080}}}},\"rateLimitsByLimitId\":{{\"codex\":{{\"primary\":{{\"usedPercent\":1,\"windowDurationMins\":300}},\"secondary\":{{\"usedPercent\":2,\"windowDurationMins\":10080}}}}}},\"rateLimitResetCredits\":{{\"availableCount\":2}}}}}}",
@@ -833,7 +847,34 @@ fn replay_acp_questions(record_path: &Path) {
     }
 }
 
+#[cfg(windows)]
+fn run_status_line(settings: &str, sample: &str) {
+    let settings = std::fs::read_to_string(settings).unwrap();
+    let script = json_string_field(&settings.replace(": ", ":"), "command").unwrap();
+    // The callback executable is libtest. Select the test that runs Forgra's
+    // callback while keeping agy's cmd expansion and the configured script.
+    let exe = env::var("FORGRA_AGY_CALLBACK").unwrap();
+    let mut child = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", &script])
+        .env(
+            "FORGRA_AGY_CALLBACK",
+            format!("{exe} --ignored --exact antigravity_limits::tests::windows_status_line"),
+        )
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(sample.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
 fn agy_quota_probe(args: &[String], record: &Path) {
+    #[cfg(windows)]
+    windows_console::record_console(record, &args[0]);
     let scenario = std::fs::read_to_string(record.with_extension("scenario")).unwrap();
     if args == ["quota-child"] {
         let lock = std::fs::File::create(record.with_extension("lock")).unwrap();
@@ -844,10 +885,17 @@ fn agy_quota_probe(args: &[String], record: &Path) {
     }
     if args.first().is_some_and(|arg| arg == "--settings") {
         assert!(Path::new(&args[1]).is_file());
-        let output = std::path::PathBuf::from(env::var_os("FORGRA_AGY_QUOTA_OUTPUT").unwrap());
-        if scenario != "slow-fallback" {
+        if scenario == "slow-fallback" {
+            thread::sleep(Duration::from_secs(3));
+            return;
+        }
+        let sample = r#"{"quota":{"gemini-argon-wtu-weekly":{"remaining_fraction":0.93}}}"#;
+        #[cfg(windows)]
+        run_status_line(&args[1], sample);
+        #[cfg(not(windows))]
+        {
+            let output = std::path::PathBuf::from(env::var_os("FORGRA_AGY_QUOTA_OUTPUT").unwrap());
             let pending = output.with_extension("tmp");
-            let sample = r#"{"quota":{"gemini-argon-wtu-weekly":{"remaining_fraction":0.93}}}"#;
             std::fs::write(&pending, sample).unwrap();
             std::fs::rename(pending, output).unwrap();
         }
@@ -875,7 +923,7 @@ fn agy_quota_probe(args: &[String], record: &Path) {
         "unsupported" => eprintln!("Error: unknown command 'usage'."),
         "flag" => println!("flag provided but not defined: -json"),
         "slow-fallback" => {
-            thread::sleep(Duration::from_millis(1000));
+            thread::sleep(Duration::from_secs(2));
             eprintln!("unknown flag: --json, see agy --help");
         }
         "hang" => {
@@ -900,6 +948,29 @@ fn main() {
         .display()
         .to_string();
     let args = env::args().skip(1).collect::<Vec<_>>();
+    #[cfg(windows)]
+    if harness == "agy" && matches!(mode.as_str(), "agy-quota" | "console-probe") {
+        // The real updater can create a new console even inside a hidden one.
+        assert_eq!(env::var("AGY_CLI_DISABLE_AUTO_UPDATE").as_deref(), Ok("true"));
+    }
+    #[cfg(windows)]
+    if mode == "console-probe" {
+        windows_console::record_console(Path::new(&record_path), &harness);
+        if harness == "agy" {
+            return;
+        }
+        if harness == "node" {
+            let script = Path::new(&args[0]);
+            assert!(script.ends_with("node_modules/@openai/codex/bin/codex.js"));
+            // Mirror the npm wrapper's spawn with inherited standard streams.
+            let codex = Path::new(&record_path).with_file_name("codex.exe");
+            let status = std::process::Command::new(codex)
+                .args(&args[1..])
+                .status()
+                .unwrap();
+            std::process::exit(status.code().unwrap_or(1));
+        }
+    }
     let args_json = args
         .iter()
         .map(|arg| json_string(arg))

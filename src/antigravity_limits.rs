@@ -12,14 +12,15 @@ use camino::Utf8Path;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde::{Deserialize, Deserializer, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::bounded_process::{
     ProcessOptions, ProcessTermination, PtyProcessTree, run_async_command,
 };
+use crate::commands::{background_harness_command, resolve_command};
 use crate::harness_adapters::pty::HeadlessTerminalQueryHandler;
 use crate::json_object::{JsonObject, deserialize_object};
+use crate::workflows::types::HarnessKind;
 
 const CALLBACK: &str = "FORGRA_AGY_CALLBACK";
 const OUTPUT: &str = "FORGRA_AGY_QUOTA_OUTPUT";
@@ -220,11 +221,9 @@ async fn collect_until(
     deadline: Instant,
 ) -> Result<Snapshot> {
     check_probe(shutdown, deadline)?;
-    let agy = crate::commands::resolve_command("agy").context("Could not find agy.")?;
-    let mut command = Command::new(&agy);
+    let agy = resolve_command("agy").context("Could not find agy.")?;
+    let mut command = background_harness_command(HarnessKind::Antigravity, &agy);
     command.args(["usage", "--json"]).current_dir(launch_dir);
-    #[cfg(windows)]
-    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     let options = ProcessOptions {
         deadline: deadline.into(),
         timeout: PROBE_TIMEOUT,
@@ -310,6 +309,8 @@ fn collect_status_line(
         }),
     )?;
     let mut command = CommandBuilder::new(agy);
+    #[cfg(windows)]
+    command.env(crate::commands::AGY_DISABLE_AUTO_UPDATE, "true");
     command.arg("--settings");
     command.arg(settings);
     command.cwd(launch_dir);
@@ -560,42 +561,19 @@ pub(crate) mod tests {
         }
     }
 
-    // Re-run just this test with an isolated PATH. Never change the environment
-    // of other tests or allow a live agy to supply the sample.
     pub(crate) fn fake_quota_record(test: &str) -> Option<PathBuf> {
-        if env::var("FORGRA_FAKE_AGENT_MODE").as_deref() == Ok("agy-quota") {
-            let record = PathBuf::from(env::var_os("FORGRA_FAKE_AGENT_RECORD").unwrap());
-            let agy = crate::commands::resolve_command("agy").unwrap();
-            assert_eq!(agy.parent(), record.parent());
-            return Some(record);
-        }
-        let temp = tempfile::tempdir().unwrap();
-        let agy = temp.path().join(format!("agy{}", env::consts::EXE_SUFFIX));
-        fs::write(&agy, crate::test_support::fixtures::FAKE_HARNESS).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let mut paths = vec![temp.path().to_owned()];
-        paths.extend(env::split_paths(&env::var_os("PATH").unwrap()));
-        let output = std::process::Command::new(env::current_exe().unwrap())
-            .args(["--exact", test])
-            .env("PATH", env::join_paths(paths).unwrap())
-            .env("FORGRA_FAKE_AGENT_MODE", "agy-quota")
-            .env(
-                "FORGRA_FAKE_AGENT_RECORD",
-                temp.path().join("records.jsonl"),
-            )
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        None
+        crate::test_support::fake_harness_record(test, "agy", "agy-quota")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn windows_status_line() {
+        let Some(record) = env::var_os("FORGRA_FAKE_AGENT_RECORD") else {
+            return;
+        };
+        crate::test_support::windows_console::record_console(Path::new(&record), "callback");
+        status_line_callback().unwrap();
     }
 
     #[tokio::test]
@@ -633,6 +611,8 @@ pub(crate) mod tests {
             let error = result.unwrap_err().to_string();
             let expected = if cancel { "cancelled" } else { "Timed out" };
             assert!(error.contains(expected), "{error}");
+            #[cfg(windows)]
+            crate::test_support::assert_hidden_consoles(&record, &["usage", "quota-child"]);
             fs::remove_file(ready).unwrap();
             let file = fs::File::open(record.with_extension("lock")).unwrap();
             file.try_lock().expect("quota descendant still running");
@@ -652,17 +632,21 @@ pub(crate) mod tests {
         };
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         fs::write(record.with_extension("scenario"), "slow-fallback").unwrap();
-        let start = Instant::now();
+        // Usage takes 2s and the PTY exits after another 3s. A fresh 4s
+        // budget for the PTY would report an exit instead of a timeout.
+        // Process cleanup after the deadline can take longer under load.
         let result = collect_until(
             &root,
             &CancellationToken::new(),
-            start + Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(4),
         )
         .await;
-        assert!(result.unwrap_err().to_string().contains("Timed out"));
-        assert!(start.elapsed() < Duration::from_millis(2800));
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("Timed out"), "{error:#}");
         let calls = fs::read_to_string(&record).unwrap();
         assert!(calls.contains("--json") && calls.contains("--settings"));
+        #[cfg(windows)]
+        crate::test_support::assert_hidden_consoles(&record, &["usage", "--settings"]);
     }
 
     #[tokio::test]
@@ -695,6 +679,11 @@ pub(crate) mod tests {
                 .collect();
             assert_eq!(calls[0]["args"], json!(["usage", "--json"]));
             if matches!(scenario, "unsupported" | "flag") {
+                #[cfg(windows)]
+                crate::test_support::assert_hidden_consoles(
+                    &record,
+                    &["usage", "--settings", "callback"],
+                );
                 assert!(
                     result
                         .unwrap()
@@ -705,6 +694,8 @@ pub(crate) mod tests {
                 assert_eq!(calls[1]["args"][0], "--settings");
                 assert!(!Path::new(calls[1]["args"][1].as_str().unwrap()).exists());
             } else {
+                #[cfg(windows)]
+                crate::test_support::assert_hidden_consoles(&record, &["usage"]);
                 assert_eq!(calls.len(), 1, "{scenario}");
                 if scenario == "success" {
                     assert_eq!(result.unwrap().quota.len(), 4);

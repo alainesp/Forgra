@@ -19,9 +19,6 @@ use crate::codex_process_pool::CodexProcessPool;
 use crate::commands::resolve_command;
 use crate::workflows::types::{HarnessKind, HarnessRole};
 
-#[cfg(windows)]
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-
 const CATALOG_FILE: &str = "tui-model-catalog.json";
 const ALLOW_PROBE_CATALOG_ENV: &str = "FORGRA_ALLOW_PROBE_MODEL_CATALOG";
 const TUI_PROBE_OUT_DIR_ENV: &str = "FORGRA_TUI_PROBE_OUT_DIR";
@@ -764,7 +761,7 @@ fn codex_page_has_more(page: &Value) -> bool {
 async fn run_catalog_command(harness: HarnessKind, args: &[&str]) -> Result<String> {
     let command = harness.command_name();
     let executable = resolve_command(command)?;
-    let mut child = catalog_command(executable, args);
+    let mut child = catalog_command(harness, executable, args);
     let output = tokio::time::timeout(DISCOVERY_TIMEOUT, child.output())
         .await
         .map_err(|_| anyhow!("{command} catalog command timed out"))?
@@ -781,29 +778,15 @@ async fn run_catalog_command(harness: HarnessKind, args: &[&str]) -> Result<Stri
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn catalog_command(executable: impl AsRef<OsStr>, args: &[&str]) -> Command {
-    let mut command = Command::new(executable);
+fn catalog_command(harness: HarnessKind, executable: impl AsRef<OsStr>, args: &[&str]) -> Command {
+    let mut command = crate::commands::background_harness_command(harness, executable);
     command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    configure_catalog_command_platform(&mut command);
     command
-}
-
-#[cfg(windows)]
-fn configure_catalog_command_platform(command: &mut Command) {
-    command.creation_flags(catalog_command_creation_flags());
-}
-
-#[cfg(not(windows))]
-fn configure_catalog_command_platform(_command: &mut Command) {}
-
-#[cfg(windows)]
-fn catalog_command_creation_flags() -> u32 {
-    CREATE_NO_WINDOW
 }
 
 fn catalog_command_label(harness: HarnessKind, args: &[&str]) -> String {
@@ -1248,9 +1231,19 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn catalog_commands_use_windows_no_window_flag() {
-        assert_eq!(catalog_command_creation_flags(), CREATE_NO_WINDOW);
+    #[tokio::test]
+    async fn catalog_command_has_a_hidden_console() {
+        let Some(record) = crate::test_support::fake_harness_record(
+            "harness_catalog::tests::catalog_command_has_a_hidden_console",
+            "agy",
+            "console-probe",
+        ) else {
+            return;
+        };
+        run_catalog_command(HarnessKind::Antigravity, ANTIGRAVITY_CATALOG_ARGS)
+            .await
+            .unwrap();
+        crate::test_support::assert_hidden_consoles(&record, &["agy"]);
     }
 
     #[tokio::test]
@@ -1260,9 +1253,12 @@ mod tests {
         fs::create_dir_all(&shim_dir).unwrap();
         let executable = write_catalog_shim(&shim_dir, "agy", true);
 
-        let mut child = catalog_command(executable, ANTIGRAVITY_CATALOG_ARGS)
-            .spawn()
-            .unwrap();
+        let mut command = catalog_command(
+            HarnessKind::Antigravity,
+            executable,
+            ANTIGRAVITY_CATALOG_ARGS,
+        );
+        let mut child = command.spawn().unwrap();
         let mut stdout = child.stdout.take().expect("catalog stdout is piped");
         let mut stderr = child.stderr.take().expect("catalog stderr is piped");
         let mut stdout_text = String::new();

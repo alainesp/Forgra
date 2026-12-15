@@ -1,5 +1,7 @@
+use std::env;
 use std::fs;
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Mutex as StdMutex;
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -11,6 +13,75 @@ pub(crate) static ENV_LOCK: StdMutex<()> = StdMutex::new(());
 
 pub(crate) mod fixtures {
     include!(concat!(env!("OUT_DIR"), "/test-fixtures.rs"));
+}
+
+#[cfg(windows)]
+#[path = "../tests/fixtures/windows_console.rs"]
+pub(crate) mod windows_console;
+
+#[cfg(windows)]
+pub(crate) fn assert_hidden_consoles(record: &std::path::Path, expected: &[&str]) {
+    let log = record.with_extension("console");
+    let entries = fs::read_to_string(&log).unwrap();
+    let mut roles = Vec::new();
+    for line in entries.lines() {
+        let (role, visible, ids): (&str, bool, Vec<u32>) = serde_json::from_str(line).unwrap();
+        assert!(!visible, "visible console: {line}");
+        assert!(!ids.is_empty(), "missing console process list: {line}");
+        assert!(!ids.contains(&std::process::id()), "shared console: {line}");
+        roles.push(role);
+    }
+    assert_eq!(roles, expected);
+    fs::remove_file(log).unwrap();
+}
+
+// Re-run just this test with an isolated PATH. Never change the environment
+// of other tests or allow a live harness to supply the sample.
+pub(crate) fn fake_harness_record(test: &str, name: &str, mode: &str) -> Option<PathBuf> {
+    if env::var("FORGRA_FAKE_AGENT_MODE").as_deref() == Ok(mode) {
+        let record = PathBuf::from(env::var_os("FORGRA_FAKE_AGENT_RECORD").unwrap());
+        let executable = crate::commands::resolve_command(name).unwrap();
+        assert_eq!(executable.parent(), record.parent());
+        return Some(record);
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let executable = temp
+        .path()
+        .join(format!("{name}{}", env::consts::EXE_SUFFIX));
+    fs::write(&executable, fixtures::FAKE_HARNESS).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut paths = vec![temp.path().to_owned()];
+    paths.extend(env::split_paths(&env::var_os("PATH").unwrap()));
+    let mut child = std::process::Command::new(env::current_exe().unwrap());
+    // Give the test driver a console even on a headless runner. Inheriting
+    // this hidden console must still fail the harness isolation assertions.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        child.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        child.env_remove(crate::commands::AGY_DISABLE_AUTO_UPDATE);
+    }
+    let output = child
+        .args(["--exact", test])
+        .env("PATH", env::join_paths(paths).unwrap())
+        .env("FORGRA_FAKE_AGENT_MODE", mode)
+        .env(
+            "FORGRA_FAKE_AGENT_RECORD",
+            temp.path().join("records.jsonl"),
+        )
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    None
 }
 
 const TEST_GIT_CONFIG: &str = include_str!("../tests/fixtures/gitconfig");

@@ -3375,11 +3375,10 @@ fn question_option_lines(
     }
     let marker_width =
         question_option_marker_prefix_width(index, layout.recommended_marker_prefix_width);
-    let (body_lines, indent, style) = if description.is_empty() {
+    let (body_lines, indent) = if description.is_empty() {
         (
             question_option_label_lines(index, &label, layout),
             marker_width,
-            label_style,
         )
     } else {
         let label_width = layout
@@ -3399,18 +3398,17 @@ fn question_option_lines(
         (
             question_option_description_lines(&description, layout),
             layout.description_column,
-            description_style,
         )
     };
     let mut body_lines = body_lines.into_iter();
     if let Some(first) = body_lines.next() {
-        spans.push(Span::styled(first, style));
+        spans.push(Span::styled(first, description_style));
     }
     let mut lines = vec![Line::from(spans)];
     lines.extend(body_lines.map(|line| {
         Line::from(vec![
-            Span::styled(" ".repeat(indent), style),
-            Span::styled(line, style),
+            Span::styled(" ".repeat(indent), description_style),
+            Span::styled(line, description_style),
         ])
     }));
     lines

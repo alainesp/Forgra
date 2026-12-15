@@ -22755,6 +22755,64 @@ fn live_user_question_reopened_draft_selection_becomes_immediate_default() {
 }
 
 #[test]
+fn live_user_question_styles_standalone_answers_alongside_described_choices() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let (task_key, _) = seed_active_task_tab(&mut app, "test");
+    let (answer_tx, _answer_rx) = mpsc::unbounded_channel();
+    seed_live_user_question(
+        &mut app,
+        task_key,
+        uuid::Uuid::new_v4(),
+        answer_tx,
+        "Choose a path.",
+        vec![
+            UserQuestionOption {
+                label: "Proceed".to_owned(),
+                description: "Continue the workflow.".to_owned(),
+                recommended: false,
+            },
+            UserQuestionOption {
+                label: "Review the proposed changes with the team before scheduling deployment."
+                    .to_owned(),
+                description: "tab to add notes".to_owned(),
+                recommended: true,
+            },
+        ],
+    );
+
+    let buffer = render_to_buffer(&mut app, 60, 30);
+    let marker = text_position(&buffer, "2. ★").unwrap();
+    assert_eq!(buffer[marker].fg, app.palette.warning);
+    assert!(buffer[marker].modifier.contains(Modifier::BOLD));
+    let star = text_position(&buffer, "★ Review").unwrap();
+    assert_eq!(buffer[star].fg, app.palette.accent);
+    let first = text_position(&buffer, "Review the proposed").unwrap();
+    let wrapped = text_position(&buffer, "deployment.").unwrap();
+    assert!(wrapped.1 > first.1);
+    for position in [first, wrapped] {
+        assert_eq!(buffer[position].fg, app.palette.text);
+        assert!(!buffer[position].modifier.contains(Modifier::BOLD));
+    }
+
+    app.handle_user_question_key(
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let buffer = render_to_buffer(&mut app, 60, 30);
+    let label = text_position(&buffer, "Proceed:").unwrap();
+    let description = text_position(&buffer, "Continue the workflow.").unwrap();
+    assert_eq!(buffer[label].fg, app.palette.warning);
+    assert_eq!(buffer[description].fg, app.palette.text);
+    for position in [marker, star, first, wrapped] {
+        assert_eq!(buffer[position].fg, app.palette.selection_bg);
+        assert!(buffer[position].modifier.contains(Modifier::BOLD));
+    }
+}
+
+#[test]
 fn live_user_question_strips_codex_footer_from_description_display_and_payload() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);

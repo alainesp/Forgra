@@ -184,17 +184,29 @@ Task preparation snapshots the version-2 effective prompt dependency closure int
 
 Every current model-facing workflow step requires a registered catalog ID in its workflow namespace. Most built-in semantic prompts use non-empty sections ordered from Objective through Authoritative Context, Evidence/Data Context, Constraints, Uncertainty, and Output Contract.
 
+### Implementation and review prompts
+
 The default `workflow.plan_implement_review.implement` template inserts the accepted Markdown plan with `{{plan}}`, followed by one blank line and `## Output Contract`. The prompt stays the same whether or not the Tests step has commands to run. Project overrides and frozen snapshots can use the optional `{{test_commands}}` placeholder to list scheduled commands with sensitive arguments redacted. The runner looks for a runnable `RunTests` tool named `tests` or `checks`. If both exist, Git must identify one unambiguously. If neither exists, only a unique `RunTests` tool qualifies. Saved command overrides take precedence over the graph. It renders as an empty string when no commands are scheduled.
 
 For newly prepared tasks, the default implementation rework prompt keeps the original plan text and its existing output contract first. A single `## Rework feedback` section follows when there is feedback. The latest test or review request for that implementation step supplies its content.
 
 - Failed tests include the operator's feedback, the test summary, and each failed command with its exit status and nonempty stdout and stderr. The `{{test_commands}}` placeholder is empty during this rework. The numbered test artifact retains every command and its captured output, including passing commands.
-- Blocked reviews include the current round's blockers, their recorded locations, and any distinct operator feedback. Earlier rounds stay in numbered review history.
+- Review rework includes the checked findings in dialog order followed by the operator note. Rated findings have an impact label. V2 findings remain plain text. Automatic rework and CLI rejection include all findings.
 - Process retries include the available error and operator retry note within the 1,200-character diagnostic limit. A process failure during test or review rework appends its diagnostic to that request's feedback. The execution saves retry input in `implementation-retry.json` so resume can recover it after an interruption or rate-limit stop. Resumed repairs include any subsequent clarification answers. Retrying a completed implementation starts with its resolved diagnostics cleared.
 
-Project overrides can include `{{tests_result}}` in `callsite.task.tests_rework` and `{{review_result}}` and `{{review_history}}` in `callsite.task.review_rework`. Prepared tasks retain the templates and rework behavior frozen at preparation.
+Project overrides can include `{{tests_result}}` in `callsite.task.tests_rework`. In `callsite.task.review_rework`, `{{review_result}}` contains the review JSON filtered to the checked findings. `{{review_rework_feedback}}` contains the selected text and any note. If any finding is unchecked, `{{review_history}}` is empty so earlier rounds cannot reintroduce skipped issues. With a note alone, the filtered JSON contains an empty `blockers` array. Forgra respects omitted variables and adds no fallback text. Prepared tasks retain their frozen templates.
 
-The default review prompt uses `workflow.plan_implement_review.review_v2` and has three sections named Objective, Original Plan, and Output Contract. The reviewer receives the same plan text as Implement. Its JSON output contains a single `blockers` array of up to 20 distinct, nonblank strings. An empty array passes review. Saved reviews use the prompt and output schema captured for their task.
+Numbered rework history keeps the complete original review and, for checklist submissions, the selected zero-based indices in the original array. Resume and retry use the recorded selection. Older records without indices retain their previous behavior. A later Review examines the work afresh and can report skipped issues again.
+
+The default review prompt `workflow.plan_implement_review.review_v3` receives the same approved plan as Implement. Its `ReviewResultV3` output contains one array of up to 20 distinct, nonblank issues. An empty array passes. Every finding blocks approval, regardless of impact.
+
+```json
+{"blockers":[{"impact":"high","issue":"src/storage.rs:42 discards pending changes when recovery fails."}]}
+```
+
+Describe the failure, triggering conditions, consequences and location when known. Exclude style preferences and optional improvements. Use `high` for data loss, security exposure or broken core functionality, `medium` for a meaningful malfunction with limited consequences, and `low` for a minor concrete defect that still requires fixing. Lower the rating one level for clearly rare triggers, even for severe failures. Stop at Low. Unknown frequency alone does not lower impact.
+
+Saved workflows retain their frozen prompt and schema. The retired `review_v2` template uses `ReviewResultV2` with plain strings. The original `review` template keeps its verdict, summary and advisory findings. See the [Review checkpoint controls](tui.md#review-checkpoint).
 
 The workflow Git step, queue delivery, and TUI commit generator share a two-section default. Objective asks for a commit message for the current changes. Output Contract specifies the JSON `subject` and `body`. Project overrides and frozen snapshots can include `{{commit_context}}` to render the implementation artifact for the workflow Git step, staged delivery metadata, paths, and diff for the queue, or the selected scope, paths, and diff for the TUI.
 

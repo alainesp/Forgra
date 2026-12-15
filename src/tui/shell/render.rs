@@ -170,6 +170,7 @@ impl TuiApp {
         ) && let Some(question) = self.protected_user_question_dialog()
         {
             self.clear_transient_overlays();
+            self.ensure_user_question_state(&question);
             let selection_target = approval_body_selection_target(&question);
             let dialog_selection = self
                 .dialog_body_selection
@@ -193,24 +194,21 @@ impl TuiApp {
                 self.dialog_anchor_for_user_question(&question, frame, run_dialog_anchor);
             let palette = self.palette;
             let icon_mode = self.icon_mode;
-            let hits = {
-                let user_question_state = self.ensure_user_question_state(&question);
-                render_user_question_dialog(
-                    frame,
-                    root,
-                    &question,
-                    UserQuestionDialogRenderOptions {
-                        feedback: feedback.as_ref(),
-                        state: Some(user_question_state),
-                        selection: dialog_selection.as_ref(),
-                        has_active_tasks,
-                        palette,
-                        icon_mode,
-                        anchor: dialog_anchor,
-                        focused_approval_button,
-                    },
-                )
-            };
+            let hits = render_user_question_dialog(
+                frame,
+                root,
+                &question,
+                UserQuestionDialogRenderOptions {
+                    feedback: feedback.as_ref(),
+                    state: self.user_question_state.as_mut(),
+                    selection: dialog_selection.as_ref(),
+                    has_active_tasks,
+                    palette,
+                    icon_mode,
+                    anchor: dialog_anchor,
+                    focused_approval_button,
+                },
+            );
             self.set_cursor_target(hits.cursor_target);
             self.layout.approval_button_hits = hits.approval_buttons;
             self.layout.approval_body_hit = hits.approval_body;
@@ -280,6 +278,7 @@ impl TuiApp {
         {
             self.clear_transient_overlays();
             self.protect_user_question_dialog(&question);
+            self.ensure_user_question_state(&question);
             let selection_target = approval_body_selection_target(&question);
             let dialog_selection = self
                 .dialog_body_selection
@@ -303,24 +302,21 @@ impl TuiApp {
                 self.dialog_anchor_for_user_question(&question, frame, run_dialog_anchor);
             let palette = self.palette;
             let icon_mode = self.icon_mode;
-            let hits = {
-                let user_question_state = self.ensure_user_question_state(&question);
-                render_user_question_dialog(
-                    frame,
-                    root,
-                    &question,
-                    UserQuestionDialogRenderOptions {
-                        feedback: feedback.as_ref(),
-                        state: Some(user_question_state),
-                        selection: dialog_selection.as_ref(),
-                        has_active_tasks,
-                        palette,
-                        icon_mode,
-                        anchor: dialog_anchor,
-                        focused_approval_button,
-                    },
-                )
-            };
+            let hits = render_user_question_dialog(
+                frame,
+                root,
+                &question,
+                UserQuestionDialogRenderOptions {
+                    feedback: feedback.as_ref(),
+                    state: self.user_question_state.as_mut(),
+                    selection: dialog_selection.as_ref(),
+                    has_active_tasks,
+                    palette,
+                    icon_mode,
+                    anchor: dialog_anchor,
+                    focused_approval_button,
+                },
+            );
             self.set_cursor_target(hits.cursor_target);
             self.layout.approval_button_hits = hits.approval_buttons;
             self.layout.approval_body_hit = hits.approval_body;

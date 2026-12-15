@@ -1,5 +1,5 @@
 use super::*;
-use crate::task_runner::parse_review_artifact;
+use crate::task_runner::{ReviewCheckpoint, parse_review_artifact};
 use crate::tui::expandable_cards::ExpandableCardController;
 use crate::user_questions::{
     is_none_of_the_above_option as is_none_of_the_above,
@@ -2879,6 +2879,7 @@ pub(in crate::tui) fn render_user_question_dialog(
         scroll,
         max_scroll,
         review_filter_row: None,
+        review_checkbox_rows: Vec::new(),
     });
     if approval_body.is_some() {
         frame.render_widget(
@@ -3793,10 +3794,10 @@ fn implementation_changed_files(result: &ImplementationResult) -> Vec<String> {
     paths
 }
 
-fn blocking_review(question: &UserQuestionDialog) -> Option<&ReviewArtifact> {
+fn blocking_review(question: &UserQuestionDialog) -> Option<&ReviewCheckpoint> {
     match (&question.presentation, question.checkpoint_body.as_ref()) {
         (UserQuestionPresentation::ReviewApproval { .. }, Some(CheckpointBody::Review(review)))
-            if review.is_blocking() =>
+            if review.artifact.is_blocking() =>
         {
             Some(review)
         }
@@ -3804,10 +3805,16 @@ fn blocking_review(question: &UserQuestionDialog) -> Option<&ReviewArtifact> {
     }
 }
 
-fn approval_button_label(_question: &UserQuestionDialog, button: ApprovalButton) -> &'static str {
+fn checklist_review(question: &UserQuestionDialog) -> Option<&ReviewCheckpoint> {
+    blocking_review(question).filter(|review| !matches!(review.artifact, ReviewArtifact::Legacy(_)))
+}
+
+fn approval_button_label(question: &UserQuestionDialog, button: ApprovalButton) -> &'static str {
     match button {
         ApprovalButton::Continue => APPROVAL_CONTINUE_LABEL,
         ApprovalButton::ViewDiffs => APPROVAL_VIEW_DIFFS_LABEL,
+        ApprovalButton::Retry if checklist_review(question).is_some() => "[ Rework ]",
+        ApprovalButton::Block if checklist_review(question).is_some() => "[ Block ]",
         ApprovalButton::Retry => APPROVAL_RETRY_LABEL,
         ApprovalButton::Block => APPROVAL_BLOCK_LABEL,
     }
@@ -3831,15 +3838,6 @@ fn approval_button_base_style(button: ApprovalButton, palette: ThemePalette) -> 
         ApprovalButton::Retry => Style::default().fg(palette.warning),
         ApprovalButton::Block => Style::default().fg(palette.error),
     }
-}
-
-fn approval_button_row_width(question: &UserQuestionDialog, buttons: &[ApprovalButton]) -> u16 {
-    let labels = buttons
-        .iter()
-        .map(|button| approval_button_label(question, *button).len())
-        .sum::<usize>();
-    let gaps = buttons.len().saturating_sub(1) * APPROVAL_BUTTON_GAP.len();
-    labels.saturating_add(gaps).min(usize::from(u16::MAX)) as u16
 }
 
 fn option_opens_notes(
@@ -3941,7 +3939,8 @@ pub(in crate::tui) fn render_approval_dialog(
     let width = area
         .width
         .saturating_sub(4)
-        .clamp(APPROVAL_DIALOG_MIN_WIDTH, APPROVAL_DIALOG_MAX_WIDTH);
+        .clamp(APPROVAL_DIALOG_MIN_WIDTH, APPROVAL_DIALOG_MAX_WIDTH)
+        .min(area.width);
     let inner_width = width.saturating_sub(2).max(1);
     let content_width = inner_width
         .saturating_sub(APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN.saturating_mul(2))
@@ -3980,7 +3979,17 @@ pub(in crate::tui) fn render_approval_dialog(
         .constraints([Constraint::Min(1), Constraint::Length(footer_height)])
         .split(content);
     let body_layout = approval_dialog_body_layout(chunks[0], wrapped_body_row_count);
+    let review_checkbox_rows = review_checkbox_rows(question, &body);
     let scroll = if let Some(state) = state.as_deref_mut() {
+        if let Some(draft) = state.review.as_mut()
+            && std::mem::take(&mut draft.reveal_cursor)
+            && let Some(&row) = review_checkbox_rows.get(draft.cursor)
+        {
+            let height = usize::from(body_layout.body_viewport_height).max(1);
+            state.approval_body_scroll = state
+                .approval_body_scroll
+                .clamp((row + 1).saturating_sub(height), row);
+        }
         state.approval_body_scroll = state.approval_body_scroll.min(body_layout.max_scroll);
         state.approval_body_scroll
     } else {
@@ -3994,6 +4003,7 @@ pub(in crate::tui) fn render_approval_dialog(
                 has_active_tasks,
                 body_layout,
                 scroll,
+                state.as_deref().and_then(|state| state.review.as_ref()),
                 palette,
                 icon_mode,
             ))
@@ -4018,6 +4028,7 @@ pub(in crate::tui) fn render_approval_dialog(
         scroll,
         wrapped_row_count: body_layout.wrapped_body_row_count,
         max_scroll: body_layout.max_scroll,
+        review_checkbox_rows,
         review_filter_row: review_filter_hit_row(
             question,
             state.as_deref(),
@@ -4037,13 +4048,24 @@ pub(in crate::tui) fn render_approval_dialog(
             width: chunks[1].width,
             height: 1,
         };
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "Reject feedback",
+        let error = state
+            .as_deref()
+            .and_then(|state| state.review.as_ref())
+            .and_then(|draft| draft.error.as_deref());
+        let label = if let Some(error) = error {
+            Span::styled(error, Style::default().fg(palette.error))
+        } else if checklist_review(question).is_some() {
+            Span::styled(
+                "Rework feedback (optional)  Esc Back",
                 palette.muted_style(),
-            )))
-            .style(palette.text_style())
-            .alignment(Alignment::Center),
+            )
+        } else {
+            Span::styled("Reject feedback", palette.muted_style())
+        };
+        frame.render_widget(
+            Paragraph::new(label)
+                .style(palette.text_style())
+                .alignment(Alignment::Center),
             label_area,
         );
         let input_area = Rect {
@@ -4062,57 +4084,66 @@ pub(in crate::tui) fn render_approval_dialog(
 
     let buttons = approval_dialog_buttons_for_question(question).unwrap_or(&[]);
     let focused_button = focused_button.unwrap_or(ApprovalButton::Continue);
-    let button_width = approval_button_row_width(question, buttons);
-    let button_x = centered_paragraph_x(chunks[1].x, chunks[1].width, button_width);
-    let button_y = chunks[1]
-        .y
-        .saturating_add(u16::from(show_question))
-        .saturating_add(1);
-    let mut button_spans = Vec::new();
-    for (index, button) in buttons.iter().copied().enumerate() {
-        if index > 0 {
-            button_spans.push(Span::raw(APPROVAL_BUTTON_GAP));
-        }
-        button_spans.push(Span::styled(
-            approval_button_label(question, button),
-            dialog_button_style(
-                focused_button == button,
-                approval_button_base_style(button, palette),
-                palette,
-            ),
-        ));
+    let footer = chunks[1];
+    let mut labels: Vec<_> = buttons
+        .iter()
+        .map(|&button| (button, approval_button_label(question, button)))
+        .collect();
+    let gaps = buttons.len().saturating_sub(1) as u16;
+    let mut label_width: u16 = labels.iter().map(|(_, label)| label.len() as u16).sum();
+    let mut gap = APPROVAL_BUTTON_GAP.len() as u16;
+    if label_width + gaps * gap > footer.width {
+        gap = 1;
     }
-    let button_line = Line::from(button_spans);
+    if label_width + gaps * gap > footer.width {
+        label_width = 0;
+        for (_, label) in &mut labels {
+            *label = label.trim_matches(['[', ']', ' ']);
+            label_width += label.len() as u16;
+        }
+    }
+    let button_width = label_width + gaps * gap;
     let mut footer_lines = Vec::new();
     if show_question {
         footer_lines.push(Line::from(question.question.clone()));
     }
-    footer_lines.push(Line::from(""));
-    footer_lines.push(button_line);
-    let mut approval_buttons = Vec::with_capacity(buttons.len());
-    let mut next_x = button_x;
-    for button in buttons.iter().copied() {
-        let label = approval_button_label(question, button);
-        approval_buttons.push(ApprovalButtonHit {
-            button,
-            area: Rect {
-                x: next_x,
-                y: button_y,
-                width: label.len() as u16,
-                height: 1,
-            },
-        });
-        next_x = next_x
-            .saturating_add(label.len() as u16)
-            .saturating_add(APPROVAL_BUTTON_GAP.len() as u16);
-    }
+    footer_lines.push(if checklist_review(question).is_some() {
+        let hint = if footer.width < 50 {
+            "Up/Down Move Space Toggle PgUp/PgDn"
+        } else if icon_mode == IconMode::Ascii {
+            "Up/Down Navigate   Space Toggle   PgUp/PgDn Scroll"
+        } else {
+            "↑/↓ Navigate   Space Toggle   PgUp/PgDn Scroll"
+        };
+        Line::styled(hint, palette.muted_style())
+    } else {
+        Line::from("")
+    });
     frame.render_widget(
         Paragraph::new(footer_lines)
             .style(palette.text_style())
-            .alignment(Alignment::Center)
-            .wrap(Wrap { trim: false }),
-        chunks[1],
+            .alignment(Alignment::Center),
+        Rect {
+            height: footer.height.saturating_sub(1),
+            ..footer
+        },
     );
+    // Paint each button in its hit rectangle, independently of hint clipping.
+    let mut approval_buttons = Vec::with_capacity(buttons.len());
+    if footer.height > 0 && button_width <= footer.width {
+        let mut x = centered_paragraph_x(footer.x, footer.width, button_width);
+        for (button, label) in labels {
+            let area = Rect::new(x, footer.bottom() - 1, label.len() as u16, 1);
+            let style = dialog_button_style(
+                focused_button == button,
+                approval_button_base_style(button, palette),
+                palette,
+            );
+            frame.render_widget(Span::styled(label, style), area);
+            approval_buttons.push(ApprovalButtonHit { button, area });
+            x = area.right().saturating_add(gap);
+        }
+    }
     ApprovalDialogRenderResult {
         approval_buttons,
         approval_body,
@@ -4159,6 +4190,7 @@ fn approval_dialog_title_line(
     has_active_tasks: bool,
     body_layout: ApprovalDialogBodyLayout,
     scroll: usize,
+    draft: Option<&ReviewDraft>,
     palette: ThemePalette,
     icon_mode: IconMode,
 ) -> Line<'static> {
@@ -4166,7 +4198,8 @@ fn approval_dialog_title_line(
         Some(CheckpointBody::Implementation(_)) => Line::from("Implementation Result"),
         Some(CheckpointBody::GitConflictResolution(_)) => Line::from("Conflict Resolution"),
         Some(CheckpointBody::Review(review)) => {
-            let (label, icon, style) = review_checkpoint_verdict_parts(review, palette, icon_mode);
+            let (label, icon, style) =
+                review_checkpoint_verdict_parts(&review.artifact, palette, icon_mode);
             Line::from(vec![
                 Span::styled(icon.to_owned(), style),
                 Span::raw(" "),
@@ -4178,6 +4211,15 @@ fn approval_dialog_title_line(
             Line::from(title)
         }
     };
+    if let Some(review) = checklist_review(question) {
+        let total = review.artifact.blocker_texts().len();
+        let count = draft.map_or(total, |d| d.checked.iter().filter(|&&v| v).count());
+        let count = format!("   {count} of {total} selected");
+        if title.width() + count.len() > usize::from(body_layout.body_area.width) {
+            title = Line::styled("Review blocked", palette.error);
+        }
+        title.spans.push(Span::raw(count));
+    }
     if body_layout.max_scroll > 0 {
         let start = scroll.saturating_add(1);
         let end = scroll
@@ -4209,18 +4251,43 @@ fn approval_dialog_body(
                 body_width as usize,
             )
         }
-        Some(CheckpointBody::Review(ReviewArtifact::Current(review))) => {
-            let text = review
-                .blockers
-                .iter()
-                .map(|blocker| format!("- {blocker}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            SelectableDialogBody::from_exact_text(Text::from(text), body_width as usize)
-        }
-        Some(CheckpointBody::Review(ReviewArtifact::Legacy(review))) => {
+        Some(CheckpointBody::Review(ReviewCheckpoint {
+            artifact: ReviewArtifact::Legacy(review),
+            ..
+        })) => {
             let model = review_checkpoint_body_text(review, state, palette, icon_mode);
             SelectableDialogBody::from_exact_text(model.text, body_width as usize)
+        }
+        Some(CheckpointBody::Review(review)) => {
+            let draft = state.and_then(|state| state.review.as_ref());
+            let mut lines = Vec::new();
+            let rows = review.artifact.checklist().unwrap_or_default();
+            for (position, row) in rows.iter().enumerate() {
+                let checked = draft
+                    .and_then(|d| d.checked.get(position))
+                    .copied()
+                    .unwrap_or(true);
+                let style = if position == draft.map_or(0, |d| d.cursor) {
+                    palette.selection_style()
+                } else {
+                    Style::default()
+                };
+                let label = row.impact.map_or("UNRATED", |impact| impact.label());
+                let severity = review_severity_style(label, palette);
+                let label_style = if severity.fg == style.bg {
+                    style
+                } else {
+                    style.patch(severity)
+                };
+                let mut issue = row.issue.trim().lines();
+                lines.push(Line::from(vec![
+                    Span::styled(if checked { "[x] " } else { "[ ] " }, style),
+                    Span::styled(format!("{:<9} ", format!("[{label}]")), label_style),
+                    Span::styled(issue.next().unwrap_or_default().to_owned(), style),
+                ]));
+                lines.extend(issue.map(|line| Line::from(Span::styled(line.to_owned(), style))));
+            }
+            SelectableDialogBody::from_exact_text(Text::from(lines), body_width as usize)
         }
         Some(CheckpointBody::Text(body)) => {
             if matches!(
@@ -4623,6 +4690,27 @@ fn review_visible_finding_indices(
         .collect()
 }
 
+fn review_checkbox_rows(question: &UserQuestionDialog, body: &SelectableDialogBody) -> Vec<usize> {
+    let Some(rows) = checklist_review(question).and_then(|review| review.artifact.checklist())
+    else {
+        return Vec::new();
+    };
+    let mut source_line = 0;
+    let mut wrapped = body.rows.iter().enumerate();
+    rows.iter()
+        .filter_map(|row| {
+            let (index, _) = wrapped.find(|(_, rendered)| {
+                matches!(
+                    rendered.source,
+                    SelectableTextRowSource::Exact { line, .. } if line == source_line
+                )
+            })?;
+            source_line += row.issue.trim().lines().count();
+            Some(index)
+        })
+        .collect()
+}
+
 fn review_filter_hit_row(
     question: &UserQuestionDialog,
     state: Option<&UserQuestionUiState>,
@@ -4630,8 +4718,10 @@ fn review_filter_hit_row(
     palette: ThemePalette,
     icon_mode: IconMode,
 ) -> Option<usize> {
-    let Some(CheckpointBody::Review(ReviewArtifact::Legacy(review))) =
-        question.checkpoint_body.as_ref()
+    let Some(CheckpointBody::Review(ReviewCheckpoint {
+        artifact: ReviewArtifact::Legacy(review),
+        ..
+    })) = question.checkpoint_body.as_ref()
     else {
         return None;
     };
@@ -4883,7 +4973,7 @@ fn approval_dialog_default_button(question: &UserQuestionDialog) -> ApprovalButt
         UserQuestionPresentation::ReviewApproval { .. }
     ) {
         return match question.checkpoint_body.as_ref() {
-            Some(CheckpointBody::Review(review)) if !review.is_blocking() => {
+            Some(CheckpointBody::Review(review)) if !review.artifact.is_blocking() => {
                 ApprovalButton::Continue
             }
             _ => ApprovalButton::Retry,
@@ -6950,9 +7040,11 @@ impl TuiApp {
         question: &UserQuestionDialog,
     ) -> &mut UserQuestionUiState {
         let key = user_question_key(question);
+        let review = checklist_review(question);
         let reset = !matches!(
             self.user_question_state.as_ref(),
             Some(state) if state.key == key && state.question_path == question.question_path
+                && state.review.as_ref().map(|d| &d.checkpoint) == review
                 && state.acp_request.as_deref() == question.acp_request_token()
         );
         if reset {
@@ -6960,8 +7052,19 @@ impl TuiApp {
                 .saved_user_question_drafts
                 .get(&key)
                 .filter(|draft| draft.question_path == question.question_path)
+                .filter(|draft| draft.review.as_ref().map(|d| &d.checkpoint) == review)
                 .filter(|draft| draft.acp_request.as_deref() == question.acp_request_token())
                 .cloned();
+            if saved.is_none()
+                && (review.is_some()
+                    || self
+                        .user_question_state
+                        .as_ref()
+                        .is_some_and(|state| state.key == key && state.review.is_some()))
+            {
+                self.plan_approval_feedback = None;
+                self.clear_dialog_body_selection_target(&approval_body_selection_target(question));
+            }
             let mut draft = saved.clone().unwrap_or_else(UserQuestionDraftState::new);
             if saved.is_none()
                 && question.question_kind
@@ -6973,6 +7076,13 @@ impl TuiApp {
             draft.question_path.clone_from(&question.question_path);
             if saved.is_none() && blocking_review(question).is_some() {
                 draft.review_filter = ReviewFindingFilter::MustFix;
+                draft.review = review.map(|checkpoint| ReviewDraft {
+                    checkpoint: checkpoint.clone(),
+                    checked: vec![true; checkpoint.artifact.blocker_texts().len()],
+                    cursor: 0,
+                    reveal_cursor: false,
+                    error: None,
+                });
             }
             draft.selected_option = if question.options.is_empty() {
                 0
@@ -7488,6 +7598,12 @@ impl TuiApp {
             }
         }
         for run in &self.recent_tasks {
+            if let Some((key, _)) = self.visible_restored_blocked_question(run) {
+                if Some(&key) != protected {
+                    count += 1;
+                }
+                continue;
+            }
             if run.metadata.status != TaskStatus::WaitingForUser {
                 continue;
             }
@@ -7736,7 +7852,11 @@ impl TuiApp {
                         .and_then(|value| parse_review_artifact(step, value))
                         .ok()
                 }) {
-                    Some(review) => Some(CheckpointBody::Review(review)),
+                    Some(review) => Some(CheckpointBody::Review(ReviewCheckpoint::new(
+                        &run.metadata,
+                        review_step,
+                        review,
+                    )?)),
                     None => Some(CheckpointBody::Text(
                         "Review artifact could not be parsed.".to_owned(),
                     )),
@@ -7812,8 +7932,10 @@ impl TuiApp {
         &self,
         run: &'b RecentTask,
     ) -> Option<&'b crate::artifacts::StepTaskMetadata> {
-        self.visible_waiting_question_step(run)
-            .or_else(|| self.visible_restored_blocked_question_step(run))
+        self.visible_waiting_question_step(run).or_else(|| {
+            self.visible_restored_blocked_question(run)
+                .map(|(_, step)| step)
+        })
     }
 
     pub(in crate::tui) fn resume_task_or_reopen_user_input(
@@ -7943,11 +8065,12 @@ impl TuiApp {
         })
     }
 
-    fn visible_restored_blocked_question_step<'b>(
+    fn visible_restored_blocked_question<'b>(
         &self,
         run: &'b RecentTask,
-    ) -> Option<&'b crate::artifacts::StepTaskMetadata> {
-        if run.metadata.status != TaskStatus::Blocked {
+    ) -> Option<(UserQuestionKey, &'b crate::artifacts::StepTaskMetadata)> {
+        if run.metadata.status != TaskStatus::Blocked || self.restored_blocked_questions.is_empty()
+        {
             return None;
         }
         let (step_id, presentation) = actionable_blocked_checkpoint_presentation(self, run)?;
@@ -7957,7 +8080,7 @@ impl TuiApp {
         {
             return None;
         }
-        run.metadata.step(&step_id)
+        Some((key, run.metadata.step(&step_id)?))
     }
 
     pub(in crate::tui) fn handle_user_question_key(
@@ -7996,6 +8119,10 @@ impl TuiApp {
             }
             if key.code == KeyCode::Esc {
                 self.plan_approval_feedback = None;
+                if let Some(draft) = self.ensure_user_question_state(&question).review.as_mut() {
+                    draft.error = None;
+                    return Ok(());
+                }
                 self.dismiss_user_question_dialog(&question);
                 return Ok(());
             }
@@ -8004,6 +8131,7 @@ impl TuiApp {
             } else {
                 DialogTextEditKeyAction::Ignored
             };
+            self.sync_review_note();
             if action == DialogTextEditKeyAction::Submit {
                 if !self.ensure_workspace_owner("answer task questions") {
                     return Ok(());
@@ -8013,15 +8141,48 @@ impl TuiApp {
                     .as_ref()
                     .map(|feedback| feedback.edit.trimmed_text())
                     .unwrap_or_default();
+                if let Some(state) = self.user_question_state.as_mut()
+                    && let Some(draft) = state.draft.review.as_mut()
+                {
+                    let indices: Vec<_> = draft
+                        .checkpoint
+                        .artifact
+                        .checklist()
+                        .unwrap_or_default()
+                        .iter()
+                        .zip(&draft.checked)
+                        .filter_map(|(row, &checked)| checked.then_some(row.index))
+                        .collect();
+                    if indices.is_empty() && feedback_text.is_empty() {
+                        draft.error = Some("Select a finding or enter feedback.".into());
+                        return Ok(());
+                    }
+                    if let Err(error) = crate::task_runner::submit_review_rework(
+                        &self.state_dir,
+                        question.task_id,
+                        &question.step_id,
+                        crate::task_runner::ReviewSubmission {
+                            checkpoint: &draft.checkpoint,
+                            selected_indices: &indices,
+                            feedback: &feedback_text,
+                        },
+                    ) {
+                        draft.error = Some(format!("Rework failed: {error}"));
+                        self.error_message = Some(format!("Rework failed: {error:#}"));
+                        return Ok(());
+                    }
+                    self.error_message = None;
+                } else {
+                    reject_plan_approval(
+                        &self.state_dir,
+                        question.task_id,
+                        &question.step_id,
+                        &feedback_text,
+                    )?;
+                }
                 self.plan_approval_feedback = None;
                 let selection_target = approval_body_selection_target(&question);
                 self.clear_dialog_body_selection_target(&selection_target);
-                reject_plan_approval(
-                    &self.state_dir,
-                    question.task_id,
-                    &question.step_id,
-                    &feedback_text,
-                )?;
                 let key_id = user_question_key(&question);
                 self.dismissed_user_questions.remove(&key_id);
                 self.restored_blocked_questions.remove(&key_id);
@@ -8033,9 +8194,24 @@ impl TuiApp {
             }
             return Ok(());
         }
+        if matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Char(' '))
+            && let Some(draft) = self.ensure_user_question_state(&question).review.as_mut()
+        {
+            match key.code {
+                KeyCode::Up => draft.cursor = draft.cursor.saturating_sub(1),
+                KeyCode::Down => draft.cursor = (draft.cursor + 1).min(draft.checked.len() - 1),
+                _ => draft.toggle(draft.cursor),
+            }
+            draft.reveal_cursor = true;
+            self.clear_dialog_body_selection_target(&approval_body_selection_target(&question));
+            return Ok(());
+        }
         if matches!(
             question.checkpoint_body,
-            Some(CheckpointBody::Review(ReviewArtifact::Legacy(_)))
+            Some(CheckpointBody::Review(ReviewCheckpoint {
+                artifact: ReviewArtifact::Legacy(_),
+                ..
+            }))
         ) && matches!(key.code, KeyCode::Char('f' | 'F'))
         {
             self.toggle_review_finding_filter(&question);
@@ -8180,6 +8356,16 @@ impl TuiApp {
         Ok(())
     }
 
+    fn sync_review_note(&mut self) {
+        if let Some(state) = self.user_question_state.as_mut()
+            && let Some(draft) = state.draft.review.as_mut()
+            && let Some(feedback) = self.plan_approval_feedback.as_ref()
+        {
+            draft.error = None;
+            state.draft.notes.clone_from(&feedback.edit);
+        }
+    }
+
     pub(in crate::tui) fn handle_user_question_paste(&mut self, text: &str) {
         let Some(question) = self.pending_user_question_dialog() else {
             return;
@@ -8196,6 +8382,7 @@ impl TuiApp {
         if editing_feedback {
             if let Some(feedback) = self.plan_approval_feedback.as_mut() {
                 handle_dialog_text_edit_paste(&mut feedback.edit, text);
+                self.sync_review_note();
             }
             return;
         }
@@ -8310,6 +8497,20 @@ impl TuiApp {
         let rendered_row = hit
             .scroll
             .saturating_add(row.saturating_sub(hit.text_area.y) as usize);
+        if column - hit.text_area.x < 3
+            && hit.key == question.key
+            && self.plan_approval_feedback.is_none()
+            && let Some(position) = hit
+                .review_checkbox_rows
+                .iter()
+                .position(|&r| r == rendered_row)
+            && let Some(draft) = self.ensure_user_question_state(&question).review.as_mut()
+            && position < draft.checked.len()
+        {
+            draft.toggle(position);
+            self.clear_dialog_body_selection_target(&approval_body_selection_target(&question));
+            return true;
+        }
         if hit.review_filter_row == Some(rendered_row) {
             self.toggle_review_finding_filter(&question);
             return true;
@@ -8614,10 +8815,15 @@ impl TuiApp {
                         Some("retry is unsupported for conflict resolution checkpoints".to_owned());
                     return Ok(());
                 }
+                let edit = if checklist_review(question).is_some() {
+                    self.ensure_user_question_state(question).notes.clone()
+                } else {
+                    DialogTextEditState::new()
+                };
                 self.plan_approval_feedback = Some(PlanApprovalFeedback {
                     task_id: question.task_id,
                     step_id: question.step_id.clone(),
-                    edit: DialogTextEditState::new(),
+                    edit,
                 });
             }
             ApprovalButton::Block => {

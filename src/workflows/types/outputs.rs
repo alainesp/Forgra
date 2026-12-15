@@ -135,7 +135,7 @@ pub enum ReviewVerdict {
     Block,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "ReviewResult")]
 pub struct LegacyReviewResult {
     pub verdict: ReviewVerdict,
@@ -145,7 +145,7 @@ pub struct LegacyReviewResult {
     pub summary: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "ReviewResultV2")]
 pub struct ReviewResult {
@@ -153,16 +153,100 @@ pub struct ReviewResult {
     pub blockers: Vec<String>,
 }
 
-/// Checkpoint readers can encounter artifacts produced by either stored graph.
-#[derive(Debug, Clone)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ReviewImpact {
+    High,
+    Medium,
+    Low,
+}
+
+impl ReviewImpact {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::High => "HIGH",
+            Self::Medium => "MEDIUM",
+            Self::Low => "LOW",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewBlocker {
+    pub impact: ReviewImpact,
+    #[schemars(length(min = 1))]
+    pub issue: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewResultV3 {
+    #[schemars(length(max = 20))]
+    pub blockers: Vec<ReviewBlocker>,
+}
+
+pub(crate) struct ReviewRow<'a> {
+    pub index: usize,
+    pub impact: Option<ReviewImpact>,
+    pub issue: &'a str,
+}
+
+impl ReviewRow<'_> {
+    pub(crate) fn feedback(&self) -> String {
+        match self.impact {
+            Some(impact) => format!("[{}] {}", impact.label(), self.issue.trim()),
+            None => self.issue.trim().to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReviewArtifact {
+    Rated(ReviewResultV3),
     Current(ReviewResult),
     Legacy(LegacyReviewResult),
 }
 
 impl ReviewArtifact {
+    /// Display and rework share the same stable order and original artifact indices.
+    pub(crate) fn checklist(&self) -> Option<Vec<ReviewRow<'_>>> {
+        match self {
+            Self::Rated(review) => {
+                let mut rows: Vec<_> = review
+                    .blockers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, blocker)| ReviewRow {
+                        index,
+                        impact: Some(blocker.impact),
+                        issue: &blocker.issue,
+                    })
+                    .collect();
+                rows.sort_by_key(|row| row.impact);
+                Some(rows)
+            }
+            Self::Current(review) => Some(
+                review
+                    .blockers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, issue)| ReviewRow {
+                        index,
+                        impact: None,
+                        issue,
+                    })
+                    .collect(),
+            ),
+            Self::Legacy(_) => None,
+        }
+    }
+
     pub(crate) fn is_blocking(&self) -> bool {
         match self {
+            Self::Rated(review) => !review.blockers.is_empty(),
             Self::Current(review) => !review.blockers.is_empty(),
             Self::Legacy(review) => review.verdict == ReviewVerdict::Block,
         }
@@ -170,6 +254,11 @@ impl ReviewArtifact {
 
     pub(crate) fn blocker_texts(&self) -> Vec<&str> {
         match self {
+            Self::Rated(review) => review
+                .blockers
+                .iter()
+                .map(|blocker| blocker.issue.as_str())
+                .collect(),
             Self::Current(review) => review.blockers.iter().map(String::as_str).collect(),
             Self::Legacy(review) => review
                 .findings
@@ -513,6 +602,7 @@ mod tests {
             ),
             ("ReviewResult", output_schema::<LegacyReviewResult>()),
             ("ReviewResultV2", output_schema::<ReviewResult>()),
+            ("ReviewResultV3", output_schema::<ReviewResultV3>()),
             ("RunTestsResult", output_schema::<RunTestsResult>()),
             (
                 "GitConflictResolutionCheckpoint",

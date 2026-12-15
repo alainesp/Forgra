@@ -17,6 +17,7 @@ pub const PROMPTS_FILE: &str = "prompts.json";
 const DEFAULT_VALUE_LIMIT: usize = 64 * 1024;
 const RETIRED_PROMPT_IDS: &[&str] = &[
     "workflow.plan_implement_review.review",
+    "workflow.plan_implement_review.review_v2",
     "workflow.__auto_learn.auto_learn",
     "workflow.__auto_learn.review",
     "workflow.__auto_learn.git",
@@ -1812,7 +1813,7 @@ Return exactly one JSON object with no Markdown fences or surrounding prose: {"s
         &["plan"],
     );
     add(
-        "workflow.plan_implement_review.review_v2",
+        "workflow.plan_implement_review.review_v3",
         "Plan/implement/review · review",
         "Workflows",
         r#"## Objective
@@ -1822,7 +1823,14 @@ Inspect the isolated worktree and git diff against the approved plan. Report onl
 {{plan}}
 
 ## Output Contract
-Return exactly one JSON object with a `blockers` array. Use an empty array when the review passes. Otherwise, write one string per blocker explaining what fails and why. Include the repository-relative path and line inline when known. Return at most 20 distinct blockers."#,
+Return exactly one JSON object with a `blockers` array. Use an empty array when the review passes. Otherwise, return at most 20 distinct blockers, each an object like {"impact":"high","issue":"src/example.rs:42 loses pending changes when recovery fails."}. Each nonblank issue must describe the failure, triggering conditions, consequences, and repository-relative path and line when known. Exclude stylistic preferences and optional improvements. Every finding blocks approval.
+
+Choose impact from these three values.
+- high for data loss, security exposure, or broken core functionality
+- medium for a meaningful malfunction with limited consequences
+- low for a minor concrete defect that still requires fixing
+
+Lower impact by one level for clearly rare triggering conditions, including severe cases. Low is the minimum. Unknown frequency alone does not lower impact."#,
         PromptRiskLevel::Elevated,
         &["plan"],
     );
@@ -3381,7 +3389,7 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. `su
                     definition.id.as_str(),
                     "workflow.ask.ask"
                         | "workflow.plan_implement_review.implement"
-                        | "workflow.plan_implement_review.review_v2"
+                        | "workflow.plan_implement_review.review_v3"
                 )
                 && !PLAN_PROMPT_MEMBER_IDS.contains(&definition.id.as_str())
                 && !COMMIT_MESSAGE_PROMPT_MEMBER_IDS.contains(&definition.id.as_str()))
@@ -4116,7 +4124,7 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. `su
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let catalog = PromptCatalog::load_from_owner(&root).unwrap();
         let implement_id = "workflow.plan_implement_review.implement";
-        let review_id = "workflow.plan_implement_review.review_v2";
+        let review_id = "workflow.plan_implement_review.review_v3";
 
         let implement = catalog.definition(implement_id).unwrap();
         assert_eq!(
@@ -4205,6 +4213,10 @@ Return exactly one JSON object with no Markdown fences or surrounding prose: {"s
             &json!({
                 "version": PROMPT_OVERRIDES_VERSION,
                 "overrides": {
+                    "workflow.plan_implement_review.review_v2": {
+                        "template": "preserve the historical prompt",
+                        "base_hash": "v2"
+                    },
                     "workflow.plan_implement_review.review": {
                         "template": "preserve the historical prompt",
                         "base_hash": "legacy"
@@ -4225,11 +4237,11 @@ Return exactly one JSON object with no Markdown fences or surrounding prose: {"s
         let catalog = PromptCatalog::load_from_owner(&root).unwrap();
         let persisted: Value = read_json(&path).unwrap();
         let snapshot = catalog.snapshot_for_workflow("plan_implement_review");
-        let current = &snapshot.templates["workflow.plan_implement_review.review_v2"].template;
+        let current = &snapshot.templates["workflow.plan_implement_review.review_v3"].template;
         assert_eq!(
             current,
             &catalog
-                .definition("workflow.plan_implement_review.review_v2")
+                .definition("workflow.plan_implement_review.review_v3")
                 .unwrap()
                 .default_template
         );
@@ -4247,6 +4259,7 @@ Return exactly one JSON object with no Markdown fences or surrounding prose: {"s
         );
         for retired_id in [
             "workflow.plan_implement_review.review",
+            "workflow.plan_implement_review.review_v2",
             "workflow.__auto_learn.auto_learn",
             "workflow.__subtask_planner.plan_subtasks",
         ] {
@@ -4283,6 +4296,7 @@ Return exactly one JSON object with no Markdown fences or surrounding prose: {"s
 
         for id in [
             "workflow.plan_implement_review.review",
+            "workflow.plan_implement_review.review_v2",
             "workflow.__auto_learn.auto_learn",
             "workflow.__subtask_planner.plan_subtasks",
         ] {

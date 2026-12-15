@@ -1083,6 +1083,25 @@ impl ArtifactStore {
         validate_step_id(review_step)?;
         validate_step_id(implement_step)?;
         let review = self.read_artifact(review_step)?;
+        self.record_review_rework(
+            review_step,
+            implement_step,
+            feedback,
+            automatic,
+            review,
+            None,
+        )
+    }
+
+    pub(crate) fn record_review_rework(
+        &self,
+        review_step: &str,
+        implement_step: &str,
+        feedback: &str,
+        automatic: bool,
+        review: Value,
+        selected_indices: Option<Vec<usize>>,
+    ) -> Result<ReviewRework> {
         self.append_numbered_json_record(review_step, |index| ReviewRework {
             index,
             review_step: review_step.to_owned(),
@@ -1090,6 +1109,7 @@ impl ArtifactStore {
             feedback: feedback.to_owned(),
             automatic,
             review,
+            selected_indices,
             requested_at: OffsetDateTime::now_utc(),
         })
     }

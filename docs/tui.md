@@ -225,7 +225,18 @@ Launch manifests capture the selected workflow and relevant `TaskOptions` so res
 
 Each workflow step title opens a menu for controls that do not fit in the compact diagram. Codex and Antigravity harness steps, including harness-backed Git steps, include an `Approval` selector with `Ask the User`, `Auto`, and `Full Access`. The selection is stored immediately in `.forgra/tui.json` as `workflow_overrides.<workflow_id>.<step_id>.approval_policy` (`ask_user`, `auto`, or `full_access`) and is captured in launched task options. Codex-to-Antigravity switches preserve an explicit selection.
 
-Feature and audit results use expandable cards: the selected visible card expands and stays in view while other cards retain compact rank/disposition, title, and badges. Their filters preserve selection by stable item key where possible. Feature results can switch between sourced and all items, and audit results between actionable and all. Review checkpoints list each blocker once. Historical reviews retain the summary, finding details, and filter for must-fix or all findings. Confirmed batch actions apply only to visible eligible cards and retain idempotent action markers. Audit gaps are evidence-only cards and never expose actions. Blocking reviews default to Rework; Continue immediately persists the blocking override and resumes, and the durable override warning follows the task into queue delivery.
+Feature and audit results use expandable cards: the selected visible card expands and stays in view while other cards retain compact rank/disposition, title, and badges. Their filters preserve selection by stable item key where possible. Feature results can switch between sourced and all items, and audit results between actionable and all. Confirmed batch actions apply only to visible eligible cards and retain idempotent action markers. Audit gaps are evidence-only cards and never expose actions.
+
+### Review checkpoint
+
+Every finding blocks approval. The checklist starts fully checked and shows the selection count. It lists `HIGH`, `MEDIUM`, then `LOW`, preserving reviewer order within each level. Saved V2 reviews show `UNRATED` in reviewer order. Older verdict-based reviews keep the summary, detailed findings and must-fix/all advisory filter.
+
+- Use Up/Down to move the highlight and Space to toggle a finding, or click its checkbox. Page Up/Page Down and the mouse wheel scroll wrapped text. Drag to select text and use Ctrl+C to copy. Ctrl+A selects text for copying. Moving the highlight or toggling a finding clears the text selection.
+- Left/Right moves button focus independently. **Rework** starts focused. Enter or `R` opens optional feedback. Submit with Enter to send the checked issues and note to Implement. With no issues selected, enter a nonblank note.
+- Esc in the editor returns to the checklist. Esc again dismisses the dialog. Reopening the same pending checkpoint restores your choices and note for this TUI session. If the task is busy, the editor keeps your draft so you can retry with Enter. Restarting the TUI or reaching another Review starts a fresh draft, even if the same issues recur.
+- **Continue** (`C` or `A`) overrides the entire blocking review immediately, including unchecked findings. Its warning follows the task into queue delivery. **Block** (`S`) leaves the task blocked.
+
+Each new Review can report skipped findings again. [Workflow prompts](workflows.md#implementation-and-review-prompts) use the saved selection on retry and resume. Custom rework templates can omit findings or feedback. Review history is empty whenever any finding was unchecked.
 
 ## Backlog
 

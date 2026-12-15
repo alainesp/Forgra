@@ -364,7 +364,9 @@ impl Step {
             return Some(StepCheckpointKind::WorkflowPlan);
         }
         match self.output_type_title() {
-            Some("ReviewResult" | "ReviewResultV2") => Some(StepCheckpointKind::ReviewResult),
+            Some("ReviewResult" | "ReviewResultV2" | "ReviewResultV3") => {
+                Some(StepCheckpointKind::ReviewResult)
+            }
             _ => None,
         }
     }

@@ -533,6 +533,24 @@ pub(super) struct UserQuestionDraftState {
     pub(super) editing_notes: bool,
     pub(super) notes: DialogTextEditState,
     pub(super) review_filter: ReviewFindingFilter,
+    pub(super) review: Option<ReviewDraft>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReviewDraft {
+    pub(super) checkpoint: crate::task_runner::ReviewCheckpoint,
+    pub(super) checked: Vec<bool>,
+    pub(super) cursor: usize,
+    pub(super) reveal_cursor: bool,
+    pub(super) error: Option<String>,
+}
+
+impl ReviewDraft {
+    pub(super) fn toggle(&mut self, position: usize) {
+        self.cursor = position;
+        self.checked[position] = !self.checked[position];
+        self.error = None;
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -561,6 +579,7 @@ impl UserQuestionDraftState {
             editing_notes: false,
             notes: DialogTextEditState::new(),
             review_filter: ReviewFindingFilter::All,
+            review: None,
         }
     }
 }

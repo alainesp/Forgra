@@ -548,6 +548,7 @@ pub(in crate::tui) struct ApprovalBodyHit {
     pub(in crate::tui) wrapped_row_count: usize,
     pub(in crate::tui) max_scroll: usize,
     pub(in crate::tui) review_filter_row: Option<usize>,
+    pub(in crate::tui) review_checkbox_rows: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -666,7 +667,7 @@ impl UserQuestionDialog {
 pub(in crate::tui) enum CheckpointBody {
     Text(String),
     Implementation(ImplementationResult),
-    Review(ReviewArtifact),
+    Review(crate::task_runner::ReviewCheckpoint),
     GitConflictResolution(GitConflictResolutionCheckpoint),
 }
 

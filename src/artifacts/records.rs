@@ -19,6 +19,8 @@ pub struct ReviewRework {
     #[serde(default)]
     pub automatic: bool,
     pub review: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_indices: Option<Vec<usize>>,
     pub requested_at: OffsetDateTime,
 }
 

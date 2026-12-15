@@ -10118,7 +10118,7 @@ fn checkpoint_approval_dialogs_hide_footer_prompts() {
             },
             "! Review found blocking issues",
             "checkpoint artifact",
-            "- checkpoint artifact",
+            "[x] [UNRATED] checkpoint artifact",
             "Review blocked the workflow. Continue, retry/rework, or stop the task.",
         ),
         (
@@ -10152,8 +10152,16 @@ fn checkpoint_approval_dialogs_hide_footer_prompts() {
         assert_approval_body_starts_inside_margin(&buffer, &app);
         assert!(text.contains(first_body_text));
         assert!(text.contains("[ Continue ]"));
-        assert!(text.contains("[ Retry ]"));
-        assert!(text.contains("[ Stop ]"));
+        if matches!(
+            presentation,
+            UserQuestionPresentation::ReviewApproval { .. }
+        ) {
+            assert!(text.contains("[ Rework ]"));
+            assert!(text.contains("[ Block ]"));
+        } else {
+            assert!(text.contains("[ Retry ]"));
+            assert!(text.contains("[ Stop ]"));
+        }
         if matches!(presentation, UserQuestionPresentation::Failure { .. }) {
             assert!(text.contains(prompt));
         } else {
@@ -10653,6 +10661,259 @@ fn ordinary_user_question_preserves_block_action_words() {
 }
 
 #[test]
+fn rated_review_checklist_wraps_scrolls_and_submits_original_indices() {
+    let (_temp, root) = temp_root();
+    let long = format!("First high {}\nsecond line", "wrapped issue ".repeat(35));
+    let original = json!({"blockers": [
+        {"impact": "low", "issue": "Low defect"},
+        {"impact": "high", "issue": long},
+        {"impact": "medium", "issue": "Medium defect"},
+        {"impact": "high", "issue": "Second high"}
+    ]});
+    let mut run = seed_review_approval_run(&root, original.clone());
+    let mut steps = run.metadata.graph.as_ref().unwrap().steps().to_vec();
+    let step = steps.iter_mut().find(|step| step.id == "review").unwrap();
+    step.output_schema = crate::structured_output::normalize_schema(json!(schemars::schema_for!(
+        crate::workflows::types::ReviewResultV3
+    )))
+    .unwrap();
+    step.prompt_catalog_id = "workflow.plan_implement_review.review_v3".to_owned();
+    run.metadata.graph = Some(WorkflowGraph::new(steps).unwrap());
+    let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
+    store.replace_metadata(&run.metadata).unwrap();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    app.max_active_tasks = 0;
+    let press = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+    };
+    for mode in [IconMode::Nerd, IconMode::Unicode, IconMode::Ascii] {
+        app.icon_mode = mode;
+        let buffer = render_to_buffer(&mut app, 100, 32);
+        let text = buffer_to_text(&buffer);
+        assert!(text.contains("4 of 4 selected"), "{text}");
+        assert!(text.contains("[x] [HIGH]"));
+        let continuation = text_position(&buffer, "second line").unwrap();
+        assert_eq!(buffer[continuation].bg, app.palette.selection_bg);
+        assert!(text.find("First high").unwrap() < text.find("Second high").unwrap());
+        assert!(text.find("Second high").unwrap() < text.find("[MEDIUM]").unwrap());
+        assert!(text.find("[MEDIUM]").unwrap() < text.find("[LOW]").unwrap());
+        assert_button_focused(
+            &buffer,
+            &app,
+            approval_button_hit(&app, ApprovalButton::Retry).area,
+        );
+    }
+    press(&mut app, KeyCode::Char(' '));
+    let text = render_to_text(&mut app, 68, 16);
+    assert!(text.contains("3 of 4 selected"));
+    assert!(text.contains("[ ] [HIGH]"));
+    press(&mut app, KeyCode::PageDown);
+    render_to_text(&mut app, 68, 16);
+    assert!(approval_body_scroll(&app) > 0);
+    press(&mut app, KeyCode::Down);
+    let buffer = render_to_buffer(&mut app, 68, 16);
+    let position = text_position(&buffer, "Second high").unwrap();
+    assert_eq!(buffer[position].bg, app.palette.selection_bg);
+    press(&mut app, KeyCode::Up);
+    render_to_text(&mut app, 68, 16);
+    assert_eq!(approval_body_scroll(&app), 0);
+    let buffer = render_to_buffer(&mut app, 100, 32);
+    let row = text_position(&buffer, "Medium defect").unwrap().1;
+    let x = app.layout.approval_body_hit.as_ref().unwrap().text_area.x;
+    app.handle_mouse_event_with_channels(
+        mouse(MouseEventKind::Down(MouseButton::Left), x + 1, row),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let text = render_to_text(&mut app, 100, 32);
+    assert!(text.contains("[ ] [MEDIUM]"));
+    assert!(text.contains("2 of 4 selected"));
+    take_test_clipboard_text();
+    app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
+    app.handle_key(ctrl_key('c'), &app_tx, &log_tx).unwrap();
+    let copy = take_test_clipboard_text().unwrap();
+    assert!(copy.contains(&long));
+    assert!(copy.contains("[ ] [MEDIUM]"));
+    app.palette = ThemePalette::high_contrast();
+    press(&mut app, KeyCode::Down);
+    let buffer = render_to_buffer(&mut app, 100, 32);
+    assert!(app.dialog_body_selection.is_none());
+    assert_eq!(
+        buffer[text_position(&buffer, "Low defect").unwrap()].bg,
+        app.palette.selection_bg
+    );
+    press(&mut app, KeyCode::Up);
+    let buffer = render_to_buffer(&mut app, 100, 32);
+    let medium = &buffer[text_position(&buffer, "[MEDIUM]").unwrap()];
+    assert_eq!(medium.bg, app.palette.selection_bg);
+    assert_ne!(medium.fg, medium.bg);
+    press(&mut app, KeyCode::Char('r'));
+    app.handle_user_question_paste("note");
+    press(&mut app, KeyCode::Esc);
+    assert!(app.plan_approval_feedback.is_none());
+    assert!(render_to_text(&mut app, 100, 32).contains("2 of 4 selected"));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.pending_user_question_dialog().is_none());
+    app.resume_task_or_reopen_user_input(run.metadata.id, &app_tx)
+        .unwrap();
+    assert!(render_to_text(&mut app, 100, 32).contains("2 of 4 selected"));
+    press(&mut app, KeyCode::Enter);
+    assert!(render_to_text(&mut app, 100, 32).contains("note"));
+    press(&mut app, KeyCode::Enter);
+    let record = store.latest_review_rework("implement").unwrap().unwrap();
+    assert_eq!(record.review, original);
+    assert_eq!(record.selected_indices, Some(vec![3, 0]));
+    assert_eq!(
+        record.feedback,
+        "[HIGH] Second high\n[LOW] Low defect\nnote"
+    );
+}
+
+#[test]
+fn review_checklist_narrow_footer_keeps_buttons_on_their_hit_areas() {
+    let (_temp, root) = temp_root();
+    let run = seed_review_approval_run(&root, json!({"blockers": ["plain issue"]}));
+    let mut app = test_app(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    app.icon_mode = IconMode::Ascii;
+    for width in [100, 40, 41, 54] {
+        let buffer = render_to_buffer(&mut app, width, 25);
+        let text = buffer_to_text(&buffer);
+        assert!(text.contains("PgUp/PgDn"), "{text}");
+        for (button, label) in [
+            (ApprovalButton::Continue, "[ Continue ]"),
+            (ApprovalButton::Retry, "[ Rework ]"),
+            (ApprovalButton::Block, "[ Block ]"),
+        ] {
+            let area = approval_button_hit(&app, button).area;
+            assert_eq!(
+                text_position(&buffer, label),
+                Some((area.x, area.y)),
+                "{text}"
+            );
+            assert_eq!(area.width as usize, label.len());
+        }
+    }
+}
+
+#[test]
+fn review_checklist_lock_error_keeps_editor_and_selection_for_retry() {
+    let (_temp, root) = temp_root();
+    let run = seed_review_approval_run(&root, json!({"blockers": ["first", "second"]}));
+    let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.max_active_tasks = 0;
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    let press = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+    };
+    render_to_text(&mut app, 100, 30);
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Enter);
+    app.handle_user_question_paste("keep this note");
+    let lock = store.acquire_execution_lock().unwrap();
+    press(&mut app, KeyCode::Enter);
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(
+        text.contains("Rework failed: task busy, try again"),
+        "{text}"
+    );
+    assert!(text.contains("keep this note"));
+    assert!(text.contains("1 of 2 selected"));
+    assert!(store.latest_review_rework("implement").unwrap().is_none());
+    drop(lock);
+    press(&mut app, KeyCode::Enter);
+    let record = store.latest_review_rework("implement").unwrap().unwrap();
+    assert_eq!(record.selected_indices, Some(vec![1]));
+    assert_eq!(record.feedback, "second\nkeep this note");
+}
+
+#[test]
+fn review_checklist_rejects_and_discards_draft_from_earlier_blocked_execution() {
+    let (_temp, root) = temp_root();
+    let mut run = reworkable_review_blocked_task(&root);
+    let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
+    run.metadata.step_mut("review").unwrap().pending_question = None;
+    store.replace_metadata(&run.metadata).unwrap();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.recent_tasks = vec![run.clone()];
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    app.resume_selected_dashboard_task(&app_tx);
+    assert_eq!(app.pending_modal_dialog_count(), 1);
+    let press = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+    };
+    assert!(render_to_text(&mut app, 100, 30).contains("1 of 1 selected"));
+    assert_eq!(app.pending_modal_dialog_count(), 1);
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Enter);
+    app.handle_user_question_paste("earlier note");
+
+    let original = store.read_artifact("review").unwrap();
+    run.metadata.step_mut("review").unwrap().record_attempt();
+    store.replace_metadata(&run.metadata).unwrap();
+    store
+        .write_artifact("review", &original, &json!({"type": "object"}))
+        .unwrap();
+    run.metadata = store.read_metadata().unwrap();
+    let review = run.metadata.step("review").unwrap();
+    assert!(review.pending_question.is_none());
+    press(&mut app, KeyCode::Enter);
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("review checkpoint changed"), "{text}");
+    assert!(text.contains("earlier note"));
+    assert!(store.latest_review_rework("implement").unwrap().is_none());
+    app.stash_current_user_question_state();
+    app.recent_tasks = vec![run];
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("1 of 1 selected"), "{text}");
+    assert!(!text.contains("earlier note"));
+    assert!(app.plan_approval_feedback.is_none());
+    press(&mut app, KeyCode::Enter);
+    assert!(!render_to_text(&mut app, 100, 30).contains("earlier note"));
+}
+
+#[test]
+fn unrated_review_checklist_requires_a_selection_or_note() {
+    let (_temp, root) = temp_root();
+    let run = seed_review_approval_run(&root, json!({"blockers": ["plain issue"]}));
+    let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.max_active_tasks = 0;
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    assert!(render_to_text(&mut app, 100, 30).contains("[x] [UNRATED] plain issue"));
+    for code in [KeyCode::Char(' '), KeyCode::Enter, KeyCode::Enter] {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+    }
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(
+        text.contains("Select a finding or enter feedback."),
+        "{text}"
+    );
+    assert!(text.contains("0 of 1 selected"));
+    assert!(store.latest_review_rework("implement").unwrap().is_none());
+    let mut fresh = test_app(root);
+    fresh.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    assert!(render_to_text(&mut fresh, 100, 30).contains("1 of 1 selected"));
+    app.handle_user_question_paste("only the note");
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let record = store.latest_review_rework("implement").unwrap().unwrap();
+    assert_eq!(record.selected_indices, Some(vec![]));
+    assert_eq!(record.feedback, "only the note");
+}
+
+#[test]
 fn blocking_review_approval_defaults_retry_and_enter_opens_feedback() {
     let (_temp, root) = temp_root();
     let run = seed_review_approval_run(
@@ -10690,6 +10951,7 @@ fn blocking_review_approval_defaults_retry_and_enter_opens_feedback() {
         "README.md:1 describes the blocked behavior"
     );
     assert!(!rework.automatic);
+    assert_eq!(rework.selected_indices, Some(vec![0]));
 
     let (_nav_temp, nav_root) = temp_root();
     let nav_run = seed_review_approval_run(
@@ -10763,6 +11025,13 @@ fn blocking_review_continue_activations_persist_warning_without_confirmation() {
             !text.contains("Override & Continue"),
             "{activation}: {text}"
         );
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        assert!(render_to_text(&mut app, 110, 34).contains("1 of 2 selected"));
         match activation {
             "mouse" => {
                 let hit = approval_button_hit(&app, ApprovalButton::Continue);
@@ -11110,11 +11379,12 @@ fn checkpoint_approval_retry_feedback_renders_input_row_for_all_presentations() 
         let text = buffer_to_text(&buffer);
 
         assert!(text.contains(title));
-        assert!(text.contains("Reject feedback"));
         assert!(text.contains("> "));
         let prefix = text_position(&buffer, "> ").expect("feedback input prefix");
         let input_x = prefix.0.saturating_sub(1);
-        let label = text_position(&buffer, "Reject feedback").expect("feedback label");
+        let label = text_position(&buffer, "Reject feedback")
+            .or_else(|| text_position(&buffer, "Rework feedback"))
+            .expect("feedback label");
         assert_eq!(prefix.1, label.1.saturating_add(2));
         assert_eq!(buffer[prefix].bg, app.palette.composer_bg);
         assert_eq!(
@@ -11887,7 +12157,7 @@ fn structured_review_dialog_copies_displayed_blockers() {
     app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
     app.handle_key(ctrl_key('c'), &app_tx, &log_tx).unwrap();
     let copied = take_test_clipboard_text().expect("copied dialog text");
-    assert_eq!(copied, "- checkpoint artifact");
+    assert_eq!(copied, "[x] [UNRATED] checkpoint artifact");
 }
 
 #[test]
@@ -38060,7 +38330,7 @@ fn backlog_queue_preserves_prepared_legacy_review_graph_and_prompt() {
     set_legacy_review_graph(&mut saved);
     let templates = &mut saved.prompt_snapshot.as_mut().unwrap().templates;
     let mut entry = templates
-        .remove("workflow.plan_implement_review.review_v2")
+        .remove("workflow.plan_implement_review.review_v3")
         .unwrap();
     entry.template = "Frozen legacy review of {{plan}}".to_owned();
     templates.insert("workflow.plan_implement_review.review".to_owned(), entry);

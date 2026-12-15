@@ -1,9 +1,28 @@
 use super::*;
 
-const OPEN_QUEUE_BUTTON: &str = "[ Open Queue ]";
 const OPEN_DOCTOR_BUTTON: &str = "[ Open Doctor ]";
 const DOCTOR_CRASH_DELETE_BUTTON: &str = "[ Delete ]";
 const FOOTER_IDLE_RECLAIMABLE_BYTES_THRESHOLD: u64 = 50 * 1024 * 1024 * 1024;
+
+enum PanelWarning<'a> {
+    Plain(&'a str),
+    Queue(&'a str),
+    Crash(&'a str),
+}
+
+fn queue_warning_parts(warning: &str) -> (&str, String, &str) {
+    let prefix = ["⚠ ", "! ", "\u{f071} "]
+        .into_iter()
+        .find(|icon| warning.starts_with(icon))
+        .unwrap_or("");
+    let message = &warning[prefix.len()..];
+    let end = message
+        .match_indices(' ')
+        .nth(1)
+        .map_or(message.len(), |(index, _)| index);
+    let (label, rest) = message.split_at(end);
+    (prefix, format!("[ {label} ]"), rest)
+}
 
 #[derive(Debug, Clone, Copy)]
 struct TaskCardDialogOwner {
@@ -1111,58 +1130,67 @@ impl TuiApp {
         view: MainView,
         pane_focused: bool,
     ) {
-        let warnings = self.warning_messages();
-        let show_queue_action = view == MainView::Dashboard && self.queue_warning.is_some();
-        let warning_line_count = warnings
-            .len()
-            .saturating_add(usize::from(show_queue_action));
-        let warning_height = (warning_line_count as u16).saturating_add(2).min(6);
-        let chunks = if warnings.is_empty() {
-            Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Length(0), Constraint::Min(3)])
-                .split(area)
+        let warnings = self.warning_messages(view);
+        let warning_height = if warnings.is_empty() {
+            0
         } else {
-            Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Length(warning_height), Constraint::Min(3)])
-                .split(area)
+            (warnings.len() as u16 + 2).min(6)
         };
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(warning_height), Constraint::Min(3)])
+            .split(area);
 
         if !warnings.is_empty() {
-            let mut lines = Vec::new();
-            let mut warning_row = 0;
-            if show_queue_action {
-                lines.push(Line::from(Span::styled(
-                    OPEN_QUEUE_BUTTON,
-                    Style::default().fg(self.palette.accent),
-                )));
-                self.push_warning_open_queue_hit(chunks[0], pane_id, tab_id);
-                warning_row += 1;
-            }
-            for warning in warnings {
-                if self.crash_warning.as_ref() == Some(&warning) && view != MainView::Doctor {
-                    lines.push(Line::from(vec![
-                        Span::raw(warning.clone()),
-                        Span::raw(" "),
-                        Span::styled(OPEN_DOCTOR_BUTTON, Style::default().fg(self.palette.accent)),
-                    ]));
-                    self.push_warning_open_doctor_hit(
-                        chunks[0],
+            let inner = inner_panel_rect(chunks[0]);
+            let mut lines = Vec::with_capacity(warnings.len());
+            let mut hits = Vec::new();
+            for (row, warning) in warnings.into_iter().enumerate() {
+                let (prefix, button, rest, kind) = match warning {
+                    PanelWarning::Plain(message) => {
+                        lines.push(Line::from(message));
+                        continue;
+                    }
+                    PanelWarning::Queue(message) => {
+                        let (prefix, button, rest) = queue_warning_parts(message);
+                        (
+                            Span::raw(prefix),
+                            Span::raw(button),
+                            rest,
+                            MainContentHitKind::WarningOpenQueue,
+                        )
+                    }
+                    PanelWarning::Crash(message) => (
+                        Span::raw(format!("{message} ")),
+                        Span::raw(OPEN_DOCTOR_BUTTON),
+                        "",
+                        MainContentHitKind::WarningOpenDoctor,
+                    ),
+                };
+                let button = button.style(Style::default().fg(self.palette.accent));
+                let offset = prefix.width();
+                if row < usize::from(inner.height) && offset < usize::from(inner.width) {
+                    let width = button.width().min(usize::from(inner.width) - offset);
+                    hits.push(MainContentHit {
                         pane_id,
                         tab_id,
-                        warning_row,
-                        &warning,
-                    );
-                } else {
-                    lines.push(Line::from(warning));
+                        scope: TaskDetailHitScope::Dashboard,
+                        area: Rect::new(
+                            inner.x + offset as u16,
+                            inner.y + row as u16,
+                            width as u16,
+                            1,
+                        ),
+                        kind,
+                    });
                 }
-                warning_row += 1;
+                lines.push(Line::from(vec![prefix, button, Span::raw(rest)]));
             }
             let paragraph = Paragraph::new(lines)
                 .style(Style::default().fg(self.palette.warning))
                 .block(panel_block("Warnings", self.palette));
             frame.render_widget(paragraph, chunks[0]);
+            self.layout.main_content_hits.extend(hits);
         }
 
         match view {
@@ -1179,65 +1207,6 @@ impl TuiApp {
                 self.render_settings(frame, chunks[1], pane_id, tab_id, pane_focused)
             }
         }
-    }
-
-    fn push_warning_open_queue_hit(&mut self, area: Rect, pane_id: u64, tab_id: u64) {
-        let inner = inner_panel_rect(area);
-        if inner.width == 0 || inner.height == 0 {
-            return;
-        }
-        let width = (display_width(OPEN_QUEUE_BUTTON) as u16).min(inner.width);
-        if width == 0 {
-            return;
-        }
-        self.layout.main_content_hits.push(MainContentHit {
-            pane_id,
-            tab_id,
-            scope: TaskDetailHitScope::Dashboard,
-            area: Rect {
-                x: inner.x,
-                y: inner.y,
-                width,
-                height: 1,
-            },
-            kind: MainContentHitKind::WarningOpenQueue,
-        });
-    }
-
-    fn push_warning_open_doctor_hit(
-        &mut self,
-        area: Rect,
-        pane_id: u64,
-        tab_id: u64,
-        row: u16,
-        warning: &str,
-    ) {
-        let inner = inner_panel_rect(area);
-        if inner.width == 0 || row >= inner.height {
-            return;
-        }
-        let button_x = display_width(warning)
-            .saturating_add(1)
-            .min(usize::from(u16::MAX)) as u16;
-        if button_x >= inner.width {
-            return;
-        }
-        let width = (display_width(OPEN_DOCTOR_BUTTON) as u16).min(inner.width - button_x);
-        if width == 0 {
-            return;
-        }
-        self.layout.main_content_hits.push(MainContentHit {
-            pane_id,
-            tab_id,
-            scope: TaskDetailHitScope::Dashboard,
-            area: Rect {
-                x: inner.x + button_x,
-                y: inner.y + row,
-                width,
-                height: 1,
-            },
-            kind: MainContentHitKind::WarningOpenDoctor,
-        });
     }
 
     pub(in crate::tui) fn render_doctor(
@@ -1534,26 +1503,34 @@ impl TuiApp {
             ));
     }
 
-    pub(in crate::tui) fn warning_messages(&self) -> Vec<String> {
+    fn warning_messages(&self, view: MainView) -> Vec<PanelWarning<'_>> {
+        use PanelWarning::{Crash, Plain, Queue};
+
+        let queue = self.queue_warning.as_deref();
+        let crash = if view == MainView::Doctor {
+            self.crash_warning.as_deref().map(Plain)
+        } else {
+            self.crash_warning.as_deref().map(Crash)
+        };
         [
-            self.git_warning.as_ref(),
-            self.config_warning.as_ref(),
-            self.ui_state_warning.as_ref(),
-            self.workspace_owner_warning.as_ref(),
-            self.model_catalog_warning.as_ref(),
-            self.harness_limits_warning.as_ref(),
-            self.task_recovery_warning.as_ref(),
-            self.projection_warning.as_ref(),
-            self.project_warning.as_ref(),
-            self.queue_warning.as_ref(),
-            self.backlog_warning.as_ref(),
-            self.interactive_session_warning.as_ref(),
-            self.crash_warning.as_ref(),
-            self.worktree_warning.as_ref(),
+            queue.filter(|_| view == MainView::Dashboard).map(Queue),
+            self.git_warning.as_deref().map(Plain),
+            self.config_warning.as_deref().map(Plain),
+            self.ui_state_warning.as_deref().map(Plain),
+            self.workspace_owner_warning.as_deref().map(Plain),
+            self.model_catalog_warning.as_deref().map(Plain),
+            self.harness_limits_warning.as_deref().map(Plain),
+            self.task_recovery_warning.as_deref().map(Plain),
+            self.projection_warning.as_deref().map(Plain),
+            self.project_warning.as_deref().map(Plain),
+            queue.filter(|_| view != MainView::Dashboard).map(Plain),
+            self.backlog_warning.as_deref().map(Plain),
+            self.interactive_session_warning.as_deref().map(Plain),
+            crash,
+            self.worktree_warning.as_deref().map(Plain),
         ]
         .into_iter()
         .flatten()
-        .cloned()
         .collect()
     }
 

@@ -50546,18 +50546,143 @@ fn dashboard_hides_queue_state_and_high_risk_labels() {
 }
 
 #[test]
-fn dashboard_queue_warning_renders_open_queue_button() {
+fn dashboard_queue_warning_renders_one_inline_button_for_each_icon_mode() {
     let (_temp, root) = temp_root();
-    write_blocked_queue_item(&root);
+    let item = write_blocked_queue_item(&root);
     let mut app = test_app(root);
+    app.git_warning = None;
+    let short_id = &item.id.to_string()[..8];
 
-    let text = render_to_text(&mut app, 140, 34);
+    for (mode, icon) in [
+        (IconMode::Unicode, "⚠"),
+        (IconMode::Ascii, "!"),
+        (IconMode::Nerd, "\u{f071}"),
+    ] {
+        app.icon_mode = mode;
+        app.refresh_queue_lightweight();
+        let buffer = render_to_buffer(&mut app, 160, 34);
+        let text = buffer_to_text(&buffer);
+        let line = format!(
+            "{icon} [ Queue blocked ] at {short_id}: remote sync failed during rebase: remote rebase conflicted"
+        );
+        assert!(!text.contains("[ Open Queue ]"), "{text}");
+        assert_eq!(text.matches("Queue blocked").count(), 1, "{text}");
+        let (left, top) = text_position(&buffer, "Warnings").unwrap();
+        let (x, y) = buffer_fragment_position(&buffer, &line, "[ Queue blocked ]");
+        assert_eq!(y, top + 1);
+        assert_eq!(buffer[(left - 1, y + 1)].symbol(), "└", "{text}");
+        let hit = main_hit(&app, |kind| {
+            matches!(kind, MainContentHitKind::WarningOpenQueue)
+        });
+        assert_eq!(buffer_area_text(&buffer, hit.area), "[ Queue blocked ]");
+        assert_eq!(buffer[(left, y)].fg, app.palette.warning);
+        assert_eq!(buffer[(x, y)].fg, app.palette.accent);
+        assert_eq!(buffer[(hit.area.right() + 1, y)].fg, app.palette.warning);
 
-    assert!(text.contains("⚠ Queue blocked"));
-    assert!(text.contains("[ Open Queue ]"));
-    main_hit(&app, |kind| {
-        matches!(kind, MainContentHitKind::WarningOpenQueue)
+        for column in [left, x - 1, hit.area.right(), hit.area.right() + 1] {
+            app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), column, y));
+            assert!(matches!(
+                active_tab_kind(&app),
+                Some(MainTabKind::Core(MainView::Dashboard))
+            ));
+        }
+    }
+}
+
+#[test]
+fn dashboard_queue_warning_buttons_use_first_two_words_without_an_icon() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    for (label, rest) in [
+        ("Queue blocked", "at a1b2c3d4: checks failed"),
+        ("Queue refresh", "failed: unavailable"),
+        ("Task delivery", "reconciliation failed: unavailable"),
+        ("Queue projection", "refresh failed: unavailable"),
+    ] {
+        app.queue_warning = Some(format!("{label} {rest}"));
+        let buffer = render_to_buffer(&mut app, 140, 34);
+        let button = format!("[ {label} ]");
+        let line = format!("{button} {rest}");
+        let (x, y) = buffer_fragment_position(&buffer, &line, &button);
+        let hit = main_hit(&app, |kind| {
+            matches!(kind, MainContentHitKind::WarningOpenQueue)
+        });
+        assert_eq!(hit.area, Rect::new(x, y, button.width() as u16, 1));
+        assert_eq!(buffer[(x, y)].fg, app.palette.accent);
+        assert_eq!(buffer[(hit.area.right() + 1, y)].fg, app.palette.warning);
+    }
+}
+
+#[test]
+fn dashboard_queue_warning_hit_stops_at_the_inner_pane_edge() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.queue_warning = Some("⚠ Queue blocked at a1b2c3d4".to_owned());
+    let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+    for width in [12, 4] {
+        app.layout.main_content_hits.clear();
+        terminal
+            .draw(|frame| {
+                let pane = Rect::new(5, 2, width, 15);
+                app.render_dashboard_for_view(frame, pane, 1, 1, MainView::Dashboard, true);
+            })
+            .unwrap();
+        let hit = app
+            .layout
+            .main_content_hits
+            .iter()
+            .find(|hit| matches!(hit.kind, MainContentHitKind::WarningOpenQueue));
+        if width == 4 {
+            assert!(hit.is_none());
+        } else {
+            let area = hit.unwrap().area;
+            assert_eq!(area, Rect::new(8, 3, 8, 1));
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer_area_text(buffer, area), "[ Queue ");
+        }
+    }
+}
+
+#[test]
+fn dashboard_queue_warning_leads_other_warnings_and_keeps_doctor_hit_aligned() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.git_warning = Some("Git unavailable".to_owned());
+    app.queue_warning = Some("Queue refresh failed".to_owned());
+    app.backlog_warning = Some("Backlog unavailable".to_owned());
+    app.crash_warning = Some("Recent crash".to_owned());
+
+    let buffer = render_to_buffer(&mut app, 140, 34);
+    let top = row_containing(&buffer, "Warnings").unwrap();
+    assert_eq!(
+        row_containing(&buffer, "[ Queue refresh ] failed"),
+        Some(top + 1)
+    );
+    assert_eq!(row_containing(&buffer, "Git unavailable"), Some(top + 2));
+    assert_eq!(
+        row_containing(&buffer, "Backlog unavailable"),
+        Some(top + 3)
+    );
+    let doctor = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::WarningOpenDoctor)
     });
+    assert_eq!(doctor.area.y, top + 4);
+    assert_eq!(buffer_area_text(&buffer, doctor.area), "[ Open Doctor ]");
+
+    app.open_core_tab(MainView::ArchivedTasks);
+    let buffer = render_to_buffer(&mut app, 140, 34);
+    let top = row_containing(&buffer, "Warnings").unwrap();
+    assert_eq!(row_containing(&buffer, "Git unavailable"), Some(top + 1));
+    assert_eq!(
+        row_containing(&buffer, "Queue refresh failed"),
+        Some(top + 2)
+    );
+    assert!(
+        !app.layout
+            .main_content_hits
+            .iter()
+            .any(|hit| matches!(hit.kind, MainContentHitKind::WarningOpenQueue))
+    );
 }
 
 #[test]
@@ -50579,7 +50704,12 @@ fn dashboard_without_queue_warning_hides_open_queue_button() {
 #[test]
 fn dashboard_open_queue_button_opens_queue_in_new_pane() {
     let (_temp, root) = temp_root();
-    write_blocked_queue_item(&root);
+    let blocker = write_blocked_queue_item(&root);
+    let mut completed = test_queue_item("done");
+    completed.status = QueueItemStatus::Succeeded;
+    completed.created_at = blocker.created_at - time::Duration::seconds(1);
+    let store = QueueStore::new(root.clone());
+    store.write_item(&completed).unwrap();
     let mut app = test_app(root);
     render_to_text(&mut app, 160, 34);
     let hit = main_hit(&app, |kind| {
@@ -50602,6 +50732,20 @@ fn dashboard_open_queue_button_opens_queue_in_new_pane() {
     assert!(text.contains("Queue"));
     assert!(text.contains("remote sync"));
     assert!(text.contains("remote rebase conflicted"));
+
+    let queue_tab_id = app.tabs[app.active_tab].id;
+    app.selected_queue_item = 0;
+    let hit = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::WarningOpenQueue)
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.right() - 1,
+        hit.area.y,
+    ));
+    assert_eq!(app.tabs[app.active_tab].id, queue_tab_id);
+    assert_eq!(app.pane_tree.leaf_count(), 2);
+    assert_eq!(app.queue_items[app.selected_queue_item].id, blocker.id);
 }
 
 #[test]

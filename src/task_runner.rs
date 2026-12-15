@@ -1691,6 +1691,16 @@ fn record_harness_invocation_event(
     stream_formatter: &mut CodexJsonlDisplayFormatter,
     event_batcher: &mut HarnessStreamBatcher,
 ) -> Result<()> {
+    if let HarnessStreamEvent::Eta { step_id, update } = &event {
+        if step_id != invocation_step_id || invocation_step_id != parent_step_id {
+            return Ok(());
+        }
+        if *update == crate::harness_adapters::EtaUpdate::ThresholdReached {
+            metadata.step_mut(step_id)?.eta_threshold_reached = true;
+            store.write_runtime_metadata_preserving_user_fields(metadata)?;
+            return Ok(());
+        }
+    }
     // Auxiliary invocations (e.g. conflict resolution) belong to the live workflow step.
     if let HarnessStreamEvent::RateLimit { step_id, .. } = &mut event {
         if step_id != invocation_step_id {
@@ -3284,7 +3294,7 @@ impl TaskRunner {
             if acp_plan && options.retry_step.as_deref() == Some(&step.id) {
                 options.retry_step = None;
             }
-            let request = HarnessRequest {
+            let mut request = HarnessRequest {
                 harness,
                 harness_role: step.harness_role,
                 step_id: step.id.clone(),
@@ -3328,6 +3338,18 @@ impl TaskRunner {
                     .with_prompt_snapshot(metadata.prompt_snapshot.clone()),
                 ),
             };
+
+            if control.tui_owned && implementation {
+                // Process retries can also carry a prompt with live answers.
+                // Only a structured repair spends the repair budget.
+                request.execution.output.eta_threshold_reached = metadata
+                    .step(&step.id)
+                    .filter(|state| {
+                        retry_input.repair_prompt.is_none()
+                            || state.retry_state.structured_repair_retries_used == 0
+                    })
+                    .map(|step| step.eta_threshold_reached);
+            }
 
             if let Err(error) = self
                 .stop_if_provider_rate_limited(
@@ -4224,17 +4246,6 @@ impl TaskRunner {
                         events_open = false;
                         continue;
                     };
-                    if record_harness_usage_event_for_invocation(
-                        store,
-                        metadata,
-                        &step.id,
-                        &step.id,
-                        invocation_index,
-                        &event,
-                        usage_persisted.as_ref(),
-                    )? {
-                        continue;
-                    }
                     if let HarnessStreamEvent::UserQuestion { step_id, batch } = &event
                         && *step_id == step.id
                     {
@@ -4254,11 +4265,16 @@ impl TaskRunner {
                         pending_live_question = Some(pending);
                         continue;
                     }
-                    record_and_forward_harness_event(
+                    record_harness_invocation_event(
                         store,
-                        control,
+                        metadata,
+                        &step.id,
+                        &step.id,
+                        invocation_index,
                         &step.id,
                         attempt,
+                        control,
+                        usage_persisted.as_ref(),
                         event,
                         stream_capture,
                         &mut stream_formatter,
@@ -8645,6 +8661,7 @@ fn record_and_forward_batched_harness_events(
                 }
             }
             HarnessStreamEvent::UserQuestion { .. }
+            | HarnessStreamEvent::Eta { .. }
             | HarnessStreamEvent::RateLimit { .. }
             | HarnessStreamEvent::Usage { .. } => {}
         }
@@ -8742,6 +8759,7 @@ fn record_and_forward_harness_event(
             )?;
         }
         immediate @ (HarnessStreamEvent::UserQuestion { .. }
+        | HarnessStreamEvent::Eta { .. }
         | HarnessStreamEvent::RateLimit { .. }) => {
             flush_harness_event_formatter(
                 store,
@@ -12464,6 +12482,71 @@ mod tests {
                 chunk: "onetwo".to_owned(),
             }]
         );
+    }
+
+    #[test]
+    fn eta_threshold_is_durable_while_countdown_is_transient() {
+        use crate::harness_adapters::EtaUpdate;
+        let (_temp, root) = temp_utf8_dir();
+        let mut metadata = TaskMetadata::new("test", root.clone(), None, TaskKind::Workflow, 1);
+        let step =
+            read_only_step::<GateResult>("implement", HarnessKind::FakeCodex, Vec::new()).unwrap();
+        metadata.steps.push(StepTaskMetadata::pending(&step));
+        metadata.record_step_execution_start(&step.id, 1, time::OffsetDateTime::now_utc());
+        let store = ArtifactStore::create(&root, &metadata).unwrap();
+        let transcript = store.transcript_path();
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(&transcript, "existing progress").unwrap();
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let control = TaskControl {
+            tui_owned: true,
+            event_sender: Some(sender),
+            ..Default::default()
+        };
+        let mut formatter = CodexJsonlDisplayFormatter::for_harness(HarnessKind::Codex);
+        let mut batcher = HarnessStreamBatcher::default();
+        let mut capture = TranscriptStreamCapture::default();
+        let end = std::time::Instant::now();
+        for update in [
+            EtaUpdate::ThresholdReached,
+            EtaUpdate::Countdown(end),
+            EtaUpdate::Clear,
+        ] {
+            let event = HarnessStreamEvent::Eta {
+                step_id: step.id.clone(),
+                update,
+            };
+            record_harness_invocation_event(
+                &store,
+                &mut metadata,
+                &step.id,
+                &step.id,
+                1,
+                &step.id,
+                1,
+                &control,
+                None,
+                event.clone(),
+                &mut capture,
+                &mut formatter,
+                &mut batcher,
+            )
+            .unwrap();
+            if update == EtaUpdate::ThresholdReached {
+                assert!(events.try_recv().is_err());
+            } else {
+                assert_eq!(events.try_recv().unwrap(), TaskEvent::Harness(event));
+            }
+            let mut saved = store.read_metadata().unwrap();
+            let state = saved.step_mut(&step.id).unwrap();
+            state.reset_for_resume();
+            state.reset_for_retry();
+            assert!(state.eta_threshold_reached);
+            assert_eq!(
+                fs::read_to_string(&transcript).unwrap(),
+                "existing progress"
+            );
+        }
     }
 
     #[test]

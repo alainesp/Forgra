@@ -2323,6 +2323,7 @@ impl TuiApp {
                 let tab_id = if let Some(active) = self.active_tasks.get_mut(&task_key) {
                     active.task_id = Some(task_id);
                     active.task_dir = Some(task_dir);
+                    active.eta_deadline = None;
                     active.rate_limit_started_at = None;
                     active.last_activity_at = Some(OffsetDateTime::now_utc());
                     active.tab_id
@@ -2364,6 +2365,7 @@ impl TuiApp {
                     });
                 let tab_id = if let Some(active) = self.active_tasks.get_mut(&task_key) {
                     active.task_id = Some(task_id);
+                    active.eta_deadline = None;
                     active.rate_limit_started_at = None;
                     active.last_activity_at = Some(OffsetDateTime::now_utc());
                     if active.task_dir.is_none() {
@@ -2385,6 +2387,24 @@ impl TuiApp {
                 self.refresh_tasks();
                 if worktree.is_some() {
                     self.refresh_project_state();
+                }
+                return;
+            }
+            TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Eta {
+                step_id,
+                update,
+            }) => {
+                use crate::harness_adapters::EtaUpdate;
+                if let Some(active) = self.active_tasks.get_mut(&task_key)
+                    && active.phase == ActiveTaskPhase::Running
+                    && !active.worker_exited
+                    && !active.cancellation_token.is_cancelled()
+                    && active.semantic_transcript.accepts_step(&step_id)
+                {
+                    active.eta_deadline = match update {
+                        EtaUpdate::Countdown(end) => Some(end),
+                        EtaUpdate::Clear | EtaUpdate::ThresholdReached => None,
+                    };
                 }
                 return;
             }
@@ -2433,6 +2453,7 @@ impl TuiApp {
             }) => {
                 let user_question = batch.first;
                 if let Some(active) = self.active_tasks.get_mut(&task_key) {
+                    active.eta_deadline = None;
                     active.rate_limit_started_at = None;
                     active.last_activity_at = Some(OffsetDateTime::now_utc());
                     if let Some(task_id) = active.task_id {
@@ -3188,6 +3209,7 @@ fn task_event_batch_bytes(event: &TaskEvent) -> usize {
             .saturating_add(std::mem::size_of::<StepUsageMetrics>()),
         TaskEvent::Harness(
             crate::harness_adapters::HarnessStreamEvent::UserQuestion { .. }
+            | crate::harness_adapters::HarnessStreamEvent::Eta { .. }
             | crate::harness_adapters::HarnessStreamEvent::RateLimit { .. },
         )
         | TaskEvent::Started { .. }

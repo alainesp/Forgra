@@ -1039,6 +1039,7 @@ mod tests {
             latest_harness_invocation: invocation,
             usage,
             request_usage: Vec::new(),
+            eta_threshold_reached: false,
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,

@@ -409,6 +409,8 @@ pub struct StepTaskMetadata {
     pub mode: StepMode,
     pub status: StepStatus,
     pub attempts: u32,
+    #[serde(default)]
+    pub eta_threshold_reached: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<Utf8PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -447,6 +449,7 @@ impl StepTaskMetadata {
             mode: step.mode,
             status: StepStatus::Pending,
             attempts: 0,
+            eta_threshold_reached: false,
             worktree: None,
             artifact: None,
             patch: None,

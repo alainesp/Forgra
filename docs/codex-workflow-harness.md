@@ -70,6 +70,18 @@ After observation, encode the smallest deterministic protocol fixture and focuse
 - Every app-server is attached to the kill-on-close process-tree container at spawn. Explicit worker shutdown terminates the entire descendant tree, waits for process exit and stderr closure, and reports failure if app-server shutdown does not complete within five seconds. The worker wrapper allows five additional seconds only for the app-server shutdown result to reach the caller. Bounded command timeout and cancellation likewise wait for termination before a retry can begin, so validation descendants cannot retain executable or artifact locks.
 - Task dependencies, labels, tracker source, and subtask state belong to task metadata, not the Codex adapter.
 
+## Implement ETA steering
+
+The TUI scheduler marks its workflow runs. The task runner supplies the saved `eta_threshold_reached` flag only for an original Implement request or a new implementation attempt. An absent capability leaves the timer disabled. A provider that supports mid-turn input starts [EtaController](../src/harness_adapters/eta.rs) after sending the primary prompt, services its deadline in the receive loop and pauses it during provider waits. Idle recovery and cancellation retain their own deadlines. No background sender owns a session.
+
+Codex writes [turn/steer](https://developers.openai.com/codex/app-server/#steer-an-active-turn) with the current thread and expected turn ID. The active loop consumes the acknowledgement alongside usage, requests and completion. It filters agent deltas, completed items and turn snapshots before transcript emission and final extraction. Questions discovered in the completed turn pause the clocks until the follow-up starts. When the first check and idle heartbeat coincide, Forgra records the threshold before attempting recovery so a replacement process can request an estimate immediately.
+
+Antigravity sends another ACP `session/prompt` on the same session. The primary RPC can finish before the implementation result arrives. Once that RPC ends and the adapter has a JSON result, including a fenced result, Forgra keeps it and allows up to two seconds for outstanding ETA usage. Late steering replies cannot replace the result or extend this deadline. Steering acknowledgements do not reset idle recovery.
+
+Only a separate JSON object with the outstanding `forgra_eta` ID and an unsigned integer `remaining_minutes` updates the countdown. The filter recognizes object boundaries across fragments, including adjacent estimates and results without a newline. It removes stale, duplicate and malformed tagged objects. A declined steer disables checks for that attempt. An ETA-only completion gets one same-session continuation with the original output requirements, even after earlier commentary. Normal validation handles its result. Keep steering text out of workflow prompts, transcripts and artifacts. Preserve provider accounting and redacted diagnostics.
+
+The runner saves the first threshold event in the step metadata. Countdown deadlines and clears travel through `HarnessStreamEvent::Eta` to the active task and never enter the saved transcript. See [dashboard behavior](tui.md#implement-estimates).
+
 ## Overrides and resume
 
 `.forgra/config.json` Codex profiles may set `codex_sandbox` to `read_only`, `workspace_write`, or `danger_full_access`. The field is rejected on non-Codex profiles. When omitted, Forgra derives sandbox policy from step permissions.

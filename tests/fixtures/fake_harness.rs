@@ -324,6 +324,46 @@ fn run_fake_codex_app_server(mode: &str) {
                 requested_effort_json
             )
             .unwrap();
+        } else if line.contains("\"method\":\"turn/steer\"") {
+            assert!(line.contains(r#""threadId":"thread_fake""#));
+            assert!(line.contains(r#""expectedTurnId":"turn_fake_1""#));
+            if mode == "eta-declined" {
+                println!(r#"{{"id":{id},"error":{{"code":-32601,"message":"unsupported"}}}}"#);
+            } else {
+                println!(r#"{{"id":{id},"result":{{"turnId":"turn_fake_1"}}}}"#);
+                let check = line
+                    .split_once(r#"\"forgra_eta\":\""#)
+                    .unwrap()
+                    .1
+                    .split('\\')
+                    .next()
+                    .unwrap();
+                let reply = format!(r#"{{"forgra_eta":"{check}","remaining_minutes":3}}"#);
+                if mode == "eta-only" {
+                    println!(r#"{{"method":"item/completed","params":{{"item":{{"type":"agentMessage","phase":"commentary","text":"Working on it."}}}}}}"#);
+                }
+                for piece in [&reply[..6], &reply[6..]] {
+                    println!(
+                        r#"{{"method":"item/agentMessage/delta","params":{{"itemId":"progress","delta":{}}}}}"#,
+                        json_string(piece)
+                    );
+                }
+                let text = json_string(&reply);
+                println!(
+                    r#"{{"method":"item/completed","params":{{"item":{{"type":"agentMessage","phase":"commentary","text":{text}}}}}}}"#
+                );
+                if mode == "eta-summary" {
+                    write_async_plan_turn("async-summary", 1, &line, false);
+                    continue;
+                }
+                if mode == "eta-only" {
+                    println!(
+                        r#"{{"method":"turn/completed","params":{{"turn":{{"id":"turn_fake_1","status":"completed","items":[{{"type":"agentMessage","text":{text}}}]}}}}}}"#
+                    );
+                    continue;
+                }
+            }
+            write_success_codex_turn(&mut stdout, mode, "turn_fake_1");
         } else if line.contains("\"method\":\"thread/read\"") {
             if mode == "codex-app-heartbeat-rate-limit" {
                 write_rate_limit_turn(Some(&id));
@@ -468,6 +508,19 @@ fn run_fake_codex_app_server(mode: &str) {
             )
             .unwrap();
             stdout.flush().unwrap();
+            if mode.starts_with("eta-") {
+                if turn_start_count == 1 {
+                    continue;
+                }
+                assert_eq!(turn_start_count, 2);
+                if mode == "eta-summary" {
+                    assert!(line.contains("Summary only?"));
+                } else {
+                    assert_eq!(mode, "eta-only");
+                    assert!(line.contains("Continue the original Implement"));
+                }
+                assert!(line.contains(r#""threadId":"thread_fake""#));
+            }
             if mode == "exit-mid-turn" {
                 eprintln!("fake codex exited mid-turn");
                 std::process::exit(42);

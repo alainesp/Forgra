@@ -485,6 +485,10 @@ fn fingerprint(dialog: &AcpDialog, request: &HarnessRequest) -> Option<String> {
 }
 
 impl Host for WorkflowHost<'_> {
+    fn start_eta(&self) -> super::eta::EtaController {
+        super::eta::EtaController::start(self.request)
+    }
+
     fn live_usage(&self) -> Option<acp::live_usage::LiveUsageHandle> {
         self.request.execution.output.live_acp_usage.clone()
     }
@@ -883,14 +887,7 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
         match request.output_format {
             StepArtifactFormat::Markdown => Some(HarnessOutput::Markdown(result.text.clone())),
             StepArtifactFormat::Json => {
-                let text = result.text.trim();
-                let text = text
-                    .strip_prefix("```json")
-                    .and_then(|s| s.strip_suffix("```"))
-                    .unwrap_or(text);
-                serde_json::from_str(text.trim())
-                    .ok()
-                    .map(HarnessOutput::Json)
+                acp::parse_json_output(&result.text).map(HarnessOutput::Json)
             }
         }
     };

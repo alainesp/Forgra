@@ -30,6 +30,7 @@ pub(in crate::tui) struct DashboardCard {
     task_id: Option<Uuid>,
     action_selection: TaskCardSelection,
     queued_active_fallback: bool,
+    eta_deadline: Option<Instant>,
     aggregate_metadata: DashboardAggregateMetadata,
     running: bool,
     done: bool,
@@ -894,12 +895,20 @@ impl TuiApp {
                 card,
                 render_parts.step_rows.as_deref(),
             );
-            frame.render_widget(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(border_style),
-                card_area,
-            );
+            let mut border = Block::default()
+                .borders(Borders::ALL)
+                .border_style(border_style);
+            if card.running
+                && let Some(end) = card.eta_deadline
+                && let Some(label) = eta_label(
+                    eta_minutes(end, Instant::now()),
+                    card_area.width,
+                    self.palette,
+                )
+            {
+                border = border.title_bottom(label);
+            }
+            frame.render_widget(border, card_area);
             let body = SelectableTextBody::from_exact_text(
                 Text::from(render_parts.lines.clone()),
                 usize::from(card_inner.width),
@@ -972,6 +981,11 @@ impl TuiApp {
             format!("{:?}", active.phase).hash(&mut hasher);
             active.pending_live_question.is_some().hash(&mut hasher);
             active.queued_live_questions.len().hash(&mut hasher);
+            active.eta_deadline.hash(&mut hasher);
+            active
+                .eta_deadline
+                .map(|end| eta_minutes(end, now))
+                .hash(&mut hasher);
             // Visible dashboard animation ticks reuse the frame within a retry second.
             if let Some(start) = active.rate_limit_started_at {
                 now.saturating_duration_since(start)
@@ -1594,6 +1608,7 @@ impl TuiApp {
             favorite: false,
             queue_presentation: None,
             task_id: Some(record.id),
+            eta_deadline: None,
             action_selection: TaskCardSelection::Session(record.id),
             queued_active_fallback: false,
             aggregate_metadata: DashboardAggregateMetadata::from_parts(vec![
@@ -1652,6 +1667,7 @@ impl TuiApp {
                         queue_presentation: recent
                             .and_then(|run| self.task_delivery_queue_presentation_for_run(run)),
                         task_id: active.task_id,
+                        eta_deadline: active.eta_deadline,
                         action_selection: TaskCardSelection::Active(*task_key),
                         queued_active_fallback,
                         aggregate_metadata: match recent {
@@ -1763,6 +1779,10 @@ impl TuiApp {
                 favorite: snapshot.parent.metadata.favorite,
                 queue_presentation: self.task_delivery_queue_presentation_for_run(snapshot.parent),
                 task_id: Some(snapshot.display.metadata.id),
+                eta_deadline: indexes
+                    .active_for_run(snapshot.display.metadata.id)
+                    .filter(|_| feed == DashboardTaskFeed::Dashboard)
+                    .and_then(|(_, active)| active.eta_deadline),
                 action_selection: snapshot.action_selection,
                 queued_active_fallback: false,
                 aggregate_metadata: self.dashboard_card_aggregate_metadata(
@@ -3632,6 +3652,23 @@ fn dashboard_action_segment(action: DashboardCardAction, mode: IconMode) -> Stri
     )
 }
 
+fn eta_minutes(end: Instant, now: Instant) -> u128 {
+    end.saturating_duration_since(now)
+        .as_nanos()
+        .div_ceil(60_000_000_000)
+}
+
+fn eta_label(minutes: u128, width: u16, palette: ThemePalette) -> Option<Line<'static>> {
+    let (label, color) = if minutes == 0 {
+        (" ETA overdue ".to_owned(), palette.warning)
+    } else {
+        (format!(" ETA ~{minutes}m "), palette.muted)
+    };
+    // Leave both corners and a border cell on either side intact.
+    (label.len() + 4 <= usize::from(width))
+        .then(|| Line::from(Span::styled(label, Style::default().fg(color))).right_aligned())
+}
+
 fn dashboard_card_border_style_for_queue_presentation(
     presentation: TaskDeliveryQueuePresentation,
     run: Option<&RecentTask>,
@@ -5357,6 +5394,18 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
 
+    #[test]
+    fn dashboard_eta_rounds_up_warns_on_expiry_and_fits_between_corners() {
+        let palette = ThemePalette::default_theme();
+        let now = Instant::now();
+        assert_eq!(eta_minutes(now, now), 0);
+        assert_eq!(eta_minutes(now + Duration::from_millis(60_001), now), 2);
+        assert!(eta_label(0, 12, palette).is_none());
+        let overdue = eta_label(0, 40, palette).unwrap();
+        assert_eq!(overdue.spans[0].style.fg, Some(palette.warning));
+        assert_eq!(overdue.alignment, Some(ratatui::layout::Alignment::Right));
+    }
+
     fn dashboard_test_task(root: &Utf8Path, title: &str, status: TaskStatus) -> RecentTask {
         let mut metadata =
             TaskMetadata::new(title, root.to_path_buf(), None, TaskKind::Workflow, 1);
@@ -5880,6 +5929,7 @@ mod tests {
                 latest_harness_invocation: None,
                 usage: StepUsageMetrics::default(),
                 request_usage: Vec::new(),
+                eta_threshold_reached: false,
                 retry_state: Default::default(),
                 error: None,
                 accumulated_elapsed_ms: 0,
@@ -6038,6 +6088,7 @@ mod tests {
                 latest_harness_invocation: None,
                 usage: StepUsageMetrics::default(),
                 request_usage: Vec::new(),
+                eta_threshold_reached: false,
                 retry_state: Default::default(),
                 error: None,
                 accumulated_elapsed_ms: 0,
@@ -6356,6 +6407,7 @@ mod tests {
             favorite: false,
             queue_presentation: None,
             task_id: None,
+            eta_deadline: None,
             action_selection: TaskCardSelection::Recent(Uuid::from_u128(1)),
             queued_active_fallback: false,
             aggregate_metadata: dashboard_aggregate_metadata(

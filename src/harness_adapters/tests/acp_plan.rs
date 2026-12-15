@@ -490,6 +490,7 @@ async fn acp_plan_cancel_while_waiting_does_not_submit_or_restart() -> Result<()
     let live = LiveUsageStore::default();
     let control = TaskControl {
         live_acp_usage: Some(live.clone()),
+        tui_owned: true,
         cancellation_token: cancel.clone(),
         event_sender: Some(events),
         live_answer_receiver: Some(Arc::new(tokio::sync::Mutex::new(receiver))),

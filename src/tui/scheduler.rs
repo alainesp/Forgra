@@ -768,6 +768,7 @@ impl TuiApp {
             active.live_answer_sender = Some(live_answer_sender);
         }
         let control = TaskControl {
+            tui_owned: true,
             live_acp_usage: Some(self.live_acp_usage.clone()),
             cancellation_token: token,
             event_sender: Some(event_tx),

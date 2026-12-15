@@ -8,6 +8,7 @@ pub(super) struct ActiveTask {
     pub(super) task_id: Option<Uuid>,
     pub(super) task_dir: Option<Utf8PathBuf>,
     pub(super) last_activity_at: Option<OffsetDateTime>,
+    pub(super) eta_deadline: Option<Instant>,
     pub(super) rate_limit_started_at: Option<Instant>,
     pub(super) workflow_id: String,
     pub(super) prompt: Option<String>,
@@ -303,6 +304,7 @@ impl ActiveTask {
             task_id: Some(task_id),
             task_dir: Some(task_dir),
             last_activity_at: None,
+            eta_deadline: None,
             rate_limit_started_at: None,
             workflow_id,
             prompt,
@@ -324,6 +326,7 @@ impl ActiveTask {
     }
 
     pub(super) fn cancel(&mut self) {
+        self.eta_deadline = None;
         self.rate_limit_started_at = None;
         self.cancellation_token.cancel();
     }

@@ -799,6 +799,14 @@ impl CodexAppServerClient {
         .await
     }
 
+    // Leave the acknowledgement to the active turn loop. A steer can race
+    // with an approval request, usage update, or turn completion.
+    pub(crate) async fn begin_turn_steer(&mut self, params: Value) -> Result<u64> {
+        let id = self.next_request_id();
+        self.write_request(id, "turn/steer", Some(params)).await?;
+        Ok(id)
+    }
+
     // The workflow must still consume notifications (including usage and the
     // terminal turn) that can precede the interrupt acknowledgement.
     pub(crate) async fn begin_turn_interrupt(

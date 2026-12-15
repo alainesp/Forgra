@@ -10,6 +10,12 @@ use crate::workflows::types::HarnessKind;
 
 #[async_trait]
 pub trait HarnessAdapter: Send + Sync {
+    /// Opt in only when the provider can steer an existing session and
+    /// separate the replies from workflow output in its receive loop.
+    fn supports_mid_turn_messages(&self) -> bool {
+        false
+    }
+
     async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse>;
 }
 
@@ -34,12 +40,15 @@ impl HarnessAdapterMap {
         self.adapters.insert(kind.real_kind(), adapter);
     }
 
-    pub async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+    pub async fn execute(&self, mut request: HarnessRequest) -> Result<HarnessResponse> {
         let kind = request.harness;
         let adapter = self
             .adapters
             .get(&kind.real_kind())
             .ok_or_else(|| anyhow!("no adapter registered for {}", kind.display_name()))?;
+        if !adapter.supports_mid_turn_messages() {
+            request.execution.output.eta_threshold_reached = None;
+        }
         adapter.execute(request).await
     }
 }
@@ -66,6 +75,7 @@ mod tests {
     #[async_trait]
     impl HarnessAdapter for RecordingAdapter {
         async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+            assert!(request.execution.output.eta_threshold_reached.is_none());
             self.calls
                 .lock()
                 .expect("recording adapter calls lock")
@@ -108,6 +118,16 @@ mod tests {
             options: HarnessOptions::default(),
             execution: HarnessExecution::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn eta_is_opt_in_for_adapters() {
+        let mut map = HarnessAdapterMap::new();
+        let (_, adapter) = recording_adapter("unsupported");
+        map.insert(HarnessKind::Codex, adapter);
+        let mut input = request(HarnessKind::Codex);
+        input.execution.output.eta_threshold_reached = Some(true);
+        assert_eq!(map.execute(input).await.unwrap().stdout, "unsupported");
     }
 
     #[tokio::test]

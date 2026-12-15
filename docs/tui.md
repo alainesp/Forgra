@@ -132,6 +132,14 @@ Closing an active-task tab detaches the view only. Stopping queued/running work 
 
 Dashboard automatic archiving uses `TaskMetadata.updated_at`. Only completed, delivery-complete tasks age out: either a git commit/publication is recorded or the task has no patch requiring delivery. Patch-ready, undelivered completion stays on Dashboard regardless of age.
 
+### Implement estimates
+
+After 10 active minutes of Implement, Forgra asks Codex or Antigravity for an estimate in the running session. It asks again every 10 active minutes, even if you close the task tab or leave the dashboard. This runs automatically for workflows started or resumed by the TUI. Estimates are model predictions and may use additional provider tokens. They exclude Checks, Review and Git. Chats, CLI runs, automation and output repair attempts skip these requests.
+
+The bottom-right border of a dashboard card shows the latest estimate, rounded up to whole minutes (for example, `ETA ~12m`). At zero it shows `ETA overdue` until a refresh or removal. A grouped card follows its displayed child. The label stays blank until an estimate arrives and disappears if the card is too narrow. One missed refresh keeps the old countdown until the next check is due.
+
+Questions, approvals and provider rate-limit waits pause both clocks and hide the label. Leaving Implement clears the estimate. Once a step has reached the 10-minute threshold, each new attempt requests a fresh estimate immediately, including after rework or a restart. Earlier tasks without the flag start with a fresh interval.
+
 ## Interaction safety
 
 - Handle keyboard actions only for key-press events, never release or repeat events.

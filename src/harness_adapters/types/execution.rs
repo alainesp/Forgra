@@ -27,8 +27,19 @@ impl Default for HarnessTerminalSize {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EtaUpdate {
+    ThresholdReached,
+    Countdown(Instant),
+    Clear,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HarnessStreamEvent {
+    Eta {
+        step_id: String,
+        update: EtaUpdate,
+    },
     /// A live retry wait. None clears the wait without recording transcript output.
     RateLimit {
         step_id: String,
@@ -164,6 +175,8 @@ impl Default for HarnessExecutionControl {
 
 #[derive(Debug, Clone, Default)]
 pub struct HarnessExecutionOutput {
+    /// Only set for TUI-owned Implement attempts eligible for steering.
+    pub(crate) eta_threshold_reached: Option<bool>,
     pub event_sender: Option<mpsc::UnboundedSender<HarnessStreamEvent>>,
     pub(crate) live_acp_usage: Option<crate::acp::live_usage::LiveUsageHandle>,
     pub(crate) usage_persisted: Option<watch::Receiver<()>>,
@@ -182,6 +195,7 @@ impl HarnessExecutionOutput {
         Self {
             event_sender,
             live_acp_usage: None,
+            eta_threshold_reached: None,
             usage_persisted: None,
             stdout_log_path,
             stderr_log_path,

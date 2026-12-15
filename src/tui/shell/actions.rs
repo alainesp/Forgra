@@ -1,6 +1,6 @@
 use super::*;
 
-const PROJECT_REFRESH_STALE_WARNING_AFTER: Duration = Duration::from_secs(10);
+const PROJECT_REFRESH_STALE_WARNING_AFTER: Duration = Duration::from_secs(30);
 
 impl TuiApp {
     pub(in crate::tui) fn confirm_prune_idle_worktrees(&mut self) {
@@ -611,7 +611,10 @@ impl TuiApp {
             return false;
         }
         pending.warned_stale = true;
-        self.project_warning = Some("Project refresh is still running after 10s".to_owned());
+        self.project_warning = Some(format!(
+            "Project refresh is still running after {}s",
+            PROJECT_REFRESH_STALE_WARNING_AFTER.as_secs()
+        ));
         true
     }
 

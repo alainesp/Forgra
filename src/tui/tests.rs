@@ -8123,12 +8123,17 @@ fn async_project_refresh_discards_stale_results_and_gates_pending_worker() {
     );
     let (tx, _rx) = mpsc::unbounded_channel();
     assert!(!app.start_project_refresh_worker_if_needed(&tx, Instant::now()));
-    assert!(app.service_project_refresh_stale_warning(started_at + Duration::from_secs(11)));
-    assert!(
-        app.project_warning
-            .as_deref()
-            .is_some_and(|warning| warning.contains("still running"))
+
+    let warning_at = started_at + Duration::from_secs(30);
+    assert!(!app.service_project_refresh_stale_warning(warning_at - Duration::from_millis(1)));
+    assert!(app.project_warning.is_none());
+    assert!(app.service_project_refresh_stale_warning(warning_at));
+    assert_eq!(
+        app.project_warning.take().as_deref(),
+        Some("Project refresh is still running after 30s")
     );
+    assert!(!app.service_project_refresh_stale_warning(warning_at + Duration::from_secs(5)));
+    assert!(app.project_warning.is_none());
 }
 
 #[test]

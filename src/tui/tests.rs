@@ -8924,6 +8924,18 @@ fn live_codex_approval_uses_first_line_as_title() {
     );
 }
 
+fn assert_dashboard_connector_below(buffer: &Buffer, card: Rect, expected: &str) {
+    let x = card.x + card.width / 2;
+    let y = card.bottom();
+    assert_eq!(buffer_column_text(buffer, y, x, 2), expected, "{card:?}");
+    for row in [y, y + 1] {
+        let cell = &buffer[(x, row)];
+        assert_eq!(cell.fg, buffer[(card.x, card.y)].fg);
+        assert!(cell.modifier.contains(Modifier::BOLD));
+        assert!(!cell.modifier.contains(Modifier::DIM));
+    }
+}
+
 #[test]
 fn waiting_user_question_anchors_to_dashboard_card_and_preserves_card_colors() {
     let (_temp, root) = temp_root();
@@ -8958,18 +8970,7 @@ fn waiting_user_question_anchors_to_dashboard_card_and_preserves_card_colors() {
     let tasks_heading = text_position(&buffer, "Tasks").unwrap();
     assert_eq!(buffer[tasks_heading].fg, app.palette.muted);
     assert!(buffer[tasks_heading].modifier.contains(Modifier::DIM));
-    let connector_x = card.area.x.saturating_add(card.area.width / 2);
-    let connector_start = card.area.y.saturating_add(card.area.height);
-    assert!(
-        (connector_start..option.y).any(|y| buffer[(connector_x, y)].symbol() == "|"),
-        "{}",
-        buffer_column_text(
-            &buffer,
-            connector_start,
-            connector_x,
-            option.y.saturating_sub(connector_start)
-        )
-    );
+    assert_dashboard_connector_below(&buffer, card.area, "^|");
 }
 
 #[test]
@@ -9000,20 +9001,9 @@ fn waiting_user_question_near_first_row_right_dashboard_card_chooses_below() {
         |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == run.metadata.id),
     );
     let option = app.layout.user_question_option_hits[0].area;
-    let connector_x = card.area.x.saturating_add(card.area.width / 2);
-    let connector_start = card.area.y.saturating_add(card.area.height);
 
     assert!(option.y > card.area.y.saturating_add(card.area.height));
-    assert!(
-        (connector_start..option.y).any(|y| buffer[(connector_x, y)].symbol() == "│"),
-        "{}",
-        buffer_column_text(
-            &buffer,
-            connector_start,
-            connector_x,
-            option.y.saturating_sub(connector_start)
-        )
-    );
+    assert_dashboard_connector_below(&buffer, card.area, "↑│");
 }
 
 #[test]
@@ -9035,14 +9025,15 @@ fn plan_approval_dialog_anchors_and_keeps_controls_visible() {
     app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
 
     let height = 32;
-    let _buffer = render_to_buffer(&mut app, 260, height);
+    let buffer = render_to_buffer(&mut app, 260, height);
     let card = main_hit(
         &app,
         |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == run.metadata.id),
     );
     let body = app.layout.approval_body_hit.as_ref().unwrap();
 
-    assert!(body.dialog_area.y > card.area.y.saturating_add(card.area.height));
+    assert_eq!(body.dialog_area.y, card.area.bottom() + 2);
+    assert_dashboard_connector_below(&buffer, card.area, "↑│");
     assert!(body.dialog_area.x.saturating_add(body.dialog_area.width) <= 260);
     assert!(body.dialog_area.y.saturating_add(body.dialog_area.height) <= height);
     for button in &app.layout.approval_button_hits {
@@ -9090,7 +9081,7 @@ fn approval_dialog_below_first_row_right_card_keeps_buttons_inside() {
         app.recent_tasks.push(run.clone());
         app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
 
-        let _ = render_to_buffer(&mut app, 520, 32);
+        let buffer = render_to_buffer(&mut app, 520, 32);
         let card = main_hit(
             &app,
             |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == run.metadata.id),
@@ -9101,6 +9092,7 @@ fn approval_dialog_below_first_row_right_card_keeps_buttons_inside() {
             body.dialog_area.y > card.area.y.saturating_add(card.area.height),
             "{step}"
         );
+        assert_dashboard_connector_below(&buffer, card.area, "↑│");
         for button in &app.layout.approval_button_hits {
             assert!(point_in_rect(
                 button.area.x,
@@ -9231,7 +9223,7 @@ fn run_confirmation_near_first_row_left_dashboard_card_chooses_below() {
         },
     ));
 
-    let _ = render_to_buffer(&mut app, 220, 40);
+    let buffer = render_to_buffer(&mut app, 220, 40);
     let card = main_hit(
         &app,
         |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == run.metadata.id),
@@ -9239,6 +9231,7 @@ fn run_confirmation_near_first_row_left_dashboard_card_chooses_below() {
     let confirm = confirmation_button_hit(&app, ConfirmationButton::Confirm);
 
     assert!(confirm.area.y > card.area.y.saturating_add(card.area.height));
+    assert_dashboard_connector_below(&buffer, card.area, "↑│");
 }
 
 #[test]
@@ -9269,6 +9262,61 @@ fn run_confirmation_near_first_row_right_dashboard_card_chooses_below() {
     let confirm = confirmation_button_hit(&app, ConfirmationButton::Confirm);
 
     assert!(confirm.area.y > card.area.y.saturating_add(card.area.height));
+}
+
+#[test]
+fn interactive_session_cleanup_confirmation_points_to_dashboard_card() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "Completed chat".to_owned(),
+        root,
+        None,
+        Vec::new(),
+        Vec::new(),
+        0,
+    );
+    record.mark_terminal(InteractiveSessionStatus::Completed);
+    let owner = TaskCardSelection::Session(record.id);
+    app.interactive_sessions = vec![record];
+    app.selected_task_card = Some(owner);
+    app.confirm_cleanup_selected_run();
+
+    let buffer = render_to_buffer(&mut app, 220, 40);
+    let card = main_hit(
+        &app,
+        |kind| matches!(kind, MainContentHitKind::DashboardCard(selection) if *selection == owner),
+    );
+    assert_dashboard_connector_below(&buffer, card.area, "↑│");
+}
+
+#[test]
+fn archived_task_confirmation_keeps_plain_connector_with_dashboard_visible() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let mut run = dashboard_recent_task(&root, "archived owner", TaskStatus::Completed);
+    run.metadata.updated_at = OffsetDateTime::now_utc() - time::Duration::hours(24);
+    let task_id = run.metadata.id;
+    app.recent_tasks = vec![run];
+    app.open_core_tab(MainView::ArchivedTasks);
+    render_to_buffer(&mut app, 320, 40);
+    app.split_active_pane_right();
+    assert!(app.dashboard_visible_in_any_pane());
+    app.confirmation = Some((
+        "Confirm cleanup?".to_owned(),
+        ConfirmAction::CleanupSelected { task_id },
+    ));
+
+    let buffer = render_to_buffer(&mut app, 320, 40);
+    let card = main_hit_with_scope(&app, TaskDetailHitScope::ArchivedTasks, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == task_id
+        )
+    });
+    let x = card.area.x + card.area.width / 2;
+    assert_eq!(buffer_column_text(&buffer, card.area.bottom(), x, 2), "││");
 }
 
 #[test]
@@ -9405,22 +9453,8 @@ fn anchored_run_dialog_prefers_focused_dashboard_pane() {
             .contains(Modifier::DIM)
     );
     let option = app.layout.user_question_option_hits[0].area;
-    let connector_x = focused_card
-        .area
-        .x
-        .saturating_add(focused_card.area.width / 2);
-    let connector_start = focused_card.area.y.saturating_add(focused_card.area.height);
-    assert!(option.y > connector_start);
-    assert!(
-        (connector_start..option.y).any(|y| buffer[(connector_x, y)].symbol() == "│"),
-        "{}",
-        buffer_column_text(
-            &buffer,
-            connector_start,
-            connector_x,
-            option.y.saturating_sub(connector_start)
-        )
-    );
+    assert!(option.y > focused_card.area.bottom());
+    assert_dashboard_connector_below(&buffer, focused_card.area, "↑│");
 }
 
 #[test]
@@ -14128,7 +14162,15 @@ fn current_session_step_error_renders_failure_dialog_and_enter_opens_step_output
 
     finish_task_ok(&mut app, task_key, task_id, task_dir, TaskStatus::Failed);
     show_dashboard_for_modal(&mut app);
-    let text = render_to_text(&mut app, 120, 32);
+    let buffer = render_to_buffer(&mut app, 120, 32);
+    let text = buffer_to_text(&buffer);
+    let card = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == task_id
+        )
+    });
+    assert_dashboard_connector_below(&buffer, card.area, "↑│");
 
     assert!(text.contains("Step failed"), "{text}");
     assert!(text.contains("Reason"), "{text}");
@@ -14799,24 +14841,8 @@ async fn completed_ask_run_enqueues_and_renders_markdown_result_dialog() {
     assert!(text.contains("markdown bullet"), "{text}");
     assert!(text.contains("[ View Artifacts ]"), "{text}");
     assert!(text.contains("[ Close ]"), "{text}");
-    assert!(
-        body.dialog_area.y > owner_card.area.y.saturating_add(owner_card.area.height),
-        "card: {:?}, dialog: {:?}",
-        owner_card.area,
-        body.dialog_area
-    );
-    let connector_x = owner_card.area.x.saturating_add(owner_card.area.width / 2);
-    let connector_start = owner_card.area.y.saturating_add(owner_card.area.height);
-    assert!(
-        (connector_start..body.dialog_area.y).any(|y| buffer[(connector_x, y)].symbol() == "|"),
-        "{}",
-        buffer_column_text(
-            &buffer,
-            connector_start,
-            connector_x,
-            body.dialog_area.y.saturating_sub(connector_start)
-        )
-    );
+    assert_eq!(body.dialog_area.y, owner_card.area.bottom() + 2);
+    assert_dashboard_connector_below(&buffer, owner_card.area, "^|");
     assert_ne!(
         body.dialog_area,
         centered_rect(
@@ -27597,6 +27623,8 @@ fn worktree_footer_click_anchors_prune_confirmation_near_footer() {
     let cancel = confirmation_button_hit(&app, ConfirmationButton::Cancel);
     assert!(confirm.area.y < footer_y);
     assert!(cancel.area.y < footer_y);
+    let x = footer_hit.area.x + footer_hit.area.width / 2;
+    assert_eq!(buffer_column_text(&buffer, footer_y - 2, x, 2), "││");
 
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
@@ -54389,7 +54417,16 @@ fn hidden_codex_session_question_restores_when_focusing_session_pane() {
             answer_sender: mpsc::unbounded_channel().0,
         },
     );
-    render_to_text(&mut app, 120, 30);
+    let buffer = render_to_buffer(&mut app, 320, 30);
+    let pane = app
+        .layout
+        .pane_hits
+        .iter()
+        .find(|hit| hit.tab_id == Some(tab_id))
+        .expect("chat pane")
+        .content;
+    let y = pane.y + pane.height / 2;
+    assert_eq!(buffer_row_text(&buffer, y, pane.x - 2, 2), "──");
     app.handle_key(
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
         &app_tx,

@@ -680,6 +680,7 @@ impl TuiApp {
         let card_cell = &frame.buffer_mut()[(card_area.x, card_area.y)];
         Some(DialogAnchor {
             card_area,
+            ownership_arrow: scope == TaskDetailHitScope::Dashboard,
             connector_style: Style::default()
                 .fg(card_cell.fg)
                 .add_modifier(Modifier::BOLD),
@@ -707,6 +708,7 @@ impl TuiApp {
         let card_cell = &frame.buffer_mut()[(card_area.x, card_area.y)];
         Some(DialogAnchor {
             card_area,
+            ownership_arrow: false,
             connector_style: Style::default()
                 .fg(card_cell.fg)
                 .add_modifier(Modifier::BOLD),
@@ -729,6 +731,7 @@ impl TuiApp {
         let card_cell = &frame.buffer_mut()[(card_area.x, card_area.y)];
         Some(DialogAnchor {
             card_area,
+            ownership_arrow: false,
             connector_style: Style::default()
                 .fg(card_cell.fg)
                 .add_modifier(Modifier::BOLD),

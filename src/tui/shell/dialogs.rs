@@ -8,7 +8,7 @@ use crate::user_questions::{
     user_question_answer_payload, user_question_option_is_recommended,
 };
 use crate::workflows::types::{ImplementationFileLineStats, ReviewImpact};
-use ratatui::buffer::CellWidth;
+use ratatui::buffer::{Buffer, CellWidth};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -2388,34 +2388,42 @@ fn dialog_connector_rects(anchor: Rect, popup: Rect) -> Vec<Rect> {
 }
 
 fn render_dialog_connector(
-    frame: &mut Frame<'_>,
+    buffer: &mut Buffer,
     rects: &[Rect],
-    style: Style,
+    anchor: &DialogAnchor,
     icon_mode: IconMode,
 ) {
+    let ascii = icon_mode == IconMode::Ascii;
     for rect in rects {
-        let symbol = if rect.width > rect.height {
-            if icon_mode == IconMode::Ascii {
-                "-"
-            } else {
-                "─"
-            }
-        } else {
-            if icon_mode == IconMode::Ascii {
-                "|"
-            } else {
-                "│"
-            }
+        let line = match (rect.width > rect.height, ascii) {
+            (true, true) => "-",
+            (true, false) => "─",
+            (false, true) => "|",
+            (false, false) => "│",
         };
-        let x_end = rect.x.saturating_add(rect.width);
-        let y_end = rect.y.saturating_add(rect.height);
-        for y in rect.y..y_end {
-            for x in rect.x..x_end {
-                let cell = &mut frame.buffer_mut()[(x, y)];
-                cell.set_symbol(symbol);
-                cell.set_style(style);
+        for y in rect.y..rect.bottom() {
+            for x in rect.x..rect.right() {
+                buffer[(x, y)]
+                    .set_symbol(line)
+                    .set_style(anchor.connector_style);
             }
         }
+        if !anchor.ownership_arrow || rect.is_empty() {
+            continue;
+        }
+
+        // A one-cell connector has no inherent axis. Use the edge facing the card.
+        let card = anchor.card_area;
+        let (position, arrow) = if rect.x == card.right() {
+            ((rect.x, rect.y), if ascii { "<" } else { "←" })
+        } else if rect.right() == card.x {
+            ((rect.right() - 1, rect.y), if ascii { ">" } else { "→" })
+        } else if rect.y == card.bottom() {
+            ((rect.x, rect.y), if ascii { "^" } else { "↑" })
+        } else {
+            ((rect.x, rect.bottom() - 1), if ascii { "v" } else { "↓" })
+        };
+        buffer[position].set_symbol(arrow);
     }
 }
 
@@ -2452,6 +2460,56 @@ fn rect_bottom(rect: Rect) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render_connector(popup: Rect, icon_mode: IconMode) -> Buffer {
+        let anchor = DialogAnchor {
+            card_area: Rect::new(5, 5, 3, 3),
+            connector_style: Style::default(),
+            ownership_arrow: true,
+        };
+        let rects = dialog_connector_rects(anchor.card_area, popup);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 13, 13));
+        render_dialog_connector(&mut buffer, &rects, &anchor, icon_mode);
+        buffer
+    }
+
+    #[test]
+    fn dialog_connector_points_to_card_in_each_icon_mode_and_one_cell_gap() {
+        for mode in [IconMode::Ascii, IconMode::Unicode, IconMode::Nerd] {
+            for gap in [1, 2] {
+                let near = 2 - gap;
+                let far = 8 + gap;
+                for (x, y, tip, line, ascii, unicode) in [
+                    (far, 5, (8, 6), (9, 6), ["<", "-"], ["←", "─"]),
+                    (near, 5, (4, 6), (3, 6), [">", "-"], ["→", "─"]),
+                    (5, far, (6, 8), (6, 9), ["^", "|"], ["↑", "│"]),
+                    (5, near, (6, 4), (6, 3), ["v", "|"], ["↓", "│"]),
+                ] {
+                    let popup = Rect::new(x, y, 3, 3);
+                    let actual = render_connector(popup, mode);
+                    let [arrow, stroke] = if mode == IconMode::Ascii {
+                        ascii
+                    } else {
+                        unicode
+                    };
+                    let mut expected = Buffer::empty(actual.area);
+                    expected[tip].set_symbol(arrow);
+                    if gap == 2 {
+                        expected[line].set_symbol(stroke);
+                    }
+                    assert_eq!(actual, expected, "{mode:?} {popup:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dialog_connector_leaves_touching_and_overlapping_borders_untouched() {
+        for (x, y) in [(2, 5), (8, 5), (5, 2), (5, 8), (6, 6)] {
+            let actual = render_connector(Rect::new(x, y, 3, 3), IconMode::Unicode);
+            assert_eq!(actual, Buffer::empty(actual.area));
+        }
+    }
 
     #[test]
     fn anchored_popup_rect_prefers_center_and_clamps_at_edges() {
@@ -3491,7 +3549,7 @@ fn render_dialog_backdrop(
     exclusions.extend(connector_rects.iter().copied());
     render_modal_backdrop(frame, area, &exclusions, palette);
     if let Some(anchor) = anchor {
-        render_dialog_connector(frame, &connector_rects, anchor.connector_style, icon_mode);
+        render_dialog_connector(frame.buffer_mut(), &connector_rects, anchor, icon_mode);
     }
 }
 

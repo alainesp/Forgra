@@ -495,6 +495,7 @@ pub(in crate::tui) struct AuditFindingsDialogHits {
 pub(in crate::tui) struct DialogAnchor {
     pub(in crate::tui) card_area: Rect,
     pub(in crate::tui) connector_style: Style,
+    pub(in crate::tui) ownership_arrow: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

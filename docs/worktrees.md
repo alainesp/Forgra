@@ -24,7 +24,7 @@ Refresh is patch replay, not `git rebase`:
 
 Without prior mutating progress, dirty retained state is treated as accidental read-only dirt and discarded. A child subtask saves the parent aggregate it replays in `inherited.patch` under its task directory. An empty file records that it inherited no changes. The child uses this snapshot to restore its starting state after a read-only step and to identify its own edits for formatting, even if a sibling finishes in the meantime. Progressed children replay their cumulative child diff.
 
-Lifecycle artifacts use `worktree_refresh_` names in the owning execution so they do not overwrite implementation or final git replay records. If target `HEAD` moves during refresh or conflict resolution, Forgra retries against the new head up to three times, then blocks the next runnable step and retains the worktree. Resuming an actionable stale-head block starts a new replay attempt against the latest target.
+Lifecycle artifacts use `worktree_refresh_` names in the owning execution so they do not overwrite implementation or final git replay records. If target `HEAD` moves during refresh or conflict resolution, Forgra retries against the new head up to three times, then blocks the next runnable step. Inspect `forgra task show <task_id>`. Normally Forgra saves the editable files in `worktree_recovery.folder` under the task directory and releases the checkout. If capture fails, `worktree_recovery_error` explains why and the original checkout stays in place. Once the target settles, run `forgra task resume <task_id>` to restore as needed and retry against the latest HEAD.
 
 Workflow implementation attempts and final workflow git steps keep their own replay preflights. Those later checks protect against target movement while the workflow itself is running.
 
@@ -68,7 +68,11 @@ Each mutating execution stores its cumulative snapshot as `<sequence>-<label>/pa
 
 ## Delivery phases
 
-A completed mutating task is delivered by a `TaskDelivery` queue item. The destination is current branch, task branch, or GitHub pull request. Delivery options are snapshotted on TUI launches; explicit `task commit` and `task pr create` commands select current-branch and pull-request delivery respectively.
+A completed mutating task with a deliverable patch uses a `TaskDelivery` queue item. The TUI composer, tracker auto-start and automation save delivery options at launch. A new CLI task without tracker metadata or a delivery override defaults to the current branch. The worker can [push after delivery](#follow-up-push).
+
+For a new delivery, `task commit` requests the current branch and `task pr create` requests a GitHub pull request. [The queue](../src/queue.rs) deduplicates by task across destinations. If delivery is already in flight, both commands return the existing item ID and leave its destination unchanged. Use `forgra queue show <item_id> --json` to verify the destination.
+
+A task awaiting enqueue can show `CompletedPendingDelivery`. An enqueue failure records `delivery_error` in task history. TUI startup and enabled automation cycles reconcile pending deliveries. After enqueue, `Completed` describes the workflow. Check `forgra queue list` and `forgra queue show <item_id>` for the actual delivery outcome.
 
 | Phase | Contract |
 | --- | --- |
@@ -91,7 +95,9 @@ Queue checks come from `.forgra/config.json`:
 
 Workflow, queue, and onboarding checks run directly without cross-process slot locking. Workflow Checks stream each command's start and result into the step's semantic transcript, and waiting or running checks can be interrupted.
 
-The batch timeout covers command execution. The queue default is `1800` seconds and must be positive. A timeout is a failed check. Task delivery follows the normal check rework path. Direct queued git work blocks with its retained output.
+Queue checks stop at the first failure and run with non-interactive Git. The batch timeout covers command execution and defaults to `1800` seconds. Configure a positive value. For task delivery, a timeout, a command launch failure or missing nextest can block the queue item as an infrastructure failure. Fix the environment and retry the item. Code failures can send the task back for check rework. Direct queued Git work blocks with retained output.
+
+For a task targeting a subdirectory, rehearsal checks and agents use the corresponding directory in the resolver checkout. Check edits inside the patch's path set can become part of the rehearsed patch. Extra paths block delivery before target apply.
 
 The queue snapshots `final.patch` before rehearsal. When delivery checks send a task back to Implement, the Checks execution saves that same snapshot as `delivery-rework.patch`. If another task attempt is active or has superseded the checked attempt, the queue blocks the stale rework request.
 
@@ -103,11 +109,21 @@ Task-branch and pull-request delivery do not replay onto the target checkout. Th
 
 Queued `/git`, selected-path commits, `RemoteSync`, and `RemotePush` operate directly on the target repository and do not use `TaskDelivery` rehearsal. High-risk queued git operations can pause for explicit confirmation.
 
-If the conflict-resolution harness reports an intent ambiguity, Forgra stores its non-empty question in conflict-resolution state, moves the item to the durable `WaitingForUser` status and phase, and retains the resolver evidence. `forgra queue answer [--json] <item-id> <answer>...` requires a non-empty custom answer, stores it for the next conflict-resolution attempt, clears the pending question and item error, and returns the item to pending. It does not drain the queue. On the next worker drain, the answer is included as explicit user context in a later resolution attempt.
+### Conflict recovery
 
-`queue confirm` durably approves a high-risk operation; for an item in `WaitingForUser`, it supplies the built-in confirmation answer. `queue retry` resets any non-running item to pending through the applicable rehearsal/conflict recovery path. `queue cancel` cancels a non-running item and cleans up its retained conflict lease. These commands do not drain work; the TUI queue worker or automation operator performs execution.
+Inspect `forgra queue show <item_id>` and `forgra queue logs <item_id>` before editing anything. For `WaitingForUser`, answer the current question with `forgra queue answer <item_id> <answer>...`. Supply clarification text for an intent question. For a saved Antigravity permission request, supply an offered option ID. For a structured form, quote the JSON object for your shell and follow the requested schema. The `--json` flag controls command output.
 
-When TUI setting `git.remote_push_after_task_delivery` is enabled, the TUI worker adds a `RemotePush` after eligible current-branch delivery unless a task snapshot overrides it. A push failure blocks only that push item; retry does not replay the completed delivery. Task-branch and PR destinations own their branch push and do not receive the follow-up item.
+In this state `queue confirm` submits fixed text confirming a retry. That text fails validation for permission requests and structured forms. A batch stays waiting until the last valid answer. The next worker drain supplies the collected answers to the resolver.
+
+For a task delivery in `Conflict`, resolve and stage the original conflicts in the retained resolver checkout named in the log. Retry with `forgra queue retry <item_id>`. If the target HEAD has moved, Forgra can discard the stale rehearsal and rehearse again. A retry after target replay began can reuse the saved rehearsed patch.
+
+For a direct queued Git operation, work in the **target** checkout. Resolve and stage only the conflicted paths and leave the operation in progress for Forgra to validate and continue on retry. Explicit retry of a retained direct conflict follows manual recovery and clears unanswered dialog state.
+
+`queue confirm` also durably approves a high-risk operation in `ConfirmationRequired`. `queue retry` resets any non-running item to pending through the applicable rehearsal/conflict recovery path. `queue cancel` cancels a non-running item and cleans up its retained conflict lease. These commands do not drain work; the TUI queue worker or automation operator performs execution.
+
+### Follow-up push
+
+When `git.remote_push_after_task_delivery` is enabled in `.forgra/tui.json` (the default), the TUI or automation worker adds a `RemotePush` after eligible current-branch delivery unless a task snapshot overrides it. A push failure blocks only that push item; retry does not replay the completed delivery. Task-branch and PR destinations own their branch push and do not receive the follow-up item.
 
 ## Retention and cleanup
 
@@ -117,10 +133,12 @@ When TUI setting `git.remote_push_after_task_delivery` is enabled, the TUI worke
 | Failed, stopped, waiting, interrupted | Retain task record and leased worktree. |
 | Successful/ordinary failed rehearsal | Release resolver when recovery evidence is no longer needed. |
 | Blocked workflow | Keep editable files at the path in `forgra task show <task_id>` under `worktree_recovery.folder`. On explicit recovery, restore the saved state when execution needs a checkout and apply the usual target refresh. |
-| Blocked or conflicted rehearsal | Retain resolver metadata and lease for retry/cancel cleanup. |
-| Normal task cleanup | Refuse running tasks and tasks with an active execution owner; remove only `.forgra/tasks/<task_id>/`; release safe pooled ownership but keep all worktree directories. |
+| Blocked or conflicted rehearsal | Consult queue metadata for the retained resolver and lease. Use retry or cancel for cleanup. Workflow recovery folders belong to tasks. |
+| Normal task cleanup | Refuse running tasks and tasks with an active execution owner; remove only `.forgra/tasks/<task_id>/`; release safe pooled ownership and the recovery HEAD pin when the repository is available, but keep worktree directories. |
 | Forced task cleanup | Remove the task record even when it has an active execution owner, but preserve its pooled owner and lease so a surviving worker cannot race with reuse. |
-| Age cleanup | Remove eligible non-running records, skip running or actively owned tasks, and continue with other eligible records; it cannot be combined with force. |
+| Age cleanup | Remove eligible non-running records with `updated_at` before the cutoff, skip running or actively owned tasks, and continue with other eligible records; it cannot be combined with force. |
 | Worktree prune | Remove only idle pooled directories through the explicit prune path. |
+
+Copy needed recovery files elsewhere before task cleanup. Removing the task directory also removes its editable snapshot, histories and patches, even when cleanup leaves a physical worktree in place.
 
 Cleanup never edits tracked ignore files. `.forgra/` remains excluded through `.git/info/exclude`. Retained logs and patches are inspectable recovery evidence; cleanup does not rewrite older output to apply newer redaction rules.

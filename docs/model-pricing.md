@@ -1,29 +1,57 @@
 # Text inference pricing audit
 
-Forgra verified the three catalogs on **November 21, 2026**. Prices are USD per million text tokens. The estimator uses the observed billing provider, model, service tier, prompt size, and cache usage for each request. It reads the bundled tables offline. Storage time, tool calls, non-text modalities, regional surcharges, and subscription fees require additional billing information. [TUI cost display](tui.md#api-equivalent-cost-estimates)
+**December 15, 2026** · Targeted review of documented rates, defaults, dates and gaps. The original three-catalog audit was **November 21, 2026**. Forgra added the GPT-6.3 Astra verification on **December 12, 2026**. The historical counts below describe catalog coverage, not current model availability.
+
+Rates are USD per million text tokens. Pairs give input/output. [Forgra’s estimator](../src/tui/task_cost.rs) uses bundled rates effective **when the estimate is displayed**, so even an old task can change price or become unpriced. It uses the observed provider, model, service tier, request input size and cache categories where available. Missing request boundaries imply short context. Missing or automatic OpenAI tiers use Standard with an uncertainty marker. Unknown tiers can leave a request unpriced.
+
+See [TUI cost display](tui.md#api-equivalent-cost-estimates) for partial totals, live estimates and reported Antigravity charges. A published API price does not establish harness access, subscription cost or quota. Tool fees, regional adjustments, non-text modalities and storage time are outside this estimate.
 
 ## OpenAI
 
-The direct catalog has 82 explicit identifiers, including snapshots, aliases, and fine-tuned bases. On **December 12, 2026**, Forgra verified the [OpenAI text rates](https://developers.openai.com/api/docs/pricing.md) for `gpt-6.3-astra`. Standard, Fast, and Batch use long-context rates above 272,000 input tokens per request. Flex, Ultrafast, and Scale remain unpriced for this model.
+The [bundled OpenAI table](../src/tui/task_cost/openai/catalog.rs) has 82 explicit identifiers including aliases, snapshots and fine-tuned bases. The November review added 13 Audio and Realtime identifiers and removed 87 retired IDs. [Lookup rules](../src/tui/task_cost/openai.rs) use verified fine-tuned bases and mark estimates for unknown dated snapshots of recognized families as approximate. Explicit retirement exclusions take precedence.
 
-The November audit added 13 identifiers covering the text rates of nine Realtime and Audio models. It removed 87 retired identifiers, including legacy completions such as `text-davinci-003`, GPT-3.5, GPT-4 Turbo, the May 2024 GPT-4o snapshot, former Codex and o-series deployments, and their retired fine-tunes. The July 2026 shutdowns of the October 2025 Audio Mini and Realtime Mini snapshots also take precedence over family matching. Verified fine-tuned deployments use the fine-tuned base’s rate. Unknown dated snapshots of a served family carry an approximation marker. [Model inventory](https://developers.openai.com/api/docs/models/all.md) · [Pricing](https://developers.openai.com/api/docs/pricing.md) · [Retirement notices](https://developers.openai.com/api/docs/deprecations.md) · [Bundled OpenAI table](../src/tui/task_cost/openai/catalog.rs)
+The [OpenAI price sheet](https://developers.openai.com/api/docs/pricing.md) checked December 15 agrees with Standard pricing for both [Codex role preferences](codex-workflow-harness.md#overrides-and-resume). Long context starts **above** 272,000 input tokens per request.
 
-GPT-5.6 Sol’s successor price after November 30 and prices for GPT-6 Rosalind and Astra Law configurations after December 31 have yet to be confirmed. Estimates become unknown at the end of the verified pricing period. GPT-6.2 Astra and Sol Ultrafast move from 3× to 6× Standard on March 1, 2027. Those promotions use midnight Pacific. Open-weight GPT-OSS, GPT-5.4 Cyber, Codex Spark, negotiated capacity tiers, and per-minute Live sessions lack a verified public text-token rate. [Sol pricing period](https://developers.openai.com/api/docs/models/gpt-5.6-sol.md) · [OpenAI pricing](https://developers.openai.com/api/docs/pricing.md)
+| Model | Published Standard short | Published Standard long | Bundled behavior |
+| --- | --- | --- | --- |
+| GPT-6.3 Astra | $8/$40 | $16/$60 | General preference. Fast doubles Standard and Batch halves it. Flex, Ultrafast and Scale are unpriced. |
+| GPT-6.2 Sol | $2/$10 | $4/$15 | Git and onboarding check suggestions. Also supports Fast, Batch and Ultrafast estimates. |
+| GPT-5.6 Sol | $5/$30 | $10/$45 | **Unknown** from December 1, 2026 at 08:00 UTC. |
 
-The OpenAI retirement schedule also lists `gpt-4o-audio`, `gpt-4o-mini-audio`, `gpt-4o-realtime`, and `gpt-4o-mini-realtime` through January 20, 2027. Their direct text rates could not be verified in the pricing table, so these IDs remain unpriced. [OpenAI pricing](https://developers.openai.com/api/docs/pricing.md) · [Retirement notices](https://developers.openai.com/api/docs/deprecations.md)
+**GPT-5.6 Sol discrepancy.** On December 15, 2026, the [model page](https://developers.openai.com/api/docs/models/gpt-5.6-sol.md) listed the short-context rates and the [price sheet](https://developers.openai.com/api/docs/pricing.md) listed both bands. The sheet lists cached reads at $0.50/$1, Fast at twice Standard and Batch and Flex at half Standard.
+
+Forgra's bundled Standard rates of $4/$20 short and $8/$30 long applied only through November 30 Pacific time. After that cutoff, `gpt-5.6-sol`, `gpt-5.6` and `gpt-daybreak-blue-latest` return `promotion_rate_unconfirmed` for previously priced tiers. The exact effective date of the published rates and pricing of the aliases remain unverified.
+
+[OpenAI’s promotion notes](https://developers.openai.com/api/docs/pricing.md) confirm GPT-6.2 Astra and Sol Ultrafast move from 3× to 6× Standard on March 1, 2027 Pacific time. GPT-6 Rosalind and GPT-6 and 6.2 Astra for Law have promotional rates **at least** through December 31, 2026. Later rates remain unresolved. Forgra conservatively stops pricing those configurations at midnight Pacific on January 1.
+
+The [shutdown schedule](https://developers.openai.com/api/docs/deprecations.md) lists `gpt-4o-audio`, `gpt-4o-mini-audio`, `gpt-4o-realtime` and `gpt-4o-mini-realtime` for January 20, 2027. Direct text rates for those exact IDs remain unverified. The bundle also lacks usable rates for GPT-OSS, GPT-5.4 Cyber, Codex Spark, negotiated capacity and per-minute Live sessions.
 
 ## Anthropic
 
-The direct catalog covers all 19 active or deprecated entries in the lifecycle table. Additions include Sonnet 5 and 5.5, Opus 4.5, 4.6, 5 and 5.5, Haiku 5.5, Fable and Mythos 5.1 and 5.2, and Mythos Preview. Direct Opus 4.1 and Haiku 3.5 have retired. Sonnet 4.5 remains priced until its November 30 shutdown. “Not sooner than” dates do not trigger removal. Direct Sonnet 4.5 requests above 200,000 tokens lost support on April 30. The short aliases select the current family model. [Claude release notes](https://platform.claude.com/docs/en/release-notes/overview) · [Model lifecycle](https://platform.claude.com/docs/en/about-claude/model-deprecations) · [Bundled Anthropic table](../src/tui/task_cost/anthropic.rs)
+The November audit counted 19 active or deprecated entries. The [bundled Anthropic table](../src/tui/task_cost/anthropic.rs) maps the short Opus, Sonnet and Haiku aliases to 5.5. [Claude pricing](https://platform.claude.com/docs/en/about-claude/pricing) checked December 15 confirms Opus at $4/$20 and Sonnet at $2/$10. Haiku changes from $0.10/$0.50 to $0.50/$2.50 above 100,000 input tokens. Forgra distinguishes five-minute and one-hour writes, cache reads, Batch and selected Fast rates. It uses $25/$125 for [Mythos Preview participants](https://www.anthropic.com/glasswing). Separately billed cloud deployments require their own pricing.
 
-Haiku 5.5 moves from $0.10/$0.50 input/output to $0.50/$2.50 above 100,000 input tokens. The table distinguishes 5-minute writes, 1-hour writes, reads, Batch, and the models with published Fast pricing. Mythos Preview uses its published $25/$125 input/output. Tiers with no verified public rate and usage through a separately billed cloud provider stay unpriced. [Claude pricing](https://platform.claude.com/docs/en/about-claude/pricing) · [Mythos Preview](https://www.anthropic.com/glasswing)
+The [Claude lifecycle table](https://platform.claude.com/docs/en/about-claude/model-deprecations) confirms Sonnet 4.5 retired November 30, 2026. Forgra now returns unknown for it. **Opus 4.5** was deprecated November 23 and is scheduled to retire January 22, 2027. The bundle still prices it at $5/$25 without a retirement cutoff. A “not sooner than” date alone does not trigger removal.
 
 ## Google Gemini Developer API
 
-This new direct catalog covers 25 text-capable model IDs and redirects, including Gemini 4 Carbon, Argon, Hydrogen and Neon, Gemini 3.x and 2.5 families, text tokens in Live sessions, Gemini Decision, Robotics ER, and the two hosted Gemma 4 models. It includes published Standard, Batch, Flex, Priority, Contributor, and free rates. Gemini 3.1 Pro Preview and 2.5 Pro have separate bands above 200,000 input tokens. A rolling alias without a verified target, an unpublished cache rate, and storage billed per token-hour have no inferred per-token price. [Model inventory](https://aistudio.google.com/docs/models) · [Google pricing](https://aistudio.google.com/docs/pricing) · [Bundled Google table](../src/tui/task_cost/google.rs)
+The [bundled Google table](../src/tui/task_cost/google.rs) covers 25 identifiers including redirects, with model-specific Standard, Batch, Flex, Priority, Contributor and free rates. [Google pricing](https://aistudio.google.com/docs/pricing) checked December 15 confirms Gemini 4 Neon, Forgra’s preferred Antigravity model when advertised, at $3/$15 Standard with $0.15 cached reads. Carbon and Argon use $4/$20 in the bundle from December 1. Gemini 3.1 Pro Preview changes bands above 200,000 input tokens.
 
-Gemini 3.5 Flash routes to 3.6 Flash, and 3.7 Flash routes to 3.8 Flash. From December 1, 2.5 Pro and 2.5 Flash use the announced 3.8 Flash and 3.5 Flash-Lite redirects. Carbon and Argon change price that day. Flash 3.6, Flash 3.8, and Robotics ER 2 change price on January 1. An earliest possible shutdown date leaves the model available for estimates until Google confirms a change. [Google deprecations](https://aistudio.google.com/docs/deprecations) · [Google pricing](https://aistudio.google.com/docs/pricing)
+[Google’s lifecycle notices](https://aistudio.google.com/docs/deprecations) confirm Flash 3.5 routes to 3.6 and Flash 3.7 to 3.8. Since December 1, 2026, 2.5 Pro routes to 3.8 Flash and 2.5 Flash to 3.5 Flash-Lite. The redirect supersedes the old 2.5 Pro long-context band.
+
+**Argon availability changed December 15, 2026.** [Google routes Argon to Carbon](https://aistudio.google.com/docs/pricing#gemini-4-argon) and removes it from AI Studio selection. Forgra still matches Argon separately. Standard prices agree, but Google says Contributor eligibility does not transfer automatically. Forgra cannot confirm eligibility from the model ID.
+
+[Google’s schedule](https://aistudio.google.com/docs/pricing) and the bundle switch Standard 3.6 and 3.8 Flash to $1.50/$7.50 and Robotics ER 2 Preview to $2/$10 on January 1, 2027. Google also announces Gemini 4 cache writes at 1.25× tier input from January 12. The bundled table has no corresponding write rate. Storage billed per token-hour also remains outside the estimate.
 
 ## Effective dates
 
-Date-only notices use midnight UTC. The direct OpenAI catalog removes GPT-5 and o3 families announced for December 11, 2026, the remaining GPT-4o and GPT-4.1 families announced for January 14, 2027, the affected Realtime and Audio deployments on January 20, GPT-5.5 Cyber Preview on February 1, and GPT-5.1, GPT-5.3 Codex, and GPT-5.4 Nano on April 1. Cached Dashboard, Charts, and forecast estimates re-evaluate at each pricing boundary. [OpenAI shutdown schedule](https://developers.openai.com/api/docs/deprecations.md)
+[Pricing periods](../src/tui/task_cost/openai.rs) use midnight UTC for date-only changes and separate Pacific cutoffs for OpenAI promotions. Dashboard, Charts and forecasts re-evaluate cached costs across boundaries. The bundle applies these [OpenAI shutdown dates](https://developers.openai.com/api/docs/deprecations.md) to the affected identifiers.
+
+| Date | Coverage ending |
+| --- | --- |
+| December 11, 2026 | Original GPT-5 variants and o3 |
+| January 14, 2027 | Affected GPT-4o and GPT-4.1 models |
+| January 20, 2027 | Affected Realtime and Audio deployments |
+| February 1, 2027 | GPT-5.5 Cyber Preview |
+| April 1, 2027 | GPT-5.1, GPT-5.3 Codex and GPT-5.4 Nano |
+
+Use the exact deployment ID when checking provider availability. A scheduled cutoff controls the offline estimate even if the provider later changes its schedule.

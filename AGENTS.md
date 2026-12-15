@@ -18,10 +18,11 @@ Use the canonical guide for detail:
 | Topic | Canonical guide |
 | --- | --- |
 | Capabilities and documentation map | [Features](docs/features.md) |
-| Public commands and side effects | [CLI](docs/cli.md) |
+| First run, commands and side effects | [CLI](docs/cli.md#first-run) |
 | Graphs, execution, artifacts, dependencies, and recovery | [Workflows](docs/workflows.md) |
 | Isolation, replay, patch capture, delivery, and cleanup | [Worktrees](docs/worktrees.md) |
 | Workspace state, scheduler, interaction, Backlog, and Charts | [TUI](docs/tui.md) |
+| Usage, estimates and pricing gaps | [Model pricing](docs/model-pricing.md) |
 | GitHub, Linear, Jira, tracker state, and GitHub publication | [Connectors](docs/connectors.md) |
 | Non-interactive triggers, state, locks, and queue draining | [Automation](docs/automation.md) |
 | Codex app-server maintenance | [Codex workflow harness](docs/codex-workflow-harness.md) |
@@ -43,7 +44,7 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 | Task execution and durable options | `src/task_runner.rs`, `src/task_runner/types.rs`, `src/task_options.rs`, `src/task_dependencies.rs` |
 | User questions and launch manifests | `src/user_questions.rs`, `src/launch_manifest.rs` |
 | Check and review rework | `src/task_checks.rs` owns check-failure recovery and the queue calls it directly. `src/task_runner.rs` owns review rework. Both use `src/artifacts/rework.rs` through the artifacts facade to reset the implementation step and its descendants. |
-| Artifacts and delivery state | `src/artifacts.rs`, `src/artifacts/`, `src/task_delivery.rs` |
+| Artifacts and delivery state | `src/artifacts.rs`, `src/artifacts/records.rs` for numbered histories, `src/artifacts/store.rs` for execution paths and handoffs, `src/task_delivery.rs`. `src/task_runner/blocked_worktree.rs` coordinates capture and restore through `src/git/recovery.rs`. |
 | Git isolation and queue delivery | `src/git.rs` exposes the working-directory mapping in `src/git/task_cwd.rs` for both task execution and queue rehearsals. `src/queue.rs` owns delivery. |
 | Trackers and GitHub code hosting | `src/connectors.rs`, `src/connectors/`, `src/github.rs` |
 | Automation operator and trigger placeholders | `src/automation.rs` is the operator entrypoint. `src/automation/types.rs` defines the trigger placeholders used by the prompt catalog. |
@@ -51,17 +52,19 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 | Codex app-server path | `src/harness_adapters/codex_app.rs`, `src/codex_app_server.rs`, `src/codex_process_pool.rs`, `src/codex_semantic.rs` |
 | Interactive Codex sessions | `src/tui/codex_session.rs` runs turns. `src/tui/interactive_sessions.rs` persists session and turn records and restores them on startup. |
 | Per-request Codex usage | `src/harness_adapters/codex_app/usage.rs` captures usage. `src/artifacts/metadata.rs` defines the durable request record. |
-| Antigravity ACP | `src/acp.rs` owns the connection. `src/acp/dialog.rs` handles provider requests, `src/harness_adapters/acp_workflow.rs` handles workflow recovery, and `src/tui/codex_session/acp_chat.rs` runs native chats. |
+| Antigravity ACP | `src/acp.rs` owns the connection. `src/acp/dialog.rs` handles provider requests, `src/harness_adapters/acp_workflow.rs` handles workflow recovery, `src/harness_adapters/acp_workflow/plan.rs` owns Plan interviews, and `src/tui/codex_session/acp_chat.rs` runs native chats. |
 | Harness routing and shared adapter helpers | `src/harness_adapters/routing.rs`, `src/harness_adapters/common.rs`, `src/harness_adapters/pty.rs` |
 | TUI application and scheduler | `src/tui/app.rs`, `src/tui/mod.rs`, `src/tui/owner.rs`, `src/tui/scheduler.rs`, `src/tui/active_task.rs` |
 | TUI state and surfaces | `src/tui/config.rs`, `src/tui/state.rs`, `src/tui/workspace_state.rs`, `src/tui/composer.rs`, `src/tui/panes.rs`, `src/tui/tabs.rs` |
-| TUI cost estimates | `src/tui/task_cost.rs` estimates costs from recorded usage. See the [TUI pricing guide](docs/tui.md#api-equivalent-cost-estimates). |
+| Usage and pricing | `src/acp/live_usage.rs`, `src/acp/usage.rs`, `src/tui/task_cost.rs`, `src/tui/task_cost/`. See [live estimates](docs/tui.md#api-equivalent-cost-estimates). |
+| Model labels and quotas | `src/tui/model_labels.rs`, `src/rate_limits.rs`, `src/antigravity_limits.rs`, `src/tui/harness_limits.rs`, `src/tui/harness_limits/antigravity.rs`, `src/tui/limit_forecast.rs`, `src/tui/usage_limit_estimates.rs` |
+| Terminal input and redraw | `src/tui/terminal.rs`, `src/tui/shell/input.rs`, `src/tui/clipboard.rs`, `src/tui/runtime/redraw_recovery.rs` |
 | Crash reporting and diagnostics | `src/crash.rs`, `src/crash/`, `src/doctor.rs`, `src/codex_trust.rs`, `src/command_display.rs`, `src/labels.rs` |
 | Process, HTTP, redaction, and path safety | `src/bounded_process.rs`, `src/bounded_http.rs`, `src/log_redaction.rs`, `src/path_containment.rs` |
 
 ## Repository-wide rules
 
-- Preserve resumability. Keep task metadata, logs, artifacts, and histories. Failed, stopped, waiting, and interrupted runs retain their worktrees. A blocked workflow saves its editable recovery files under the task directory before releasing its worktree.
+- Preserve resumability. Keep task metadata, logs, artifacts, and histories. Failed, stopped, waiting, and interrupted runs retain their worktrees. A blocked workflow saves its editable recovery files under the task directory before releasing its worktree. Preserve the original checkout if capture fails.
 - Resume and retry use the task's stored graph, frozen prompt snapshot, and saved `TaskOptions`, including Codex service-tier overrides. New Ask graphs use the dedicated `ask` role. Older Ask graphs keep using their saved Plan selector for profile lookup only.
 - Preserve `TaskOptions` when handling checkpoints and harness questions, including dependencies, labels, tracker source, serial/subtask state, and TUI overrides.
 - Keep durable JSON, patch, and state writes atomic, flushed, and failure-reporting. Numbered histories are append-only.
@@ -70,7 +73,7 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 - Keep workflow execution git-targeted and isolated. Read-only steps may inspect task worktree state but must not change git-visible files unless the workflow source explicitly sets `allow_read_only_mutations = true`, which changes the violation to a delivery-visible warning.
 - Keep `worktrees.reuse` as the only worktree-pool setting. Forced cleanup of a running task or one with an active execution owner removes the task record and preserves its pooled worktree lease. Idle pooled slots are removed only by the explicit prune path.
 - Keep queue delivery conservative: clean target, remote synchronization, isolated rehearsal, conflict handling, configured checks, path-scope validation, then destination-specific commit or publication.
-- Keep default `--jobs` at `1`; parallel execution is opt-in.
+- Keep `--jobs` at `1` by default and higher values opt-in. The runner executes graph steps sequentially. TUI and automation concurrency limits govern separate tasks.
 - Keep the TUI scheduler bounded and serial semantics exclusive. Closing an active-task tab detaches the view; interrupting live sessions or killing processes requires confirmation.
 - Start a queued interactive Codex follow-up only after the preceding turn's completion is durably recorded.
 - Process keyboard actions only for key-press events. File and diff tabs remain read-only.
@@ -80,20 +83,20 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 
 Match validation to the change risk. During workflow implementation, run focused tests for the changed behavior. Leave each scheduled check to the Checks step, including formatting, Clippy, and the default test suite. Changing reporting, retry flags, worker counts, or the test runner still duplicates an unfiltered scheduled suite. Run any other required checks during implementation and report which commands you ran.
 
-`cargo nextest run` is the default Checks suite. The warm target for the entire batch, from formatting through Clippy and tests, is three minutes. The configured failure timeout is separate. Run `cargo test-all` (also available as `cargo test-full`) for the complete suite, including the longer workflow and delivery scenarios. To run one of those scenarios on its own, use `cargo nextest run --features full-test-suite <test_name>`.
+`cargo nextest run` is the default Checks suite. The warm target for the entire batch, from formatting through Clippy and tests, is three minutes. The configured failure timeout is separate. Run `cargo test-full` (also available as `cargo test-all`) for the complete suite, including the longer workflow and delivery scenarios. To run one of those scenarios on its own, use `cargo nextest run --features full-test-suite <test_name>`.
 
-Use this repository’s Cargo aliases for broad implementation runs. Focused tests can run directly. These aliases are local to the Forgra source repository.
+The table describes the full validation gate across implementation and Checks. Use this repository’s Cargo aliases for broad implementation runs. Focused tests can run directly. These aliases are local to the Forgra source repository.
 
 | Change | Required checks |
 | --- | --- |
-| Markdown only | `git diff --check`; validate relative links, anchors, and referenced paths |
+| Markdown only | `git diff --check`; validate relative links, anchors, referenced paths, tables and fenced JSON |
 | Focused Rust behavior | `cargo fmt --check`; `cargo clippy --all-targets -- -D warnings`; focused tests, then `cargo nextest run` |
 | Broad Rust behavior | Focused gate above, then `cargo clippy-full` and `cargo test-full` |
 | Command or registry surface | Add `cargo run --bin forgra -- workflow list --json` and `cargo run --bin forgra -- doctor --json` |
 | TUI behavior | Add `cargo run --bin tui_status_probe -- --timeout 180` |
 | Broad scheduler, PTY, process, or live-session behavior | Use `cargo run --bin tui_status_probe -- --all --timeout 300` |
 
-Run the full TUI library suite separately with `cargo test-tui`. The timed probe lists the TUI tests and exercises the terminal scenarios.
+Run the TUI library suite separately with `cargo test-tui` (`tui-harness-tests`). The timed probe lists those tests, checks registry and Doctor JSON, and exercises terminal scenarios. `--all` adds scenarios, formatting and full-feature Clippy. `--timeout` bounds individual commands and waits. Leave scheduled probes to Checks. `cargo test-probe` targets the probe binary’s own tests. `cargo test-cli` runs the CLI and ACP integration targets (`cli-integration-tests`). `full-test-suite` enables both features and `probe-tests` for `coverage_probe`. See [Cargo aliases](.cargo/config.toml) and [targets](Cargo.toml).
 
 When validating Linux builds from Windows via WSL (`Ubuntu`), set a persistent Linux ext4 `CARGO_TARGET_DIR` (for example `CARGO_TARGET_DIR="$HOME/.cache/forgra-linux-target"`) so Linux artifacts stay fast, survive WSL VM restarts (unlike `/tmp`), and do not overwrite Windows `./target` outputs.
 

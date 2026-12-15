@@ -6,7 +6,9 @@ Forgra's TUI is a restorable terminal workspace over the task runner, queue, rep
 
 Launch from the intended target checkout. Startup discovers the nearest git root; launching inside a retained task worktree creates a separate workspace namespace and therefore different `.forgra/` state.
 
-Startup acquires the workspace owner lock, loads lightweight config and durable workspace state, and recovers interrupted task/queue ownership state before opening the shell. Task/dashboard, queue, connector, repository, Backlog, and audit data hydrate in background after the shell is visible. Model/limit refresh and Doctor also start in background, configured tracker sync is scheduled, and queued `tui-launch.json` manifests are restored when their projections arrive. Dashboard is always available.
+Startup tries to acquire the workspace lock at `.forgra/tui-owner.lock`. The owner recovers interrupted tasks, interactive sessions and queue state, reconciles pending deliveries and restores queued `tui-launch.json` manifests as their records arrive. It automatically starts eligible tasks and drains runnable queue items, which can commit or push without further input. Dashboard opens while task, queue, repository, connector, Backlog and audit data load in the background.
+
+If another TUI holds the lock or acquisition fails, the new window shows a warning and opens **passively**. Use it to inspect saved state. It leaves running tasks and sessions alone and cannot launch work, drain or edit the queue, apply onboarding, refresh the model catalog, prune worktrees, change settings or publish Backlog items. Return to the owner to act, or close the owner cleanly and relaunch from the same checkout. See [first run](cli.md#first-run).
 
 | Restored from `.forgra/tui-state.json` | Deliberately transient |
 | --- | --- |
@@ -45,11 +47,13 @@ Semantic transcript command events use a compact two-row presentation in saved p
 
 Crash reports are redacted Markdown under `.forgra/crashes/`; process logs are under `.forgra/logs/`. Reports from the last seven days produce a non-blocking startup warning and appear in Doctor with explicit deletion actions. Ordinary startup, task cleanup, and owner replacement do not hide or delete them.
 
+### Windows redraw recovery
+
 On Windows, if a redraw fails with error 1450 (insufficient system resources), Forgra retries after 50 ms and doubles the delay up to one second. Running workflows, onboarding checks, interactive sessions, and terminal processes continue. An active delivery can finish, but the queue waits for a successful full repaint before starting the next item. New workflows also wait for that repaint.
 
 Forgra keeps track of terminal focus while discarding keyboard, mouse, and paste input entered against the stale screen. If a bracketed paste crosses the repaint, Forgra discards the rest of the paste through its end marker. Wait for the display to recover before entering commands.
 
-If redraws keep failing for at least five seconds and no workers or live sessions remain, Forgra restores the terminal and reports the failure. Queued tasks and tasks whose workers exited while waiting for an answer remain resumable. The process log records the failed operation, retry timing, live worker count, and available Windows memory and handle statistics.
+If redraws keep failing for at least five seconds and no workers or live sessions remain, Forgra restores the terminal and reports the failure. Queued tasks and tasks whose workers exited while waiting for an answer remain resumable. Other redraw errors propagate immediately. The process log records the failed operation, retry timing, live worker count, and available Windows memory and handle statistics.
 
 ## Configuration boundaries
 
@@ -72,7 +76,7 @@ Contract-defining TUI defaults:
 | `git.remote_push_after_task_delivery` | Omitted defaults to `true`. Set to `false` to keep current-branch deliveries local. An explicit `null` for this preference or the `git` section keeps push off. Malformed or unreadable Git settings also disable automatic push. |
 | `labels` | Built-ins `bug=red`, `feature=green`, `refactor=blue`, `docs=cyan`, `tests=yellow`, `chore=gray`, `research=magenta`, `review=light_yellow`; explicit `[]` clears definitions. |
 
-`.forgra/config.json` and `.forgra/tui.json` are recursively strict current-version schemas. Unknown top-level or nested fields produce ordinary parse errors. Loaders warn and use defaults; settings writes refuse to rewrite an invalid existing file.
+`.forgra/config.json` and `.forgra/tui.json` are recursively strict current-version schemas. Unknown top-level or nested fields normally produce parse errors. The [legacy automation field](automation.md#tracker-issue) is explicitly accepted and ignored. TUI fallback loaders warn and use defaults. Settings writes refuse to rewrite an invalid existing file.
 
 In a fresh workspace, the workflow Git menu shows `Commit to: current branch`, `Push: on`, and `PR: off`. The queue pushes after successful delivery. Saved workflow choices override workspace defaults, and each workflow launch records its choices in the task.
 
@@ -84,7 +88,7 @@ The Git role prefers `gpt-6.2-sol` with `high` effort for workflow Git steps, qu
 
 The workflow composer uses the selected target’s Git root for its profile and model catalog. An unset model takes the role’s preferred model when the catalog lists it or is empty. If a populated catalog omits it, Forgra uses the advertised default, then the first model if none is marked. With an empty catalog, the Git model pickers in Settings and the workflow composer offer both Sol and Astra.
 
-Model and effort selections take precedence independently. For example, pinning Astra for Git still gives it `high` effort when supported. Changing Git Speed or Approval, or confirming the current workflow harness, preserves inherited model and effort selections. Model-specific reasoning options, image input, and Fast availability follow catalog capabilities, including Astra’s `max` and `ultra` efforts when advertised.
+Model and effort selections take precedence independently. For an unset Codex effort, Forgra prefers the role effort if supported, then the model’s advertised default, then `medium`. For example, pinning Astra for Git still gives it `high` effort when supported. Changing Git Speed or Approval, or confirming the current workflow harness, preserves inherited model and effort selections. Model-specific reasoning options, image input, and Fast availability follow catalog capabilities, including Astra’s `max` and `ultra` efforts when advertised.
 
 The composer, Settings, workflow nodes, task details, and Charts show compact model names. Selecting **Astra 6.3** uses `gpt-6.3-astra` for configuration, execution, pricing, and saved filters. Typing `Astra 6.3` in the model editor sets that literal value. If two identifiers share a short name in a picker, a Charts filter, or a comparison of requested and actual models, Forgra shows the original identifiers for just those entries.
 
@@ -131,18 +135,26 @@ Dashboard automatic archiving uses `TaskMetadata.updated_at`. Only completed, de
 ## Interaction safety
 
 - Handle keyboard actions only for key-press events, never release or repeat events.
+- On Windows, Forgra decodes Kitty CSI u keypad reports even when split across console reads. Digits and arithmetic keys type into the prompt, keypad Enter accepts the highlighted question option, and navigation keys retain their modifiers. Caps Lock and Num Lock state bits do not change shortcuts. Reports inside bracketed paste stay text.
 - File, diff, Backlog-detail, and task-detail views are read-only. Settings persists configuration, while Queue exposes confirm, retry, and cancel actions. Markdown opens in preview, persists source/preview mode per durable tab, and rebuilds width-aware preview caches transiently.
 - Antigravity chats open in the native composer. Enter queues a follow-up. Alt+Enter steers the active turn. If a permission dialog or form is open, Forgra delivers steering after the answer. The stop control asks for confirmation and clears queued follow-ups. Closing the tab detaches the view.
 - Full Access starts Antigravity chats and resumed turns with `agy acp --dangerously-skip-permissions`, including Plan and Review. Forgra answers tool permission requests without opening a dialog. It prefers Allow once, falls back to a provider-managed Always allow grant, and declines once or cancels when neither is offered. Forms and model questions still open in the TUI. [ACP permission options](https://agentclientprotocol.com/protocol/v1/tool-calls#permission-options)
 - In the TUI that owns the workspace, reopening an Antigravity dashboard card returns to the running chat or continues its saved ACP session. A passive TUI opens the saved transcript read-only. In a stopped chat, `/fresh` starts a linked session with the saved prompt and attachments. Use `/fresh <prompt>` to supply a new prompt. Earlier terminal cards open their saved transcripts.
+- Queued Codex follow-ups start in submission order after the preceding turn succeeds and its completion is durably saved. A failed save blocks the next turn. Failure or stop clears pending follow-ups.
 - Closing a live Codex session requires interruption confirmation. Closing a local process requires kill confirmation. Shell focus/navigation shortcuts remain TUI-owned while ordinary main-focus keys go to the PTY.
 - `/git` creates queue work; `/terminal` creates a user-controlled local process rooted at the current target and can mutate it directly. They do not share lifecycle or mutation semantics.
 - Multi-line paste never submits automatically. Three or more physical lines render as one transient marker while preserving full prompt text; prompt history stores the expanded text.
 - Visible live buffers are bounded while local terminal bytes and Codex/Antigravity session logs and metadata remain durable under `.forgra/terminal/`, `.forgra/interactive/`, and `.forgra/codex-sessions/`.
 
+### Provider quotas
+
+Forgra reads Codex limits through the [app-server account API](https://developers.openai.com/codex/app-server/) for configured roles. The periodic refresh interval is five minutes. Dollar estimates in `.forgra/usage-limit-estimates.json` are inferred from usage history. They expire at the reported reset or after one window duration when a reset is missing. A pricing period change triggers recalculation. See [API-equivalent costs](#api-equivalent-cost-estimates).
+
+Quota groups are reported by the harness. A group name does not establish [direct API availability or pricing](model-pricing.md#google-gemini-developer-api).
+
 The **Harness Limits** footer shows the Antigravity groups used by the selected workflow or standalone chat, running workflows, and chats with a turn in progress. The workflow selection uses the profiles from the selected target's Git repository. A running workflow keeps its groups after its tab closes and adds the conflict resolver's group when it runs. An ACP follow-up keeps the session's model unless the turn selects another. Shared groups appear once. Composer groups come first among the `Agy` entries. For example, `Agy 5h 82% wk 64%` shows the remaining allowance in each reported window. Argon can have just a weekly window. Claude and GPT share a footer entry such as `Agy 3P 5h 30% wk 68%` and appear under `3rdParty` in both limits dialogs. Click any `Agy` entry, including `Agy +N`, to see every reported group and its reset times. The **Antigravity Harness Limits** palette command opens the same dialog even when the footer is hidden. Use the arrow keys, Page Up, Page Down, Home, or End to scroll and Esc to dismiss.
 
-Only the TUI that owns the workspace reads Antigravity quotas. It runs `agy usage --json` in the directory where you launched Forgra on every refresh. Changing the workflow target changes which repository supplies the model settings. Both quota commands keep using the launch directory, even when it is a subdirectory of a Git repository.
+Only the TUI that owns the workspace reads Antigravity quotas. It runs [`agy usage --json`](https://antigravity.google/docs/cli/reference/) in the directory where you launched Forgra on every refresh. Changing the workflow target changes which repository supplies the model settings. Both quota commands keep using the launch directory, even when it is a subdirectory of a Git repository.
 
 If an older `agy` explicitly rejects the `usage` command or JSON flag, Forgra reads the [Antigravity status line](https://antigravity.google/docs/cli/statusline/) in a background terminal with session-only settings. Both attempts share a 15-second deadline. If the fallback asks for workspace trust or sign-in, open `agy` in the launch directory to review the prompt. Forgra leaves your trust settings unchanged.
 
@@ -152,7 +164,7 @@ A provider-default selection uses the reported model when available. If the mode
 
 Click the Codex footer entry to open **Codex Harness Limits**, or open **Harness Limits** from the command palette for the overview. When Codex confirms a zero balance, both dialogs show **No Reset Credits** and hide the reset button and expiry dates, regardless of weekly usage. If the balance is unknown, both dialogs show **Reset Credits** with **Use banked reset** disabled.
 
-When the OpenAI weekly allowance has 5% or less remaining, **Use banked reset** becomes available if Forgra can identify the first eligible credit to expire. A credit without an expiry comes last. Click the button or press Enter to review the weekly allowance and expiry. Click **Confirm**, or press Tab from **Cancel** and then Enter, to spend one credit. Esc cancels. Forgra rechecks the selection before spending and shows the provider’s outcome while refreshing the balance.
+In the owning TUI, when the OpenAI weekly allowance has 5% or less remaining, **Use banked reset** becomes available if Forgra can identify the first eligible credit to expire. A credit without an expiry comes last. Click the button or press Enter to review the weekly allowance and expiry. Click **Confirm**, or press Tab from **Cancel** and then Enter, to spend one credit. Esc cancels. Forgra rechecks the selection before spending and shows the provider’s outcome while refreshing the balance.
 
 ## Composer workflows
 
@@ -162,9 +174,11 @@ Press `Ctrl+V` or right-click anywhere in the editable prompt to attach a clipbo
 
 Attached PNGs appear directly above the prompt. A draft can hold up to five images of up to 20 MiB each. With an empty prompt, press `Backspace` to remove the newest image or `Enter` to submit the images alone. If a selected model advertises inputs that exclude images, Forgra identifies it and keeps the draft so you can switch models and submit again. Models with unknown capabilities can receive the submission.
 
+On Windows, Forgra tries native DIB and bitmap formats if the normal image read fails to find or convert an image. An unsupported image produces an error and keeps the draft intact. Text is the fallback when no image is present.
+
 If Windows Terminal handles `Ctrl+V` itself, open its Settings, choose **Open JSON file**, and replace the existing `ctrl+v` entry in `keybindings` with `{ "keys": "ctrl+v", "id": null }`. Save the file. This terminal-wide user setting forwards the keystroke to the application in every Windows Terminal profile. To check it, copy a screenshot and press `Ctrl+V` in the Forgra prompt. The attachment row should show `image-1.png` for the first image. [Microsoft’s guide to unbinding keys](https://learn.microsoft.com/en-us/windows/terminal/customize-settings/actions#unbind-keys-disable-keybindings)
 
-On Linux, Forgra uses native Wayland (`wayland-data-control`) and X11 clipboards with a process-scoped clipboard handle so copied text persists while the TUI runs. In headless or SSH sessions without a display server, text copy falls back to standard OSC 52 (in tmux, enable `set -g set-clipboard on`); normal terminal paste still inserts text, while clipboard image paste requires a display clipboard. Opening task artifact folders uses `xdg-open` with detached stdio on native Linux; under WSL without a Linux desktop session, it prefers `wslview` or `wslpath -w` + `explorer.exe` before falling back to `xdg-open`. On Unix, `forgra tui` traps `SIGTERM` and `SIGHUP` to abort active work, terminate `/terminal` process groups, restore terminal modes, and release `.forgra/tui-owner.json` cleanly.
+On Linux, Forgra uses native Wayland (`wayland-data-control`) and X11 clipboards with a process-scoped clipboard handle so copied text persists while the TUI runs. In headless or SSH sessions without a display server, text copy falls back to standard OSC 52 (up to 100,000 encoded bytes, in tmux, enable `set -g set-clipboard on`); normal terminal paste still inserts text, while clipboard image paste requires a display clipboard. Opening task artifact folders uses `xdg-open` with detached stdio on native Linux; under WSL without a Linux desktop session, it prefers `wslview` or `wslpath -w` + `explorer.exe` before falling back to `xdg-open`. On Unix, `forgra tui` traps `SIGTERM` and `SIGHUP` to abort active work, terminate `/terminal` process groups, restore terminal modes, and release `.forgra/tui-owner.json` cleanly.
 
 Codex workflow steps and interactive composer targets expose a Speed chip with Profile default, Codex default, Standard, and Fast. Non-Codex targets omit it. User-driven harness or model changes clear a Codex-only value or reset known-unsupported Fast to the appropriate default; loading a catalog does not rewrite persisted choices. Chips continue to show configured values, while task and interactive-session details separately show requested and app-server-effective tiers, using unknown when telemetry is absent.
 
@@ -189,11 +203,11 @@ Feature and audit results use expandable cards: the selected visible card expand
 
 Backlog is a filtered view of pending task records under `.forgra/tasks/`, with attachments under `.forgra/backlog/attachments/<task-id>/`. It is not a separate issue database.
 
-Rows sort by creation time newest first. Starting an item resolves current target/options, copies retained images, prepares a detached scheduler launch, and removes the Backlog record and attachment directory only after queueing succeeds.
+Rows sort by creation time newest first. Starting an item reloads its record, applies the current target and workflow options, and prepares a detached launch under the same task ID. An existing graph and frozen prompts survive. After queueing, the row disappears and Forgra removes the temporary Backlog attachment directory. If enqueue fails, Forgra tries to return the task to Backlog.
 
 Backlog detail tabs are durable and read-only. They restore only while the item exists; an already-open tab shows a missing-item message if the record later disappears.
 
-Source-backed rows preserve original and sanitized labels. Deletion records the remote ID as ignored so sync does not re-import it. Starting copies generic tracker source into task metadata. Pressing `g` publishes a local item through the default tracker or returns an existing source link. See [Connectors](connectors.md).
+Source-backed rows preserve original and sanitized labels. Deletion records the remote ID as ignored so sync does not re-import it. Starting copies generic tracker source into task metadata. Pressing `g` publishes a local item through the default tracker or returns an existing source link. See [concurrent Backlog changes](connectors.md#concurrent-changes).
 
 ## Repository views
 
@@ -240,6 +254,8 @@ KPI totals include known cost, unknown-price usage, elapsed step time, token mix
 
 Dashboard, task details, Charts, and limit forecasts use the same offline USD estimator. It prices saved usage at the rates effective on the estimate date. A retired deployment can therefore change a saved task’s cost to unknown. Charts includes workflow tasks only. [Catalog audit and scheduled changes](model-pricing.md)
 
+Codex costs use recorded [request usage](codex-workflow-harness.md#app-server-invariants), including updates saved before a turn completes. The selected model label and Speed chip alone cannot establish the actual charge.
+
 For Antigravity workflow steps and standalone chats, Forgra saves live usage snapshots and reconciles each ACP prompt’s final token counts, including steering and recovery prompts. A known Gemini or Claude model can price a turn aggregate. Saved turns that only identify the requested model use that model as an assumption. When the catalog covers only part of a turn, an attributable full USD amount from agy replaces the subtotal. A new session starts at zero, and resumed sessions use the change from a reliable saved or pre-prompt balance. Context occupancy and credits do not supply a USD price. Usage billed by retired harnesses (`opencode`, `claude`) keeps its token counts and shows an unknown cost. [ACP session usage update](https://agentclientprotocol.com/protocol/v1/schema#usageupdate)
 
 The owning TUI also estimates the cost of running Antigravity workflow steps from the moment it sends a prompt. Dashboard steps, task and subtask group totals, and execution folder details refresh every 500 ms. A value such as `≈$0.12` includes a text estimate. `≈<$0.01` means a positive estimate below one cent and `≈$0.12+` means some other usage remains unpriced. Closing the task tab or waiting for a live answer keeps the estimate active.
@@ -262,7 +278,17 @@ The task-cost histogram uses positive known-cost filtered tasks only, reports ex
 
 ## Onboarding and validation
 
-First-use onboarding detects harness availability, sets the approval policy for the chosen preset, and writes profiles for every configurable role including the dedicated Ask role. Semi-auto and Auto enable automatic push after delivery. Manual keeps current-branch commits local.
+The owner can apply or skip onboarding. Skip saves a completion marker. Apply writes the selected harness profiles for every role, including Ask, and updates workflow overrides and the current-branch push preference.
+
+| Preset | Tool approvals | Step automation | Push after current-branch delivery |
+| --- | --- | --- | --- |
+| Manual | Ask the User | Manual | Off |
+| Semi-auto (initial choice) | Auto | Inherit workflow defaults | On |
+| Auto | Full Access | Automatic | On |
+
+The TUI composer applies the step automation preset to both public workflows. Manual adds a completion checkpoint even to Ask. New CLI tasks use the shared role profiles but skip TUI step overrides, including automation and workflow Checks commands. [Delivery checks](worktrees.md#delivery-phases) apply to tasks from either launcher.
+
+Applying Auto with Codex as primary also records repository trust for the configured role profiles. Review that choice carefully. Even in Auto, [Codex](workflows.md#codex-plan-interview) and [Antigravity](workflows.md#antigravity-plan-interview) can pause for interview answers. Antigravity users can find sign-in instructions in [First run](cli.md#first-run).
 
 Onboarding uses the effective Plan profile to suggest project check commands. Forgra runs the commands locally before saving them. If verification fails, onboarding can ask for one revision and run the revised commands locally. When Plan uses Codex, both requests use `gpt-6.2-sol` with `high` reasoning and retain the profile’s service tier, sandbox, and approval policy. Other harnesses use their configured Plan profiles. Ordinary Plan runs use their saved settings.
 

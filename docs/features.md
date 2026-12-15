@@ -2,14 +2,17 @@
 
 Forgra orchestrates typed Rust workflows over harness CLIs while keeping execution, review, and repository mutation separate. This page is the maintainer landing page, not an exhaustive feature inventory.
 
+Start with [building Forgra and running Ask](cli.md#first-run). For a guided setup, see [TUI onboarding](tui.md#onboarding-and-validation).
+
 ## Capability map
 
 | Capability | Contract | Guide |
 | --- | --- | --- |
 | Workflow orchestration | Compiled DAGs, typed artifacts, checkpoints, durable task state, dependencies, resume, and retry | [Workflows](workflows.md) |
-| Repository isolation | One task worktree, patch capture, refresh/replay, pooling, explicit delivery, and retained failure state | [Worktrees](worktrees.md) |
+| Repository isolation | One task worktree, patch capture, refresh/replay, pooling, queued delivery and retained failure state | [Worktrees](worktrees.md) |
 | Harness integration | Codex app-server, Antigravity ACP, and deterministic fakes | [Workflows](workflows.md), [Codex workflow harness](codex-workflow-harness.md) |
 | Terminal workspace | Restorable panes and tabs, bounded task scheduling, composer workflows, repository views, Backlog, and Charts | [TUI](tui.md) |
+| Provider usage | Quota windows, live workflow estimates, recorded token costs and limits of the offline tables | [TUI costs](tui.md#api-equivalent-cost-estimates), [Pricing audit](model-pricing.md) |
 | Editable prompt catalog | Project-scoped strict templates for workflow, lifecycle, queue, context, transport, automation, and TUI prompts, with independent fallback and reproducible snapshots | [TUI](tui.md), [Workflows](workflows.md) |
 | Tracker and code-host integration | GitHub, Linear, and Jira issue sync; trusted task preparation; GitHub branch and pull-request publication | [Connectors](connectors.md) |
 | Non-interactive operation | Schedule and tracker triggers with durable locks, state, recovery, concurrency, and queue draining | [Automation](automation.md) |
@@ -24,7 +27,7 @@ Forgra orchestrates typed Rust workflows over harness CLIs while keeping executi
 - The task runner enqueues normal delivery; queue workers own normal target apply and branch or pull-request publication.
 - Direct-target paths are explicit: TUI Git actions and target-rooted terminal sessions use the interaction safeguards described in [TUI](tui.md).
 - `.forgra/` contains runtime state and is excluded locally through `.git/info/exclude`, not tracked ignore files.
-- Failed and waiting work remains inspectable and resumable.
+- Failed and waiting runs retain their checkouts. For blocked work, find the editable snapshot or retained checkout in [recovery guidance](worktrees.md#refresh-and-replay).
 - Automation action templates and `/for-each` use the shared strict prompt renderer and require canonical `{{name}}` placeholders.
 
 ## Maintainer references

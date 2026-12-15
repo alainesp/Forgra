@@ -29,7 +29,11 @@ The integration has two ownership levels.
 
 Keep a fix at the observed boundary. Protocol framing or method support belongs in `codex_app_server.rs`; worker reuse in `codex_process_pool.rs`; workflow-turn semantics in `codex_app.rs`; approval classification in `codex_approval.rs`; interactive-only behavior in `tui/codex_session.rs`; display cleanup in `stream_display.rs`.
 
-Antigravity uses the ACP client in `src/acp.rs`.
+Antigravity uses the ACP client in `src/acp.rs` and a separate [Plan interview](workflows.md#antigravity-plan-interview).
+
+### Provider contract
+
+Checked December 15, 2026 against [OpenAI's app-server reference](https://developers.openai.com/codex/app-server/). It documents default stdio transport (`--listen stdio://`), newline framing, user-input requests and account rate limits. It describes omitting the JSON-RPC version field on the wire. [Forgra's client](../src/codex_app_server.rs) invokes `--stdio` and includes `jsonrpc` in outbound messages. Local `codex app-server --help` (codex-cli 0.177.4) confirms `--stdio` is equivalent to `--listen stdio://`. The asynchronous question format below remains unconfirmed in the public reference. Treat that format as adapter behavior and check the installed version when diagnosing compatibility.
 
 ## Real Codex first
 
@@ -88,6 +92,8 @@ Invocation audits, step summaries, interactive turns, and terminal recovery reco
 
 Forgra records numbered questions and answers beside the owning execution. Before the first live dialog opens, the pending question file already contains the rest of the batch. Each answer advances the numbered file while the task stays in `waiting_for_user`. The TUI checks that file's identity under the execution lock so a stale dialog cannot answer a later question.
 
+For a saved workflow batch, [answer each pending question and resume](cli.md#answering-a-waiting-task). Checkpoint approval is a separate decision.
+
 Without a live answer channel, or if the interrupt fails, Forgra saves the batch for recovery. Live continuations, resumed steps and Codex repairs use the frozen `callsite.task.question_answers` template. Resume also uses the stored graph and task options. Queue conflict recovery stores its own pending batch and retries the resolver only after all answers are available.
 
 ## Fake and probe expectations
@@ -108,7 +114,9 @@ Run broad validation with:
 cargo run --bin tui_status_probe -- --all --timeout 300
 ```
 
-A passing report has `status: pass`, `required_failures: 0`, and no failed scenario in the exit summary. The smaller fake adapter remains preferred for task-runner unit tests.
+The probe lists the feature-gated TUI library tests. To execute them, use `cargo test-tui` separately. Follow [scheduled Checks guidance](../AGENTS.md#validation) for overlapping commands.
+
+Use `--out-dir <path>` to choose a new or empty report directory. Inspect `report.json` or `report.md`. The exit summary passes with `required_failures: 0`. Check skipped and best-effort scenarios separately. The smaller fake adapter remains preferred for task-runner unit tests.
 
 ## Failure triage
 

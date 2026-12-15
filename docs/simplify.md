@@ -17,9 +17,9 @@ Good simplifications usually:
 
 Line count is evidence only when fewer lines also mean fewer independent ideas. A short implementation that moves assumptions into tests, prompts, or distant state is not simpler.
 
-Public-contract cleanup is allowed when it removes real maintenance cost. State the change explicitly and update focused coverage. `.forgra/` runtime records are execution artifacts, not an automatic migration surface; preserve old shapes only when current tests or canonical documentation require them.
+Public-contract cleanup is allowed when it removes real maintenance cost. State the change explicitly and update focused coverage. Preserve resumable `.forgra/` records, stored graphs, frozen prompts, options and numbered histories. Check [artifact recovery](workflows.md#artifacts-and-persistence) before changing a reader or writer.
 
-Facade modules such as `src/artifacts.rs`, `src/harness_adapters.rs`, and `src/workflows/types.rs` intentionally expose focused submodules with stable ownership. Do not flatten or move those boundaries incidentally.
+Facade modules such as `src/artifacts.rs`, `src/harness_adapters.rs`, and `src/workflows/types.rs` intentionally expose focused submodules with stable ownership. Follow the [accepted dependency rules](adr/0001-strengthen-subsystem-boundaries.md#dependency-rules). Keep check rework in `src/task_checks.rs`, review policy in `src/task_runner.rs` and their shared reset behind the artifacts facade.
 
 ## Focused targets
 
@@ -117,7 +117,7 @@ Contract notes:
 
 ## Verification
 
-Run focused tests after each coherent batch so failures identify the changed path. Match final validation to the risk table in [AGENTS.md](../AGENTS.md). Documentation-only simplification needs link/path checks and `git diff --check`; Rust behavior changes need the corresponding focused, fast, broad, and TUI gates.
+Run focused tests after each coherent batch so failures identify the changed path. Match final validation to the risk table in [AGENTS.md](../AGENTS.md). Leave scheduled commands to the workflow Checks step. For documentation, check links, anchors, paths, tables and fenced JSON and run `git diff --check`.
 
 Add measurement only when the change affects scanning, git traversal, streams/logs, or render/input hot paths. A repeatable command timing, event count, or small fixture is usually enough; ordinary control-flow cleanup does not justify benchmark infrastructure.
 
@@ -125,7 +125,7 @@ Add measurement only when the change affects scanning, git traversal, streams/lo
 
 - The touched area has fewer independent concepts or a clearly narrower contract.
 - Any intentional public change is documented and covered by focused tests.
-- Compatibility was not preserved without a current source, test, or canonical-doc requirement.
+- Saved tasks remain recoverable and any compatibility decisions have source, test or guide evidence.
 - Ownership stayed in the correct facade/submodule boundary.
 - Artifact validation, task recovery, and delivery safety remain explicit where touched.
 - Harness-dependent tests use fakes; a Codex-specific behavioral fix was observed against real Codex first.

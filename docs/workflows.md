@@ -15,23 +15,32 @@ A workflow builds a validated `WorkflowGraph` for `WorkflowInput`. The graph is 
 | Dependencies | `required_artifacts` IDs form graph edges and are supplied to the step prompt/tool. `run_after` IDs are ordering-only edges: they are not rendered into prompts and do not contribute mutating lineage. |
 | Mode | Read-only or mutating. |
 | Output | Schema-backed JSON or non-empty Markdown. |
-| Prompt | Required stable `prompt_catalog_id`; execution renders current runtime values from the catalog. |
+| Prompt | Required stable `prompt_catalog_id`; execution renders current runtime values using the task’s frozen templates. |
 | Contract | Required `output_contract_version = 2`. Missing or different versions are rejected. |
 | Harness policy | Harness kind, role/profile lookup, permission posture, optional model/effort and skill selection. |
 | Runtime policy | Timeout, retries, checkpoint behavior, automation mode, change scope, and any explicit no-change allowance. |
 
 `timeout_seconds = 0` removes the wall-clock deadline for a harness step. Check/tool timeouts remain separately bounded; a zero check timeout selects the task-runner default.
 
+The [graph traversal](../src/workflows/types/graph.rs) starts with dependency-free IDs in lexical order. Newly ready children join the back of the queue. Use `run_after` for a required sequence between otherwise independent steps.
+
 Graph construction rejects empty graphs, invalid or duplicate IDs, missing artifact or ordering references, duplicate/mixed dependency declarations, cycles across either edge kind, invalid final steps, malformed tool/question definitions, bad checkpoint references, invalid change scopes, and ambiguous mutating lineage. Multiple mutating parents require an explicit merge tool rather than an implicit choice of state.
 
 ## Built-in workflows
 
-`forgra workflow list --json` exposes only public workflows.
+[Built-in registration](../src/workflows/mod.rs) supplies seven workflows. The [registry](../src/registry.rs) filters hidden entries from `forgra workflow list --json`.
 
 | ID | Shape and result |
 | --- | --- |
-| `ask` | One read-only Markdown step writing `output.md` in its execution directory. It uses the dedicated `ask` role, runs automatically, and has no checkpoint. |
+| `ask` | One read-only Markdown step using the dedicated `ask` role. By default it writes `output.md` and completes automatically. A manual step override, including the TUI Manual preset, adds a generic completion checkpoint after the answer is saved. |
 | `plan_implement_review` | `plan` -> `implement` -> `checks` -> `review` -> `git`. Plan writes `plan.md`. Plan, Implement, and Review have manual checkpoints by default. Implement edits the worktree, then Checks and Review inspect it. Git replays the patch onto the current target `HEAD` and produces commit-message JSON. |
+
+The built-in Checks tool starts with an empty command list and a 30-minute timeout. An empty batch passes without running commands. Configured commands run in order against a shared deadline. Ordinary nonzero exits are recorded and later workflow checks still run. During Implement, run focused tests and leave scheduled commands to Checks.
+
+- [Onboarding](tui.md#onboarding-and-validation) saves `workflow_overrides.plan_implement_review.checks.commands` in `.forgra/tui.json` for the TUI composer. It separately saves [delivery checks](worktrees.md#delivery-phases) as `queue.checks` in `.forgra/config.json`.
+- CLI `task create` and `task run` use default `TaskOptions` plus dependencies and labels. Their workflow Checks batch stays empty even after onboarding. Queue checks still apply at delivery.
+- [Tracker auto-start and automation](../src/launch_manifest.rs) take the workspace delivery settings but also skip the composer's step overrides.
+- Start, resume and retry reuse the task's saved options. Changing queue configuration alone leaves prepared tasks unchanged. See [checks migration](cli.md#workflows-and-tasks) for explicit replacement.
 
 New `plan_implement_review` graphs save `format_edited_rust_files` on Implement. After a valid Implement response, including during rework, the runner looks for `cargo fmt --check` or `cargo fmt -- --check` in the Checks step. It honors `--all`, `-p` or `--package`, and worktree-contained `--manifest-path` selectors. Saved graphs without the setting default to `false`.
 
@@ -64,9 +73,10 @@ The public Ask workflow has a standalone `roles.ask` mapping. When that mapping 
 - Codex workflow steps always use `codex app-server --stdio`; Ask uses the default collaboration mode rather than Plan mode.
 - Every Antigravity role runs through `agy acp`. Markdown planning steps select the session’s plan mode and follow the [Antigravity Plan interview](#antigravity-plan-interview) rules. Forgra validates artifacts locally and captures implementation patches from Git.
 - With `model` and `effort` unset, a new Antigravity session selects Gemini 4 Neon and then High from the choices agy advertises. If Neon lacks High, Forgra keeps Neon's current effort. If agy omits Neon, it keeps the session's model and effort. A role or step can override either field. Unavailable explicit choices report an error before the prompt runs. When a step resumes, Forgra restores the session's saved model and effort before sending the next prompt.
-- Install a CLI with ACP v1 support and sign in with `agy acp --login`. With Full Access, fresh and resumed steps run `agy acp --dangerously-skip-permissions`. With Auto or Ask the User, read-only steps run with `--sandbox`. Read-only instructions and the runner’s file-change checks apply under every policy. [Antigravity ACP guide](https://antigravity.google/docs/ide/extensions/acp/)
+- Install a CLI with ACP v1 support and use a personal Google Account for `agy acp --login`. With Full Access, fresh and resumed steps run `agy acp --dangerously-skip-permissions`. With Auto or Ask the User, read-only steps run with `--sandbox`. Read-only instructions and the runner’s file-change checks apply under every policy. [Antigravity ACP guide](https://antigravity.google/docs/ide/extensions/acp/)
 - When a step resumes, Forgra replays the user's saved decision once for the matching request, including a denial saved under Full Access. For new tool permission requests under Full Access, Forgra selects Allow once first, then Always allow if that is the only grant. The provider determines the scope and duration of Always allow. If neither grant is offered, Forgra selects Reject once or cancels the request. Forms and planning questions still reach the user. [ACP permission options](https://agentclientprotocol.com/protocol/v1/tool-calls#permission-options)
-- An unattended form puts the step into `waiting_for_user`. Under Ask the User or Auto, a permission that needs user input also pauses the step if the request is replayable. If Forgra cannot verify the action or workspace scope for replay, the request requires live interaction. Use `task answer` and `task resume`. For a permission, pass the offered option ID in `{"optionId":"…"}`. The saved decision applies once to a matching request in the restored worktree. For a form, pass the requested JSON object. If the provider session is missing, `task retry-step` starts a fresh session using the saved workflow inputs. Queue conflict questions use `queue answer` with the permission ID or clarification text. Shell commands that require approval must be reviewed live. If a queue resolver needs live review, resolve and stage the original conflicts in the worktree named in the queue log, then run `forgra queue retry <item_id>`. The TUI queue worker or automation operator runs the retry. Leave the Git operation in place for Forgra to validate and continue.
+- With Ask the User or Auto, Forgra declines ACP edit, delete and move requests on read-only steps. Auto evaluates the actual command, working directory or edit path from the tool input. Conflicting action details require review. See [ACP decisions](../src/acp/dialog.rs).
+- An unattended form puts the step into `waiting_for_user`. Under Ask the User or Auto, a permission that needs user input also pauses the step if the request is replayable. If Forgra cannot verify the action or workspace scope for replay, the request requires live interaction. Use `task answer` and `task resume`. For a permission, pass the offered option ID in `{"optionId":"…"}`. The saved decision applies once to a matching request in the restored worktree. For a form, pass the requested JSON object. If the provider session is missing, `task retry-step` starts a fresh session using the saved workflow inputs. Queue conflict questions use `queue answer` with the permission ID or clarification text. Shell commands that require approval must be reviewed live. For manual resolution, follow [queue conflict recovery](worktrees.md#conflict-recovery) to identify the correct checkout.
 - Project environment setup is resolved before project-facing checks, harnesses, and Codex app-server processes. Internal git plumbing does not inherit it.
 - Skills are resolved from project and global skill roots, validated, and converted to a harness-specific prompt/command prefix.
 
@@ -74,9 +84,13 @@ The public Ask workflow has a standalone `roles.ask` mapping. When that mapping 
 
 Only newly compiled Ask graphs carry `harness_role: "ask"`. Existing task graphs that persisted the former Plan profile-selector retain their lookup-only behavior, including stripped inherited approval/sandbox policy; loading configuration or task state does not migrate or reinterpret them.
 
-The retired `__subtask_planner` workflow is likewise absent from the registry. Historical planner tasks may resume from their embedded graph and render `workflow.__subtask_planner.plan_subtasks` only from their persisted prompt snapshot. The current prompt catalog has no active definition for that ID, so old configured overrides are inert orphan entries. Planner completion has no review or group-creation follow-up.
+The registry excludes `triage`, `__auto_learn` and `__subtask_planner`. Historical planner tasks may resume from their embedded graph and render `workflow.__subtask_planner.plan_subtasks` only from their persisted prompt snapshot. The current prompt catalog has no active definition for that ID, so old configured overrides are inert orphan entries. Planner completion has no review or group-creation follow-up.
 
 Structured schemas are normalized once when a structured step or direct contract is built: local references are inlined, unsupported annotations/defaults are removed, every object is closed, every property is required, and optional values are represented by required nullable keys. Every adapter receives that identical schema, and Forgra validates the response with it before typed parsing and semantic validation. One repair attempt is allowed; it repeats the authoritative objective and includes a bounded head/tail excerpt of the rejected output as untrusted evidence. Markdown output must be non-empty.
+
+### Codex Plan interview
+
+Markdown Plan uses native Plan collaboration. A blocking request can contain several questions. The live TUI collects one answer per question and returns the batch. For an asynchronous question, Forgra interrupts an active turn and sends the answers on a new turn in the same thread. Only a nonempty native plan supplies `plan.md`. Assistant commentary and earlier drafts cannot replace it. The Plan checkpoint follows artifact validation. See [Codex protocol and recovery](codex-workflow-harness.md#app-server-invariants) and [CLI answers](cli.md#answering-a-waiting-task).
 
 ### Antigravity Plan interview
 
@@ -90,7 +104,7 @@ Only a complete, nonempty response wrapped in `<forgra_plan>` and `</forgra_plan
 
 An unclear, empty, or malformed reply gets one clarification prompt in the same session. This limit survives process restarts. A user answer resets the allowance. Two consecutive unclear replies fail Plan and stop the task without automatic retries. The transcript and worktree remain available, and Implement stays pending. Use `forgra task retry-step <task-id> plan` to start a fresh interview.
 
-These rules apply when Plan executes, including explicit retries. Resume retains previously completed plans. Ask, interactive chats, Codex, and JSON extraction keep their existing output contracts.
+These rules apply when Plan executes, including explicit retries. The [interview tests](../src/harness_adapters/tests/acp_plan.rs) cover cancellation, process retries and session restoration. Resume retains previously completed plans. Ask, interactive chats, Codex, and JSON extraction keep their existing output contracts.
 
 ### Upgrading a workspace that used opencode or claude
 
@@ -101,14 +115,14 @@ Saved tasks and chats that require `opencode` or `claude` stay on disk with thei
 ## Task lifecycle
 
 1. Preparation resolves the workflow, normalizes the target, requires git, validates task dependencies, builds the graph, and writes root `task.json` with required `storage_layout = execution_v1`, plus graph, runtime-option, and effective prompt-dependency snapshots. Discovery silently skips unmarked task directories; direct resume, retry, cleanup, and delivery treat them as unknown tasks.
-2. A prepared task remains `Queued` without a worktree or empty category/execution directories. `TaskEvent::Started` is emitted once metadata exists so the TUI can attach early.
+2. `task create` saves a prepared `Backlog` record. `task start` uses that same ID. Scheduler launches are prepared as `Queued`. Neither preparation needs a worktree or an empty execution directory. Direct runs can emit `TaskEvent::Started` as soon as metadata exists.
 3. Unsatisfied dependencies place the task in `WaitingForDependencies`. Runnable work acquires one task-scoped worktree shared by every executable step.
 4. On start or resume, Forgra refreshes the retained worktree once immediately before the first runnable harness or non-git tool step. A resume that is still waiting does not touch it. Refresh/replay details are canonical in [Worktrees](worktrees.md).
-5. Steps run in topological order. Before its first persisted output, each attempt records an immutable relative execution directory such as `01-plan/`, `02-implement/`, `03-checks/`, or `04-implement/`. Normal retries create later directories; resuming an execution that is still running or waiting reuses its directory. Required JSON artifacts are rendered as pretty JSON; Markdown remains raw text. Ask-user steps and manual checkpoints persist numbered question/answer records and pause without discarding the worktree.
+5. The runner visits steps one at a time in topological order within the shared checkout. The saved `jobs` value does not schedule independent graph nodes concurrently. Before its first persisted output, each attempt records an immutable relative execution directory such as `01-plan/`, `02-implement/`, `03-checks/`, or `04-implement/`. Normal retries create later directories; resuming an execution that is still running or waiting reuses its directory. Required JSON artifacts are rendered as pretty JSON; Markdown remains raw text. Ask-user steps and manual checkpoints persist numbered question/answer records and pause without discarding the worktree.
 6. Mutating steps are patch-captured. Read-only steps are compared before and after; a git-visible mutation is a policy failure unless the source step sets `allow_read_only_mutations = true`, which keeps the edits and records a delivery-visible warning. Disallowed changes are reverted to the pre-step baseline before the task stops.
-7. Completion writes final metadata. A non-empty mutating result writes a cumulative `patch.patch` in that execution and root `final.patch`, then produces a delivery queue item. The runner never applies that patch to the target checkout.
+7. Completion writes final metadata. A non-empty mutating result writes a cumulative `patch.patch` in that execution and root `final.patch`, then produces a delivery queue item. The runner never applies that patch to the target checkout. If enqueue fails, check [pending delivery recovery](worktrees.md#delivery-phases).
 
-Failures, stops, and pending questions retain any leased worktree. A task blocked before execution acquires no worktree. A mid-run block saves an editable working copy under the task directory and releases the checkout. Resume, Retry, or a checkpoint decision can continue the workflow. Successful completed pooled worktrees are released only after artifacts and patches are durable.
+Failures, stops, and pending questions retain any leased worktree. A task blocked before execution acquires no worktree. A mid-run block normally saves an editable working copy under the task directory and releases the checkout. If capture fails, repair the retained checkout using [the recorded diagnostic](worktrees.md#refresh-and-replay). Resume, Retry, or a checkpoint decision can continue the workflow. Successful completed pooled worktrees are released only after artifacts and patches are durable.
 
 ## Dependencies and grouped work
 
@@ -139,6 +153,12 @@ Task state lives under `.forgra/tasks/<task_id>/` in the execution-v1 layout.
 
 Empty optional files are omitted. The current pending-question path in step metadata identifies pending input. Earlier execution directories remain frozen after a retry, and saved rendering reads each execution's own transcript.
 
+Auxiliary artifact names must be safe single path components. [Path validation](../src/artifacts/paths.rs) reserves canonical outputs, recovery files and numbered record names even with different casing. A new execution cannot take over an unclaimed directory or overwrite a conflicting record.
+
+Use the execution sequence in metadata to find the latest attempt. Directory names, modification times and step order alone can mislead after rework. A broken selected patch raises an error instead of silently selecting an older patch. On read, Forgra checks JSON against the saved step schema when available and rejects blank Markdown. A bad handoff stays in place with its step and path in the error. Inspect the file and repair it or retry the producer.
+
+Questions use local names such as `question-0001.json` in their execution. Answers, revisions, review and check reworks, retries and retry feedback each have their own task-wide numbering across executions. Appends reserve the next index above the highest known number and refuse collisions or overflow. Readers of numbered history can move malformed JSON to a sibling `.corrupt/` directory and skip it while reserving its number. I/O failures propagate and leave the file in place. See [artifact regression tests](../src/artifacts/tests/store.rs).
+
 Newly prepared tasks write `transcript_format = readable_v3` in `task.json`. Resume and retry preserve the task's recorded format so one task never mixes semantic record formats.
 
 Readable v3 semantic transcript records use a compact JSON header followed by the verbatim UTF-8 body:
@@ -154,11 +174,11 @@ JSON, patch, and state writes use same-directory atomic persistence with flush/s
 
 Labels are normalized once and stored without a leading `#`; matching and deduplication are case-insensitive. Tracker-backed tasks preserve both original provider labels and sanitized task labels together with provider, connector ID, remote ID/key, and source URL. See [Connectors](connectors.md).
 
-Task preparation snapshots the version-2 effective prompt dependency closure into `prompt_snapshot` metadata. The closure contains the selected workflow step prompts and the task lifecycle, context, transport, conflict, and queue templates that later attempts or delivery can consume. Resume and retry keep using that snapshot even if `.forgra/prompts.json` changes. Standalone queue items capture their queue/transport closure when first persisted. Immediate TUI utilities intentionally resolve the current catalog at dispatch. The exact final prompt for every attempt is stored as that execution's `prompt.md`.
+Task preparation snapshots the version-2 effective prompt dependency closure into `prompt_snapshot` metadata. The [catalog](../src/prompt_catalog.rs) captures `workflow.<workflow_id>.*`, `callsite.task.*`, `context.*`, `transport.*` and `queue.*` with default hashes, capture time and warnings. Rendering rejects unsupported snapshot versions. A saved entry wins over the current template. An absent active entry can fall back to the catalog, while retired prompts require a saved template. Resume and retry keep using that snapshot even if `.forgra/prompts.json` changes. Standalone queue items capture their queue/transport closure when first persisted. Immediate TUI utilities intentionally resolve the current catalog at dispatch. Inspect `prompt.md` for the rendered execution prompt. A continuation can update it within that execution. Use the transcript and numbered answers for the conversation.
 
-Every model-facing workflow step requires a registered catalog ID in its workflow namespace. Most built-in semantic prompts use non-empty sections ordered from Objective through Authoritative Context, Evidence/Data Context, Constraints, Uncertainty, and Output Contract.
+Every current model-facing workflow step requires a registered catalog ID in its workflow namespace. Most built-in semantic prompts use non-empty sections ordered from Objective through Authoritative Context, Evidence/Data Context, Constraints, Uncertainty, and Output Contract.
 
-The default `workflow.plan_implement_review.implement` template inserts the accepted Markdown plan with `{{plan}}`, followed by one blank line and `## Output Contract`. The prompt stays the same whether or not the Checks step has commands to run. Project overrides and frozen snapshots can use the optional `{{check_commands}}` placeholder to list scheduled commands with sensitive arguments redacted. It renders as an empty string when no commands are scheduled.
+The default `workflow.plan_implement_review.implement` template inserts the accepted Markdown plan with `{{plan}}`, followed by one blank line and `## Output Contract`. The prompt stays the same whether or not the Checks step has commands to run. Project overrides and frozen snapshots can use the optional `{{check_commands}}` placeholder to list scheduled commands with sensitive arguments redacted. The runner looks for a runnable `checks` step or, if that ID is absent, a single `RunChecks` tool. Saved command overrides take precedence over the graph. It renders as an empty string when no commands are scheduled.
 
 For newly prepared tasks, the default implementation rework prompt keeps the original plan text and its existing output contract first. A single `## Rework feedback` section follows when there is feedback. The latest check or review request for that implementation step supplies its content.
 
@@ -176,13 +196,13 @@ Lifecycle revision, review/check rework, retry feedback, clarification answers, 
 
 ## Approvals, resume, and retry
 
-Manual checkpoints are attached to completed steps, after the artifact is durable. Plan, review, checks/failure, conflict-resolution, and generic checkpoints use distinct presentations but the same durable question mechanism. Automatic check rework allows one automatic rework per review-rework cycle (capped at three per task), and failed-checks checkpoints warn when configured delivery queue checks include the same failing command.
+Manual checkpoints are attached to completed steps, after the artifact is durable. Plan, review, checks/failure, conflict-resolution, and generic checkpoints use distinct presentations but the same durable question mechanism. A blocking automatic Review can send work back to Implement once per review step. Another blocking result opens a checkpoint. Automatic check rework allows one automatic rework per review-rework cycle (capped at three per task), and failed-checks checkpoints warn when configured delivery queue checks include the same failing command.
 
-- Accept records approval and resumes downstream work.
-- Reject or rework appends feedback beside the owning execution, freezes it, resets latest metadata pointers for the owning step range, and resumes in a later execution.
-- Dismiss leaves the task blocked.
-- Harness user-input answers remain numbered beside the execution; metadata clears the pending pointer, and a retried prompt includes prior answers without deleting earlier files.
-- `task retry-step` resets the requested step and dependent incomplete state while restoring the task's original runtime options. An explicit git-step retry replays the latest durable `original.patch`, including after a completed task released its pooled worktree, before applying the normal stale-HEAD, conflict, path-scope, check, and delivery safeguards.
+- CLI checkpoint `--accept` resumes after a successful decision. It skips a failed step. A blocking review refuses plain acceptance. Choose rework or explicitly override in the TUI, which records a delivery warning.
+- CLI `--reject [feedback]` or `--reject-file <path>` resumes after resetting Plan, a generic step or a failed step for retry. Rejection of Review or failed Checks records rework and resets Implement and its descendants. Conflict checkpoints reject this action.
+- `--dismiss` leaves the task blocked.
+- CLI `--answer-json` and `--answer-file` record ask-user or harness input without resuming. Answer any remaining questions, then run `forgra task resume <task_id>`. Live TUI dialogs can return answers to the waiting worker directly.
+- `task retry-step` normally resets only the requested step and visits it and unfinished steps with the saved options. Other completed or skipped steps stay terminal. For a blocked failed check, retrying Checks or its implementation can instead start check rework from Implement. An explicit git-step retry replays the latest durable `original.patch`, including after a completed task released its pooled worktree, before applying the normal stale-HEAD, conflict, path-scope, check, and delivery safeguards.
 
 Continuing from a failed step marks that step skipped. Downstream model prompts render a visible `Step skipped; no artifact produced.` marker for a skipped required artifact instead of opening a nonexistent file; a missing artifact from any completed or otherwise non-skipped prerequisite remains an error.
 

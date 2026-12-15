@@ -43,9 +43,9 @@ Automation lives in `.forgra/config.json`:
 }
 ```
 
-`poll_interval_seconds` defaults to `900`. `max_active_tasks` defaults to the process's available parallelism, falling back to `1`. Both must be positive. Rule IDs must be unique and contain only ASCII letters, numbers, dots, hyphens, and underscores. The IDs `.` and `..` are reserved. Rules default to enabled. Action `jobs` defaults to `1`, `serial` to `false`, and checkpoint automation to its task default.
+Automation defaults to disabled. `poll_interval_seconds` defaults to `900`. `max_active_tasks` defaults to the process's available parallelism, falling back to `1`. Both must be positive. Rule IDs must be unique and contain only ASCII letters, numbers, dots, hyphens, and underscores. The IDs `.` and `..` are reserved. Rules default to enabled. Action `jobs` defaults to `1`, `serial` to `false`, and checkpoint automation to its task default.
 
-An action selects `workflow_id`, optional target, prompt template, labels, serial behavior, task checkpoint automation, and jobs. Relative targets resolve from the automation workspace. Actions prepare ordinary `TaskOptions`, including generic tracker source for tracker triggers.
+An action selects `workflow_id`, optional target, prompt template, labels, serial behavior, task checkpoint automation, and jobs. Relative targets resolve from the automation workspace. Actions prepare ordinary `TaskOptions`, including generic tracker source for tracker triggers. The action's `automation` value can inherit the graph's checkpoints (`default`), require them (`manual`) or advance automatically (`auto`). Launches snapshot delivery preferences and skip the TUI's [workflow Checks override](workflows.md#built-in-workflows).
 
 ## Triggers
 
@@ -73,30 +73,32 @@ Schedules initialize even when all slots are occupied. Overlap, capacity limits,
 
 Allowed placeholders are `{{issue.key}}`, `{{issue.id}}`, `{{issue.title}}`, `{{issue.body}}`, `{{issue.labels}}`, `{{issue.url}}`, `{{tracker.provider}}`, and `{{tracker.connector_id}}`. Issue-derived values remain untrusted quoted context in the rendered task prompt. Connector authentication and issue semantics are canonical in [Connectors](connectors.md).
 
-Each matching remote issue has a stable fire key. A key already present in rule state is skipped until an explicit reset removes it.
+Tracker rules query the provider separately from [Backlog synchronization](connectors.md#synchronization). The rule's fire keys and the connector's auto-start links are separate. Avoid overlapping triggers for the same issue unless both launches are intentional. Each matching remote issue has a stable fire key. A key already present in rule state is skipped until an explicit reset removes it.
 
-The TUI Preferences shortcuts update this same configuration without deleting ordinary rules. See [TUI](tui.md).
+Define triggers in `automation.rules`. The legacy `automation.auto_learn` field is accepted and ignored. It creates no fires or new rule state. Previously prepared launches can still recover from their saved graphs and prompts. See [configuration parsing](../src/automation/types.rs) and [launch recovery](../src/automation/launch.rs).
 
 ## Cycle and concurrency
 
 `forgra automation run --once` executes one cycle. Without `--once`, the operator reloads configuration and repeats at the configured poll interval until automation becomes disabled.
 
-An enabled cycle performs these phases:
+The [operator](../src/automation/operator.rs) acquires the workspace guard and publishes `.forgra/automation/operator.lock` once per invocation, including disabled runs. Loop mode holds it across sleeps.
 
-1. Acquire the workspace guard and publish `.forgra/automation/operator.lock`.
-2. Load and validate config and `.forgra/automation/state.json`.
-3. Check task execution locks, reconcile idle pending deliveries, and assess automation capacity.
-4. Recover prepared launches before evaluating new fires.
-5. Evaluate configured rules in file order, respecting `max_active_tasks` and same-rule overlap.
-6. Persist fire/due state before executing prepared manifests.
-7. Execute non-serial prepared launches concurrently. A serial launch waits for the preceding concurrent batch, runs alone, and delays the following batch.
-8. Persist launch outcomes, reconcile delivery again, and drain the shared queue with the configured remote-push behavior.
+Each cycle loads the validated configuration and `.forgra/automation/state.json`. When enabled it proceeds in this order.
+
+1. Check task execution locks, reconcile idle pending deliveries, and assess automation capacity.
+2. Recover prepared launches before evaluating new fires.
+3. Evaluate configured rules in file order, respecting `max_active_tasks` and same-rule overlap.
+4. Persist fire/due state before executing prepared manifests.
+5. Execute non-serial prepared launches concurrently. A serial launch waits for the preceding concurrent batch, runs alone, and delays the following batch.
+6. Persist launch outcomes, reconcile delivery again, and drain the shared queue with the configured remote-push behavior.
 
 Disabled automation records the evaluation time and returns that exact disabled cycle report without evaluating rules or draining the queue. Loop mode forwards the report directly, including the configured poll interval and active-task limit; plain-text output remains `automation disabled`.
 
-`max_active_tasks` bounds automation work across live tasks, other occupied slots, recovered launches, and new launches. Tasks without an automation source are outside this limit. A blocked task releases its slot and still prevents new work for its rule. Each task's internal `jobs` setting is separate.
+`max_active_tasks` bounds automation work across live tasks, other occupied slots, recovered launches, and new launches. Tasks without an automation source are outside this limit. A blocked task releases its slot and still prevents new work for its rule. Automation tasks in `WaitingForUser` or `CompletedPendingDelivery` still occupy capacity without a live worker. Each task's internal `jobs` setting is separate.
 
 A live automation task with an execution lock can outlast a cycle. Its owner counts toward capacity even during a manual resume before the status changes or a manifest exists. Both delivery reconciliation passes leave live tasks untouched. A live serial task prevents all launches. When other automation owners are live, the operator defers a ready serial launch and all launches that follow it until a later cycle. This applies to recovered launches and new fires.
+
+An enabled cycle can drain pending work from other launchers even if no rule fires. `automation: "auto"` controls workflow checkpoints. Saved harness questions still need [answers and resume](cli.md#answering-a-waiting-task).
 
 Queue draining uses the same clean checks, rehearsal, conflict, scope, and publication path described in [Worktrees](worktrees.md). Trigger evaluation itself never mutates the target checkout.
 
@@ -146,7 +148,7 @@ Failures are explicit:
 - The latest rule error survives successful sibling launches, skips, and idle evaluations. A later launch cycle without errors for that rule or a full rule reset clears it.
 - A normal fire key is consumed when preparation succeeds, before task execution. A later task failure does not silently refire the same issue/schedule occurrence; use retry/resume for the task or reset the fire key intentionally.
 - Prepared task execution failures are reported per launch and retained as normal task records.
-- Queue item failures remain durable blocked/failed/conflicted queue state. A queue-drain infrastructure error fails the cycle.
+- Queue item failures remain durable blocked/failed/conflicted queue state. A busy queue reports `busy` with zero items processed and lets the current owner continue. A queue-drain infrastructure error fails the cycle.
 - A task metadata read failure stops the cycle because the operator cannot determine execution ownership. It leaves the file in place.
 - Storage, coordination, and durable-write failures stop the cycle. If execution encounters one, the operator keeps the manifest for recovery, waits for already-started siblings, and skips all later batches and queue draining.
 

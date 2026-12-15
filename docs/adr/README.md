@@ -17,4 +17,4 @@ behavior; ADRs explain why owner and dependency boundaries have their current sh
 
 | ADR | Status | Decision |
 | --- | --- | --- |
-| [0001](0001-strengthen-subsystem-boundaries.md) | Accepted | Strengthen subsystem boundaries by selectively moving misowned responsibilities |
+| [0001](0001-strengthen-subsystem-boundaries.md) | Accepted · [five slices complete](0001-strengthen-subsystem-boundaries.md#migration-slices) | Strengthen subsystem boundaries by selectively moving misowned responsibilities |

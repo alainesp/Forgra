@@ -4,9 +4,9 @@
 
 Accepted on 2026-07-13. This record accepts Program 2 from the boundary assessment: enforce the
 documented boundaries and selectively move misowned responsibilities into existing owners. The
-migration slices below are planned; accepting this ADR does not itself change Rust behavior.
+migration instructions, baseline counts and validation plan below record the original work.
 
-Migration status: All five slices are implemented: automation owns placeholder vocabulary, runtime
+All five slices are complete. In the current checkout, automation owns placeholder vocabulary, runtime
 configuration owns the shared TUI document, git isolation owns task working-directory mapping,
 artifacts owns the neutral descendant reset, and task checks owns check-specific rework policy.
 
@@ -34,7 +34,7 @@ Most observed flows matched their documented owners:
 Three production boundary problems met the assessment's source, contract/test, and graph evidence
 threshold:
 
-| Problem | Current dependency | Intended direction | Baseline signal |
+| Problem | Dependency at assessment | Intended direction | Baseline signal |
 | --- | --- | --- | --- |
 | Queue rehearsal borrows task-runner policy | `queue.rs` imports `existing_task_process_cwd`, `mirrored_task_process_cwd`, and `prepare_queue_check_rework` from `task_runner.rs` | Both runner and queue use git-isolation and task-check owners; queue never depends on the runner | 1 reverse import, 3 imported helper concepts, 5 queue call sites |
 | Connector persistence calls a TUI-internal validator | `connectors/config.rs` calls `tui/config.rs` before reads and writes while TUI consumes connector types | TUI and connectors both depend on a neutral runtime-config document owner | 3 connector-to-TUI calls and 1 bidirectional owner cycle |
@@ -140,7 +140,7 @@ launch manifests, queue items, and worktrees remain readable without rewriting.
 
 ## Evidence and Limitations
 
-The retained evidence bundle is
+The assessment recorded its external evidence bundle at
 `%LOCALAPPDATA%\codebase-memory-mcp\forgra-analysis\4a6922d308e4d74505dfd7db2f28df03aaf3f2c1\`.
 Its manifest pins a no-hardlink detached clone at the assessed SHA and the binary SHA-256
 `12375E6A39A31F003D776E54EF487640F9F59DB7DBEEE96973A9EE9EB18BC7BB`. The CLI reported version
@@ -163,6 +163,8 @@ were sometimes incomplete or noisy; and the evidence bundle is retained outside 
 assessment machine. The tracked ADR is authoritative, not any codebase-memory state.
 
 ## Migration Slices
+
+The following is the historical implementation plan. For current ownership, see the [maintainer guide](../../AGENTS.md#ownership-map).
 
 Each slice must be one reviewable delivery with no unrelated cleanup. The stated counts are direct
 source counts at the assessed SHA; a changed baseline must be remeasured before implementation.
@@ -397,6 +399,8 @@ contents, or target checkout state, stop and revert that slice rather than addin
 shim. A needed behavior change requires a new decision.
 
 ## Validation
+
+These instructions applied to the original ADR and implementation slices. For subsequent work use [current validation guidance](../../AGENTS.md#validation). The external evidence location above is historical and its continued availability is unverified.
 
 For this ADR-only change, run `git diff --check`, validate every relative link and referenced path,
 and confirm the changed-file set is exactly this record, the ADR index, and the discoverability link

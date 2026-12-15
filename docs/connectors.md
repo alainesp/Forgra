@@ -54,6 +54,14 @@ Jira `site_url` must be HTTPS with no userinfo, query, or fragment; HTTPS base p
 
 The TUI Settings Git panel edits the GitHub tracker/code-host projection. Linear and Jira are configured directly in `.forgra/tui.json`.
 
+### Provider API notes
+
+Checked December 15, 2026 against the provider references.
+
+- [GitHub issues](https://docs.github.com/en/rest/issues/issues) can include pull requests. Forgra filters the `pull_request` field and uses the separate [pull requests API](https://docs.github.com/en/rest/pulls/pulls) for publication. Git push access and API write permissions are separate.
+- Forgra passes the trimmed Linear token as the Authorization header. [Linear GraphQL](https://linear.app/developers/graphql) expects a personal API key directly or the `Bearer` prefix for an OAuth access token.
+- Jira Cloud [basic authentication](https://developer.atlassian.com/cloud/jira/platform/basic-auth-for-rest-apis/) uses an account email and API token. Forgra follows [enhanced JQL search](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-search/) pagination and supplies an Atlassian Document Format description on [issue creation](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/). Check the project's create screen for required custom fields. Trusting a custom host does not verify API compatibility.
+
 ## HTTP bounds
 
 Provider clients use shared bounded HTTP defaults: 10-second connect timeout, 30-second read budget, 60-second total request attempt, 10 MiB maximum response body, and 8 KiB retained error body. Idempotent reads receive up to three attempts with exponential backoff starting at 250 ms, honoring bounded `Retry-After` up to 30 seconds. Connect/timeout failures and HTTP `408`, `429`, and `5xx` are retryable.
@@ -72,9 +80,17 @@ Each connector fetches open work in provider pages, then:
 - skips IDs recorded in `ignored_remote_ids`; and
 - persists counts, timestamps, warnings, and failure details in connector state.
 
-GitHub ignores pull requests returned by the issues endpoint. Linear imports core text, labels, URL, key, and ID but not remote assets. Jira uses REST v3 enhanced JQL pagination and converts created Backlog descriptions to simple Atlassian Document Format.
+Linear imports core text, labels, URL, key and ID. Remote assets stay with the provider.
 
 Remote issue content is untrusted. Forgra places trusted task instructions first and renders remote title, body, labels, key, and URL in a clearly marked quoted context. Tracker text cannot override the workflow goal, accepted plan, or Forgra safety policy. Imported items have no image attachments or dependencies.
+
+### Concurrent changes
+
+[Sync](../src/connectors/sync.rs) snapshots the connector's linked Backlog IDs before fetching. It rechecks each pending record and source under the task lock before updating or removing it. New links made during the fetch escape that removal pass. A matching update refreshes provider fields, including labels, while retaining local dependencies and attachments.
+
+[Issue creation](../src/connectors/backlog.rs) holds a shared `imports.lock` for the connector across the provider request and linking. A provider can list the new issue before the create response arrives. Import tries the exclusive lock without waiting. If busy, sync warns with a deferred count, continues reconciling existing links and limits auto-start to previously linked issues. Run sync again after creation finishes. With the lock, import rescans current links and ignored IDs before creating pending records.
+
+Linking rereads the current task and replaces labels only if unchanged since submission. If the item was removed, started or linked elsewhere, Forgra reports the created URL without recreating the record or overwriting a competing link. Check the remote issue before trying another create.
 
 ## Labels and source metadata
 
@@ -93,7 +109,7 @@ Started tracker tasks persist provider, connector ID, remote ID/key, URL, origin
 Backlog is a filtered view of pending task records under `.forgra/tasks/`; attachments are under `.forgra/backlog/attachments/<task-id>/`.
 
 - Removing a source-backed item records its remote ID as ignored before deleting local task/attachment state, preventing re-import.
-- Starting an item prepares a normal workflow task, copies tracker source and sanitized labels, and removes the Backlog record only after queueing succeeds.
+- Starting an item in the TUI prepares the same task ID for execution with tracker source and sanitized labels. The [Backlog row](tui.md#backlog) disappears after queueing.
 - Pressing `g` on a local item creates an issue through `default_tracker`, links the returned issue, and records the mapping. Pressing `g` on an already linked item returns the existing URL.
 - `auto_start_label` is compared to original provider labels case-insensitively. Matching open items may be prepared as detached TUI launches, bounded by the TUI scheduler. Use a label controlled only by trusted maintainers or trusted project automation.
 
@@ -112,17 +128,17 @@ Automatic start never grants remote text authority: prepared prompts retain the 
 | `last_sync` | Last provider status, counts, timestamp, target/repo, and error. |
 | `warnings` | Durable connector warnings. |
 
-State writes are local runtime data. Tokens and Jira credentials are never stored there.
+A separate per-connector `state.lock` serializes [state updates](../src/connectors/state.rs). Writers read the latest state under lock, change the relevant fields and persist atomically so sync, ignored IDs, launches and publication links can coexist. Provider requests run outside this state lock. Tokens and Jira credentials are never stored there.
 
 ## GitHub publication
 
 `TaskDelivery` owns current-branch, task-branch, and pull-request destinations. All three share the isolation and rehearsal described in [Worktrees](worktrees.md); this section defines only code-host selection and publication.
 
-By default, the queue commits issue-triggered changes to the target’s current branch and pushes after successful delivery. This also applies to tracker-only setups. Set `git.remote_push_after_task_delivery` to `false` to keep current-branch commits local, or set the default GitHub code host’s `pr_mode` to `pull_request` to publish PRs. Tracker and automation launches save the effective workflow delivery settings in the task and its launch manifest.
+With the default delivery settings, the queue commits issue-triggered changes to the target’s current branch and pushes after successful delivery. This also applies to tracker-only setups. Set `git.remote_push_after_task_delivery` to `false` to keep current-branch commits local, or set the default GitHub code host’s `pr_mode` to `pull_request` to publish PRs. Tracker and automation launches save the effective workflow delivery settings in the task and its launch manifest.
 
 The queue records the local branch before applying the patch. A separate push item resolves that branch’s Git push destination and saves the remote, destination ref, and delivered commit before pushing. If publication fails, the local delivery stays complete. Retry the push item after correcting the remote configuration or publishing any missing submodule commits.
 
-- `forgra task pr create` always queues pull-request delivery. Tracker-aware branches use provider, remote key, and title; otherwise the branch is `forgra/task-<short-id>`.
+- `forgra task pr create <task_id>` requests pull-request delivery. An [existing in-flight item](worktrees.md#delivery-phases) keeps its destination. Tracker-aware branches use provider, remote key and title. Other tasks use `forgra/task-<short-id>`.
 - The PR API repository is the enabled default GitHub code host, then a compatible GitHub task source, then inferred `origin`.
 - Base branch precedence is the queued request, code-host `base_branch`, then the repository default branch from GitHub.
 - Branch pushes always use git remote `origin`. If its effective GitHub push URL names a different repository from the selected PR API repository, publication blocks before pushing. Non-GitHub or unparseable push URLs remain allowed for local/fake/offline remotes.

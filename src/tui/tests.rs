@@ -925,8 +925,8 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
             status: InteractiveSessionTurnStatus::Completed,
             turn_generation: Some(1),
             requested_model: Some("gpt-5.3-codex".to_owned()),
-            requested_service_tier: None,
-            effective_service_tier: None,
+            requested_service_tier: Some("standard".into()),
+            effective_service_tier: Some("default".into()),
             started_at: Some(base),
             completed_at: Some(base + time::Duration::seconds(60)),
             usage: StepUsageMetrics {
@@ -941,8 +941,8 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
             status: InteractiveSessionTurnStatus::Completed,
             turn_generation: Some(2),
             requested_model: Some("gpt-5.3-codex".to_owned()),
-            requested_service_tier: None,
-            effective_service_tier: None,
+            requested_service_tier: Some("fast".into()),
+            effective_service_tier: Some("default".into()),
             started_at: Some(base + time::Duration::seconds(70)),
             completed_at: Some(base + time::Duration::seconds(100)),
             usage: StepUsageMetrics {
@@ -957,7 +957,7 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
             status: InteractiveSessionTurnStatus::Pending,
             turn_generation: None,
             requested_model: Some("gpt-5.3-codex".to_owned()),
-            requested_service_tier: None,
+            requested_service_tier: Some("fast".into()),
             effective_service_tier: None,
             started_at: None,
             completed_at: None,
@@ -977,6 +977,7 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
     assert!(!text.contains("turn 1 →"), "{text}");
     assert!(text.contains("turn 2"), "{text}");
     assert!(text.contains("turn 3"), "{text}");
+    assert!(!text.contains(" · speed "), "{text}");
     assert!(text.contains("1m00s"), "{text}");
     assert!(text.contains("30s"), "{text}");
     assert!(text.contains("$1.75"), "{text}");

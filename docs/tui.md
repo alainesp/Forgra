@@ -214,7 +214,9 @@ If Windows Terminal handles `Ctrl+V` itself, open its Settings, choose **Open JS
 
 On Linux, Forgra uses native Wayland (`wayland-data-control`) and X11 clipboards with a process-scoped clipboard handle so copied text persists while the TUI runs. In headless or SSH sessions without a display server, text copy falls back to standard OSC 52 (up to 100,000 encoded bytes, in tmux, enable `set -g set-clipboard on`); normal terminal paste still inserts text, while clipboard image paste requires a display clipboard. Opening task artifact folders uses `xdg-open` with detached stdio on native Linux; under WSL without a Linux desktop session, it prefers `wslview` or `wslpath -w` + `explorer.exe` before falling back to `xdg-open`. On Unix, `forgra tui` traps `SIGTERM` and `SIGHUP` to abort active work, terminate `/terminal` process groups, restore terminal modes, and release `.forgra/tui-owner.json` cleanly.
 
-Codex workflow steps and interactive composer targets expose a Speed chip with Profile default, Codex default, Standard, and Fast. Non-Codex targets omit it. User-driven harness or model changes clear a Codex-only value or reset known-unsupported Fast to the appropriate default; loading a catalog does not rewrite persisted choices. Chips continue to show configured values, while task and interactive-session details separately show requested and app-server-effective tiers, using unknown when telemetry is absent.
+Codex workflow steps and interactive composer targets expose a Speed chip with Profile default, Codex default, Standard, and Fast. Non-Codex targets omit it. User-driven harness or model changes clear a Codex-only value or reset known-unsupported Fast to the appropriate default. Loading a catalog does not rewrite persisted choices. Chips show configured values. Workflow task details show requested and effective tiers, using unknown when telemetry is absent.
+
+Interactive Codex cards show `Codex → turn 2 → turn 3` without speed suffixes for active, completed, restored, and archived sessions. Saved turns retain the requested and effective tiers when available.
 
 | Surface | Durable behavior |
 | --- | --- |

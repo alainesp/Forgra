@@ -4267,7 +4267,7 @@ fn interactive_session_step_summaries(
                 record.harness.label().to_owned()
             } else {
                 format!("turn {}", turn.index)
-            } + &interactive_session_turn_speed_detail(record, turn);
+            };
             if let Some(cost) = &cost {
                 for source in cost.price_sources() {
                     label.push_str(" · ");
@@ -4289,22 +4289,6 @@ fn interactive_session_step_summaries(
             }
         })
         .collect()
-}
-
-fn interactive_session_turn_speed_detail(
-    record: &InteractiveSessionRecord,
-    turn: &InteractiveSessionTurnRecord,
-) -> String {
-    if record.harness != InteractiveHarness::Codex
-        || (turn.requested_service_tier.is_none() && turn.effective_service_tier.is_none())
-    {
-        return String::new();
-    }
-    format!(
-        " · speed {}/{}",
-        turn.requested_service_tier.as_deref().unwrap_or("unknown"),
-        turn.effective_service_tier.as_deref().unwrap_or("unknown")
-    )
 }
 
 fn interactive_session_status_color(
@@ -5797,17 +5781,40 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["Codex", "turn 8"]
         );
+    }
 
-        record.turns[0].requested_service_tier = Some("fast".to_owned());
-        assert_eq!(
-            interactive_session_turn_speed_detail(&record, &record.turns[0]),
-            " · speed fast/unknown"
+    #[test]
+    fn interactive_codex_turn_labels_ignore_requested_and_effective_speed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut record = dashboard_test_interactive_session(
+            &root,
+            InteractiveHarness::Codex,
+            "Speed settings",
+            InteractiveSessionStatus::Running,
         );
-        record.turns[0].effective_service_tier = Some("priority".to_owned());
-        assert_eq!(
-            interactive_session_turn_speed_detail(&record, &record.turns[0]),
-            " · speed fast/priority"
-        );
+        for _ in 0..3 {
+            record.push_running_turn(None, None);
+        }
+        for (requested, effective) in [
+            (None, None),
+            (Some("standard"), Some("default")),
+            (Some("fast"), Some("priority")),
+            (Some("fast"), None),
+            (None, Some("priority")),
+            (Some("fast"), Some("default")),
+        ] {
+            for turn in &mut record.turns {
+                turn.requested_service_tier = requested.map(str::to_owned);
+                turn.effective_service_tier = effective.map(str::to_owned);
+            }
+            let steps = interactive_session_step_summaries(&record, OffsetDateTime::now_utc());
+            assert_eq!(
+                steps.into_iter().map(|step| step.label).collect::<Vec<_>>(),
+                ["Codex", "turn 2", "turn 3"],
+                "requested {requested:?}, effective {effective:?}"
+            );
+        }
     }
 
     #[test]

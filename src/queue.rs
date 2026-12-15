@@ -9853,16 +9853,14 @@ mod tests {
                 r#"{{"workflow_overrides":{{"ask":{{"ask":{{"harness":"{removed}"}}}}}}}}"#
             );
             fs::write(&path, &stale).unwrap();
-            let blocked = executor.drain().await.unwrap().blocked.unwrap();
-            assert!(
-                blocked
-                    .error
-                    .unwrap()
-                    .contains("workflow_overrides.ask.ask.harness")
+            let error = executor.drain().await.unwrap_err();
+            assert!(format!("{error:#}").contains("workflow_overrides.ask.ask.harness"));
+            assert_eq!(
+                queue.read_item(id).unwrap().status,
+                QueueItemStatus::Pending
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), stale);
             assert!(fake.requests().is_empty());
-            queue.retry_item(id).unwrap();
         }
         fs::write(path, "{}").unwrap();
         executor.drain().await.unwrap();

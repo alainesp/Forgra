@@ -61,6 +61,59 @@ fn discovery_only_returns_canonical_tasks_with_unambiguous_executions() {
 }
 
 #[test]
+fn retired_ask_graphs_are_skipped_without_rewriting_or_quarantine() {
+    use crate::artifacts::{ArtifactStore, StepTaskMetadata, TaskKind};
+    use crate::workflows::types::{StepAutomationMode, WorkflowGraph, WorkflowInput};
+
+    let (_temp, target) = temp_utf8_dir();
+    let registry = crate::workflows::built_in_registry().unwrap();
+    let input = WorkflowInput {
+        user_prompt: "Explain this repository".into(),
+        target: target.clone(),
+        input: None,
+        image_attachments: vec![],
+    };
+    let graph = registry.require("ask").unwrap().graph(&input).unwrap();
+    let implementation = registry
+        .require("plan_implement_review")
+        .unwrap()
+        .graph(&input)
+        .unwrap();
+    let plan = implementation
+        .step("plan")
+        .unwrap()
+        .clone()
+        .with_automation(StepAutomationMode::Automatic);
+    let mut ask = graph.step("ask").unwrap().clone();
+    let mut audit = ask.clone();
+    audit.prompt_catalog_id = "workflow.ask.audit".into();
+    ask.required_artifacts.push("plan".into());
+
+    for steps in [vec![plan, ask], vec![audit]] {
+        let mut metadata = TaskMetadata::new("ask", target.clone(), None, TaskKind::Workflow, 1);
+        metadata.steps = steps.iter().map(StepTaskMetadata::pending).collect();
+        metadata.set_test_graph(WorkflowGraph::new(steps).unwrap());
+        let store = ArtifactStore::create(&target, &metadata).unwrap();
+        let path = store.metadata_path();
+        let before = fs::read(&path).unwrap();
+        assert!(
+            ArtifactStore::open(&target, metadata.id)
+                .unwrap_err()
+                .is::<UnsupportedRecord>()
+        );
+        assert!(read_execution_task_metadata_or_quarantine(&path, "task").is_none());
+        assert!(
+            store
+                .toggle_favorite()
+                .unwrap_err()
+                .is::<UnsupportedRecord>()
+        );
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert!(!store.root().join(".corrupt").exists());
+    }
+}
+
+#[test]
 fn unsupported_harness_remains_inspectable_but_cannot_be_mutated() {
     use crate::artifacts::{ArtifactStore, StepTaskMetadata, TaskKind};
     let (_temp, target) = crate::test_support::temp_utf8_dir();

@@ -3575,11 +3575,6 @@ fn blocked_checkpoint_question(
             "Checkpoint was stopped. Continue to accept the artifact, retry it, or keep the task blocked."
                 .to_owned()
         }
-        UserQuestionPresentation::Failure { .. }
-            if crate::task_runner::is_required_ask_plan(&run.metadata, step_id) =>
-        {
-            "Ask requires a valid plan. Retry Plan or keep the task blocked.".to_owned()
-        }
         UserQuestionPresentation::Failure { .. } if run.metadata.review_edit(step_id).is_some() => {
             crate::task_runner::REVIEW_RECOVERY_ACTIONS.to_owned()
         }
@@ -4262,12 +4257,7 @@ fn approval_dialog_title_line(
             ])
         }
         Some(CheckpointBody::ReviewRecovery(_)) => Line::from("Review rework failed"),
-        Some(
-            CheckpointBody::Text(_)
-            | CheckpointBody::ConflictScope(..)
-            | CheckpointBody::RequiredPlanFailure(_),
-        )
-        | None => {
+        Some(CheckpointBody::Text(_) | CheckpointBody::ConflictScope(..)) | None => {
             let title = user_question_presentation_label(&question.presentation, has_active_tasks);
             Line::from(title)
         }
@@ -4318,7 +4308,6 @@ fn approval_dialog_body(
         Some(
             CheckpointBody::Text(body)
             | CheckpointBody::ConflictScope(body, _)
-            | CheckpointBody::RequiredPlanFailure(body)
             | CheckpointBody::ReviewRecovery(body),
         ) => {
             if matches!(
@@ -4869,11 +4858,7 @@ fn approval_dialog_buttons_for_question(
         question.presentation,
         UserQuestionPresentation::ConflictScopeApproval { .. }
     ) && question.conflict_review().is_none_or(|r| !r.verified);
-    if matches!(
-        question.checkpoint_body,
-        Some(CheckpointBody::RequiredPlanFailure(_))
-    ) || unreadable_review
-    {
+    if unreadable_review {
         return Some(&[ApprovalButton::Retry, ApprovalButton::Block]);
     }
     if blocking_review(question).is_some() {
@@ -7802,15 +7787,11 @@ impl TuiApp {
             UserQuestionPresentation::Failure { step } => {
                 let display_question = approval_question_display_text(&question);
                 let body = failure_checkpoint_body_text(run, step, display_question.as_ref());
-                Some(
-                    if crate::task_runner::is_required_ask_plan(&run.metadata, step) {
-                        CheckpointBody::RequiredPlanFailure(body)
-                    } else if run.metadata.review_edit(step).is_some() {
-                        CheckpointBody::ReviewRecovery(body)
-                    } else {
-                        CheckpointBody::Text(body)
-                    },
-                )
+                Some(if run.metadata.review_edit(step).is_some() {
+                    CheckpointBody::ReviewRecovery(body)
+                } else {
+                    CheckpointBody::Text(body)
+                })
             }
             UserQuestionPresentation::ConflictScopeApproval { step } => {
                 let result =
@@ -8696,9 +8677,7 @@ impl TuiApp {
             ApprovalButton::Continue => {
                 if matches!(
                     question.checkpoint_body,
-                    Some(
-                        CheckpointBody::RequiredPlanFailure(_) | CheckpointBody::ReviewRecovery(_)
-                    )
+                    Some(CheckpointBody::ReviewRecovery(_))
                 ) {
                     return Ok(());
                 }

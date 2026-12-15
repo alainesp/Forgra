@@ -62,16 +62,10 @@ pub(super) fn configure(root: &Utf8Path, capacity: usize, rules: &[AutomationRul
 }
 
 pub(super) fn fake_ask(count: usize) -> (HarnessAdapterMap, Arc<FakeHarnessAdapter>) {
-    let fake = Arc::new(FakeHarnessAdapter::with_actions([
-        (
-            "plan".to_owned(),
-            vec![FakeAction::text("# Plan".into()); count],
-        ),
-        (
-            "ask".to_owned(),
-            vec![FakeAction::text("Answer".into()); count],
-        ),
-    ]));
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+        "ask".to_owned(),
+        vec![FakeAction::text("Answer".to_owned()); count],
+    )]));
     let mut adapters = HarnessAdapterMap::new();
     adapters.insert(HarnessKind::Codex, fake.clone());
     (adapters, fake)

@@ -157,20 +157,22 @@ fn acp_full_access_plan_grants_ten_commands_and_pauses_only_for_the_planning_que
 }
 
 #[test]
-fn ask_runs_plan_then_answers_and_returns_only_the_latest_answer_artifact() {
+fn ask_answers_directly_and_retry_preserves_the_first_answer() {
     let ws = Workspace::new();
     let answer = ws.run(&["ask", "Explain the repository", "--json"], None);
     assert_eq!(answer["status"], "completed", "{answer}");
     assert_eq!(answer["answer"], "Gemini ACP response");
-    assert_eq!(answer["artifact"], "02-ask/output.md");
+    assert_eq!(answer["artifact"], "01-ask/output.md");
     let dir = Path::new(answer["task_dir"].as_str().unwrap());
-    assert!(dir.join("01-plan/plan.md").exists());
+    assert!(!dir.join("01-plan").exists());
+    let first = dir.join("01-ask/output.md");
+    let original = fs::read_to_string(&first).unwrap();
+    assert_eq!(original.trim(), "Gemini ACP response");
     let id = answer["task_id"].as_str().unwrap();
-    let retry = ws.run(&["task", "retry-step", id, "plan", "--json"], None);
+    let retry = ws.run(&["task", "retry-step", id, "ask", "--json"], None);
     assert_eq!(retry["status"], "completed", "{retry}");
     assert!(retry.get("answer").is_none());
-    assert!(dir.join("03-plan/plan.md").exists());
-    assert!(dir.join("04-ask/output.md").exists());
+    assert_eq!(fs::read_to_string(first).unwrap(), original);
     assert!(dir.join("02-ask/output.md").exists());
 }
 
@@ -201,7 +203,7 @@ fn acp_permission_survives_restart_and_changed_action_needs_a_fresh_answer() {
     assert_eq!(reports[0]["model"], "Gemini Probe");
     assert!(metadata["steps"][0]["usage"].is_null());
     let step = metadata["steps"][0]["id"].as_str().unwrap();
-    assert_eq!(step, "plan");
+    assert_eq!(step, "ask");
     let answer = [
         "task",
         "answer",

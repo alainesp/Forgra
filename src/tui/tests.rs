@@ -2513,6 +2513,20 @@ fn dashboard_focus_stays_on_card_feed() {
     );
 }
 
+fn task_title_test_graph(root: &Utf8Path) -> WorkflowGraph {
+    crate::workflows::built_in_registry()
+        .unwrap()
+        .require("plan_implement_review")
+        .unwrap()
+        .graph(&WorkflowInput {
+            user_prompt: "Render dashboard cards".to_owned(),
+            target: root.to_path_buf(),
+            input: None,
+            image_attachments: Vec::new(),
+        })
+        .unwrap()
+}
+
 #[test]
 fn task_display_name_prefers_commit_subject_from_artifacts() {
     let (_temp, root) = temp_root();
@@ -2575,6 +2589,7 @@ fn task_display_name_prefers_commit_subject_from_artifacts() {
             completed_at: None,
         },
     ];
+    metadata.set_test_graph(task_title_test_graph(&root));
     record_test_step_executions(&mut metadata);
     let store = ArtifactStore::create(&root, &metadata).unwrap();
     store
@@ -2715,6 +2730,7 @@ fn task_display_name_truncates_long_prompt_plan_and_commit_titles() {
         started_at: None,
         completed_at: None,
     }];
+    plan_metadata.set_test_graph(plan_approval_test_graph());
     record_test_step_executions(&mut plan_metadata);
     let plan_store = ArtifactStore::create(&root, &plan_metadata).unwrap();
     let plan_tail = "hidden plan tail used for palette matching";
@@ -2769,6 +2785,7 @@ fn task_display_name_truncates_long_prompt_plan_and_commit_titles() {
         started_at: None,
         completed_at: None,
     }];
+    commit_metadata.set_test_graph(task_title_test_graph(&root));
     record_test_step_executions(&mut commit_metadata);
     let commit_store = ArtifactStore::create(&root, &commit_metadata).unwrap();
     let commit_tail = "hidden commit tail used for palette matching";
@@ -2802,18 +2819,22 @@ fn task_display_name_sanitizes_prompt_plan_and_commit_titles() {
         TaskStatus::Completed,
     );
 
-    let (plan_run, _) = single_artifact_recent_task(
+    let (mut plan_run, _) = single_artifact_recent_task(
         &root,
         "plan",
         "artifacts/plan.md",
         "Plan \x1b[1;40HTitle^[[2K\n",
     );
-    let (commit_run, _) = single_artifact_recent_task(
+    let (mut commit_run, _) = single_artifact_recent_task(
         &root,
         "git",
         "artifacts/git.json",
         "{\"subject\":\"Commit \\u001b[1;40HTitle\\u001b[?2004h\",\"body\":null}\n",
     );
+
+    let graph = task_title_test_graph(&root);
+    plan_run.metadata.set_test_graph(graph.clone());
+    commit_run.metadata.set_test_graph(graph);
 
     for (name, expected) in [
         (task_display_name(&prompt_run), "Fix dashboard cards"),
@@ -2943,6 +2964,7 @@ fn dashboard_card_renders_name_actions_and_step_strip() {
             completed_at: None,
         },
     ];
+    metadata.set_test_graph(task_title_test_graph(&root));
     let store = ArtifactStore::create(&root, &metadata).unwrap();
     store
         .write_markdown_artifact("plan", "# Dashboard Cards\n- one")
@@ -4694,6 +4716,7 @@ fn dashboard_card_title_truncates_to_inner_width_with_ellipsis() {
         started_at: None,
         completed_at: None,
     }];
+    metadata.set_test_graph(task_title_test_graph(&root));
     record_test_step_executions(&mut metadata);
     let store = ArtifactStore::create(&root, &metadata).unwrap();
     let subject =
@@ -9772,7 +9795,7 @@ fn waiting_user_question_alignment_reserves_recommended_marker_slot() {
 #[test]
 fn plan_approval_dialog_renders_markdown_and_can_be_hidden_and_reopened() {
     let (_temp, root) = temp_root();
-    let mut metadata = TaskMetadata::new("ask", root.clone(), None, TaskKind::Workflow, 1);
+    let mut metadata = TaskMetadata::new("checkpoint", root.clone(), None, TaskKind::Workflow, 1);
     metadata.set_test_graph(plan_approval_test_graph());
     metadata.status = TaskStatus::WaitingForUser;
     metadata.steps = vec![StepTaskMetadata {
@@ -10268,57 +10291,6 @@ fn conflict_resolution_dialog_continue_resumes_and_block_blocks() {
         app.status_message.as_deref(),
         Some(format!("task {} blocked", block_run.metadata.id).as_str())
     );
-}
-
-#[tokio::test]
-async fn failed_ask_plan_only_offers_retry_and_stop() {
-    let (_temp, root) = temp_git_root();
-    let fake = Arc::new(FakeHarnessAdapter::with_actions([(
-        "plan".into(),
-        vec![FakeAction::fail("planning failed".into()); 2],
-    )]));
-    let mut adapters = HarnessAdapterMap::new();
-    adapters.insert(HarnessKind::Codex, fake);
-    let runner = TaskRunner::new(crate::workflows::built_in_registry().unwrap(), adapters);
-    let waiting = runner
-        .start(
-            "ask",
-            WorkflowInput {
-                user_prompt: "Explain the project".into(),
-                target: root.clone(),
-                input: None,
-                image_attachments: vec![],
-            },
-            1,
-        )
-        .await
-        .unwrap();
-    let store = ArtifactStore::open(&root, waiting.task_id).unwrap();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
-    app.max_active_tasks = 0;
-    app.selected_task_card = Some(TaskCardSelection::Recent(waiting.task_id));
-    render_to_buffer(&mut app, 100, 30);
-    assert_eq!(
-        app.layout
-            .approval_button_hits
-            .iter()
-            .map(|hit| hit.button)
-            .collect::<Vec<_>>(),
-        [ApprovalButton::Retry, ApprovalButton::Block]
-    );
-    for key in ['a', 'c'] {
-        app.handle_key(
-            KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
-            &app_tx,
-            &log_tx,
-        )
-        .unwrap();
-        assert!(app.error_message.is_none());
-        assert_eq!(
-            store.read_metadata().unwrap().status,
-            TaskStatus::WaitingForUser
-        );
-    }
 }
 
 #[test]
@@ -15391,15 +15363,12 @@ async fn completed_ask_run_enqueues_and_renders_markdown_result_dialog() {
     let (_temp, root) = temp_git_root();
     let mut app = test_app(root.clone());
     let answer = "# Result Heading\n\n- markdown bullet\n- second point";
-    let fake = Arc::new(FakeHarnessAdapter::with_actions([
-        (
-            "plan".into(),
-            vec![FakeAction::text("# Read the diff".into())],
-        ),
-        ("ask".into(), vec![FakeAction::text(answer.into())]),
-    ]));
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+        "ask".into(),
+        vec![FakeAction::text(answer.into())],
+    )]));
     let mut adapters = HarnessAdapterMap::new();
-    adapters.insert(HarnessKind::Codex, fake);
+    adapters.insert(HarnessKind::Codex, fake.clone());
     let runner = TaskRunner::new(crate::workflows::built_in_registry().unwrap(), adapters);
     let outcome = runner
         .start(
@@ -15415,6 +15384,8 @@ async fn completed_ask_run_enqueues_and_renders_markdown_result_dialog() {
         .await
         .unwrap();
     assert_eq!(outcome.status, TaskStatus::Completed);
+    assert_eq!(fake.calls(), ["ask"]);
+    assert!(outcome.task_dir.join("01-ask/output.md").exists());
     let (task_id, task_dir) = (outcome.task_id, outcome.task_dir);
     let task_key = seed_active_task_for_finished_task(&mut app, task_id, task_dir.clone());
 
@@ -15436,7 +15407,6 @@ async fn completed_ask_run_enqueues_and_renders_markdown_result_dialog() {
     app.icon_mode = IconMode::Ascii;
     show_dashboard_for_modal(&mut app);
     let buffer = render_to_buffer(&mut app, 520, 40);
-    let text = buffer_to_text(&buffer);
     let owner_card = main_hit(&app, |kind| {
         matches!(
             kind,
@@ -15455,6 +15425,7 @@ async fn completed_ask_run_enqueues_and_renders_markdown_result_dialog() {
         .completion_result_body_hit
         .as_ref()
         .expect("completion result body");
+    let text = buffer_area_text(&buffer, body.dialog_area);
 
     assert_eq!(app.completion_result_dialogs.len(), 1);
     assert_eq!(
@@ -38661,14 +38632,17 @@ fn backlog_panel_renders_rows_and_action_hits() {
     let mut app = test_app(root);
     app.side_panel_width = 80;
     app.icon_mode = IconMode::Unicode;
-    app.backlog_items[0].github = Some(GitHubBacklogSource {
+    let github = GitHubBacklogSource {
         repo: GitHubRepo::parse("owner/repo").unwrap(),
         issue_id: 123,
         issue_number: 45,
         issue_url: "https://github.com/owner/repo/issues/45".to_owned(),
         original_labels: vec!["forgra".to_owned()],
         synced_at: OffsetDateTime::now_utc(),
-    });
+    };
+    let source = TrackerItemSource::from_github_backlog_source(None, &github);
+    app.backlog_items[0].source = Some(source);
+    app.backlog_items[0].github = Some(github);
     app.backlog_items[0].labels = vec!["ui".to_owned(), "needs-review".to_owned()];
     app.backlog_items[0].image_attachments = vec![
         HarnessImageAttachment {
@@ -41318,13 +41292,13 @@ fn restored_audit_codebase_extractor_preserves_request_and_stays_quiet() {
     );
 }
 
-fn assert_direct_audit_child(child: &TaskMetadata) {
+fn assert_single_step_ask(child: &TaskMetadata) {
     assert_eq!(child.workflow_id, "ask");
     let graph = child.graph.as_ref().unwrap();
     assert_eq!(graph.steps().len(), 1);
     let ask = graph.step("ask").unwrap();
     assert!(ask.required_artifacts.is_empty());
-    assert_eq!(ask.prompt_catalog_id, "workflow.ask.audit");
+    assert_eq!(ask.prompt_catalog_id, "workflow.ask.ask");
     assert_eq!(ask.harness_role, Some(HarnessRole::WorkflowAsk));
     assert!(
         child
@@ -41332,7 +41306,7 @@ fn assert_direct_audit_child(child: &TaskMetadata) {
             .as_ref()
             .unwrap()
             .templates
-            .contains_key("workflow.ask.audit")
+            .contains_key("workflow.ask.ask")
     );
 }
 
@@ -41414,7 +41388,7 @@ fn completed_audit_codebase_extractor_creates_normal_tasks_and_summary() {
     });
     assert_eq!(child_tasks.len(), 11);
     for child in &child_tasks {
-        assert_direct_audit_child(child);
+        assert_single_step_ask(child);
     }
     assert!(
         child_tasks
@@ -41630,7 +41604,7 @@ fn completed_deep_audit_codebase_extractor_creates_refiners_and_pairs_audits() {
     assert_eq!(refiner_tasks.len(), 7);
     assert_eq!(audit_tasks.len(), 7);
     for (child, _) in inventory_tasks.iter().chain(&audit_tasks) {
-        assert_direct_audit_child(child);
+        assert_single_step_ask(child);
     }
     assert!(refiner_tasks.iter().all(|(metadata, _)| {
         metadata.workflow_id == crate::workflows::AUDIT_CODEBASE_PROMPT_WORKFLOW_ID
@@ -41985,7 +41959,7 @@ fn for_each_literal_default_parallel_creates_non_serial_item_tasks_immediately()
         .map(|active| read_active_task_metadata(active))
         .collect::<Vec<_>>();
     for task in &metadata {
-        assert!(crate::task_runner::is_required_ask_plan(task, "plan"));
+        assert_single_step_ask(task);
     }
     for (index, (metadata, item)) in metadata.iter().zip(["alpha", "beta", "gamma"]).enumerate() {
         let expected_prompt = format!("Review {item}");
@@ -42496,8 +42470,8 @@ fn q_from_non_quit_confirmation_with_active_task_prompts_quit_after_abort() {
     let (task_key, _) = seed_active_task_tab(&mut app, "active task");
     let running_token = app.active_tasks[&task_key].cancellation_token.clone();
     app.confirmation = Some((
-        "Cancel all tasks?".to_owned(),
-        ConfirmAction::QuitAfterAbortAllTasks,
+        "Prune idle worktrees?".to_owned(),
+        ConfirmAction::PruneIdleWorktrees,
     ));
     show_dashboard_for_modal(&mut app);
     render_to_text(&mut app, 100, 24);
@@ -43758,6 +43732,7 @@ async fn composer_ask_slash_uses_selector_then_launches_on_next_enter() {
     assert_eq!(app.active_tasks.len(), 1);
     let active = app.active_tasks.values().next().unwrap();
     assert_eq!(active.workflow_id, "ask");
+    assert_single_step_ask(&read_active_task_metadata(active));
     active.cancellation_token.cancel();
     assert_eq!(app.composer.prompt, "");
 }
@@ -48177,7 +48152,13 @@ fn plan_approval_test_graph() -> crate::workflows::types::WorkflowGraph {
 }
 
 fn seed_plan_approval_run(root: &Utf8Path, plan: &str) -> TaskMetadata {
-    let mut metadata = TaskMetadata::new("ask", root.to_path_buf(), None, TaskKind::Workflow, 1);
+    let mut metadata = TaskMetadata::new(
+        "checkpoint",
+        root.to_path_buf(),
+        None,
+        TaskKind::Workflow,
+        1,
+    );
     metadata.set_test_graph(plan_approval_test_graph());
     metadata.status = TaskStatus::WaitingForUser;
     metadata.steps = vec![StepTaskMetadata {

@@ -2070,34 +2070,6 @@ impl TaskRunner {
     ) -> Result<TaskOutcome> {
         let workflow = self.registry.require(workflow_id)?;
         let graph = workflow.graph(&input)?;
-        self.prepare_graph(workflow_id, graph, input, jobs, options, storage_base)
-    }
-
-    pub(crate) fn prepare_audit_child(
-        &self,
-        input: WorkflowInput,
-        options: TaskOptions,
-        storage_base: &Utf8Path,
-    ) -> Result<TaskOutcome> {
-        self.prepare_graph(
-            crate::workflows::ASK_WORKFLOW_ID,
-            crate::workflows::audit_graph()?,
-            input,
-            1,
-            options,
-            Some(storage_base),
-        )
-    }
-
-    fn prepare_graph(
-        &self,
-        workflow_id: &str,
-        graph: WorkflowGraph,
-        input: WorkflowInput,
-        jobs: usize,
-        options: TaskOptions,
-        storage_base: Option<&Utf8Path>,
-    ) -> Result<TaskOutcome> {
         let target = normalize_existing_dir(&input.target, "target")?;
         let repo = prepare_target(&target)?;
         let storage_base = match storage_base {
@@ -2494,14 +2466,6 @@ impl TaskRunner {
                         store.append_failure_retry(step_id, "", error, false)?;
                     }
                     metadata.step_mut(step_id)?.reset_for_retry();
-                    if is_required_ask_plan(&metadata, step_id) {
-                        reset_descendant_steps_after_checkpoint(
-                            &store,
-                            &mut metadata,
-                            &graph,
-                            step_id,
-                        )?;
-                    }
                     step_id.to_owned()
                 }
                 outcome => bail!("unexpected explicit test-rework outcome: {outcome:?}"),
@@ -2783,14 +2747,6 @@ impl TaskRunner {
                     })?;
                     store.set_task_status(&mut metadata, TaskStatus::WaitingForUser)?;
                     return Ok(metadata);
-                }
-
-                if step.id == "ask" && is_required_ask_plan(&metadata, "plan") {
-                    let plan = graph.step("plan").context("Ask requires a Plan step")?;
-                    if let Err(error) = validate_ask_plan(&store, &metadata) {
-                        queue_failure_checkpoint(&store, &mut metadata, plan, &error.to_string())?;
-                        return Ok(metadata);
-                    }
                 }
 
                 let disposition = match self
@@ -6120,9 +6076,6 @@ fn step_has_successful_artifact(
     metadata: &TaskMetadata,
     step: &Step,
 ) -> bool {
-    if is_required_ask_plan(metadata, &step.id) {
-        return store.read_markdown_artifact(&step.id).is_ok();
-    }
     metadata
         .step(&step.id)
         .and_then(|step_meta| step_meta.artifact.as_deref())
@@ -6158,36 +6111,13 @@ fn queue_checkpoint(
     queue_user_question(store, metadata, step, question.to_owned(), presentation)
 }
 
-pub(crate) fn is_required_ask_plan(metadata: &TaskMetadata, step_id: &str) -> bool {
-    step_id == "plan"
-        && metadata.workflow_id == crate::workflows::ASK_WORKFLOW_ID
-        && metadata
-            .graph
-            .as_ref()
-            .and_then(|graph| graph.step("ask"))
-            .is_some_and(|ask| ask.required_artifacts.iter().any(|id| id == step_id))
-}
-
-fn validate_ask_plan(store: &ArtifactStore, metadata: &TaskMetadata) -> Result<()> {
-    if metadata
-        .step("plan")
-        .is_none_or(|plan| plan.status != StepStatus::Completed)
-    {
-        bail!("Ask requires a completed plan");
-    }
-    store.read_markdown_artifact("plan")?;
-    Ok(())
-}
-
 fn queue_failure_checkpoint(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
     step: &Step,
     error: &str,
 ) -> Result<StepDisposition> {
-    let question = if is_required_ask_plan(metadata, &step.id) {
-        "Ask requires a valid plan. Retry Plan or stop the workflow.".to_owned()
-    } else if metadata.review_edit(&step.id).is_some() {
+    let question = if metadata.review_edit(&step.id).is_some() {
         REVIEW_RECOVERY_ACTIONS.to_owned()
     } else {
         format!(
@@ -9323,9 +9253,6 @@ pub(crate) fn accept_checkpoint(
             complete_existing_step_artifact(&store, &mut metadata, &step)?;
         }
         WaitingCheckpointStep::Failure { step } => {
-            if is_required_ask_plan(&metadata, &step.id) {
-                bail!("Ask requires a valid plan. Retry Plan or stop the workflow.");
-            }
             anyhow::ensure!(
                 metadata.review_edit(&step.id).is_none(),
                 REVIEW_RECOVERY_ACTIONS
@@ -9635,9 +9562,6 @@ pub(crate) fn reject_checkpoint(
         | WaitingCheckpointStep::GitConflictRecovery { .. } => {
             bail!("retry is unsupported for conflict resolution checkpoints");
         }
-    }
-    if is_required_ask_plan(&metadata, step_id) {
-        reset_descendant_steps_after_checkpoint(&store, &mut metadata, &graph, step_id)?;
     }
     store.set_task_status(&mut metadata, TaskStatus::Stopped)?;
     Ok(TaskOutcome::from_store(&store, &metadata))
@@ -10660,13 +10584,24 @@ fn render_lifecycle_prompt(
         )?;
     }
     if let Some(feedback) = store.latest_step_retry_feedback(&step.id)? {
-        let previous = serde_json::to_string_pretty(&feedback.artifact)?;
+        let (format, previous) = match step.artifact_format {
+            StepArtifactFormat::Json => ("JSON", serde_json::to_string_pretty(&feedback.artifact)?),
+            StepArtifactFormat::Markdown => (
+                "Markdown",
+                feedback
+                    .artifact
+                    .as_str()
+                    .context("expected Markdown retry artifact")?
+                    .to_owned(),
+            ),
+        };
         prompt = catalog.render(
             "callsite.task.retry_feedback",
             snapshot,
             &PromptValues::new()
                 .with("prompt", prompt)
                 .with("retry_feedback", feedback.feedback)
+                .with("artifact_format", format)
                 .with("previous_artifact", previous),
         )?;
     }
@@ -10839,9 +10774,7 @@ fn catalog_step_prompt(
             required_step.id, rendered
         );
         match required_step.id.as_str() {
-            "plan" => {
-                values.insert("plan", rendered);
-            }
+            "plan" => values.insert("plan", rendered),
             "implement" => {
                 if let Ok(value) = store.read_artifact(required_id)
                     && let Some(files) = value.get("changed_files").and_then(Value::as_array)
@@ -13471,7 +13404,7 @@ mod tests {
             "audit_codebase_prompt" => "workflow.__audit_codebase_prompt.audit_codebase_prompt",
             "audit_codebase_summary" => "workflow.__audit_codebase_summary.audit_codebase_summary",
             "extract_items" => "workflow.__for_each_items.extract_items",
-            _ => "workflow.ask.audit",
+            _ => "workflow.ask.ask",
         }
     }
 
@@ -13883,7 +13816,7 @@ mod tests {
             store
                 .write_runtime_metadata_preserving_user_fields(&mut task)
                 .unwrap();
-            dismiss_plan_approval(&target, task.id, "plan").unwrap();
+            dismiss_plan_approval(&target, task.id, "ask").unwrap();
             task = store.read_metadata().unwrap();
             assert_eq!(task.status, TaskStatus::Blocked);
             assert!(!repo.owns_task_worktree(&source, task.id, "run").unwrap());
@@ -23784,6 +23717,7 @@ exit 1
         assert_eq!(retried.status, TaskStatus::WaitingForUser);
         let prompt = fs::read_to_string(store.prompt_path("commit_message")).unwrap();
         assert!(prompt.contains("Retry request"));
+        assert!(prompt.contains("replacement JSON artifact"));
         assert!(prompt.contains("make it more specific"));
         assert_eq!(fake.calls(), ["commit_message", "commit_message"]);
 
@@ -25476,13 +25410,6 @@ exit 1
                 asked: asked.clone(),
                 final_error,
             }),
-        );
-        adapters.insert(
-            HarnessKind::Codex,
-            Arc::new(FakeHarnessAdapter::with_actions([(
-                "plan".into(),
-                vec![FakeAction::text("# Inspect".into())],
-            )])),
         );
         let runner = TaskRunner::new(crate::workflows::built_in_registry().unwrap(), adapters);
         let options = TaskOptions::with_step_harness_overrides([(
@@ -31298,49 +31225,11 @@ exit 1
     }
 
     #[tokio::test]
-    async fn audit_child_uses_only_the_frozen_direct_prompt() {
+    async fn ask_manual_checkpoint_and_questions_keep_frozen_prompt_and_images() {
         let (_temp, target) = temp_git_repo();
         let mut catalog = PromptCatalog::load_for_target(&target).unwrap();
         catalog
-            .save_override(
-                "workflow.ask.audit",
-                "Direct {{user_prompt}}".into(),
-                vec![],
-            )
-            .unwrap();
-        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
-            "ask".into(),
-            vec![FakeAction::text("# Inventory".into())],
-        )]));
-        let runner = fake_builtin_runner(fake.clone());
-        let prepared = runner
-            .prepare_audit_child(
-                workflow_input(&target, "inventory request"),
-                TaskOptions::default(),
-                &target,
-            )
-            .unwrap();
-        catalog.reset("workflow.ask.audit").unwrap();
-        let outcome = runner.resume(&target, prepared.task_id).await.unwrap();
-        assert_eq!(outcome.status, TaskStatus::Completed);
-        assert_eq!(fake.calls(), ["ask"]);
-        assert!(
-            fake.requests()[0]
-                .prompt
-                .contains("Direct inventory request")
-        );
-    }
-
-    #[tokio::test]
-    async fn ask_interview_revision_and_manual_checkpoints_use_frozen_prompts_and_images() {
-        let (_temp, target) = temp_git_repo();
-        let mut catalog = PromptCatalog::load_for_target(&target).unwrap();
-        let plan_id = "workflow.plan_implement_review.plan";
-        catalog
-            .save_override(plan_id, "Frozen interview {{user_prompt}}".into(), vec![])
-            .unwrap();
-        catalog
-            .save_override("workflow.ask.ask", "Answer {{plan}}".into(), vec![])
+            .save_override("workflow.ask.ask", "Answer {{user_prompt}}".into(), vec![])
             .unwrap();
         let mut input = workflow_input(&target, "original-request");
         let staging = forgra_root(&target).join("tmp/composer-attachments/test");
@@ -31355,153 +31244,98 @@ exit 1
             height: 12,
             size_bytes: 9,
         });
-        let fake = Arc::new(FakeHarnessAdapter::with_actions([
-            (
-                "plan".into(),
-                vec![
-                    FakeAction::ask_user(HarnessUserQuestion {
-                        question: "Which module?".into(),
-                        options: vec![],
-                        kind: HarnessQuestionKind::Clarification,
-                    }),
-                    FakeAction::text("# Draft".into()),
-                    FakeAction::text("# Inspect the queue".into()),
-                ],
-            ),
-            ("ask".into(), vec![FakeAction::text("# Answer".into())]),
-        ]));
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "ask".into(),
+            vec![
+                FakeAction::ask_user(HarnessUserQuestion {
+                    question: "Which module?".into(),
+                    options: vec![],
+                    kind: HarnessQuestionKind::Clarification,
+                }),
+                FakeAction::text("# Draft".into()),
+                FakeAction::text("# Answer".into()),
+            ],
+        )]));
         let runner = fake_builtin_runner(fake.clone());
-        let options = TaskOptions::default().with_step_automation_overrides([
-            ("plan".into(), StepAutomationMode::Manual),
-            ("ask".into(), StepAutomationMode::Manual),
-        ]);
+        let options = TaskOptions::default()
+            .with_step_automation_overrides([("ask".into(), StepAutomationMode::Manual)]);
         let id = runner
             .prepare_start_with_options("ask", input, 1, options)
             .unwrap()
             .task_id;
-        catalog.reset(plan_id).unwrap();
         catalog.reset("workflow.ask.ask").unwrap();
         let store = ArtifactStore::open(&target, id).unwrap();
         let resume = || runner.resume(&target, id);
         assert_eq!(resume().await.unwrap().status, TaskStatus::WaitingForUser);
-        answer_user_step(&target, id, "plan", json!({"answer":"queue"})).unwrap();
+        answer_user_step(&target, id, "ask", json!({"answer":"queue"})).unwrap();
         assert_eq!(resume().await.unwrap().status, TaskStatus::WaitingForUser);
-        reject_plan_approval(&target, id, "plan", "clarify scope").unwrap();
-        assert_eq!(resume().await.unwrap().status, TaskStatus::WaitingForUser);
-        accept_plan_approval(&target, id, "plan").unwrap();
+        assert_eq!(store.read_markdown_artifact("ask").unwrap(), "# Draft");
+        reject_plan_approval(&target, id, "ask", "clarify scope").unwrap();
         assert_eq!(resume().await.unwrap().status, TaskStatus::WaitingForUser);
         accept_plan_approval(&target, id, "ask").unwrap();
         assert_eq!(resume().await.unwrap().status, TaskStatus::Completed);
-        assert_eq!(store.read_metadata().unwrap().title, "Inspect the queue");
-        assert_eq!(fake.calls(), ["plan", "plan", "plan", "ask"]);
+        assert_eq!(store.read_markdown_artifact("ask").unwrap(), "# Answer");
+        assert_eq!(fake.calls(), ["ask", "ask", "ask"]);
         let calls = fake.requests();
-        assert!(
-            calls[0]
-                .prompt
-                .contains("Frozen interview original-request")
-        );
+        assert!(calls[0].prompt.contains("Answer original-request"));
         assert!(calls[1].prompt.contains("queue"));
         assert!(calls[2].prompt.contains("clarify scope"));
-        assert!(calls[2].prompt.contains("# Draft"));
-        assert!(calls[3].prompt.contains("Answer # Inspect the queue"));
-        assert!(!calls[3].prompt.contains("original-request"));
+        assert!(calls[2].prompt.contains("replacement Markdown artifact"));
+        assert!(calls[2].prompt.contains("## Previous artifact\n# Draft"));
         assert_eq!(calls[0].image_attachments.len(), 1);
-        assert_eq!(calls[0].image_attachments, calls[3].image_attachments);
+        assert_eq!(calls[0].image_attachments, calls[2].image_attachments);
     }
 
     #[tokio::test]
-    async fn ask_retries_reuse_or_regenerate_the_plan_and_preserve_history() {
+    async fn ask_retry_reuses_original_question_and_preserves_history() {
         let (_temp, target) = temp_git_repo();
-        let fake = Arc::new(FakeHarnessAdapter::with_actions([
-            (
-                "plan".into(),
-                vec![
-                    FakeAction::text("# First plan".into()),
-                    FakeAction::text("# Second plan".into()),
-                ],
-            ),
-            (
-                "ask".into(),
-                ["First", "Second", "Third"]
-                    .map(|answer| FakeAction::text(answer.into()))
-                    .to_vec(),
-            ),
-        ]));
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "ask".into(),
+            vec![
+                FakeAction::text("First".into()),
+                FakeAction::text("Second".into()),
+            ],
+        )]));
         let runner = fake_builtin_runner(fake.clone());
         let id = runner
-            .start("ask", workflow_input(&target, "original"), 1)
+            .start("ask", workflow_input(&target, "original question"), 1)
             .await
             .unwrap()
             .task_id;
         let store = ArtifactStore::open(&target, id).unwrap();
-        let first = store.artifact_path_with_format("ask", StepArtifactFormat::Markdown);
-        let plan = store.artifact_path_with_format("plan", StepArtifactFormat::Markdown);
-        for step in ["ask", "plan"] {
-            let outcome = runner.retry_step(&target, id, step).await.unwrap();
-            assert_eq!(outcome.status, TaskStatus::Completed);
+        let outcome = runner.retry_step(&target, id, "ask").await.unwrap();
+        assert_eq!(outcome.status, TaskStatus::Completed);
+        assert_eq!(fake.calls(), ["ask", "ask"]);
+        for request in fake.requests() {
+            assert_eq!(request.harness_role, Some(HarnessRole::WorkflowAsk));
+            assert!(request.prompt.contains("original question"));
         }
-        assert_eq!(fake.calls(), ["plan", "ask", "ask", "plan", "ask"]);
-        assert_eq!(fs::read_to_string(first).unwrap(), "First");
-        assert_eq!(fs::read_to_string(plan).unwrap(), "# First plan");
-        assert_eq!(store.read_markdown_artifact("ask").unwrap(), "Third");
-        assert!(fake.requests()[2].prompt.contains("# First plan"));
-        assert!(fake.requests()[4].prompt.contains("# Second plan"));
-    }
-
-    #[tokio::test]
-    async fn ask_requires_a_saved_nonempty_plan_and_cannot_skip_failure() {
-        let (_temp, target) = temp_git_repo();
-        let fake = Arc::new(FakeHarnessAdapter::with_actions([
-            (
-                "plan".into(),
-                vec![
-                    FakeAction::fail("failed".into()),
-                    FakeAction::fail("failed again".into()),
-                    FakeAction::text("# Recovered".into()),
-                ],
-            ),
-            ("ask".into(), vec![FakeAction::text("Done".into())]),
-        ]));
-        let runner = fake_builtin_runner(fake.clone());
-        let waiting = runner
-            .start("ask", workflow_input(&target, "question"), 1)
-            .await
-            .unwrap();
-        assert_eq!(waiting.status, TaskStatus::WaitingForUser);
-        assert_eq!(fake.calls(), ["plan", "plan"]);
-        let id = waiting.task_id;
-        assert!(accept_plan_approval(&target, id, "plan").is_err());
-        reject_plan_approval(&target, id, "plan", "").unwrap();
         assert_eq!(
-            runner.resume(&target, id).await.unwrap().status,
-            TaskStatus::Completed
+            fs::read_to_string(store.root().join("01-ask/output.md")).unwrap(),
+            "First"
         );
-        let store = ArtifactStore::open(&target, id).unwrap();
-        let path = store.artifact_path_with_format("plan", StepArtifactFormat::Markdown);
-        fs::remove_file(&path).unwrap();
-        let waiting = runner.retry_step(&target, id, "ask").await.unwrap();
-        assert_eq!(waiting.status, TaskStatus::WaitingForUser);
-        assert!(accept_plan_approval(&target, id, "plan").is_err());
-        fs::write(&path, "  ").unwrap();
-        assert!(store.read_markdown_artifact("plan").is_err());
-        assert_eq!(fake.calls(), ["plan", "plan", "plan", "ask"]);
+        assert_eq!(store.read_markdown_artifact("ask").unwrap(), "Second");
     }
 
     #[tokio::test]
-    async fn ask_invalid_override_falls_back_without_rewriting_and_bounds_plan() {
+    async fn ask_invalid_override_falls_back_and_retired_override_stays_orphaned() {
         let (_temp, target) = temp_git_repo();
         let path = crate::prompt_catalog::prompts_path(&target);
         let document = json!({
             "version": crate::prompt_catalog::PROMPT_OVERRIDES_VERSION,
-            "overrides": {"workflow.ask.ask": {"template":"no input","base_hash":"old"}}
+            "overrides": {
+                "workflow.ask.ask": {"template":"Answer {{plan}}","base_hash":"old"},
+                "workflow.ask.audit": {"template":"Audit {{user_prompt}}","base_hash":"old"}
+            }
         });
         crate::artifacts::write_json(&path, &document).unwrap();
         let before = fs::read(&path).unwrap();
-        let plan = "é".repeat(65_536);
-        let fake = Arc::new(FakeHarnessAdapter::with_actions([
-            ("plan".into(), vec![FakeAction::text(format!("{plan}omit"))]),
-            ("ask".into(), vec![FakeAction::text("Answer".into())]),
-        ]));
+        let catalog = PromptCatalog::load_for_target(&target).unwrap();
+        assert_eq!(
+            catalog.entry("workflow.ask.audit").unwrap().status,
+            crate::prompt_catalog::PromptEntryStatus::Orphaned
+        );
+        let fake = ask_harness(FakeAction::text("Answer".into()));
         let outcome = fake_builtin_runner(fake.clone())
             .start("ask", workflow_input(&target, "original-request"), 1)
             .await
@@ -31514,22 +31348,25 @@ exit 1
                 .iter()
                 .any(|w| w.contains("workflow.ask.ask"))
         );
-        let prompt = &fake.requests()[1].prompt;
-        assert!(prompt.contains(&plan));
-        assert!(prompt.contains("plan truncated at 65536 chars"));
-        assert!(!prompt.contains("omit"));
-        assert!(!prompt.contains("original-request"));
+        assert!(!snapshot.templates.contains_key("workflow.ask.audit"));
+        assert!(
+            !snapshot
+                .templates
+                .contains_key("workflow.plan_implement_review.plan")
+        );
+        assert!(
+            fake.requests()[0]
+                .prompt
+                .contains("## User Prompt\noriginal-request")
+        );
         assert_eq!(fs::read(path).unwrap(), before);
     }
 
     fn ask_harness(answer: FakeAction) -> Arc<FakeHarnessAdapter> {
-        Arc::new(FakeHarnessAdapter::with_actions([
-            (
-                "plan".into(),
-                vec![FakeAction::text("# Investigate".into())],
-            ),
-            ("ask".into(), vec![answer]),
-        ]))
+        Arc::new(FakeHarnessAdapter::with_actions([(
+            "ask".into(),
+            vec![answer],
+        )]))
     }
 
     #[tokio::test]
@@ -31575,16 +31412,10 @@ exit 1
 
         assert_eq!(outcome.status, TaskStatus::Completed);
         let requests = fake.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].step_id, "plan");
-        assert_eq!(requests[0].harness_role, Some(HarnessRole::WorkflowPlan));
-        assert_eq!(
-            requests[0].options.model.as_deref(),
-            Some("configured-ask-model")
-        );
-        assert!(requests[1].prompt.contains("# Investigate"));
-        assert!(!requests[1].prompt.contains("Explain this repository"));
-        let requests = &requests[1..];
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].prompt.contains("Explain this repository"));
+        assert_ne!(requests[0].cwd, target);
+        assert!(!outcome.task_dir.join("01-plan").exists());
         assert_eq!(requests[0].step_id, "ask");
         assert_eq!(requests[0].harness, HarnessKind::Codex);
         assert_eq!(requests[0].harness_role, Some(HarnessRole::WorkflowAsk));
@@ -31663,9 +31494,7 @@ exit 1
 
         assert_eq!(outcome.status, TaskStatus::Completed);
         let requests = fake.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].step_id, "plan");
-        let requests = &requests[1..];
+        assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].harness_role, Some(HarnessRole::WorkflowAsk));
         assert_eq!(requests[0].options.model.as_deref(), Some("task-ask-model"));
         assert_eq!(requests[0].options.effort.as_deref(), Some("high"));
@@ -31736,9 +31565,7 @@ exit 1
 
         assert_eq!(outcome.status, TaskStatus::Completed);
         let requests = fake.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].step_id, "plan");
-        let requests = &requests[1..];
+        assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].step_id, "ask");
         assert_eq!(requests[0].harness, HarnessKind::Codex);
         assert_eq!(requests[0].harness_role, Some(HarnessRole::WorkflowAsk));
@@ -31824,9 +31651,7 @@ exit 1
 
         assert_eq!(outcome.status, TaskStatus::Completed);
         let requests = fake.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].step_id, "plan");
-        let requests = &requests[1..];
+        assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].harness_role, Some(HarnessRole::WorkflowAsk));
         assert_eq!(
             requests[0].options.approval_policy,
@@ -31905,9 +31730,7 @@ exit 1
 
         assert_eq!(outcome.status, TaskStatus::WaitingForUser);
         let requests = fake.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].step_id, "plan");
-        let requests = &requests[1..];
+        assert_eq!(requests.len(), 1);
         assert_eq!(
             requests[0].options.model.as_deref(),
             Some("trusted-ui-model")

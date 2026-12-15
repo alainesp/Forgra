@@ -571,9 +571,7 @@ mod tests {
             .unwrap();
         assert_eq!(report.launched, 2, "{report:?}");
         assert!(report.errors.is_empty());
-        let mut calls = fake.calls();
-        calls.sort();
-        assert_eq!(calls, ["ask", "ask", "plan", "plan"]);
+        assert_eq!(fake.calls(), ["ask", "ask"]);
     }
 
     #[tokio::test]
@@ -624,7 +622,7 @@ mod tests {
         assert!(diagnostic.message.contains(&metadata.id.to_string()));
         assert_eq!(diagnostic.fire_key.as_deref(), Some("broken:key"));
         assert_eq!(report.launched_tasks[0].rule_id, "other");
-        assert_eq!(fake.calls(), ["plan", "ask"]);
+        assert_eq!(fake.calls(), ["ask"]);
         assert!(report.queue.is_some());
         assert_eq!(fs::read(path).unwrap(), original);
         assert!(tui_launch_manifest_path(&dir).exists());
@@ -778,7 +776,7 @@ mod tests {
         assert_eq!(recovered.launched, 1, "{recovered:?}");
         assert_eq!(recovered.launched_tasks[0].task_id, prepared.task_id);
         assert_eq!(cycle(30).await.unwrap().launched, 0);
-        assert_eq!(fake.calls(), ["plan", "ask"]);
+        assert_eq!(fake.calls(), ["ask"]);
         let state = load_automation_state(&root).unwrap();
         assert_eq!(
             state.rules["nightly"].next_due,
@@ -833,7 +831,7 @@ mod tests {
             .unwrap();
         assert_eq!(report.launched, 0);
         assert_eq!(report.skipped.len(), 3);
-        assert_eq!(fake.calls(), ["plan", "ask"]);
+        assert_eq!(fake.calls(), ["ask"]);
         drop(owner);
     }
 
@@ -976,7 +974,7 @@ mod tests {
             .unwrap();
         assert!(again.errors.iter().all(|e| e.rule_id == "broken"));
         assert_eq!(again.launched, 0);
-        assert_eq!(fake.calls(), ["plan", "ask"]);
+        assert_eq!(fake.calls(), ["ask"]);
         assert_eq!(fs::read(path).unwrap(), [0xff, 0xfe]);
         assert!(!tui_launch_manifest_path(&missing_dir).exists());
         let state = load_automation_state(&root).unwrap();
@@ -1088,7 +1086,7 @@ mod tests {
             .unwrap();
         assert_eq!(report.launched, 1, "{report:?}");
         assert_eq!(report.launched_tasks[0].task_id, records[0].metadata.id);
-        assert_eq!(fake.calls(), ["plan", "ask"]);
+        assert_eq!(fake.calls(), ["ask"]);
         let state = load_automation_state(&root).unwrap();
         assert_eq!(
             state.rules["nightly"].next_due,

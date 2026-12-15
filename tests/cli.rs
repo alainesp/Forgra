@@ -978,6 +978,7 @@ fn ask_help_exposes_prompt_target_and_json() {
         .args(["ask", "--help"])
         .assert()
         .success()
+        .stdout(predicate::str::contains("one read-only Markdown step"))
         .stdout(predicate::str::contains("Usage:"))
         .stdout(predicate::str::contains("<PROMPT>"))
         .stdout(predicate::str::contains("--target"))
@@ -1692,7 +1693,7 @@ fn seed_blocked_generic_checkpoint(root: &camino::Utf8Path) -> Uuid {
     let source_step = Step::harness::<GateResult>(
         "source",
         HarnessKind::FakeCodex,
-        "workflow.ask.audit",
+        "workflow.ask.ask",
         Vec::new(),
         StepMode::ReadOnly,
         std::time::Duration::from_secs(1),

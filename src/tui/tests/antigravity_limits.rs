@@ -124,7 +124,8 @@ async fn workflow_targets_keep_the_probe_launch_directory() {
     let shutdown = CancellationToken::new();
     for (path, scenario, expected) in [
         (&root, "success", "Agy 5h 82% wk 64%"),
-        (&subdir, "unsupported", "Agy Argon wk 93%"),
+        (&subdir, "argon", "Agy Argon wk 93%"),
+        (&subdir, "unsupported", "Agy Argon wk 93% stale"),
         (&subdir, "empty", "Agy Argon wk 93% stale"),
         (&subdir, "no-buckets", "Agy Argon wk 93% stale"),
         (&subdir, "malformed", "Agy Argon wk 93% stale"),
@@ -157,6 +158,7 @@ async fn workflow_targets_keep_the_probe_launch_directory() {
     assert_eq!(records.lines().count(), 9);
     for line in records.lines() {
         let call: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(call["args"], json!(["usage", "--json"]));
         let cwd = call["cwd"].as_str().unwrap();
         assert_eq!(
             fs::canonicalize(cwd).unwrap(),

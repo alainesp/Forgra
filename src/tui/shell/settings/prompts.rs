@@ -20,7 +20,6 @@ const PROMPT_CATEGORY_ORDER: &[&str] = &[
 
 const WORKFLOW_PROMPT_ORDER: &[&str] = &[
     "workflow.ask.ask",
-    "workflow.ask.audit",
     "workflow.plan_implement_review.plan",
     "workflow.plan_implement_review.implement",
     "workflow.plan_implement_review.review_v3",

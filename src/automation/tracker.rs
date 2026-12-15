@@ -276,9 +276,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(report.launched, 2, "{report:?}");
-        let mut calls = fake.calls();
-        calls.sort();
-        assert_eq!(calls, ["ask", "ask", "plan", "plan"]);
+        assert_eq!(fake.calls(), ["ask", "ask"]);
         assert_eq!(
             report.launched_tasks[0].fire_key,
             "tracker_issue:nightly:github-main:github:1"
@@ -303,7 +301,7 @@ mod tests {
             .unwrap();
         assert_eq!(retry.launched, 2, "{retry:?}");
         assert!(retry.errors.is_empty());
-        assert_eq!(fake.calls().len(), 8);
+        assert_eq!(fake.calls().len(), 4);
         let state = load_automation_state(&root).unwrap();
         assert_eq!(state.rules["nightly"].fired_keys.len(), 3);
         assert!(state.rules["nightly"].last_error.is_none());

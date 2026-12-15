@@ -1226,7 +1226,17 @@ impl ArtifactStore {
         step: &str,
         feedback: &str,
     ) -> Result<StepRetryFeedback> {
-        let artifact = self.read_artifact(step)?;
+        let metadata = self.read_metadata()?;
+        let format = metadata
+            .graph
+            .as_ref()
+            .and_then(|graph| graph.step(step))
+            .map(|step| step.artifact_format)
+            .unwrap_or_default();
+        let artifact = match format {
+            StepArtifactFormat::Json => self.read_artifact(step)?,
+            StepArtifactFormat::Markdown => Value::String(self.read_markdown_artifact(step)?),
+        };
         self.append_numbered_json_record(step, |index| StepRetryFeedback {
             index,
             step: step.to_owned(),

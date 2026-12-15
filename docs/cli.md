@@ -6,9 +6,9 @@ This page indexes the public command surface by purpose, side effects, and recov
 
 Install Git and Rust 1.92 or newer with Cargo. In the Forgra source checkout, run `cargo build --release --bin forgra`. Add the absolute path of its `target/release` directory to your PATH or substitute the full executable path below.
 
-Install a harness on PATH. The default Plan and Ask roles use Codex. Run `codex login` for ChatGPT sign-in or configure [API key access](https://developers.openai.com/codex/auth/). For Antigravity, install an ACP-capable `agy`. Sign in through an interactive `agy` session or use `agy acp --login` with a **personal Google Account**. ACP reuses the cached credentials. See [Google's ACP guide](https://antigravity.google/docs/ide/extensions/acp/).
+Install a harness on PATH. The default Ask role uses Codex. Run `codex login` for ChatGPT sign-in or configure [API key access](https://developers.openai.com/codex/auth/). For Antigravity, install an ACP-capable `agy`. Sign in through an interactive `agy` session or use `agy acp --login` with a **personal Google Account**. ACP reuses the cached credentials. See [Google's ACP guide](https://antigravity.google/docs/ide/extensions/acp/).
 
-Change to the Git checkout you want to inspect, with at least one commit. If using Antigravity, run `forgra tui` there and select Antigravity for the Plan and Ask roles in [Settings](tui.md#configuration-boundaries). **Opening the owning TUI can start existing tasks and drain the queue immediately**, including commits and pushes. Check the selected harness and discover the public workflows.
+Change to the Git checkout you want to inspect, with at least one commit. If using Antigravity, run `forgra tui` there and select Antigravity for the Ask role in [Settings](tui.md#configuration-boundaries). **Opening the owning TUI can start existing tasks and drain the queue immediately**, including commits and pushes. Check the selected harness and discover the public workflows.
 
 ```sh
 forgra doctor --verbose
@@ -21,9 +21,7 @@ Once the selected harness is ready, ask a read-only question.
 forgra ask "Where does this project define its entry points?" --target .
 ```
 
-Ask runs two read-only steps in an isolated worktree based on committed HEAD. Plan may pause to clarify your request before writing `plan.md`. Ask then investigates the repository and answers in Markdown. Both steps advance automatically by default.
-
-If Plan asks a question, use [the task answer command](#answering-a-waiting-task) with step ID `plan`. When `forgra ask` finishes directly it prints the latest answer. Generic `task resume` and `task answer` commands print task status. Use `task show` to locate the saved answer. Generated `/audit-codebase` inventory and audit tasks use [direct Ask](workflows.md#built-in-workflows).
+Ask sends your question directly to the Ask role in an isolated worktree based on committed HEAD. The single read-only step saves its Markdown answer to `01-ask/output.md` in the task directory. If the harness asks a question, use [the task answer command](#answering-a-waiting-task) with step ID `ask`.
 
 Before editing, review approvals and tests in [onboarding](tui.md#onboarding-and-validation). The saved workflow tests apply to launches from the TUI composer. CLI `task create` and `task run` keep the built-in Tests batch empty even after onboarding. Configured [queue tests](worktrees.md#delivery-phases) still run during delivery.
 
@@ -81,7 +79,7 @@ Both `task create` and `task run` accept `--input-file <path>` for additional JS
 
 Use the exact current step ID from `forgra task show <task_id>` for retry and answer operations. Workspace scans report skipped counts and paths separately from successful JSON output. Direct access reports unsupported formats. Malformed JSON may be quarantined. Unsupported records remain untouched and block dependent tasks.
 
-For two-step Ask tasks, retrying `plan` also regenerates the answer. Retrying `ask` alone reuses the latest completed plan.
+Use `forgra task retry-step <task_id> ask` to answer the original question again. The new execution gets its own directory and earlier answers stay on disk.
 
 Existing tasks keep their saved workflow tests on start, resume, and retry. Changing `queue.tests` affects [delivery](worktrees.md#delivery-phases). To run different workflow tests, edit the **Tests** commands in the [TUI composer](workflows.md#built-in-workflows) and launch a fresh task there.
 
@@ -91,7 +89,7 @@ For a task blocked by extra resolver edits, run `forgra task resume <task_id> --
 
 After dismissal, `--conflict-review-only` displays the saved diff and leaves the task blocked. If the proposal is missing or damaged, use `--reject` to replay the verified original input. For a dismissed proposal with damaged evidence, you can also use `forgra task retry-step <task_id> <step_id>`. If the original input cannot be verified, the task stays paused for manual recovery.
 
-- At a checkpoint, `--accept`, `--reject [feedback]` and `--reject-file <path>` invoke resume immediately after recording the decision. Rejection requests revision, retry or rework. Ordinary Git conflict checkpoints do not accept rejection. **Review Extra Changes** also supports `--reject [feedback]` to retry with the original paths. Accepting a failure normally skips the step. A failed Ask plan cannot be skipped. Use `forgra task answer <task_id> plan --reject` to retry or `--dismiss` to stop. A blocking review needs the explicit TUI override or rework. `--dismiss` leaves the task blocked.
+- At a checkpoint, `--accept`, `--reject [feedback]` and `--reject-file <path>` invoke resume immediately after recording the decision. Rejection requests revision, retry or rework. Ordinary Git conflict checkpoints do not accept rejection. **Review Extra Changes** also supports `--reject [feedback]` to retry with the original paths. Accepting a failure skips the step. A blocking review needs the explicit TUI override or rework. `--dismiss` leaves the task blocked.
 - For an ask-user step or a saved harness question, use `--answer-json <json>` or `--answer-file <path>` with a JSON value matching the question. The task stays waiting while questions remain and becomes `Stopped` after the final answer. Then run `forgra task resume <task_id>`. A live TUI worker can continue directly when answered in its dialog.
 - For a delivery conflict use [queue answer](#queue-and-worktrees). A queue worker processes the pending item.
 

@@ -665,7 +665,6 @@ pub(in crate::tui) enum CheckpointBody {
     ConflictScope(String, DisplayedConflictReview),
     ReviewRecovery(String),
     Text(String),
-    RequiredPlanFailure(String),
     Implementation(ImplementationResult),
     Review(crate::task_runner::ReviewCheckpoint),
     GitConflictResolution(GitConflictResolutionCheckpoint),

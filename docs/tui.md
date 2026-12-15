@@ -220,14 +220,14 @@ Codex workflow steps and interactive composer targets expose a Speed chip with P
 | `/git` | Enqueues target-repository git work. |
 | `/terminal` | Opens a local shell process tab. |
 | `/for-each` | Requires one item source and a `--do` template containing `{{item}}`. The shared renderer also provides one-based `{{item_number}}`, `{{item_count}}`, and `{{source_prompt}}`. Literal items prepare directly; `--from-prompt` first runs `__for_each_items`. Items are parallel by default; `--serial` orders them. The warning threshold defaults to 50 and confirmation does not truncate. |
-| `/audit-codebase` | Runs module extraction, single-step `ask` inventory and audit children using `workflow.ask.audit`, then a required structured summary. These children skip Plan even in deep mode. Default module cap is 6; generated counts over 100 require confirmation unless explicitly accepted. Deep mode inserts required prompt-refinement dependencies: each refiner writes execution `output.json`, each paired audit consumes that output, and the summary resolves each child task's latest execution `output.md`. Findings may remain in a dialog or best-effort create Backlog/queued fixes; optional severity filtering is applied to summary findings, not child prompts. |
+| `/audit-codebase` | Runs module extraction, then uses the standard Ask workflow for inventory and audit tasks, followed by a required structured summary. Default module cap is 6; generated counts over 100 require confirmation unless explicitly accepted. Deep mode inserts required prompt-refinement dependencies: each refiner writes execution `output.json`, each paired audit consumes that output, and the summary resolves each child task's latest execution `output.md`. Findings may remain in a dialog or best-effort create Backlog/queued fixes; optional severity filtering is applied to summary findings, not child prompts. |
 | `/suggest-features` | Runs `__suggest_features`, normalizes and ranks up to 10 suggestions, and lets selected results become pending Backlog items without closing the result modal. |
 
 Launch manifests capture the selected workflow and relevant `TaskOptions` so restored hidden extractors retain their original follow-up behavior. Hidden helper tasks stay detached; their user-facing result is the fanout or result dialog, not a generic task-result tab.
 
-Selecting Ask, including for `/for-each` items, runs read-only Plan and Ask steps. Both advance automatically by default. Answer Plan interview questions as they appear. A manual Plan checkpoint lets you approve the plan or request a revision. A failed Plan offers Retry and Stop. Retrying Plan regenerates the answer, while retrying Ask reuses the latest plan. The completion dialog shows the Markdown answer.
+Ask runs one read-only step and displays the Markdown answer in the completion dialog. The step completes automatically by default. Select Manual to review the saved answer and request a revision. When you select Ask for `/for-each`, each item runs its own Ask task.
 
-In **Settings → Prompts**, edit the shared Plan family for interviews, `workflow.ask.ask` for answers based on `{{plan}}`, and `workflow.ask.audit` for direct audit children. See [workflow prompt handling](workflows.md#built-in-workflows).
+In **Settings → Prompts**, edit `workflow.ask.ask` to customize the [Ask template](workflows.md#built-in-workflows). The template receives the question as `{{user_prompt}}` and also applies to inventory and audit tasks in both audit modes.
 
 Each workflow step title opens a menu for controls that do not fit in the compact diagram. Codex and Antigravity harness steps, including harness-backed Git steps, include an `Approval` selector with `Ask the User`, `Auto`, and `Full Access`. The selection is stored immediately in `.forgra/tui.json` as `workflow_overrides.<workflow_id>.<step_id>.approval_policy` (`ask_user`, `auto`, or `full_access`) and is captured in launched task options. Codex-to-Antigravity switches preserve an explicit selection.
 
@@ -349,7 +349,7 @@ The owner can apply or skip onboarding. Skip saves a completion marker. Apply wr
 | Semi-auto (initial choice) | Auto | Inherit workflow defaults | On |
 | Auto | Full Access | Automatic | On |
 
-The TUI composer applies the step automation preset to both public workflows. Manual adds checkpoints after both Plan and Ask. New CLI tasks use the shared role profiles but skip TUI step overrides, including automation and workflow test commands. [Delivery tests](worktrees.md#delivery-phases) apply to tasks from either launcher.
+The TUI composer applies the step automation preset to both public workflows. Manual adds a completion checkpoint to Ask. New CLI tasks use the shared role profiles but skip TUI step overrides, including automation and workflow test commands. [Delivery tests](worktrees.md#delivery-phases) apply to tasks from either launcher.
 
 Applying Auto with Codex as primary also records repository trust for the configured role profiles. Review that choice carefully. Even in Auto, [Codex](workflows.md#codex-plan-interview) and [Antigravity](workflows.md#antigravity-plan-interview) can pause for interview answers. Antigravity users can find sign-in instructions in [First run](cli.md#first-run).
 

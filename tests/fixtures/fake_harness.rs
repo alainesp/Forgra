@@ -530,13 +530,6 @@ fn run_fake_codex_app_server(mode: &str) {
             if mode == "async-race" && turn_start_count == 2 {
                 continue;
             }
-            // Mixed-harness Ask runs Codex Plan before the scripted ACP questions.
-            if mode == "acp-questions" {
-                println!(
-                    r#"{{"method":"turn/completed","params":{{"turn":{{"id":{turn_id_json},"status":"completed","items":[{{"type":"plan","text":"Ask about the plan"}}]}}}}}}"#
-                );
-                continue;
-            }
             if mode == "async-repair" {
                 if !line.contains("\"outputSchema\"") {
                     println!(
@@ -971,6 +964,12 @@ fn agy_quota_probe(args: &[String], record: &Path) {
     assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
     match scenario.as_str() {
         "success" => return print!("{}", include_str!("agy_usage.json")),
+        "argon" => {
+            return print!(
+                "{}",
+                r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-argon-wtu-weekly","remaining_fraction":0.93}]}]}}}"#
+            );
+        }
         "malformed" => return print!("private response"),
         "empty" => return,
         "positional-group" => {

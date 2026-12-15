@@ -7,6 +7,8 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::workflows::types::HarnessRole;
+
 use super::persistence::{
     sync_parent_dir_best_effort, write_atomic_text, write_atomic_text_noclobber,
 };
@@ -127,9 +129,11 @@ fn parse_task_metadata(path: &camino::Utf8Path, value: Value) -> Result<TaskMeta
                             | "ReviewResultV2"
                     )
                 )
-                || (metadata.workflow_id == "ask"
-                    && step.id == "ask"
-                    && step.harness_role != Some(crate::workflows::types::HarnessRole::WorkflowAsk))
+                || (metadata.workflow_id == crate::workflows::ASK_WORKFLOW_ID
+                    && (step.id != "ask"
+                        || step.prompt_catalog_id != "workflow.ask.ask"
+                        || !step.required_artifacts.is_empty()
+                        || step.harness_role != Some(HarnessRole::WorkflowAsk)))
             {
                 return Err(
                     UnsupportedRecord(format!("{path}: incompatible step {}", step.id)).into(),

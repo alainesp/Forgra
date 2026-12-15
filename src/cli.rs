@@ -77,7 +77,7 @@ enum Command {
         #[command(subcommand)]
         command: TaskCommand,
     },
-    /// Plan a read-only investigation and answer the question in Markdown.
+    /// Answer a question about the repository in one read-only Markdown step.
     Ask(AskArgs),
     Queue {
         #[command(subcommand)]
@@ -1957,7 +1957,6 @@ mod tests {
         metadata.id = Uuid::nil();
         metadata.status = TaskStatus::Completed;
         let store = ArtifactStore::create(&root, &metadata).unwrap();
-        store.write_markdown_artifact("plan", "# Plan").unwrap();
         store.write_markdown_artifact("ask", "# Answer").unwrap();
         let task_dir = store.root().to_path_buf();
         let outcome = TaskOutcome {
@@ -1968,7 +1967,7 @@ mod tests {
 
         let output = markdown_workflow_output_payload(&outcome, ASK_MARKDOWN_COMMAND).unwrap();
         assert_eq!(output.answer.as_deref(), Some("# Answer"));
-        assert_eq!(output.artifact.as_deref(), Some("02-ask/output.md"));
+        assert_eq!(output.artifact.as_deref(), Some("01-ask/output.md"));
 
         let value = serde_json::to_value(&output).unwrap();
         assert_eq!(
@@ -1978,7 +1977,7 @@ mod tests {
                 "status": "completed",
                 "task_dir": task_dir,
                 "answer": "# Answer",
-                "artifact": "02-ask/output.md"
+                "artifact": "01-ask/output.md"
             })
         );
     }

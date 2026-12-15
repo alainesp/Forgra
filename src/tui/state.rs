@@ -510,7 +510,6 @@ pub(super) struct UserQuestionDraftState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReviewDraft {
-    pub(super) destination: crate::artifacts::ReworkDestination,
     pub(super) checkpoint: crate::task_runner::ReviewCheckpoint,
     pub(super) checked: Vec<bool>,
     pub(super) cursor: usize,
@@ -545,7 +544,6 @@ pub(super) struct UserQuestionUiState {
     pub(super) key: UserQuestionKey,
     pub(super) question_row_starts: Vec<(usize, usize)>,
     pub(super) initial_selected_option: usize,
-    pub(super) show_missing_review_session: bool,
     pub(super) draft: UserQuestionDraftState,
 }
 
@@ -555,7 +553,6 @@ impl UserQuestionUiState {
             key,
             question_row_starts: Vec::new(),
             initial_selected_option: draft.selected_option,
-            show_missing_review_session: false,
             draft,
         }
     }

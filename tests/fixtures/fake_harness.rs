@@ -339,9 +339,6 @@ fn run_fake_codex_app_server(mode: &str) {
                 id
             )
             .unwrap();
-        } else if line.contains(r#""method":"thread/resume""#) && line.contains("review-test-model") {
-            let cwd = json_string_field(&line, "cwd").unwrap();
-            writeln!(stdout, r#"{{"id":{},"result":{{"thread":{{"id":"thread_fake","cwd":"{}"}},"model":"review-test-model"}}}}"#, id, cwd).unwrap();
         } else if line.contains("\"method\":\"thread/start\"")
             || line.contains("\"method\":\"thread/resume\"")
         {

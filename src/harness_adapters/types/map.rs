@@ -10,10 +10,6 @@ use crate::workflows::types::HarnessKind;
 
 #[async_trait]
 pub trait HarnessAdapter: Send + Sync {
-    async fn reopen(&self, _request: &HarnessRequest) -> Result<super::PreparedSession> {
-        anyhow::bail!("adapter does not support session restoration")
-    }
-
     async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse>;
 }
 
@@ -36,14 +32,6 @@ impl HarnessAdapterMap {
 
     pub fn insert(&mut self, kind: HarnessKind, adapter: Arc<dyn HarnessAdapter>) {
         self.adapters.insert(kind.real_kind(), adapter);
-    }
-
-    pub(crate) async fn reopen(&self, request: &HarnessRequest) -> Result<super::PreparedSession> {
-        self.adapters
-            .get(&request.harness.real_kind())
-            .ok_or_else(|| anyhow!("missing reviewer adapter"))?
-            .reopen(request)
-            .await
     }
 
     pub async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {

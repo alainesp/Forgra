@@ -970,9 +970,12 @@ fn earlier_execution_outputs_and_recovery_records_block_mixed_history() {
     .unwrap();
     for (name, value) in [
         ("output.json", json!({"blockers":["retired"]})),
-        ("review.session.json", json!({"future":true})),
-        ("review-edit.session.json", json!({"future":true})),
-        ("review-edit.pause.json", json!({"future":true})),
+        (
+            "rework-0001.json",
+            json!({"index":1, "review_step":"review", "implement_step":"implement",
+            "feedback":"fix it", "automatic":false, "review":{"blockers":[]},
+            "requested_at":OffsetDateTime::UNIX_EPOCH, "destination":"implement"}),
+        ),
         (GIT_CONFLICT_CONTINUATION_FILE, json!({"future":true})),
         (
             "retry-0001.json",

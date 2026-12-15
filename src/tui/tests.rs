@@ -102,7 +102,6 @@ use super::panes::*;
 use super::process::*;
 use super::projections::*;
 use super::pty_tab::*;
-use super::review_presentation::*;
 use super::runtime::{
     COMPOSER_PASTE_ENTER_GUARD, ComposerPlainEnterPasteGuard, handle_terminal_event,
     handle_terminal_event_batch_direct,
@@ -5795,6 +5794,86 @@ fn dashboard_step_output_click_opens_output_artifacts_for_step() {
 }
 
 #[test]
+fn dashboard_review_rework_opens_latest_implement_output_and_original_review() {
+    let (_temp, root) = temp_root();
+    let mut run = reworkable_review_blocked_task(&root);
+    let id = run.metadata.id;
+    crate::task_runner::reject_plan_approval(&root, id, "review", "fix it").unwrap();
+    let store = ArtifactStore::open(&root, id).unwrap();
+    run.metadata = store.read_metadata().unwrap();
+    let now = OffsetDateTime::now_utc();
+    let implement = run.metadata.step_mut("implement").unwrap();
+    implement.mark_running(None);
+    let attempt = implement.attempts;
+    let sequence = run
+        .metadata
+        .record_step_execution_start("implement", attempt, now);
+    let output = "03-implement/output.json";
+    run.metadata
+        .step_mut("implement")
+        .unwrap()
+        .mark_completed(output.into());
+    run.metadata.complete_step_execution(sequence, now);
+    store.replace_metadata(&run.metadata).unwrap();
+    let transcript = "03-implement/transcript.md";
+    fs::create_dir_all(run.task_dir.join("03-implement")).unwrap();
+    fs::write(
+        run.task_dir.join(transcript),
+        encoded_transcript(&TranscriptEvent::agent("Revising implementation")),
+    )
+    .unwrap();
+
+    let mut app = test_app(root);
+    app.recent_tasks = vec![run];
+    let card = TaskCardSelection::Recent(id);
+    let assert_selected = |app: &mut TuiApp, step: &str, expected: &str| {
+        let state = app
+            .task_output_state_for_tab(app.active_tab_id().unwrap())
+            .unwrap();
+        assert!(matches!(
+            &state.entries[state.selected_output],
+            TaskOutputEntry::File { step_id, path, .. } if step_id == step && path == expected
+        ));
+    };
+
+    app.open_core_tab(MainView::Dashboard);
+    app.open_dashboard_step_output(card, 0);
+    let preview = app.pending_completion_result_dialog().unwrap();
+    assert_eq!(preview.execution, Some(sequence));
+    assert!(matches!(preview.result, CompletionResult::Unavailable(_)));
+    app.handle_completion_result_dialog_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let browser = app.active_tab_id().unwrap();
+    assert_selected(&mut app, "implement", transcript);
+
+    write_json(
+        store.root().join(output),
+        &json!({
+            "summary": "Revised implementation",
+            "validation_summary": "Checked",
+            "changed_files": [],
+            "file_line_stats": null,
+            "patch_artifact": null
+        }),
+    )
+    .unwrap();
+    app.open_core_tab(MainView::Dashboard);
+    app.open_dashboard_step_output(card, 0);
+    let preview = app.pending_completion_result_dialog().unwrap();
+    assert_eq!(preview.title, "Implement");
+    assert!(matches!(
+        &preview.result,
+        CompletionResult::Implementation(result) if result.summary == "Revised implementation"
+    ));
+    app.handle_completion_result_dialog_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.active_tab_id(), Some(browser));
+    assert_selected(&mut app, "implement", output);
+
+    app.open_core_tab(MainView::Dashboard);
+    app.open_dashboard_step_output(card, 1);
+    assert_selected(&mut app, "review", "02-review/output.json");
+}
+
+#[test]
 fn dashboard_no_output_step_preview_opens_default_task_output() {
     let (_temp, root) = temp_root();
     let mut metadata = TaskMetadata::new("mixed output", root.clone(), None, TaskKind::Workflow, 1);
@@ -10081,7 +10160,7 @@ fn checkpoint_approval_dialogs_hide_footer_prompts() {
             presentation,
             UserQuestionPresentation::ReviewApproval { .. }
         ) {
-            assert!(text.contains("[ Rework in Implement ]"));
+            assert!(text.contains("[ Rework ]"));
             assert!(text.contains("[ Block ]"));
         } else {
             assert!(text.contains("[ Retry ]"));
@@ -10778,8 +10857,13 @@ fn rated_review_checklist_wraps_scrolls_and_submits_original_indices() {
     let medium = &buffer[text_position(&buffer, "[MEDIUM]").unwrap()];
     assert_eq!(medium.bg, Color::LightYellow);
     assert_eq!(medium.fg, Color::Black);
+    for key in ['w', 'W'] {
+        press(&mut app, KeyCode::Char(key));
+        assert!(app.plan_approval_feedback.is_none());
+    }
     press(&mut app, KeyCode::Char('r'));
     let feedback = render_to_text(&mut app, 100, 32);
+    assert!(feedback.contains("2 of 4 selected"));
     assert!(feedback.contains("Rework feedback (optional)"));
     assert!(!feedback.contains("Esc dismiss"));
     app.handle_user_question_paste("note");
@@ -10789,7 +10873,13 @@ fn rated_review_checklist_wraps_scrolls_and_submits_original_indices() {
     app.resume_task_or_reopen_user_input(run.metadata.id, &app_tx)
         .unwrap();
     assert!(render_to_text(&mut app, 100, 32).contains("2 of 4 selected"));
-    press(&mut app, KeyCode::Enter);
+    let button = approval_button_hit(&app, ApprovalButton::Retry).area;
+    app.handle_mouse_event_with_channels(
+        mouse(MouseEventKind::Down(MouseButton::Left), button.x, button.y),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
     assert!(render_to_text(&mut app, 100, 32).contains("note"));
     press(&mut app, KeyCode::Enter);
     let record = store.latest_review_rework("implement").unwrap().unwrap();
@@ -10949,32 +11039,24 @@ fn review_checklist_narrow_footer_keeps_buttons_on_their_hit_areas() {
     let mut app = test_app(root);
     app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
     app.icon_mode = IconMode::Ascii;
-    for width in [100, 40, 41, 54] {
+    for width in [100, 40, 41, 54, 26] {
         let buffer = render_to_buffer(&mut app, width, 25);
         let text = buffer_to_text(&buffer);
-        for hint in [
-            "PgUp/PgDn",
-            "Space Toggle",
-            "Up/Down Navigate",
-            "W unavailable",
-            "R Implement",
-        ] {
+        assert_eq!(app.layout.approval_button_hits.len(), 3, "{text}");
+        assert!(text.contains("1 of 1 selected"), "{text}");
+        for hint in ["PgUp/PgDn", "Space Toggle", "Up/Down Navigate"] {
             assert!(!text.contains(hint), "{text}");
         }
         let area = app.layout.approval_body_hit.as_ref().unwrap().text_area;
-        assert_eq!(area.height, 1);
+        assert!(area.height >= 1);
         assert_review_gap(&buffer, area, area.bottom());
         assert_eq!(
-            approval_button_hit(&app, ApprovalButton::Retry).area.y,
+            approval_button_hit(&app, ApprovalButton::Continue).area.y,
             area.bottom() + 1
         );
         for (button, label) in [
             (ApprovalButton::Continue, "[ Continue ]"),
-            (ApprovalButton::Retry, "[ Rework in Implement ]"),
-            (
-                ApprovalButton::ReviewSession,
-                "[ Rework in Review session ]",
-            ),
+            (ApprovalButton::Retry, "[ Rework ]"),
             (ApprovalButton::Block, "[ Block ]"),
         ] {
             let area = approval_button_hit(&app, button).area;
@@ -10992,809 +11074,6 @@ fn review_checklist_narrow_footer_keeps_buttons_on_their_hit_areas() {
             }
         }
     }
-}
-
-mod review_rework {
-    use super::*;
-    use crate::artifacts::{ReviewSession, ReviewSessionPhase, ReviewSessionSubmission};
-    use crate::harness_config::default_profile_for_role;
-    use uuid::Uuid;
-
-    fn record(metadata: &mut TaskMetadata, id: &str, seconds: i64, status: StepStatus) -> u32 {
-        let start = OffsetDateTime::UNIX_EPOCH
-            + time::Duration::minutes(metadata.step_executions.len() as i64);
-        let end = start + time::Duration::seconds(seconds);
-        let step = metadata.step_mut(id).unwrap();
-        step.attempts += 1;
-        step.status = status;
-        step.started_at = Some(start);
-        step.completed_at = (status == StepStatus::Completed).then_some(end);
-        let attempt = step.attempts;
-        let sequence = metadata.record_step_execution_start(id, attempt, start);
-        if status == StepStatus::Completed {
-            metadata.complete_step_execution(sequence, end);
-        }
-        metadata.updated_at = end;
-        sequence
-    }
-
-    fn edit(metadata: &mut TaskMetadata, provider: HarnessKind) {
-        let session = ReviewSession {
-            execution: metadata.latest_step_execution("review").unwrap().sequence,
-            id: "saved-review".into(),
-            cwd: metadata.target.clone(),
-            harness: provider,
-            options: Default::default(),
-            implement: Box::new(default_profile_for_role(HarnessRole::WorkflowImplement)),
-        };
-        metadata.review_session = Some(session.clone());
-        metadata.review_submission = Some(ReviewSessionSubmission {
-            review_step: "review".into(),
-            implement_step: "implement".into(),
-            session,
-            selected_indices: vec![0],
-            note: String::new(),
-            feedback: "fix it".into(),
-            after_answer: 0,
-            phase: ReviewSessionPhase::Editing,
-        });
-        for step in &mut metadata.steps {
-            step.reset_for_retry();
-        }
-    }
-
-    fn implementation_output(summary: &str) -> ImplementationResult {
-        ImplementationResult {
-            summary: summary.into(),
-            validation_summary: "Validated".into(),
-            changed_files: Vec::new(),
-            file_line_stats: None,
-            patch_artifact: None,
-        }
-    }
-
-    fn interrupted(root: &Utf8Path, provider: HarnessKind) -> (ArtifactStore, TaskMetadata) {
-        let graph = WorkflowGraph::new(vec![
-            Step::harness::<ImplementationResult>(
-                "implement",
-                HarnessKind::FakeCodex,
-                "implement",
-                vec![],
-                StepMode::Mutating,
-                Duration::from_secs(1),
-                PermissionPosture::WorkspaceWrite,
-            )
-            .unwrap(),
-            Step::tool::<RunTestsResult>(
-                "tests",
-                ToolSpec::RunTests {
-                    commands: Vec::new(),
-                },
-                vec!["implement".into()],
-                StepMode::ReadOnly,
-            )
-            .unwrap(),
-            Step::harness::<crate::workflows::types::ReviewResultV3>(
-                "review",
-                provider,
-                "review",
-                vec!["implement".into(), "tests".into()],
-                StepMode::ReadOnly,
-                Duration::from_secs(1),
-                PermissionPosture::ReadOnly,
-            )
-            .unwrap(),
-        ])
-        .unwrap();
-        let mut metadata =
-            TaskMetadata::new("f380ad5c", root.to_owned(), None, TaskKind::Workflow, 1);
-        metadata.steps = graph
-            .steps()
-            .iter()
-            .map(StepTaskMetadata::pending)
-            .collect();
-        metadata.set_test_graph(graph);
-        for _ in 0..9 {
-            record(&mut metadata, "implement", 3, StepStatus::Completed);
-        }
-        record(&mut metadata, "tests", 2, StepStatus::Completed);
-        record(&mut metadata, "review", 11, StepStatus::Completed);
-        edit(&mut metadata, provider);
-        metadata.status = TaskStatus::Stopped;
-        assert_eq!(
-            record(&mut metadata, "implement", 7, StepStatus::Running),
-            12
-        );
-        let store = ArtifactStore::create(root, &metadata).unwrap();
-        for execution in &metadata.step_executions {
-            let dir = store.root().join(&execution.execution_dir);
-            fs::create_dir_all(&dir).unwrap();
-            let output = dir.join("output.json");
-            match execution.step_id.as_str() {
-                "tests" => write_json(
-                    output,
-                    &json!({"passed": true, "summary": "passed", "commands": []}),
-                )
-                .unwrap(),
-                "review" => write_json(
-                    output,
-                    &json!({"blockers": [{"impact": "high", "issue": "result 11"}]}),
-                )
-                .unwrap(),
-                "implement" if execution.sequence == 12 => fs::write(
-                    dir.join("transcript.md"),
-                    encoded_transcript(&TranscriptEvent::agent("editing findings")),
-                )
-                .unwrap(),
-                "implement" => write_json(
-                    output,
-                    &implementation_output(&format!("result {}", execution.sequence)),
-                )
-                .unwrap(),
-                other => panic!("unexpected step {other}"),
-            }
-            if execution.step_id != "tests" {
-                let mut audit = dashboard_harness_invocation_audit(
-                    &execution.step_id,
-                    1,
-                    HarnessInvocationStatus::Completed,
-                    "gpt-5.3-codex",
-                    StepUsageMetrics {
-                        tokens_read: 1_000_000,
-                        ..Default::default()
-                    },
-                );
-                audit.attempt = execution.attempt;
-                write_json(dir.join("harness-invocations.json"), &[audit]).unwrap();
-            }
-        }
-        (store, metadata)
-    }
-
-    fn click(app: &mut TuiApp, task_id: Uuid, index: usize, width: u16) -> String {
-        show_dashboard_for_modal(app);
-        let frame = render_to_text(app, width, 38);
-        if width == 44 {
-            assert!(frame.contains(REVIEW_REWORK), "{frame}");
-        }
-        let hit = main_hit(app, |kind| {
-            matches!(
-                kind,
-                MainContentHitKind::DashboardStepOutput {
-                    selection: TaskCardSelection::Recent(id),
-                    step_index
-                } if *id == task_id && *step_index == index
-            )
-        });
-        app.handle_mouse_event(mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            hit.area.x,
-            hit.area.y,
-        ));
-        render_to_text(app, 160, 60)
-    }
-
-    #[test]
-    fn review_session_interrupted_execution_12_restart_retry_and_fresh_review() {
-        let (_temp, root) = temp_root();
-        let (store, mut metadata) = interrupted(&root, HarnessKind::Codex);
-        let id = metadata.id;
-        let mut app = test_app(root.clone());
-        app.icon_mode = IconMode::Ascii;
-        app.side_panel_visible = false;
-        let run = app.recent_task(id).unwrap();
-        let view = ReviewPresentation::new(&run.metadata);
-        assert_eq!(
-            view.state(run.metadata.step("implement").unwrap()),
-            (StepStatus::Completed, 9)
-        );
-        assert_eq!(
-            view.state(run.metadata.step("tests").unwrap()),
-            (StepStatus::Pending, 1)
-        );
-        assert_eq!(
-            view.state(run.metadata.step("review").unwrap()),
-            (StepStatus::Running, 1)
-        );
-        let metrics = |app: &TuiApp, step: &str| {
-            let run = app.recent_task(id).unwrap();
-            let view = ReviewPresentation::new(&run.metadata);
-            let (ms, cost) = view.metrics(app, step, run.metadata.updated_at);
-            (ms.unwrap(), cost.unwrap().amount().unwrap())
-        };
-        assert_eq!(metrics(&app, "implement"), (27_000, 15.75));
-        assert_eq!(metrics(&app, "review"), (7_000, 1.75));
-        assert_eq!(app.dashboard_task_projections[&id].cost.known_usd, 19.25);
-        let frame = render_to_text_after_dashboard(&mut app);
-        for expected in [
-            "+ implement",
-            "R tests",
-            "|| Review rework",
-            "27s",
-            "7s",
-            "$15.75",
-            "$1.75",
-        ] {
-            assert!(frame.contains(expected), "{expected}: {frame}");
-        }
-        let frame = click(&mut app, id, 2, 44);
-        assert!(
-            frame.contains("Review rework/transcript.md") && frame.contains("editing findings"),
-            "{frame}"
-        );
-        let tab = app.active_pane_tab_id().unwrap();
-        let state = app.task_output_state_for_tab(tab).unwrap();
-        let folder = state
-            .entries
-            .iter()
-            .position(|entry| {
-                matches!(
-                    entry,
-                    TaskOutputEntry::Folder { label, .. } if label == "12-Review rework"
-                )
-            })
-            .unwrap();
-        app.activate_task_output_index(tab, folder);
-        let frame = render_to_text(&mut app, 160, 60);
-        assert!(frame.contains("Step cost: ~$1.75"), "{frame}");
-        drop(app);
-        let mut app = test_app(root);
-        app.icon_mode = IconMode::Ascii;
-        let frame = click(&mut app, id, 0, 140);
-        assert!(frame.contains("result 9"), "{frame}");
-        assert!(!frame.contains("harness-invocations.json"), "{frame}");
-        assert_eq!(
-            app.pending_completion_result_dialog().unwrap().execution,
-            Some(9)
-        );
-        app.handle_completion_result_dialog_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-
-        metadata.complete_step_execution(12, metadata.updated_at);
-        metadata.status = TaskStatus::Running;
-        let retry = record(&mut metadata, "implement", 5, StepStatus::Running);
-        store.replace_metadata(&metadata).unwrap();
-        store.write_prompt("implement", "reviewer edit").unwrap();
-        app.refresh_tasks();
-        app.open_dashboard_step_output(TaskCardSelection::Recent(id), 2);
-        let frame = render_to_text(&mut app, 160, 60);
-        assert!(frame.contains("Review rework/transcript.md"), "{frame}");
-        let tab = app.active_pane_tab_id().unwrap();
-        let state = app.task_output_state_for_tab(tab).unwrap();
-        assert!(matches!(
-            &state.entries[state.selected_output],
-            TaskOutputEntry::LiveTranscript { step_id, path: Some(path), .. }
-                if step_id == "implement" && path == "13-review-rework/transcript.md"
-        ));
-
-        metadata.step_mut("implement").unwrap().status = StepStatus::Completed;
-        metadata.complete_step_execution(retry, metadata.updated_at);
-        metadata.review_submission = None;
-        record(&mut metadata, "tests", 3, StepStatus::Running);
-        write_json(
-            store.root().join("13-review-rework/output.json"),
-            &implementation_output("fixed findings"),
-        )
-        .unwrap();
-        store.replace_metadata(&metadata).unwrap();
-        app.refresh_tasks();
-        assert_eq!(metrics(&app, "implement"), (27_000, 15.75));
-        assert_eq!(metrics(&app, "review"), (23_000, 3.50));
-        let frame = render_to_text_after_dashboard(&mut app);
-        assert!(
-            frame.contains("R review")
-                && frame.contains("$3.50+")
-                && !frame.contains(REVIEW_REWORK),
-            "{frame}"
-        );
-        app.open_dashboard_step_output(TaskCardSelection::Recent(id), 2);
-        assert!(app.pending_completion_result_dialog().is_none());
-        let frame = render_to_text(&mut app, 160, 60);
-        assert!(
-            frame.contains("Review rework/output.json") && frame.contains("fixed findings"),
-            "{frame}"
-        );
-        assert_eq!(
-            read_json::<serde_json::Value>(store.root().join("11-review/output.json")).unwrap(),
-            json!({"blockers": [{"impact": "high", "issue": "result 11"}]})
-        );
-        metadata.step_mut("tests").unwrap().status = StepStatus::Completed;
-        let fresh = record(&mut metadata, "review", 4, StepStatus::Running);
-        store.replace_metadata(&metadata).unwrap();
-        store.write_prompt("review", "look again").unwrap();
-        app.refresh_tasks();
-        app.open_dashboard_step_output(TaskCardSelection::Recent(id), 2);
-        let frame = render_to_text(&mut app, 160, 60);
-        assert!(!frame.contains("fixed findings"));
-        let tab = app.active_pane_tab_id().unwrap();
-        assert_eq!(
-            app.task_output_state_for_tab(tab).unwrap().expanded_steps,
-            BTreeSet::from([format!("exec:{fresh}")])
-        );
-    }
-
-    fn render_to_text_after_dashboard(app: &mut TuiApp) -> String {
-        show_dashboard_for_modal(app);
-        render_to_text(app, 140, 72)
-    }
-
-    #[test]
-    fn review_session_live_acp_replaces_only_edit_and_survives_clarification() {
-        use crate::acp::live_usage::{InvocationKey, LiveSegment};
-        let (_temp, root) = temp_root();
-        let (store, mut metadata) = interrupted(&root, HarnessKind::Antigravity);
-        let mut app = test_app(root);
-        let id = metadata.id;
-        metadata.set_status(TaskStatus::WaitingForUser);
-        metadata
-            .step_mut("implement")
-            .unwrap()
-            .mark_waiting_for_user();
-        store.replace_metadata(&metadata).unwrap();
-        let mut audit = dashboard_harness_invocation_audit(
-            "implement",
-            1,
-            HarnessInvocationStatus::Running,
-            "Gemini 4 Neon",
-            StepUsageMetrics {
-                tokens_read: 20_000,
-                ..Default::default()
-            },
-        );
-        audit.harness = HarnessKind::Antigravity;
-        audit.attempt = 10;
-        audit.actual = None;
-        store
-            .write_harness_invocations("implement", &[audit.clone()])
-            .unwrap();
-        app.refresh_tasks();
-        let registration = app.live_acp_usage.register(
-            InvocationKey {
-                task: id,
-                step: "implement".into(),
-                execution: 12,
-                invocation: 1,
-            },
-            None,
-        );
-        registration.handle.lock().prompts.insert(
-            1,
-            vec![LiveSegment {
-                model: Some("Gemini 4 Neon".into()),
-                input_chars: 160_000,
-                ..Default::default()
-            }],
-        );
-        app.refresh_live_costs();
-        let frame = render_to_text_after_dashboard(&mut app);
-        for expected in ["? Review rework", "≈$0.12", "≈$17.62", "$15.75"] {
-            assert!(frame.contains(expected), "{expected}: {frame}");
-        }
-        audit.status = HarnessInvocationStatus::Completed;
-        store
-            .write_harness_invocations("implement", &[audit])
-            .unwrap();
-        app.refresh_tasks();
-        assert!(app.live_execution_costs.is_empty());
-        assert!((app.dashboard_task_projections[&id].cost.known_usd - 17.56).abs() < 1e-9);
-    }
-
-    #[test]
-    fn review_session_multiple_cycles_and_ordinary_implement_handoff() {
-        let (_temp, root) = temp_root();
-        let (_, mut metadata) = interrupted(&root, HarnessKind::Codex);
-        metadata.review_submission = None;
-        record(&mut metadata, "implement", 6, StepStatus::Completed);
-        record(&mut metadata, "tests", 1, StepStatus::Completed);
-        record(&mut metadata, "review", 3, StepStatus::Completed);
-        edit(&mut metadata, HarnessKind::Antigravity);
-        record(&mut metadata, "implement", 4, StepStatus::Failed);
-        record(&mut metadata, "implement", 5, StepStatus::Completed);
-        let sequences = |metadata: &TaskMetadata, id: &str| {
-            ReviewPresentation::new(metadata)
-                .executions(id)
-                .map(|e| e.sequence)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(sequences(&metadata, "review"), [16, 17]);
-        assert_eq!(sequences(&metadata, "implement").last(), Some(&13));
-        metadata.review_submission = None;
-        metadata.review_session = None;
-        assert_eq!(sequences(&metadata, "review"), [11, 12, 15, 16, 17]);
-        record(&mut metadata, "implement", 3, StepStatus::Running);
-        let view = ReviewPresentation::new(&metadata);
-        assert_eq!(
-            view.state(metadata.step("implement").unwrap()),
-            (StepStatus::Running, 11)
-        );
-        assert_eq!(sequences(&metadata, "implement").last(), Some(&18));
-    }
-
-    #[test]
-    fn review_session_live_tab_failure_details_and_archived_artifacts() {
-        let (_temp, root) = temp_root();
-        let (store, mut metadata) = interrupted(&root, HarnessKind::Codex);
-        let id = metadata.id;
-        let mut app = test_app(root);
-        let (key, tab) = seed_active_task_tab(&mut app, "f380ad5c");
-        metadata.status = TaskStatus::Running;
-        let run = RecentTask {
-            metadata: metadata.clone(),
-            task_dir: store.root().to_owned(),
-        };
-        attach_active_task_tab_to_recent_task(&mut app, key, run);
-        show_dashboard_for_modal(&mut app);
-        app.open_dashboard_step_output(TaskCardSelection::Active(key), 2);
-        assert_eq!(app.active_pane_tab_id(), Some(tab));
-        let state = app.task_output_state_for_tab(tab).unwrap();
-        assert_eq!(state.active_task_key, Some(key));
-        assert!(matches!(
-            &state.entries[state.selected_output],
-            TaskOutputEntry::LiveTranscript { step_id, review_rework: true, .. }
-                if step_id == "implement"
-        ));
-        app.active_tasks.remove(&key);
-        metadata.status = TaskStatus::Failed;
-        metadata
-            .step_mut("implement")
-            .unwrap()
-            .mark_failed("edit failed".into());
-        store.replace_metadata(&metadata).unwrap();
-        app.refresh_tasks();
-        app.enqueue_step_failure_dialog_for_task(id);
-        let failure = app.pending_step_failure_dialog().unwrap();
-        assert_eq!(failure.step_id, "implement");
-        assert!(failure.reason.contains(REVIEW_REWORK));
-        assert!(failure.reason.contains("edit failed"));
-        app.step_failure_dialogs.clear();
-        show_dashboard_for_modal(&mut app);
-        app.open_dashboard_step_output(TaskCardSelection::Recent(id), 0);
-        let original = render_to_text(&mut app, 160, 60);
-        assert_eq!(
-            app.pending_completion_result_dialog().unwrap().execution,
-            Some(9)
-        );
-        assert!(
-            original.contains("result 9") && !original.contains("edit failed"),
-            "{original}"
-        );
-        app.handle_completion_result_dialog_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-
-        metadata.review_submission = None;
-        metadata.status = TaskStatus::Completed;
-        metadata.complete_step_execution(12, metadata.updated_at);
-        for step in &mut metadata.steps {
-            step.status = StepStatus::Completed;
-            step.error = None;
-        }
-        store.replace_metadata(&metadata).unwrap();
-        app.refresh_tasks();
-        app.recent_tasks[0].metadata.updated_at =
-            OffsetDateTime::now_utc() - time::Duration::hours(2);
-        app.dashboard_max_age_hours = 1;
-        app.dashboard_max_age_hours_config = Some(1);
-        app.open_core_tab(MainView::ArchivedTasks);
-        let frame = render_to_text(&mut app, 140, 38);
-        assert!(
-            frame.contains("$15.75") && frame.contains("$3.50"),
-            "{frame}"
-        );
-        app.open_archived_step_output(TaskCardSelection::Recent(id), 2);
-        assert_eq!(
-            app.pending_completion_result_dialog().unwrap().execution,
-            Some(12)
-        );
-        assert!(matches!(
-            app.pending_completion_result_dialog().unwrap().result,
-            CompletionResult::Unavailable(_)
-        ));
-        app.handle_completion_result_dialog_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        let frame = render_to_text(&mut app, 160, 60);
-        assert!(frame.contains("Review rework/transcript.md"), "{frame}");
-
-        write_json(
-            store.root().join("12-review-rework/output.json"),
-            &implementation_output("Addressed findings"),
-        )
-        .unwrap();
-        app.open_core_tab(MainView::ArchivedTasks);
-        app.open_archived_step_output(TaskCardSelection::Recent(id), 2);
-        let frame = render_to_text(&mut app, 160, 60);
-        assert!(
-            frame.contains("Addressed findings") && frame.contains("Validation summary"),
-            "{frame}"
-        );
-        app.handle_completion_result_dialog_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        let state = app
-            .task_output_state_for_tab(app.active_tab_id().unwrap())
-            .unwrap();
-        assert!(
-            matches!(&state.entries[state.selected_output], TaskOutputEntry::File {path, ..} if path == "12-review-rework/output.json")
-        );
-    }
-}
-
-#[test]
-fn review_checklist_shows_recovery_error_once_after_restored_findings() {
-    use crate::artifacts::{ReviewSession, ReviewSessionPhase, ReviewSessionSubmission};
-
-    let (_temp, root) = temp_root();
-    let run = seed_review_approval_run(
-        &root,
-        json!({"blockers": [{"impact":"low","issue":"first"}, {"impact":"high","issue":"second"}]}),
-    );
-    let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
-    let mut metadata = store.read_metadata().unwrap();
-    let message = "Cannot reopen Review session: expired";
-    metadata.review_submission = Some(ReviewSessionSubmission {
-        review_step: "review".into(),
-        implement_step: "implement".into(),
-        session: ReviewSession {
-            execution: metadata.latest_step_execution("review").unwrap().sequence,
-            id: "expired".into(),
-            implement: Box::new(crate::harness_config::default_profile_for_role(
-                HarnessRole::WorkflowImplement,
-            )),
-            cwd: root.clone(),
-            harness: HarnessKind::Codex,
-            options: Default::default(),
-        },
-        selected_indices: vec![0],
-        note: "saved note".into(),
-        feedback: "[LOW] first\nsaved note".into(),
-        after_answer: 0,
-        phase: ReviewSessionPhase::Unavailable(message.into()),
-    });
-    store.replace_metadata(&metadata).unwrap();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
-    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
-    let buffer = render_to_buffer(&mut app, 100, 30);
-    let text = buffer_to_text(&buffer);
-    assert!(text.contains("[ ] [HIGH]    second"));
-    assert!(text.contains("[x] [LOW]     first"));
-    assert!(text.contains("1 of 2 selected"));
-    assert_eq!(text.matches(message).count(), 1);
-    let error = text_position(&buffer, message).unwrap();
-    let area = app.layout.approval_body_hit.as_ref().unwrap().text_area;
-    assert_eq!(error, (area.x, area.y + 4));
-    assert_eq!(buffer[error].fg, app.palette.error);
-    assert_eq!(buffer[error].bg, Color::Reset);
-    assert_review_gap(&buffer, area, error.1 - 1);
-    app.handle_key(
-        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    assert!(render_to_text(&mut app, 100, 30).contains("saved note"));
-}
-
-#[test]
-fn review_checklist_explains_missing_session_in_dialog_only_after_attempt() {
-    let (_temp, root) = temp_root();
-    write_tui_config(&root, r#"{"footer":{"fields":["workspace"]}}"#);
-    let run = seed_review_approval_run(
-        &root,
-        json!({"blockers": [{"impact":"high","issue":"long finding ".repeat(50)}]}),
-    );
-    for click in [false, true] {
-        let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
-        app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
-        let buffer = render_to_buffer(&mut app, 40, 18);
-        assert!(!buffer_to_text(&buffer).contains("No saved"));
-        if click {
-            let button = approval_button_hit(&app, ApprovalButton::ReviewSession).area;
-            app.handle_mouse_event_with_channels(
-                mouse(MouseEventKind::Down(MouseButton::Left), button.x, button.y),
-                &app_tx,
-                &log_tx,
-            )
-            .unwrap();
-        } else {
-            app.handle_key(
-                KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE),
-                &app_tx,
-                &log_tx,
-            )
-            .unwrap();
-        }
-        assert!(app.plan_approval_feedback.is_none());
-        let buffer = render_to_buffer(&mut app, 40, 18);
-        let hit = app.layout.approval_body_hit.as_ref().unwrap();
-        assert!(hit.max_scroll > 0);
-        let area = hit.text_area;
-        let buttons_y = approval_button_hit(&app, ApprovalButton::Retry).area.y;
-        assert_review_gap(&buffer, area, buttons_y - 1);
-        let notice = (area.bottom()..buttons_y - 1)
-            .map(|y| {
-                buffer_row_text(&buffer, y, area.x, area.width)
-                    .trim()
-                    .to_owned()
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert_eq!(notice, "No saved Review session. Use Implement.");
-    }
-}
-
-#[test]
-fn review_session_checklist_keyboard_mouse_and_unavailable() {
-    let (_temp, root) = temp_root();
-    let run = seed_review_approval_run(
-        &root,
-        json!({"blockers": [{"impact":"high","issue":"first"}, {"impact":"high","issue":"second"}]}),
-    );
-    let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
-    for available in [false, true] {
-        if available {
-            let mut metadata = store.read_metadata().unwrap();
-            metadata.prompt_snapshot = Some(Box::new(
-                crate::prompt_catalog::PromptCatalog::load_for_target(&root)
-                    .unwrap()
-                    .snapshot_for_workflow(&metadata.workflow_id),
-            ));
-            metadata.review_session = Some(crate::artifacts::ReviewSession {
-                execution: metadata.latest_step_execution("review").unwrap().sequence,
-                id: "saved".into(),
-                implement: Box::new(crate::harness_config::default_profile_for_role(
-                    HarnessRole::WorkflowImplement,
-                )),
-                cwd: root.clone(),
-                harness: HarnessKind::Codex,
-                options: crate::harness_adapters::HarnessOptions {
-                    model: Some("test-model".into()),
-                    ..Default::default()
-                },
-            });
-            store.replace_metadata(&metadata).unwrap();
-        }
-        let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
-        app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
-        app.max_active_tasks = 0;
-        let press = |app: &mut TuiApp, code| {
-            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
-                .unwrap()
-        };
-        let buffer = render_to_buffer(&mut app, 40, 25);
-        let button = approval_button_hit(&app, ApprovalButton::ReviewSession);
-        assert_eq!(
-            buffer[(button.area.x, button.area.y)]
-                .modifier
-                .contains(Modifier::DIM),
-            !available
-        );
-        let text = buffer_to_text(&buffer);
-        assert!(!text.contains("saved session"));
-        assert!(!text.contains("R Implement"));
-        press(&mut app, KeyCode::Char(' '));
-        press(&mut app, KeyCode::Char('w'));
-        assert_eq!(app.plan_approval_feedback.is_some(), available);
-        if !available {
-            assert_eq!(
-                app.status_message.as_deref(),
-                Some("No saved Review session. Use Implement.")
-            );
-            continue;
-        }
-        let text = render_to_text(&mut app, 40, 25);
-        assert!(!text.contains("Esc dismiss"));
-        assert!(
-            text.contains("Review session")
-                && text.contains("test-model")
-                && text.contains("1 selected"),
-            "{text}"
-        );
-        app.handle_user_question_paste("note");
-        press(&mut app, KeyCode::Esc);
-        assert!(app.pending_user_question_dialog().is_none());
-        app.resume_task_or_reopen_user_input(run.metadata.id, &app_tx)
-            .unwrap();
-        render_to_buffer(&mut app, 40, 25);
-        let button = approval_button_hit(&app, ApprovalButton::ReviewSession);
-        app.handle_mouse_event_with_channels(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                button.area.x,
-                button.area.y,
-            ),
-            &app_tx,
-            &log_tx,
-        )
-        .unwrap();
-        press(&mut app, KeyCode::Enter);
-        let staged = store.read_metadata().unwrap().review_submission.unwrap();
-        assert_eq!(staged.note, "note");
-        assert_eq!(staged.selected_indices, [1]);
-        let mut editing = store.read_metadata().unwrap();
-        editing.review_submission.as_mut().unwrap().phase =
-            crate::artifacts::ReviewSessionPhase::Editing;
-        editing.step_mut("review").unwrap().reset_for_retry();
-        editing.step_mut("implement").unwrap().mark_running(None);
-        let attempt = editing.step("implement").unwrap().attempts;
-        editing.record_step_execution_start("implement", attempt, OffsetDateTime::now_utc());
-        editing.set_status(TaskStatus::Running);
-        store.replace_metadata(&editing).unwrap();
-        store
-            .write_prompt("implement", "edit selected issue")
-            .unwrap();
-        app.refresh_tasks();
-        show_dashboard_for_modal(&mut app);
-        let frame = render_to_text(&mut app, 130, 30);
-        assert!(frame.contains(REVIEW_REWORK), "{frame}");
-        drop(app);
-        assert_review_session_failure_controls(&root, &store);
-    }
-}
-
-fn assert_review_session_failure_controls(root: &Utf8Path, store: &ArtifactStore) {
-    store
-        .write_question(
-            "implement",
-            &json!({
-                "task_id": store.task_id(),
-                "step_id": "implement",
-                "question": crate::task_runner::REVIEW_RECOVERY_ACTIONS,
-                "presentation": {"kind": "failure", "step": "implement"},
-                "options": [],
-                "output_schema": {"type":"object"}
-            }),
-        )
-        .unwrap();
-    let mut metadata = store.read_metadata().unwrap();
-    metadata.review_submission.as_mut().unwrap().phase =
-        crate::artifacts::ReviewSessionPhase::Editing;
-    metadata
-        .step_mut("implement")
-        .unwrap()
-        .mark_waiting_for_user();
-    metadata.set_status(TaskStatus::WaitingForUser);
-    store.replace_metadata(&metadata).unwrap();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root.to_owned());
-    app.max_active_tasks = 0;
-    app.selected_task_card = Some(TaskCardSelection::Recent(metadata.id));
-    let buffer = render_to_buffer(&mut app, 40, 25);
-    assert_button_focused(
-        &buffer,
-        &app,
-        approval_button_hit(&app, ApprovalButton::Retry).area,
-    );
-    assert!(
-        !app.layout
-            .approval_button_hits
-            .iter()
-            .any(|hit| hit.button == ApprovalButton::Continue)
-    );
-    for key in ['a', 'c'] {
-        app.handle_key(
-            KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
-            &app_tx,
-            &log_tx,
-        )
-        .unwrap();
-        assert_eq!(
-            store.read_metadata().unwrap().status,
-            TaskStatus::WaitingForUser
-        );
-    }
-    let handoff = approval_button_hit(&app, ApprovalButton::SendToImplement);
-    app.handle_mouse_event_with_channels(
-        mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            handoff.area.x,
-            handoff.area.y,
-        ),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    let queued = store.read_metadata().unwrap();
-    assert!(queued.review_submission.is_none());
-    assert_eq!(queued.status, TaskStatus::Queued);
-    let view = ReviewPresentation::new(&queued);
-    assert!(!view.is_editing("review"));
-    assert_eq!(
-        view.state(queued.step("implement").unwrap()).0,
-        StepStatus::Pending
-    );
 }
 
 #[test]
@@ -11918,7 +11197,7 @@ fn review_checklist_requires_a_selection_or_note() {
 }
 
 #[test]
-fn blocking_review_approval_defaults_retry_and_enter_opens_feedback() {
+fn blocking_review_approval_defaults_to_rework_and_enter_opens_feedback() {
     let (_temp, root) = temp_root();
     let run = seed_review_approval_run(
         &root,

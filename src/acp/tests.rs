@@ -11,7 +11,6 @@ fn wire(stream: DuplexStream) -> Wire {
         lines: BufReader::new(read).lines(),
         process: None,
         next_id: 0,
-        prepared: None,
         setup: Default::default(),
     }
 }

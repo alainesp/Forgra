@@ -964,33 +964,11 @@ impl TuiApp {
     }
 
     pub(super) fn open_dashboard_task_step_output_tab(&mut self, task_id: Uuid, step_id: &str) {
-        let target = self.recent_task(task_id).and_then(|run| {
-            let presentation = ReviewPresentation::new(&run.metadata);
-            let execution = presentation.executions(step_id).next_back()?;
-            Some((
-                execution.sequence,
-                presentation.is_editing(step_id) && execution_is_running_or_waiting(run, execution),
-            ))
-        });
-        if let Some((_, true)) = target
-            && let Some((&key, _)) = self
-                .active_tasks
-                .iter()
-                .find(|(_, task)| task.task_id == Some(task_id))
-        {
-            self.open_or_focus_active_task_output(key);
-            if let Some(tab_id) = self.active_tasks[&key].tab_id
-                && let Some(tab) = self.tab_mut_by_id(tab_id)
-                && let MainTabKind::ActiveTask(active) = &mut tab.kind
-            {
-                active.output.expanded_folders.clear();
-                active.follow_tail = true;
-                active.output_selection_locked = false;
-                active.output.focus = TaskOutputFocus::Content;
-            }
-            return;
-        }
-        self.open_task_execution_output(task_id, target.map(|(sequence, _)| sequence));
+        let sequence = self
+            .recent_task(task_id)
+            .and_then(|run| run.metadata.latest_step_execution(step_id))
+            .map(|execution| execution.sequence);
+        self.open_task_execution_output(task_id, sequence);
     }
 
     pub(super) fn open_task_execution_output(&mut self, task_id: Uuid, sequence: Option<u32>) {
@@ -1036,6 +1014,7 @@ impl TuiApp {
         }
     }
 
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn open_or_focus_active_task_output(&mut self, task_key: TaskKey) {
         let Some(active) = self.active_tasks.get(&task_key) else {
             return;
@@ -3041,6 +3020,7 @@ fn tab_displays_task_output(tab: &MainTab, task_id: Uuid) -> bool {
     matches!(&tab.kind, MainTabKind::Task(run) if run.task_id == task_id)
 }
 
+#[cfg(all(test, feature = "tui-harness-tests"))]
 fn tab_matches_active_task(tab: &MainTab, task_key: TaskKey, task_id: Option<Uuid>) -> bool {
     matches!(
         &tab.kind,

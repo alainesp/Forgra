@@ -17,22 +17,9 @@ pub struct PlanRevision {
     pub rejected_at: OffsetDateTime,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReworkDestination {
-    #[default]
-    Implement,
-    ReviewSession,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewRework {
-    pub destination: ReworkDestination,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review_execution: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
     pub index: usize,
     pub review_step: String,
     pub implement_step: String,

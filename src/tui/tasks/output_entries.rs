@@ -19,13 +19,11 @@ pub(in crate::tui) enum TaskOutputEntry {
     },
     File {
         step_id: String,
-        review_rework: bool,
         label: String,
         path: String,
     },
     LiveTranscript {
         step_id: String,
-        review_rework: bool,
         path: Option<String>,
     },
 }
@@ -47,15 +45,6 @@ impl TaskOutputEntry {
     pub(in crate::tui::tasks) fn title(&self) -> String {
         match self {
             Self::Folder { label, .. } => sanitize_plain_text(label),
-            Self::File {
-                review_rework: true,
-                label,
-                ..
-            } => format!("{REVIEW_REWORK}/{}", sanitize_plain_text(label)),
-            Self::LiveTranscript {
-                review_rework: true,
-                ..
-            } => format!("{REVIEW_REWORK}/transcript.md"),
             Self::File { step_id, label, .. } => format!(
                 "{}/{}",
                 sanitize_plain_text(step_display_name(step_id)),
@@ -143,7 +132,6 @@ pub(in crate::tui::tasks) fn live_task_output_entries() -> Vec<TaskOutputEntry> 
         },
         TaskOutputEntry::LiveTranscript {
             step_id: "task".to_owned(),
-            review_rework: false,
             path: None,
         },
     ]
@@ -204,24 +192,17 @@ pub(in crate::tui) fn task_output_entries(
     expanded_steps: &BTreeSet<String>,
 ) -> Vec<TaskOutputEntry> {
     let mut entries = Vec::new();
-    let presentation = ReviewPresentation::new(&run.metadata);
     for execution in &run.metadata.step_executions {
-        let review_rework = execution.display_label.as_deref() == Some(REVIEW_REWORK)
-            || presentation.owner(execution) != execution.step_id;
         let files = execution_visible_files(run, execution);
         let live = execution_is_running_or_waiting(run, execution);
-        if files.is_empty() && !(live && presentation.split(&execution.step_id)) {
+        if files.is_empty() {
             continue;
         }
         let key = execution_folder_key(execution.sequence);
         let expanded = expanded_steps.contains(&key);
         entries.push(TaskOutputEntry::Folder {
             key,
-            label: if review_rework {
-                format!("{:02}-{REVIEW_REWORK}", execution.sequence)
-            } else {
-                execution.execution_dir.clone()
-            },
+            label: execution.execution_dir.clone(),
             expanded,
         });
         if !expanded {
@@ -229,7 +210,6 @@ pub(in crate::tui) fn task_output_entries(
         }
         let live_transcript = || TaskOutputEntry::LiveTranscript {
             step_id: execution.step_id.clone(),
-            review_rework,
             path: Some(format!("{}/transcript.md", execution.execution_dir)),
         };
         let mut live_transcript_added = false;
@@ -244,7 +224,6 @@ pub(in crate::tui) fn task_output_entries(
             let insert_live_after_prompt = live && !live_transcript_added && label == "prompt.md";
             entries.push(TaskOutputEntry::File {
                 step_id: execution.step_id.clone(),
-                review_rework,
                 label,
                 path,
             });
@@ -323,13 +302,12 @@ fn is_hidden_execution_file(file_name: &str) -> bool {
         || file_name.starts_with("retry-feedback-")
 }
 
-pub(super) fn execution_is_running_or_waiting(
+fn execution_is_running_or_waiting(
     run: &RecentTask,
     execution: &crate::artifacts::StepExecutionRecord,
 ) -> bool {
     run.metadata.step(&execution.step_id).is_some_and(|step| {
         execution.attempt == step.attempts
-            && run.metadata.status != TaskStatus::Stopped
             && matches!(
                 step.status,
                 crate::artifacts::StepStatus::Running

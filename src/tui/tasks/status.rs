@@ -213,19 +213,6 @@ pub(super) fn execution_cost_details(
     execution: &crate::artifacts::StepExecutionRecord,
 ) -> Option<String> {
     let id = run.metadata.id;
-    if ReviewPresentation::new(&run.metadata).split(&execution.step_id) {
-        let cost = app
-            .live_execution_costs
-            .get(&(id, execution.sequence))
-            .or_else(|| {
-                app.dashboard_task_projections
-                    .get(&id)?
-                    .executions
-                    .get(&execution.sequence)
-                    .map(|d| &d.cost)
-            });
-        return cost.map(step_cost_result_details);
-    }
     app.live_step_costs
         .get(&id)
         .and_then(|steps| steps.get(&execution.step_id))

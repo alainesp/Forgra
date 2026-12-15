@@ -11,7 +11,6 @@ impl CompletionResultDialog {
         origin: Option<TaskCardDialogOwner>,
     ) -> Self {
         let title = match step_id {
-            _ if execution.is_some_and(|e| e.step_id != step_id) => REVIEW_REWORK,
             "ask" => "Ask",
             "plan" => "Plan",
             "implement" => "Implement",

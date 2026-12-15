@@ -843,8 +843,13 @@ mod tests {
     }
 
     #[test]
-    fn codex_app_server_ask_and_no_role_use_default_collaboration_mode() {
+    fn codex_app_server_ask_review_and_no_role_use_ephemeral_default_mode() {
         for (role, permission, format) in [
+            (
+                Some(HarnessRole::WorkflowReview),
+                PermissionPosture::ReadOnly,
+                StepArtifactFormat::Json,
+            ),
             (
                 Some(HarnessRole::WorkflowAsk),
                 PermissionPosture::WorkspaceWrite,
@@ -879,6 +884,7 @@ mod tests {
             let thread_params = codex_thread_start_params(&request);
             let turn_params = codex_turn_start_params(&request, "thread_fake", input);
 
+            assert_eq!(thread_params["ephemeral"], true, "{role:?}");
             assert_eq!(thread_params["reasoningEffort"], json!("medium"));
             assert_eq!(turn_params["reasoningEffort"], json!("medium"));
             assert!(thread_params.get("effort").is_none());
@@ -1118,92 +1124,6 @@ mod tests {
             question.question,
             "Question 1/1\nFor staged rows, choose how to proceed."
         );
-    }
-
-    #[tokio::test]
-    async fn review_session_codex_reopens_exact_thread_without_recharging_usage() -> Result<()> {
-        let shim = HarnessCliShim::new(ShimMode::SuccessJson);
-        let mut request = harness_request_for_command_contract(
-            workdir(&shim),
-            Some(HarnessRole::WorkflowReview),
-            HarnessOptions {
-                model: Some("review-test-model".into()),
-                ..Default::default()
-            },
-            PermissionPosture::ReadOnly,
-            StepArtifactFormat::Json,
-        );
-        assert_eq!(codex_thread_start_params(&request)["ephemeral"], true);
-        request.execution.workspace.review_session_file =
-            Some(request.cwd.join("review.session.json"));
-        assert_eq!(codex_thread_start_params(&request)["ephemeral"], false);
-        let first = CodexAdapter.execute(request.clone()).await?;
-        let id = first.actual_invocation.unwrap().thread_id.unwrap();
-        request.execution.workspace.continuation = Some(SessionContinuation {
-            id: "deleted".into(),
-            cwd: request.cwd.clone(),
-            watermark: first.request_usage.last().unwrap().cumulative_watermark,
-        });
-        request.mode = StepMode::Mutating;
-        request.permission = PermissionPosture::WorkspaceWrite;
-        assert!(CodexAdapter.reopen(&request).await.is_err());
-        request
-            .execution
-            .workspace
-            .continuation
-            .as_mut()
-            .unwrap()
-            .id = id.clone();
-        request.execution.workspace.prepared = Some(CodexAdapter.reopen(&request).await?);
-        let turn = codex_turn_start_params(&request, &id, vec![]);
-        assert_eq!(turn["sandboxPolicy"]["type"], "workspaceWrite");
-        let reply = CodexAdapter.execute(request).await?;
-        assert_eq!(reply.actual_invocation.unwrap().thread_id, Some(id));
-        assert!(reply.request_usage.is_empty());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn review_session_acp_retains_record_and_resumes_after_worker_exit() -> Result<()> {
-        let shim = HarnessCliShim::new(ShimMode::AcpQuestions);
-        fs::write(
-            shim.record_path.with_extension("script"),
-            format!("{}\n{}", json!("{}"), json!("{}")),
-        )?;
-        let mut request = harness_request_for_command_contract(
-            workdir(&shim),
-            Some(HarnessRole::WorkflowReview),
-            HarnessOptions::default(),
-            PermissionPosture::ReadOnly,
-            StepArtifactFormat::Json,
-        );
-        request.harness = HarnessKind::Antigravity;
-        let path = request.cwd.join("review.session.json");
-        request.execution.workspace.review_session_file = Some(path.clone());
-        AntigravityAdapter.execute(request.clone()).await?;
-        let session: crate::acp::Session = crate::artifacts::read_json(&path)?;
-        request.permission = PermissionPosture::WorkspaceWrite;
-        request.mode = StepMode::Mutating;
-        request.execution.workspace.continuation = Some(SessionContinuation {
-            id: session.session_id,
-            cwd: session.cwd,
-            watermark: None,
-        });
-        request.execution.workspace.prepared = Some(AntigravityAdapter.reopen(&request).await?);
-        let response = AntigravityAdapter.execute(request.clone()).await?;
-        assert_eq!(
-            response.actual_invocation.unwrap().thread_id.as_deref(),
-            Some("interview")
-        );
-        let calls = fs::read_to_string(shim.record_path.with_extension("requests"))?;
-        assert_eq!(calls.matches("session/new").count(), 1);
-        assert_eq!(calls.matches("session/resume").count(), 1);
-        request.cwd = request.cwd.join("another");
-        assert!(AntigravityAdapter.reopen(&request).await.is_err());
-        request.cwd.pop();
-        request.execution.workspace.review_session_file = Some(request.cwd.join("missing.json"));
-        assert!(AntigravityAdapter.reopen(&request).await.is_err());
-        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]

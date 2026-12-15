@@ -357,8 +357,7 @@ struct OwnedProcess {
     tree: AsyncProcessTree,
 }
 
-pub(crate) struct Connection<W = ChildStdin, R = ChildStdout> {
-    prepared: Option<(Session, bool)>,
+struct Connection<W = ChildStdin, R = ChildStdout> {
     process: Option<OwnedProcess>,
     input: W,
     lines: Lines<BufReader<R>>,
@@ -451,7 +450,6 @@ impl Connection {
             input,
             lines,
             next_id: 0,
-            prepared: None,
             setup: BTreeMap::new(),
         })
     }
@@ -514,10 +512,6 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
     }
 
     async fn open(&mut self, turn: &Turn<'_>, host: &mut impl Host) -> Result<(Session, bool)> {
-        if let Some((session, images)) = self.prepared.take() {
-            host.session(&session)?;
-            return Ok((session, images));
-        }
         let init = self
             .call(
                 "initialize",
@@ -752,25 +746,7 @@ pub(crate) async fn run(
     host: &mut impl Host,
     timeout: Duration,
 ) -> Result<Outcome> {
-    run_prepared(turn, host, timeout, None).await
-}
-
-pub(crate) async fn prepare(turn: Turn<'_>, host: &mut impl Host) -> Result<Box<Connection>> {
-    let mut client = Box::new(Connection::spawn(&turn)?);
-    client.prepared = Some(client.open(&turn, host).await?);
-    Ok(client)
-}
-
-pub(crate) async fn run_prepared(
-    turn: Turn<'_>,
-    host: &mut impl Host,
-    timeout: Duration,
-    client: Option<Box<Connection>>,
-) -> Result<Outcome> {
-    let mut client = match client {
-        Some(client) => client,
-        None => Box::new(Connection::spawn(&turn)?),
-    };
+    let mut client = Connection::spawn(&turn)?;
     let result = run_connected(&mut client, turn, host, timeout).await;
     let _ = client.input.shutdown().await;
     if let Some(process) = client.process.as_mut()

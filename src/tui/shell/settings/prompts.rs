@@ -44,7 +44,6 @@ const TASK_LIFECYCLE_PROMPT_ORDER: &[&str] = &[
     "callsite.task.implementation_retry",
     "callsite.task.mutating_no_diff_retry",
     "callsite.task.tests_rework",
-    "callsite.task.review_session_rework",
     "callsite.task.review_rework",
     "callsite.task.retry_feedback",
 ];

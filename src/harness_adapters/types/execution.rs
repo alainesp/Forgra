@@ -216,10 +216,6 @@ impl HarnessExecutionOutput {
 
 #[derive(Debug, Clone, Default)]
 pub struct HarnessExecutionWorkspace {
-    /// Only checklist reviews retain their original provider session.
-    pub review_session_file: Option<Utf8PathBuf>,
-    pub continuation: Option<SessionContinuation>,
-    pub(crate) prepared: Option<PreparedSession>,
     pub acp_recovery: Option<crate::harness_adapters::AcpRecovery>,
     pub codex_process_owner: Option<Arc<CodexProcessOwner>>,
     pub workspace_writable_root: Option<Utf8PathBuf>,
@@ -234,9 +230,6 @@ impl HarnessExecutionWorkspace {
         project_environment: ProjectCommandEnvironment,
     ) -> Self {
         Self {
-            review_session_file: None,
-            continuation: None,
-            prepared: None,
             acp_recovery: None,
             codex_process_owner,
             workspace_writable_root,
@@ -354,39 +347,6 @@ impl HarnessExecution {
 
     pub fn idle_recovery_notes_handle(&self) -> HarnessIdleRecoveryNotes {
         self.idle_recovery.notes_handle()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct SessionContinuation {
-    pub id: String,
-    pub cwd: Utf8PathBuf,
-    pub watermark: Option<crate::artifacts::RequestUsageWatermark>,
-}
-
-// The runner commits the descendant reset only after opening the actual
-// connection. A cloned request can consume this handle at most once.
-#[derive(Clone, Default)]
-pub struct PreparedSession(Arc<Mutex<Option<OpenedSession>>>);
-
-pub(crate) enum OpenedSession {
-    Codex(crate::codex_process_pool::CodexPooledClient, Value),
-    Antigravity(Box<crate::acp::Connection>),
-}
-
-impl std::fmt::Debug for PreparedSession {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PreparedSession")
-    }
-}
-
-impl PreparedSession {
-    pub(crate) fn new(session: OpenedSession) -> Self {
-        Self(Arc::new(Mutex::new(Some(session))))
-    }
-
-    pub(crate) fn take(&self) -> Option<OpenedSession> {
-        self.0.lock().expect("session lock").take()
     }
 }
 

@@ -37,11 +37,7 @@ use crate::artifacts::{
 use crate::artifacts::{TaskParentSubtask, TaskSubtaskRef, TaskSubtasks};
 
 mod conflict_scope;
-mod review_session;
-use crate::artifacts::{
-    GIT_CONFLICT_CONTINUATION_FILE, GitConflictResolutionContinuation, ReviewSession,
-    ReviewSessionPhase, ReviewSessionSubmission, ReworkDestination,
-};
+use crate::artifacts::{GIT_CONFLICT_CONTINUATION_FILE, GitConflictResolutionContinuation};
 use crate::codex_process_pool::{CodexProcessOwner, CodexProcessPool};
 use crate::codex_trust::{CodexTrustEvaluation, gate_repo_codex_config};
 use crate::conflict_resolution_prompt::{
@@ -57,7 +53,6 @@ use crate::harness_adapters::{
     HarnessOptions, HarnessOutput, HarnessQuestionBatch, HarnessQuestionKind, HarnessRequest,
     HarnessResponse, HarnessStreamEvent,
 };
-use crate::harness_adapters::{PreparedSession, SessionContinuation};
 use crate::harness_catalog::{HarnessCatalog, load_tui_model_catalog};
 use crate::harness_config::{
     ForgraConfig, HarnessProfile, WorktreeConfig, effective_profile_from_base,
@@ -111,10 +106,6 @@ use conflict_scope::{Continuation, Phase};
 pub(crate) use conflict_scope::{
     conflict_review_text, pending_conflict_checkpoint, prepare_conflict_review_only,
 };
-pub(crate) use review_session::send_to_implement;
-
-const REVIEW_SESSION_PROMPT: &str = "callsite.task.review_session_rework";
-pub(crate) const REVIEW_RECOVERY_ACTIONS: &str = "Review rework failed. Retry in the Review session, send partial edits to Implement, or block the task.";
 
 const USER_ABORT_ERROR: &str = "aborted by user";
 
@@ -491,8 +482,7 @@ fn reconcile_pinned_skill_sources(
         if !should_run_step(metadata, &step.id, retry_step) {
             continue;
         }
-        if metadata.review_edit(&step.id).is_some() || !step_emits_harness_request_with_skill(step)
-        {
+        if !step_emits_harness_request_with_skill(step) {
             continue;
         }
         let (harness, _) =
@@ -578,7 +568,6 @@ pub struct TaskRunner {
 }
 
 struct GraphExecutionOptions {
-    prepared_review: Option<PreparedSession>,
     fast_profile: Option<HarnessProfile>,
     retry_step: Option<String>,
     recover_original_patch_step: Option<String>,
@@ -1849,7 +1838,6 @@ impl TaskRunner {
                 repo,
                 control,
                 GraphExecutionOptions {
-                    prepared_review: None,
                     retry_step: None,
                     recover_original_patch_step: None,
                     run_options: options,
@@ -2249,7 +2237,6 @@ impl TaskRunner {
                 repo,
                 control,
                 GraphExecutionOptions {
-                    prepared_review: None,
                     retry_step: None,
                     recover_original_patch_step: None,
                     run_options,
@@ -2379,7 +2366,6 @@ impl TaskRunner {
                 repo,
                 control,
                 GraphExecutionOptions {
-                    prepared_review: None,
                     retry_step: None,
                     recover_original_patch_step,
                     run_options,
@@ -2491,7 +2477,6 @@ impl TaskRunner {
                 repo,
                 control,
                 GraphExecutionOptions {
-                    prepared_review: None,
                     retry_step: Some(effective_retry_step),
                     recover_original_patch_step,
                     run_options,
@@ -2521,9 +2506,6 @@ impl TaskRunner {
             .prompt_snapshot
             .as_deref()
             .context("task metadata does not contain a Prompt Contract V2 snapshot")?;
-        if metadata.review_submission.is_some() {
-            require_review_session_prompt(&metadata)?;
-        }
         metadata
             .runtime_options
             .as_ref()
@@ -2618,63 +2600,6 @@ impl TaskRunner {
                     options.project_environment.clone(),
                 )?);
 
-            if let Some(staged) = metadata
-                .review_submission
-                .clone()
-                .filter(|s| s.phase == ReviewSessionPhase::Staged)
-            {
-                let review = graph
-                    .step(&staged.review_step)
-                    .context("missing staged Review")?;
-                let previous = store.latest_review_rework(&staged.implement_step)?;
-                // A crash between the append-only write and the atomic reset
-                // must not append a second request or re-open the old checklist.
-                if !previous.is_some_and(|r| {
-                    r.destination == ReworkDestination::ReviewSession
-                        && r.review_execution == Some(staged.session.execution)
-                }) {
-                    match self
-                        .prepare_review_session(
-                            &staged,
-                            &metadata,
-                            &store,
-                            &process_cwd,
-                            &run_worktree,
-                            &options,
-                            &control,
-                        )
-                        .await
-                    {
-                        Ok(prepared) => options.prepared_review = Some(prepared),
-                        Err(error) => {
-                            let message =
-                                redact_secrets(&format!("Cannot reopen Review session: {error:#}"));
-                            metadata.review_submission.as_mut().unwrap().phase =
-                                ReviewSessionPhase::Unavailable(message);
-                            queue_checkpoint(
-                                &store,
-                                &mut metadata,
-                                review,
-                                "",
-                                UserQuestionPresentation::ReviewApproval {
-                                    review_step: review.id.clone(),
-                                },
-                            )?;
-                            return Ok(metadata);
-                        }
-                    }
-                    store.record_review_rework(
-                        &review.id,
-                        &staged.implement_step,
-                        &staged.feedback,
-                        false,
-                        store.read_artifact(&review.id)?,
-                        Some(staged.selected_indices.clone()),
-                        Some(&staged.session),
-                    )?;
-                }
-                reset_rework_descendants(&store, &mut metadata, &graph, &staged.implement_step)?;
-            }
             let mut step_index = 0;
             let mut automatic_review_reworks = 0_u32;
             let mut restore_after_strict_read_only =
@@ -3015,21 +2940,9 @@ impl TaskRunner {
         automatic_review_reworks: &mut u32,
     ) -> Result<StepDisposition> {
         let cwd = process_cwd.to_path_buf();
-        let edit = metadata.review_edit(&step.id).cloned();
-        let preflight_label = if edit.is_some() {
-            "Review rework"
-        } else {
-            "Implementation"
-        };
-        let retain_review =
-            review_session::retain_review(step, graph, store, &options.run_options)?;
         let (base_prompt, rework_at) = render_lifecycle_prompt(step, graph, store)?;
-        let (base_prompt, mut answer_index) = prompt_with_user_answers(
-            base_prompt,
-            store,
-            step,
-            edit.as_ref().map_or(0, |s| s.after_answer),
-        )?;
+        let (base_prompt, mut answer_index) =
+            prompt_with_user_answers(base_prompt, store, step, 0)?;
         let step_meta = metadata
             .step(&step.id)
             .context("missing harness step metadata")?;
@@ -3061,19 +2974,14 @@ impl TaskRunner {
                 ..ImplementationRetryInput::default()
             },
         };
-        let (harness, mut harness_options) =
-            review_session::request_options(step, options, edit.as_ref());
-        if retain_review {
-            harness_options.force_codex_read_only_without_full_access();
-        }
-        let (skill, image_attachments) = if edit.is_some() {
-            (None, Vec::new())
-        } else {
-            (
-                resolved_step_skill(step, &options.run_options),
-                workflow_image_attachments_for_request(store, metadata)?,
-            )
-        };
+        let (harness, harness_options) = resolved_step_harness_options(
+            step,
+            &options.run_options,
+            &options.harness_config,
+            &options.model_catalog,
+        );
+        let skill = resolved_step_skill(step, &options.run_options);
+        let image_attachments = workflow_image_attachments_for_request(store, metadata)?;
         if !image_attachments.is_empty() {
             options
                 .model_catalog
@@ -3095,11 +3003,6 @@ impl TaskRunner {
         let mut preflight_before_attempt = implement_preflight_runs && !continuing_acp;
         let mut lifecycle_refresh_before_step = !implement_preflight_runs && !continuing_acp;
         let mut step_started = false;
-        // A pre-turn rate limit writes a transcript. Give that stop its own
-        // execution so it cannot attach to the previously approved output.
-        if edit.is_some() && !resume_running_step {
-            mark_step_running(store, metadata, step, run_worktree, Some(harness))?;
-        }
         let acp_plan = harness.real_kind() == HarnessKind::Antigravity
             && step.harness_role == Some(HarnessRole::WorkflowPlan)
             && step.artifact_format == StepArtifactFormat::Markdown;
@@ -3123,7 +3026,7 @@ impl TaskRunner {
             if !step_started {
                 if resume_running_step {
                     mark_step_resumed_running(store, metadata, step, run_worktree, Some(harness))?;
-                } else if edit.is_none() {
+                } else {
                     mark_step_running(store, metadata, step, run_worktree, Some(harness))?;
                 }
                 record_codex_trust_warning_for_role(
@@ -3237,7 +3140,7 @@ impl TaskRunner {
                         if let Some(note) = prompt_note {
                             let _ = write!(
                                 request_prompt,
-                                "\n\n{preflight_label} preflight note:\n{note}"
+                                "\n\nImplementation preflight note:\n{note}"
                             );
                             preflight_note = Some(note);
                         }
@@ -3279,7 +3182,7 @@ impl TaskRunner {
             if acp_plan && options.retry_step.as_deref() == Some(&step.id) {
                 options.retry_step = None;
             }
-            let mut request = HarnessRequest {
+            let request = HarnessRequest {
                 harness,
                 harness_role: step.harness_role,
                 step_id: step.id.clone(),
@@ -3323,18 +3226,6 @@ impl TaskRunner {
                     .with_prompt_snapshot(metadata.prompt_snapshot.clone()),
                 ),
             };
-
-            if let Some(submission) = &edit {
-                review_session::attach(&mut request, metadata, store, submission)?;
-                request.execution.workspace.prepared = options.prepared_review.take();
-            } else if retain_review {
-                request.execution.workspace.review_session_file = Some(
-                    store
-                        .latest_execution(&step.id)?
-                        .root()
-                        .join("review.session.json"),
-                );
-            }
 
             // Process retries can carry live answers. Skip only structured output repairs.
             let fast_profile = options
@@ -3523,26 +3414,6 @@ impl TaskRunner {
                 Ok(output)
             }) {
                 Ok(output) => {
-                    if retain_review {
-                        metadata.review_session = review_session::saved_session(
-                            metadata,
-                            step,
-                            &response,
-                            harness,
-                            &harness_options,
-                            &cwd,
-                            options,
-                        );
-                    }
-                    if edit.is_some() {
-                        // Commit the end of the continuation with the completed artifact.
-                        // Failure recovery still needs the live submission if either write fails.
-                        let mut completed = metadata.clone();
-                        completed.review_submission = None;
-                        complete_step(store, &mut completed, step, &output)?;
-                        *metadata = completed;
-                        return Ok(StepDisposition::Continue);
-                    }
                     complete_step(store, metadata, step, &output)?;
                     return handle_completed_step(
                         step,
@@ -3565,7 +3436,7 @@ impl TaskRunner {
                         request_prompt
                     };
                     if implementation && let Some(note) = preflight_note {
-                        let _ = write!(prompt, "\n\n{preflight_label} preflight note:\n{note}");
+                        let _ = write!(prompt, "\n\nImplementation preflight note:\n{note}");
                     }
                     if harness.real_kind() == HarnessKind::Codex {
                         // Include answers recorded during this invocation that
@@ -3901,11 +3772,6 @@ impl TaskRunner {
         options: &GraphExecutionOptions,
         logs: &mut StepLogBuffer,
     ) -> Result<ImplementPreflightOutcome> {
-        let (phase, edits) = if metadata.review_edit(&step.id).is_some() {
-            ("workflow Review rework preflight", "Review rework")
-        } else {
-            ("workflow implement preflight", "implementation")
-        };
         let review_input = match conflict_scope::continuation(
             store,
             metadata,
@@ -3936,7 +3802,7 @@ impl TaskRunner {
         } else if let Some(sequence) = delivery_rework {
             let path = store.execution(sequence)?.delivery_rework_patch_path();
             logs.push_stdout(&format!(
-                "{phase}: restoring submitted delivery patch {path}"
+                "workflow implement preflight: restoring submitted delivery patch {path}"
             ));
             fs::read_to_string(&path)
                 .with_context(|| format!("reading submitted delivery patch {path}"))?
@@ -3945,7 +3811,7 @@ impl TaskRunner {
         } else {
             anyhow::ensure!(
                 GitRepo::conflicted_paths_at(cwd)?.is_empty(),
-                "Cannot capture {edits} edits from an unresolved index without the original preflight patch"
+                "Cannot capture implementation edits from an unresolved index without the original preflight patch"
             );
             let patch = GitRepo::diff_binary(cwd)?;
             // A stop between reset and apply must also preserve edits made after handoff.
@@ -3957,15 +3823,23 @@ impl TaskRunner {
         let touched_paths = GitRepo::patch_touched_paths_from_text(&patch);
 
         loop {
-            let target_head =
-                replay.prepare_worktree(repo, cwd, process_cwd, options, logs, phase)?;
+            let target_head = replay.prepare_worktree(
+                repo,
+                cwd,
+                process_cwd,
+                options,
+                logs,
+                "workflow implement preflight",
+            )?;
 
             if patch.trim().is_empty() {
-                logs.push_stdout(&format!("{phase}: no {edits} edits to replay"));
+                logs.push_stdout("workflow implement preflight: no implementation edits to replay");
                 return Ok(ImplementPreflightOutcome::Ready { prompt_note: None });
             }
 
-            logs.push_stdout(&format!("{phase}: replaying existing {edits} edits"));
+            logs.push_stdout(
+                "workflow implement preflight: replaying existing implementation edits",
+            );
             let (apply, conflicts) =
                 replay.apply(cwd, &target_head, ReplayPatch::Text(&patch), &touched_paths)?;
             logs.push_git_output(&apply);
@@ -4004,7 +3878,7 @@ impl TaskRunner {
                 conflict_scope::finish(store, metadata, step)?;
                 return Ok(ImplementPreflightOutcome::Ready {
                     prompt_note: Some(format!(
-                        "Existing {edits} edits were replayed onto target HEAD {target_head} before this attempt."
+                        "Existing implementation edits were replayed onto target HEAD {target_head} before this attempt."
                     )),
                 });
             }
@@ -4019,7 +3893,7 @@ impl TaskRunner {
                     StepAuxiliaryArtifactKind::Log,
                 )?;
                 return Ok(ImplementPreflightOutcome::Blocked(format!(
-                    "{edits} preflight patch replay failed: {}",
+                    "implementation preflight patch replay failed: {}",
                     apply.stderr.trim()
                 )));
             }
@@ -4055,7 +3929,7 @@ impl TaskRunner {
             logs.push_response(&outcome.response);
             if !outcome.resolution.resolved {
                 return Ok(ImplementPreflightOutcome::Blocked(format!(
-                    "{edits} preflight conflict-resolution harness reported unresolved conflicts: {}",
+                    "implementation preflight conflict-resolution harness reported unresolved conflicts: {}",
                     outcome.resolution.summary
                 )));
             }
@@ -4104,7 +3978,7 @@ impl TaskRunner {
             conflict_scope::finish(store, metadata, step)?;
             return Ok(ImplementPreflightOutcome::Ready {
                 prompt_note: Some(format!(
-                    "Existing {edits} edits were replayed onto target HEAD {target_head}; replay conflicts were resolved before this attempt."
+                    "Existing implementation edits were replayed onto target HEAD {target_head}; replay conflicts were resolved before this attempt."
                 )),
             });
         }
@@ -5108,21 +4982,12 @@ impl TaskRunner {
             touched_paths,
             Some(task_patch),
         );
-        let editing = metadata.review_edit(&step.id).is_some();
-        let mut source_context = if editing {
-            "Workflow Review rework preflight".to_owned()
-        } else {
-            format!("Workflow implement preflight step: {}", step.id)
-        };
+        let mut source_context = format!("Workflow implement preflight step: {}", step.id);
         Self::append_conflict_question_answers(&mut source_context, store, &step.id)?;
         let prompt_values = conflict_resolution_prompt_values(
             cwd,
             ConflictResolutionPromptInput {
-                title: if editing {
-                    "Resolve git apply conflicts before Review rework runs."
-                } else {
-                    "Resolve git apply conflicts before this Forgra workflow implement step runs."
-                },
+                title: "Resolve git apply conflicts before this Forgra workflow implement step runs.",
                 scope: &conflict_scope::scope(store, metadata, step)?,
                 source_context: Some(&source_context),
                 task_context: Some(&task_context),
@@ -5142,11 +5007,7 @@ impl TaskRunner {
             process_cwd,
             control,
             options,
-            if editing {
-                "running git_conflict_resolution harness for Review rework preflight"
-            } else {
-                "running git_conflict_resolution harness for implement preflight"
-            },
+            "running git_conflict_resolution harness for implement preflight",
             DEFAULT_CONFLICT_RESOLUTION_ARTIFACTS,
             apply_log,
         )
@@ -6039,9 +5900,6 @@ fn handle_failed_executable_step(
     if conflict_scope::active(metadata, &step.id) {
         return Ok(StepDisposition::BlockedImmediate(message));
     }
-    if metadata.review_edit(&step.id).is_some() {
-        return queue_failure_checkpoint(store, metadata, step, &message);
-    }
     if matches!(step.kind, StepKind::AskUser { .. })
         || step_has_successful_artifact(store, metadata, step)
     {
@@ -6117,14 +5975,10 @@ fn queue_failure_checkpoint(
     step: &Step,
     error: &str,
 ) -> Result<StepDisposition> {
-    let question = if metadata.review_edit(&step.id).is_some() {
-        REVIEW_RECOVERY_ACTIONS.to_owned()
-    } else {
-        format!(
-            "Step '{}' failed. Continue to skip this step, retry it, or stop the workflow.",
-            step.id
-        )
-    };
+    let question = format!(
+        "Step '{}' failed. Continue to skip this step, retry it, or stop the workflow.",
+        step.id
+    );
     let queued = QueuedUserQuestion {
         task_id: metadata.id,
         step_id: step.id.clone(),
@@ -6619,10 +6473,7 @@ fn compact_review_feedback(review: &ReviewResultV3, feedback: &str) -> String {
     blockers.join("\n")
 }
 
-pub(crate) fn review_rework_implement_step(
-    graph: &WorkflowGraph,
-    review_step: &Step,
-) -> Result<String> {
+fn review_rework_implement_step(graph: &WorkflowGraph, review_step: &Step) -> Result<String> {
     review_step
         .required_artifacts
         .iter()
@@ -9253,10 +9104,6 @@ pub(crate) fn accept_checkpoint(
             complete_existing_step_artifact(&store, &mut metadata, &step)?;
         }
         WaitingCheckpointStep::Failure { step } => {
-            anyhow::ensure!(
-                metadata.review_edit(&step.id).is_none(),
-                REVIEW_RECOVERY_ACTIONS
-            );
             metadata.update_step(&step.id, StepTaskMetadata::mark_skipped)?;
         }
         WaitingCheckpointStep::ConflictScopeApproval { step } => {
@@ -9315,9 +9162,6 @@ pub fn override_blocking_review_approval(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReviewCheckpoint {
     pub artifact: ReviewResultV3,
-    pub session: Option<Box<ReviewSession>>,
-    pub restored: Option<Box<ReviewSessionSubmission>>,
-    pub implement_label: String,
     question_path: Option<String>,
     attempt: u32,
     execution: Option<u32>,
@@ -9332,27 +9176,6 @@ impl ReviewCheckpoint {
         let step = metadata.step(step_id)?;
         Some(Self {
             artifact,
-            session: metadata
-                .review_session
-                .clone()
-                .map(Box::new)
-                .filter(|session| {
-                    metadata
-                        .latest_step_execution(step_id)
-                        .is_some_and(|e| e.sequence == session.execution)
-                }),
-            restored: metadata
-                .review_submission
-                .clone()
-                .map(Box::new)
-                .filter(|s| {
-                    s.review_step == step_id
-                        && matches!(s.phase, ReviewSessionPhase::Unavailable(_))
-                        && metadata
-                            .latest_step_execution(step_id)
-                            .is_some_and(|e| e.sequence == s.session.execution)
-                }),
-            implement_label: review_session::implement_label(metadata, step_id),
             question_path: step.pending_question.clone(),
             attempt: step.attempts,
             execution: metadata.latest_step_execution(step_id).map(|e| e.sequence),
@@ -9361,21 +9184,9 @@ impl ReviewCheckpoint {
 }
 
 pub(crate) struct ReviewSubmission<'a> {
-    pub destination: ReworkDestination,
     pub checkpoint: &'a ReviewCheckpoint,
     pub selected_indices: &'a [usize],
     pub feedback: &'a str,
-}
-
-fn require_review_session_prompt(metadata: &TaskMetadata) -> Result<()> {
-    anyhow::ensure!(
-        metadata
-            .prompt_snapshot
-            .as_deref()
-            .is_some_and(|snapshot| snapshot.templates.contains_key(REVIEW_SESSION_PROMPT)),
-        "missing frozen Review session prompt"
-    );
-    Ok(())
 }
 
 pub(crate) fn submit_review_rework(
@@ -9426,40 +9237,6 @@ pub(crate) fn submit_review_rework(
     if lines.is_empty() {
         bail!("Select a finding or enter feedback.");
     }
-    if submission.destination == ReworkDestination::ReviewSession {
-        let session = current
-            .session
-            .context("No saved Review session. Use Implement.")?;
-        let after_answer = store
-            .step_user_answers(&implement_step)?
-            .last()
-            .map_or(0, |a| a.index);
-        let staged = ReviewSessionSubmission {
-            review_step: step_id.to_owned(),
-            implement_step,
-            session: *session,
-            feedback: lines.join("\n"),
-            selected_indices: indices,
-            note: note.to_owned(),
-            after_answer,
-            phase: ReviewSessionPhase::Staged,
-        };
-        metadata = store.mutate_current_metadata(|saved| {
-            require_review_session_prompt(saved)?;
-            let step = saved.step_mut(step_id)?;
-            anyhow::ensure!(
-                step.pending_question == current.question_path && step.attempts == current.attempt,
-                "review checkpoint changed"
-            );
-            step.pending_question = None;
-            step.status = StepStatus::Pending;
-            step.error = None;
-            saved.review_submission = Some(staged);
-            saved.set_status(TaskStatus::Stopped);
-            Ok(true)
-        })?;
-        return Ok(TaskOutcome::from_store(&store, &metadata));
-    }
     store.record_review_rework(
         step_id,
         &implement_step,
@@ -9467,7 +9244,6 @@ pub(crate) fn submit_review_rework(
         false,
         original,
         Some(indices),
-        None,
     )?;
     reset_rework_descendants(&store, &mut metadata, &graph, &implement_step)?;
     store.set_task_status(&mut metadata, TaskStatus::Stopped)?;
@@ -9875,11 +9651,6 @@ fn blocked_checkpoint_step(
     }
     if matches!(step.kind, StepKind::AskUser { .. }) {
         return Ok(None);
-    }
-    // A failed completion write can leave an output file without a committed
-    // transition. Keep the same recovery choices after blocking and reopening.
-    if metadata.review_edit(&step.id).is_some() {
-        return Ok(Some(WaitingCheckpointStep::Failure { step: step.clone() }));
     }
     if git_conflict_resolution_result_path(store, &step.id).exists()
         && is_git_tool_step(graph, &step.id)
@@ -10479,18 +10250,6 @@ fn render_lifecycle_prompt(
     let task_metadata = store.read_metadata()?;
     let catalog = PromptCatalog::load_for_target(&task_metadata.target)?;
     let snapshot = task_metadata.prompt_snapshot.as_deref();
-    if let Some(edit) = task_metadata.review_edit(&step.id) {
-        require_review_session_prompt(&task_metadata)?;
-        let rework = store
-            .latest_review_rework(&step.id)?
-            .context("missing Review session rework")?;
-        let prompt = catalog.render(
-            REVIEW_SESSION_PROMPT,
-            snapshot,
-            &PromptValues::new().with("review_rework_feedback", edit.feedback.clone()),
-        )?;
-        return Ok((prompt, Some(rework.requested_at)));
-    }
     let successful_at = task_metadata
         .step(&step.id)
         .and_then(|s| s.retry_state.last_success_at);
@@ -11489,7 +11248,7 @@ fn enrich_mutating_output(
     let patch = GitRepo::diff_binary(cwd)?;
     let changed_files = GitRepo::changed_files(cwd)?;
     if patch.trim().is_empty() {
-        if step.allow_no_changes || metadata.review_edit(&step.id).is_some() {
+        if step.allow_no_changes {
             insert_patch_output_fields(value, changed_files, None);
             if is_implementation_result_step(step) {
                 insert_implementation_file_line_stats(value, Some(Vec::new()))?;
@@ -15754,459 +15513,6 @@ mod tests {
         let runner = fake_builtin_runner(fake.clone())
             .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
         (runner, fake)
-    }
-
-    fn submit_session(store: &ArtifactStore, selected: &[usize], note: &str) -> Result<()> {
-        let metadata = store.read_metadata()?;
-        let step = metadata.graph.as_ref().unwrap().step("review").unwrap();
-        let review = parse_review_artifact(step, store.read_artifact("review")?)?;
-        let checkpoint = ReviewCheckpoint::new(&metadata, "review", review).unwrap();
-        submit_review_rework(
-            &metadata.target,
-            metadata.id,
-            "review",
-            ReviewSubmission {
-                destination: ReworkDestination::ReviewSession,
-                checkpoint: &checkpoint,
-                selected_indices: selected,
-                feedback: note,
-            },
-        )?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn review_session_restart_retry_tests_fresh_review_and_git() -> Result<()> {
-        let (_temp, target) = temp_git_repo();
-        let fake = Arc::new(FakeHarnessAdapter::with_actions([
-            (
-                "plan".into(),
-                vec![FakeAction::text("original plan marker".into())],
-            ),
-            (
-                "implement".into(),
-                vec![
-                    implementation_edit("README.md", "initial patch"),
-                    FakeAction::fail("temporary process failure".into()),
-                    FakeAction::json(json!({})),
-                    implementation_edit("fix.txt", "reviewer patch"),
-                    FakeAction::json(
-                        json!({"changed_files":[],"summary":"The selected fix is already present.","validation_summary":"Checked the patch."}),
-                    ),
-                ],
-            ),
-            (
-                "review".into(),
-                vec![
-                    FakeAction::json(
-                        json!({"blockers":[{"impact":"low","issue":"omitted issue"},{"impact":"high","issue":"selected issue"}]}),
-                    ),
-                    FakeAction::json(json!({"blockers":[{"impact":"low","issue":"second round"}]})),
-                    FakeAction::json(json!({"blockers":[]})),
-                ],
-            ),
-            (
-                "git".into(),
-                vec![FakeAction::json(commit_message_value("Apply edits"))],
-            ),
-        ]));
-        let runner = || {
-            fake_builtin_runner(fake.clone())
-                .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()))
-        };
-        let options = TaskOptions::with_step_harness_overrides([(
-            "review".into(),
-            StepHarnessOverride {
-                harness: Some(HarnessKind::Antigravity),
-                ..Default::default()
-            },
-        )]);
-        let task = runner().prepare_start_with_options(
-            "plan_implement_review",
-            workflow_input(&target, "request"),
-            1,
-            options,
-        )?;
-        let id = task.task_id;
-        let store = ArtifactStore::open(&target, id)?;
-        let mut metadata = store.read_metadata()?;
-        let mut steps = metadata.graph.as_ref().unwrap().steps().to_vec();
-        steps[1].retries.process_retries = 1;
-        steps[1].retries.structured_repair_retries = 1;
-        metadata.set_test_graph(
-            WorkflowGraph::builder()
-                .steps(steps)
-                .final_step("git")
-                .build()?,
-        );
-        store.replace_metadata(&metadata)?;
-        runner().resume(&target, id).await?;
-        for step in ["plan", "implement"] {
-            accept_plan_approval(&target, id, step)?;
-            runner().resume(&target, id).await?;
-        }
-        let before = store.read_metadata()?;
-        let origin = before.review_session.as_ref().unwrap();
-        assert_eq!(origin.harness.real_kind(), HarnessKind::Antigravity);
-        submit_session(&store, &[1], "please fix")?;
-        assert!(store.latest_review_rework("implement")?.is_none());
-        let limited =
-            runner().with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::with_checks([
-                reached_rate_limit(HarnessKind::Antigravity),
-            ])));
-        assert_eq!(
-            limited.resume(&target, id).await?.status,
-            TaskStatus::Stopped
-        );
-        assert!(store.read_metadata()?.review_edit("implement").is_some());
-        runner().resume(&target, id).await?;
-        let after = store.read_metadata()?;
-        assert_eq!(
-            after.step("review").unwrap().status,
-            StepStatus::WaitingForUser,
-            "{:?}",
-            after.steps
-        );
-        assert_eq!(after.step("tests").unwrap().attempts, 2);
-        assert_eq!(
-            after.step("implement").unwrap().status,
-            StepStatus::Completed
-        );
-        assert_eq!(
-            after
-                .latest_step_execution("implement")
-                .unwrap()
-                .display_label
-                .as_deref(),
-            Some("Review rework")
-        );
-        // A JSON repair attempt does not replay the patch again.
-        let mut transcript = String::new();
-        for edit in after
-            .step_executions
-            .iter()
-            .filter(|e| e.display_label.as_deref() == Some("Review rework"))
-        {
-            transcript.push_str(&fs::read_to_string(
-                store.execution(edit.sequence)?.transcript_path(),
-            )?);
-        }
-        assert!(
-            transcript.contains("Review rework preflight"),
-            "{transcript}"
-        );
-        assert!(!transcript.contains("workflow implement preflight"));
-        assert_ne!(after.review_session.unwrap().id, origin.id);
-        let requests = fake.requests();
-        let edits: Vec<_> = requests
-            .iter()
-            .filter(|r| r.continuation.is_some())
-            .collect();
-        assert_eq!(edits.len(), 3);
-        for request in edits {
-            assert_eq!(request.continuation.as_ref(), Some(&origin.id));
-            assert_eq!(request.permission, PermissionPosture::WorkspaceWrite);
-            assert_eq!(request.harness, origin.harness);
-            assert!(request.skill.is_none() && request.image_attachments.is_empty());
-            assert!(
-                request.prompt.contains("selected issue") && request.prompt.contains("please fix")
-            );
-            assert!(
-                !request.prompt.contains("omitted issue")
-                    && !request.prompt.contains("original plan marker")
-            );
-        }
-        assert_eq!(
-            requests.last().unwrap().permission,
-            PermissionPosture::ReadOnly
-        );
-        let history = store.review_reworks_for_step("implement")?;
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].review_execution, Some(origin.execution));
-        assert_eq!(history[0].destination, ReworkDestination::ReviewSession);
-        let original_patch = fs::read_to_string(store.final_patch_path())?;
-        submit_session(&store, &[], "verify only")?;
-        runner().resume(&target, id).await?;
-        assert_eq!(store.read_metadata()?.step("tests").unwrap().attempts, 3);
-        assert_eq!(
-            fs::read_to_string(store.final_patch_path())?,
-            original_patch
-        );
-        assert!(automatic_review_rework_budget_available(
-            &store,
-            "implement",
-            "review"
-        )?);
-        accept_plan_approval(&target, id, "review")?;
-        assert_eq!(
-            runner().resume(&target, id).await?.status,
-            TaskStatus::Completed
-        );
-        let patch = fs::read_to_string(store.final_patch_path())?;
-        assert!(patch.contains("initial patch") && patch.contains("reviewer patch"));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn review_session_codex_retry_after_artifact_failure_keeps_frozen_prompt_and_permissions()
-    -> Result<()> {
-        let (_temp, target) = temp_git_repo();
-        let mut catalog = PromptCatalog::load_for_target(&target)?;
-        catalog.save_override(
-            REVIEW_SESSION_PROMPT,
-            "Frozen instructions {{review_rework_feedback}}".into(),
-            Vec::new(),
-        )?;
-        let fake = Arc::new(FakeHarnessAdapter::with_actions([
-            ("plan".into(), vec![FakeAction::json(plan_value("## Plan"))]),
-            (
-                "implement".into(),
-                vec![
-                    implementation_edit("README.md", "initial"),
-                    implementation_edit("partial.txt", "partial"),
-                    implementation_edit("fixed.txt", "fixed"),
-                ],
-            ),
-            (
-                "review".into(),
-                vec![
-                    FakeAction::json(json!({"blockers":[{"impact":"high","issue":"fix this"}]})),
-                    FakeAction::json(json!({"blockers":[]})),
-                ],
-            ),
-        ]));
-        let runner = fake_runner(
-            Box::new(ReviewApprovalWorkflow {
-                review_automation: StepAutomationMode::Manual,
-            }),
-            fake.clone(),
-        );
-        let options = TaskOptions::with_step_harness_overrides([
-            (
-                "implement".into(),
-                StepHarnessOverride {
-                    harness: Some(HarnessKind::Antigravity),
-                    approval_policy: Some(ApprovalPolicy::FullAccess),
-                    codex_sandbox: Some(CodexSandboxMode::DangerFullAccess),
-                    ..Default::default()
-                },
-            ),
-            (
-                "review".into(),
-                StepHarnessOverride {
-                    harness: Some(HarnessKind::Codex),
-                    model: Some("review-model".into()),
-                    effort: Some("high".into()),
-                    codex_service_tier: Some(CodexServiceTierOverride::Fast),
-                    ..Default::default()
-                },
-            ),
-        ]);
-        let task = runner
-            .start_controlled_with_options(
-                "review_approval",
-                workflow_input(&target, "test"),
-                1,
-                TaskControl::default(),
-                options,
-            )
-            .await?;
-        let id = task.task_id;
-        let store = ArtifactStore::open(&target, id)?;
-        let metadata = store.read_metadata()?;
-        let session = metadata.review_session.as_ref().unwrap();
-        assert_eq!(session.implement.harness, HarnessKind::Antigravity);
-        assert_eq!(
-            session.implement.approval_policy,
-            Some(ApprovalPolicy::FullAccess)
-        );
-        let mut incomplete = metadata.clone();
-        let snapshot = incomplete.prompt_snapshot.as_mut().unwrap();
-        snapshot.templates.remove(REVIEW_SESSION_PROMPT);
-        store.replace_metadata(&incomplete)?;
-        let before = fs::read(store.metadata_path())?;
-        let error = submit_session(&store, &[0], "").unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("missing frozen Review session prompt")
-        );
-        assert_eq!(fs::read(store.metadata_path())?, before);
-        store.replace_metadata(&metadata)?;
-        submit_session(&store, &[0], "")?;
-        {
-            let _fault = set_before_persist_fault_hook(|path| {
-                if path.ends_with("output.json") {
-                    bail!("injected implementation output failure");
-                }
-                Ok(())
-            });
-            runner.resume(&target, id).await?;
-        }
-        let failed = store.read_metadata()?;
-        assert!(failed.review_edit("implement").is_some());
-        assert!(
-            failed
-                .step("implement")
-                .unwrap()
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("injected implementation output failure")
-        );
-        catalog.save_override(
-            REVIEW_SESSION_PROMPT,
-            "Changed instructions {{review_rework_feedback}}".into(),
-            Vec::new(),
-        )?;
-        reject_plan_approval(&target, id, "implement", "retry")?;
-        runner.resume(&target, id).await?;
-        let requests = fake.requests();
-        let edits = requests
-            .iter()
-            .filter(|r| r.continuation.is_some())
-            .collect::<Vec<_>>();
-        assert_eq!(edits.len(), 2);
-        for edit in edits {
-            assert_eq!(edit.continuation.as_ref(), Some(&session.id));
-            assert_eq!(edit.harness, HarnessKind::Codex);
-            assert_eq!(edit.options.model, session.options.model);
-            assert_eq!(edit.options.effort, session.options.effort);
-            assert_eq!(
-                edit.options.codex_service_tier,
-                session.options.codex_service_tier
-            );
-            assert_eq!(
-                edit.options.codex_approval_policy(),
-                ApprovalPolicy::AskUser
-            );
-            assert_eq!(
-                edit.options
-                    .effective_codex_sandbox(CodexSandboxMode::WorkspaceWrite),
-                CodexSandboxMode::WorkspaceWrite
-            );
-            assert!(
-                edit.prompt.contains("Frozen instructions"),
-                "{}",
-                edit.prompt
-            );
-            assert!(!edit.prompt.contains("Changed instructions"));
-        }
-        let after = store.read_metadata()?;
-        assert!(after.review_submission.is_none());
-        assert_eq!(after.step("tests").unwrap().attempts, 2);
-        assert_eq!(store.review_reworks_for_step("implement")?.len(), 1);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn review_session_failed_reopen_restores_note_then_handoff_preserves_partial_edits()
-    -> Result<()> {
-        let (_temp, target) = temp_git_repo();
-        let fake = Arc::new(FakeHarnessAdapter::with_actions([
-            ("plan".into(), vec![FakeAction::json(plan_value("## Plan"))]),
-            (
-                "implement".into(),
-                vec![
-                    implementation_edit("README.md", "initial"),
-                    FakeAction::json_with_effects(
-                        json!({}),
-                        [FakeEffect::write_file(
-                            "partial.txt".into(),
-                            "partial".into(),
-                        )],
-                    ),
-                    FakeAction::fail("reviewer disconnected".into()),
-                    implementation_edit("handoff.txt", "finished"),
-                ],
-            ),
-            (
-                "review".into(),
-                vec![
-                    FakeAction::json(
-                        json!({"blockers":[{"impact":"low","issue":"ignored issue"}]}),
-                    ),
-                    FakeAction::json(json!({"blockers":[]})),
-                ],
-            ),
-        ]));
-        let runner = fake_runner(
-            Box::new(ReviewApprovalWorkflow {
-                review_automation: StepAutomationMode::Manual,
-            }),
-            fake.clone(),
-        );
-        let task = runner
-            .start_controlled_with_options(
-                "review_approval",
-                workflow_input(&target, "test"),
-                1,
-                TaskControl::default(),
-                TaskOptions::with_step_harness_overrides([(
-                    "implement".into(),
-                    StepHarnessOverride {
-                        harness: Some(HarnessKind::Antigravity),
-                        ..Default::default()
-                    },
-                )]),
-            )
-            .await?;
-        let id = task.task_id;
-        let store = ArtifactStore::open(&target, id)?;
-        let mut metadata = store.read_metadata()?;
-        let session = metadata.review_session.clone().unwrap();
-        metadata.review_session.as_mut().unwrap().id = "deleted".into();
-        store.replace_metadata(&metadata)?;
-        submit_session(&store, &[], "note only")?;
-        runner.resume(&target, id).await?;
-        let mut restored = store.read_metadata()?;
-        let staged = restored.review_submission.as_ref().unwrap();
-        assert!(matches!(staged.phase, ReviewSessionPhase::Unavailable(_)));
-        assert!(staged.selected_indices.is_empty());
-        assert_eq!(staged.note, "note only");
-        assert!(store.latest_review_rework("implement")?.is_none());
-        restored.review_session = Some(session);
-        store.replace_metadata(&restored)?;
-        submit_session(&store, &[], "note only")?;
-        runner.resume(&target, id).await?;
-        let failed = store.read_metadata()?;
-        let question = failed
-            .step("implement")
-            .unwrap()
-            .pending_question
-            .as_deref();
-        assert!(question.is_some(), "{:?}", failed.steps);
-        assert!(accept_plan_approval(&target, id, "implement").is_err());
-        let edit = failed.review_edit("implement").unwrap();
-        assert_eq!(store.read_metadata()?.review_edit("implement"), Some(edit));
-        let recovery = crate::harness_adapters::AcpRecovery::for_step(&store, "implement", false)?;
-        crate::artifacts::write_json(
-            &recovery.path,
-            &json!({
-                "step": "implement", "session": edit.session.id,
-                "workspace": edit.session.cwd, "question": "Allow this edit?",
-                "consumed": true, "clarification_sent": true
-            }),
-        )?;
-        let paused = || {
-            crate::harness_adapters::AcpRecovery::continues_in_workspace(
-                &store,
-                "implement",
-                &edit.session.cwd,
-            )
-        };
-        assert!(paused()?);
-        send_to_implement(&target, id, "implement", question)?;
-        assert!(!paused()?);
-        assert!(recovery.path.exists());
-        runner.resume(&target, id).await?;
-        let patch = fs::read_to_string(store.final_patch_path())?;
-        assert!(
-            patch.contains("partial") && patch.contains("finished"),
-            "{patch}"
-        );
-        assert_eq!(store.review_reworks_for_step("implement")?.len(), 1);
-        Ok(())
     }
 
     #[tokio::test]
@@ -21713,7 +21019,7 @@ exit 1
             )];
             if extra {
                 effects.push(FakeEffect::write_file_and_stage(
-                    "review_session.rs".into(),
+                    "unrelated.rs".into(),
                     "updated\n".into(),
                 ));
             }
@@ -21745,7 +21051,7 @@ exit 1
             .await
             .unwrap();
         let store = ArtifactStore::open(&target, start.task_id).unwrap();
-        advance_target(&target, "review_session.rs", "original\n", "new file").unwrap();
+        advance_target(&target, "unrelated.rs", "original\n", "new file").unwrap();
         advance_target(&target, "README.md", "target\n", "advance").unwrap();
         accept_plan_approval(&target, start.task_id, "implement").unwrap();
         let waiting = runner.resume(&target, start.task_id).await.unwrap();
@@ -21784,8 +21090,7 @@ exit 1
         let s = m.step_mut("tests").unwrap();
         s.retry_state.conflict_review = None;
         s.error = Some(
-            "conflict resolver edited paths outside original patch scope: review_session.rs"
-                .to_owned(),
+            "conflict resolver edited paths outside original patch scope: unrelated.rs".to_owned(),
         );
         store.replace_metadata(&m).unwrap();
     }
@@ -21844,7 +21149,7 @@ exit 1
                 .contains("updated")
         );
         assert_eq!(
-            fs::read_to_string(target.join("review_session.rs")).unwrap(),
+            fs::read_to_string(target.join("unrelated.rs")).unwrap(),
             "original\n"
         );
     }
@@ -21869,7 +21174,7 @@ exit 1
             );
             assert_eq!(fake.calls().len(), 4);
             if again {
-                assert!(err.as_deref().unwrap().contains("review_session.rs"));
+                assert!(err.as_deref().unwrap().contains("unrelated.rs"));
                 assert!(accept_plan_approval(&target, id, "tests").is_err());
                 assert!(actionable_blocked_task_recovery(&store, &metadata).is_none());
                 assert_eq!(
@@ -22017,7 +21322,7 @@ exit 1
             } else {
                 let metadata = store.read_metadata().unwrap();
                 let cwd = metadata.step("tests").unwrap().worktree.as_ref().unwrap();
-                fs::write(cwd.join("review_session.rs"), "changed").unwrap();
+                fs::write(cwd.join("unrelated.rs"), "changed").unwrap();
             }
             let out = runner.resume(&target, id).await.unwrap();
             assert_eq!(
@@ -24667,14 +23972,6 @@ exit 1
             ["plan", "implement", "review", "implement", "review"]
         );
         let store = ArtifactStore::open(&target, waiting.task_id).unwrap();
-        let reviews = fake
-            .requests()
-            .into_iter()
-            .filter(|r| r.step_id == "review")
-            .map(|r| r.persistent_review)
-            .collect::<Vec<_>>();
-        assert_eq!(reviews, [false, true]);
-        assert!(store.read_metadata().unwrap().review_session.is_some());
         assert!(store.question_path("review").exists());
         assert_eq!(
             store
@@ -29221,7 +28518,6 @@ exit 1
                 metadata.id,
                 "review",
                 ReviewSubmission {
-                    destination: ReworkDestination::Implement,
                     checkpoint,
                     selected_indices,
                     feedback,
@@ -29249,6 +28545,89 @@ exit 1
         let prompt = render_prompt(graph.step("implement").unwrap(), graph, &store).unwrap();
         assert!(prompt.contains("note only"));
         assert!(!prompt.contains("blocked fixture issue"));
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn review_rework_waits_for_implement_approval_before_tests_and_fresh_review() -> Result<()>
+    {
+        let (_temp, target) = temp_git_repo();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("plan".into(), vec![FakeAction::text("Edit file".into())]),
+            (
+                "implement".into(),
+                vec![
+                    implementation_edit("README.md", "first"),
+                    implementation_edit("README.md", "revised"),
+                ],
+            ),
+            (
+                "review".into(),
+                vec![
+                    FakeAction::json(json!({"blockers": [
+                        {"impact":"low","issue":"skipped issue"},
+                        {"impact":"high","issue":"selected issue"}
+                    ]})),
+                    FakeAction::json(json!({"blockers":[]})),
+                ],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake.clone())
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let task = runner
+            .start(
+                "plan_implement_review",
+                workflow_input(&target, "request"),
+                1,
+            )
+            .await?;
+        let id = task.task_id;
+        for step in ["plan", "implement"] {
+            accept_plan_approval(&target, id, step)?;
+            runner.resume(&target, id).await?;
+        }
+        let store = ArtifactStore::open(&target, id)?;
+        let before = store.read_metadata()?;
+        let review = serde_json::from_value(store.read_artifact("review")?)?;
+        submit_review_rework(
+            &target,
+            id,
+            "review",
+            ReviewSubmission {
+                checkpoint: &ReviewCheckpoint::new(&before, "review", review).unwrap(),
+                selected_indices: &[1],
+                feedback: "operator note",
+            },
+        )?;
+        assert!(automatic_review_rework_budget_available(
+            &store,
+            "implement",
+            "review"
+        )?);
+        runner.resume(&target, id).await?;
+        let pending = store.read_metadata()?;
+        assert_eq!(
+            pending.step("implement").unwrap().status,
+            StepStatus::WaitingForUser
+        );
+        for step in ["tests", "review"] {
+            assert_eq!(pending.step(step).unwrap().status, StepStatus::Pending);
+        }
+        let calls = fake.requests();
+        let edit = calls.last().unwrap();
+        assert_eq!(edit.harness_role, Some(HarnessRole::WorkflowImplement));
+        assert!(edit.prompt.contains("[HIGH] selected issue\noperator note"));
+        assert!(!edit.prompt.contains("skipped issue"));
+        accept_plan_approval(&target, id, "implement")?;
+        runner.resume(&target, id).await?;
+        let after = store.read_metadata()?;
+        let rerun: Vec<_> = after.step_executions[before.step_executions.len()..]
+            .iter()
+            .map(|e| e.step_id.as_str())
+            .collect();
+        assert_eq!(rerun, ["implement", "tests", "review"]);
+        assert_eq!(store.read_artifact("review")?, json!({"blockers":[]}));
+        Ok(())
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
@@ -29319,7 +28698,6 @@ exit 1
             waiting.task_id,
             "review",
             ReviewSubmission {
-                destination: ReworkDestination::Implement,
                 checkpoint: &ReviewCheckpoint::new(&metadata, "review", artifact).unwrap(),
                 selected_indices: &[0, 2],
                 feedback: "operator note",

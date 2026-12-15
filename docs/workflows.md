@@ -200,13 +200,7 @@ Project overrides can include `{{tests_result}}` in `callsite.task.tests_rework`
 
 Numbered rework history keeps the complete original review and, for checklist submissions, the selected zero-based indices in the original array. Resume and retry use the recorded selection. A later Review examines the work afresh and can report skipped issues again.
 
-The [Review checklist](tui.md#review-checkpoint) also offers same-session editing. Forgra stages the submitted selection and note under the task execution lock. It verifies the originating Review execution, workspace and provider session before appending the numbered rework record and resetting Implement and its descendants. A failed reopen restores the checklist. Each rework record must specify its destination. A manual submission leaves the automatic Review budget unchanged.
-
-The frozen `callsite.task.review_session_rework` template receives `{{review_rework_feedback}}` with only the checked findings and operator note. If the snapshot lacks this template, Forgra blocks same-session rework and leaves the snapshot untouched. The template switches the reviewer to editing, asks for an `ImplementationResult` and requires an explanation if no edits are needed. The session already contains the plan and initial context. Forgra omits attachments and skills from the continuation.
-
-**Review rework** has a separate execution directory, transcript, usage and implementation artifact. It belongs to Implement in the saved graph. A valid result captures the cumulative patch and bypasses only that successful Implement approval. Tests run even if the patch is unchanged. Failed Tests use normal Implement recovery. A fresh read-only Review follows passing Tests.
-
-The TUI links each labeled editing attempt to the preceding Review that depends on that implementation step. During editing the saved submission identifies the originating Review, including across retries. This display mapping keeps the original execution IDs for streaming and recovery. It does not change task totals, Charts, or the saved history. Missing invocation audits can leave individual step costs unavailable or partial.
+Submitting the [Review checklist](tui.md#review-checkpoint) records the feedback and resets Implement and its descendants. Manual submissions leave the automatic Review budget unchanged. Implement runs with its configured harness, permissions, and approval rules. In `plan_implement_review`, Tests run after Implement clears its checkpoint. Passing Tests lead to a fresh read-only Review.
 
 The default review prompt `workflow.plan_implement_review.review_v3` receives the same approved plan as Implement. Its `ReviewResultV3` output contains one array of up to 20 distinct, nonblank issues. An empty array passes. Every finding blocks approval, regardless of impact.
 

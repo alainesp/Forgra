@@ -410,20 +410,6 @@ struct DashboardStepToken {
     style: Style,
 }
 
-impl DashboardStepSummary {
-    fn layout_symbol(&self, mode: IconMode) -> &'static str {
-        if self.label == REVIEW_REWORK
-            && self
-                .synthetic_state
-                .is_some_and(|s| s.task_status == TaskStatus::Stopped)
-        {
-            "||"
-        } else {
-            pending_step_icon(mode)
-        }
-    }
-}
-
 impl DashboardStepToken {
     fn is_real_step(&self) -> bool {
         self.step_index != usize::MAX && self.label != "..."
@@ -2103,7 +2089,12 @@ impl TuiApp {
     }
 
     fn dashboard_step_summaries_for_task(&self, run: &RecentTask) -> Vec<DashboardStepSummary> {
-        dashboard_step_summaries_for_task_with_projection(self, run)
+        let projection = self.dashboard_task_projection(run);
+        dashboard_step_summaries_for_task_with_projection(
+            run,
+            projection,
+            self.live_step_costs.get(&run.metadata.id),
+        )
     }
 
     fn dashboard_subtask_group_cost_summary(
@@ -2532,11 +2523,10 @@ impl TuiApp {
         let Some((run, step_id)) = self.task_card_step_output_target(selection, step_index) else {
             return;
         };
-        let presentation = ReviewPresentation::new(&run.metadata);
         if let Some(step) = run.metadata.step(&step_id)
-            && presentation.state(step).0 == crate::artifacts::StepStatus::Completed
+            && step.status == crate::artifacts::StepStatus::Completed
         {
-            let execution = presentation.executions(&step_id).next_back();
+            let execution = run.metadata.latest_step_execution(&step_id);
             let dialog = CompletionResultDialog::for_step(
                 run,
                 &step_id,
@@ -3780,19 +3770,14 @@ pub(in crate::tui) fn dashboard_card_border_style(
 }
 
 fn dashboard_task_has_retry_warning(run: &RecentTask) -> bool {
-    let presentation = ReviewPresentation::new(&run.metadata);
-    run.metadata.steps.iter().any(|step| {
-        let (status, attempts) = presentation.state(step);
-        status == crate::artifacts::StepStatus::Completed && attempts > 1
-    })
-}
-
-fn dashboard_task_has_retried_step(run: &RecentTask) -> bool {
-    let presentation = ReviewPresentation::new(&run.metadata);
     run.metadata
         .steps
         .iter()
-        .any(|step| presentation.state(step).1 > 1)
+        .any(|step| step.status == crate::artifacts::StepStatus::Completed && step.attempts > 1)
+}
+
+fn dashboard_task_has_retried_step(run: &RecentTask) -> bool {
+    run.metadata.steps.iter().any(|step| step.attempts > 1)
 }
 
 fn dashboard_task_done(status: TaskStatus) -> bool {
@@ -4363,12 +4348,10 @@ fn dashboard_step_label(id: &str) -> String {
 }
 
 fn dashboard_step_summaries_for_task_with_projection(
-    app: &TuiApp,
     run: &RecentTask,
+    projection: Option<&DashboardTaskProjection>,
+    live: Option<&BTreeMap<String, UsageCostResult>>,
 ) -> Vec<DashboardStepSummary> {
-    let projection = app.dashboard_task_projection(run);
-    let live = app.live_step_costs.get(&run.metadata.id);
-    let presentation = ReviewPresentation::new(&run.metadata);
     let now = OffsetDateTime::now_utc();
     let missing_completed_at = if run.metadata.status == TaskStatus::Running {
         now
@@ -4378,26 +4361,6 @@ fn dashboard_step_summaries_for_task_with_projection(
     dashboard_step_ids(run)
         .into_iter()
         .map(|id| {
-            if presentation.split(&id)
-                && let Some(step) = run.metadata.step(&id)
-            {
-                let (elapsed, cost) = presentation.metrics(app, &id, missing_completed_at);
-                let (step_status, attempts) = presentation.state(step);
-                return DashboardStepSummary {
-                    label: if presentation.is_editing(&id) {
-                        REVIEW_REWORK.to_owned()
-                    } else {
-                        dashboard_step_label(&id)
-                    },
-                    timer: elapsed.map(|ms| compact_duration(ms / 1000)),
-                    cost: cost.map(|cost| cost.text().unwrap_or_else(|| "$--".into())),
-                    synthetic_state: Some(DashboardSyntheticStepState {
-                        task_status: run.metadata.status,
-                        step_status,
-                        attempts,
-                    }),
-                };
-            }
             run.metadata.step(&id).map_or_else(
                 || DashboardStepSummary {
                     label: dashboard_step_label(&id),
@@ -4675,27 +4638,14 @@ fn dashboard_step_tokens(
                     cost: None,
                     synthetic_state: None,
                 });
-            let status = summary
-                .synthetic_state
-                .map_or(status, |s| (s.step_status, s.attempts));
-            let stopped =
-                summary.label == REVIEW_REWORK && run.metadata.status == TaskStatus::Stopped;
             DashboardStepToken {
                 step_index: index,
-                symbol: if stopped {
-                    summary.layout_symbol(icon_mode)
-                } else {
-                    dashboard_step_icon(run.metadata.status, status.0, status.1, icon_mode)
-                }
-                .to_owned(),
+                symbol: dashboard_step_icon(run.metadata.status, status.0, status.1, icon_mode)
+                    .to_owned(),
                 label: summary.label,
                 timer: summary.timer,
                 cost: summary.cost,
-                style: if stopped {
-                    Style::default().fg(palette.warning)
-                } else {
-                    dashboard_step_style(run.metadata.status, status.0, status.1, palette)
-                },
+                style: dashboard_step_style(run.metadata.status, status.0, status.1, palette),
             }
         })
         .collect()
@@ -4853,7 +4803,7 @@ fn dashboard_step_summary_line_count(
         .enumerate()
         .map(|(index, step)| DashboardStepToken {
             step_index: index,
-            symbol: step.layout_symbol(icon_mode).to_owned(),
+            symbol: pending_step_icon(icon_mode).to_owned(),
             label: step.label.clone(),
             timer: step.timer.clone(),
             cost: step.cost.clone(),
@@ -4921,16 +4871,6 @@ fn dashboard_wrapped_step_rows(
     {
         remaining.pop();
         truncated = true;
-    }
-    // Keep the edit reachable even when the usual two rows drop later steps.
-    if let Some(edit) = tokens[first.len()..]
-        .iter()
-        .find(|token| token.label == REVIEW_REWORK)
-        && !remaining
-            .iter()
-            .any(|token| token.step_index == edit.step_index)
-    {
-        return vec![first, vec![edit.clone()]];
     }
     let mut rows = vec![first];
     if !remaining.is_empty() {
@@ -5451,7 +5391,7 @@ fn dashboard_step_strip_width(steps: &[DashboardStepSummary], icon_mode: IconMod
                     .max(step.timer.as_deref().map(display_width).unwrap_or_default())
                     .max(step.cost.as_deref().map(display_width).unwrap_or_default());
                 display_width(prefix)
-                    + display_width(step.layout_symbol(icon_mode))
+                    + display_width(pending_step_icon(icon_mode))
                     + 1
                     + label_width
             })

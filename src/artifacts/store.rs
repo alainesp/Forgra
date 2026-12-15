@@ -1088,11 +1088,9 @@ impl ArtifactStore {
             automatic,
             review,
             None,
-            None,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_review_rework(
         &self,
         review_step: &str,
@@ -1101,20 +1099,8 @@ impl ArtifactStore {
         automatic: bool,
         review: Value,
         selected_indices: Option<Vec<usize>>,
-        session: Option<&ReviewSession>,
     ) -> Result<ReviewRework> {
-        let review_execution = self
-            .read_metadata()?
-            .latest_step_execution(review_step)
-            .map(|e| e.sequence);
         self.append_numbered_json_record(review_step, |index| ReviewRework {
-            destination: if session.is_some() {
-                ReworkDestination::ReviewSession
-            } else {
-                ReworkDestination::Implement
-            },
-            review_execution,
-            session_id: session.map(|s| s.id.clone()),
             index,
             review_step: review_step.to_owned(),
             implement_step: implement_step.to_owned(),
@@ -1620,12 +1606,6 @@ impl ArtifactStore {
                     Ok(())
                 };
                 match name {
-                    "review.session.json"
-                    | "review-edit.session.json"
-                    | "review-edit.pause.json" => {
-                        crate::harness_adapters::AcpRecovery::validate_record(path)?;
-                        continue;
-                    }
                     GIT_CONFLICT_CONTINUATION_FILE => {
                         read_json::<GitConflictResolutionContinuation>(path)?;
                         continue;

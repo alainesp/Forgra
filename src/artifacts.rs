@@ -47,7 +47,7 @@ pub(crate) use self::records::GitConflictResolutionContinuation;
 use self::records::NumberedJsonRecord;
 pub(crate) const GIT_CONFLICT_CONTINUATION_FILE: &str = "conflict_resolution_continuation.json";
 pub use self::records::{
-    FailureRetry, PlanRevision, ReviewRework, ReworkDestination, StepRetryFeedback, StepUserAnswer,
+    FailureRetry, PlanRevision, ReviewRework, StepRetryFeedback, StepUserAnswer,
     StepUserAnswerKind, TaskHistoryEvent, TestRework,
 };
 pub(crate) use self::rework::reset_rework_descendants;

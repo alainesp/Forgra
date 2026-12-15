@@ -656,7 +656,6 @@ impl PromptCatalog {
             limits.insert("prompt".to_owned(), usize::MAX);
             let rework_values: &[&str] = match id {
                 "callsite.task.tests_rework" => &["tests_rework_feedback", "tests_result"],
-                "callsite.task.review_session_rework" => &["review_rework_feedback"],
                 "callsite.task.review_rework" => {
                     &["review_rework_feedback", "review_result", "review_history"]
                 }
@@ -1816,14 +1815,6 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. `it
         &["prompt", "plan_revision_feedback", "previous_plan"],
     );
     add(
-        "callsite.task.review_session_rework",
-        "Review session rework",
-        "Task lifecycle",
-        "Switch from read-only review to editing in the same workspace. Preserve existing changes. Address only the selected findings and operator note below. Do not repeat the review. Return ImplementationResult. If no edits are needed, explain why in the summary.\n\n{{review_rework_feedback}}",
-        PromptRiskLevel::Low,
-        &["review_rework_feedback"],
-    );
-    add(
         "callsite.task.review_rework",
         "Review rework",
         "Task lifecycle",
@@ -2666,13 +2657,8 @@ mod tests {
         let temp = tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let catalog = PromptCatalog::load_from_owner(&root).unwrap();
-        assert_eq!(catalog.definitions().count(), 35);
-        assert_eq!(catalog.family_entries().len(), 30);
-        assert!(
-            catalog
-                .family_entry("callsite.task.review_session_rework")
-                .is_some()
-        );
+        assert_eq!(catalog.definitions().count(), 34);
+        assert_eq!(catalog.family_entries().len(), 29);
         let expected = [
             (
                 "shared.plan",
@@ -3859,7 +3845,7 @@ Return exactly one JSON object with no Markdown fences or surrounding prose: {"s
                 .contains_key("callsite.task.plan_revision")
                 && snapshot
                     .templates
-                    .contains_key("callsite.task.review_session_rework")
+                    .contains_key("callsite.task.review_rework")
         );
         assert!(
             !snapshot

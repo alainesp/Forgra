@@ -531,8 +531,6 @@ pub(in crate::tui) struct TaskOutputActionHit {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum ApprovalButton {
-    ReviewSession,
-    SendToImplement,
     Continue,
     ViewDiffs,
     Retry,
@@ -682,7 +680,6 @@ impl UserQuestionDialog {
 #[derive(Debug, Clone)]
 pub(in crate::tui) enum CheckpointBody {
     ConflictScope(String, DisplayedConflictReview),
-    ReviewRecovery(String),
     Text(String),
     Implementation(ImplementationResult),
     Review(crate::task_runner::ReviewCheckpoint),

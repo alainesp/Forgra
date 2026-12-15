@@ -31,13 +31,9 @@ Keep a fix at the observed boundary. Protocol framing or method support belongs 
 
 Antigravity uses the ACP client in `src/acp.rs` and a separate [Plan interview](workflows.md#antigravity-plan-interview).
 
-### Review session recovery
+### Workflow reviews
 
-Manual checklist Reviews and automatic Reviews with no automatic rework left start persistent Codex threads. Ordinary workflow threads remain ephemeral. Forgra saves the thread ID, execution number, working directory and model settings. It uses `thread/resume` before sending edits, checks the returned identity and workspace, and seeds token accounting from the latest recorded cumulative watermark for that thread. A process restart, repair or clarification continues the same thread.
-
-Antigravity saves `review.session.json` in the originating execution directory. Editing uses a separate copy to retain the original record and continue the session cost balance. The same directory holds `review-edit.pause.json` so handing off to Implement cannot resume a reviewer clarification or permission request. ACP must support `session/resume` or `session/load`.
-
-Both adapters keep the original Review read-only and use the trust-checked Implement permissions for edits. An Antigravity Implement profile cannot grant Full Access to a Codex reviewer. A missing session or workspace mismatch must never create a replacement session. See [Review checkpoint](tui.md#review-checkpoint) for recovery controls.
+Codex starts an ephemeral thread for each workflow Review, including manual reviews and reviews that reach the automatic rework limit. For both Codex and Antigravity, [Rework](tui.md#review-checkpoint) sends feedback to Implement. The runner uses the [frozen rework prompt](workflows.md#implementation-and-review-prompts) and the configured Implement profile. The next Review starts fresh.
 
 ### Provider contract
 

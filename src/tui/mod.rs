@@ -114,8 +114,8 @@ mod deps {
         AuditCodebaseSummaryResult, FeatureSuggestion, FeatureSuggestionsResult,
         ForEachItemsResult, GitConflictResolutionCheckpoint, HarnessImageAttachment, HarnessKind,
         HarnessRole, ImplementationResult, LegacyReviewResult, PermissionPosture, ReviewArtifact,
-        RunChecksResult, Step, StepArtifactFormat, StepAutomationMode, StepCheckpointKind,
-        StepKind, StepMode, ToolSpec, UserQuestionOption, UserQuestionPresentation, WorkflowGraph,
+        RunTestsResult, Step, StepArtifactFormat, StepAutomationMode, StepCheckpointKind, StepKind,
+        StepMode, ToolSpec, UserQuestionOption, UserQuestionPresentation, WorkflowGraph,
         WorkflowInput,
     };
     pub(super) use crate::workflows::{
@@ -225,6 +225,13 @@ pub use self::app::TuiApp;
 pub use self::config::{tui_config_path, tui_state_path};
 pub use self::runtime::run;
 pub(crate) use self::terminal::restore_terminal_after_panic;
+
+fn step_display_name(id: &str) -> &str {
+    match id {
+        "checks" | "tests" => "Tests",
+        _ => id,
+    }
+}
 
 #[cfg(all(test, feature = "tui-harness-tests"))]
 mod tests;

@@ -1964,8 +1964,8 @@ mod tests {
                 crate::workflows::built_in_registry()?,
                 HarnessAdapterMap::real(),
             );
-            let options = TaskOptions::with_run_check_commands([(
-                "checks".into(),
+            let options = TaskOptions::with_run_test_commands([(
+                "tests".into(),
                 vec![vec!["git".into(), "status".into()]],
             )])
             .with_step_automation_overrides([("plan".into(), StepAutomationMode::Automatic)])

@@ -345,8 +345,7 @@ impl TuiApp {
                     ));
                 }
                 if let Some(commands) = &override_config.commands {
-                    command_overrides
-                        .push((step_id.clone(), runnable_run_check_commands(commands)));
+                    command_overrides.push((step_id.clone(), runnable_run_test_commands(commands)));
                 }
                 if let Some(automation) = override_config.automation {
                     automation_overrides.push((step_id.clone(), automation));
@@ -434,19 +433,19 @@ impl TuiApp {
         }
     }
 
-    pub(super) fn set_run_check_command_for_step(
+    pub(super) fn set_run_test_command_for_step(
         &mut self,
         workflow_id: &str,
         step_id: &str,
         command_index: usize,
         command: Vec<String>,
     ) -> bool {
-        self.update_run_check_commands_for_step(workflow_id, step_id, |commands| {
+        self.update_run_test_commands_for_step(workflow_id, step_id, |commands| {
             let is_synthetic_blank_row = commands.is_empty() && command_index == 0;
             if let Some(existing) = commands.get_mut(command_index) {
                 *existing = command;
                 true
-            } else if is_synthetic_blank_row && !run_check_command_is_blank(&command) {
+            } else if is_synthetic_blank_row && !run_test_command_is_blank(&command) {
                 commands.push(command);
                 true
             } else {
@@ -455,25 +454,25 @@ impl TuiApp {
         })
     }
 
-    pub(super) fn add_run_check_command_for_step(
+    pub(super) fn add_run_test_command_for_step(
         &mut self,
         workflow_id: &str,
         step_id: &str,
         command: Vec<String>,
     ) -> bool {
-        self.update_run_check_commands_for_step(workflow_id, step_id, |commands| {
+        self.update_run_test_commands_for_step(workflow_id, step_id, |commands| {
             commands.push(command);
             true
         })
     }
 
-    pub(super) fn remove_run_check_command_for_step(
+    pub(super) fn remove_run_test_command_for_step(
         &mut self,
         workflow_id: &str,
         step_id: &str,
         command_index: usize,
     ) -> bool {
-        self.update_run_check_commands_for_step(workflow_id, step_id, |commands| {
+        self.update_run_test_commands_for_step(workflow_id, step_id, |commands| {
             if command_index < commands.len() {
                 commands.remove(command_index);
                 true
@@ -483,13 +482,13 @@ impl TuiApp {
         })
     }
 
-    fn update_run_check_commands_for_step(
+    fn update_run_test_commands_for_step(
         &mut self,
         workflow_id: &str,
         step_id: &str,
         update: impl FnOnce(&mut Vec<Vec<String>>) -> bool,
     ) -> bool {
-        if !self.ensure_workspace_owner("update run-check commands") {
+        if !self.ensure_workspace_owner("update run-test commands") {
             return false;
         }
         let Ok(graph) = self.workflow_graph_for_id(workflow_id) else {
@@ -498,7 +497,7 @@ impl TuiApp {
         let Some(step) = graph.step(step_id) else {
             return false;
         };
-        let mut commands = self.effective_run_check_commands(workflow_id, step);
+        let mut commands = self.effective_run_test_commands(workflow_id, step);
         if update(&mut commands) {
             return self.update_workflow_node_override(workflow_id, step_id, |override_config| {
                 override_config.commands = Some(commands);
@@ -507,7 +506,7 @@ impl TuiApp {
         true
     }
 
-    pub(super) fn effective_run_check_commands(
+    pub(super) fn effective_run_test_commands(
         &self,
         workflow_id: &str,
         step: &Step,
@@ -516,7 +515,7 @@ impl TuiApp {
             .and_then(|override_config| override_config.commands.clone())
             .or_else(|| match &step.kind {
                 StepKind::Tool {
-                    tool: ToolSpec::RunChecks { commands },
+                    tool: ToolSpec::RunTests { commands },
                 } => Some(commands.clone()),
                 _ => None,
             })
@@ -1162,7 +1161,7 @@ fn workflow_node_visual_with_profile(
     };
     let status_row = workflow_node_badges(step, state, icon_mode).join(" ");
     let detail_row = workflow_node_detail_row(step, profile);
-    let title_row = step.id.to_ascii_uppercase();
+    let title_row = step_display_name(&step.id).to_ascii_uppercase();
     let rows = [title_row.as_str(), status_row.as_str(), detail_row.as_str()];
     WorkflowNodeVisual {
         label: rows
@@ -1184,7 +1183,7 @@ fn composer_workflow_node_visual(
     density: ComposerWorkflowLabelDensity,
 ) -> ComposerWorkflowNodeVisual {
     let (detail, detail_segments) = composer_workflow_detail_row(step, profile, density);
-    let title = composer_workflow_title_row(&step.id);
+    let title = composer_workflow_title_row(step_display_name(&step.id));
     let style = if step.mode == StepMode::Mutating {
         WorkflowNodeStyle::Mutating
     } else {
@@ -1505,23 +1504,23 @@ pub(super) fn command_line(command: &[String]) -> String {
     shell_words::join(command.iter().map(String::as_str))
 }
 
-pub(super) fn run_check_command_display(command: &[String]) -> String {
-    if run_check_command_is_blank(command) {
+pub(super) fn run_test_command_display(command: &[String]) -> String {
+    if run_test_command_is_blank(command) {
         "(blank)".to_owned()
     } else {
         command_line(command)
     }
 }
 
-fn runnable_run_check_commands(commands: &[Vec<String>]) -> Vec<Vec<String>> {
+fn runnable_run_test_commands(commands: &[Vec<String>]) -> Vec<Vec<String>> {
     commands
         .iter()
-        .filter(|command| !run_check_command_is_blank(command))
+        .filter(|command| !run_test_command_is_blank(command))
         .cloned()
         .collect()
 }
 
-fn run_check_command_is_blank(command: &[String]) -> bool {
+fn run_test_command_is_blank(command: &[String]) -> bool {
     command.is_empty() || command.iter().all(|part| part.trim().is_empty())
 }
 

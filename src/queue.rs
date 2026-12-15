@@ -50,17 +50,16 @@ use crate::harness_config::{
 use crate::log_redaction::{redact_command_args, redact_secrets};
 use crate::project_environment::{ProjectCommandEnvironment, resolve_project_environment};
 use crate::prompt_catalog::{PromptCatalog, PromptSnapshot, PromptValues};
-use crate::task_checks::{
-    CheckCommandProgress, CheckRunOptions, prepare_queue_check_rework, run_check_commands,
-};
 use crate::task_delivery::{
     DeliveryChannel, TaskDeliveryState, classify_task_delivery_for_metadata,
     delivery_queue_item_matches, final_patch_path_is_real, task_delivery_status_ready,
 };
+use crate::task_tests::{
+    TestCommandProgress, TestRunOptions, prepare_queue_test_rework, run_test_commands,
+};
 use crate::workflows::types::{
-    CheckCommandResult, CommitMessage, ConflictBlockerKind, ConflictResolutionResult,
-    FinalWorkflowResult, RunChecksResult, StepKind, ToolSpec,
-    validate_conflict_resolution_contract,
+    CommitMessage, ConflictBlockerKind, ConflictResolutionResult, FinalWorkflowResult,
+    RunTestsResult, StepKind, TestCommandResult, ToolSpec, validate_conflict_resolution_contract,
 };
 use crate::workflows::types::{
     HarnessKind, HarnessRole, PermissionPosture, StepArtifactFormat, StepMode,
@@ -94,62 +93,64 @@ fn is_false(value: &bool) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum QueueCheckFailureClassification {
+enum QueueTestFailureClassification {
     Code,
     Infrastructure { reason: String },
 }
 
-fn classify_queue_check_failure(
-    checks: &RunChecksResult,
-) -> Option<QueueCheckFailureClassification> {
-    if checks.passed {
+fn classify_queue_test_failure(tests: &RunTestsResult) -> Option<QueueTestFailureClassification> {
+    if tests.passed {
         return None;
     }
-    for result in checks.commands.iter().filter(|result| !result.success) {
-        if let Some(reason) = queue_check_infrastructure_failure_reason(result) {
-            return Some(QueueCheckFailureClassification::Infrastructure { reason });
+    for result in tests.commands.iter().filter(|result| !result.success) {
+        if let Some(reason) = queue_test_infrastructure_failure_reason(result) {
+            return Some(QueueTestFailureClassification::Infrastructure { reason });
         }
     }
-    Some(QueueCheckFailureClassification::Code)
+    Some(QueueTestFailureClassification::Code)
 }
 
-fn queue_check_infrastructure_failure_reason(result: &CheckCommandResult) -> Option<String> {
-    let output = queue_check_failure_output(result);
+fn queue_test_infrastructure_failure_reason(result: &TestCommandResult) -> Option<String> {
+    let output = queue_test_failure_output(result);
     let output_lower = output.to_ascii_lowercase();
     if output_lower.contains("error: no such command") && output_lower.contains("nextest") {
         return Some(format!(
-            "cargo subcommand 'nextest' is unavailable for queue check '{}'",
-            queue_check_command_display(result)
+            "cargo subcommand 'nextest' is unavailable for queue test '{}'",
+            queue_test_command_display(result)
         ));
     }
-    if output_lower.contains("queue checks timed out after") {
+    if output_lower.contains("queue tests timed out after")
+        || output_lower.contains("queue checks timed out after")
+    {
         return Some(format!(
-            "queue check '{}' timed out",
-            queue_check_command_display(result)
+            "queue test '{}' timed out",
+            queue_test_command_display(result)
         ));
     }
-    if output_lower.contains("failed to launch queue check") {
-        return Some(queue_check_failure_excerpt(
+    if output_lower.contains("failed to launch queue test")
+        || output_lower.contains("failed to launch queue check")
+    {
+        return Some(queue_test_failure_excerpt(
             result,
-            "queue check command failed to launch",
+            "queue test command failed to launch",
         ));
     }
     if output_lower.contains("project environment setup") {
-        return Some(queue_check_failure_excerpt(
+        return Some(queue_test_failure_excerpt(
             result,
-            "project environment setup failed for queue checks",
+            "project environment setup failed for queue tests",
         ));
     }
     if result.status_code.is_none() {
-        return Some(queue_check_failure_excerpt(
+        return Some(queue_test_failure_excerpt(
             result,
-            "queue check did not complete",
+            "queue test did not complete",
         ));
     }
     None
 }
 
-fn queue_check_failure_output(result: &CheckCommandResult) -> String {
+fn queue_test_failure_output(result: &TestCommandResult) -> String {
     let mut output = String::new();
     if !result.stderr.trim().is_empty() {
         output.push_str(result.stderr.trim());
@@ -163,7 +164,7 @@ fn queue_check_failure_output(result: &CheckCommandResult) -> String {
     output
 }
 
-fn queue_check_command_display(result: &CheckCommandResult) -> String {
+fn queue_test_command_display(result: &TestCommandResult) -> String {
     if result.command.is_empty() {
         "<unknown>".to_owned()
     } else {
@@ -171,8 +172,8 @@ fn queue_check_command_display(result: &CheckCommandResult) -> String {
     }
 }
 
-fn queue_check_failure_excerpt(result: &CheckCommandResult, fallback: &str) -> String {
-    let output = queue_check_failure_output(result);
+fn queue_test_failure_excerpt(result: &TestCommandResult, fallback: &str) -> String {
+    let output = queue_test_failure_output(result);
     let excerpt = output
         .lines()
         .map(str::trim)
@@ -243,7 +244,8 @@ pub enum QueuePhase {
     ResolvingConflicts,
     Staging,
     GeneratingCommitMessage,
-    Checks,
+    #[serde(alias = "checks")]
+    Tests,
     Committing,
     Completed,
 }
@@ -2780,7 +2782,7 @@ struct TaskBranchPublishContext<'a> {
 
 enum TaskDeliveryRehearsalOutcome {
     Ready(TaskDeliveryRehearsal),
-    ChecksFailed(RunChecksResult),
+    TestsFailed(RunTestsResult),
     StaleTargetHead { expected: String, actual: String },
 }
 
@@ -3550,13 +3552,13 @@ impl QueueExecutor {
                 .await
             {
                 Ok(TaskDeliveryRehearsalOutcome::Ready(rehearsal)) => rehearsal,
-                Ok(TaskDeliveryRehearsalOutcome::ChecksFailed(checks)) => {
-                    self.rework_run_after_queue_check_failure(
+                Ok(TaskDeliveryRehearsalOutcome::TestsFailed(tests)) => {
+                    self.rework_run_after_queue_test_failure(
                         item,
                         &context.store,
                         &mut context.metadata,
                         &context.patch_path,
-                        &checks,
+                        &tests,
                     )?;
                     return Ok(());
                 }
@@ -4013,7 +4015,7 @@ impl QueueExecutor {
         self.stage_paths_with_index_lock_retries(item, &repo, &paths)?;
         self.require_selected_staged_paths(item, &repo, &allowlist, true)?;
         let config = load_validated_forgra_config(&repo.root)?;
-        self.run_queue_checks(item, &repo, &config).await?;
+        self.run_queue_tests(item, &repo, &config).await?;
         let staged = self.require_selected_staged_paths(item, &repo, &allowlist, true)?;
         let source = format!("selected paths: {}", paths.join(", "));
         let message = self
@@ -5102,10 +5104,10 @@ impl QueueExecutor {
         };
         self.set_phase(item, QueuePhase::Staging)?;
         rehearsal_repo.stage_all()?;
-        let checks = self
-            .run_queue_checks_collect(item, &rehearsal_process_cwd, config)
+        let tests = self
+            .run_queue_tests_collect(item, &rehearsal_process_cwd, config)
             .await?;
-        if !checks.passed {
+        if !tests.passed {
             self.ensure_clean_for_queue(item, repo)?;
             let actual_head = repo.head_sha()?;
             if actual_head != base_head {
@@ -5114,7 +5116,7 @@ impl QueueExecutor {
                     actual: actual_head,
                 });
             }
-            return Ok(TaskDeliveryRehearsalOutcome::ChecksFailed(checks));
+            return Ok(TaskDeliveryRehearsalOutcome::TestsFailed(tests));
         }
         self.validate_task_delivery_rehearsal_worktree(
             item,
@@ -5554,23 +5556,23 @@ impl QueueExecutor {
         self.store.write_item(item)
     }
 
-    fn rework_run_after_queue_check_failure(
+    fn rework_run_after_queue_test_failure(
         &self,
         item: &mut QueueItem,
         store: &ArtifactStore,
         metadata: &mut TaskMetadata,
         submitted_patch: &Utf8Path,
-        checks: &RunChecksResult,
+        tests: &RunTestsResult,
     ) -> Result<()> {
         self.store.append_log(
             item.id,
-            "queue checks failed during task delivery rehearsal; target was not changed",
+            "queue tests failed during task delivery rehearsal; target was not changed",
         )?;
-        if let Some(QueueCheckFailureClassification::Infrastructure { reason }) =
-            classify_queue_check_failure(checks)
+        if let Some(QueueTestFailureClassification::Infrastructure { reason }) =
+            classify_queue_test_failure(tests)
         {
             let message = format!(
-                "queue checks failed due to infrastructure/tooling: {reason}; target was not changed. Fix the queue check environment, then retry this queue item."
+                "queue tests failed due to infrastructure/tooling: {reason}; target was not changed. Fix the queue test environment, then retry this queue item."
             );
             item.status = QueueItemStatus::Blocked;
             item.error = Some(message.clone());
@@ -5579,18 +5581,18 @@ impl QueueExecutor {
             bail!("{message}");
         }
 
-        match prepare_queue_check_rework(store, metadata, submitted_patch, checks) {
+        match prepare_queue_test_rework(store, metadata, submitted_patch, tests) {
             Ok(rework) => {
                 item.status = QueueItemStatus::Reworked;
                 item.error = Some(format!(
-                    "queue checks failed; task {} queued for rework from step '{}'",
+                    "queue tests failed; task {} queued for rework from step '{}'",
                     metadata.id, rework.implement_step
                 ));
                 self.store.append_log(
                     item.id,
                     format!(
-                        "task {} queued for rework: checks '{}' -> implement '{}'",
-                        metadata.id, rework.check_step, rework.implement_step
+                        "task {} queued for rework: tests '{}' -> implement '{}'",
+                        metadata.id, rework.tests_step, rework.implement_step
                     ),
                 )?;
                 self.store.write_item(item)?;
@@ -5599,7 +5601,7 @@ impl QueueExecutor {
             Err(error) => {
                 item.status = QueueItemStatus::Blocked;
                 item.error = Some(format!(
-                    "queue checks failed but task could not be queued for rework: {error:#}"
+                    "queue tests failed but task could not be queued for rework: {error:#}"
                 ));
                 Err(error)
             }
@@ -5613,11 +5615,11 @@ impl QueueExecutor {
         files: &[String],
         source: &str,
         preferred_message: Option<QueueCommitMessage>,
-        run_checks: bool,
+        run_tests: bool,
     ) -> Result<()> {
         let config = load_validated_forgra_config(&repo.root)?;
-        if run_checks {
-            self.run_queue_checks(item, repo, &config).await?;
+        if run_tests {
+            self.run_queue_tests(item, repo, &config).await?;
         }
         let message = self
             .prepare_commit_message(
@@ -5828,59 +5830,59 @@ impl QueueExecutor {
         Ok(())
     }
 
-    async fn run_queue_checks(
+    async fn run_queue_tests(
         &self,
         item: &mut QueueItem,
         repo: &GitRepo,
         config: &ForgraConfig,
     ) -> Result<()> {
-        let checks = self
-            .run_queue_checks_collect(item, &repo.root, config)
+        let tests = self
+            .run_queue_tests_collect(item, &repo.root, config)
             .await?;
-        if checks.passed {
+        if tests.passed {
             return Ok(());
         }
         item.status = QueueItemStatus::Blocked;
-        let failed = checks.commands.iter().find(|result| !result.success);
-        item.error = Some(match classify_queue_check_failure(&checks) {
-            Some(QueueCheckFailureClassification::Infrastructure { reason }) => {
-                format!("queue check infrastructure/tooling failure: {reason}")
+        let failed = tests.commands.iter().find(|result| !result.success);
+        item.error = Some(match classify_queue_test_failure(&tests) {
+            Some(QueueTestFailureClassification::Infrastructure { reason }) => {
+                format!("queue test infrastructure/tooling failure: {reason}")
             }
             _ => match failed {
                 Some(result) => format!(
-                    "queue check failed with status {}: {}",
+                    "queue test failed with status {}: {}",
                     result
                         .status_code
                         .map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
                     result.stderr.trim()
                 ),
-                None => "queue check failed".to_owned(),
+                None => "queue test failed".to_owned(),
             },
         });
-        bail!("queue check failed");
+        bail!("queue test failed");
     }
 
-    async fn run_queue_checks_collect(
+    async fn run_queue_tests_collect(
         &self,
         item: &mut QueueItem,
         cwd: &Utf8Path,
         config: &ForgraConfig,
-    ) -> Result<RunChecksResult> {
-        if config.queue.checks.is_empty() {
-            return Ok(RunChecksResult {
+    ) -> Result<RunTestsResult> {
+        if config.queue.tests.is_empty() {
+            return Ok(RunTestsResult {
                 passed: true,
-                summary: "no queue checks configured".to_owned(),
+                summary: "no queue test commands configured".to_owned(),
                 commands: Vec::new(),
             });
         }
-        self.set_phase(item, QueuePhase::Checks)?;
+        self.set_phase(item, QueuePhase::Tests)?;
         let resolution = resolve_project_environment(cwd, &config.project_environment);
         if let Some(warning) = resolution.warning {
             self.store.append_log(item.id, &warning)?;
-            return Ok(RunChecksResult {
+            return Ok(RunTestsResult {
                 passed: false,
-                summary: "queue check infrastructure failed before commands ran".to_owned(),
-                commands: vec![CheckCommandResult {
+                summary: "queue test infrastructure failed before commands ran".to_owned(),
+                commands: vec![TestCommandResult {
                     command: vec!["project_environment".to_owned()],
                     status_code: None,
                     success: false,
@@ -5889,31 +5891,29 @@ impl QueueExecutor {
                 }],
             });
         }
-        let timeout = Duration::from_secs(config.queue.check_timeout_seconds);
+        let timeout = Duration::from_secs(config.queue.test_timeout_seconds);
         let cancel = CancellationToken::new();
-        match run_check_commands(
+        match run_test_commands(
             cwd,
-            &config.queue.checks,
+            &config.queue.tests,
             &cancel,
             &resolution.environment,
-            CheckRunOptions::queue(timeout),
+            TestRunOptions::queue(timeout),
             |progress| match progress {
-                CheckCommandProgress::Started { command, .. } => self.store.append_log(
+                TestCommandProgress::Started { command, .. } => self.store.append_log(
                     item.id,
-                    format!("running check: {}", shell_words::join(&command)),
+                    format!("running test: {}", shell_words::join(&command)),
                 ),
-                CheckCommandProgress::Finished { result, .. } => {
+                TestCommandProgress::Finished { result, .. } => {
                     self.store.append_log(item.id, &result.stdout)?;
                     self.store.append_log(item.id, &result.stderr)
                 }
-                CheckCommandProgress::Errored { error, .. } => {
-                    self.store.append_log(item.id, error)
-                }
+                TestCommandProgress::Errored { error, .. } => self.store.append_log(item.id, error),
             },
         )
         .await
         {
-            Ok(checks) => Ok(checks),
+            Ok(tests) => Ok(tests),
             Err(error) => {
                 item.status = QueueItemStatus::Blocked;
                 item.error = Some(format!("{error:#}"));
@@ -6505,7 +6505,7 @@ mod tests {
     use crate::task_dependencies::{TaskDependencyState, evaluate_task_dependencies};
     use crate::test_support::{commit_all, dead_test_pid, temp_git_repo, temp_utf8_dir};
     use crate::workflows::types::{
-        HarnessKind, HarnessRole, ImplementationResult, PermissionPosture, RunChecksResult, Step,
+        HarnessKind, HarnessRole, ImplementationResult, PermissionPosture, RunTestsResult, Step,
         ToolSpec, WorkflowGraph, WorkflowInput,
     };
 
@@ -7689,9 +7689,9 @@ mod tests {
     #[test]
     fn enqueue_task_commit_copies_task_step_warnings() {
         let (_temp, root) = temp_git_repo();
-        let step = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks { commands: vec![] },
+        let step = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests { commands: vec![] },
             Vec::new(),
             StepMode::ReadOnly,
         )
@@ -7744,9 +7744,9 @@ mod tests {
             .role_warning(HarnessRole::WorkflowPlan)
             .unwrap();
         crate::codex_trust::trust_codex_profile(&root, &config, "danger").unwrap();
-        let step = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks { commands: vec![] },
+        let step = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests { commands: vec![] },
             Vec::new(),
             StepMode::ReadOnly,
         )
@@ -7897,9 +7897,9 @@ mod tests {
     #[test]
     fn enqueue_task_commit_rejects_legacy_read_only_warning_without_override() {
         let (_temp, root) = temp_git_repo();
-        let step = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks { commands: vec![] },
+        let step = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests { commands: vec![] },
             Vec::new(),
             StepMode::ReadOnly,
         )
@@ -7909,7 +7909,7 @@ mod tests {
         metadata.graph = Some(WorkflowGraph::new(vec![step.clone()]).unwrap());
         metadata.steps = vec![crate::artifacts::StepTaskMetadata::pending(&step)];
         metadata.steps[0].warnings.push(
-            "read-only step 'checks' modified git-visible files in the workflow worktree: 1 created, 0 modified, 0 deleted"
+            "read-only step 'tests' modified git-visible files in the workflow worktree: 1 created, 0 modified, 0 deleted"
                 .to_owned(),
         );
         ArtifactStore::create(&root, &metadata).unwrap();
@@ -7924,16 +7924,16 @@ mod tests {
     #[test]
     fn enqueue_task_commit_copies_read_only_warning_with_override() {
         let (_temp, root) = temp_git_repo();
-        let step = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks { commands: vec![] },
+        let step = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests { commands: vec![] },
             Vec::new(),
             StepMode::ReadOnly,
         )
         .unwrap()
         .with_allow_read_only_mutations(true);
         let warning =
-            "read-only step 'checks' modified git-visible files in the workflow worktree: 1 created, 0 modified, 0 deleted"
+            "read-only step 'tests' modified git-visible files in the workflow worktree: 1 created, 0 modified, 0 deleted"
                 .to_owned();
         let mut metadata = TaskMetadata::new("workflow", root.clone(), None, TaskKind::Workflow, 1);
         metadata.status = TaskStatus::Completed;
@@ -9887,19 +9887,19 @@ mod tests {
                     PermissionPosture::WorkspaceWrite,
                 )
                 .unwrap(),
-                Step::tool::<RunChecksResult>(
-                    "checks",
-                    ToolSpec::RunChecks { commands: vec![] },
+                Step::tool::<RunTestsResult>(
+                    "tests",
+                    ToolSpec::RunTests { commands: vec![] },
                     vec!["implement".into()],
                     StepMode::ReadOnly,
                 )
                 .unwrap(),
                 Step::git_tool(
                     "git",
-                    "checks",
+                    "tests",
                     vec![],
                     "workflow.plan_implement_review.git",
-                    vec!["implement".into(), "checks".into()],
+                    vec!["implement".into(), "tests".into()],
                     Duration::from_secs(1),
                 )
                 .unwrap(),
@@ -9973,19 +9973,19 @@ mod tests {
                     PermissionPosture::WorkspaceWrite,
                 )
                 .unwrap(),
-                Step::tool::<RunChecksResult>(
-                    "checks",
-                    ToolSpec::RunChecks { commands: vec![] },
+                Step::tool::<RunTestsResult>(
+                    "tests",
+                    ToolSpec::RunTests { commands: vec![] },
                     vec!["implement".into()],
                     StepMode::ReadOnly,
                 )
                 .unwrap(),
                 Step::git_tool(
                     "git",
-                    "checks",
+                    "tests",
                     vec![],
                     "workflow.plan_implement_review.git",
-                    vec!["implement".into(), "checks".into()],
+                    vec!["implement".into(), "tests".into()],
                     Duration::from_secs(1),
                 )
                 .unwrap(),
@@ -10045,11 +10045,11 @@ mod tests {
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn task_delivery_rehearses_checks_and_commit_message_in_pool_before_target_replay() {
+    async fn task_delivery_rehearses_tests_and_commit_message_in_pool_before_target_replay() {
         let (_temp, root) = temp_git_repo();
         let (_store, metadata) = completed_task_delivery_fixture(&root, "rehearsed happy\n");
-        let check = assert_target_clean_and_print_cwd_check(&root, "target-clean-check");
-        write_queue_checks_config(&root, vec![check]);
+        let command = assert_target_clean_and_print_cwd_command(&root, "target-clean-check");
+        write_queue_tests_config(&root, vec![command]);
         enqueue_task_commit(&root, metadata.id, crate::artifacts::FINAL_PATCH_SELECTOR).unwrap();
 
         let fake = Arc::new(FakeHarnessAdapter::with_actions([(
@@ -10122,7 +10122,7 @@ mod tests {
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn task_delivery_nested_target_uses_mirrored_cwd_for_rehearsal_checks_and_agents() {
+    async fn task_delivery_nested_target_uses_mirrored_cwd_for_rehearsal_tests_and_agents() {
         let (_temp, root) = temp_git_repo();
         fs::create_dir_all(root.join("pkg")).unwrap();
         fs::write(root.join("pkg/README.md"), "base\n").unwrap();
@@ -10137,8 +10137,8 @@ mod tests {
             image_attachments: Vec::new(),
         });
         store.replace_metadata(&metadata).unwrap();
-        let check = print_working_directory_check(&root, "nested-cwd-check");
-        write_queue_checks_config(&root, vec![check]);
+        let command = print_working_directory_command(&root, "nested-cwd-check");
+        write_queue_tests_config(&root, vec![command]);
         enqueue_task_commit(&root, metadata.id, crate::artifacts::FINAL_PATCH_SELECTOR).unwrap();
 
         let fake = Arc::new(FakeHarnessAdapter::with_actions([(
@@ -11633,22 +11633,22 @@ mod tests {
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn task_delivery_in_scope_queue_check_mutation_is_included_in_rehearsed_patch() {
+    async fn task_delivery_in_scope_queue_test_mutation_is_included_in_rehearsed_patch() {
         let (_temp, root) = temp_git_repo();
         let (_store, metadata) = completed_task_delivery_fixture(&root, "before check mutation\n");
-        let check = mutate_rehearsal_file_check(
+        let command = mutate_rehearsal_file_command(
             &root,
             "mutate-readme-check",
             "README.md",
             "after check mutation\n",
         );
-        write_queue_checks_config(&root, vec![check]);
+        write_queue_tests_config(&root, vec![command]);
         enqueue_task_commit(&root, metadata.id, crate::artifacts::FINAL_PATCH_SELECTOR).unwrap();
 
         let fake = Arc::new(FakeHarnessAdapter::with_actions([(
             "queue_commit_message".to_owned(),
             vec![FakeAction::json(json!({
-                "subject": "Include queue check mutation",
+                "subject": "Include queue test mutation",
                 "body": null
             }))],
         )]));
@@ -11685,7 +11685,7 @@ mod tests {
     }
 
     #[test]
-    fn task_delivery_in_scope_unusual_path_queue_check_mutation_passes_scope_validation() {
+    fn task_delivery_in_scope_unusual_path_queue_test_mutation_passes_scope_validation() {
         let (_temp, root) = temp_git_repo();
         let path = "dir/a b/file name.txt";
         let patch = fast_new_file_patch(&root, path, "after check mutation\n");
@@ -11706,18 +11706,18 @@ mod tests {
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn task_delivery_out_of_scope_queue_check_mutation_blocks_before_target_apply() {
+    async fn task_delivery_out_of_scope_queue_test_mutation_blocks_before_target_apply() {
         let (_temp, root) = temp_git_repo();
         let initial_readme = fs::read_to_string(root.join("README.md")).unwrap();
         let (_store, metadata) =
             completed_task_delivery_fixture(&root, "before outside mutation\n");
-        let check = mutate_rehearsal_file_check(
+        let command = mutate_rehearsal_file_command(
             &root,
             "mutate-out-of-scope-check",
             "OUT_OF_SCOPE.txt",
             "outside\n",
         );
-        write_queue_checks_config(&root, vec![check]);
+        write_queue_tests_config(&root, vec![command]);
         enqueue_task_commit(&root, metadata.id, crate::artifacts::FINAL_PATCH_SELECTOR).unwrap();
 
         let fake = Arc::new(FakeHarnessAdapter::with_actions([(
@@ -11764,11 +11764,11 @@ mod tests {
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn task_delivery_queue_check_failure_reworks_run_and_unblocks_later_items() {
+    async fn task_delivery_queue_test_failure_reworks_run_and_unblocks_later_items() {
         let (_temp, root) = temp_git_repo();
         let initial_head = GitRepo::require(&root).unwrap().head_sha().unwrap();
         let initial_readme = fs::read_to_string(root.join("README.md")).unwrap();
-        let (store, mut metadata) = completed_workflow_apply_fixture(&root, "queue check change\n");
+        let (store, mut metadata) = completed_workflow_apply_fixture(&root, "queue test change\n");
         let submitted = fs::read(store.final_patch_path()).unwrap();
         let runtime_options = crate::task_options::TaskOptions::default()
             .with_labels(["preserved-runtime-option".to_owned()])
@@ -11795,7 +11795,7 @@ mod tests {
             root.join(".forgra").join("config.json"),
             serde_json::to_string_pretty(&json!({
                 "queue": {
-                    "checks": [
+                    "tests": [
                         ["git", "diff", format!("--output={}", store.final_patch_path()), "--", "absent.txt"],
                         ["git", "diff", "--cached", "--exit-code", "--", "README.md"]
                     ]
@@ -11883,44 +11883,44 @@ mod tests {
             launch_manifest.operation,
             crate::launch_manifest::TuiLaunchOperation::Resume { .. }
         ));
-        for step_id in ["implement", "checks", "git"] {
+        for step_id in ["implement", "tests", "git"] {
             let step = reworked.step(step_id).unwrap();
             assert_eq!(step.status, crate::artifacts::StepStatus::Pending);
             assert!(step.artifact.is_none());
             assert!(step.patch.is_none());
         }
 
-        let check_rework = store
-            .latest_check_rework("implement")
+        let test_rework = store
+            .latest_test_rework("implement")
             .unwrap()
-            .expect("check rework");
-        assert_eq!(check_rework.check_step, "checks");
-        assert_eq!(check_rework.implement_step, "implement");
-        assert!(!check_rework.automatic);
-        let checks: RunChecksResult = serde_json::from_value(check_rework.checks.clone()).unwrap();
-        assert!(!checks.passed);
+            .expect("test rework");
+        assert_eq!(test_rework.tests_step, "tests");
+        assert_eq!(test_rework.implement_step, "implement");
+        assert!(!test_rework.automatic);
+        let tests: RunTestsResult = serde_json::from_value(test_rework.tests.clone()).unwrap();
+        assert!(!tests.passed);
         assert_eq!(
-            checks.commands[1].command,
+            tests.commands[1].command,
             vec!["git", "diff", "--cached", "--exit-code", "--", "README.md"]
         );
-        assert!(checks.commands[1].stdout.contains("queue check change"));
-        assert!(check_rework.feedback.is_empty());
+        assert!(tests.commands[1].stdout.contains("queue test change"));
+        assert!(test_rework.feedback.is_empty());
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn task_delivery_missing_nextest_queue_check_blocks_without_rework() {
+    async fn task_delivery_missing_nextest_queue_test_blocks_without_rework() {
         let (_temp, root) = temp_git_repo();
         let initial_head = GitRepo::require(&root).unwrap().head_sha().unwrap();
         let initial_readme = fs::read_to_string(root.join("README.md")).unwrap();
-        let (store, metadata) = completed_workflow_apply_fixture(&root, "queue check change\n");
-        let check = write_queue_check_script(
+        let (store, metadata) = completed_workflow_apply_fixture(&root, "queue test change\n");
+        let command = write_queue_test_script(
             &root,
             "missing-nextest-check",
             "echo error: no such command: `nextest` 1>&2\r\nexit /b 101".to_owned(),
             "echo 'error: no such command: `nextest`' >&2\nexit 101".to_owned(),
         );
-        write_queue_checks_config(&root, vec![check]);
+        write_queue_tests_config(&root, vec![command]);
         enqueue_task_commit(&root, metadata.id, crate::artifacts::FINAL_PATCH_SELECTOR).unwrap();
         enqueue_git_command(&root, vec!["status".to_owned()], false).unwrap();
 
@@ -11953,7 +11953,7 @@ mod tests {
         );
         assert!(repo.is_clean().unwrap());
         assert_eq!(store.read_metadata().unwrap().status, TaskStatus::Completed);
-        assert!(store.check_reworks_for_step("checks").unwrap().is_empty());
+        assert!(store.test_reworks_for_step("tests").unwrap().is_empty());
 
         let queue_store = QueueStore::new(root.clone());
         let items = queue_store.list_items().unwrap();
@@ -11988,17 +11988,17 @@ mod tests {
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn task_delivery_queue_check_artifacts_redact_command_stdout_stderr() {
+    async fn task_delivery_queue_test_artifacts_redact_command_stdout_stderr() {
         let (_temp, root) = temp_git_repo();
         let (store, metadata) = completed_workflow_apply_fixture(&root, "queue secret check\n");
-        let mut command = write_queue_check_script(
+        let mut command = write_queue_test_script(
             &root,
             "secret-failing-check",
             "echo stdout GITHUB_TOKEN=queue-secret-value\r\necho stderr Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ== 1>&2\r\nexit /b 1".to_owned(),
             "echo 'stdout GITHUB_TOKEN=queue-secret-value'\necho 'stderr Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==' >&2\nexit 1".to_owned(),
         );
         command.push("--api-key=plain-secret-value".to_owned());
-        write_queue_checks_config(&root, vec![command]);
+        write_queue_tests_config(&root, vec![command]);
         enqueue_task_commit(&root, metadata.id, crate::artifacts::FINAL_PATCH_SELECTOR).unwrap();
 
         let report = QueueExecutor::new(root.clone(), HarnessAdapterMap::new())
@@ -12007,12 +12007,12 @@ mod tests {
             .unwrap();
 
         assert_eq!(report.reworked_task_ids, vec![metadata.id]);
-        let check_rework = store
-            .latest_check_rework("implement")
+        let test_rework = store
+            .latest_test_rework("implement")
             .unwrap()
-            .expect("check rework");
-        let checks: RunChecksResult = serde_json::from_value(check_rework.checks.clone()).unwrap();
-        let result = &checks.commands[0];
+            .expect("test rework");
+        let tests: RunTestsResult = serde_json::from_value(test_rework.tests.clone()).unwrap();
+        let result = &tests.commands[0];
         assert!(
             result
                 .command
@@ -12021,13 +12021,13 @@ mod tests {
         );
         assert!(result.stdout.contains("GITHUB_TOKEN=[REDACTED]"));
         assert!(result.stderr.contains("Authorization: Basic [REDACTED]"));
-        let persisted_checks = serde_json::to_string(&check_rework.checks).unwrap();
+        let persisted_tests = serde_json::to_string(&test_rework.tests).unwrap();
         for secret in [
             "plain-secret-value",
             "queue-secret-value",
             "QWxhZGRpbjpvcGVuIHNlc2FtZQ==",
         ] {
-            assert!(!persisted_checks.contains(secret), "{persisted_checks}");
+            assert!(!persisted_tests.contains(secret), "{persisted_tests}");
         }
 
         let queue_store = QueueStore::new(root.clone());
@@ -12050,10 +12050,10 @@ mod tests {
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn task_delivery_queue_check_failure_stops_after_rework_when_requested() {
+    async fn task_delivery_queue_test_failure_stops_after_rework_when_requested() {
         let (_temp, root) = temp_git_repo();
-        let (store, metadata) = completed_workflow_apply_fixture(&root, "queue check change\n");
-        write_queue_checks_config(
+        let (store, metadata) = completed_workflow_apply_fixture(&root, "queue test change\n");
+        write_queue_tests_config(
             &root,
             vec![vec![
                 "git".to_owned(),
@@ -12104,16 +12104,16 @@ mod tests {
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn task_delivery_failed_queue_check_target_mutation_blocks_queue() {
+    async fn task_delivery_failed_queue_test_target_mutation_blocks_queue() {
         let (_temp, root) = temp_git_repo();
         let initial_head = GitRepo::require(&root).unwrap().head_sha().unwrap();
-        let (store, metadata) = completed_workflow_apply_fixture(&root, "queue check change\n");
-        let check = mutate_target_readme_and_fail_check(
+        let (store, metadata) = completed_workflow_apply_fixture(&root, "queue test change\n");
+        let command = mutate_target_readme_and_fail_command(
             &root,
             "mutate-target-and-fail-check",
             "target check mutation",
         );
-        write_queue_checks_config(&root, vec![check]);
+        write_queue_tests_config(&root, vec![command]);
         enqueue_task_commit(&root, metadata.id, crate::artifacts::FINAL_PATCH_SELECTOR).unwrap();
         enqueue_git_command(&root, vec!["status".to_owned()], false).unwrap();
 
@@ -12173,16 +12173,16 @@ mod tests {
     }
 
     #[test]
-    fn queue_check_failure_classifies_missing_nextest_as_infrastructure() {
-        let checks = failed_queue_checks(
+    fn queue_test_failure_classifies_missing_nextest_as_infrastructure() {
+        let tests = failed_queue_tests(
             vec!["cargo", "nextest", "run"],
             Some(101),
             "",
             "error: no such command: `nextest`\n\nhelp: a command with a similar name exists: `test`",
         );
 
-        match classify_queue_check_failure(&checks) {
-            Some(QueueCheckFailureClassification::Infrastructure { reason }) => {
+        match classify_queue_test_failure(&tests) {
+            Some(QueueTestFailureClassification::Infrastructure { reason }) => {
                 assert!(reason.contains("nextest"), "{reason}");
             }
             other => panic!("expected infrastructure classification, got {other:?}"),
@@ -12190,16 +12190,35 @@ mod tests {
     }
 
     #[test]
-    fn queue_check_failure_classifies_timeout_as_infrastructure() {
-        let checks = failed_queue_checks(
+    fn historical_queue_tests_classify_infrastructure_with_exit_codes() {
+        assert_eq!(
+            serde_json::from_str::<QueuePhase>(r#""checks""#).unwrap(),
+            QueuePhase::Tests
+        );
+        assert_eq!(serde_json::to_value(QueuePhase::Tests).unwrap(), "tests");
+        for message in [
+            "failed to launch queue check",
+            "queue checks timed out after 2 seconds",
+        ] {
+            let result = failed_queue_tests(vec!["tool"], Some(1), "", message);
+            assert!(matches!(
+                classify_queue_test_failure(&result),
+                Some(QueueTestFailureClassification::Infrastructure { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn queue_test_failure_classifies_timeout_as_infrastructure() {
+        let tests = failed_queue_tests(
             vec!["cargo", "nextest", "run"],
             None,
             "",
-            "queue checks timed out after 1 seconds",
+            "queue tests timed out after 1 seconds",
         );
 
-        match classify_queue_check_failure(&checks) {
-            Some(QueueCheckFailureClassification::Infrastructure { reason }) => {
+        match classify_queue_test_failure(&tests) {
+            Some(QueueTestFailureClassification::Infrastructure { reason }) => {
                 assert!(reason.contains("timed out"), "{reason}");
             }
             other => panic!("expected infrastructure classification, got {other:?}"),
@@ -12207,36 +12226,36 @@ mod tests {
     }
 
     #[test]
-    fn queue_check_failure_classifies_launch_failure_as_infrastructure() {
-        let checks = failed_queue_checks(
+    fn queue_test_failure_classifies_launch_failure_as_infrastructure() {
+        let tests = failed_queue_tests(
             vec!["missing-check-binary"],
             None,
             "",
-            "failed to launch queue check 'missing-check-binary': program not found",
+            "failed to launch queue test 'missing-check-binary': program not found",
         );
 
         assert!(matches!(
-            classify_queue_check_failure(&checks),
-            Some(QueueCheckFailureClassification::Infrastructure { .. })
+            classify_queue_test_failure(&tests),
+            Some(QueueTestFailureClassification::Infrastructure { .. })
         ));
     }
 
     #[test]
-    fn queue_check_failure_classifies_validation_failures_as_code() {
+    fn queue_test_failure_classifies_validation_failures_as_code() {
         let cases = [
-            failed_queue_checks(
+            failed_queue_tests(
                 vec!["cargo", "fmt", "--check"],
                 Some(1),
                 "Diff in src/lib.rs:1:\n",
                 "",
             ),
-            failed_queue_checks(
+            failed_queue_tests(
                 vec!["cargo", "clippy", "--all-targets", "--", "-D", "warnings"],
                 Some(101),
                 "",
                 "error: this lint should be fixed\n",
             ),
-            failed_queue_checks(
+            failed_queue_tests(
                 vec!["cargo", "nextest", "run"],
                 Some(100),
                 "test failing_test ... FAILED\n",
@@ -12244,18 +12263,18 @@ mod tests {
             ),
         ];
 
-        for checks in cases {
+        for tests in cases {
             assert_eq!(
-                classify_queue_check_failure(&checks),
-                Some(QueueCheckFailureClassification::Code)
+                classify_queue_test_failure(&tests),
+                Some(QueueTestFailureClassification::Code)
             );
         }
     }
 
     #[tokio::test]
-    async fn queue_check_timeout_is_failed_check_result() {
+    async fn queue_test_timeout_is_failed_test_result() {
         let (_temp, root) = temp_git_repo();
-        let check = write_queue_check_script(
+        let command = write_queue_test_script(
             &root,
             "hanging-queue-check",
             "ping -n 6 127.0.0.1 >nul\r\nexit /b 0".to_owned(),
@@ -12263,8 +12282,8 @@ mod tests {
         );
         let config = ForgraConfig {
             queue: crate::harness_config::QueueConfig {
-                checks: vec![check.clone()],
-                check_timeout_seconds: 1,
+                tests: vec![command.clone()],
+                test_timeout_seconds: 1,
             },
             ..ForgraConfig::default()
         };
@@ -12280,35 +12299,35 @@ mod tests {
             },
         );
 
-        let checks = executor
-            .run_queue_checks_collect(&mut item, &root, &config)
+        let tests = executor
+            .run_queue_tests_collect(&mut item, &root, &config)
             .await
             .unwrap();
 
-        assert!(!checks.passed);
-        assert_eq!(checks.commands.len(), 1);
-        assert_eq!(checks.commands[0].command, check);
-        assert_eq!(checks.commands[0].status_code, None);
-        assert!(!checks.commands[0].success);
+        assert!(!tests.passed);
+        assert_eq!(tests.commands.len(), 1);
+        assert_eq!(tests.commands[0].command, command);
+        assert_eq!(tests.commands[0].status_code, None);
+        assert!(!tests.commands[0].success);
         assert!(
-            checks.commands[0]
+            tests.commands[0]
                 .stderr
-                .contains("queue checks timed out after 1 seconds")
+                .contains("queue tests timed out after 1 seconds")
         );
         assert!(matches!(
-            classify_queue_check_failure(&checks),
-            Some(QueueCheckFailureClassification::Infrastructure { .. })
+            classify_queue_test_failure(&tests),
+            Some(QueueTestFailureClassification::Infrastructure { .. })
         ));
     }
 
     #[tokio::test]
-    async fn queue_check_launch_failure_is_failed_check_result() {
+    async fn queue_test_launch_failure_is_failed_test_result() {
         let (_temp, root) = temp_git_repo();
         let command = vec!["forgra-definitely-missing-queue-check".to_owned()];
         let config = ForgraConfig {
             queue: crate::harness_config::QueueConfig {
-                checks: vec![command.clone()],
-                check_timeout_seconds: 30,
+                tests: vec![command.clone()],
+                test_timeout_seconds: 30,
             },
             ..ForgraConfig::default()
         };
@@ -12324,19 +12343,19 @@ mod tests {
             },
         );
 
-        let checks = executor
-            .run_queue_checks_collect(&mut item, &root, &config)
+        let tests = executor
+            .run_queue_tests_collect(&mut item, &root, &config)
             .await
             .unwrap();
 
-        assert!(!checks.passed);
-        assert_eq!(checks.commands.len(), 1);
-        assert_eq!(checks.commands[0].command, command);
-        assert_eq!(checks.commands[0].status_code, None);
-        assert!(checks.commands[0].stderr.contains("failed to launch"));
+        assert!(!tests.passed);
+        assert_eq!(tests.commands.len(), 1);
+        assert_eq!(tests.commands[0].command, command);
+        assert_eq!(tests.commands[0].status_code, None);
+        assert!(tests.commands[0].stderr.contains("failed to launch"));
         assert!(matches!(
-            classify_queue_check_failure(&checks),
-            Some(QueueCheckFailureClassification::Infrastructure { .. })
+            classify_queue_test_failure(&tests),
+            Some(QueueTestFailureClassification::Infrastructure { .. })
         ));
     }
 
@@ -12431,7 +12450,7 @@ mod tests {
                 "implement",
                 &json!({
                     "summary": "implementation complete",
-                    "validation_summary": "queued checks not run",
+                    "validation_summary": "queued tests not run",
                     "changed_files": ["README.md"],
                     "file_line_stats": null,
                     "patch_artifact": "02-implement/patch.patch"
@@ -12549,7 +12568,7 @@ mod tests {
         assert!(
             resolver_request
                 .prompt
-                .contains("Validation summary: queued checks not run")
+                .contains("Validation summary: queued tests not run")
         );
         assert!(
             resolver_request
@@ -12807,14 +12826,14 @@ mod tests {
         });
         store.replace_metadata(&metadata).unwrap();
         let marker = root.join(".forgra").join("remove-nested-once.marker");
-        let check = remove_nested_target_once_check(
+        let command = remove_nested_target_once_command(
             &root,
             "remove-nested-once-check",
             &marker,
             "pkg",
             "pkg/README.md",
         );
-        write_queue_checks_config(&root, vec![check]);
+        write_queue_tests_config(&root, vec![command]);
         enqueue_task_commit(&root, metadata.id, crate::artifacts::FINAL_PATCH_SELECTOR).unwrap();
 
         let fake = Arc::new(FakeHarnessAdapter::with_actions([(
@@ -13087,7 +13106,7 @@ mod tests {
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn queue_check_out_of_scope_resolver_edit_blocks_before_target_apply() {
+    async fn queue_test_out_of_scope_resolver_edit_blocks_before_target_apply() {
         let (_temp, root) = temp_git_repo();
         let (_store, metadata) = completed_task_delivery_fixture(&root, "run side\n");
         fs::write(root.join("README.md"), "target side\n").unwrap();
@@ -13098,7 +13117,7 @@ mod tests {
             &config_path,
             serde_json::to_string_pretty(&json!({
                 "queue": {
-                    "checks": [[
+                    "tests": [[
                         "git",
                         "mv",
                         "-f",
@@ -14018,13 +14037,13 @@ mod tests {
         crate::git::run_git_checked_at(&remote_work, ["push", "origin", branch.as_str()]).unwrap();
     }
 
-    fn write_queue_checks_config(root: &Utf8Path, checks: Vec<Vec<String>>) {
+    fn write_queue_tests_config(root: &Utf8Path, tests: Vec<Vec<String>>) {
         fs::create_dir_all(root.join(".forgra")).unwrap();
         fs::write(
             root.join(".forgra").join("config.json"),
             serde_json::to_string_pretty(&json!({
                 "queue": {
-                    "checks": checks
+                    "tests": tests
                 }
             }))
             .unwrap(),
@@ -14032,16 +14051,16 @@ mod tests {
         .unwrap();
     }
 
-    fn failed_queue_checks(
+    fn failed_queue_tests(
         command: Vec<&str>,
         status_code: Option<i32>,
         stdout: &str,
         stderr: &str,
-    ) -> RunChecksResult {
-        RunChecksResult {
+    ) -> RunTestsResult {
+        RunTestsResult {
             passed: false,
-            summary: "1 of 1 queue check(s) failed".to_owned(),
-            commands: vec![CheckCommandResult {
+            summary: "1 of 1 queue test command(s) failed".to_owned(),
+            commands: vec![TestCommandResult {
                 command: command.into_iter().map(str::to_owned).collect(),
                 status_code,
                 success: false,
@@ -14051,13 +14070,13 @@ mod tests {
         }
     }
 
-    fn write_queue_check_script(
+    fn write_queue_test_script(
         root: &Utf8Path,
         name: &str,
         windows_body: String,
         unix_body: String,
     ) -> Vec<String> {
-        let dir = root.join(".forgra").join("test-checks");
+        let dir = root.join(".forgra").join("test-tests");
         fs::create_dir_all(&dir).unwrap();
         if cfg!(windows) {
             let path = dir.join(format!("{name}.cmd"));
@@ -14070,8 +14089,8 @@ mod tests {
         }
     }
 
-    fn assert_target_clean_and_print_cwd_check(root: &Utf8Path, name: &str) -> Vec<String> {
-        write_queue_check_script(
+    fn assert_target_clean_and_print_cwd_command(root: &Utf8Path, name: &str) -> Vec<String> {
+        write_queue_test_script(
             root,
             name,
             format!(
@@ -14093,8 +14112,8 @@ mod tests {
         )
     }
 
-    fn print_working_directory_check(root: &Utf8Path, name: &str) -> Vec<String> {
-        write_queue_check_script(
+    fn print_working_directory_command(root: &Utf8Path, name: &str) -> Vec<String> {
+        write_queue_test_script(
             root,
             name,
             "cd\r\nexit /b 0".to_owned(),
@@ -14102,7 +14121,7 @@ mod tests {
         )
     }
 
-    fn remove_nested_target_once_check(
+    fn remove_nested_target_once_command(
         root: &Utf8Path,
         name: &str,
         marker: &Utf8Path,
@@ -14111,7 +14130,7 @@ mod tests {
     ) -> Vec<String> {
         fs::create_dir_all(marker.parent().unwrap()).unwrap();
         let removed_dir = root.join(relative_dir);
-        write_queue_check_script(
+        write_queue_test_script(
             root,
             name,
             format!(
@@ -14143,14 +14162,14 @@ mod tests {
         )
     }
 
-    fn mutate_rehearsal_file_check(
+    fn mutate_rehearsal_file_command(
         root: &Utf8Path,
         name: &str,
         path: &str,
         contents: &str,
     ) -> Vec<String> {
         let line = contents.trim_end_matches(['\r', '\n']);
-        write_queue_check_script(
+        write_queue_test_script(
             root,
             name,
             format!("echo {line}>\"{path}\"\r\nexit /b 0"),
@@ -14162,14 +14181,14 @@ mod tests {
         )
     }
 
-    fn mutate_target_readme_and_fail_check(
+    fn mutate_target_readme_and_fail_command(
         root: &Utf8Path,
         name: &str,
         contents: &str,
     ) -> Vec<String> {
         let line = contents.trim_end_matches(['\r', '\n']);
         let target_path = root.join("README.md");
-        write_queue_check_script(
+        write_queue_test_script(
             root,
             name,
             format!("echo {line}>\"{target_path}\"\r\nexit /b 1"),
@@ -14449,19 +14468,19 @@ mod tests {
                     PermissionPosture::WorkspaceWrite,
                 )
                 .unwrap(),
-                Step::tool::<RunChecksResult>(
-                    "checks",
-                    ToolSpec::RunChecks { commands: vec![] },
+                Step::tool::<RunTestsResult>(
+                    "tests",
+                    ToolSpec::RunTests { commands: vec![] },
                     vec!["implement".to_owned()],
                     StepMode::ReadOnly,
                 )
                 .unwrap(),
                 Step::git_tool(
                     "git",
-                    "checks",
+                    "tests",
                     vec![],
                     "workflow.plan_implement_review.git",
-                    vec!["implement".to_owned(), "checks".to_owned()],
+                    vec!["implement".to_owned(), "tests".to_owned()],
                     Duration::from_secs(1),
                 )
                 .unwrap(),

@@ -71,28 +71,29 @@ use crate::rate_limits::{
 };
 use crate::registry::WorkflowRegistry;
 use crate::skills::{PinnedSkillSource, SkillRegistry, validate_skill_name};
-use crate::task_checks::{
-    CheckCommandProgress, CheckRunOptions, DEFAULT_CHECK_TIMEOUT, TaskCheckReworkOutcome,
-    TaskCheckReworkRequest, classify_failed_check, failed_checks_delivery_queue_warning,
-    prepare_task_check_rework, recover_pending_delivery_rework, run_check_commands,
-};
 use crate::task_dependencies::{
     DEPENDENCY_POLL_INTERVAL, evaluate_task_dependencies, validate_task_dependencies,
 };
 use crate::task_options::restore_task_options;
+use crate::task_tests::{
+    DEFAULT_TEST_TIMEOUT, TaskTestReworkOutcome, TaskTestReworkRequest, TestCommandProgress,
+    TestRunOptions, classify_failed_test, failed_tests_delivery_queue_warning,
+    prepare_task_test_rework, recover_pending_delivery_rework, run_test_commands,
+};
 use crate::task_titles::{first_compact_title, plan_title_from_markdown};
 use crate::user_questions::{
-    QueuedUserQuestion, read_queued_user_question, reconcile_queued_user_question,
+    QueuedUserQuestion, read_queued_user_question, reconcile_question_for_step,
+    reconcile_queued_user_question,
 };
 #[cfg(test)]
-use crate::workflows::types::CheckCommandResult;
+use crate::workflows::types::TestCommandResult;
 use crate::workflows::types::{
     AuditCodebaseModulesResult, AuditCodebasePromptResult, AuditCodebaseSummaryResult,
     AuditConfidence, CollectPatchResult, CommitMessage, ConflictBlockerKind,
     ConflictResolutionResult, FeatureSuggestionsResult, FinalWorkflowResult, ForEachItemsResult,
     GateResult, GitConflictResolutionCheckpoint, HarnessImageAttachment, HarnessKind, HarnessRole,
     ImplementationFileLineStats, LegacyReviewResult, PermissionPosture, ResearchEvidenceKind,
-    ResearchStatus, ReviewArtifact, ReviewResult, ReviewVerdict, RunChecksResult, Step,
+    ResearchStatus, ReviewArtifact, ReviewResult, ReviewVerdict, RunTestsResult, Step,
     StepArtifactFormat, StepAutomationMode, StepCheckpointKind, StepKind, StepMode, ToolSpec,
     UserQuestion, UserQuestionOption, UserQuestionPresentation, WorkflowGraph, WorkflowInput,
     feature_suggestion_title_key, validate_conflict_resolution_contract,
@@ -144,7 +145,7 @@ pub(crate) fn historical_auto_learn_test_graph() -> WorkflowGraph {
     let docs_only_paths = ["AGENTS.md", "CLAUDE.md", "docs/**/*.md"]
         .map(str::to_owned)
         .to_vec();
-    let checks = vec![vec![
+    let tests = vec![vec![
         "git".to_owned(),
         "diff".to_owned(),
         "--check".to_owned(),
@@ -165,22 +166,22 @@ pub(crate) fn historical_auto_learn_test_graph() -> WorkflowGraph {
     .with_allowed_changed_paths(docs_only_paths.clone());
     auto_learn.output_schema["title"] = Value::String("AutoLearnResult".to_owned());
 
-    let checks_step = Step::tool::<RunChecksResult>(
-        "checks",
-        ToolSpec::RunChecks {
-            commands: checks.clone(),
+    let tests_step = Step::tool::<RunTestsResult>(
+        "tests",
+        ToolSpec::RunTests {
+            commands: tests.clone(),
         },
         vec!["auto_learn".to_owned()],
         StepMode::ReadOnly,
     )
-    .expect("historical auto-learn checks step is valid")
+    .expect("historical auto-learn tests step is valid")
     .with_description("Validate the docs patch has no whitespace errors")
     .with_timeout(Duration::from_secs(30 * 60));
     let review = Step::harness::<LegacyReviewResult>(
         "review",
         HarnessKind::Codex,
         "workflow.__auto_learn.review",
-        vec!["auto_learn".to_owned(), "checks".to_owned()],
+        vec!["auto_learn".to_owned(), "tests".to_owned()],
         StepMode::ReadOnly,
         Duration::ZERO,
         PermissionPosture::ReadOnly,
@@ -190,12 +191,12 @@ pub(crate) fn historical_auto_learn_test_graph() -> WorkflowGraph {
     .with_harness_role(HarnessRole::WorkflowReview);
     let git = Step::git_tool(
         "git",
-        "checks",
-        checks,
+        "tests",
+        tests,
         "workflow.__auto_learn.git",
         vec![
             "auto_learn".to_owned(),
-            "checks".to_owned(),
+            "tests".to_owned(),
             "review".to_owned(),
         ],
         Duration::ZERO,
@@ -205,7 +206,7 @@ pub(crate) fn historical_auto_learn_test_graph() -> WorkflowGraph {
     .with_allowed_changed_paths(docs_only_paths);
 
     WorkflowGraph::builder()
-        .steps([auto_learn, checks_step, review, git])
+        .steps([auto_learn, tests_step, review, git])
         .final_step("git")
         .build()
         .expect("historical auto-learn graph is valid")
@@ -238,12 +239,49 @@ pub(crate) use self::types::SubtaskGroupExecutionMode;
 pub use self::types::{PreparedSubtaskGroup, SubtaskSpec, TaskControl, TaskEvent, TaskOutcome};
 pub use crate::task_options::{StepHarnessOverride, StepSkillOverride, TaskOptions};
 
-fn effective_prepared_graph(
-    _workflow_id: &str,
-    graph: WorkflowGraph,
-    _options: &TaskOptions,
-) -> Result<WorkflowGraph> {
-    Ok(graph)
+fn workflow_tests_step(graph: &WorkflowGraph) -> Option<&Step> {
+    let mut tools = graph
+        .steps()
+        .iter()
+        .filter(|step| matches!(step.tool_spec(), Some(ToolSpec::RunTests { .. })));
+    let mut named = tools
+        .clone()
+        .filter(|step| matches!(step.id.as_str(), "tests" | "checks"));
+    match (named.next(), named.next()) {
+        (Some(step), None) => Some(step),
+        (Some(_), Some(_)) => {
+            let mut references =
+                graph
+                    .steps()
+                    .iter()
+                    .filter_map(|step| match step.tool_spec()? {
+                        ToolSpec::Git { tests_step, .. } => Some(tests_step.as_str()),
+                        _ => None,
+                    });
+            let id = references.next()?;
+            if !references.all(|other| other == id) {
+                return None;
+            }
+            tools.find(|step| step.id == id && matches!(id, "tests" | "checks"))
+        }
+        _ => {
+            let step = tools.next()?;
+            tools.next().is_none().then_some(step)
+        }
+    }
+}
+
+fn prepared_options(
+    workflow_id: &str,
+    graph: &WorkflowGraph,
+    mut options: TaskOptions,
+) -> TaskOptions {
+    if workflow_id == "plan_implement_review"
+        && let Some(step) = workflow_tests_step(graph)
+    {
+        options.align_tests_step(&step.id);
+    }
+    options
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,7 +315,7 @@ const TASK_WORKTREE_STEP_ID: &str = "run";
 const RETRY_PREFLIGHT_PATCH: &str = "retry-preflight.patch";
 const GIT_CONFLICT_RESULT_FILE: &str = "conflict_resolution_result.json";
 const GIT_CONFLICT_CONTINUATION_FILE: &str = "conflict_resolution_continuation.json";
-const GIT_POST_CONFLICT_CHECKS_FILE: &str = "post_conflict_checks.json";
+const GIT_POST_CONFLICT_TESTS_FILE: &str = "post_conflict_tests.json";
 const WORKTREE_REFRESH_GIT_APPLY_LOG: &str = "worktree_refresh_git_apply.log";
 const WORKTREE_REFRESH_CONFLICT_PROMPT_FILE: &str =
     "worktree_refresh_conflict_resolution_prompt.md";
@@ -1083,10 +1121,10 @@ impl StepLogBuffer {
         self.push_stderr(&redact_secrets(&output.stderr));
     }
 
-    fn push_checks(&mut self, checks: &RunChecksResult) {
-        self.push_stdout(&format!("{}\n", checks.summary));
-        for result in &checks.commands {
-            self.append_stdout_log(&format!("check: {}\n", result.command.join(" ")));
+    fn push_tests(&mut self, tests: &RunTestsResult) {
+        self.push_stdout(&format!("{}\n", tests.summary));
+        for result in &tests.commands {
+            self.append_stdout_log(&format!("test: {}\n", result.command.join(" ")));
             self.append_stdout_log(&result.stdout);
             self.append_stderr_log(&result.stderr);
         }
@@ -1924,7 +1962,7 @@ impl TaskRunner {
     ) -> Result<TaskOutcome> {
         let workflow = self.registry.require(workflow_id)?;
         let graph = workflow.graph(&input)?;
-        let graph = effective_prepared_graph(workflow_id, graph, &options)?;
+        let options = prepared_options(workflow_id, &graph, options);
         let target = normalize_existing_dir(&input.target, "target")?;
         let repo = prepare_target(&target)?;
         let repo_root = repo.root.clone();
@@ -2009,7 +2047,7 @@ impl TaskRunner {
     ) -> Result<TaskOutcome> {
         let workflow = self.registry.require(workflow_id)?;
         let graph = workflow.graph(&input)?;
-        let graph = effective_prepared_graph(workflow_id, graph, &options)?;
+        let options = prepared_options(workflow_id, &graph, options);
         let target = normalize_existing_dir(&input.target, "target")?;
         let repo = prepare_target(&target)?;
         let settings = load_graph_execution_settings(&repo.root, &repo.root)?;
@@ -2190,7 +2228,7 @@ impl TaskRunner {
     ) -> Result<TaskOutcome> {
         let workflow = self.registry.require(workflow_id)?;
         let graph = workflow.graph(&input)?;
-        let graph = effective_prepared_graph(workflow_id, graph, &options)?;
+        let options = prepared_options(workflow_id, &graph, options);
         let target = normalize_existing_dir(&input.target, "target")?;
         let repo = prepare_target(&target)?;
         let storage_base = match storage_base {
@@ -2255,8 +2293,9 @@ impl TaskRunner {
         metadata.set_backlog_workflow(workflow_id);
         let graph = match metadata.graph.take() {
             Some(graph) => graph,
-            None => effective_prepared_graph(workflow_id, workflow.graph(&input)?, &options)?,
+            None => workflow.graph(&input)?,
         };
+        let options = prepared_options(workflow_id, &graph, options);
 
         metadata.target = target;
         metadata.input = Some(input);
@@ -2530,6 +2569,7 @@ impl TaskRunner {
     ) -> Result<TaskOutcome> {
         let execution_store = ArtifactStore::find_from(base, task_id)?;
         let _execution_lock = execution_store.acquire_execution_lock()?;
+        require_saved_step(&execution_store.read_metadata()?, step_id)?;
         let (store, mut metadata, graph, repo) =
             self.load_existing_workflow(base, task_id, &control)?;
         let settings = load_graph_execution_settings(&repo.root, base)?;
@@ -2545,16 +2585,16 @@ impl TaskRunner {
         }
         let recover_original_patch_step =
             explicit_git_retry_original_patch_step(&store, &metadata, &graph, step_id);
-        let effective_retry_step = match prepare_task_check_rework(
+        let effective_retry_step = match prepare_task_test_rework(
             &store,
             &mut metadata,
             &graph,
-            TaskCheckReworkRequest::ExplicitRetry {
+            TaskTestReworkRequest::ExplicitRetry {
                 requested_step: step_id,
             },
         )? {
-            TaskCheckReworkOutcome::Applied(rework) => rework.implement_step,
-            TaskCheckReworkOutcome::NotApplicable => {
+            TaskTestReworkOutcome::Applied(rework) => rework.implement_step,
+            TaskTestReworkOutcome::NotApplicable => {
                 if metadata.compact_implementation_rework()
                     && graph.step(step_id).is_some_and(|step| {
                         step.harness_role == Some(HarnessRole::WorkflowImplement)
@@ -2569,7 +2609,7 @@ impl TaskRunner {
                 step.reset_for_retry();
                 step_id.to_owned()
             }
-            outcome => bail!("unexpected explicit check-rework outcome: {outcome:?}"),
+            outcome => bail!("unexpected explicit test-rework outcome: {outcome:?}"),
         };
         let metadata_target = metadata.target.clone();
         if reconcile_pinned_skill_sources(
@@ -4315,19 +4355,19 @@ impl TaskRunner {
             }
 
             let (value, block) = match tool {
-                ToolSpec::RunChecks { commands } => {
+                ToolSpec::RunTests { commands } => {
                     let commands = options
                         .run_options
-                        .run_check_commands_for_step(&step.id)
+                        .run_test_commands_for_step(&step.id)
                         .unwrap_or(commands);
                     let read_only_snapshot = read_only_worktree_snapshot(step, run_worktree)?;
-                    let result = run_check_commands(
+                    let result = run_test_commands(
                         &cwd,
                         commands,
                         &control.cancellation_token,
                         &options.project_environment,
-                        CheckRunOptions::workflow(step_timeout_or_default(step)),
-                        check_progress_recorder(store, control, &step.id, attempt)?,
+                        TestRunOptions::workflow(step_timeout_or_default(step)),
+                        test_progress_recorder(store, control, &step.id, attempt)?,
                     )
                     .await;
                     let attempt = metadata
@@ -4353,7 +4393,7 @@ impl TaskRunner {
                     if failed {
                         let automatic = options.run_options.resolved_step_automation(step)
                             == StepAutomationMode::Automatic;
-                        return handle_failed_checks_step(step, graph, store, metadata, automatic);
+                        return handle_failed_tests_step(step, graph, store, metadata, automatic);
                     }
                     return handle_completed_step(
                         step,
@@ -4393,25 +4433,25 @@ impl TaskRunner {
                 ToolSpec::FinalizeResult {
                     patch_artifact,
                     commit_intent_artifact,
-                    checks_artifact,
+                    tests_artifact,
                     summary_artifact,
                 } => {
                     let result = finalize_result_artifact(
                         store,
                         patch_artifact,
                         commit_intent_artifact,
-                        checks_artifact.as_deref(),
+                        tests_artifact.as_deref(),
                         summary_artifact.as_deref(),
                     )?;
-                    (serde_json::to_value(result)?, None)
+                    (finalizer_output(result, &step.output_schema)?, None)
                 }
                 ToolSpec::Git {
-                    checks_step,
+                    tests_step,
                     commands,
                 } => {
                     let commands = options
                         .run_options
-                        .run_check_commands_for_step(checks_step)
+                        .run_test_commands_for_step(tests_step)
                         .unwrap_or(commands);
                     return self
                         .execute_git_tool_step(
@@ -4424,7 +4464,7 @@ impl TaskRunner {
                             options,
                             run_worktree,
                             process_cwd,
-                            checks_step,
+                            tests_step,
                             commands,
                             resume_git_conflict_continuation,
                             resume_running_tool_step,
@@ -4463,8 +4503,8 @@ impl TaskRunner {
         options: &'a GraphExecutionOptions,
         cwd: &'a Utf8Path,
         process_cwd: &'a Utf8Path,
-        check_step_id: &'a str,
-        check_commands: &'a [Vec<String>],
+        tests_step_id: &'a str,
+        test_commands: &'a [Vec<String>],
         resume_conflict_continuation: bool,
         resume_running_step: bool,
     ) -> Pin<Box<dyn Future<Output = Result<StepDisposition>> + Send + 'a>> {
@@ -4735,16 +4775,16 @@ impl TaskRunner {
 
             if resolved_conflicts {
                 logs.flush_attempt_transcript(store, &step.id, attempt)?;
-                let checks = run_check_commands(
+                let tests = run_test_commands(
                     process_cwd,
-                    check_commands,
+                    test_commands,
                     &control.cancellation_token,
                     &options.project_environment,
-                    CheckRunOptions::workflow(step_timeout_or_default(step)),
-                    check_progress_recorder(store, control, &step.id, attempt)?,
+                    TestRunOptions::workflow(step_timeout_or_default(step)),
+                    test_progress_recorder(store, control, &step.id, attempt)?,
                 )
                 .await?;
-                logs.push_checks(&checks);
+                logs.push_tests(&tests);
                 logs.flush_attempt_transcript(store, &step.id, attempt)?;
                 if let Some(sequence) = conflict_resolution_execution_sequence {
                     record_conflict_resolution_json_artifact(
@@ -4752,8 +4792,8 @@ impl TaskRunner {
                         metadata,
                         &step.id,
                         sequence,
-                        GIT_POST_CONFLICT_CHECKS_FILE,
-                        &checks,
+                        GIT_POST_CONFLICT_TESTS_FILE,
+                        &tests,
                         StepAuxiliaryArtifactKind::Output,
                     )?;
                 } else {
@@ -4761,20 +4801,20 @@ impl TaskRunner {
                         store,
                         metadata,
                         &step.id,
-                        GIT_POST_CONFLICT_CHECKS_FILE,
-                        &checks,
+                        GIT_POST_CONFLICT_TESTS_FILE,
+                        &tests,
                         StepAuxiliaryArtifactKind::Output,
                     )?;
                 }
-                if !checks.passed {
+                if !tests.passed {
                     store.write_logs(&step.id, &logs.stdout, &logs.stderr)?;
-                    return handle_post_conflict_failed_checks(
+                    return handle_post_conflict_failed_tests(
                         graph,
                         store,
                         metadata,
                         &options.run_options,
-                        check_step_id,
-                        &checks,
+                        tests_step_id,
+                        &tests,
                     );
                 }
             }
@@ -4893,7 +4933,7 @@ impl TaskRunner {
             cwd,
             ConflictResolutionPromptInput {
                 title: "Resolve git apply conflicts while refreshing this Forgra workflow task worktree.",
-                scope: "Only edit conflicted paths or paths touched by the retained task patch. Do not run workflow checks.",
+                scope: "Only edit conflicted paths or paths touched by the retained task patch. Do not run workflow tests.",
                 source_context: Some(&source_context),
                 task_context: Some(&task_context),
                 target_head,
@@ -4953,7 +4993,7 @@ impl TaskRunner {
             cwd,
             ConflictResolutionPromptInput {
                 title: "Resolve git apply conflicts before this Forgra workflow implement step runs.",
-                scope: "Only edit conflicted paths or paths touched by the implementation patch. Do not run workflow checks.",
+                scope: "Only edit conflicted paths or paths touched by the implementation patch. Do not run workflow tests.",
                 source_context: Some(&source_context),
                 task_context: Some(&task_context),
                 target_head,
@@ -6550,7 +6590,7 @@ fn review_rework_implement_step(graph: &WorkflowGraph, review_step: &Step) -> Re
         })
 }
 
-fn handle_failed_checks_step(
+fn handle_failed_tests_step(
     step: &Step,
     graph: &WorkflowGraph,
     store: &ArtifactStore,
@@ -6558,24 +6598,24 @@ fn handle_failed_checks_step(
     automatic: bool,
 ) -> Result<StepDisposition> {
     if automatic {
-        match prepare_task_check_rework(
+        match prepare_task_test_rework(
             store,
             metadata,
             graph,
-            TaskCheckReworkRequest::AutomaticFailure {
-                check_step: &step.id,
+            TaskTestReworkRequest::AutomaticFailure {
+                tests_step: &step.id,
             },
         )? {
-            TaskCheckReworkOutcome::Applied(rework) => {
+            TaskTestReworkOutcome::Applied(rework) => {
                 return Ok(StepDisposition::ReworkFrom(rework.implement_step));
             }
-            TaskCheckReworkOutcome::AutomaticBudgetExhausted(_) => {
-                let prompt = failed_checks_checkpoint_prompt(
+            TaskTestReworkOutcome::AutomaticBudgetExhausted(_) => {
+                let prompt = failed_tests_checkpoint_prompt(
                     store,
                     metadata,
                     graph,
                     &step.id,
-                    "Workflow checks failed. Continue to accept the failed checks artifact, retry/rework, or stop the task.",
+                    "Workflow tests failed. Continue to accept the failed tests artifact, retry/rework, or stop the task.",
                 );
                 reset_descendant_steps_after_checkpoint(store, metadata, graph, &step.id)?;
                 return queue_checkpoint(
@@ -6586,14 +6626,14 @@ fn handle_failed_checks_step(
                     checkpoint_presentation(step),
                 );
             }
-            TaskCheckReworkOutcome::NotApplicable => {
+            TaskTestReworkOutcome::NotApplicable => {
                 let prior_automatic_retries = store
                     .failure_retries_for_step(&step.id)?
                     .into_iter()
                     .filter(|retry| retry.automatic)
                     .count();
                 if prior_automatic_retries == 0 {
-                    store.append_failure_retry(&step.id, "", "workflow checks failed", true)?;
+                    store.append_failure_retry(&step.id, "", "workflow tests failed", true)?;
                     metadata.update_step(&step.id, |step_meta| {
                         step_meta.reset_for_retry();
                     })?;
@@ -6604,12 +6644,12 @@ fn handle_failed_checks_step(
             }
         }
     }
-    let base_prompt = if classify_failed_check(store, graph, &step.id)?.is_some() {
-        "Workflow checks failed. Continue to accept the failed checks artifact, retry/rework, or stop the task."
+    let base_prompt = if classify_failed_test(store, graph, &step.id)?.is_some() {
+        "Workflow tests failed. Continue to accept the failed tests artifact, retry/rework, or stop the task."
     } else {
-        "Workflow checks failed. Continue to accept the failed checks artifact, retry checks, or stop the task."
+        "Workflow tests failed. Continue to accept the failed tests artifact, retry tests, or stop the task."
     };
-    let prompt = failed_checks_checkpoint_prompt(store, metadata, graph, &step.id, base_prompt);
+    let prompt = failed_tests_checkpoint_prompt(store, metadata, graph, &step.id, base_prompt);
     reset_descendant_steps_after_checkpoint(store, metadata, graph, &step.id)?;
     queue_checkpoint(
         store,
@@ -6620,52 +6660,52 @@ fn handle_failed_checks_step(
     )
 }
 
-fn failed_checks_checkpoint_prompt(
+fn failed_tests_checkpoint_prompt(
     store: &ArtifactStore,
     metadata: &TaskMetadata,
     graph: &WorkflowGraph,
-    check_step: &str,
+    tests_step: &str,
     base_prompt: &str,
 ) -> String {
-    match failed_checks_delivery_queue_warning(store, metadata, graph, check_step) {
+    match failed_tests_delivery_queue_warning(store, metadata, graph, tests_step) {
         Some(warning) => format!("{base_prompt} {warning}"),
         None => base_prompt.to_owned(),
     }
 }
 
-fn handle_post_conflict_failed_checks(
+fn handle_post_conflict_failed_tests(
     graph: &WorkflowGraph,
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
     run_options: &TaskOptions,
-    check_step_id: &str,
-    checks: &RunChecksResult,
+    tests_step_id: &str,
+    tests: &RunTestsResult,
 ) -> Result<StepDisposition> {
-    let check_step = graph
-        .step(check_step_id)
-        .ok_or_else(|| anyhow!("git checks_step '{check_step_id}' is missing"))?;
-    let checks_value = serde_json::to_value(checks)?;
+    let tests_step = graph
+        .step(tests_step_id)
+        .ok_or_else(|| anyhow!("git tests_step '{tests_step_id}' is missing"))?;
+    let tests_value = serde_json::to_value(tests)?;
     complete_step(
         store,
         metadata,
-        check_step,
-        &HarnessOutput::Json(checks_value),
+        tests_step,
+        &HarnessOutput::Json(tests_value),
     )?;
 
-    if classify_failed_check(store, graph, &check_step.id)?.is_none() {
-        reset_descendant_steps_after_checkpoint(store, metadata, graph, &check_step.id)?;
+    if classify_failed_test(store, graph, &tests_step.id)?.is_none() {
+        reset_descendant_steps_after_checkpoint(store, metadata, graph, &tests_step.id)?;
         return queue_checkpoint(
             store,
             metadata,
-            check_step,
-            "Workflow checks failed after git conflict resolution. Continue to accept the failed checks artifact, retry checks, or stop the task.",
-            checkpoint_presentation(check_step),
+            tests_step,
+            "Workflow tests failed after git conflict resolution. Continue to accept the failed tests artifact, retry tests, or stop the task.",
+            checkpoint_presentation(tests_step),
         );
     }
 
     let automatic =
-        run_options.resolved_step_automation(check_step) == StepAutomationMode::Automatic;
-    handle_failed_checks_step(check_step, graph, store, metadata, automatic)
+        run_options.resolved_step_automation(tests_step) == StepAutomationMode::Automatic;
+    handle_failed_tests_step(tests_step, graph, store, metadata, automatic)
 }
 
 pub(crate) fn prepare_blocked_resume_rework(
@@ -7405,26 +7445,19 @@ fn should_run_step(metadata: &TaskMetadata, step_id: &str, retry_step: Option<&s
     }
 }
 
-fn scheduled_checks<'a>(
+fn scheduled_tests<'a>(
     graph: &'a WorkflowGraph,
     metadata: &'a TaskMetadata,
 ) -> Option<&'a [Vec<String>]> {
-    let checks = graph.step("checks").or_else(|| {
-        let mut steps = graph
-            .steps()
-            .iter()
-            .filter(|step| matches!(step.tool_spec(), Some(ToolSpec::RunChecks { .. })));
-        let step = steps.next()?;
-        steps.next().is_none().then_some(step)
-    })?;
-    let ToolSpec::RunChecks { commands } = checks.tool_spec()? else {
+    let tests = workflow_tests_step(graph)?;
+    let ToolSpec::RunTests { commands } = tests.tool_spec()? else {
         return None;
     };
-    should_run_step(metadata, &checks.id, None).then(|| {
+    should_run_step(metadata, &tests.id, None).then(|| {
         metadata
             .runtime_options
             .as_ref()
-            .and_then(|options| options.run_check_commands_for_step(&checks.id))
+            .and_then(|options| options.run_test_commands_for_step(&tests.id))
             .unwrap_or(commands)
     })
 }
@@ -8777,22 +8810,22 @@ fn flush_harness_event_formatter(
 fn step_timeout_or_default(step: &Step) -> Duration {
     let timeout = step.timeout();
     if timeout.is_zero() {
-        DEFAULT_CHECK_TIMEOUT
+        DEFAULT_TEST_TIMEOUT
     } else {
         timeout
     }
 }
 
-fn check_progress_recorder<'a>(
+fn test_progress_recorder<'a>(
     store: &ArtifactStore,
     control: &'a TaskControl,
     step_id: &str,
     attempt: u32,
-) -> Result<impl FnMut(CheckCommandProgress) -> Result<()> + 'a> {
+) -> Result<impl FnMut(TestCommandProgress) -> Result<()> + 'a> {
     let execution = store.acquire_execution_for_write(step_id, Some(attempt))?;
     let batch_id = Uuid::new_v4();
     Ok(move |progress| {
-        let event = check_command_transcript_event(batch_id, progress);
+        let event = test_command_transcript_event(batch_id, progress);
         execution.append_complete_transcript_event(&event)?;
         forward_harness_event(
             control,
@@ -8805,21 +8838,21 @@ fn check_progress_recorder<'a>(
     })
 }
 
-fn check_command_transcript_event(batch_id: Uuid, event: CheckCommandProgress) -> TranscriptEvent {
+fn test_command_transcript_event(batch_id: Uuid, event: TestCommandProgress) -> TranscriptEvent {
     match event {
-        CheckCommandProgress::Started { index, command } => {
+        TestCommandProgress::Started { index, command } => {
             let command_line = shell_words::join(&command);
             TranscriptEvent::tool_call(
-                "forgra/check-command",
+                "forgra/test-command",
                 Some("command".to_owned()),
                 serde_json::json!({ "command": command }),
                 String::new(),
             )
-            .with_item_id(Some(format!("check:{batch_id}:{index}")))
+            .with_item_id(Some(format!("test:{batch_id}:{index}")))
             .with_command(Some(command_line))
             .with_status(Some("running".to_owned()))
         }
-        CheckCommandProgress::Finished { index, result } => {
+        TestCommandProgress::Finished { index, result } => {
             let status = if result.success {
                 "completed".to_owned()
             } else if let Some(code) = result.status_code {
@@ -8838,24 +8871,24 @@ fn check_command_transcript_event(batch_id: Uuid, event: CheckCommandProgress) -
                 body.push_str(&result.stderr);
             }
             TranscriptEvent::tool_output(
-                Some("forgra/check-command".to_owned()),
+                Some("forgra/test-command".to_owned()),
                 Some("command".to_owned()),
                 body,
             )
-            .with_item_id(Some(format!("check:{batch_id}:{index}")))
+            .with_item_id(Some(format!("test:{batch_id}:{index}")))
             .with_command(Some(shell_words::join(&result.command)))
             .with_status(Some(status))
         }
-        CheckCommandProgress::Errored {
+        TestCommandProgress::Errored {
             index,
             command,
             error,
         } => TranscriptEvent::tool_output(
-            Some("forgra/check-command".to_owned()),
+            Some("forgra/test-command".to_owned()),
             Some("command".to_owned()),
             error,
         )
-        .with_item_id(Some(format!("check:{batch_id}:{index}")))
+        .with_item_id(Some(format!("test:{batch_id}:{index}")))
         .with_command(Some(shell_words::join(&command)))
         .with_status(Some("failed".to_owned())),
     }
@@ -8882,11 +8915,26 @@ fn gate_artifact_passed(source: Option<&Step>, value: Value) -> Result<bool> {
     Ok(true)
 }
 
+fn finalizer_output(result: FinalWorkflowResult, schema: &Value) -> Result<Value> {
+    let mut output = serde_json::to_value(result)?;
+    let properties = &schema["properties"];
+    if properties.get("check_summary").is_some() && properties.get("test_summary").is_none() {
+        let fields = output
+            .as_object_mut()
+            .context("expected a final result object")?;
+        let summary = fields
+            .remove("test_summary")
+            .context("missing test summary")?;
+        fields.insert("check_summary".into(), summary);
+    }
+    Ok(output)
+}
+
 fn finalize_result_artifact(
     store: &ArtifactStore,
     patch_artifact: &str,
     commit_intent_artifact: &str,
-    checks_artifact: Option<&str>,
+    tests_artifact: Option<&str>,
     summary_artifact: Option<&str>,
 ) -> Result<FinalWorkflowResult> {
     let patch_value = store.read_artifact(patch_artifact)?;
@@ -8899,13 +8947,13 @@ fn finalize_result_artifact(
         .patch_artifact
         .clone()
         .ok_or_else(|| anyhow!("collect_patch artifact did not contain a patch"))?;
-    let check_summary = match checks_artifact {
+    let test_summary = match tests_artifact {
         Some(id) => {
-            let checks: RunChecksResult = serde_json::from_value(store.read_artifact(id)?)
-                .with_context(|| format!("reading run_checks artifact '{id}'"))?;
-            checks.summary
+            let tests: RunTestsResult = serde_json::from_value(store.read_artifact(id)?)
+                .with_context(|| format!("reading run_tests artifact '{id}'"))?;
+            tests.summary
         }
-        None => "workflow checks were not configured".to_owned(),
+        None => "workflow tests were not configured".to_owned(),
     };
     let summary = match summary_artifact {
         Some(id) => artifact_summary(&store.read_artifact(id)?),
@@ -8919,7 +8967,7 @@ fn finalize_result_artifact(
         patch_artifact,
         commit_message,
         summary,
-        check_summary,
+        test_summary,
     })
 }
 
@@ -8948,6 +8996,21 @@ pub fn apply_task_patch(base: &Utf8Path, task_id: Uuid, step: &str) -> Result<Ta
     repo.apply_patch(&patch_path)?;
     store.set_task_status(&mut metadata, TaskStatus::Completed)?;
     Ok(TaskOutcome::from_store(&store, &metadata))
+}
+
+fn require_saved_step(metadata: &TaskMetadata, step_id: &str) -> Result<()> {
+    if metadata
+        .graph
+        .as_ref()
+        .and_then(|graph| graph.step(step_id))
+        .is_none()
+    {
+        bail!("workflow graph does not contain step '{step_id}'");
+    }
+    if metadata.step(step_id).is_none() {
+        bail!("task metadata does not contain step '{step_id}'");
+    }
+    Ok(())
 }
 
 pub fn answer_user_step(
@@ -8980,7 +9043,8 @@ pub(crate) fn answer_user_step_if_current(
     {
         return Ok(None);
     }
-    reconcile_queued_user_question(&store, &mut metadata)?;
+    require_saved_step(&metadata, step_id)?;
+    reconcile_question_for_step(&store, &mut metadata, Some(step_id))?;
     if metadata.status != TaskStatus::WaitingForUser {
         bail!(
             "task '{task_id}' is not waiting for user input; current status is {:?}",
@@ -9083,7 +9147,7 @@ pub fn accept_plan_approval(base: &Utf8Path, task_id: Uuid, step_id: &str) -> Re
         load_waiting_approval_step(base, task_id, step_id)?;
     match approval {
         WaitingCheckpointStep::Plan { step }
-        | WaitingCheckpointStep::Checks { step, .. }
+        | WaitingCheckpointStep::Tests { step, .. }
         | WaitingCheckpointStep::Generic { step } => {
             complete_existing_step_artifact(&store, &mut metadata, &step)?;
         }
@@ -9182,18 +9246,18 @@ pub fn reject_plan_approval(
             store.append_review_rework(&step.id, &implement_step, &feedback)?;
             reset_rework_descendants(&store, &mut metadata, &graph, &implement_step)?;
         }
-        WaitingCheckpointStep::Checks { step, .. } => {
-            let outcome = prepare_task_check_rework(
+        WaitingCheckpointStep::Tests { step, .. } => {
+            let outcome = prepare_task_test_rework(
                 &store,
                 &mut metadata,
                 &graph,
-                TaskCheckReworkRequest::ManualCheckpointRejection {
-                    check_step: &step.id,
+                TaskTestReworkRequest::ManualCheckpointRejection {
+                    tests_step: &step.id,
                     feedback,
                 },
             )?;
-            if !matches!(outcome, TaskCheckReworkOutcome::Applied(_)) {
-                bail!("step '{}' is no longer eligible for check rework", step.id);
+            if !matches!(outcome, TaskTestReworkOutcome::Applied(_)) {
+                bail!("step '{}' is no longer eligible for test rework", step.id);
             }
         }
         WaitingCheckpointStep::Failure { step } => {
@@ -9273,10 +9337,10 @@ fn mark_checkpoint_dismissed(
                 step_meta.mark_blocked("review blocked the workflow".to_owned());
             })?;
         }
-        WaitingCheckpointStep::Checks { step, .. } => {
+        WaitingCheckpointStep::Tests { step, .. } => {
             store.remove_question(&step.id)?;
             metadata.update_step(&step.id, |step_meta| {
-                step_meta.mark_blocked("workflow checks failed".to_owned());
+                step_meta.mark_blocked("workflow tests failed".to_owned());
             })?;
         }
         WaitingCheckpointStep::Failure { step } => {
@@ -9311,7 +9375,7 @@ fn mark_checkpoint_dismissed(
 enum WaitingCheckpointStep {
     Plan { step: Step },
     Review { step: Step, implement_step: String },
-    Checks { step: Step, implement_step: String },
+    Tests { step: Step, implement_step: String },
     Failure { step: Step },
     Generic { step: Step },
     GitConflictResolution { step: Step },
@@ -9327,7 +9391,7 @@ impl WaitingCheckpointStep {
             Self::Review { step, .. } => UserQuestionPresentation::ReviewApproval {
                 review_step: step.id.clone(),
             },
-            Self::Checks { step, .. } | Self::Generic { step } => {
+            Self::Tests { step, .. } | Self::Generic { step } => {
                 UserQuestionPresentation::Checkpoint {
                     step: step.id.clone(),
                 }
@@ -9447,11 +9511,11 @@ fn load_waiting_approval_step(
                 state,
             ))
         }
-        None if let Some(rework) = classify_failed_check(&store, &graph, &step.id)? => Ok((
+        None if let Some(rework) = classify_failed_test(&store, &graph, &step.id)? => Ok((
             store,
             metadata,
             graph,
-            WaitingCheckpointStep::Checks {
+            WaitingCheckpointStep::Tests {
                 step,
                 implement_step: rework.implement_step,
             },
@@ -9531,8 +9595,8 @@ fn blocked_checkpoint_step(
         }
         None => {}
     }
-    if let Some(rework) = classify_failed_check(store, graph, &step.id)? {
-        return Ok(Some(WaitingCheckpointStep::Checks {
+    if let Some(rework) = classify_failed_test(store, graph, &step.id)? {
+        return Ok(Some(WaitingCheckpointStep::Tests {
             step: step.clone(),
             implement_step: rework.implement_step,
         }));
@@ -10079,12 +10143,12 @@ fn render_lifecycle_prompt(
     let is_current = |requested_at| !compact || successful_at.is_none_or(|at| requested_at > at);
     let review_reworks = store.review_reworks_for_step(&step.id)?;
     let latest_review = review_reworks.last().filter(|r| is_current(r.requested_at));
-    let checks = store
-        .latest_check_rework(&step.id)?
+    let tests = store
+        .latest_test_rework(&step.id)?
         .filter(|r| is_current(r.requested_at));
-    let latest_check = checks.as_ref().map(|rework| rework.requested_at);
+    let latest_test = tests.as_ref().map(|rework| rework.requested_at);
     let latest_review_at = latest_review.map(|rework| rework.requested_at);
-    let rework_at = latest_check.max(latest_review_at);
+    let rework_at = latest_test.max(latest_review_at);
     let mut prompt = catalog_step_prompt(step, graph, store, !compact || rework_at.is_none())?;
     if let Some(revision) = store.latest_plan_revision(&step.id)? {
         prompt = catalog.render(
@@ -10096,10 +10160,10 @@ fn render_lifecycle_prompt(
                 .with("previous_plan", revision.plan),
         )?;
     }
-    let checks_are_current = latest_check >= latest_review_at;
+    let tests_are_current = latest_test >= latest_review_at;
     // Old snapshots applied both wrappers in review/check order.
     if let Some(rework) = latest_review
-        && (!compact || !checks_are_current)
+        && (!compact || !tests_are_current)
     {
         let feedback = if compact {
             let review_step = graph
@@ -10129,22 +10193,22 @@ fn render_lifecycle_prompt(
                 .with("review_history", history),
         )?;
     }
-    if let Some(rework) = checks
-        && (!compact || checks_are_current)
+    if let Some(rework) = tests
+        && (!compact || tests_are_current)
     {
         let feedback = if compact {
-            crate::task_checks::checks_rework_feedback(&rework)?
+            crate::task_tests::tests_rework_feedback(&rework)?
         } else {
             rework.feedback
         };
-        let checks = serde_json::to_string_pretty(&rework.checks)?;
+        let tests = serde_json::to_string_pretty(&rework.tests)?;
         prompt = catalog.render(
-            "callsite.task.checks_rework",
+            "callsite.task.tests_rework",
             snapshot,
             &PromptValues::new()
                 .with("prompt", prompt)
-                .with("checks_rework_feedback", feedback)
-                .with("checks_result", checks),
+                .with("tests_rework_feedback", feedback)
+                .with("tests_result", tests),
         )?;
     }
     if let Some(feedback) = store.latest_step_retry_feedback(&step.id)? {
@@ -10302,7 +10366,7 @@ fn catalog_step_prompt(
     step: &Step,
     graph: &WorkflowGraph,
     store: &ArtifactStore,
-    include_scheduled_checks: bool,
+    include_scheduled_tests: bool,
 ) -> Result<String> {
     let metadata = store.read_metadata()?;
     let id = step.prompt_catalog_id.as_str();
@@ -10368,7 +10432,7 @@ fn catalog_step_prompt(
                 }
                 values.insert("implementation_result", rendered);
             }
-            "checks" => values.insert("checks_result", rendered),
+            "tests" | "checks" => values.insert("tests_result", rendered),
             "review" => {
                 if let Ok(value) = store.read_artifact(required_id) {
                     if let Some(verdict) = value.get("verdict").and_then(Value::as_str) {
@@ -10385,11 +10449,11 @@ fn catalog_step_prompt(
     }
     values.insert("required_artifacts", required_artifacts.clone());
     if id == "workflow.plan_implement_review.implement"
-        && include_scheduled_checks
-        && let Some(commands) = scheduled_checks(graph, &metadata)
+        && include_scheduled_tests
+        && let Some(commands) = scheduled_tests(graph, &metadata)
     {
         values.insert(
-            "check_commands",
+            "test_commands",
             commands
                 .iter()
                 .map(|command| format!("- {}", shell_words::join(redact_command_args(command))))
@@ -10503,7 +10567,7 @@ fn append_review_context(
         if matches!(
             required_step.kind,
             StepKind::Tool {
-                tool: ToolSpec::RunChecks { .. }
+                tool: ToolSpec::RunTests { .. }
             }
         ) {
             continue;
@@ -11534,7 +11598,7 @@ mod tests {
     use crate::test_support::{commit_all, temp_git_repo, temp_utf8_dir};
     use crate::workflows::types::{
         AuditCodebaseSummaryResult, CommitMessage, FeatureSuggestionsResult, GateResult,
-        HarnessKind, ImplementationResult, PermissionPosture, ReviewResult, RunChecksResult,
+        HarnessKind, ImplementationResult, PermissionPosture, ReviewResult, RunTestsResult,
         StepAutomationMode, TaskAutomationMode, ToolSpec, Workflow,
     };
 
@@ -11636,18 +11700,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workflow_check_commands_apply_project_environment() {
+    async fn workflow_test_commands_apply_project_environment() {
         let (_temp, root) = temp_utf8_dir();
         let environment =
             crate::project_environment::ProjectCommandEnvironment::for_test_fingerprint(
                 "runner-env",
             );
-        let result = run_check_commands(
+        let result = run_test_commands(
             &root,
             &[environment_assert_command("runner-env")],
             &CancellationToken::new(),
             &environment,
-            CheckRunOptions::workflow(DEFAULT_CHECK_TIMEOUT),
+            TestRunOptions::workflow(DEFAULT_TEST_TIMEOUT),
             |_| Ok(()),
         )
         .await
@@ -11711,7 +11775,158 @@ mod tests {
     }
 
     #[test]
-    fn repeated_check_batches_in_one_attempt_keep_distinct_items_and_raw_output() {
+    fn finalizer_output_follows_saved_test_summary_schema() {
+        let value = json!({"changed_files":[],"patch_artifact":"patch","summary":"done",
+            "commit_message":{"subject":"Message","body":null},"check_summary":"ok"});
+        let result: FinalWorkflowResult = serde_json::from_value(value.clone()).unwrap();
+        let schema = serde_json::to_value(schemars::schema_for!(FinalWorkflowResult)).unwrap();
+        let old: Value =
+            serde_json::from_str(&schema.to_string().replace("test_summary", "check_summary"))
+                .unwrap();
+        assert_eq!(finalizer_output(result.clone(), &old).unwrap(), value);
+        let canonical = finalizer_output(result, &schema).unwrap();
+        assert_eq!(canonical["test_summary"], "ok");
+        assert!(canonical.get("check_summary").is_none());
+    }
+
+    fn command_step(id: &str) -> Step {
+        Step::tool::<RunTestsResult>(
+            id,
+            ToolSpec::RunTests {
+                commands: vec![vec![id.into()]],
+            },
+            vec![],
+            StepMode::ReadOnly,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn scheduled_tests_choose_only_an_unambiguous_tool() {
+        let (_temp, target) = temp_utf8_dir();
+        let mut metadata = TaskMetadata::new("test", target, None, TaskKind::Workflow, 1);
+        let mut steps = vec![command_step("checks"), command_step("tests")];
+        let graph = WorkflowGraph::new(steps.clone()).unwrap();
+        assert!(scheduled_tests(&graph, &metadata).is_none());
+        steps.push(
+            Step::git_tool(
+                "git",
+                "checks",
+                vec![],
+                "commit",
+                vec!["checks".into()],
+                Duration::ZERO,
+            )
+            .unwrap(),
+        );
+        let graph = WorkflowGraph::new(steps).unwrap();
+        assert_eq!(scheduled_tests(&graph, &metadata).unwrap()[0], ["checks"]);
+        metadata.runtime_options = Some(TaskOptions::with_run_test_commands([(
+            "checks".into(),
+            vec![],
+        )]));
+        assert!(scheduled_tests(&graph, &metadata).unwrap().is_empty());
+        metadata.steps = graph
+            .steps()
+            .iter()
+            .map(StepTaskMetadata::pending)
+            .collect();
+        metadata.step_mut("checks").unwrap().status = StepStatus::Completed;
+        assert!(scheduled_tests(&graph, &metadata).is_none());
+        let graph = WorkflowGraph::new(vec![command_step("custom")]).unwrap();
+        assert_eq!(scheduled_tests(&graph, &metadata).unwrap()[0], ["custom"]);
+    }
+
+    #[tokio::test]
+    async fn historical_tests_resume_and_retry_require_exact_step_ids() {
+        let (_temp, target) = temp_git_repo();
+        let runner = fake_builtin_runner(Arc::new(FakeHarnessAdapter::default()));
+        let id = "plan_implement_review";
+        for (status, actual, source) in [
+            (TaskStatus::Backlog, "checks", "tests"),
+            (TaskStatus::Backlog, "verify", "tests"),
+            (TaskStatus::Backlog, "verify", "checks"),
+            (TaskStatus::Stopped, "tests", "checks"),
+        ] {
+            let input = workflow_input(&target, "test");
+            let mut metadata = TaskMetadata::new(
+                id,
+                target.clone(),
+                Some(input.clone()),
+                TaskKind::Workflow,
+                1,
+            );
+            metadata.status = status;
+            if status == TaskStatus::Backlog {
+                metadata.graph = Some(WorkflowGraph::new(vec![command_step(actual)]).unwrap());
+            }
+            let store = ArtifactStore::create(&target, &metadata).unwrap();
+            let commands = vec![vec!["git".to_owned(), "status".to_owned()]];
+            let options = TaskOptions::with_runtime_overrides(
+                [(
+                    source.into(),
+                    StepHarnessOverride {
+                        model: Some("saved".into()),
+                        ..Default::default()
+                    },
+                )],
+                [(source.into(), commands.clone())],
+                [],
+            )
+            .with_step_automation_overrides([(source.into(), StepAutomationMode::Automatic)]);
+            runner
+                .prepare_existing_workflow_task(&target, metadata.id, id, input, 1, options)
+                .unwrap();
+            let saved = store.read_metadata().unwrap();
+            let options = saved.runtime_options.unwrap();
+            assert_eq!(
+                options.run_test_commands_for_step(actual),
+                Some(commands.as_slice())
+            );
+            assert_eq!(
+                options.step_automation_override(actual),
+                Some(StepAutomationMode::Automatic)
+            );
+            assert!(options.harness_override_for_step(actual).is_some());
+            assert!(options.run_test_commands_for_step(source).is_none());
+            let before = fs::read(store.metadata_path()).unwrap();
+            assert!(
+                runner
+                    .retry_step(&target, metadata.id, source)
+                    .await
+                    .is_err()
+            );
+            assert!(answer_user_step(&target, metadata.id, source, json!({})).is_err());
+            assert_eq!(before, fs::read(store.metadata_path()).unwrap());
+            if status == TaskStatus::Backlog {
+                let historical = String::from_utf8(before)
+                    .unwrap()
+                    .replace("run_tests", "run_checks")
+                    .replace("run_test_commands", "run_check_commands")
+                    .replace("RunTestsResult", "RunChecksResult");
+                fs::write(store.metadata_path(), historical).unwrap();
+                runner.resume(&target, metadata.id).await.unwrap();
+                runner
+                    .retry_step(&target, metadata.id, actual)
+                    .await
+                    .unwrap();
+                let saved = store.read_metadata().unwrap();
+                assert_eq!(saved.runtime_options.as_ref(), Some(&options));
+                assert_eq!(
+                    saved.latest_step_execution(actual).unwrap().execution_dir,
+                    format!("02-{actual}")
+                );
+                assert_eq!(store.read_artifact(actual).unwrap()["passed"], true);
+                let serialized = fs::read_to_string(store.metadata_path()).unwrap();
+                assert!(serialized.contains("run_test_commands"));
+                assert!(serialized.contains("RunChecksResult"));
+                assert!(!serialized.contains("run_checks"));
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_test_batches_in_one_attempt_keep_distinct_items_and_raw_output() {
         let (_temp, root) = temp_utf8_dir();
         let metadata = TaskMetadata::new("test", root.clone(), None, TaskKind::Workflow, 1);
         let store = ArtifactStore::create(&root, &metadata).unwrap();
@@ -11719,15 +11934,15 @@ mod tests {
         let command = vec!["example".to_owned()];
         let output = "\x1b[32mgreen\x1b[0m\rprogress";
         for _ in 0..2 {
-            let mut record = check_progress_recorder(&store, &control, "checks", 1).unwrap();
-            record(CheckCommandProgress::Started {
+            let mut record = test_progress_recorder(&store, &control, "tests", 1).unwrap();
+            record(TestCommandProgress::Started {
                 index: 0,
                 command: command.clone(),
             })
             .unwrap();
-            record(CheckCommandProgress::Finished {
+            record(TestCommandProgress::Finished {
                 index: 0,
-                result: CheckCommandResult {
+                result: TestCommandResult {
                     command: command.clone(),
                     status_code: Some(0),
                     success: true,
@@ -11738,12 +11953,19 @@ mod tests {
             .unwrap();
         }
         let source =
-            fs::read_to_string(store.attempt_transcript_artifact_path("checks", 1)).unwrap();
+            fs::read_to_string(store.attempt_transcript_artifact_path("tests", 1)).unwrap();
         let events = crate::artifacts::decode_transcript_events(&source)
             .unwrap()
             .unwrap();
         assert_eq!(events.len(), 4);
         assert_ne!(events[0].item_id(), events[2].item_id());
+        for event in &events {
+            assert_eq!(
+                event.metadata().method.as_deref(),
+                Some("forgra/test-command")
+            );
+            assert!(event.item_id().unwrap().starts_with("test:"));
+        }
         for pair in events.chunks_exact(2) {
             assert_eq!(pair[0].item_id(), pair[1].item_id());
             assert_eq!(pair[1].body(), output);
@@ -11754,10 +11976,10 @@ mod tests {
     fn step_log_buffer_keeps_command_logs_and_adds_only_the_summary_to_transcript_segments() {
         let mut logs = StepLogBuffer::default();
 
-        logs.push_checks(&RunChecksResult {
+        logs.push_tests(&RunTestsResult {
             passed: false,
-            summary: "checks failed".to_owned(),
-            commands: vec![CheckCommandResult {
+            summary: "tests failed".to_owned(),
+            commands: vec![TestCommandResult {
                 command: vec!["cargo".to_owned(), "test".to_owned()],
                 status_code: Some(1),
                 success: false,
@@ -11768,12 +11990,12 @@ mod tests {
 
         assert_eq!(
             logs.stdout,
-            "checks failed\ncheck: cargo test\nstdout chunk\n"
+            "tests failed\ntest: cargo test\nstdout chunk\n"
         );
         assert_eq!(logs.stderr, "stderr chunk\n");
         assert_eq!(logs.segments.len(), 1);
         assert_eq!(logs.segments[0].kind, TranscriptStreamKind::Stdout);
-        assert_eq!(logs.segments[0].text, "checks failed\n");
+        assert_eq!(logs.segments[0].text, "tests failed\n");
     }
 
     #[test]
@@ -12725,8 +12947,8 @@ mod tests {
     }
 
     struct RoleWorkflow;
-    struct CheckWorkflow;
-    struct CheckTimeoutWorkflow {
+    struct CommandWorkflow;
+    struct TestTimeoutWorkflow {
         timeout: Duration,
     }
     struct SkillWorkflow;
@@ -12761,19 +12983,19 @@ mod tests {
         }
     }
 
-    impl Workflow for CheckWorkflow {
+    impl Workflow for CommandWorkflow {
         fn id(&self) -> &'static str {
-            "check_workflow"
+            "command_workflow"
         }
 
         fn description(&self) -> &'static str {
-            "check override test"
+            "test command override"
         }
 
         fn graph(&self, _input: &WorkflowInput) -> Result<WorkflowGraph> {
-            WorkflowGraph::new(vec![Step::tool::<RunChecksResult>(
-                "run_checks",
-                ToolSpec::RunChecks {
+            WorkflowGraph::new(vec![Step::tool::<RunTestsResult>(
+                "run_tests",
+                ToolSpec::RunTests {
                     commands: vec![vec!["forgra-source-command-would-fail".to_owned()]],
                 },
                 Vec::new(),
@@ -12782,20 +13004,20 @@ mod tests {
         }
     }
 
-    impl Workflow for CheckTimeoutWorkflow {
+    impl Workflow for TestTimeoutWorkflow {
         fn id(&self) -> &'static str {
-            "check_timeout"
+            "test_timeout"
         }
 
         fn description(&self) -> &'static str {
-            "check timeout test"
+            "test command timeout"
         }
 
         fn graph(&self, _input: &WorkflowInput) -> Result<WorkflowGraph> {
             WorkflowGraph::new(vec![
-                Step::tool::<RunChecksResult>(
-                    "run_checks",
-                    ToolSpec::RunChecks {
+                Step::tool::<RunTestsResult>(
+                    "run_tests",
+                    ToolSpec::RunTests {
                         commands: vec![vec!["forgra-source-command-would-fail".to_owned()]],
                     },
                     Vec::new(),
@@ -12835,23 +13057,23 @@ mod tests {
         fn graph(&self, _input: &WorkflowInput) -> Result<WorkflowGraph> {
             WorkflowGraph::new(vec![
                 mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, vec![])?,
-                Step::tool::<RunChecksResult>(
-                    "checks",
-                    ToolSpec::RunChecks { commands: vec![] },
+                Step::tool::<RunTestsResult>(
+                    "tests",
+                    ToolSpec::RunTests { commands: vec![] },
                     vec!["implement".into()],
                     StepMode::ReadOnly,
                 )?,
                 read_only_step::<ReviewResult>(
                     "review",
                     HarnessKind::FakeCodex,
-                    vec!["implement".into(), "checks".into()],
+                    vec!["implement".into(), "tests".into()],
                 )?,
                 Step::git_tool(
                     "git",
-                    "checks",
+                    "tests",
                     vec![],
                     "Write the commit message.",
-                    vec!["implement".into(), "checks".into(), "review".into()],
+                    vec!["implement".into(), "tests".into(), "review".into()],
                     TEST_STEP_TIMEOUT,
                 )?
                 .with_skill("source-skill"),
@@ -13127,17 +13349,17 @@ mod tests {
                         HarnessKind::FakeCodex,
                         vec!["plan".into()],
                     )?,
-                    Step::tool::<RunChecksResult>(
-                        "checks",
-                        ToolSpec::RunChecks { commands: vec![] },
+                    Step::tool::<RunTestsResult>(
+                        "tests",
+                        ToolSpec::RunTests { commands: vec![] },
                         vec!["implement".into()],
                         StepMode::ReadOnly,
                     )?
-                    .with_description("run checks"),
+                    .with_description("run tests"),
                     read_only_step::<ReviewResult>(
                         "review",
                         HarnessKind::FakeAntigravity,
-                        vec!["plan".into(), "implement".into(), "checks".into()],
+                        vec!["plan".into(), "implement".into(), "tests".into()],
                     )?
                     .with_automation(self.review_automation),
                     git_tool_step_with_retries()?,
@@ -13246,10 +13468,10 @@ mod tests {
         let mut step = Step::tool::<CommitMessage>(
             "git",
             ToolSpec::Git {
-                checks_step: "checks".to_owned(),
+                tests_step: "tests".to_owned(),
                 commands: vec![],
             },
-            vec!["implement".into(), "checks".into(), "review".into()],
+            vec!["implement".into(), "tests".into(), "review".into()],
             StepMode::Mutating,
         )?
         .with_harness_role(HarnessRole::Git);
@@ -13863,20 +14085,55 @@ mod tests {
         store
     }
 
-    fn create_blocked_checks_checkpoint(target: &Utf8Path) -> ArtifactStore {
+    fn create_blocked_tests_checkpoint(target: &Utf8Path) -> ArtifactStore {
+        blocked_tests_with_id(target, "tests")
+    }
+
+    #[test]
+    fn historical_tests_checkpoint_uses_the_saved_id_for_decisions() {
+        let (_temp, target) = temp_git_repo();
+        let store = blocked_tests_with_id(&target, "checks");
+        let task = store.task_id();
+        let before = fs::read(store.metadata_path()).unwrap();
+        assert!(accept_plan_approval(&target, task, "tests").is_err());
+        assert!(reject_plan_approval(&target, task, "tests", "retry").is_err());
+        assert_eq!(before, fs::read(store.metadata_path()).unwrap());
+        reject_plan_approval(&target, task, "checks", "retry").unwrap();
+        assert_eq!(
+            store
+                .latest_test_rework("implement")
+                .unwrap()
+                .unwrap()
+                .tests_step,
+            "checks"
+        );
+        let accepted = blocked_tests_with_id(&target, "checks");
+        accept_plan_approval(&target, accepted.task_id(), "checks").unwrap();
+        assert_eq!(
+            accepted
+                .read_metadata()
+                .unwrap()
+                .step("checks")
+                .unwrap()
+                .status,
+            StepStatus::Completed
+        );
+    }
+
+    fn blocked_tests_with_id(target: &Utf8Path, id: &str) -> ArtifactStore {
         let implement =
             mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, Vec::new())
                 .unwrap();
-        let checks = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks { commands: vec![] },
+        let tests = Step::tool::<RunTestsResult>(
+            id,
+            ToolSpec::RunTests { commands: vec![] },
             vec!["implement".to_owned()],
             StepMode::ReadOnly,
         )
         .unwrap();
-        let graph = WorkflowGraph::new(vec![implement.clone(), checks.clone()]).unwrap();
+        let graph = WorkflowGraph::new(vec![implement.clone(), tests.clone()]).unwrap();
         let mut metadata = TaskMetadata::new(
-            "blocked_checks",
+            "blocked_tests",
             target.to_path_buf(),
             None,
             TaskKind::Workflow,
@@ -13892,10 +14149,10 @@ mod tests {
                 None,
             ),
             blocked_step_metadata(
-                &checks,
+                &tests,
                 StepStatus::Blocked,
-                Some("artifacts/checks.json".to_owned()),
-                Some("workflow checks failed".to_owned()),
+                Some(format!("artifacts/{id}.json")),
+                Some("workflow tests failed".to_owned()),
             ),
         ];
         let store = ArtifactStore::create(target, &metadata).unwrap();
@@ -13912,10 +14169,10 @@ mod tests {
             .unwrap();
         store
             .write_artifact(
-                "checks",
+                id,
                 &json!({
                     "passed": false,
-                    "summary": "checks failed",
+                    "summary": "tests failed",
                     "commands": [{
                         "command": ["cargo", "test"],
                         "status_code": 1,
@@ -13985,24 +14242,24 @@ mod tests {
     }
 
     fn create_blocked_git_conflict_checkpoint(target: &Utf8Path) -> ArtifactStore {
-        let checks = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks { commands: vec![] },
+        let tests = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests { commands: vec![] },
             Vec::new(),
             StepMode::ReadOnly,
         )
         .unwrap();
         let git = Step::git_tool(
             "git",
-            "checks",
+            "tests",
             vec![],
             "workflow.plan_implement_review.git",
-            vec!["checks".to_owned()],
+            vec!["tests".to_owned()],
             TEST_STEP_TIMEOUT,
         )
         .unwrap();
         let graph = WorkflowGraph::builder()
-            .steps([checks.clone(), git.clone()])
+            .steps([tests.clone(), git.clone()])
             .final_step("git")
             .build()
             .unwrap();
@@ -14017,9 +14274,9 @@ mod tests {
         metadata.graph = Some(graph);
         metadata.steps = vec![
             blocked_step_metadata(
-                &checks,
+                &tests,
                 StepStatus::Completed,
-                Some("artifacts/checks.json".to_owned()),
+                Some("artifacts/tests.json".to_owned()),
                 None,
             ),
             blocked_step_metadata(
@@ -14032,7 +14289,7 @@ mod tests {
         let store = ArtifactStore::create(target, &metadata).unwrap();
         store
             .write_artifact(
-                "checks",
+                "tests",
                 &json!({"passed": true, "summary": "ok", "commands": []}),
                 &json!({"type": "object"}),
             )
@@ -14125,16 +14382,16 @@ mod tests {
         let implement =
             mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, Vec::new())
                 .unwrap();
-        let checks = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks {
+        let tests = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests {
                 commands: Vec::new(),
             },
             vec!["implement".to_owned()],
             StepMode::ReadOnly,
         )
         .unwrap();
-        let graph = WorkflowGraph::new(vec![implement.clone(), checks.clone()]).unwrap();
+        let graph = WorkflowGraph::new(vec![implement.clone(), tests.clone()]).unwrap();
         let mut metadata = TaskMetadata::new(
             "lifecycle_refresh_scope_blocked",
             target.to_path_buf(),
@@ -14154,9 +14411,9 @@ mod tests {
         metadata.steps = vec![
             implement_metadata,
             blocked_step_metadata(
-                &checks,
+                &tests,
                 StepStatus::Blocked,
-                Some("artifacts/checks.json".to_owned()),
+                Some("artifacts/tests.json".to_owned()),
                 Some(
                     "conflict resolver edited paths outside original patch scope: stray.txt"
                         .to_owned(),
@@ -14180,19 +14437,19 @@ mod tests {
             .unwrap();
         store
             .write_artifact(
-                "checks",
+                "tests",
                 &json!({"passed": false, "summary": "blocked", "commands": []}),
                 &json!({"type": "object"}),
             )
             .unwrap();
         store
             .write_question(
-                "checks",
+                "tests",
                 &json!({
                     "task_id": metadata.id,
-                    "step_id": "checks",
+                    "step_id": "tests",
                     "question": "stale failure checkpoint",
-                    "presentation": {"kind": "failure", "step": "checks"},
+                    "presentation": {"kind": "failure", "step": "tests"},
                     "options": [],
                     "output_schema": {"type": "object"}
                 }),
@@ -14305,7 +14562,7 @@ mod tests {
             actionable_blocked_task_recovery(&store, &metadata),
             Some(
                 ActionableBlockedTaskRecovery::LifecycleRefreshReplayFailure {
-                    step_id: "checks".to_owned()
+                    step_id: "tests".to_owned()
                 }
             )
         );
@@ -14324,17 +14581,17 @@ mod tests {
         assert_eq!(implement.patch.as_deref(), Some("01-implement/patch.patch"));
         assert!(store.artifact_path("implement").exists());
         assert!(store.patch_path("implement").exists());
-        let checks = metadata.step("checks").unwrap();
-        assert_eq!(checks.status, StepStatus::Pending);
-        assert!(checks.error.is_none());
-        assert!(checks.artifact.is_none());
-        assert!(!store.question_path("checks").exists());
-        assert!(store.artifact_path("checks").exists());
-        let checks_execution = metadata.step_execution("checks", 1).unwrap();
+        let tests = metadata.step("tests").unwrap();
+        assert_eq!(tests.status, StepStatus::Pending);
+        assert!(tests.error.is_none());
+        assert!(tests.artifact.is_none());
+        assert!(!store.question_path("tests").exists());
+        assert!(store.artifact_path("tests").exists());
+        let tests_execution = metadata.step_execution("tests", 1).unwrap();
         assert!(
             store
                 .root()
-                .join(&checks_execution.execution_dir)
+                .join(&tests_execution.execution_dir)
                 .join("output.json")
                 .exists()
         );
@@ -14434,16 +14691,11 @@ mod tests {
                 .any(|warning| warning.contains("blocking review override accepted"))
         );
 
-        let checks = create_blocked_checks_checkpoint(&target);
-        let outcome = accept_plan_approval(&target, checks.task_id(), "checks").unwrap();
+        let tests = create_blocked_tests_checkpoint(&target);
+        let outcome = accept_plan_approval(&target, tests.task_id(), "tests").unwrap();
         assert_eq!(outcome.status, TaskStatus::Stopped);
         assert_eq!(
-            checks
-                .read_metadata()
-                .unwrap()
-                .step("checks")
-                .unwrap()
-                .status,
+            tests.read_metadata().unwrap().step("tests").unwrap().status,
             StepStatus::Completed
         );
 
@@ -14505,16 +14757,16 @@ mod tests {
         assert_eq!(metadata.step("review").unwrap().status, StepStatus::Pending);
         assert!(review.review_rework_path(1).exists());
 
-        let checks = create_blocked_checks_checkpoint(&target);
-        reject_plan_approval(&target, checks.task_id(), "checks", "fix checks").unwrap();
-        let metadata = checks.read_metadata().unwrap();
+        let tests = create_blocked_tests_checkpoint(&target);
+        reject_plan_approval(&target, tests.task_id(), "tests", "fix tests").unwrap();
+        let metadata = tests.read_metadata().unwrap();
         assert_eq!(metadata.status, TaskStatus::Stopped);
         assert_eq!(
             metadata.step("implement").unwrap().status,
             StepStatus::Pending
         );
-        assert_eq!(metadata.step("checks").unwrap().status, StepStatus::Pending);
-        assert!(checks.check_rework_path(1).exists());
+        assert_eq!(metadata.step("tests").unwrap().status, StepStatus::Pending);
+        assert!(tests.test_rework_path(1).unwrap().exists());
 
         let generic = create_blocked_generic_checkpoint(&target);
         reject_plan_approval(&target, generic.task_id(), "gate", "try again").unwrap();
@@ -14614,15 +14866,15 @@ mod tests {
     }
 
     async fn start_manual_git_conflict_checkpoint(
-        post_conflict_check_fails: bool,
+        post_conflict_test_fails: bool,
     ) -> ManualConflictCheckpointFixture {
         let (temp, target) = temp_git_repo();
         let marker = target.join(".forgra/manual-git-conflict-check-count");
-        let check = recording_check_command(
+        let command = recording_test_command(
             &target,
             "manual-git-conflict-check",
             &marker,
-            post_conflict_check_fails,
+            post_conflict_test_fails,
         );
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
@@ -14675,7 +14927,7 @@ mod tests {
             }),
             fake.clone(),
         );
-        let options = TaskOptions::with_run_check_commands([("checks".to_owned(), vec![check])])
+        let options = TaskOptions::with_run_test_commands([("tests".to_owned(), vec![command])])
             .with_automation(TaskAutomationMode::Manual);
 
         let mut waiting = runner
@@ -14706,7 +14958,7 @@ mod tests {
         waiting =
             continue_checkpoint(&runner, &target, waiting.task_id, "implement", &options).await;
         assert_eq!(waiting.status, TaskStatus::WaitingForUser);
-        waiting = continue_checkpoint(&runner, &target, waiting.task_id, "checks", &options).await;
+        waiting = continue_checkpoint(&runner, &target, waiting.task_id, "tests", &options).await;
         assert_eq!(waiting.status, TaskStatus::WaitingForUser);
         advance_target(&target, "README.md", "target advanced\n", "advance readme").unwrap();
         waiting = continue_checkpoint(&runner, &target, waiting.task_id, "review", &options).await;
@@ -15178,10 +15430,10 @@ mod tests {
         let mut git = Step::tool::<CommitMessage>(
             "git",
             ToolSpec::Git {
-                checks_step: "checks".to_owned(),
+                tests_step: "tests".to_owned(),
                 commands: Vec::new(),
             },
-            vec!["checks".to_owned()],
+            vec!["tests".to_owned()],
             StepMode::Mutating,
         )
         .unwrap()
@@ -15190,9 +15442,9 @@ mod tests {
         let runner = fake_runner(
             Box::new(StepsWorkflow {
                 steps: vec![
-                    Step::tool::<RunChecksResult>(
-                        "checks",
-                        ToolSpec::RunChecks { commands: vec![] },
+                    Step::tool::<RunTestsResult>(
+                        "tests",
+                        ToolSpec::RunTests { commands: vec![] },
                         Vec::new(),
                         StepMode::ReadOnly,
                     )
@@ -15299,9 +15551,9 @@ mod tests {
                 vec!["plan".into()],
             )
             .unwrap(),
-            Step::tool::<RunChecksResult>(
-                "checks",
-                ToolSpec::RunChecks { commands: vec![] },
+            Step::tool::<RunTestsResult>(
+                "tests",
+                ToolSpec::RunTests { commands: vec![] },
                 vec!["implement".into()],
                 StepMode::ReadOnly,
             )
@@ -15309,7 +15561,7 @@ mod tests {
             read_only_step::<GateResult>(
                 "review",
                 HarnessKind::FakeAntigravity,
-                vec!["checks".into()],
+                vec!["tests".into()],
             )
             .unwrap(),
         ];
@@ -15358,7 +15610,7 @@ mod tests {
             vec![
                 (1, "plan", 1),
                 (2, "implement", 1),
-                (3, "checks", 1),
+                (3, "tests", 1),
                 (4, "review", 1),
             ]
         );
@@ -15470,9 +15722,9 @@ mod tests {
     #[tokio::test]
     async fn step_execution_records_do_not_append_for_tool_resume() {
         let (_temp, target) = temp_git_repo();
-        let step = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks { commands: vec![] },
+        let step = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests { commands: vec![] },
             Vec::new(),
             StepMode::ReadOnly,
         )
@@ -15508,9 +15760,9 @@ mod tests {
                 .iter()
                 .map(|record| (record.sequence, record.step_id.as_str(), record.attempt))
                 .collect::<Vec<_>>(),
-            vec![(1, "checks", 1)]
+            vec![(1, "tests", 1)]
         );
-        assert_eq!(metadata.step("checks").unwrap().attempts, 1);
+        assert_eq!(metadata.step("tests").unwrap().attempts, 1);
     }
 
     #[tokio::test]
@@ -15777,7 +16029,7 @@ mod tests {
             json!({
                 "changed_files": [],
                 "summary": "Edited file",
-                "validation_summary": "Scheduled Checks"
+                "validation_summary": "Scheduled Tests"
             }),
             [FakeEffect::write_file(path.into(), contents.into())],
         )
@@ -16672,7 +16924,7 @@ mod tests {
         Ok(())
     }
 
-    fn flaky_check_command(target: &Utf8Path) -> Vec<String> {
+    fn flaky_test_command(target: &Utf8Path) -> Vec<String> {
         let marker = target.join(".forgra").join("flaky-check-state");
         fs::create_dir_all(marker.parent().unwrap()).unwrap();
         let windows_marker = marker.as_str().replace('"', "\"\"");
@@ -16700,10 +16952,10 @@ echo state > '{unix_marker}'
 exit 1
 "#
         );
-        write_check_script(target, "flaky-check", &windows_body, &unix_body)
+        write_test_script(target, "flaky-check", &windows_body, &unix_body)
     }
 
-    fn twice_failing_check_command(target: &Utf8Path) -> Vec<String> {
+    fn twice_failing_test_command(target: &Utf8Path) -> Vec<String> {
         let first_marker = target.join(".forgra").join("twice-failing-check-first");
         let second_marker = target.join(".forgra").join("twice-failing-check-second");
         fs::create_dir_all(first_marker.parent().unwrap()).unwrap();
@@ -16746,11 +16998,11 @@ echo "ok after manual retry"
 exit 0
 "#
         );
-        write_check_script(target, "twice-failing-check", &windows_body, &unix_body)
+        write_test_script(target, "twice-failing-check", &windows_body, &unix_body)
     }
 
-    fn passing_check_command(target: &Utf8Path) -> Vec<String> {
-        write_check_script(
+    fn passing_test_command(target: &Utf8Path) -> Vec<String> {
+        write_test_script(
             target,
             "passing-check",
             r#"@echo off
@@ -16763,8 +17015,8 @@ exit 0
         )
     }
 
-    fn worktree_mutating_check_command(target: &Utf8Path) -> Vec<String> {
-        write_check_script(
+    fn worktree_mutating_test_command(target: &Utf8Path) -> Vec<String> {
+        write_test_script(
             target,
             "mutating-check",
             r#"@echo off
@@ -16777,8 +17029,8 @@ exit 0
         )
     }
 
-    fn failing_worktree_mutating_check_command(target: &Utf8Path) -> Vec<String> {
-        write_check_script(
+    fn failing_worktree_mutating_test_command(target: &Utf8Path) -> Vec<String> {
+        write_test_script(
             target,
             "failing-mutating-check",
             r#"@echo off
@@ -16878,7 +17130,7 @@ exit 1
         artifact
     }
 
-    fn delayed_marker_check_command(
+    fn delayed_marker_test_command(
         target: &Utf8Path,
         name: &str,
         marker: &Utf8Path,
@@ -16909,7 +17161,7 @@ exit 1
     }
 
     #[cfg(windows)]
-    fn windows_descendant_marker_check_command(
+    fn windows_descendant_marker_test_command(
         target: &Utf8Path,
         name: &str,
         marker: &Utf8Path,
@@ -16945,7 +17197,7 @@ exit 1
         vec!["cmd".to_owned(), "/C".to_owned(), parent_path.to_string()]
     }
 
-    fn recording_check_command(
+    fn recording_test_command(
         target: &Utf8Path,
         name: &str,
         marker: &Utf8Path,
@@ -16977,7 +17229,7 @@ exit 1
         }
     }
 
-    fn write_check_script(
+    fn write_test_script(
         target: &Utf8Path,
         name: &str,
         windows_body: &str,
@@ -17253,20 +17505,20 @@ exit 1
     }
 
     #[tokio::test]
-    async fn retry_step_restores_persisted_run_check_override() {
+    async fn retry_step_restores_persisted_run_test_override() {
         let (_temp, target) = temp_git_repo();
         let marker = target.join(".forgra/retry-check-count");
-        let check = recording_check_command(&target, "retry-check", &marker, false);
+        let command = recording_test_command(&target, "retry-check", &marker, false);
         let runner = fake_runner(
-            Box::new(CheckWorkflow),
+            Box::new(CommandWorkflow),
             Arc::new(FakeHarnessAdapter::default()),
         );
         let options =
-            TaskOptions::with_run_check_commands([("run_checks".to_owned(), vec![check])]);
+            TaskOptions::with_run_test_commands([("run_tests".to_owned(), vec![command])]);
 
         let completed = runner
             .start_controlled_with_options(
-                "check_workflow",
+                "command_workflow",
                 workflow_input(&target, "test"),
                 1,
                 TaskControl::default(),
@@ -17284,7 +17536,7 @@ exit 1
         );
 
         let retried = runner
-            .retry_step(&target, completed.task_id, "run_checks")
+            .retry_step(&target, completed.task_id, "run_tests")
             .await
             .unwrap();
 
@@ -17514,7 +17766,7 @@ exit 1
                 .unwrap()
         );
         assert!(!metadata.pinned_skill_sources.contains_key("implement"));
-        assert!(!metadata.pinned_skill_sources.contains_key("checks"));
+        assert!(!metadata.pinned_skill_sources.contains_key("tests"));
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
@@ -19306,7 +19558,7 @@ exit 1
             metadata.step("implement").unwrap().status,
             StepStatus::Pending
         );
-        assert_eq!(metadata.step("checks").unwrap().status, StepStatus::Pending);
+        assert_eq!(metadata.step("tests").unwrap().status, StepStatus::Pending);
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
@@ -19383,7 +19635,7 @@ exit 1
                 .as_deref()
                 .is_some_and(|error| error.contains("without producing any worktree changes"))
         );
-        assert_eq!(metadata.step("checks").unwrap().status, StepStatus::Pending);
+        assert_eq!(metadata.step("tests").unwrap().status, StepStatus::Pending);
         assert_eq!(metadata.step("review").unwrap().status, StepStatus::Pending);
         assert!(store.question_path("implement").exists());
         let question: Value = read_json(store.question_path("implement")).unwrap();
@@ -19396,7 +19648,7 @@ exit 1
         assert!(retries[0].automatic);
         assert!(!store.artifact_path("implement").exists());
         assert!(!store.patch_path("implement").exists());
-        assert!(store.latest_execution("checks").is_err());
+        assert!(store.latest_execution("tests").is_err());
         assert!(!store.final_patch_path().exists());
         let prompt = fs::read_to_string(store.prompt_path("implement")).unwrap();
         assert!(!prompt.contains("without producing any worktree changes"));
@@ -19722,9 +19974,9 @@ exit 1
         let implement =
             mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, Vec::new())
                 .unwrap();
-        let checks = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks { commands: vec![] },
+        let tests = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests { commands: vec![] },
             vec!["implement".into()],
             StepMode::ReadOnly,
         )
@@ -19732,16 +19984,16 @@ exit 1
         let review = read_only_step::<ReviewResult>(
             "review",
             HarnessKind::FakeCodex,
-            vec!["implement".into(), "checks".into()],
+            vec!["implement".into(), "tests".into()],
         )
         .unwrap();
         let mut git = Step::tool::<CommitMessage>(
             "git",
             ToolSpec::Git {
-                checks_step: "checks".to_owned(),
+                tests_step: "tests".to_owned(),
                 commands: vec![],
             },
-            vec!["implement".into(), "checks".into(), "review".into()],
+            vec!["implement".into(), "tests".into(), "review".into()],
             StepMode::Mutating,
         )
         .unwrap()
@@ -19776,7 +20028,7 @@ exit 1
         ]));
         let runner = scripted_runner(
             Box::new(StepsWorkflow {
-                steps: vec![implement, checks, review, git],
+                steps: vec![implement, tests, review, git],
             }),
             adapter,
         );
@@ -19820,15 +20072,15 @@ exit 1
         fs::create_dir(target.join("src")).unwrap();
         fs::write(target.join("src/lib.rs"), "").unwrap();
         commit_all(&target, "Seed crate");
-        let options = TaskOptions::with_run_check_commands([(
-            "checks".into(),
+        let options = TaskOptions::with_run_test_commands([(
+            "tests".into(),
             vec![["cargo", "fmt", "--check"].map(str::to_owned).to_vec()],
         )]);
         (temp, target, options)
     }
 
     #[tokio::test]
-    async fn implement_captures_unformatted_rust_before_checks() {
+    async fn implement_captures_unformatted_rust_before_tests() {
         let (_temp, target, options) = crate_with_format_check();
         let edit = implementation_edit("src/lib.rs", UNFORMATTED_RUST);
         let (runner, _) = builtin_with_edits(vec![edit]);
@@ -20710,6 +20962,52 @@ exit 1
         assert_eq!(metadata.status, TaskStatus::Running);
         assert_eq!(metadata.step("plan").unwrap().status, StepStatus::Completed);
         assert!(store.question_path("plan").exists());
+    }
+
+    #[test]
+    fn answer_rejects_other_saved_step_before_reconciling_stopped_task() {
+        let (_temp, target) = temp_git_repo();
+        let plan = markdown_plan_step("plan", HarnessKind::FakeCodex, vec![]).unwrap();
+        let tests = command_step("tests");
+        let mut metadata = TaskMetadata::new(
+            "plan_implement_review",
+            target.clone(),
+            None,
+            TaskKind::Workflow,
+            1,
+        );
+        metadata.status = TaskStatus::Stopped;
+        metadata.steps = vec![
+            StepTaskMetadata::pending(&plan),
+            StepTaskMetadata::pending(&tests),
+        ];
+        metadata.graph = Some(WorkflowGraph::new(vec![plan, tests]).unwrap());
+        let store = ArtifactStore::create(&target, &metadata).unwrap();
+        store
+            .write_question(
+                "plan",
+                &QueuedUserQuestion {
+                    task_id: metadata.id,
+                    step_id: "plan".into(),
+                    question: "Proceed?".into(),
+                    presentation: UserQuestionPresentation::Question,
+                    question_kind: Some(HarnessQuestionKind::Clarification),
+                    resolver_invocation: None,
+                    options: vec![],
+                    remaining: Default::default(),
+                    output_schema: json!({}),
+                },
+            )
+            .unwrap();
+        let before = fs::read(store.metadata_path()).unwrap();
+        let error = answer_user_step(&target, metadata.id, "tests", json!({})).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("pending question is for step 'plan'")
+        );
+        assert_eq!(fs::read(store.metadata_path()).unwrap(), before);
+        assert!(store.question_path("plan").is_file());
     }
 
     #[tokio::test]
@@ -22067,7 +22365,7 @@ exit 1
     }
 
     #[test]
-    fn custom_and_frozen_implementation_prompts_list_only_scheduled_redacted_checks() {
+    fn custom_and_frozen_implementation_prompts_list_only_scheduled_redacted_tests() {
         const REDACTED_COMMANDS: &str = concat!(
             "- cargo nextest run\n",
             "- verify 'two words' --token '[REDACTED]' '--password=[REDACTED]'\n",
@@ -22076,7 +22374,7 @@ exit 1
         let (_temp, target) = temp_git_repo();
         let mut catalog = PromptCatalog::load_for_target(&target).unwrap();
         let id = "workflow.plan_implement_review.implement";
-        let custom = "{{plan}}\n\nScheduled commands\n{{check_commands}}";
+        let custom = "{{plan}}\n\nScheduled commands\n{{test_commands}}";
         let warnings = catalog.validate_draft(id, custom).unwrap();
         catalog
             .save_override(
@@ -22086,8 +22384,8 @@ exit 1
             )
             .unwrap();
         let runner = fake_builtin_runner(Arc::new(FakeHarnessAdapter::new()));
-        let configured = TaskOptions::with_run_check_commands([(
-            "checks".into(),
+        let configured = TaskOptions::with_run_test_commands([(
+            "tests".into(),
             vec![
                 vec!["cargo".into(), "nextest".into(), "run".into()],
                 vec![
@@ -22107,7 +22405,7 @@ exit 1
         for (options, commands) in [
             (configured, REDACTED_COMMANDS),
             (
-                TaskOptions::with_run_check_commands([("checks".into(), vec![])]),
+                TaskOptions::with_run_test_commands([("tests".into(), vec![])]),
                 "",
             ),
         ] {
@@ -22133,24 +22431,24 @@ exit 1
 
             let snapshot = metadata.prompt_snapshot.as_mut().unwrap();
             snapshot.templates.get_mut(id).unwrap().template = concat!(
-                "{{plan}}\n\n{{#if check_commands}}## Checks\n",
-                "{{check_commands}}\n\n{{/if}}Original output contract"
+                "{{plan}}\n\n{{#if test_commands}}## Tests\n",
+                "{{test_commands}}\n\n{{/if}}Original output contract"
             )
             .into();
             store.replace_metadata(&metadata).unwrap();
-            let checks = if commands.is_empty() {
+            let tests = if commands.is_empty() {
                 String::new()
             } else {
-                format!("## Checks\n{commands}\n\n")
+                format!("## Tests\n{commands}\n\n")
             };
             assert_eq!(
                 render_prompt(implement, graph, &store).unwrap(),
-                format!("Approved plan\n\n{checks}Original output contract")
+                format!("Approved plan\n\n{tests}Original output contract")
             );
 
             if !commands.is_empty() {
                 let mut completed = store.read_metadata().unwrap();
-                completed.step_mut("checks").unwrap().status = StepStatus::Completed;
+                completed.step_mut("tests").unwrap().status = StepStatus::Completed;
                 store.replace_metadata(&completed).unwrap();
                 assert_eq!(
                     render_prompt(implement, graph, &store).unwrap(),
@@ -22286,7 +22584,7 @@ exit 1
         const ACCEPTED_PLAN_SENTINEL: &str = "ACCEPTED_PLAN_SENTINEL";
         const ORIGINAL_GOAL_SENTINEL: &str = "ORIGINAL_GOAL_SENTINEL";
         const IMPLEMENTATION_RESULT_SENTINEL: &str = "IMPLEMENTATION_RESULT_SENTINEL";
-        const CHECKS_RESULT_SENTINEL: &str = "CHECKS_RESULT_SENTINEL";
+        const TESTS_RESULT_SENTINEL: &str = "TESTS_RESULT_SENTINEL";
         const PATCH_SENTINEL: &str = "PATCH_SENTINEL";
 
         let (_temp, target) = temp_git_repo();
@@ -22298,9 +22596,9 @@ exit 1
         )
         .unwrap()
         .with_harness_role(HarnessRole::WorkflowImplement);
-        let checks = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks { commands: vec![] },
+        let tests = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests { commands: vec![] },
             vec!["implement".into()],
             StepMode::ReadOnly,
         )
@@ -22308,14 +22606,14 @@ exit 1
         let review = read_only_step::<ReviewResult>(
             "review",
             HarnessKind::FakeCodex,
-            vec!["plan".into(), "implement".into(), "checks".into()],
+            vec!["plan".into(), "implement".into(), "tests".into()],
         )
         .unwrap()
         .with_harness_role(HarnessRole::WorkflowReview);
         let graph = WorkflowGraph::new(vec![
             plan.clone(),
             implement.clone(),
-            checks.clone(),
+            tests.clone(),
             review.clone(),
         ])
         .unwrap();
@@ -22334,7 +22632,7 @@ exit 1
         metadata.steps = vec![
             StepTaskMetadata::pending(&plan),
             StepTaskMetadata::pending(&implement),
-            StepTaskMetadata::pending(&checks),
+            StepTaskMetadata::pending(&tests),
             StepTaskMetadata::pending(&review),
         ];
         metadata.graph = Some(graph.clone());
@@ -22366,13 +22664,13 @@ exit 1
             .unwrap();
         store
             .write_artifact(
-                "checks",
+                "tests",
                 &json!({
                     "passed": true,
-                    "summary": CHECKS_RESULT_SENTINEL,
+                    "summary": TESTS_RESULT_SENTINEL,
                     "commands": []
                 }),
-                &checks.output_schema,
+                &tests.output_schema,
             )
             .unwrap();
         store
@@ -22398,7 +22696,7 @@ exit 1
 
         assert_eq!(
             review.required_artifacts,
-            ["plan", "implement", "checks"].map(str::to_owned)
+            ["plan", "implement", "tests"].map(str::to_owned)
         );
         assert!(prompt.starts_with(
             "## Objective\nInspect the isolated worktree and git diff against the approved plan."
@@ -22407,7 +22705,7 @@ exit 1
         assert_eq!(prompt.matches(ACCEPTED_PLAN_SENTINEL).count(), 1);
         assert!(!prompt.contains(ORIGINAL_GOAL_SENTINEL));
         assert!(!prompt.contains(IMPLEMENTATION_RESULT_SENTINEL));
-        assert!(!prompt.contains(CHECKS_RESULT_SENTINEL));
+        assert!(!prompt.contains(TESTS_RESULT_SENTINEL));
         assert!(!prompt.contains(PATCH_SENTINEL));
         assert!(prompt.contains("User answers to harness questions"));
         assert!(prompt.contains("Use the accepted plan"));
@@ -22424,9 +22722,9 @@ exit 1
             mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, Vec::new())
                 .unwrap()
                 .with_harness_role(HarnessRole::WorkflowImplement);
-        let checks = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks { commands: vec![] },
+        let tests = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests { commands: vec![] },
             vec!["implement".into()],
             StepMode::ReadOnly,
         )
@@ -22434,16 +22732,16 @@ exit 1
         let review = read_only_step::<ReviewResult>(
             "review",
             HarnessKind::FakeCodex,
-            vec!["implement".into(), "checks".into()],
+            vec!["implement".into(), "tests".into()],
         )
         .unwrap();
         let mut git = Step::tool::<CommitMessage>(
             "git",
             ToolSpec::Git {
-                checks_step: "checks".to_owned(),
+                tests_step: "tests".to_owned(),
                 commands: vec![],
             },
-            vec!["implement".into(), "checks".into(), "review".into()],
+            vec!["implement".into(), "tests".into(), "review".into()],
             StepMode::Mutating,
         )
         .unwrap()
@@ -22451,7 +22749,7 @@ exit 1
         git.prompt_catalog_id = "workflow.plan_implement_review.git".to_owned();
         let graph = WorkflowGraph::new(vec![
             implement.clone(),
-            checks.clone(),
+            tests.clone(),
             review.clone(),
             git.clone(),
         ])
@@ -22470,7 +22768,7 @@ exit 1
         );
         metadata.steps = vec![
             StepTaskMetadata::pending(&implement),
-            StepTaskMetadata::pending(&checks),
+            StepTaskMetadata::pending(&tests),
             StepTaskMetadata::pending(&review),
             StepTaskMetadata::pending(&git),
         ];
@@ -22491,13 +22789,13 @@ exit 1
             .unwrap();
         store
             .write_artifact(
-                "checks",
+                "tests",
                 &json!({
                     "passed": true,
-                    "summary": "checks body sentinel",
+                    "summary": "tests body sentinel",
                     "commands": []
                 }),
-                &checks.output_schema,
+                &tests.output_schema,
             )
             .unwrap();
         store
@@ -22529,8 +22827,8 @@ exit 1
         assert!(prompt.contains("## implement"));
         assert!(prompt.contains("implementation summary sentinel"));
         assert!(prompt.contains("implementation validation sentinel"));
-        assert!(!prompt.contains("## checks"));
-        assert!(!prompt.contains("checks body sentinel"));
+        assert!(!prompt.contains("## tests"));
+        assert!(!prompt.contains("tests body sentinel"));
         assert!(!prompt.contains("## review"));
         assert!(!prompt.contains("review body sentinel"));
 
@@ -22553,9 +22851,9 @@ exit 1
         )
         .unwrap()
         .with_harness_role(HarnessRole::WorkflowImplement);
-        let checks = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks { commands: vec![] },
+        let tests = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests { commands: vec![] },
             vec!["auto_learn".into()],
             StepMode::ReadOnly,
         )
@@ -22563,17 +22861,17 @@ exit 1
         let review = read_only_step::<LegacyReviewResult>(
             "review",
             HarnessKind::FakeCodex,
-            vec!["auto_learn".into(), "checks".into()],
+            vec!["auto_learn".into(), "tests".into()],
         )
         .unwrap()
         .with_harness_role(HarnessRole::WorkflowReview);
         let mut git = Step::tool::<CommitMessage>(
             "git",
             ToolSpec::Git {
-                checks_step: "checks".to_owned(),
+                tests_step: "tests".to_owned(),
                 commands: vec![],
             },
-            vec!["auto_learn".into(), "checks".into(), "review".into()],
+            vec!["auto_learn".into(), "tests".into(), "review".into()],
             StepMode::Mutating,
         )
         .unwrap()
@@ -22581,7 +22879,7 @@ exit 1
         git.prompt_catalog_id = "workflow.__auto_learn.git".to_owned();
         let graph = WorkflowGraph::new(vec![
             auto_learn.clone(),
-            checks.clone(),
+            tests.clone(),
             review.clone(),
             git.clone(),
         ])
@@ -22600,7 +22898,7 @@ exit 1
         );
         metadata.steps = vec![
             StepTaskMetadata::pending(&auto_learn),
-            StepTaskMetadata::pending(&checks),
+            StepTaskMetadata::pending(&tests),
             StepTaskMetadata::pending(&review),
             StepTaskMetadata::pending(&git),
         ];
@@ -22641,13 +22939,13 @@ exit 1
             .unwrap();
         store
             .write_artifact(
-                "checks",
+                "tests",
                 &json!({
                     "passed": true,
-                    "summary": "auto-learn checks body sentinel",
+                    "summary": "auto-learn tests body sentinel",
                     "commands": []
                 }),
-                &checks.output_schema,
+                &tests.output_schema,
             )
             .unwrap();
         store
@@ -22668,8 +22966,8 @@ exit 1
         assert!(prompt.contains("## auto_learn"));
         assert!(prompt.contains("documentation summary sentinel"));
         assert!(prompt.contains("documentation lesson sentinel"));
-        assert!(!prompt.contains("## checks"));
-        assert!(!prompt.contains("auto-learn checks body sentinel"));
+        assert!(!prompt.contains("## tests"));
+        assert!(!prompt.contains("auto-learn tests body sentinel"));
         assert!(!prompt.contains("## review"));
         assert!(!prompt.contains("auto-learn review body sentinel"));
     }
@@ -24107,21 +24405,21 @@ exit 1
         );
         let store = ArtifactStore::open(&target, task.task_id).unwrap();
         assert_archived_attempt_contains(&store, "implement", 1, "patch.patch", UNFORMATTED_RUST);
-        let reworks = store.check_reworks_for_step("checks").unwrap();
+        let reworks = store.test_reworks_for_step("tests").unwrap();
         assert_eq!(reworks.len(), 1);
         assert!(reworks[0].automatic);
-        assert_eq!(reworks[0].checks["passed"], false);
-        let stdout = reworks[0].checks["commands"][0]["stdout"].as_str().unwrap();
+        assert_eq!(reworks[0].tests["passed"], false);
+        let stdout = reworks[0].tests["commands"][0]["stdout"].as_str().unwrap();
         assert!(stdout.contains(UNFORMATTED_RUST.trim_end()), "{stdout}");
         let patch = fs::read_to_string(store.patch_path("implement")).unwrap();
         let expected = "+pub fn answer() -> u8 {\n+    42\n+}";
         assert!(patch.contains(expected), "{patch}");
-        assert_eq!(store.read_artifact("checks").unwrap()["passed"], true);
+        assert_eq!(store.read_artifact("tests").unwrap()["passed"], true);
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn failed_checks_automatically_rework_implementation_once() {
+    async fn failed_tests_automatically_rework_implementation_once() {
         let (_temp, target) = temp_git_repo();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
@@ -24150,7 +24448,7 @@ exit 1
                         }),
                         [FakeEffect::write_file(
                             "README.md".into(),
-                            "checks fixed\n".into(),
+                            "tests fixed\n".into(),
                         )],
                     ),
                 ],
@@ -24161,7 +24459,7 @@ exit 1
             ),
             (
                 "git".into(),
-                vec![FakeAction::json(commit_message_value("Fix checks"))],
+                vec![FakeAction::json(commit_message_value("Fix tests"))],
             ),
         ]));
         let runner = fake_runner(
@@ -24182,9 +24480,9 @@ exit 1
                 },
                 1,
                 TaskControl::default(),
-                TaskOptions::with_run_check_commands([(
-                    "checks".to_owned(),
-                    vec![flaky_check_command(&target)],
+                TaskOptions::with_run_test_commands([(
+                    "tests".to_owned(),
+                    vec![flaky_test_command(&target)],
                 )]),
             )
             .await
@@ -24196,12 +24494,12 @@ exit 1
             ["plan", "implement", "implement", "review", "git"]
         );
         let store = ArtifactStore::open(&target, completed.task_id).unwrap();
-        let reworks = store.check_reworks_for_step("checks").unwrap();
+        let reworks = store.test_reworks_for_step("tests").unwrap();
         assert_eq!(reworks.len(), 1);
         assert!(reworks[0].automatic);
-        assert_eq!(reworks[0].checks["passed"], false);
+        assert_eq!(reworks[0].tests["passed"], false);
         assert!(
-            reworks[0].checks["commands"][0]["stdout"]
+            reworks[0].tests["commands"][0]["stdout"]
                 .as_str()
                 .is_some_and(|stdout| stdout.contains("first failed stdout"))
         );
@@ -24209,7 +24507,7 @@ exit 1
         let prompt = fs::read_to_string(store.prompt_path("implement")).unwrap();
         assert!(prompt.contains("## Rework feedback"));
         assert!(prompt.contains("first failed stderr"));
-        assert_eq!(store.read_artifact("checks").unwrap()["passed"], true);
+        assert_eq!(store.read_artifact("tests").unwrap()["passed"], true);
         assert_archived_attempt_contains(&store, "implement", 1, "prompt.md", "## Plan");
         assert_archived_attempt_contains(&store, "implement", 1, "output.json", "not run");
         assert_archived_attempt_contains(
@@ -24219,13 +24517,13 @@ exit 1
             "patch.patch",
             "first implementation",
         );
-        assert_archived_attempt_contains(&store, "checks", 1, "output.json", "first failed stdout");
-        assert_archived_attempt_label(&store, "checks", 1, "output.json");
+        assert_archived_attempt_contains(&store, "tests", 1, "output.json", "first failed stdout");
+        assert_archived_attempt_label(&store, "tests", 1, "output.json");
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn workflow_implement_retry_context_preserves_checks_rework_feedback() {
+    async fn workflow_implement_retry_context_preserves_tests_rework_feedback() {
         let (_temp, target) = temp_git_repo();
         const PLAN: &str = "# Approved plan for 70458735\nPreserve the literal Implementation retry context: heading.";
         let plan = markdown_plan_step("plan", HarnessKind::FakeCodex, Vec::new()).unwrap();
@@ -24237,9 +24535,9 @@ exit 1
         .unwrap()
         .with_harness_role(HarnessRole::WorkflowImplement);
         implement.retries.process_retries = 1;
-        let checks = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks { commands: vec![] },
+        let tests = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests { commands: vec![] },
             vec!["implement".into()],
             StepMode::ReadOnly,
         )
@@ -24259,13 +24557,13 @@ exit 1
                 vec![
                     fix("initial edit"),
                     FakeAction::fail("rework process disconnected".into()),
-                    fix("checks fixed"),
+                    fix("tests fixed"),
                 ],
             ),
         ]));
         let runner = fake_runner(
             Box::new(StepsWorkflow {
-                steps: vec![plan, implement, checks],
+                steps: vec![plan, implement, tests],
             }),
             adapter.clone(),
         );
@@ -24281,9 +24579,9 @@ exit 1
                 },
                 1,
                 TaskControl::default(),
-                TaskOptions::with_run_check_commands([(
-                    "checks".to_owned(),
-                    vec![passing_check_command(&target), flaky_check_command(&target)],
+                TaskOptions::with_run_test_commands([(
+                    "tests".to_owned(),
+                    vec![passing_test_command(&target), flaky_test_command(&target)],
                 )]),
             )
             .await
@@ -24320,7 +24618,7 @@ exit 1
                     "## Output Contract",
                     contract,
                     "## Rework feedback",
-                    "1 of 2 workflow check(s) failed",
+                    "1 of 2 workflow test command(s) failed",
                     "flaky-check.",
                     "(exit 1)",
                     "first failed stdout",
@@ -24342,9 +24640,9 @@ exit 1
                 }
             }
         }
-        let rework = store.latest_check_rework("implement").unwrap().unwrap();
+        let rework = store.latest_test_rework("implement").unwrap().unwrap();
         assert!(
-            rework.checks["commands"][0]["stdout"]
+            rework.tests["commands"][0]["stdout"]
                 .as_str()
                 .unwrap()
                 .contains("passing check")
@@ -24352,16 +24650,16 @@ exit 1
     }
 
     #[test]
-    fn automatic_check_rework_budget_allows_only_one_automatic_rework() {
+    fn automatic_test_rework_budget_allows_only_one_automatic_rework() {
         let (_temp, target) = temp_utf8_dir();
         let mut metadata =
-            TaskMetadata::new("check_budget", target.clone(), None, TaskKind::Workflow, 1);
+            TaskMetadata::new("test_budget", target.clone(), None, TaskKind::Workflow, 1);
         let graph = WorkflowGraph::new(vec![
             mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, Vec::new())
                 .unwrap(),
-            Step::tool::<RunChecksResult>(
-                "checks",
-                ToolSpec::RunChecks { commands: vec![] },
+            Step::tool::<RunTestsResult>(
+                "tests",
+                ToolSpec::RunTests { commands: vec![] },
                 vec!["implement".into()],
                 StepMode::ReadOnly,
             )
@@ -24377,10 +24675,10 @@ exit 1
         let store = ArtifactStore::create(&target, &metadata).unwrap();
         store
             .write_artifact(
-                "checks",
+                "tests",
                 &json!({
                     "passed": false,
-                    "summary": "checks failed",
+                    "summary": "tests failed",
                     "commands": [{
                         "command": ["cargo", "test"],
                         "status_code": 1,
@@ -24394,39 +24692,39 @@ exit 1
             .unwrap();
 
         store
-            .append_check_rework("checks", "implement", "manual", false)
+            .append_test_rework("tests", "implement", "manual", false)
             .unwrap();
         assert!(matches!(
-            prepare_task_check_rework(
+            prepare_task_test_rework(
                 &store,
                 &mut metadata,
                 &graph,
-                TaskCheckReworkRequest::AutomaticFailure {
-                    check_step: "checks",
+                TaskTestReworkRequest::AutomaticFailure {
+                    tests_step: "tests",
                 },
             )
             .unwrap(),
-            TaskCheckReworkOutcome::Applied(_)
+            TaskTestReworkOutcome::Applied(_)
         ));
         assert!(matches!(
-            prepare_task_check_rework(
+            prepare_task_test_rework(
                 &store,
                 &mut metadata,
                 &graph,
-                TaskCheckReworkRequest::AutomaticFailure {
-                    check_step: "checks",
+                TaskTestReworkRequest::AutomaticFailure {
+                    tests_step: "tests",
                 },
             )
             .unwrap(),
-            TaskCheckReworkOutcome::AutomaticBudgetExhausted(_)
+            TaskTestReworkOutcome::AutomaticBudgetExhausted(_)
         ));
     }
 
     #[test]
-    fn automatic_check_rework_budget_resets_after_review_rework_with_task_cap() {
+    fn automatic_test_rework_budget_resets_after_review_rework_with_task_cap() {
         let (_temp, target) = temp_utf8_dir();
         let mut metadata = TaskMetadata::new(
-            "check_budget_cycle",
+            "test_budget_cycle",
             target.clone(),
             None,
             TaskKind::Workflow,
@@ -24435,16 +24733,16 @@ exit 1
         let graph = WorkflowGraph::new(vec![
             mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, Vec::new())
                 .unwrap(),
-            Step::tool::<RunChecksResult>(
-                "checks",
-                ToolSpec::RunChecks { commands: vec![] },
+            Step::tool::<RunTestsResult>(
+                "tests",
+                ToolSpec::RunTests { commands: vec![] },
                 vec!["implement".into()],
                 StepMode::ReadOnly,
             )
             .unwrap(),
-            Step::tool::<RunChecksResult>(
-                "second_checks",
-                ToolSpec::RunChecks { commands: vec![] },
+            Step::tool::<RunTestsResult>(
+                "second_tests",
+                ToolSpec::RunTests { commands: vec![] },
                 vec!["implement".into()],
                 StepMode::ReadOnly,
             )
@@ -24453,7 +24751,7 @@ exit 1
                 "review",
                 HarnessKind::FakeCodex,
                 "workflow.plan_implement_review.review_v2",
-                vec!["implement".into(), "checks".into()],
+                vec!["implement".into(), "tests".into()],
                 StepMode::ReadOnly,
                 Duration::from_secs(30),
                 PermissionPosture::ReadOnly,
@@ -24480,14 +24778,14 @@ exit 1
                     .write_runtime_metadata_preserving_user_fields(metadata)
                     .unwrap();
             };
-        let write_failed_checks = |store: &ArtifactStore, metadata: &mut TaskMetadata| {
-            start_step_attempt(store, metadata, "checks");
+        let write_failed_tests = |store: &ArtifactStore, metadata: &mut TaskMetadata| {
+            start_step_attempt(store, metadata, "tests");
             store
                 .write_artifact(
-                    "checks",
+                    "tests",
                     &json!({
                         "passed": false,
-                        "summary": "checks failed",
+                        "summary": "tests failed",
                         "commands": [{
                             "command": ["cargo", "fmt", "--check"],
                             "status_code": 1,
@@ -24515,108 +24813,108 @@ exit 1
                     .unwrap();
             };
 
-        // Cycle 1: 1 automatic check rework allowed, second exhausted.
-        write_failed_checks(&store, &mut metadata);
+        // Cycle 1: 1 automatic test rework allowed, second exhausted.
+        write_failed_tests(&store, &mut metadata);
         assert!(matches!(
-            prepare_task_check_rework(
+            prepare_task_test_rework(
                 &store,
                 &mut metadata,
                 &graph,
-                TaskCheckReworkRequest::AutomaticFailure {
-                    check_step: "checks",
+                TaskTestReworkRequest::AutomaticFailure {
+                    tests_step: "tests",
                 },
             )
             .unwrap(),
-            TaskCheckReworkOutcome::Applied(_)
+            TaskTestReworkOutcome::Applied(_)
         ));
-        write_failed_checks(&store, &mut metadata);
+        write_failed_tests(&store, &mut metadata);
         assert!(matches!(
-            prepare_task_check_rework(
+            prepare_task_test_rework(
                 &store,
                 &mut metadata,
                 &graph,
-                TaskCheckReworkRequest::AutomaticFailure {
-                    check_step: "checks",
+                TaskTestReworkRequest::AutomaticFailure {
+                    tests_step: "tests",
                 },
             )
             .unwrap(),
-            TaskCheckReworkOutcome::AutomaticBudgetExhausted(_)
+            TaskTestReworkOutcome::AutomaticBudgetExhausted(_)
         ));
 
-        // Review rework #1 resets the per-cycle automatic check-rework budget.
+        // Review rework #1 resets the per-cycle automatic test-rework budget.
         record_review_rework(&store, &mut metadata, "fix");
-        write_failed_checks(&store, &mut metadata);
+        write_failed_tests(&store, &mut metadata);
         assert!(matches!(
-            prepare_task_check_rework(
+            prepare_task_test_rework(
                 &store,
                 &mut metadata,
                 &graph,
-                TaskCheckReworkRequest::AutomaticFailure {
-                    check_step: "checks",
+                TaskTestReworkRequest::AutomaticFailure {
+                    tests_step: "tests",
                 },
             )
             .unwrap(),
-            TaskCheckReworkOutcome::Applied(_)
+            TaskTestReworkOutcome::Applied(_)
         ));
-        write_failed_checks(&store, &mut metadata);
+        write_failed_tests(&store, &mut metadata);
         assert!(matches!(
-            prepare_task_check_rework(
+            prepare_task_test_rework(
                 &store,
                 &mut metadata,
                 &graph,
-                TaskCheckReworkRequest::AutomaticFailure {
-                    check_step: "checks",
+                TaskTestReworkRequest::AutomaticFailure {
+                    tests_step: "tests",
                 },
             )
             .unwrap(),
-            TaskCheckReworkOutcome::AutomaticBudgetExhausted(_)
+            TaskTestReworkOutcome::AutomaticBudgetExhausted(_)
         ));
 
-        // Review rework #2 grants the 3rd (final) automatic check rework.
+        // Review rework #2 grants the 3rd (final) automatic test rework.
         record_review_rework(&store, &mut metadata, "fix 2");
-        write_failed_checks(&store, &mut metadata);
+        write_failed_tests(&store, &mut metadata);
         assert!(matches!(
-            prepare_task_check_rework(
+            prepare_task_test_rework(
                 &store,
                 &mut metadata,
                 &graph,
-                TaskCheckReworkRequest::AutomaticFailure {
-                    check_step: "checks",
+                TaskTestReworkRequest::AutomaticFailure {
+                    tests_step: "tests",
                 },
             )
             .unwrap(),
-            TaskCheckReworkOutcome::Applied(_)
+            TaskTestReworkOutcome::Applied(_)
         ));
 
-        // Review rework #3 hits the task-wide cap (3 automatic check reworks total).
+        // Review rework #3 hits the task-wide cap (3 automatic test reworks total).
         record_review_rework(&store, &mut metadata, "fix 3");
-        write_failed_checks(&store, &mut metadata);
+        write_failed_tests(&store, &mut metadata);
         assert!(matches!(
-            prepare_task_check_rework(
+            prepare_task_test_rework(
                 &store,
                 &mut metadata,
                 &graph,
-                TaskCheckReworkRequest::AutomaticFailure {
-                    check_step: "second_checks",
+                TaskTestReworkRequest::AutomaticFailure {
+                    tests_step: "second_tests",
                 },
             )
             .unwrap(),
-            TaskCheckReworkOutcome::AutomaticBudgetExhausted(_)
+            TaskTestReworkOutcome::AutomaticBudgetExhausted(_)
         ));
     }
 
     #[test]
-    fn failed_checks_checkpoint_warns_when_delivery_queue_runs_same_command() {
+    fn failed_tests_checkpoint_warns_when_delivery_queue_runs_same_command() {
         let (_temp, target) = temp_git_repo();
         let config_path = crate::harness_config::config_path(&target);
         fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         fs::write(
             &config_path,
-            r#"{"queue":{"checks":[["cargo","fmt","--check"],["verify","--api-key","fixture-a"]]}}"#,
+            r#"{"queue":{"tests":[["cargo","fmt","--check"],["verify","--api-key","fixture-a"]]}}"#,
         )
         .unwrap();
         let mut metadata = TaskMetadata::new(
-            "check_queue_warn",
+            "test_queue_warn",
             target.clone(),
             None,
             TaskKind::Workflow,
@@ -24625,9 +24923,9 @@ exit 1
         let graph = WorkflowGraph::new(vec![
             mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, Vec::new())
                 .unwrap(),
-            Step::tool::<RunChecksResult>(
-                "checks",
-                ToolSpec::RunChecks {
+            Step::tool::<RunTestsResult>(
+                "tests",
+                ToolSpec::RunTests {
                     commands: vec![vec!["cargo".into(), "fmt".into(), "--check".into()]],
                 },
                 vec!["implement".into()],
@@ -24636,10 +24934,10 @@ exit 1
             .unwrap(),
             Step::git_tool(
                 "git",
-                "checks",
+                "tests",
                 vec![vec!["cargo".into(), "fmt".into(), "--check".into()]],
                 "workflow.plan_implement_review.git",
-                vec!["implement".into(), "checks".into()],
+                vec!["implement".into(), "tests".into()],
                 Duration::from_secs(30),
             )
             .unwrap(),
@@ -24654,10 +24952,10 @@ exit 1
         let store = ArtifactStore::create(&target, &metadata).unwrap();
         store
             .write_artifact(
-                "checks",
+                "tests",
                 &json!({
                     "passed": false,
-                    "summary": "1 of 1 workflow check(s) failed",
+                    "summary": "1 of 1 workflow test command(s) failed",
                     "commands": [{
                         "command": ["cargo", "fmt", "--check"],
                         "status_code": 1,
@@ -24670,49 +24968,50 @@ exit 1
             )
             .unwrap();
         let warning =
-            failed_checks_delivery_queue_warning(&store, &metadata, &graph, "checks").unwrap();
+            failed_tests_delivery_queue_warning(&store, &metadata, &graph, "tests").unwrap();
         assert!(warning.contains("`cargo fmt --check`"), "{warning}");
-        assert!(warning.contains("If a check fails again"), "{warning}");
+        assert!(
+            warning.contains("If a test command fails again"),
+            "{warning}"
+        );
 
         let secret_command = ["verify", "--api-key", "fixture-a"]
             .map(str::to_owned)
             .to_vec();
-        metadata.runtime_options = Some(TaskOptions::with_run_check_commands([(
-            "checks".into(),
+        metadata.runtime_options = Some(TaskOptions::with_run_test_commands([(
+            "tests".into(),
             vec![secret_command.clone()],
         )]));
-        let mut checks = store.read_artifact("checks").unwrap();
-        checks["commands"][0]["command"] =
+        let mut tests = store.read_artifact("tests").unwrap();
+        tests["commands"][0]["command"] =
             json!(crate::log_redaction::redact_command_args(&secret_command));
         store
-            .write_artifact("checks", &checks, &json!({"type":"object"}))
+            .write_artifact("tests", &tests, &json!({"type":"object"}))
             .unwrap();
         let warning =
-            failed_checks_delivery_queue_warning(&store, &metadata, &graph, "checks").unwrap();
+            failed_tests_delivery_queue_warning(&store, &metadata, &graph, "tests").unwrap();
         assert!(
             warning.contains("[REDACTED]") && !warning.contains("fixture-a"),
             "{warning}"
         );
-        metadata.runtime_options = Some(TaskOptions::with_run_check_commands([(
-            "checks".into(),
+        metadata.runtime_options = Some(TaskOptions::with_run_test_commands([(
+            "tests".into(),
             vec![
                 ["verify", "--api-key", "fixture-b"]
                     .map(str::to_owned)
                     .to_vec(),
             ],
         )]));
-        assert!(
-            failed_checks_delivery_queue_warning(&store, &metadata, &graph, "checks").is_none()
-        );
+        assert!(failed_tests_delivery_queue_warning(&store, &metadata, &graph, "tests").is_none());
         metadata.runtime_options = None;
 
         // Non-overlapping failed command produces no delivery queue warning.
         store
             .write_artifact(
-                "checks",
+                "tests",
                 &json!({
                     "passed": false,
-                    "summary": "1 of 1 workflow check(s) failed",
+                    "summary": "1 of 1 workflow test command(s) failed",
                     "commands": [{
                         "command": ["cargo", "doc"],
                         "status_code": 1,
@@ -24724,9 +25023,7 @@ exit 1
                 &json!({"type": "object"}),
             )
             .unwrap();
-        assert!(
-            failed_checks_delivery_queue_warning(&store, &metadata, &graph, "checks").is_none()
-        );
+        assert!(failed_tests_delivery_queue_warning(&store, &metadata, &graph, "tests").is_none());
     }
 
     #[tokio::test]
@@ -24858,17 +25155,17 @@ exit 1
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn resuming_checks_failure_checkpoint_waits_for_user_action() {
-        resume_checks_failure_checkpoint_waits_for_user_action(false).await;
+    async fn resuming_tests_failure_checkpoint_waits_for_user_action() {
+        resume_tests_failure_checkpoint_waits_for_user_action(false).await;
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn resuming_queued_checks_failure_checkpoint_waits_for_user_action() {
-        resume_checks_failure_checkpoint_waits_for_user_action(true).await;
+    async fn resuming_queued_tests_failure_checkpoint_waits_for_user_action() {
+        resume_tests_failure_checkpoint_waits_for_user_action(true).await;
     }
 
-    async fn resume_checks_failure_checkpoint_waits_for_user_action(enqueue_before_resume: bool) {
+    async fn resume_tests_failure_checkpoint_waits_for_user_action(enqueue_before_resume: bool) {
         let (_temp, target) = temp_git_repo();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
@@ -24908,7 +25205,7 @@ exit 1
                         }),
                         [FakeEffect::write_file(
                             "README.md".into(),
-                            "manual checks fix\n".into(),
+                            "manual tests fix\n".into(),
                         )],
                     ),
                 ],
@@ -24919,9 +25216,7 @@ exit 1
             ),
             (
                 "git".into(),
-                vec![FakeAction::json(commit_message_value(
-                    "Fix checks manually",
-                ))],
+                vec![FakeAction::json(commit_message_value("Fix tests manually"))],
             ),
         ]));
         let runner = fake_runner(
@@ -24942,9 +25237,9 @@ exit 1
                 },
                 1,
                 TaskControl::default(),
-                TaskOptions::with_run_check_commands([(
-                    "checks".to_owned(),
-                    vec![twice_failing_check_command(&target)],
+                TaskOptions::with_run_test_commands([(
+                    "tests".to_owned(),
+                    vec![twice_failing_test_command(&target)],
                 )]),
             )
             .await
@@ -24959,23 +25254,18 @@ exit 1
         assert_eq!(still_waiting.status, TaskStatus::WaitingForUser);
         assert_eq!(fake.calls(), ["plan", "implement", "implement"]);
         let store = ArtifactStore::open(&target, still_waiting.task_id).unwrap();
-        let reworks = store.check_reworks_for_step("checks").unwrap();
+        let reworks = store.test_reworks_for_step("tests").unwrap();
         assert_eq!(reworks.len(), 1);
         assert!(reworks[0].automatic);
         assert_eq!(
-            store
-                .read_metadata()
-                .unwrap()
-                .step("checks")
-                .unwrap()
-                .status,
+            store.read_metadata().unwrap().step("tests").unwrap().status,
             StepStatus::WaitingForUser
         );
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn retrying_checks_checkpoint_reworks_implementation_with_failed_check_feedback() {
+    async fn retrying_tests_checkpoint_reworks_implementation_with_failed_test_feedback() {
         let (_temp, target) = temp_git_repo();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
@@ -25015,7 +25305,7 @@ exit 1
                         }),
                         [FakeEffect::write_file(
                             "README.md".into(),
-                            "retry checks fix\n".into(),
+                            "retry tests fix\n".into(),
                         )],
                     ),
                 ],
@@ -25026,7 +25316,7 @@ exit 1
             ),
             (
                 "git".into(),
-                vec![FakeAction::json(commit_message_value("Fix checks retry"))],
+                vec![FakeAction::json(commit_message_value("Fix tests retry"))],
             ),
         ]));
         let runner = fake_runner(
@@ -25047,16 +25337,16 @@ exit 1
                 },
                 1,
                 TaskControl::default(),
-                TaskOptions::with_run_check_commands([(
-                    "checks".to_owned(),
-                    vec![twice_failing_check_command(&target)],
+                TaskOptions::with_run_test_commands([(
+                    "tests".to_owned(),
+                    vec![twice_failing_test_command(&target)],
                 )]),
             )
             .await
             .unwrap();
         assert_eq!(waiting.status, TaskStatus::WaitingForUser);
 
-        reject_plan_approval(&target, waiting.task_id, "checks", "retry failed checks").unwrap();
+        reject_plan_approval(&target, waiting.task_id, "tests", "retry failed tests").unwrap();
         let completed = runner.resume(&target, waiting.task_id).await.unwrap();
 
         assert_eq!(completed.status, TaskStatus::Completed);
@@ -25072,37 +25362,37 @@ exit 1
             ]
         );
         let store = ArtifactStore::open(&target, completed.task_id).unwrap();
-        let reworks = store.check_reworks_for_step("checks").unwrap();
+        let reworks = store.test_reworks_for_step("tests").unwrap();
         assert_eq!(reworks.len(), 2);
         assert!(reworks[0].automatic);
         assert!(!reworks[1].automatic);
         assert!(
-            reworks[1].checks["commands"][0]["stdout"]
+            reworks[1].tests["commands"][0]["stdout"]
                 .as_str()
                 .is_some_and(|stdout| stdout.contains("persistent failed stdout"))
         );
         let prompt = fs::read_to_string(store.prompt_path("implement")).unwrap();
         assert!(prompt.contains("## Rework feedback"));
         assert!(prompt.contains("persistent failed stderr"));
-        assert_eq!(store.read_artifact("checks").unwrap()["passed"], true);
+        assert_eq!(store.read_artifact("tests").unwrap()["passed"], true);
     }
 
     #[test]
-    fn retrying_checks_checkpoint_includes_failed_check_feedback() {
+    fn retrying_tests_checkpoint_includes_failed_test_feedback() {
         let (_temp, target) = temp_utf8_dir();
         let implement =
             mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, Vec::new())
                 .unwrap();
-        let checks = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks { commands: vec![] },
+        let tests = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests { commands: vec![] },
             vec!["implement".into()],
             StepMode::ReadOnly,
         )
         .unwrap();
-        let graph = WorkflowGraph::new(vec![implement.clone(), checks]).unwrap();
+        let graph = WorkflowGraph::new(vec![implement.clone(), tests]).unwrap();
         let mut metadata =
-            TaskMetadata::new("checks_prompt", target.clone(), None, TaskKind::Workflow, 1);
+            TaskMetadata::new("tests_prompt", target.clone(), None, TaskKind::Workflow, 1);
         metadata.steps = graph
             .steps()
             .iter()
@@ -25110,9 +25400,9 @@ exit 1
             .collect();
         metadata.graph = Some(graph.clone());
         let store = ArtifactStore::create(&target, &metadata).unwrap();
-        let failed_checks = json!({
+        let failed_tests = json!({
             "passed": false,
-            "summary": "checks still failed",
+            "summary": "tests still failed",
             "commands": [{
                 "command": ["cargo", "test"],
                 "status_code": 1,
@@ -25122,20 +25412,20 @@ exit 1
             }]
         });
         store
-            .write_artifact("checks", &failed_checks, &json!({"type": "object"}))
+            .write_artifact("tests", &failed_tests, &json!({"type": "object"}))
             .unwrap();
         assert!(matches!(
-            prepare_task_check_rework(
+            prepare_task_test_rework(
                 &store,
                 &mut metadata,
                 &graph,
-                TaskCheckReworkRequest::ManualCheckpointRejection {
-                    check_step: "checks",
+                TaskTestReworkRequest::ManualCheckpointRejection {
+                    tests_step: "tests",
                     feedback: "",
                 },
             )
             .unwrap(),
-            TaskCheckReworkOutcome::Applied(_)
+            TaskTestReworkOutcome::Applied(_)
         ));
 
         let prompt = render_prompt(&implement, &graph, &store).unwrap();
@@ -25146,28 +25436,28 @@ exit 1
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn delivery_check_rework_replays_submitted_patch_and_preserves_interrupted_edits()
+    async fn delivery_test_rework_replays_submitted_patch_and_preserves_interrupted_edits()
     -> Result<()> {
-        exercise_delivery_check_rework(false).await
+        exercise_delivery_test_rework(false).await
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn legacy_delivery_check_rework_recovers_git_patch_only_before_first_attempt()
-    -> Result<()> {
-        exercise_delivery_check_rework(true).await
+    async fn legacy_delivery_test_rework_recovers_git_patch_only_before_first_attempt() -> Result<()>
+    {
+        exercise_delivery_test_rework(true).await
     }
 
-    async fn exercise_delivery_check_rework(legacy: bool) -> Result<()> {
+    async fn exercise_delivery_test_rework(legacy: bool) -> Result<()> {
         let (_temp, target) = temp_git_repo();
         fs::create_dir_all(config_path(&target).parent().unwrap())?;
         fs::write(
             config_path(&target),
-            r#"{"queue":{"checks":[["git","grep","--quiet","repaired","--","repair.txt"]]}}"#,
+            r#"{"queue":{"tests":[["git","grep","--quiet","repaired","--","repair.txt"]]}}"#,
         )?;
         let implemented = || {
             scripted_json_response(json!({
-                "summary": "Implemented", "validation_summary": "Ready for checks", "changed_files": []
+                "summary": "Implemented", "validation_summary": "Ready for tests", "changed_files": []
             }))
         };
         let review = || scripted_action(|_| scripted_json_response(json!({"blockers": []})));
@@ -25230,7 +25520,7 @@ exit 1
                 },
             )],
             [(
-                "checks".into(),
+                "tests".into(),
                 vec![
                     vec!["git", "grep", "--quiet", "reviewed", "--", "submitted.txt"]
                         .into_iter()
@@ -25252,7 +25542,7 @@ exit 1
             .await?;
         assert_eq!(run.status, TaskStatus::Completed);
         let store = ArtifactStore::open(&target, run.task_id)?;
-        assert_eq!(store.read_artifact("checks")?["passed"], true);
+        assert_eq!(store.read_artifact("tests")?["passed"], true);
         let git_patch = store.patch_path("git");
         let submitted = fs::read(&git_patch)?;
         assert_eq!(fs::read(store.final_patch_path())?, submitted);
@@ -25278,7 +25568,7 @@ exit 1
             store.replace_metadata(&queued)?;
             fs::remove_file(
                 store
-                    .latest_execution("checks")?
+                    .latest_execution("tests")?
                     .delivery_rework_patch_path(),
             )?;
             // Only the original Git execution identifies what this older queue submitted.
@@ -26228,7 +26518,7 @@ exit 1
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn git_step_resolves_replay_conflict_runs_checks_and_writes_message() {
+    async fn git_step_resolves_replay_conflict_runs_tests_and_writes_message() {
         check_git_step_pause(false).await;
     }
 
@@ -26264,7 +26554,7 @@ exit 1
             ));
         }
         let marker = target.join(".forgra/git-check-count");
-        let check = recording_check_command(&target, "git-replay-check", &marker, false);
+        let command = recording_test_command(&target, "git-replay-check", &marker, false);
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
                 "plan".into(),
@@ -26315,7 +26605,7 @@ exit 1
             }),
             fake.clone(),
         );
-        let options = TaskOptions::with_run_check_commands([("checks".to_owned(), vec![check])]);
+        let options = TaskOptions::with_run_test_commands([("tests".to_owned(), vec![command])]);
 
         let waiting = runner
             .start_controlled_with_options(
@@ -26438,7 +26728,7 @@ exit 1
         assert!(aux_labels.contains(&"git_apply.log"));
         assert!(aux_labels.contains(&"conflict_resolution_prompt.md"));
         assert!(aux_labels.contains(&"conflict_resolution_output.json"));
-        assert!(aux_labels.contains(&"post_conflict_checks.json"));
+        assert!(aux_labels.contains(&"post_conflict_tests.json"));
         assert!(read_latest_auxiliary_text(&store, "git", "git_apply.log").contains("stderr:"));
         let prompt = read_latest_auxiliary_text(&store, "git", "conflict_resolution_prompt.md");
         assert!(prompt.contains("Resolve the git apply conflicts"));
@@ -26472,9 +26762,9 @@ exit 1
         let conflict_output: serde_json::Value =
             read_latest_auxiliary_json(&store, "git", "conflict_resolution_output.json");
         assert_eq!(conflict_output["resolved"], true);
-        let post_conflict_checks: RunChecksResult =
-            read_latest_auxiliary_json(&store, "git", "post_conflict_checks.json");
-        assert!(post_conflict_checks.passed);
+        let post_conflict_tests: RunTestsResult =
+            read_latest_auxiliary_json(&store, "git", "post_conflict_tests.json");
+        assert!(post_conflict_tests.passed);
         let resolver = metadata
             .step_executions
             .iter()
@@ -26489,7 +26779,7 @@ exit 1
             "git_apply.log",
             "conflict_resolution_prompt.md",
             "conflict_resolution_output.json",
-            "post_conflict_checks.json",
+            "post_conflict_tests.json",
             "transcript.md",
         ] {
             assert_execution_artifact(&store, resolver, file_name);
@@ -26507,7 +26797,7 @@ exit 1
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn manual_git_conflict_resolution_queues_result_before_post_checks() {
+    async fn manual_git_conflict_resolution_queues_result_before_post_tests() {
         let fixture = start_manual_git_conflict_checkpoint(false).await;
 
         assert_eq!(fixture.waiting.status, TaskStatus::WaitingForUser);
@@ -26528,7 +26818,7 @@ exit 1
                 .unwrap()
                 .auxiliary_artifacts
                 .iter()
-                .any(|artifact| artifact.label == GIT_POST_CONFLICT_CHECKS_FILE)
+                .any(|artifact| artifact.label == GIT_POST_CONFLICT_TESTS_FILE)
         );
         let queued_question: Value = read_json(store.question_path("git")).unwrap();
         assert_eq!(
@@ -26548,7 +26838,7 @@ exit 1
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn resumed_git_checks_keep_saved_commands_and_partial_batch_transcript() {
+    async fn resumed_git_tests_keep_saved_commands_and_partial_batch_transcript() {
         let fixture = start_manual_git_conflict_checkpoint(false).await;
         let task_id = fixture.waiting.task_id;
         let store = ArtifactStore::open(&fixture.target, task_id).unwrap();
@@ -26560,10 +26850,10 @@ exit 1
             .find(|step| step["id"] == "git")
             .unwrap();
         git["kind"]["tool"]["commands"] = json!([
-            passing_check_command(&fixture.target),
+            passing_test_command(&fixture.target),
             ["forgra-missing-post-conflict-command"]
         ]);
-        saved["runtime_options"]["run_check_commands"] = json!({});
+        saved["runtime_options"]["run_test_commands"] = json!({});
         crate::artifacts::write_json(store.metadata_path(), &saved).unwrap();
 
         accept_plan_approval(&fixture.target, task_id, "git").unwrap();
@@ -26577,21 +26867,21 @@ exit 1
         let events = crate::artifacts::decode_transcript_events(&transcript)
             .unwrap()
             .unwrap();
-        let checks: Vec<_> = events
+        let tests: Vec<_> = events
             .iter()
-            .filter(|event| event.metadata().method.as_deref() == Some("forgra/check-command"))
+            .filter(|event| event.metadata().method.as_deref() == Some("forgra/test-command"))
             .collect();
-        assert!(checks.len() >= 4, "{checks:?}");
-        assert_eq!(checks[0].status(), Some("running"));
-        assert_eq!(checks[1].status(), Some("completed"));
-        assert!(checks[1].body().contains("passing check"));
+        assert!(tests.len() >= 4, "{tests:?}");
+        assert_eq!(tests[0].status(), Some("running"));
+        assert_eq!(tests[1].status(), Some("completed"));
+        assert!(tests[1].body().contains("passing check"));
         assert_eq!(
-            checks[2].command(),
+            tests[2].command(),
             Some("forgra-missing-post-conflict-command")
         );
-        assert_eq!(checks[2].status(), Some("running"));
-        assert_eq!(checks[3].item_id(), checks[2].item_id());
-        assert_eq!(checks[3].status(), Some("failed"));
+        assert_eq!(tests[2].status(), Some("running"));
+        assert_eq!(tests[3].item_id(), tests[2].item_id());
+        assert_eq!(tests[3].status(), Some("failed"));
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
@@ -26628,9 +26918,9 @@ exit 1
         let store = ArtifactStore::open(&fixture.target, task_id).unwrap();
         assert!(!store.question_path("git").exists());
         assert!(latest_step_execution_file(&store, "git", GIT_CONFLICT_CONTINUATION_FILE).exists());
-        let post_conflict_checks: RunChecksResult =
-            read_latest_auxiliary_json(&store, "git", "post_conflict_checks.json");
-        assert!(post_conflict_checks.passed);
+        let post_conflict_tests: RunTestsResult =
+            read_latest_auxiliary_json(&store, "git", "post_conflict_tests.json");
+        assert!(post_conflict_tests.passed);
         assert_eq!(
             store.read_artifact("git").unwrap()["subject"],
             "Use manually resolved patch"
@@ -26676,7 +26966,7 @@ exit 1
     async fn default_manual_checkpoint_git_conflict_resolution_queues_when_git_step_auto() {
         let (_temp, target) = temp_git_repo();
         let marker = target.join(".forgra/git-default-check-count");
-        let check = recording_check_command(&target, "git-default-check", &marker, false);
+        let command = recording_test_command(&target, "git-default-check", &marker, false);
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
                 "plan".into(),
@@ -26728,7 +27018,7 @@ exit 1
             }),
             fake.clone(),
         );
-        let options = TaskOptions::with_run_check_commands([("checks".to_owned(), vec![check])]);
+        let options = TaskOptions::with_run_test_commands([("tests".to_owned(), vec![command])]);
 
         let waiting = runner
             .start_controlled_with_options(
@@ -26775,7 +27065,7 @@ exit 1
                 .unwrap()
                 .auxiliary_artifacts
                 .iter()
-                .any(|artifact| artifact.label == GIT_POST_CONFLICT_CHECKS_FILE)
+                .any(|artifact| artifact.label == GIT_POST_CONFLICT_TESTS_FILE)
         );
     }
 
@@ -26784,7 +27074,7 @@ exit 1
     async fn automatic_git_conflict_resolution_skips_result_checkpoint() {
         let (_temp, target) = temp_git_repo();
         let marker = target.join(".forgra/git-auto-check-count");
-        let check = recording_check_command(&target, "git-auto-check", &marker, false);
+        let command = recording_test_command(&target, "git-auto-check", &marker, false);
         let target_for_review = target.clone();
         let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([
             (
@@ -26842,7 +27132,7 @@ exit 1
             }),
             adapter.clone(),
         );
-        let options = TaskOptions::with_run_check_commands([("checks".to_owned(), vec![check])])
+        let options = TaskOptions::with_run_test_commands([("tests".to_owned(), vec![command])])
             .with_automation(TaskAutomationMode::Automatic);
 
         let completed = runner
@@ -27119,7 +27409,7 @@ exit 1
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn accepted_manual_git_conflict_resolution_queues_checks_when_post_checks_fail() {
+    async fn accepted_manual_git_conflict_resolution_queues_tests_when_post_tests_fail() {
         let fixture = start_manual_git_conflict_checkpoint(true).await;
         let task_id = fixture.waiting.task_id;
 
@@ -27141,21 +27431,21 @@ exit 1
             ["plan", "implement", "review", "git_conflict_resolution"]
         );
         let store = ArtifactStore::open(&fixture.target, task_id).unwrap();
-        let post_conflict_checks: RunChecksResult =
-            read_latest_auxiliary_json(&store, "git", "post_conflict_checks.json");
-        assert!(!post_conflict_checks.passed);
+        let post_conflict_tests: RunTestsResult =
+            read_latest_auxiliary_json(&store, "git", "post_conflict_tests.json");
+        assert!(!post_conflict_tests.passed);
         let metadata = store.read_metadata().unwrap();
         assert_eq!(
-            metadata.step("checks").unwrap().status,
+            metadata.step("tests").unwrap().status,
             StepStatus::WaitingForUser
         );
         assert_eq!(metadata.step("git").unwrap().status, StepStatus::Pending);
-        let question: QueuedUserQuestion = read_json(store.question_path("checks")).unwrap();
+        let question: QueuedUserQuestion = read_json(store.question_path("tests")).unwrap();
         assert!(matches!(
             question.presentation,
-            UserQuestionPresentation::Checkpoint { step } if step == "checks"
+            UserQuestionPresentation::Checkpoint { step } if step == "tests"
         ));
-        assert!(store.check_reworks_for_step("checks").unwrap().is_empty());
+        assert!(store.test_reworks_for_step("tests").unwrap().is_empty());
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
@@ -27968,10 +28258,10 @@ exit 1
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn git_step_post_conflict_checks_rework_once_then_waits() {
+    async fn git_step_post_conflict_tests_rework_once_then_waits() {
         let (_temp, target) = temp_git_repo();
         let marker = target.join(".forgra/git-check-first-pass");
-        let check = recording_check_command(&target, "git-post-conflict-fail", &marker, true);
+        let command = recording_test_command(&target, "git-post-conflict-fail", &marker, true);
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
                 "plan".into(),
@@ -27999,7 +28289,7 @@ exit 1
                         }),
                         [FakeEffect::write_file(
                             "README.md".into(),
-                            "post-conflict check rework\n".into(),
+                            "post-conflict test rework\n".into(),
                         )],
                     ),
                 ],
@@ -28019,7 +28309,7 @@ exit 1
                     }),
                     [FakeEffect::write_file_and_stage(
                         "README.md".into(),
-                        "resolved but failing checks\n".into(),
+                        "resolved but failing tests\n".into(),
                     )],
                 )],
             ),
@@ -28030,7 +28320,7 @@ exit 1
             }),
             fake.clone(),
         );
-        let options = TaskOptions::with_run_check_commands([("checks".to_owned(), vec![check])]);
+        let options = TaskOptions::with_run_test_commands([("tests".to_owned(), vec![command])]);
 
         let waiting = runner
             .start_controlled_with_options(
@@ -28086,28 +28376,28 @@ exit 1
         );
         let store = ArtifactStore::open(&target, waiting.task_id).unwrap();
         let metadata = store.read_metadata().unwrap();
-        let checks = metadata.step("checks").unwrap();
-        assert_eq!(checks.status, StepStatus::WaitingForUser);
+        let tests = metadata.step("tests").unwrap();
+        assert_eq!(tests.status, StepStatus::WaitingForUser);
         let git = metadata.step("git").unwrap();
         assert_eq!(git.status, StepStatus::Pending);
         assert!(
             git.auxiliary_artifacts
                 .iter()
-                .any(|artifact| artifact.label == "post_conflict_checks.json")
+                .any(|artifact| artifact.label == "post_conflict_tests.json")
         );
-        let post_conflict_checks: RunChecksResult =
-            read_latest_auxiliary_json(&store, "git", "post_conflict_checks.json");
-        assert!(!post_conflict_checks.passed);
-        let question: QueuedUserQuestion = read_json(store.question_path("checks")).unwrap();
+        let post_conflict_tests: RunTestsResult =
+            read_latest_auxiliary_json(&store, "git", "post_conflict_tests.json");
+        assert!(!post_conflict_tests.passed);
+        let question: QueuedUserQuestion = read_json(store.question_path("tests")).unwrap();
         assert!(matches!(
             question.presentation,
-            UserQuestionPresentation::Checkpoint { step } if step == "checks"
+            UserQuestionPresentation::Checkpoint { step } if step == "tests"
         ));
-        let reworks = store.check_reworks_for_step("checks").unwrap();
+        let reworks = store.test_reworks_for_step("tests").unwrap();
         assert_eq!(reworks.len(), 1);
         assert!(reworks[0].automatic);
         assert!(
-            reworks[0].checks["commands"][0]["stdout"]
+            reworks[0].tests["commands"][0]["stdout"]
                 .as_str()
                 .is_some_and(|stdout| stdout.contains("second run failed"))
         );
@@ -28116,23 +28406,23 @@ exit 1
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn resuming_git_post_conflict_checks_waiting_run_waits_for_user_action() {
-        resume_git_post_conflict_checks_waiting_run_waits_for_user_action(false).await;
+    async fn resuming_git_post_conflict_tests_waiting_run_waits_for_user_action() {
+        resume_git_post_conflict_tests_waiting_run_waits_for_user_action(false).await;
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn resuming_queued_git_post_conflict_checks_waiting_run_waits_for_user_action() {
-        resume_git_post_conflict_checks_waiting_run_waits_for_user_action(true).await;
+    async fn resuming_queued_git_post_conflict_tests_waiting_run_waits_for_user_action() {
+        resume_git_post_conflict_tests_waiting_run_waits_for_user_action(true).await;
     }
 
-    async fn resume_git_post_conflict_checks_waiting_run_waits_for_user_action(
+    async fn resume_git_post_conflict_tests_waiting_run_waits_for_user_action(
         enqueue_before_resume: bool,
     ) {
         let (_temp, target) = temp_git_repo();
         let marker = target.join(".forgra/git-post-conflict-rework-check-count");
-        let check =
-            recording_check_command(&target, "git-post-conflict-rework-check", &marker, true);
+        let command =
+            recording_test_command(&target, "git-post-conflict-rework-check", &marker, true);
         let target_for_review = target.clone();
         let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([
             (
@@ -28184,7 +28474,7 @@ exit 1
                 vec![scripted_action(|request| {
                     fs::write(
                         request.cwd.join("README.md"),
-                        "resolved but failing checks\n",
+                        "resolved but failing tests\n",
                     )?;
                     crate::git::run_git_status_at(&request.cwd, ["add", "--", "README.md"])?;
                     scripted_json_response(json!({
@@ -28208,7 +28498,7 @@ exit 1
             }),
             adapter.clone(),
         );
-        let options = TaskOptions::with_run_check_commands([("checks".to_owned(), vec![check])]);
+        let options = TaskOptions::with_run_test_commands([("tests".to_owned(), vec![command])]);
 
         let waiting = runner
             .start_controlled_with_options(
@@ -28240,16 +28530,16 @@ exit 1
         let store = ArtifactStore::open(&target, waiting.task_id).unwrap();
         let metadata = store.read_metadata().unwrap();
         assert_eq!(
-            metadata.step("checks").unwrap().status,
+            metadata.step("tests").unwrap().status,
             StepStatus::WaitingForUser
         );
         assert_eq!(metadata.step("git").unwrap().status, StepStatus::Pending);
-        let reworks = store.check_reworks_for_step("checks").unwrap();
+        let reworks = store.test_reworks_for_step("tests").unwrap();
         assert_eq!(reworks.len(), 1);
         assert!(reworks[0].automatic);
-        let post_conflict_checks: Value =
-            read_latest_auxiliary_json(&store, "git", "post_conflict_checks.json");
-        assert_eq!(post_conflict_checks["passed"], false);
+        let post_conflict_tests: Value =
+            read_latest_auxiliary_json(&store, "git", "post_conflict_tests.json");
+        assert_eq!(post_conflict_tests["passed"], false);
 
         if enqueue_before_resume {
             mark_task_queued(&target, waiting.task_id);
@@ -28267,10 +28557,10 @@ exit 1
                 "implement"
             ]
         );
-        let reworks = store.check_reworks_for_step("checks").unwrap();
+        let reworks = store.test_reworks_for_step("tests").unwrap();
         assert_eq!(reworks.len(), 1);
         assert!(reworks[0].automatic);
-        assert_eq!(post_conflict_checks["passed"], false);
+        assert_eq!(post_conflict_tests["passed"], false);
         assert!(!store.artifact_path("git").exists());
     }
 
@@ -28489,14 +28779,14 @@ exit 1
             vec!["implement".into()],
         )
         .unwrap();
-        let checks = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks { commands: vec![] },
+        let tests = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests { commands: vec![] },
             vec!["implement".into()],
             StepMode::ReadOnly,
         )
         .unwrap();
-        let graph = WorkflowGraph::new(vec![implement.clone(), checks, review]).unwrap();
+        let graph = WorkflowGraph::new(vec![implement.clone(), tests, review]).unwrap();
         let mut metadata =
             TaskMetadata::new("review_prompt", target.clone(), None, TaskKind::Workflow, 1);
         metadata.graph = Some(graph.clone());
@@ -28511,21 +28801,21 @@ exit 1
         store
             .append_review_rework("review", "implement", "first manual reviewer feedback")
             .unwrap();
-        let checks = json!({
-            "passed": false, "summary": "two failed checks", "commands": [
+        let tests = json!({
+            "passed": false, "summary": "two failed tests", "commands": [
                 {"command": ["build"], "status_code": 3, "success": false, "stdout": "", "stderr": "build failed"},
                 {"command": ["lint"], "status_code": null, "success": false, "stdout": "lint failed", "stderr": ""},
                 {"command": ["pass"], "status_code": 0, "success": true, "stdout": "history only", "stderr": ""}
             ]
         });
         store
-            .write_artifact("checks", &checks, &json!({"type": "object"}))
+            .write_artifact("tests", &tests, &json!({"type": "object"}))
             .unwrap();
         store
-            .append_check_rework("checks", "implement", "check operator note", false)
+            .append_test_rework("tests", "implement", "check operator note", false)
             .unwrap();
         let prompt = render_prompt(&implement, &graph, &store).unwrap();
-        assert!(prompt.ends_with("## Rework feedback\ncheck operator note\n\ntwo failed checks\n\nbuild (exit 3)\nstderr:\nbuild failed\n\nlint (no exit code)\nstdout:\nlint failed"));
+        assert!(prompt.ends_with("## Rework feedback\ncheck operator note\n\ntwo failed tests\n\nbuild (exit 3)\nstderr:\nbuild failed\n\nlint (no exit code)\nstdout:\nlint failed"));
         assert!(!prompt.contains("first manual reviewer feedback"));
         assert!(!prompt.contains("history only"));
         store
@@ -28550,10 +28840,10 @@ exit 1
         );
         assert!(!prompt.contains("first manual reviewer feedback"));
         assert!(!prompt.contains("older full review JSON should stay out"));
-        assert!(!prompt.contains("two failed checks"));
+        assert!(!prompt.contains("two failed tests"));
 
         let mut catalog = PromptCatalog::load_for_target(&target).unwrap();
-        let check_id = "callsite.task.checks_rework";
+        let test_id = "callsite.task.tests_rework";
         let review_id = "callsite.task.review_rework";
         let save = |catalog: &mut PromptCatalog, id, template: &str| {
             let warnings = catalog.validate_draft(id, template).unwrap();
@@ -28567,8 +28857,8 @@ exit 1
         };
         save(
             &mut catalog,
-            check_id,
-            "{{prompt}}\nSaved check: {{checks_result}}",
+            test_id,
+            "{{prompt}}\nSaved check: {{tests_result}}",
         );
         save(
             &mut catalog,
@@ -28586,7 +28876,7 @@ exit 1
         assert!(!frozen.contains("Later project edit"));
         assert!(!frozen.contains("Saved check:"));
         store
-            .append_check_rework("checks", "implement", "", true)
+            .append_test_rework("tests", "implement", "", true)
             .unwrap();
         let frozen = render_prompt(&implement, &graph, &store).unwrap();
         assert!(frozen.contains("Saved check: {"));
@@ -29000,9 +29290,9 @@ exit 1
                 },
                 1,
                 TaskControl::default(),
-                TaskOptions::with_run_check_commands([(
-                    "checks".to_owned(),
-                    vec![passing_check_command(&target)],
+                TaskOptions::with_run_test_commands([(
+                    "tests".to_owned(),
+                    vec![passing_test_command(&target)],
                 )]),
             )
             .await
@@ -29013,7 +29303,7 @@ exit 1
             .unwrap()
             .read_metadata()
             .unwrap();
-        let worktrees = ["plan", "implement", "checks", "review", "git"]
+        let worktrees = ["plan", "implement", "tests", "review", "git"]
             .into_iter()
             .map(|step_id| {
                 metadata
@@ -29421,9 +29711,9 @@ exit 1
                 },
                 1,
                 TaskControl::default(),
-                TaskOptions::with_run_check_commands([(
-                    "checks".to_owned(),
-                    vec![passing_check_command(&target)],
+                TaskOptions::with_run_test_commands([(
+                    "tests".to_owned(),
+                    vec![passing_test_command(&target)],
                 )])
                 .with_step_automation_overrides([(
                     "implement".to_owned(),
@@ -29496,7 +29786,7 @@ exit 1
         let review = read_only_step::<ReviewResult>(
             "review",
             HarnessKind::FakeAntigravity,
-            vec!["plan".into(), "implement".into(), "checks".into()],
+            vec!["plan".into(), "implement".into(), "tests".into()],
         )
         .unwrap()
         .with_automation(StepAutomationMode::Automatic)
@@ -29512,9 +29802,9 @@ exit 1
                         vec!["plan".into()],
                     )
                     .unwrap(),
-                    Step::tool::<RunChecksResult>(
-                        "checks",
-                        ToolSpec::RunChecks { commands: vec![] },
+                    Step::tool::<RunTestsResult>(
+                        "tests",
+                        ToolSpec::RunTests { commands: vec![] },
                         vec!["implement".into()],
                         StepMode::ReadOnly,
                     )
@@ -29654,12 +29944,12 @@ exit 1
     }
 
     #[tokio::test]
-    async fn readonly_checks_mutation_stops_without_queueing_apply() {
+    async fn readonly_tests_mutation_stops_without_queueing_apply() {
         let (_temp, target) = temp_git_repo();
-        let checks = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks {
-                commands: vec![worktree_mutating_check_command(&target)],
+        let tests = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests {
+                commands: vec![worktree_mutating_test_command(&target)],
             },
             Vec::new(),
             StepMode::ReadOnly,
@@ -29667,7 +29957,7 @@ exit 1
         .unwrap();
         let runner = TaskRunner::new(
             WorkflowRegistry::new(vec![
-                Box::new(SingleStepWorkflow { step: checks }) as Box<dyn Workflow>
+                Box::new(SingleStepWorkflow { step: tests }) as Box<dyn Workflow>
             ])
             .unwrap(),
             HarnessAdapterMap::new(),
@@ -29690,20 +29980,20 @@ exit 1
         assert_eq!(outcome.status, TaskStatus::Stopped);
         let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
         let metadata = store.read_metadata().unwrap();
-        let step = metadata.step("checks").unwrap();
+        let step = metadata.step("tests").unwrap();
         assert_eq!(step.status, StepStatus::Failed);
         assert!(step.warnings.is_empty());
         assert_read_only_violation_path(
             &store,
             &metadata,
-            "checks",
+            "tests",
             1,
             "created",
             "readonly-check-mutated.txt",
         );
         let worktree = step.worktree.as_ref().expect("retained worktree");
         assert!(!worktree.join("readonly-check-mutated.txt").exists());
-        let (_stdout, stderr) = store.read_logs("checks").unwrap();
+        let (_stdout, stderr) = store.read_logs("tests").unwrap();
         assert!(stderr.contains("read-only mutation policy violation"));
         assert!(
             QueueStore::new(target.clone())
@@ -29856,12 +30146,12 @@ exit 1
     }
 
     #[tokio::test]
-    async fn failing_readonly_checks_mutation_stops_without_retry_or_checkpoint() {
+    async fn failing_readonly_tests_mutation_stops_without_retry_or_checkpoint() {
         let (_temp, target) = temp_git_repo();
-        let checks = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks {
-                commands: vec![failing_worktree_mutating_check_command(&target)],
+        let tests = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests {
+                commands: vec![failing_worktree_mutating_test_command(&target)],
             },
             Vec::new(),
             StepMode::ReadOnly,
@@ -29869,7 +30159,7 @@ exit 1
         .unwrap();
         let runner = TaskRunner::new(
             WorkflowRegistry::new(vec![
-                Box::new(SingleStepWorkflow { step: checks }) as Box<dyn Workflow>
+                Box::new(SingleStepWorkflow { step: tests }) as Box<dyn Workflow>
             ])
             .unwrap(),
             HarnessAdapterMap::new(),
@@ -29891,15 +30181,15 @@ exit 1
 
         assert_eq!(outcome.status, TaskStatus::Stopped);
         let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
-        assert!(!store.question_path("checks").exists());
-        let retries = store.failure_retries_for_step("checks").unwrap();
+        assert!(!store.question_path("tests").exists());
+        let retries = store.failure_retries_for_step("tests").unwrap();
         assert!(retries.is_empty());
         let metadata = store.read_metadata().unwrap();
-        assert_eq!(metadata.step("checks").unwrap().status, StepStatus::Failed);
+        assert_eq!(metadata.step("tests").unwrap().status, StepStatus::Failed);
         assert_read_only_violation_path(
             &store,
             &metadata,
-            "checks",
+            "tests",
             1,
             "created",
             "readonly-check-failed-mutated.txt",
@@ -30902,22 +31192,22 @@ exit 1
     }
 
     #[tokio::test]
-    async fn nested_git_target_check_commands_run_from_created_mirrored_cwd() {
+    async fn nested_git_target_test_commands_run_from_created_mirrored_cwd() {
         let (_temp, repo_root) = temp_git_repo();
         let nested_target = repo_root.join("generated/subdir");
         fs::create_dir_all(&nested_target).unwrap();
         let runner = TaskRunner::new(
-            WorkflowRegistry::new(vec![Box::new(CheckWorkflow) as Box<dyn Workflow>]).unwrap(),
+            WorkflowRegistry::new(vec![Box::new(CommandWorkflow) as Box<dyn Workflow>]).unwrap(),
             HarnessAdapterMap::new(),
         );
         let options =
-            TaskOptions::with_run_check_commands([("run_checks".to_owned(), vec![pwd_command()])]);
+            TaskOptions::with_run_test_commands([("run_tests".to_owned(), vec![pwd_command()])]);
 
         let outcome = runner
             .start_controlled_with_options(
-                "check_workflow",
+                "command_workflow",
                 WorkflowInput {
-                    user_prompt: "Run checks".into(),
+                    user_prompt: "Run tests".into(),
                     target: nested_target.clone(),
                     input: None,
                     image_attachments: Vec::new(),
@@ -30931,8 +31221,8 @@ exit 1
 
         assert_eq!(outcome.status, TaskStatus::Completed);
         let store = ArtifactStore::open(&repo_root, outcome.task_id).unwrap();
-        let result: RunChecksResult =
-            serde_json::from_value(store.read_artifact("run_checks").unwrap()).unwrap();
+        let result: RunTestsResult =
+            serde_json::from_value(store.read_artifact("run_tests").unwrap()).unwrap();
         assert!(result.passed);
         let cwd = result.commands[0].stdout.trim().replace('\\', "/");
         assert!(cwd.contains("/.forgra/worktrees/"), "{cwd}");
@@ -31330,10 +31620,10 @@ exit 1
     }
 
     #[tokio::test]
-    async fn run_options_run_checks_command_override_executes_override() {
+    async fn run_options_run_tests_command_override_executes_override() {
         let (_temp, target) = temp_git_repo();
         let runner = TaskRunner::new(
-            WorkflowRegistry::new(vec![Box::new(CheckWorkflow) as Box<dyn Workflow>]).unwrap(),
+            WorkflowRegistry::new(vec![Box::new(CommandWorkflow) as Box<dyn Workflow>]).unwrap(),
             HarnessAdapterMap::new(),
         );
         let test_binary = std::env::current_exe()
@@ -31343,7 +31633,7 @@ exit 1
 
         let outcome = runner
             .start_controlled_with_options(
-                "check_workflow",
+                "command_workflow",
                 WorkflowInput {
                     user_prompt: "test".into(),
                     target: target.clone(),
@@ -31352,8 +31642,8 @@ exit 1
                 },
                 1,
                 TaskControl::default(),
-                TaskOptions::with_run_check_commands([(
-                    "run_checks".to_owned(),
+                TaskOptions::with_run_test_commands([(
+                    "run_tests".to_owned(),
                     vec![vec![test_binary, "--help".to_owned()]],
                 )]),
             )
@@ -31363,22 +31653,22 @@ exit 1
         assert_eq!(outcome.status, TaskStatus::Completed);
         let result = ArtifactStore::open(&target, outcome.task_id)
             .unwrap()
-            .read_artifact("run_checks")
+            .read_artifact("run_tests")
             .unwrap();
         assert_eq!(result["commands"][0]["command"][1], "--help");
         assert_eq!(result["passed"], true);
     }
 
     #[tokio::test]
-    async fn run_checks_artifact_redacts_command_stdout_stderr() {
+    async fn run_tests_artifact_redacts_command_stdout_stderr() {
         let (_temp, target) = temp_git_repo();
         let runner = TaskRunner::new(
-            WorkflowRegistry::new(vec![Box::new(CheckWorkflow) as Box<dyn Workflow>]).unwrap(),
+            WorkflowRegistry::new(vec![Box::new(CommandWorkflow) as Box<dyn Workflow>]).unwrap(),
             HarnessAdapterMap::new(),
         );
-        let mut command = write_check_script(
+        let mut command = write_test_script(
             &target,
-            "secret-run-check",
+            "secret-run-test",
             r#"@echo off
 echo stdout SERVICE_TOKEN=workflow-secret-value
 echo stderr Authorization: Bearer ghp_abcdefghijklmnopqrstuvwxyz1234567890 1>&2
@@ -31393,7 +31683,7 @@ exit 1
 
         let outcome = runner
             .start_controlled_with_options(
-                "check_workflow",
+                "command_workflow",
                 WorkflowInput {
                     user_prompt: "test".into(),
                     target: target.clone(),
@@ -31402,7 +31692,7 @@ exit 1
                 },
                 1,
                 TaskControl::default(),
-                TaskOptions::with_run_check_commands([("run_checks".to_owned(), vec![command])]),
+                TaskOptions::with_run_test_commands([("run_tests".to_owned(), vec![command])]),
             )
             .await
             .unwrap();
@@ -31410,7 +31700,7 @@ exit 1
         assert_eq!(outcome.status, TaskStatus::WaitingForUser);
         let result = ArtifactStore::open(&target, outcome.task_id)
             .unwrap()
-            .read_artifact("run_checks")
+            .read_artifact("run_tests")
             .unwrap();
         let command = result["commands"][0]["command"].as_array().unwrap();
         assert_eq!(
@@ -31438,16 +31728,16 @@ exit 1
     }
 
     #[tokio::test]
-    async fn run_checks_zero_timeout_uses_default_deadline() {
+    async fn run_tests_zero_timeout_uses_default_deadline() {
         let (_temp, target) = temp_git_repo();
         let runner = TaskRunner::new(
-            WorkflowRegistry::new(vec![Box::new(CheckWorkflow) as Box<dyn Workflow>]).unwrap(),
+            WorkflowRegistry::new(vec![Box::new(CommandWorkflow) as Box<dyn Workflow>]).unwrap(),
             HarnessAdapterMap::new(),
         );
 
         let outcome = runner
             .start_controlled_with_options(
-                "check_workflow",
+                "command_workflow",
                 WorkflowInput {
                     user_prompt: "test".into(),
                     target: target.clone(),
@@ -31456,9 +31746,9 @@ exit 1
                 },
                 1,
                 TaskControl::default(),
-                TaskOptions::with_run_check_commands([(
-                    "run_checks".to_owned(),
-                    vec![passing_check_command(&target)],
+                TaskOptions::with_run_test_commands([(
+                    "run_tests".to_owned(),
+                    vec![passing_test_command(&target)],
                 )]),
             )
             .await
@@ -31467,7 +31757,7 @@ exit 1
         assert_eq!(outcome.status, TaskStatus::Completed);
         let result = ArtifactStore::open(&target, outcome.task_id)
             .unwrap()
-            .read_artifact("run_checks")
+            .read_artifact("run_tests")
             .unwrap();
         assert_eq!(result["passed"], true);
         assert!(
@@ -31478,11 +31768,11 @@ exit 1
     }
 
     #[tokio::test]
-    async fn run_checks_timeout_retries_once_then_waits_and_kills_command() {
+    async fn run_tests_timeout_retries_once_then_waits_and_kills_command() {
         let (_temp, target) = temp_git_repo();
         let marker = target.join("timeout-marker.txt");
         let runner = TaskRunner::new(
-            WorkflowRegistry::new(vec![Box::new(CheckTimeoutWorkflow {
+            WorkflowRegistry::new(vec![Box::new(TestTimeoutWorkflow {
                 timeout: Duration::from_secs(1),
             }) as Box<dyn Workflow>])
             .unwrap(),
@@ -31490,7 +31780,7 @@ exit 1
         );
 
         let outer_timeout = if cfg!(windows) {
-            // The workflow intentionally launches and times out this check twice. Under full
+            // The workflow intentionally launches and times out this test command twice. Under full
             // Windows suite load, process creation can consume enough wall time that a 30s
             // guard flakes before the workflow reaches its user-waiting state.
             Duration::from_secs(90)
@@ -31501,7 +31791,7 @@ exit 1
         let outcome = tokio::time::timeout(
             outer_timeout,
             runner.start_controlled_with_options(
-                "check_timeout",
+                "test_timeout",
                 WorkflowInput {
                     user_prompt: "test".into(),
                     target: target.clone(),
@@ -31510,9 +31800,9 @@ exit 1
                 },
                 1,
                 TaskControl::default(),
-                TaskOptions::with_run_check_commands([(
-                    "run_checks".to_owned(),
-                    vec![delayed_marker_check_command(
+                TaskOptions::with_run_test_commands([(
+                    "run_tests".to_owned(),
+                    vec![delayed_marker_test_command(
                         &target,
                         "timeout-check",
                         &marker,
@@ -31528,31 +31818,31 @@ exit 1
         assert_eq!(outcome.status, TaskStatus::WaitingForUser);
         assert!(!marker.exists());
         let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
-        let question: QueuedUserQuestion = read_json(store.question_path("run_checks")).unwrap();
+        let question: QueuedUserQuestion = read_json(store.question_path("run_tests")).unwrap();
         assert!(matches!(
             question.presentation,
-            UserQuestionPresentation::Failure { step } if step == "run_checks"
+            UserQuestionPresentation::Failure { step } if step == "run_tests"
         ));
-        let retries = store.failure_retries_for_step("run_checks").unwrap();
+        let retries = store.failure_retries_for_step("run_tests").unwrap();
         assert_eq!(retries.len(), 1);
         assert!(retries[0].automatic);
-        assert!(retries[0].error.contains("workflow checks timed out"));
+        assert!(retries[0].error.contains("workflow tests timed out"));
         let metadata = store.read_metadata().unwrap();
-        let step = metadata.step("run_checks").unwrap();
+        let step = metadata.step("run_tests").unwrap();
         assert_eq!(step.status, StepStatus::WaitingForUser);
         assert!(
             step.error
                 .as_deref()
-                .is_some_and(|error| error.contains("workflow checks timed out"))
+                .is_some_and(|error| error.contains("workflow tests timed out"))
         );
     }
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn run_checks_timeout_kills_windows_descendant_process() {
+    async fn run_tests_timeout_kills_windows_descendant_process() {
         let (_temp, target) = temp_git_repo();
         let marker = target.join("timeout-descendant-marker.txt");
-        let command = windows_descendant_marker_check_command(
+        let command = windows_descendant_marker_test_command(
             &target,
             "timeout-descendant-check",
             &marker,
@@ -31564,30 +31854,30 @@ exit 1
 
         let error = tokio::time::timeout(
             Duration::from_secs(3),
-            run_check_commands(
+            run_test_commands(
                 &target,
                 &commands,
                 &cancellation_token,
                 &ProjectCommandEnvironment::default(),
-                CheckRunOptions::workflow(Duration::from_secs(1)),
+                TestRunOptions::workflow(Duration::from_secs(1)),
                 |_| Ok(()),
             ),
         )
         .await
-        .expect("check timeout should return before outer timeout")
+        .expect("test command timeout should return before outer timeout")
         .unwrap_err();
 
-        assert!(error.to_string().contains("workflow checks timed out"));
+        assert!(error.to_string().contains("workflow tests timed out"));
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(!marker.exists());
     }
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn run_checks_closes_windows_descendant_stdio_after_root_exit() {
+    async fn run_tests_closes_windows_descendant_stdio_after_root_exit() {
         let (_temp, target) = temp_git_repo();
         let marker = target.join("stdio-descendant-marker.txt");
-        let command = windows_descendant_marker_check_command(
+        let command = windows_descendant_marker_test_command(
             &target,
             "stdio-descendant-check",
             &marker,
@@ -31599,17 +31889,17 @@ exit 1
 
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            run_check_commands(
+            run_test_commands(
                 &target,
                 &commands,
                 &cancellation_token,
                 &ProjectCommandEnvironment::default(),
-                CheckRunOptions::workflow(Duration::from_secs(10)),
+                TestRunOptions::workflow(Duration::from_secs(10)),
                 |_| Ok(()),
             ),
         )
         .await
-        .expect("check should not wait for a descendant holding inherited stdio")
+        .expect("test command should not wait for a descendant holding inherited stdio")
         .unwrap();
 
         assert!(result.passed);
@@ -31617,11 +31907,11 @@ exit 1
     }
 
     #[tokio::test]
-    async fn run_checks_cancellation_stops_run_and_drops_command() {
+    async fn run_tests_cancellation_stops_run_and_drops_command() {
         let (_temp, target) = temp_git_repo();
         let marker = target.join("cancel marker.txt");
         let runner = TaskRunner::new(
-            WorkflowRegistry::new(vec![Box::new(CheckWorkflow) as Box<dyn Workflow>]).unwrap(),
+            WorkflowRegistry::new(vec![Box::new(CommandWorkflow) as Box<dyn Workflow>]).unwrap(),
             HarnessAdapterMap::new(),
         );
         let cancellation_token = CancellationToken::new();
@@ -31656,7 +31946,7 @@ exit 1
         command.push(script.to_string());
         command.push(marker.to_string());
         let run = runner.start_controlled_with_options(
-            "check_workflow",
+            "command_workflow",
             WorkflowInput {
                 user_prompt: "test".into(),
                 target: target.clone(),
@@ -31665,7 +31955,7 @@ exit 1
             },
             1,
             control,
-            TaskOptions::with_run_check_commands([("run_checks".to_owned(), vec![command])]),
+            TaskOptions::with_run_test_commands([("run_tests".to_owned(), vec![command])]),
         );
         tokio::pin!(run);
         let wait_for_command = async {
@@ -31676,7 +31966,7 @@ exit 1
         tokio::select! {
             result = &mut run => panic!("workflow returned before cancellation: {result:?}"),
             ready = tokio::time::timeout(Duration::from_secs(30), wait_for_command) => {
-                ready.expect("check command started");
+                ready.expect("test command started");
             }
         }
         cancellation_token.cancel();
@@ -31689,10 +31979,9 @@ exit 1
         assert_eq!(fs::read_to_string(marker).unwrap().trim(), "started");
         let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
         let metadata = store.read_metadata().unwrap();
-        let step = metadata.step("run_checks").unwrap();
-        let transcript =
-            fs::read_to_string(store.attempt_transcript_artifact_path("run_checks", 1))
-                .expect("checks step wrote semantic transcript");
+        let step = metadata.step("run_tests").unwrap();
+        let transcript = fs::read_to_string(store.attempt_transcript_artifact_path("run_tests", 1))
+            .expect("tests step wrote semantic transcript");
         let events = crate::artifacts::decode_transcript_events(&transcript)
             .unwrap()
             .expect("semantic transcript events");

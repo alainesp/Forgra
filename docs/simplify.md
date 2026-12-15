@@ -19,7 +19,7 @@ Line count is evidence only when fewer lines also mean fewer independent ideas. 
 
 Public-contract cleanup is allowed when it removes real maintenance cost. State the change explicitly and update focused coverage. Preserve resumable `.forgra/` records, stored graphs, frozen prompts, options and numbered histories. Check [artifact recovery](workflows.md#artifacts-and-persistence) before changing a reader or writer.
 
-Facade modules such as `src/artifacts.rs`, `src/harness_adapters.rs`, and `src/workflows/types.rs` intentionally expose focused submodules with stable ownership. Follow the [accepted dependency rules](adr/0001-strengthen-subsystem-boundaries.md#dependency-rules). Keep check rework in `src/task_checks.rs`, review policy in `src/task_runner.rs` and their shared reset behind the artifacts facade.
+Facade modules such as `src/artifacts.rs`, `src/harness_adapters.rs`, and `src/workflows/types.rs` intentionally expose focused submodules with stable ownership. Follow the [accepted dependency rules](adr/0001-strengthen-subsystem-boundaries.md#dependency-rules). Keep test rework in `src/task_tests.rs`, review policy in `src/task_runner.rs` and their shared reset behind the artifacts facade.
 
 ## Focused targets
 
@@ -117,7 +117,7 @@ Contract notes:
 
 ## Verification
 
-Run focused tests after each coherent batch so failures identify the changed path. Match final validation to the risk table in [AGENTS.md](../AGENTS.md). Leave scheduled commands to the workflow Checks step. For documentation, check links, anchors, paths, tables and fenced JSON and run `git diff --check`.
+Run focused tests after each coherent batch so failures identify the changed path. Match final validation to the risk table in [AGENTS.md](../AGENTS.md). Leave scheduled commands to the workflow Tests step. For documentation, check links, anchors, paths, tables and fenced JSON and run `git diff --check`.
 
 Add measurement only when the change affects scanning, git traversal, streams/logs, or render/input hot paths. A repeatable command timing, event count, or small fixture is usually enough; ordinary control-flow cleanup does not justify benchmark infrastructure.
 

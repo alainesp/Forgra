@@ -30,7 +30,7 @@ fn live_workers(app: &TuiApp) -> usize {
         + usize::from(
             app.onboarding
                 .as_ref()
-                .is_some_and(|state| state.verification_pending),
+                .is_some_and(|state| state.test_run_pending),
         )
         + app.live_process_count()
         + app.live_codex_session_count()
@@ -224,14 +224,14 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn redraw_recovery_waits_for_onboarding_checks_to_save_before_idle_exit() {
+    async fn redraw_recovery_waits_for_onboarding_tests_to_save_before_idle_exit() {
         let (_dir, mut app) = test_app();
         let onboarding = app.onboarding.as_mut().unwrap();
         onboarding.harnesses[0].enabled = true;
         onboarding.harnesses[0].available = true;
         onboarding.primary_harness = Some(onboarding.harnesses[0].harness);
-        onboarding.verification_pending = true;
-        let request_id = onboarding.verification_request_id;
+        onboarding.test_run_pending = true;
+        let request_id = onboarding.test_run_request_id;
         let (tx, mut rx) = mpsc::unbounded_channel();
         let started = RetryInstant::now();
         let error = recover(
@@ -244,12 +244,12 @@ mod tests {
                 assert!(started.elapsed() < Duration::from_secs(8));
                 if started.elapsed() >= Duration::from_secs(6) && live_workers(app) == 1 {
                     tx.send(TuiMessage::Onboarding(
-                        TuiOnboardingMessage::VerificationFinished {
+                        TuiOnboardingMessage::TestRunFinished {
                             request_id,
-                            outcome: OnboardingVerificationOutcome {
-                                phase: OnboardingVerificationPhase::InitialChecks,
+                            outcome: OnboardingTestRunOutcome {
+                                phase: OnboardingTestRunPhase::InitialTests,
                                 commands: vec![vec!["echo".into(), "ok".into()]],
-                                result: Some(RunChecksResult {
+                                result: Some(RunTestsResult {
                                     passed: true,
                                     summary: "passed".into(),
                                     commands: Vec::new(),

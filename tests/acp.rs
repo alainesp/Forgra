@@ -366,7 +366,7 @@ fn acp_implementation_releases_the_runner_and_preserves_partial_edits_across_res
     );
     assert!(dir.join(step["patch"].as_str().unwrap()).is_file());
     assert!(!ws.root.join(name).exists());
-    // Advancing the target creates an add/add conflict in the lifecycle refresh before checks.
+    // Advancing the target creates an add/add conflict in the lifecycle refresh before tests.
     fs::write(ws.root.join(name), "target version\n").unwrap();
     for args in [
         vec!["add", "--", name],
@@ -381,17 +381,17 @@ fn acp_implementation_releases_the_runner_and_preserves_partial_edits_across_res
                 .success()
         );
     }
-    let checks = ws.run(
+    let tests = ws.run(
         &["task", "answer", id, "implement", "--accept", "--json"],
         None,
     );
-    assert_eq!(checks["status"], "waiting_for_user", "{checks}");
+    assert_eq!(tests["status"], "waiting_for_user", "{tests}");
     let checked = metadata();
     let step = checked["steps"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|s| s["id"] == "checks")
+        .find(|s| s["id"] == "tests")
         .unwrap();
     assert_eq!(step["status"], "waiting_for_user", "{step}");
     ws.run(
@@ -399,7 +399,7 @@ fn acp_implementation_releases_the_runner_and_preserves_partial_edits_across_res
             "task",
             "answer",
             id,
-            "checks",
+            "tests",
             "--answer-json",
             r#"{"optionId":"this-one"}"#,
             "--json",
@@ -412,7 +412,7 @@ fn acp_implementation_releases_the_runner_and_preserves_partial_edits_across_res
         .as_array()
         .unwrap()
         .iter()
-        .find(|s| s["id"] == "checks")
+        .find(|s| s["id"] == "tests")
         .unwrap();
     assert_eq!(step["status"], "completed", "{step}");
     assert_eq!(

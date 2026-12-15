@@ -1603,7 +1603,7 @@ impl TuiApp {
                 .map(|step| {
                     Line::from(format!(
                         "{:<16} cost {} {:>8}  time {} {:>8}",
-                        compact_name_part(&step.step_id, 16),
+                        compact_name_part(step_display_name(&step.step_id), 16),
                         ascii_bar_f64(step.known_cost_usd, max_cost, bar_width),
                         format_usd_estimate(step.known_cost_usd),
                         ascii_bar_u64(step.elapsed_ms, max_time, bar_width),
@@ -1649,7 +1649,7 @@ impl TuiApp {
                     let (uncached_read, written, cached) = token_mix_values(step.usage);
                     Line::from(format!(
                         "{:<16} U {} {:>7} W {} {:>7} C {} {:>7}",
-                        compact_name_part(&step.step_id, 16),
+                        compact_name_part(step_display_name(&step.step_id), 16),
                         ascii_bar_u64(uncached_read, max_tokens, bar_width),
                         format_tokens(uncached_read),
                         ascii_bar_u64(written, max_tokens, bar_width),

@@ -817,7 +817,7 @@ fn fake_json_value_for_schema(schema_title: Option<&str>) -> Value {
             "summary": "fake probe response",
             "steps": ["record prompt", "make deterministic fixture change"],
             "risks": [],
-            "required_checks": ["git status --short"]
+            "required_tests": ["git status --short"]
         }),
     }
 }

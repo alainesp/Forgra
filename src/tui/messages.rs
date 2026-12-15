@@ -108,13 +108,13 @@ pub(super) enum TuiOnboardingMessage {
         request_id: u64,
         result: ProjectDetectionResult,
     },
-    VerificationProgress {
+    TestRunProgress {
         request_id: u64,
-        progress: OnboardingVerificationProgress,
+        progress: OnboardingTestRunProgress,
     },
-    VerificationFinished {
+    TestRunFinished {
         request_id: u64,
-        outcome: OnboardingVerificationOutcome,
+        outcome: OnboardingTestRunOutcome,
     },
 }
 
@@ -748,17 +748,17 @@ impl TuiApp {
             TuiOnboardingMessage::DetectionFinished { request_id, result } => {
                 self.handle_onboarding_detection_finished(request_id, result);
             }
-            TuiOnboardingMessage::VerificationProgress {
+            TuiOnboardingMessage::TestRunProgress {
                 request_id,
                 progress,
             } => {
-                self.handle_onboarding_verification_progress(request_id, progress);
+                self.handle_onboarding_test_run_progress(request_id, progress);
             }
-            TuiOnboardingMessage::VerificationFinished {
+            TuiOnboardingMessage::TestRunFinished {
                 request_id,
                 outcome,
             } => {
-                self.handle_onboarding_verification_finished(request_id, outcome);
+                self.handle_onboarding_test_run_finished(request_id, outcome);
             }
         }
     }

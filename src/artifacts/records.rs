@@ -23,13 +23,15 @@ pub struct ReviewRework {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CheckRework {
+pub struct TestRework {
     pub index: usize,
-    pub check_step: String,
+    #[serde(alias = "check_step")]
+    pub tests_step: String,
     pub implement_step: String,
     pub feedback: String,
     pub automatic: bool,
-    pub checks: Value,
+    #[serde(alias = "checks")]
+    pub tests: Value,
     pub requested_at: OffsetDateTime,
 }
 
@@ -108,7 +110,7 @@ macro_rules! impl_numbered_json_record {
 
 impl_numbered_json_record!(PlanRevision => "revision");
 impl_numbered_json_record!(ReviewRework => "rework");
-impl_numbered_json_record!(CheckRework => "check-rework");
+impl_numbered_json_record!(TestRework => "test-rework");
 impl_numbered_json_record!(FailureRetry => "retry");
 impl_numbered_json_record!(StepRetryFeedback => "retry-feedback");
 impl_numbered_json_record!(StepUserAnswer => "answer");
@@ -175,7 +177,7 @@ pub(super) fn scan_numbered_files(
             let Some((kind, digits)) = numbered_json_name(original) else {
                 continue;
             };
-            if kind != prefix {
+            if kind != prefix && !(prefix == TestRework::PREFIX && kind == "check-rework") {
                 continue;
             }
             let index = digits

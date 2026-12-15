@@ -2650,16 +2650,16 @@ impl TuiApp {
         if matches!(
             &step.kind,
             StepKind::Tool {
-                tool: ToolSpec::RunChecks { .. }
+                tool: ToolSpec::RunTests { .. }
             }
         ) {
-            let commands = self.effective_run_check_commands(workflow_id, step);
+            let commands = self.effective_run_test_commands(workflow_id, step);
             for (index, command) in commands.iter().enumerate() {
                 entries.push(ComposerWorkflowTitleMenuEntry {
                     label: format!(
                         "Command {}: {}",
                         index + 1,
-                        run_check_command_display(command)
+                        run_test_command_display(command)
                     ),
                     action: ComposerWorkflowTitleMenuAction::EditCommand(index),
                     trailing_action: Some(ComposerWorkflowTitleMenuAction::RemoveCommand(index)),
@@ -3478,7 +3478,7 @@ impl TuiApp {
                 })
             }
             ComposerWorkflowTitleMenuAction::EditCommand(command_index) => {
-                let commands = self.effective_run_check_commands(workflow_id, step);
+                let commands = self.effective_run_test_commands(workflow_id, step);
                 if let Some(command) = commands.get(command_index) {
                     self.composer.popover = Some(ComposerPopover::WorkflowCommand {
                         step_id: step.id.clone(),
@@ -3489,7 +3489,7 @@ impl TuiApp {
                 true
             }
             ComposerWorkflowTitleMenuAction::RemoveCommand(command_index) => {
-                self.remove_run_check_command_for_step(workflow_id, &step.id, command_index)
+                self.remove_run_test_command_for_step(workflow_id, &step.id, command_index)
             }
             ComposerWorkflowTitleMenuAction::AddCommand => {
                 self.composer.popover = Some(ComposerPopover::WorkflowAddCommand {
@@ -4396,7 +4396,7 @@ impl TuiApp {
                                 .get(selected)
                                 .and_then(|entry| entry.trailing_action.clone())
                         {
-                            let removed = self.remove_run_check_command_for_step(
+                            let removed = self.remove_run_test_command_for_step(
                                 &workflow_id,
                                 &step.id,
                                 command_index,
@@ -4497,7 +4497,7 @@ impl TuiApp {
                 }
                 KeyCode::Enter => match parse_command_line(&value) {
                     Ok(command) => {
-                        if !self.ensure_workspace_owner("update run-check commands") {
+                        if !self.ensure_workspace_owner("update run-test commands") {
                             self.composer.popover = Some(ComposerPopover::WorkflowCommand {
                                 step_id,
                                 command_index,
@@ -4506,7 +4506,7 @@ impl TuiApp {
                             return;
                         }
                         let workflow_id = self.composer.workflow_id.clone();
-                        self.set_run_check_command_for_step(
+                        self.set_run_test_command_for_step(
                             &workflow_id,
                             &step_id,
                             command_index,
@@ -4547,13 +4547,13 @@ impl TuiApp {
                 }
                 KeyCode::Enter => match parse_command_line(&value) {
                     Ok(command) => {
-                        if !self.ensure_workspace_owner("update run-check commands") {
+                        if !self.ensure_workspace_owner("update run-test commands") {
                             self.composer.popover =
                                 Some(ComposerPopover::WorkflowAddCommand { step_id, value });
                             return;
                         }
                         let workflow_id = self.composer.workflow_id.clone();
-                        self.add_run_check_command_for_step(&workflow_id, &step_id, command);
+                        self.add_run_test_command_for_step(&workflow_id, &step_id, command);
                     }
                     Err(error) => {
                         self.error_message = Some(format!("{error:#}"));

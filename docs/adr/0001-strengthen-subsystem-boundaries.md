@@ -8,7 +8,7 @@ migration instructions, baseline counts and validation plan below record the ori
 
 All five slices are complete. In the current checkout, automation owns placeholder vocabulary, runtime
 configuration owns the shared TUI document, git isolation owns task working-directory mapping,
-artifacts owns the neutral descendant reset, and task checks owns check-specific rework policy.
+artifacts owns the neutral descendant reset, and task tests owns test-specific rework policy.
 
 ## Context
 
@@ -24,7 +24,7 @@ Most observed flows matched their documented owners:
 
 - `TaskRunner` executes workflow graphs in isolated worktrees, preserves recovery state, captures
   artifacts and patches, and hands completed work to normal delivery.
-- `QueueExecutor` rehearses delivery, runs configured checks, validates changed-path scope through
+- `QueueExecutor` rehearses delivery, runs configured tests, validates changed-path scope through
   `GitRepo`, and then applies or publishes.
 - Harness adapters persist live or durable questions without bypassing the artifact contract.
 - The TUI owns scheduler and workspace lifecycle, including detach and explicit interruption
@@ -36,19 +36,19 @@ threshold:
 
 | Problem | Dependency at assessment | Intended direction | Baseline signal |
 | --- | --- | --- | --- |
-| Queue rehearsal borrows task-runner policy | `queue.rs` imports `existing_task_process_cwd`, `mirrored_task_process_cwd`, and `prepare_queue_check_rework` from `task_runner.rs` | Both runner and queue use git-isolation and task-check owners; queue never depends on the runner | 1 reverse import, 3 imported helper concepts, 5 queue call sites |
+| Queue rehearsal borrows task-runner policy | `queue.rs` imports `existing_task_process_cwd`, `mirrored_task_process_cwd`, and `prepare_queue_test_rework` from `task_runner.rs` | Both runner and queue use git-isolation and task-test owners; queue never depends on the runner | 1 reverse import, 3 imported helper concepts, 5 queue call sites |
 | Connector persistence calls a TUI-internal validator | `connectors/config.rs` calls `tui/config.rs` before reads and writes while TUI consumes connector types | TUI and connectors both depend on a neutral runtime-config document owner | 3 connector-to-TUI calls and 1 bidirectional owner cycle |
 | Automation placeholder policy is duplicated | `AutomationTriggerConfig::supported_placeholders` and `prompt_catalog::automation_variables_for_rule` encode the same schedule/tracker lists | Automation owns the vocabulary; prompt catalog consumes it | 2 policy implementations |
 
 The affected contracts are safety-sensitive. Nested targets must keep their repository-relative
-working directory in task and rehearsal worktrees. Queue check failure must retain its artifact,
+working directory in task and rehearsal worktrees. Queue test failure must retain its artifact,
 reset the correct implementation descendants, preserve `TaskOptions`, write a resumable launch
 manifest, and leave the task durably queued. `.forgra/tui.json` must keep strict recursive schema
 validation, normalization, refusal to overwrite invalid files, preservation of unrelated fields,
 and atomic writes. Tracker-derived placeholders must remain bounded and untrusted.
 
 The assessment also recorded lower-confidence gaps rather than turning them into work:
-`task_delivery`/queue ownership intent, the documented TUI-lock gate in `task_checks`, harness
+`task_delivery`/queue ownership intent, the documented TUI-lock gate in `task_tests`, harness
 question presentation sharing, compatibility-only connector launch paths, broad Rust exports with
 unknown external consumers, and noisy graph clusters. This ADR does not authorize changes to those
 areas.
@@ -62,8 +62,8 @@ Adopt the selective-move program, implemented as five independently deliverable 
    owner, with TUI, connectors, GitHub, and automation as consumers.
 3. Move repository-relative task working-directory mapping under git isolation.
 4. Move the policy-neutral descendant-reset primitive under the durable artifact-state owner and
-   reroute its existing review and check callers without moving either policy family.
-5. Move check-specific durable rework policy under the existing task-check owner; review rework
+   reroute its existing review and test callers without moving either policy family.
+5. Move test-specific durable rework policy under the existing task-test owner; review rework
    remains runner-owned.
 
 This is an ownership correction, not a redesign. No slice may change CLI behavior, durable JSON,
@@ -78,16 +78,16 @@ ADR; a required public change needs a separate decision and focused compatibilit
 
 ## Dependency Rules
 
-- `queue` may depend on `artifacts`, `git`, `task_checks`, `task_delivery`, harness facades, and
+- `queue` may depend on `artifacts`, `git`, `task_tests`, `task_delivery`, harness facades, and
   connector publication policy. It must not import `task_runner`.
 - Task execution and queue delivery must use the same git-owned mapping from an original repository
   target to the corresponding existing or mirrored working directory.
-- Durable run-check rework selection, feedback construction, history append, `TaskOptions`
-  restoration, and resume-manifest creation belong to `task_checks`. The inclusive descendant reset,
+- Durable run-test rework selection, feedback construction, history append, `TaskOptions`
+  restoration, and resume-manifest creation belong to `task_tests`. The inclusive descendant reset,
   pending-question removal, and runtime-metadata write form a policy-neutral durable-state primitive
-  under `artifacts`; check and review rework both call it. Review-step selection, feedback, retry
+  under `artifacts`; test and review rework both call it. Review-step selection, feedback, retry
   budget, and review-history append remain in `task_runner`. `queue` may invoke the high-level
-  task-check operation but must not duplicate it or import `task_runner`.
+  task-test operation but must not duplicate it or import `task_runner`.
 - The strict wire shape, path, read/validate/update transaction, and atomic persistence for
   `.forgra/tui.json` belong to runtime configuration. TUI runtime interpretation remains in `tui`;
   connector normalization, defaults, trust, and provider behavior remain in `connectors`. The same
@@ -106,7 +106,7 @@ ADR; a required public change needs a separate decision and focused compatibilit
 ### Visibility and rerouting only
 
 Narrowing exports and rerouting callers without moving responsibility cannot remove the two
-high-impact reverse dependencies. Queue still needs working-directory and check-rework policy, and
+high-impact reverse dependencies. Queue still needs working-directory and test-rework policy, and
 connector persistence still needs whole-document validation. Hiding either call behind another
 misowned forwarding function would improve the graph without improving the architecture.
 
@@ -125,17 +125,17 @@ persistence depend on UI internals, and the duplicated placeholder lists can sil
 ## Consequences
 
 The queue/task-runner owner pair becomes one-way, and TUI/connector configuration no longer forms a
-cycle. Git isolation and task checks gain the policy already described by their ownership names.
+cycle. Git isolation and task tests gain the policy already described by their ownership names.
 Automation prompt validation and prompt-catalog presentation use one vocabulary.
 
 The configuration slice is a broad source move even though behavior is unchanged. It must preserve
 the durable shape, existing public paths, and both permissive read projections exactly. The
-run-check slice touches recovery metadata and queue rework, so its risk is higher than its line count
+run-test slice touches recovery metadata and queue rework, so its risk is higher than its line count
 and it is deliberately last. The neutral reset primitive also serves review rework and cannot become
-check policy. More code may become crate-private after consumers are rerouted, but this ADR does not
+test policy. More code may become crate-private after consumers are rerouted, but this ADR does not
 justify removal of a compatibility path without separate source, documentation, and test evidence.
 
-No data migration is required. Existing `.forgra/tui.json`, task metadata, check-rework histories,
+No data migration is required. Existing `.forgra/tui.json`, task metadata, test-rework histories,
 launch manifests, queue items, and worktrees remain readable without rewriting.
 
 ## Evidence and Limitations
@@ -289,8 +289,8 @@ a task/rehearsal worktree.
   existing target directory disappeared.
 - Move the direct helper tests to git and retain
   `nested_git_target_records_worktree_root_but_runs_harness_from_mirrored_cwd`,
-  `nested_git_target_check_commands_run_from_created_mirrored_cwd`,
-  `task_delivery_nested_target_uses_mirrored_cwd_for_rehearsal_checks_and_agents`, and
+  `nested_git_target_test_commands_run_from_created_mirrored_cwd`,
+  `task_delivery_nested_target_uses_mirrored_cwd_for_rehearsal_tests_and_agents`, and
   `task_delivery_nested_conflict_resolution_uses_mirrored_cwd_and_full_writable_root` as oracles.
 - Before/after for this slice: queue imports of task-runner helper symbols `3 -> 1`; queue call sites
   to task-runner helpers `5 -> 1`; task-runner-owned working-directory policy families `1 -> 0`;
@@ -303,35 +303,35 @@ validation changes.
 
 Owner and contract family: a focused `src/artifacts/rework.rs`, exported crate-privately through the
 intentional `src/artifacts.rs` facade, owns the policy-neutral inclusive descendant reset used by
-both review and check rework.
+both review and test rework.
 
 - Move only `reset_rework_steps` from `src/task_runner.rs` to `src/artifacts/rework.rs` as
   `reset_rework_descendants`. Preserve its exact transaction: compute the implementation step's
   inclusive descendants, call `reset_for_retry` and remove the pending question for each in graph
   order, then call `write_runtime_metadata_preserving_user_fields` once.
 - Reroute all six existing production call sites through the artifacts facade without changing
-  their order relative to review/check history append, queue manifest writes, status transitions,
-  retry budgets, feedback construction, or runner disposition. Review and check selection and
-  policy remain in `src/task_runner.rs` for this entire slice; `src/task_checks.rs` and `src/queue.rs`
+  their order relative to review/test history append, queue manifest writes, status transitions,
+  retry budgets, feedback construction, or runner disposition. Review and test selection and
+  policy remain in `src/task_runner.rs` for this entire slice; `src/task_tests.rs` and `src/queue.rs`
   do not change.
 - Add a focused artifact-state test for inclusive graph-order reset, pending-question removal, and
   user-field-preserving metadata persistence. Retain
   `review_automatic_reworks_once_then_continues`,
   `blocked_checkpoint_rejection_resets_the_right_step_range`,
-  `workflow_implement_retry_context_preserves_checks_rework_feedback`, and
-  `task_delivery_queue_check_failure_reworks_run_and_unblocks_later_items` as automatic review,
-  manual review, ordinary check, and queue check preservation oracles.
+  `workflow_implement_retry_context_preserves_tests_rework_feedback`, and
+  `task_delivery_queue_test_failure_reworks_run_and_unblocks_later_items` as automatic review,
+  manual review, ordinary test, and queue test preservation oracles.
 - Before/after: neutral reset implementations `1 -> 1`, with ownership
   `task_runner 1 -> 0` and `artifacts 0 -> 1`; calls to a task-runner-owned reset implementation
   `6 -> 0`; calls through the artifacts facade `0 -> 6`; global neutral-reset call sites `6 -> 6`;
-  review-policy moves `0 -> 0`; check-policy moves `0 -> 0`; public API changes `0 -> 0`.
+  review-policy moves `0 -> 0`; test-policy moves `0 -> 0`; public API changes `0 -> 0`.
 
-Do not combine this slice with check/review policy moves, checkpoint behavior, retry selection, or
+Do not combine this slice with test/review policy moves, checkpoint behavior, retry selection, or
 queue state changes.
 
-### Slice 5: Move check-specific rework policy to task checks
+### Slice 5: Move test-specific rework policy to task tests
 
-Owner and contract family: `src/task_checks.rs` owns check-step selection and check-specific durable
+Owner and contract family: `src/task_tests.rs` owns test-step selection and test-specific durable
 transitions for ordinary and queue-induced failures. Review policy remains in `src/task_runner.rs`,
 and the neutral descendant reset remains under the artifact-state owner established by Slice 4.
 
@@ -339,39 +339,39 @@ and the neutral descendant reset remains under the artifact-state owner establis
   `automatic_review_rework_budget_available`, automatic review-history append, and the Review arm of
   `reject_plan_approval` in `task_runner`. Both automatic and rejected manual review rework append
   their review record before calling the neutral artifact-state primitive; they never call into
-  `task_checks`.
-- Move `QueueCheckRework`, `prepare_queue_check_rework`, `queue_rework_check_step`,
-  `check_rework_implement_step`, `checks_rework_feedback`,
-  `automatic_check_rework_budget_available`, `prepare_retry_step_checks_rework`, and
-  `failed_checks_checkpoint_implement_step` from `task_runner.rs` to `task_checks.rs`. Consolidate
-  artifact append plus the neutral reset behind one private check transition.
-- Expose two crate-private owner-facing operations: `prepare_task_check_rework` for ordinary
-  automatic, explicit retry, and rejected manual-check paths, and `prepare_queue_check_rework` for
+  `task_tests`.
+- Move `QueueTestRework`, `prepare_queue_test_rework`, `queue_rework_tests_step`,
+  `test_rework_implement_step`, `tests_rework_feedback`,
+  `automatic_test_rework_budget_available`, `prepare_retry_step_tests_rework`, and
+  `failed_tests_checkpoint_implement_step` from `task_runner.rs` to `task_tests.rs`. Consolidate
+  artifact append plus the neutral reset behind one private test transition.
+- Expose two crate-private owner-facing operations: `prepare_task_test_rework` for ordinary
+  automatic, explicit retry, and rejected manual-test paths, and `prepare_queue_test_rework` for
   queue rehearsal failures. The ordinary operation reports applied rework, no single mutating
   ancestor, or exhausted automatic budget so runner-owned checkpoint/failure orchestration retains
   its current branches. The queue operation additionally restores `TaskOptions`, writes the resume
-  manifest, and sets `TaskStatus::Queued`. `queue` imports only the latter from `task_checks`.
-- Preserve the transition order in both operations: append the check-rework artifact, invoke the
+  manifest, and sets `TaskStatus::Queued`. `queue` imports only the latter from `task_tests`.
+- Preserve the transition order in both operations: append the test-rework artifact, invoke the
   neutral descendant reset (including pending-question removal and metadata persistence), then, for
   queue rework only, restore `TaskOptions`, write the resume manifest, and transition to
   `TaskStatus::Queued`.
 - Preserve failure classification: missing `cargo nextest` and other infrastructure failures block
   without consuming the code-rework path. Preserve stop-after-rework and scheduler pickup behavior.
-- Keep the existing task-check migration's TUI workspace-lock safety gate unchanged; it was an
+- Keep the existing task-test migration's TUI workspace-lock safety gate unchanged; it was an
   evidence gap with documented intent, not a finding authorized for refactoring.
-- Retain `workflow_implement_retry_context_preserves_checks_rework_feedback`,
-  `task_delivery_queue_check_failure_reworks_run_and_unblocks_later_items`,
-  `task_delivery_missing_nextest_queue_check_blocks_without_rework`,
-  `task_delivery_queue_check_failure_stops_after_rework_when_requested`, the automation queue-rework
+- Retain `workflow_implement_retry_context_preserves_tests_rework_feedback`,
+  `task_delivery_queue_test_failure_reworks_run_and_unblocks_later_items`,
+  `task_delivery_missing_nextest_queue_test_blocks_without_rework`,
+  `task_delivery_queue_test_failure_stops_after_rework_when_requested`, the automation queue-rework
   regression, and the TUI scheduler queue-rework regressions as oracles. Also retain
   `review_automatic_reworks_once_then_continues` and
   `blocked_checkpoint_rejection_resets_the_right_step_range` as the automatic and manual review
   preservation oracles.
 - Before/after for this slice: remaining queue imports of task-runner helper symbols `1 -> 0`;
   remaining queue call sites to task-runner helpers `1 -> 0`; `use crate::task_runner` statements in
-  queue `1 -> 0`; task-runner-owned check-rework policy families `1 -> 0`; task-check-owned families
+  queue `1 -> 0`; task-runner-owned test-rework policy families `1 -> 0`; task-test-owned families
   `0 -> 1`; runner-owned review-rework policy families `1 -> 1`; neutral reset implementations
-  `1 -> 1` under artifacts; task-runner calls through the neutral-reset facade `6 -> 2`, task-check
+  `1 -> 1` under artifacts; task-runner calls through the neutral-reset facade `6 -> 2`, task-test
   calls through that facade `0 -> 1`, and global neutral-reset call sites `6 -> 3`; public API
   changes `0 -> 0`.
 
@@ -389,9 +389,9 @@ Each slice is source-only and has no durable-format migration, so it can be reve
 - Slice 3 rollback moves the complete working-directory helper family and both callers together.
 - Slice 4 rollback moves only the neutral primitive and all six unchanged callers back to
   `task_runner`; it does not alter either policy family.
-- Slice 5 rollback moves the complete check-specific family and its four entry paths back to
+- Slice 5 rollback moves the complete test-specific family and its four entry paths back to
   `task_runner` while keeping the neutral primitive in artifacts and review policy in the runner.
-  Do not leave a mixed implementation that can append check history under one owner and select or
+  Do not leave a mixed implementation that can append test history under one owner and select or
   reset its implementation range under another.
 
 If a slice changes serialized output, error ordering relied on by tests, queue state, worktree

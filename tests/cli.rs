@@ -14,7 +14,7 @@ use forgra::queue::{
     QueueItemStatus, QueuePhase, QueueStore, QueueTaskDeliveryRehearsalMetadata,
 };
 use forgra::workflows::types::{
-    CommitMessage, GateResult, HarnessKind, PermissionPosture, RunChecksResult, Step,
+    CommitMessage, GateResult, HarnessKind, PermissionPosture, RunTestsResult, Step,
     StepAutomationMode, StepMode, ToolSpec, UserQuestionPresentation, WorkflowGraph,
 };
 use predicates::prelude::*;
@@ -1197,12 +1197,12 @@ fn answer_accept_dismiss_and_reject_for_conflict_resolution_checkpoint() {
     let accepted = accept_store.read_metadata().unwrap();
     assert_eq!(accepted.status, TaskStatus::WaitingForUser);
     assert_eq!(
-        accepted.step("checks").unwrap().status,
+        accepted.step("tests").unwrap().status,
         StepStatus::WaitingForUser
     );
     assert_eq!(accepted.step("git").unwrap().status, StepStatus::Pending);
     assert!(!accept_store.question_path("git").exists());
-    assert!(accept_store.question_path("checks").exists());
+    assert!(accept_store.question_path("tests").exists());
     let continuation = accept_store
         .root()
         .join(
@@ -1583,9 +1583,9 @@ fn blocked_step_metadata(step: &Step, artifact: &str, error: &str) -> StepTaskMe
 }
 
 fn seed_conflict_resolution_question(root: &camino::Utf8Path) -> Uuid {
-    let checks_step = Step::tool::<RunChecksResult>(
-        "checks",
-        ToolSpec::RunChecks {
+    let tests_step = Step::tool::<RunTestsResult>(
+        "tests",
+        ToolSpec::RunTests {
             commands: vec![vec![
                 "git".to_owned(),
                 "forgra-intentional-failure".to_owned(),
@@ -1598,13 +1598,13 @@ fn seed_conflict_resolution_question(root: &camino::Utf8Path) -> Uuid {
     let mut git_step = Step::tool::<CommitMessage>(
         "git",
         ToolSpec::Git {
-            checks_step: "checks".to_owned(),
+            tests_step: "tests".to_owned(),
             commands: vec![vec![
                 "git".to_owned(),
                 "forgra-intentional-failure".to_owned(),
             ]],
         },
-        vec!["checks".to_owned()],
+        vec!["tests".to_owned()],
         StepMode::Mutating,
     )
     .unwrap();
@@ -1618,12 +1618,12 @@ fn seed_conflict_resolution_question(root: &camino::Utf8Path) -> Uuid {
     ));
     metadata.status = TaskStatus::WaitingForUser;
     metadata.steps = vec![
-        completed_step_metadata(&checks_step, "artifacts/checks.json"),
+        completed_step_metadata(&tests_step, "artifacts/tests.json"),
         waiting_step_metadata(&git_step),
     ];
     metadata.graph = Some(
         WorkflowGraph::builder()
-            .steps([checks_step, git_step])
+            .steps([tests_step, git_step])
             .final_step("git")
             .build()
             .unwrap(),
@@ -1632,7 +1632,7 @@ fn seed_conflict_resolution_question(root: &camino::Utf8Path) -> Uuid {
     let store = ArtifactStore::create(root, &metadata).unwrap();
     store
         .write_artifact(
-            "checks",
+            "tests",
             &serde_json::json!({"passed": true, "commands": []}),
             &serde_json::json!({"type": "object"}),
         )

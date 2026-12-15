@@ -1631,29 +1631,31 @@ mod tests {
     }
 
     #[test]
-    fn removed_task_checks_command_is_unknown() {
-        let args = [
-            "forgra",
-            "task",
-            "checks",
-            "migrate",
-            "--all-unfinished",
-            "--from-queue-config",
-            "--reset",
-            "--requeue",
-        ];
-        for extra in [vec![], vec!["--apply", "--json"]] {
-            let error = Cli::try_parse_from(args.into_iter().chain(extra))
-                .expect_err("removed task checks command should be rejected");
-            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
-        }
+    fn removed_task_migration_commands_are_unknown() {
+        for name in ["checks", "tests"] {
+            let args = [
+                "forgra",
+                "task",
+                name,
+                "migrate",
+                "--all-unfinished",
+                "--from-queue-config",
+                "--reset",
+                "--requeue",
+            ];
+            for extra in [vec![], vec!["--apply", "--json"]] {
+                let error = Cli::try_parse_from(args.into_iter().chain(extra))
+                    .expect_err("removed task checks command should be rejected");
+                assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+            }
 
-        let help = Cli::command()
-            .try_get_matches_from(["forgra", "task", "--help"])
-            .expect_err("task help exits after rendering")
-            .to_string();
-        assert!(help.contains("retry-step"));
-        assert!(!help.contains("checks"));
+            let help = Cli::command()
+                .try_get_matches_from(["forgra", "task", "--help"])
+                .expect_err("task help exits after rendering")
+                .to_string();
+            assert!(help.contains("retry-step"));
+            assert!(!help.contains(name));
+        }
     }
 
     #[test]
@@ -1737,9 +1739,9 @@ mod tests {
     #[test]
     fn format_outcome_text_appends_metadata_warnings_without_changing_json_shape() {
         let (_temp, root) = temp_utf8_dir();
-        let step = crate::workflows::types::Step::tool::<crate::workflows::types::RunChecksResult>(
-            "checks",
-            crate::workflows::types::ToolSpec::RunChecks { commands: vec![] },
+        let step = crate::workflows::types::Step::tool::<crate::workflows::types::RunTestsResult>(
+            "tests",
+            crate::workflows::types::ToolSpec::RunTests { commands: vec![] },
             Vec::new(),
             crate::workflows::types::StepMode::ReadOnly,
         )

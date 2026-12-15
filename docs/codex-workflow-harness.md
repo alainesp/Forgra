@@ -45,7 +45,7 @@ Use a disposable branch/worktree and exercise the full boundary:
 2. Confirm the plan thread uses native `collaborationMode: plan`.
 3. Answer any app-server user-input request through Forgra.
 4. Exercise the relevant plan/review/checkpoint path.
-5. Complete implementation, checks, review, and commit-message generation.
+5. Complete implementation, tests, review, and commit-message generation.
 6. Deliver through the queue.
 7. Verify applied task state, succeeded queue items, the expected commit, and clean `git status --short`.
 
@@ -104,7 +104,7 @@ Forgra resolves model and effort independently after applying saved profiles and
 
 Profiles also select ask/auto/full-access approval behavior. Regardless of that selection, the app-server request uses `approvalPolicy: on-request` and `approvalsReviewer: user`; Forgra's approval module decides each server request.
 
-TUI and CLI resume/retry must restore step harness, model, effort, Codex service tier, Codex sandbox, automation, skill, check-command, role-profile, serial, dependency, label, and tracker-source options. The stored graph remains the source shape, so verify effective behavior from invocation and step metadata rather than expecting runtime overrides to rewrite the graph snapshot. Invocation audits and summaries store both the requested and app-server-effective service tier. Unrecognized reported strings are preserved; missing telemetry is shown as unknown and never changes an otherwise successful turn.
+TUI and CLI resume/retry must restore step harness, model, effort, Codex service tier, Codex sandbox, automation, skill, test-command, role-profile, serial, dependency, label, and tracker-source options. The stored graph remains the source shape, so verify effective behavior from invocation and step metadata rather than expecting runtime overrides to rewrite the graph snapshot. Invocation audits and summaries store both the requested and app-server-effective service tier. Unrecognized reported strings are preserved; missing telemetry is shown as unknown and never changes an otherwise successful turn.
 
 Invocation audits, step summaries, interactive turns, and terminal recovery records store optional per-request usage alongside aggregate counters. These fields are additive and default when older JSON is loaded; historical files are neither rewritten nor reconstructed from logs.
 
@@ -132,7 +132,7 @@ Run broad validation with:
 cargo run --bin tui_status_probe -- --all --timeout 300
 ```
 
-The probe lists the feature-gated TUI library tests. To execute them, use `cargo test-tui` separately. Follow [scheduled Checks guidance](../AGENTS.md#validation) for overlapping commands.
+The probe lists the feature-gated TUI library tests. To execute them, use `cargo test-tui` separately. Follow [scheduled Tests guidance](../AGENTS.md#validation) for overlapping commands.
 
 Use `--out-dir <path>` to choose a new or empty report directory. Inspect `report.json` or `report.md`. The exit summary passes with `required_failures: 0`. Check skipped and best-effort scenarios separately. The smaller fake adapter remains preferred for task-runner unit tests.
 
@@ -145,7 +145,7 @@ Inspect evidence in this order:
 3. `stdout.log` and `stderr.log` there for raw method failures, unsupported requests, or process exit, and `transcript.md` for semantic message order and compaction/approval events.
 4. `harness-invocations.json` for the effective request and invocation audit.
 5. `question-NNNN.json` and numbered `answer-NNNN.json` records for pending and applied user input.
-6. Numbered `revision-NNNN.json`, `rework-NNNN.json`, `check-rework-NNNN.json`, `retry-NNNN.json`, and `retry-feedback-NNNN.json` records for checkpoint and retry routing.
+6. Numbered `revision-NNNN.json`, `rework-NNNN.json`, `test-rework-NNNN.json`, `retry-NNNN.json`, and `retry-feedback-NNNN.json` records for checkpoint and retry routing.
 7. Probe snapshots and fake records for the actual rendered screen, argv, prompt, and policy.
 
 Do not fix only the fake. When fake and real Codex differ, first make the production path correctly handle observed output, then align deterministic fixtures.

@@ -379,7 +379,7 @@ mod tests {
     };
     use crate::queue::enqueue_task_commit;
     use crate::workflows::types::{
-        HarnessKind, ImplementationResult, PermissionPosture, RunChecksResult, Step, StepMode,
+        HarnessKind, ImplementationResult, PermissionPosture, RunTestsResult, Step, StepMode,
         TaskAutomationMode, ToolSpec, WorkflowGraph,
     };
 
@@ -1164,19 +1164,19 @@ mod tests {
                     PermissionPosture::WorkspaceWrite,
                 )
                 .unwrap(),
-                Step::tool::<RunChecksResult>(
-                    "checks",
-                    ToolSpec::RunChecks { commands: vec![] },
+                Step::tool::<RunTestsResult>(
+                    "tests",
+                    ToolSpec::RunTests { commands: vec![] },
                     vec!["implement".to_owned()],
                     StepMode::ReadOnly,
                 )
                 .unwrap(),
                 Step::git_tool(
                     "git",
-                    "checks",
+                    "tests",
                     vec![],
                     "workflow.plan_implement_review.git",
-                    vec!["implement".to_owned(), "checks".to_owned()],
+                    vec!["implement".to_owned(), "tests".to_owned()],
                     StdDuration::from_secs(1),
                 )
                 .unwrap(),
@@ -1217,7 +1217,7 @@ mod tests {
                     "auto_learn": { "interval": "none" }
                 },
                 "queue": {
-                    "checks": [[
+                    "tests": [[
                         "git", "diff", "--cached", "--exit-code", "--", "README.md"
                     ]]
                 }

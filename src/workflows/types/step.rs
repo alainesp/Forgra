@@ -29,7 +29,8 @@ pub enum StepKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "id", rename_all = "snake_case")]
 pub enum ToolSpec {
-    RunChecks {
+    #[serde(alias = "run_checks")]
+    RunTests {
         commands: Vec<Vec<String>>,
     },
     CollectPatch,
@@ -40,12 +41,14 @@ pub enum ToolSpec {
         patch_artifact: String,
         commit_intent_artifact: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        checks_artifact: Option<String>,
+        #[serde(alias = "checks_artifact")]
+        tests_artifact: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary_artifact: Option<String>,
     },
     Git {
-        checks_step: String,
+        #[serde(alias = "checks_step")]
+        tests_step: String,
         commands: Vec<Vec<String>>,
     },
 }
@@ -53,7 +56,7 @@ pub enum ToolSpec {
 impl ToolSpec {
     pub fn id(&self) -> &'static str {
         match self {
-            Self::RunChecks { .. } => "run_checks",
+            Self::RunTests { .. } => "run_tests",
             Self::CollectPatch => "collect_patch",
             Self::Gate { .. } => "gate",
             Self::FinalizeResult { .. } => "finalize_result",
@@ -154,7 +157,7 @@ pub struct Step {
     pub output_contract_version: u32,
     pub mode: StepMode,
     /// Wall-clock timeout in seconds. For harness-backed execution, `0` means
-    /// no wall-clock deadline. Check tools keep their own bounded default when
+    /// no wall-clock deadline. Test tools keep their own bounded default when
     /// this is `0`.
     pub timeout_seconds: u64,
     pub retries: RetryPolicy,
@@ -216,7 +219,7 @@ impl Step {
 
     pub fn git_tool(
         id: impl Into<String>,
-        checks_step: impl Into<String>,
+        tests_step: impl Into<String>,
         commands: Vec<Vec<String>>,
         prompt_catalog_id: impl Into<String>,
         required_artifacts: Vec<String>,
@@ -226,7 +229,7 @@ impl Step {
             id,
             StepKind::Tool {
                 tool: ToolSpec::Git {
-                    checks_step: checks_step.into(),
+                    tests_step: tests_step.into(),
                     commands,
                 },
             },
@@ -477,7 +480,7 @@ mod tests {
     use serde_json::json;
 
     use super::super::graph::WorkflowGraph;
-    use super::super::outputs::{CommitIntent, GateResult, ReviewResult, RunChecksResult};
+    use super::super::outputs::{CommitIntent, GateResult, ReviewResult, RunTestsResult};
     use super::*;
 
     fn test_step(id: &str) -> Step {
@@ -496,11 +499,11 @@ mod tests {
     #[test]
     fn tool_spec_accessors_cover_all_variants() {
         assert_eq!(
-            ToolSpec::RunChecks {
+            ToolSpec::RunTests {
                 commands: vec![vec!["cargo".into(), "test".into()]]
             }
             .id(),
-            "run_checks"
+            "run_tests"
         );
         assert_eq!(ToolSpec::CollectPatch.id(), "collect_patch");
         assert_eq!(
@@ -514,7 +517,7 @@ mod tests {
             ToolSpec::FinalizeResult {
                 patch_artifact: "patch".into(),
                 commit_intent_artifact: "commit".into(),
-                checks_artifact: Some("checks".into()),
+                tests_artifact: Some("tests".into()),
                 summary_artifact: Some("summary".into()),
             }
             .id(),
@@ -522,7 +525,7 @@ mod tests {
         );
         assert_eq!(
             ToolSpec::Git {
-                checks_step: "checks".into(),
+                tests_step: "tests".into(),
                 commands: Vec::new(),
             }
             .id(),
@@ -549,9 +552,9 @@ mod tests {
         assert_eq!(harness.kind_label(), "harness");
         assert_eq!(harness.tool_spec(), None);
 
-        let tool = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks {
+        let tool = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests {
                 commands: vec![vec!["cargo".into(), "test".into()]],
             },
             Vec::new(),
@@ -559,7 +562,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tool.kind_label(), "tool");
-        assert_eq!(tool.tool_spec().map(ToolSpec::id), Some("run_checks"));
+        assert_eq!(tool.tool_spec().map(ToolSpec::id), Some("run_tests"));
 
         let ask = Step::ask_user::<GateResult>("ask", "continue?", Vec::new()).unwrap();
         assert_eq!(ask.kind_label(), "ask_user");
@@ -575,10 +578,10 @@ mod tests {
         ]];
         let step = Step::git_tool(
             "git",
-            "checks",
+            "tests",
             commands.clone(),
             "Write the commit message.",
-            vec!["checks".to_owned()],
+            vec!["tests".to_owned()],
             Duration::from_secs(15),
         )
         .unwrap();
@@ -591,7 +594,7 @@ mod tests {
         assert_eq!(step.retries, RetryPolicy::default());
         assert_eq!(step.timeout(), Duration::from_secs(15));
         assert_eq!(step.prompt_catalog_id, "Write the commit message.");
-        assert_eq!(step.required_artifacts, ["checks"].map(str::to_owned));
+        assert_eq!(step.required_artifacts, ["tests"].map(str::to_owned));
         assert_eq!(step.artifact_format, StepArtifactFormat::Json);
         assert_eq!(step.automation, StepAutomationMode::Automatic);
         assert_eq!(step.output_type_title(), Some("CommitMessage"));
@@ -599,18 +602,18 @@ mod tests {
             StepKind::Tool {
                 tool:
                     ToolSpec::Git {
-                        checks_step,
+                        tests_step,
                         commands: actual_commands,
                     },
             } => {
-                assert_eq!(checks_step, "checks");
+                assert_eq!(tests_step, "tests");
                 assert_eq!(actual_commands, &commands);
             }
             other => panic!("git helper should build a git tool, got {other:?}"),
         }
 
-        let graph = WorkflowGraph::new(vec![test_step("checks"), step]).unwrap();
-        assert_eq!(graph.topological_order(), ["checks", "git"]);
+        let graph = WorkflowGraph::new(vec![test_step("tests"), step]).unwrap();
+        assert_eq!(graph.topological_order(), ["tests", "git"]);
     }
 
     #[test]

@@ -45,7 +45,7 @@ Automation lives in `.forgra/config.json`:
 
 Automation defaults to disabled. `poll_interval_seconds` defaults to `900`. `max_active_tasks` defaults to the process's available parallelism, falling back to `1`. Both must be positive. Rule IDs must be unique and contain only ASCII letters, numbers, dots, hyphens, and underscores. The IDs `.` and `..` are reserved. Rules default to enabled. Action `jobs` defaults to `1`, `serial` to `false`, and checkpoint automation to its task default.
 
-An action selects `workflow_id`, optional target, prompt template, labels, serial behavior, task checkpoint automation, and jobs. Relative targets resolve from the automation workspace. Actions prepare ordinary `TaskOptions`, including generic tracker source for tracker triggers. The action's `automation` value can inherit the graph's checkpoints (`default`), require them (`manual`) or advance automatically (`auto`). Launches snapshot delivery preferences and skip the TUI's [workflow Checks override](workflows.md#built-in-workflows).
+An action selects `workflow_id`, optional target, prompt template, labels, serial behavior, task checkpoint automation, and jobs. Relative targets resolve from the automation workspace. Actions prepare ordinary `TaskOptions`, including generic tracker source for tracker triggers. The action's `automation` value can inherit the graph's checkpoints (`default`), require them (`manual`) or advance automatically (`auto`). Launches snapshot delivery preferences and skip the TUI's [workflow Tests override](workflows.md#built-in-workflows).
 
 ## Triggers
 

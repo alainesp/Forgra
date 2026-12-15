@@ -67,12 +67,12 @@ use crate::task_runner::{
 use crate::test_support::{commit_all, copy_git_template, init_git_repo, temp_utf8_dir};
 use crate::workflows::types::{
     AuditCodebaseFinding, AuditCodebaseModulesResult, AuditCodebasePromptResult,
-    AuditCodebaseSummaryResult, AuditConfidence, CheckCommandResult, CommitMessage,
-    FeatureEvidence, FeatureSuggestion, FeatureSuggestionsResult, FindingLocation, GateResult,
-    GitConflictResolutionCheckpoint, HarnessImageAttachment, HarnessKind, HarnessRole,
-    ImplementationResult, PermissionPosture, ResearchEvidenceKind, RunChecksResult, Step,
-    StepAutomationMode, StepMode, TaskAutomationMode, ToolSpec, UserQuestionOption,
-    UserQuestionPresentation, WorkflowGraph, WorkflowInput,
+    AuditCodebaseSummaryResult, AuditConfidence, CommitMessage, FeatureEvidence, FeatureSuggestion,
+    FeatureSuggestionsResult, FindingLocation, GateResult, GitConflictResolutionCheckpoint,
+    HarnessImageAttachment, HarnessKind, HarnessRole, ImplementationResult, PermissionPosture,
+    ResearchEvidenceKind, RunTestsResult, Step, StepAutomationMode, StepMode, TaskAutomationMode,
+    TestCommandResult, ToolSpec, UserQuestionOption, UserQuestionPresentation, WorkflowGraph,
+    WorkflowInput,
 };
 
 use super::TuiApp;
@@ -3476,11 +3476,11 @@ fn dashboard_card_status_metadata_shows_aggregate_instead_of_datetime() {
     );
     plan.started_at = Some(started_at + time::Duration::seconds(10));
     plan.completed_at = Some(started_at + time::Duration::seconds(30));
-    let mut checks =
-        dashboard_priced_step("checks", None, "gpt-5.3-codex", StepUsageMetrics::default());
-    checks.started_at = Some(started_at + time::Duration::seconds(50));
-    checks.completed_at = Some(started_at + time::Duration::seconds(74));
-    metadata.steps = vec![plan, checks];
+    let mut tests =
+        dashboard_priced_step("tests", None, "gpt-5.3-codex", StepUsageMetrics::default());
+    tests.started_at = Some(started_at + time::Duration::seconds(50));
+    tests.completed_at = Some(started_at + time::Duration::seconds(74));
+    metadata.steps = vec![plan, tests];
     let task_id = metadata.id;
     let datetime = format_time(metadata.updated_at);
     let store = ArtifactStore::create(&root, &metadata).unwrap();
@@ -5374,7 +5374,7 @@ fn dashboard_active_generic_blocked_task_card_shows_clean_only() {
 #[test]
 fn dashboard_active_blocked_cleanup_resolves_task_id_and_clears_stale_active() {
     let (_temp, root) = temp_root();
-    let run = reworkable_checks_blocked_task(&root);
+    let run = reworkable_tests_blocked_task(&root);
     let task_id = run.metadata.id;
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
     app.icon_mode = IconMode::Ascii;
@@ -5687,8 +5687,8 @@ fn dashboard_visible_active_live_question_hides_resume_action() {
 #[test]
 fn dashboard_resume_action_includes_runnable_blocked_tasks_only() {
     let (_temp, root) = temp_root();
-    let checks = reworkable_checks_blocked_task(&root);
-    let checks_id = checks.metadata.id;
+    let tests = reworkable_tests_blocked_task(&root);
+    let tests_id = tests.metadata.id;
     let review = reworkable_review_blocked_task(&root);
     let review_id = review.metadata.id;
     let mut dependency = queued_recent_task(
@@ -5728,7 +5728,7 @@ fn dashboard_resume_action_includes_runnable_blocked_tasks_only() {
     let mut app = test_app(root);
     app.icon_mode = IconMode::Ascii;
     app.recent_tasks = vec![
-        checks,
+        tests,
         review,
         dependency,
         pre_execution,
@@ -5746,7 +5746,7 @@ fn dashboard_resume_action_includes_runnable_blocked_tasks_only() {
         MainContentHitKind::DashboardAction {
             selection: TaskCardSelection::Recent(id),
             action: DashboardCardAction::Resume
-        } if id == checks_id
+        } if id == tests_id
     )));
     assert!(app.layout.main_content_hits.iter().any(|hit| matches!(
         hit.kind,
@@ -5795,14 +5795,14 @@ fn dashboard_resume_action_includes_runnable_blocked_tasks_only() {
 #[test]
 fn task_step_executor_label_uses_graph_step_kind_over_legacy_harness_metadata() {
     let (_temp, root) = temp_root();
-    let checks = reworkable_checks_blocked_task(&root);
+    let tests = reworkable_tests_blocked_task(&root);
 
     assert_eq!(
-        task_step_executor_label(&checks, checks.metadata.step("implement").unwrap()),
+        task_step_executor_label(&tests, tests.metadata.step("implement").unwrap()),
         "FakeCodex"
     );
     assert_eq!(
-        task_step_executor_label(&checks, checks.metadata.step("checks").unwrap()),
+        task_step_executor_label(&tests, tests.metadata.step("tests").unwrap()),
         "Tool"
     );
 
@@ -5847,14 +5847,14 @@ fn task_step_executor_label_uses_graph_step_kind_over_legacy_harness_metadata() 
 #[test]
 fn dashboard_step_output_click_opens_output_artifacts_for_step() {
     let (_temp, root) = temp_root();
-    let run = reworkable_checks_blocked_task(&root);
+    let run = reworkable_tests_blocked_task(&root);
     let task_id = run.metadata.id;
     let mut app = test_app(root);
     app.icon_mode = IconMode::Ascii;
     app.recent_tasks = vec![run];
     app.open_core_tab(MainView::Dashboard);
     render_to_text(&mut app, 130, 28);
-    let checks_hit = main_hit(&app, |kind| {
+    let tests_hit = main_hit(&app, |kind| {
         matches!(
             kind,
             MainContentHitKind::DashboardStepOutput {
@@ -5866,8 +5866,8 @@ fn dashboard_step_output_click_opens_output_artifacts_for_step() {
 
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
-        checks_hit.area.x,
-        checks_hit.area.y,
+        tests_hit.area.x,
+        tests_hit.area.y,
     ));
     render_to_text(&mut app, 170, 24);
 
@@ -6030,14 +6030,14 @@ fn dashboard_truncation_step_tokens_are_not_clickable() {
 #[test]
 fn dashboard_step_output_repeated_click_reuses_task_output_tab() {
     let (_temp, root) = temp_root();
-    let run = reworkable_checks_blocked_task(&root);
+    let run = reworkable_tests_blocked_task(&root);
     let task_id = run.metadata.id;
     let mut app = test_app(root);
     app.icon_mode = IconMode::Ascii;
     app.recent_tasks = vec![run];
     app.open_core_tab(MainView::Dashboard);
     render_to_text(&mut app, 130, 28);
-    let checks_hit = main_hit(&app, |kind| {
+    let tests_hit = main_hit(&app, |kind| {
         matches!(
             kind,
             MainContentHitKind::DashboardStepOutput {
@@ -6050,8 +6050,8 @@ fn dashboard_step_output_repeated_click_reuses_task_output_tab() {
     for _ in 0..2 {
         app.handle_mouse_event(mouse(
             MouseEventKind::Down(MouseButton::Left),
-            checks_hit.area.x,
-            checks_hit.area.y,
+            tests_hit.area.x,
+            tests_hit.area.y,
         ));
     }
 
@@ -7985,7 +7985,7 @@ fn passive_composer_selection_and_workflow_overrides_are_blocked() {
 
     passive.error_message = None;
     passive.composer.popover = Some(ComposerPopover::WorkflowAddCommand {
-        step_id: "checks".to_owned(),
+        step_id: "tests".to_owned(),
         value: String::new(),
     });
     passive.handle_paste("cargo test").unwrap();
@@ -7994,7 +7994,7 @@ fn passive_composer_selection_and_workflow_overrides_are_blocked() {
     assert!(matches!(
         &passive.composer.popover,
         Some(ComposerPopover::WorkflowAddCommand { step_id, value })
-            if step_id == "checks" && value == "cargo test"
+            if step_id == "tests" && value == "cargo test"
     ));
     assert_passive_error(&passive);
 
@@ -8016,7 +8016,7 @@ fn passive_onboarding_skip_apply_and_trust_persistence_are_blocked() {
     {
         let onboarding = passive.onboarding.as_mut().unwrap();
         onboarding.automation = OnboardingAutomationChoice::Auto;
-        onboarding.check_commands = vec![vec!["echo".to_owned(), "ok".to_owned()]];
+        onboarding.test_commands = vec![vec!["echo".to_owned(), "ok".to_owned()]];
     }
 
     passive.skip_onboarding();
@@ -8026,7 +8026,7 @@ fn passive_onboarding_skip_apply_and_trust_persistence_are_blocked() {
 
     passive.error_message = None;
     passive.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
-    assert!(!passive.onboarding.as_ref().unwrap().verification_pending);
+    assert!(!passive.onboarding.as_ref().unwrap().test_run_pending);
     assert_passive_error(&passive);
     assert!(!crate::harness_config::config_path(&root).exists());
     assert!(
@@ -8038,16 +8038,16 @@ fn passive_onboarding_skip_apply_and_trust_persistence_are_blocked() {
     passive.error_message = None;
     {
         let onboarding = passive.onboarding.as_mut().unwrap();
-        onboarding.verification_pending = true;
-        onboarding.verification_request_id = 9;
-        onboarding.verification_phase = Some(OnboardingVerificationPhase::InitialChecks);
+        onboarding.test_run_pending = true;
+        onboarding.test_run_request_id = 9;
+        onboarding.test_run_phase = Some(OnboardingTestRunPhase::InitialTests);
     }
-    passive.handle_onboarding_verification_finished(
+    passive.handle_onboarding_test_run_finished(
         9,
-        OnboardingVerificationOutcome {
-            phase: OnboardingVerificationPhase::InitialChecks,
+        OnboardingTestRunOutcome {
+            phase: OnboardingTestRunPhase::InitialTests,
             commands: vec![vec!["echo".to_owned(), "ok".to_owned()]],
-            result: Some(RunChecksResult {
+            result: Some(RunTestsResult {
                 passed: true,
                 summary: "passed".to_owned(),
                 commands: Vec::new(),
@@ -8346,7 +8346,7 @@ fn startup_recovery_converts_start_manifest_to_resume_and_preserves_run_options(
             },
         )],
         [(
-            "checks".to_owned(),
+            "tests".to_owned(),
             vec![vec!["cargo".to_owned(), "check".to_owned()]],
         )],
         BTreeMap::new(),
@@ -10598,7 +10598,7 @@ fn approval_dialog_normalizes_persisted_block_action_prompt_to_stop() {
             "stop the workflow.",
         ),
         (
-            "Workflow checks failed. Continue to accept the failed checks artifact, retry/rework, or block the task.",
+            "Workflow tests failed. Continue to accept the failed tests artifact, retry/rework, or block the task.",
             "block the task.",
             "stop the task.",
         ),
@@ -13458,12 +13458,12 @@ fn dashboard_resume_reopens_hidden_checkpoint_dialogs() {
 }
 
 #[test]
-fn dashboard_resume_reopens_blocked_checks_and_review_dialogs() {
+fn dashboard_resume_reopens_blocked_tests_and_review_dialogs() {
     for (kind, expected) in [
         (
-            "checks",
+            "tests",
             UserQuestionPresentation::Checkpoint {
-                step: "checks".to_owned(),
+                step: "tests".to_owned(),
             },
         ),
         (
@@ -13475,7 +13475,7 @@ fn dashboard_resume_reopens_blocked_checks_and_review_dialogs() {
     ] {
         let (_temp, root) = temp_root();
         let run = match kind {
-            "checks" => reworkable_checks_blocked_task(&root),
+            "tests" => reworkable_tests_blocked_task(&root),
             "review" => reworkable_review_blocked_task(&root),
             _ => unreachable!(),
         };
@@ -15292,12 +15292,12 @@ async fn dashboard_resume_lifecycle_refresh_scope_blocked_run_resets_step_before
     );
     assert!(store.artifact_path("implement").exists());
     assert!(store.patch_path("implement").exists());
-    let checks = metadata.step("checks").unwrap();
-    assert_eq!(checks.status, StepStatus::Pending);
-    assert_eq!(checks.error, None);
-    assert_eq!(checks.artifact, None);
-    assert!(!store.question_path("checks").exists());
-    assert!(store.artifact_path("checks").exists());
+    let tests = metadata.step("tests").unwrap();
+    assert_eq!(tests.status, StepStatus::Pending);
+    assert_eq!(tests.error, None);
+    assert_eq!(tests.artifact, None);
+    assert!(!store.question_path("tests").exists());
+    assert!(store.artifact_path("tests").exists());
 }
 
 #[tokio::test]
@@ -16530,14 +16530,14 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepTaskMetadata {
-            id: "checks".to_owned(),
+            id: "tests".to_owned(),
             harness: None,
             mode: StepMode::ReadOnly,
             status: StepStatus::Completed,
             pending_question: None,
             attempts: 1,
             worktree: None,
-            artifact: Some("03-checks/output.json".to_owned()),
+            artifact: Some("03-tests/output.json".to_owned()),
             patch: None,
             auxiliary_artifacts: Vec::new(),
             warnings: Vec::new(),
@@ -16554,7 +16554,7 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
     ];
     metadata.step_executions = vec![
         StepExecutionRecord {
-            check_batches: Vec::new(),
+            test_batches: Vec::new(),
             sequence: 1,
             execution_dir: "01-plan".to_owned(),
             step_id: "plan".to_owned(),
@@ -16566,7 +16566,7 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
-            check_batches: Vec::new(),
+            test_batches: Vec::new(),
             sequence: 2,
             execution_dir: "02-implement".to_owned(),
             step_id: "implement".to_owned(),
@@ -16578,10 +16578,10 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
-            check_batches: Vec::new(),
+            test_batches: Vec::new(),
             sequence: 3,
-            execution_dir: "03-checks".to_owned(),
-            step_id: "checks".to_owned(),
+            execution_dir: "03-tests".to_owned(),
+            step_id: "tests".to_owned(),
             attempt: 1,
             role: None,
             display_label: None,
@@ -16590,7 +16590,7 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
-            check_batches: Vec::new(),
+            test_batches: Vec::new(),
             sequence: 4,
             execution_dir: "04-implement".to_owned(),
             step_id: "implement".to_owned(),
@@ -16603,7 +16603,7 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
         },
     ];
     let store = ArtifactStore::create(&root, &metadata).unwrap();
-    for execution_dir in ["01-plan", "02-implement", "03-checks", "04-implement"] {
+    for execution_dir in ["01-plan", "02-implement", "03-tests", "04-implement"] {
         fs::create_dir_all(store.root().join(execution_dir)).unwrap();
     }
     fs::write(store.root().join("01-plan/plan.md"), "# Plan\n").unwrap();
@@ -16628,7 +16628,7 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
     )
     .unwrap();
     fs::write(
-        store.root().join("03-checks/output.json"),
+        store.root().join("03-tests/output.json"),
         "{\"passed\":true}\n",
     )
     .unwrap();
@@ -16671,7 +16671,7 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
 
     assert_eq!(
         task_output_folder_labels(&state.entries),
-        vec!["01-plan", "02-implement", "03-checks", "04-implement",]
+        vec!["01-plan", "02-implement", "03-tests", "04-implement",]
     );
     assert_eq!(state.expanded_steps, BTreeSet::from(["exec:4".to_owned()]));
     assert!(matches!(
@@ -16746,7 +16746,7 @@ fn task_output_browser_renders_conflict_resolution_execution_artifacts_once() {
     }];
     metadata.step_executions = vec![
         StepExecutionRecord {
-            check_batches: Vec::new(),
+            test_batches: Vec::new(),
             sequence: 1,
             execution_dir: "01-review".to_owned(),
             step_id: "review".to_owned(),
@@ -16758,7 +16758,7 @@ fn task_output_browser_renders_conflict_resolution_execution_artifacts_once() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
-            check_batches: Vec::new(),
+            test_batches: Vec::new(),
             sequence: 2,
             execution_dir: "02-review-conflict-resolution".to_owned(),
             step_id: "review_conflict_resolution".to_owned(),
@@ -17108,7 +17108,7 @@ fn task_output_v2_transcript_renders_context_compaction_notice_inline() {
 }
 
 #[test]
-fn live_check_output_strips_color_and_normalizes_progress_lines() {
+fn live_test_output_strips_color_and_normalizes_progress_lines() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     let (task_key, _) = seed_active_task_tab(&mut app, "test");
@@ -17116,9 +17116,9 @@ fn live_check_output_strips_color_and_normalizes_progress_lines() {
         task_key,
         TaskEvent::Harness(
             crate::harness_adapters::HarnessStreamEvent::SemanticTranscript {
-                step_id: "checks".to_owned(),
+                step_id: "tests".to_owned(),
                 event: TranscriptEvent::tool_output(
-                    Some("forgra/check-command".to_owned()),
+                    Some("forgra/test-command".to_owned()),
                     Some("command".to_owned()),
                     "\x1b[32mgreen\x1b[0m\rprogress",
                 ),
@@ -19210,7 +19210,7 @@ fn task_output_browser_hides_steps_without_execution_evidence() {
             completed_at: None,
         },
         StepTaskMetadata {
-            id: "checks".to_owned(),
+            id: "tests".to_owned(),
             harness: None,
             mode: StepMode::ReadOnly,
             status: StepStatus::Skipped,
@@ -19278,8 +19278,8 @@ fn task_output_browser_hides_steps_without_execution_evidence() {
     assert!(text.contains("only executed step"), "{text}");
     assert!(!text.contains("v implement"), "{text}");
     assert!(!text.contains("> implement"), "{text}");
-    assert!(!text.contains("v checks"), "{text}");
-    assert!(!text.contains("> checks"), "{text}");
+    assert!(!text.contains("v tests"), "{text}");
+    assert!(!text.contains("> tests"), "{text}");
     assert!(!text.contains("v review"), "{text}");
     assert!(!text.contains("> review"), "{text}");
     let state = app
@@ -27736,6 +27736,35 @@ fn panes_config_accepts_valid_max_auto_open() {
 }
 
 #[test]
+fn historical_tests_settings_only_consolidate_on_workflow_save() {
+    let (_temp, root) = temp_root();
+    let raw = r#"{"icons":"ascii","workflow_overrides":{"plan_implement_review":{
+        "checks":{"commands":[["old"]],"automation":"auto","skill":"old"},
+        "tests":{"commands":[],"skill":null},
+        "run_checks":{"commands":[["ignored"]]},
+        "run_tests":{"commands":[["ignored"]]}
+    }}}"#;
+    write_tui_config(&root, raw);
+    let path = tui_config_path(&root);
+    let before = fs::read(&path).unwrap();
+    let (config, warning) = load_tui_config(&root);
+    assert!(warning.is_none(), "{warning:?}");
+    assert_eq!(fs::read(&path).unwrap(), before);
+    save_tui_workflow_overrides_config(&root, &config.workflow_overrides).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let nodes = &saved["workflow_overrides"]["plan_implement_review"];
+    assert_eq!(saved["icons"], "ascii");
+    assert!(nodes.get("checks").is_none());
+    assert_eq!(
+        nodes["tests"],
+        json!({"commands":[],"skill":null,"automation":"auto"})
+    );
+    assert_eq!(nodes["run_checks"]["commands"][0][0], "ignored");
+    assert_eq!(nodes["run_tests"]["commands"][0][0], "ignored");
+    assert_eq!(super::step_display_name("checks"), "Tests");
+}
+
+#[test]
 fn workflow_overrides_config_parses_and_saves() {
     let config = parse_tui_config(
         r#"{
@@ -27754,7 +27783,7 @@ fn workflow_overrides_config_parses_and_saves() {
                         "approval_policy": "auto",
                         "skill": null
                     },
-                    "run_checks": {
+                    "run_tests": {
                         "approval_policy": "full_access",
                         "commands": [["cargo", "test"], ["cargo", "fmt", "--check"]]
                     }
@@ -27787,20 +27816,20 @@ fn workflow_overrides_config_parses_and_saves() {
         .unwrap();
     assert_eq!(review.skill, Some(StepSkillOverride::None));
     assert_eq!(review.approval_policy, Some(ApprovalPolicy::Auto));
-    let run_checks = config
+    let run_tests = config
         .workflow_overrides
         .get("plan_implement_review")
         .unwrap()
-        .get("run_checks")
+        .get("run_tests")
         .unwrap();
     assert_eq!(
-        run_checks.commands.as_ref().unwrap(),
+        run_tests.commands.as_ref().unwrap(),
         &vec![
             vec!["cargo".to_owned(), "test".to_owned()],
             vec!["cargo".to_owned(), "fmt".to_owned(), "--check".to_owned()],
         ]
     );
-    assert_eq!(run_checks.approval_policy, Some(ApprovalPolicy::FullAccess));
+    assert_eq!(run_tests.approval_policy, Some(ApprovalPolicy::FullAccess));
 
     let (_temp, root) = temp_root();
     write_tui_config(&root, r#"{"icons":"ascii"}"#);
@@ -27826,7 +27855,7 @@ fn workflow_overrides_config_parses_and_saves() {
         "auto"
     );
     assert_eq!(
-        value["workflow_overrides"]["plan_implement_review"]["run_checks"]["approval_policy"],
+        value["workflow_overrides"]["plan_implement_review"]["run_tests"]["approval_policy"],
         "full_access"
     );
     assert!(
@@ -27843,7 +27872,7 @@ fn workflow_overrides_config_parses_and_saves() {
         serde_json::Value::Null
     );
     assert_eq!(
-        value["workflow_overrides"]["plan_implement_review"]["run_checks"]["commands"][0][1],
+        value["workflow_overrides"]["plan_implement_review"]["run_tests"]["commands"][0][1],
         "test"
     );
 }
@@ -28161,19 +28190,16 @@ fn onboarding_setup_keys_focus_harnesses_disable_primary_and_advance() {
     app.handle_onboarding_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &app_tx)
         .unwrap();
 
-    assert_eq!(
-        app.onboarding.as_ref().unwrap().step,
-        OnboardingStep::Checks
-    );
+    assert_eq!(app.onboarding.as_ref().unwrap().step, OnboardingStep::Tests);
 }
 
 #[test]
-fn onboarding_project_checks_render_explicit_harness_status() {
+fn onboarding_project_tests_render_explicit_harness_status() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root).unwrap();
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.step = OnboardingStep::Checks;
+        onboarding.step = OnboardingStep::Tests;
         onboarding.primary_harness = Some(HarnessKind::Codex);
         onboarding.detection_pending = true;
         onboarding.detection_result = ProjectDetectionResult {
@@ -28183,17 +28209,17 @@ fn onboarding_project_checks_render_explicit_harness_status() {
             rationale: "Cargo manifest detected.".to_owned(),
             environment_setup: None,
         };
-        onboarding.check_commands = onboarding.detection_result.commands.clone();
+        onboarding.test_commands = onboarding.detection_result.commands.clone();
     }
 
     let pending_buffer = render_to_buffer(&mut app, 120, 30);
     let pending_text = buffer_to_text(&pending_buffer);
-    let defaults_row = row_containing(&pending_buffer, "asking Codex for better check commands...")
+    let defaults_row = row_containing(&pending_buffer, "asking Codex for better test commands...")
         .map(|row| buffer_row_text(&pending_buffer, row, 0, pending_buffer.area.width))
         .expect("pending defaults row");
     assert!(defaults_row.contains("Defaults"), "{defaults_row}");
     assert!(
-        defaults_row.contains("asking Codex for better check commands..."),
+        defaults_row.contains("asking Codex for better test commands..."),
         "{defaults_row}"
     );
     assert!(
@@ -28209,7 +28235,7 @@ fn onboarding_project_checks_render_explicit_harness_status() {
         pending_text.contains("Cargo manifest detected."),
         "{pending_text}"
     );
-    assert!(pending_text.contains("Check Commands"), "{pending_text}");
+    assert!(pending_text.contains("Test Commands"), "{pending_text}");
     assert!(pending_text.contains("cargo test"), "{pending_text}");
     assert!(pending_text.contains("[Apply disabled]"), "{pending_text}");
 
@@ -28234,12 +28260,12 @@ fn onboarding_pending_detection_keeps_fallback_commands_read_only() {
     )));
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.step = OnboardingStep::Checks;
+        onboarding.step = OnboardingStep::Tests;
         onboarding.primary_harness = Some(HarnessKind::Codex);
         onboarding.detection_pending = true;
         onboarding.detection_started = true;
         onboarding.detection_request_id = 3;
-        onboarding.check_commands = vec![vec!["git".to_owned(), "status".to_owned()]];
+        onboarding.test_commands = vec![vec!["git".to_owned(), "status".to_owned()]];
     }
 
     let pending_text = render_to_text(&mut app, 120, 30);
@@ -28261,10 +28287,10 @@ fn onboarding_pending_detection_keeps_fallback_commands_read_only() {
 
     {
         let onboarding = app.onboarding.as_ref().unwrap();
-        assert_eq!(onboarding.step, OnboardingStep::Checks);
+        assert_eq!(onboarding.step, OnboardingStep::Tests);
         assert!(onboarding.editing_command.is_none());
         assert_eq!(
-            onboarding.check_commands,
+            onboarding.test_commands,
             vec![vec!["git".to_owned(), "status".to_owned()]]
         );
     }
@@ -28309,7 +28335,7 @@ async fn onboarding_stop_during_detection_cancels_harness_and_keeps_local_comman
     )]));
     let mut adapters = HarnessAdapterMap::new();
     adapters.insert(HarnessKind::Codex, fake.clone());
-    app.onboarding.as_mut().unwrap().step = OnboardingStep::Checks;
+    app.onboarding.as_mut().unwrap().step = OnboardingStep::Tests;
 
     let config_path = crate::harness_config::config_path(&root);
     let stale = r#"{"harness_profiles":{"plan":{"harness":"opencode"}}}"#;
@@ -28345,7 +28371,7 @@ async fn onboarding_stop_during_detection_cancels_harness_and_keeps_local_comman
         assert!(!onboarding.detection_pending);
         assert!(onboarding.detection_cancellation_token.is_none());
         assert_ne!(onboarding.detection_request_id, original_request_id);
-        assert_eq!(onboarding.check_commands, local_commands);
+        assert_eq!(onboarding.test_commands, local_commands);
         assert_eq!(
             onboarding.detection_warning.as_deref(),
             Some("Defaults detection stopped; using local commands.")
@@ -28356,7 +28382,7 @@ async fn onboarding_stop_during_detection_cancels_harness_and_keeps_local_comman
     app.handle_tui_message(late_message);
 
     let onboarding = app.onboarding.as_ref().unwrap();
-    assert_eq!(onboarding.check_commands, local_commands);
+    assert_eq!(onboarding.test_commands, local_commands);
     assert_eq!(
         onboarding.detection_warning.as_deref(),
         Some("Defaults detection stopped; using local commands.")
@@ -28379,7 +28405,7 @@ async fn onboarding_reopen_ignores_late_cancelled_detection_result() {
     )]));
     let mut old_adapters = HarnessAdapterMap::new();
     old_adapters.insert(HarnessKind::Codex, old_fake.clone());
-    app.onboarding.as_mut().unwrap().step = OnboardingStep::Checks;
+    app.onboarding.as_mut().unwrap().step = OnboardingStep::Tests;
 
     app.start_onboarding_detection_if_needed_with_adapters(&app_tx, old_adapters);
     wait_for_fake_calls(&old_fake, 1).await;
@@ -28392,7 +28418,7 @@ async fn onboarding_reopen_ignores_late_cancelled_detection_result() {
     .unwrap();
     app.skip_onboarding();
     app.start_onboarding_from_settings();
-    app.onboarding.as_mut().unwrap().step = OnboardingStep::Checks;
+    app.onboarding.as_mut().unwrap().step = OnboardingStep::Tests;
 
     let new_fake = Arc::new(FakeHarnessAdapter::with_actions([(
         "onboarding_project_detection".to_owned(),
@@ -28427,22 +28453,22 @@ async fn onboarding_reopen_ignores_late_cancelled_detection_result() {
 }
 
 #[tokio::test]
-async fn onboarding_stop_during_verification_cancels_check_and_keeps_dialog_open() {
+async fn onboarding_stop_during_test_run_cancels_test_and_keeps_dialog_open() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root.clone()).unwrap();
     app.icon_mode = IconMode::Ascii;
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
-    let check = long_running_onboarding_check_command(&root, "onboarding-long-check");
+    let check = long_running_onboarding_test_command(&root, "onboarding-long-check");
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
         HarnessKind::Codex,
         true,
     )));
-    app.onboarding.as_mut().unwrap().check_commands = vec![check.clone()];
+    app.onboarding.as_mut().unwrap().test_commands = vec![check.clone()];
 
     app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
     let progress = receive_tui_message(&mut app_rx).await;
     app.handle_tui_message(progress);
-    let original_request_id = app.onboarding.as_ref().unwrap().verification_request_id;
+    let original_request_id = app.onboarding.as_ref().unwrap().test_run_request_id;
 
     app.handle_onboarding_key(
         KeyEvent::new(KeyCode::Char('S'), KeyModifiers::NONE),
@@ -28452,66 +28478,66 @@ async fn onboarding_stop_during_verification_cancels_check_and_keeps_dialog_open
 
     {
         let onboarding = app.onboarding.as_ref().unwrap();
-        assert_eq!(onboarding.step, OnboardingStep::Checks);
-        assert!(!onboarding.verification_pending);
-        assert!(onboarding.verification_cancellation_token.is_none());
-        assert_ne!(onboarding.verification_request_id, original_request_id);
+        assert_eq!(onboarding.step, OnboardingStep::Tests);
+        assert!(!onboarding.test_run_pending);
+        assert!(onboarding.test_run_cancellation_token.is_none());
+        assert_ne!(onboarding.test_run_request_id, original_request_id);
         assert_eq!(
-            onboarding.verification_error.as_deref(),
-            Some("verification stopped")
+            onboarding.test_run_error.as_deref(),
+            Some("test run stopped")
         );
-        assert!(onboarding.verification_command_statuses.is_empty());
-        assert_eq!(onboarding.check_commands, vec![check.clone()]);
+        assert!(onboarding.test_run_command_statuses.is_empty());
+        assert_eq!(onboarding.test_commands, vec![check.clone()]);
     }
 
     let buffer = render_to_buffer(&mut app, 140, 30);
     let text = buffer_to_text(&buffer);
-    assert!(text.contains("verification stopped"), "{text}");
+    assert!(text.contains("test run stopped"), "{text}");
     let command_row = row_containing(&buffer, "onboarding-long-check")
         .map(|row| buffer_row_text(&buffer, row, 0, buffer.area.width))
-        .expect("long check command row");
+        .expect("long test command row");
     assert!(!command_row.contains("! "), "{command_row}");
     assert!(fs::read_to_string(crate::harness_config::config_path(&root)).is_err());
     assert!(fs::read_to_string(tui_config_path(&root)).is_err());
 
-    receive_and_handle_onboarding_verification_finished(&mut app, &mut app_rx).await;
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
 
     let onboarding = app.onboarding.as_ref().unwrap();
-    assert!(!onboarding.verification_pending);
+    assert!(!onboarding.test_run_pending);
     assert_eq!(
-        onboarding.verification_error.as_deref(),
-        Some("verification stopped")
+        onboarding.test_run_error.as_deref(),
+        Some("test run stopped")
     );
-    assert!(onboarding.verification_command_statuses.is_empty());
-    assert_eq!(onboarding.check_commands, vec![check]);
+    assert!(onboarding.test_run_command_statuses.is_empty());
+    assert_eq!(onboarding.test_commands, vec![check]);
     assert!(fs::read_to_string(crate::harness_config::config_path(&root)).is_err());
     assert!(fs::read_to_string(tui_config_path(&root)).is_err());
 }
 
 #[test]
-fn onboarding_checks_render_pending_verification_state() {
+fn onboarding_tests_render_pending_test_run_state() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root).unwrap();
     app.icon_mode = IconMode::Ascii;
     let (app_tx, _) = mpsc::unbounded_channel();
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.step = OnboardingStep::Checks;
+        onboarding.step = OnboardingStep::Tests;
         onboarding.primary_harness = Some(HarnessKind::Codex);
-        onboarding.verification_pending = true;
-        onboarding.verification_request_id = 9;
-        onboarding.verification_phase = Some(OnboardingVerificationPhase::InitialChecks);
+        onboarding.test_run_pending = true;
+        onboarding.test_run_request_id = 9;
+        onboarding.test_run_phase = Some(OnboardingTestRunPhase::InitialTests);
         onboarding.selected_command = 1;
-        onboarding.check_commands = vec![
+        onboarding.test_commands = vec![
             vec!["cargo".to_owned(), "fmt".to_owned(), "--check".to_owned()],
             vec!["cargo".to_owned(), "test".to_owned()],
         ];
     }
     app.handle_tui_message(TuiMessage::Onboarding(
-        TuiOnboardingMessage::VerificationProgress {
+        TuiOnboardingMessage::TestRunProgress {
             request_id: 9,
-            progress: OnboardingVerificationProgress::CommandStarted {
-                phase: OnboardingVerificationPhase::InitialChecks,
+            progress: OnboardingTestRunProgress::CommandStarted {
+                phase: OnboardingTestRunPhase::InitialTests,
                 index: 0,
                 command: vec!["cargo".to_owned(), "fmt".to_owned(), "--check".to_owned()],
             },
@@ -28524,7 +28550,7 @@ fn onboarding_checks_render_pending_verification_state() {
     let command_row = buffer_row_text(&buffer, fmt_row_index, 0, buffer.area.width);
     let test_row_index = row_containing(&buffer, "cargo test").expect("test command row");
     let test_row = buffer_row_text(&buffer, test_row_index, 0, buffer.area.width);
-    assert!(!text.contains("[Verifying checks]"), "{text}");
+    assert!(!text.contains("[Verifying tests]"), "{text}");
     assert!(!text.contains("Verify"), "{text}");
     assert!(!text.contains("[Esc Dismiss]"), "{text}");
     assert!(!text.contains("[S Skip]"), "{text}");
@@ -28547,7 +28573,7 @@ fn onboarding_checks_render_pending_verification_state() {
         "{test_row}"
     );
     assert!(
-        text.contains("running check commands before saving onboarding"),
+        text.contains("running test commands before saving onboarding"),
         "{text}"
     );
 
@@ -28560,7 +28586,7 @@ fn onboarding_checks_render_pending_verification_state() {
 }
 
 #[test]
-fn onboarding_checks_render_live_command_progress() {
+fn onboarding_tests_render_live_command_progress() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root).unwrap();
     app.icon_mode = IconMode::Ascii;
@@ -28569,11 +28595,11 @@ fn onboarding_checks_render_live_command_progress() {
     let test = vec!["cargo".to_owned(), "test".to_owned()];
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.step = OnboardingStep::Checks;
-        onboarding.verification_pending = true;
-        onboarding.verification_request_id = request_id;
-        onboarding.verification_phase = Some(OnboardingVerificationPhase::InitialChecks);
-        onboarding.check_commands = vec![fmt.clone(), test.clone()];
+        onboarding.step = OnboardingStep::Tests;
+        onboarding.test_run_pending = true;
+        onboarding.test_run_request_id = request_id;
+        onboarding.test_run_phase = Some(OnboardingTestRunPhase::InitialTests);
+        onboarding.test_commands = vec![fmt.clone(), test.clone()];
     }
 
     let initial = render_to_buffer(&mut app, 120, 30);
@@ -28595,10 +28621,10 @@ fn onboarding_checks_render_live_command_progress() {
     ));
 
     app.handle_tui_message(TuiMessage::Onboarding(
-        TuiOnboardingMessage::VerificationProgress {
+        TuiOnboardingMessage::TestRunProgress {
             request_id,
-            progress: OnboardingVerificationProgress::CommandStarted {
-                phase: OnboardingVerificationPhase::InitialChecks,
+            progress: OnboardingTestRunProgress::CommandStarted {
+                phase: OnboardingTestRunPhase::InitialTests,
                 index: 0,
                 command: fmt.clone(),
             },
@@ -28623,20 +28649,20 @@ fn onboarding_checks_render_live_command_progress() {
     ));
 
     app.handle_tui_message(TuiMessage::Onboarding(
-        TuiOnboardingMessage::VerificationProgress {
+        TuiOnboardingMessage::TestRunProgress {
             request_id,
-            progress: OnboardingVerificationProgress::CommandFinished {
-                phase: OnboardingVerificationPhase::InitialChecks,
+            progress: OnboardingTestRunProgress::CommandFinished {
+                phase: OnboardingTestRunPhase::InitialTests,
                 index: 0,
-                result: check_command_progress_result(fmt.clone(), true),
+                result: test_command_progress_result(fmt.clone(), true),
             },
         },
     ));
     app.handle_tui_message(TuiMessage::Onboarding(
-        TuiOnboardingMessage::VerificationProgress {
+        TuiOnboardingMessage::TestRunProgress {
             request_id,
-            progress: OnboardingVerificationProgress::CommandStarted {
-                phase: OnboardingVerificationPhase::InitialChecks,
+            progress: OnboardingTestRunProgress::CommandStarted {
+                phase: OnboardingTestRunPhase::InitialTests,
                 index: 1,
                 command: test.clone(),
             },
@@ -28660,12 +28686,12 @@ fn onboarding_checks_render_live_command_progress() {
     ));
 
     app.handle_tui_message(TuiMessage::Onboarding(
-        TuiOnboardingMessage::VerificationProgress {
+        TuiOnboardingMessage::TestRunProgress {
             request_id,
-            progress: OnboardingVerificationProgress::CommandFinished {
-                phase: OnboardingVerificationPhase::InitialChecks,
+            progress: OnboardingTestRunProgress::CommandFinished {
+                phase: OnboardingTestRunPhase::InitialTests,
                 index: 1,
-                result: check_command_progress_result(test, false),
+                result: test_command_progress_result(test, false),
             },
         },
     ));
@@ -28677,7 +28703,7 @@ fn onboarding_checks_render_live_command_progress() {
 }
 
 #[test]
-fn onboarding_checks_repair_keeps_original_results_until_revised_rerun() {
+fn onboarding_tests_repair_keeps_original_results_until_revised_rerun() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root).unwrap();
     app.icon_mode = IconMode::Ascii;
@@ -28691,23 +28717,23 @@ fn onboarding_checks_repair_keeps_original_results_until_revised_rerun() {
     ];
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.step = OnboardingStep::Checks;
+        onboarding.step = OnboardingStep::Tests;
         onboarding.primary_harness = Some(HarnessKind::Codex);
-        onboarding.verification_pending = true;
-        onboarding.verification_request_id = request_id;
-        onboarding.verification_phase = Some(OnboardingVerificationPhase::InitialChecks);
-        onboarding.check_commands = vec![fmt.clone(), test.clone()];
+        onboarding.test_run_pending = true;
+        onboarding.test_run_request_id = request_id;
+        onboarding.test_run_phase = Some(OnboardingTestRunPhase::InitialTests);
+        onboarding.test_commands = vec![fmt.clone(), test.clone()];
     }
     app.handle_tui_message(TuiMessage::Onboarding(
-        TuiOnboardingMessage::VerificationProgress {
+        TuiOnboardingMessage::TestRunProgress {
             request_id,
-            progress: OnboardingVerificationProgress::RepairStarted {
-                result: Some(RunChecksResult {
+            progress: OnboardingTestRunProgress::RepairStarted {
+                result: Some(RunTestsResult {
                     passed: false,
-                    summary: "1 check failed".to_owned(),
+                    summary: "1 test command failed".to_owned(),
                     commands: vec![
-                        check_command_progress_result(fmt.clone(), true),
-                        check_command_progress_result(test.clone(), false),
+                        test_command_progress_result(fmt.clone(), true),
+                        test_command_progress_result(test.clone(), false),
                     ],
                 }),
                 error: None,
@@ -28726,20 +28752,20 @@ fn onboarding_checks_repair_keeps_original_results_until_revised_rerun() {
     assert!(fmt_row.contains("+ cargo fmt --check"), "{fmt_row}");
     assert!(test_row.contains("! cargo test"), "{test_row}");
     assert!(
-        !repairing_text.contains("[Repairing checks]"),
+        !repairing_text.contains("[Repairing tests]"),
         "{repairing_text}"
     );
     assert!(!repairing_text.contains("Verify"), "{repairing_text}");
     assert!(
-        repairing_text.contains("asking Codex to revise checks and retrying once"),
+        repairing_text.contains("asking Codex to revise tests and retrying once"),
         "{repairing_text}"
     );
 
     app.handle_tui_message(TuiMessage::Onboarding(
-        TuiOnboardingMessage::VerificationProgress {
+        TuiOnboardingMessage::TestRunProgress {
             request_id,
-            progress: OnboardingVerificationProgress::RevisedCommandsReady {
-                phase: OnboardingVerificationPhase::HarnessRepair,
+            progress: OnboardingTestRunProgress::RevisedCommandsReady {
+                phase: OnboardingTestRunPhase::HarnessRepair,
                 commands: vec![revised.clone()],
             },
         },
@@ -28758,10 +28784,10 @@ fn onboarding_checks_repair_keeps_original_results_until_revised_rerun() {
     assert!(!revised_row.contains("!"), "{revised_row}");
 
     app.handle_tui_message(TuiMessage::Onboarding(
-        TuiOnboardingMessage::VerificationProgress {
+        TuiOnboardingMessage::TestRunProgress {
             request_id,
-            progress: OnboardingVerificationProgress::CommandStarted {
-                phase: OnboardingVerificationPhase::HarnessRepair,
+            progress: OnboardingTestRunProgress::CommandStarted {
+                phase: OnboardingTestRunPhase::HarnessRepair,
                 index: 0,
                 command: revised,
             },
@@ -28775,30 +28801,30 @@ fn onboarding_checks_repair_keeps_original_results_until_revised_rerun() {
 }
 
 #[test]
-fn onboarding_checks_render_failed_command_status_icons() {
+fn onboarding_tests_render_failed_command_status_icons() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root).unwrap();
     app.icon_mode = IconMode::Ascii;
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.step = OnboardingStep::Checks;
-        onboarding.check_commands = vec![
+        onboarding.step = OnboardingStep::Tests;
+        onboarding.test_commands = vec![
             vec!["cargo".to_owned(), "fmt".to_owned(), "--check".to_owned()],
             vec!["cargo".to_owned(), "test".to_owned()],
         ];
-        onboarding.last_check_result = Some(RunChecksResult {
+        onboarding.last_test_result = Some(RunTestsResult {
             passed: false,
-            summary: "1 check failed".to_owned(),
+            summary: "1 test command failed".to_owned(),
             commands: vec![
-                CheckCommandResult {
-                    command: onboarding.check_commands[0].clone(),
+                TestCommandResult {
+                    command: onboarding.test_commands[0].clone(),
                     status_code: Some(0),
                     success: true,
                     stdout: String::new(),
                     stderr: String::new(),
                 },
-                CheckCommandResult {
-                    command: onboarding.check_commands[1].clone(),
+                TestCommandResult {
+                    command: onboarding.test_commands[1].clone(),
                     status_code: Some(1),
                     success: false,
                     stdout: String::new(),
@@ -28806,7 +28832,7 @@ fn onboarding_checks_render_failed_command_status_icons() {
                 },
             ],
         });
-        onboarding.verification_error = Some("Revised checks still failed".to_owned());
+        onboarding.test_run_error = Some("Revised tests still failed".to_owned());
     }
 
     let buffer = render_to_buffer(&mut app, 120, 30);
@@ -28820,26 +28846,26 @@ fn onboarding_checks_render_failed_command_status_icons() {
 
     assert!(fmt_row.contains("+ cargo fmt --check"), "{fmt_row}");
     assert!(test_row.contains("! cargo test"), "{test_row}");
-    assert!(text.contains("Revised checks still failed"), "{text}");
+    assert!(text.contains("Revised tests still failed"), "{text}");
 }
 
 #[test]
-fn onboarding_checks_render_error_icons_without_command_results() {
+fn onboarding_tests_render_error_icons_without_command_results() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root).unwrap();
     app.icon_mode = IconMode::Ascii;
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.step = OnboardingStep::Checks;
-        onboarding.check_commands = vec![vec!["cargo".to_owned(), "test".to_owned()]];
-        onboarding.verification_error = Some("runner unavailable".to_owned());
+        onboarding.step = OnboardingStep::Tests;
+        onboarding.test_commands = vec![vec!["cargo".to_owned(), "test".to_owned()]];
+        onboarding.test_run_error = Some("runner unavailable".to_owned());
     }
 
     let buffer = render_to_buffer(&mut app, 120, 30);
     let text = buffer_to_text(&buffer);
     let command_row = row_containing(&buffer, "cargo test")
         .map(|row| buffer_row_text(&buffer, row, 0, buffer.area.width))
-        .expect("check command row");
+        .expect("test command row");
 
     assert!(command_row.contains("! cargo test"), "{command_row}");
     assert!(text.contains("runner unavailable"), "{text}");
@@ -28892,7 +28918,7 @@ fn onboarding_primary_change_resets_detection_and_ignores_stale_result() {
             rationale: String::new(),
             environment_setup: None,
         };
-        onboarding.check_commands = onboarding.detection_result.commands.clone();
+        onboarding.test_commands = onboarding.detection_result.commands.clone();
     }
 
     app.handle_onboarding_key(
@@ -28957,11 +28983,11 @@ fn onboarding_primary_change_resets_detection_and_ignores_stale_result() {
 }
 
 #[tokio::test]
-async fn onboarding_apply_writes_roles_harnesses_checks_and_overrides_after_verification() {
+async fn onboarding_apply_writes_roles_harnesses_tests_and_overrides_after_test_run() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root.clone()).unwrap();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
-    let check = passing_onboarding_check_command(&root, "onboarding-pass");
+    let check = passing_onboarding_test_command(&root, "onboarding-pass");
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
         HarnessKind::Codex,
         true,
@@ -28969,12 +28995,12 @@ async fn onboarding_apply_writes_roles_harnesses_checks_and_overrides_after_veri
     {
         let onboarding = app.onboarding.as_mut().unwrap();
         onboarding.automation = OnboardingAutomationChoice::Manual;
-        onboarding.check_commands = vec![check.clone()];
+        onboarding.test_commands = vec![check.clone()];
     }
 
     app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
-    assert!(app.onboarding.as_ref().unwrap().verification_pending);
-    receive_and_handle_onboarding_verification_finished(&mut app, &mut app_rx).await;
+    assert!(app.onboarding.as_ref().unwrap().test_run_pending);
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
 
     assert!(app.onboarding.is_none());
     let forgra_config: serde_json::Value = serde_json::from_str(
@@ -29009,7 +29035,7 @@ async fn onboarding_apply_writes_roles_harnesses_checks_and_overrides_after_veri
             "ask_user"
         );
     }
-    assert_eq!(forgra_config["queue"]["checks"], json!([check]));
+    assert_eq!(forgra_config["queue"]["tests"], json!([check]));
 
     let tui_config: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
@@ -29020,8 +29046,8 @@ async fn onboarding_apply_writes_roles_harnesses_checks_and_overrides_after_veri
         "manual"
     );
     assert_eq!(
-        tui_config["workflow_overrides"]["plan_implement_review"]["checks"]["commands"],
-        forgra_config["queue"]["checks"]
+        tui_config["workflow_overrides"]["plan_implement_review"]["tests"]["commands"],
+        forgra_config["queue"]["tests"]
     );
     assert!(
         tui_config["workflow_overrides"]["plan_implement_review"]["plan"]
@@ -29036,15 +29062,15 @@ async fn onboarding_apply_leaves_installed_grill_me_unselected() {
     write_test_skill(&root, "grill-me");
     let mut app = TuiApp::new(root.clone()).unwrap();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
-    let check = passing_onboarding_check_command(&root, "onboarding-grill-me-skill");
+    let check = passing_onboarding_test_command(&root, "onboarding-grill-me-skill");
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
         HarnessKind::Codex,
         true,
     )));
-    app.onboarding.as_mut().unwrap().check_commands = vec![check];
+    app.onboarding.as_mut().unwrap().test_commands = vec![check];
 
     app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
-    receive_and_handle_onboarding_verification_finished(&mut app, &mut app_rx).await;
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
 
     assert!(app.onboarding.is_none());
     let tui_config: serde_json::Value =
@@ -29062,7 +29088,7 @@ async fn onboarding_auto_codex_apply_trusts_profiles_and_refreshes_settings_appr
     init_git_repo(&root);
     let mut app = TuiApp::new(root.clone()).unwrap();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
-    let check = passing_onboarding_check_command(&root, "onboarding-auto-codex-trust");
+    let check = passing_onboarding_test_command(&root, "onboarding-auto-codex-trust");
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
         HarnessKind::Codex,
         true,
@@ -29070,11 +29096,11 @@ async fn onboarding_auto_codex_apply_trusts_profiles_and_refreshes_settings_appr
     {
         let onboarding = app.onboarding.as_mut().unwrap();
         onboarding.automation = OnboardingAutomationChoice::Auto;
-        onboarding.check_commands = vec![check];
+        onboarding.test_commands = vec![check];
     }
 
     app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
-    receive_and_handle_onboarding_verification_finished(&mut app, &mut app_rx).await;
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
 
     assert!(app.onboarding.is_none());
     let (config, warning) = crate::harness_config::load_forgra_config(&root);
@@ -29139,9 +29165,9 @@ async fn onboarding_auto_codex_rerun_clears_ignored_approval_in_settings() {
     app.start_onboarding_from_settings();
     let onboarding = app.onboarding.as_mut().unwrap();
     onboarding.automation = OnboardingAutomationChoice::Auto;
-    onboarding.check_commands.clear();
+    onboarding.test_commands.clear();
     app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
-    receive_and_handle_onboarding_verification_finished(&mut app, &mut app_rx).await;
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
 
     assert!(app.onboarding.is_none());
     let text = render_to_text(&mut app, 120, 44);
@@ -29160,7 +29186,7 @@ async fn onboarding_non_auto_or_non_codex_apply_does_not_create_codex_trust() {
         init_git_repo(&root);
         let mut app = TuiApp::new(root.clone()).unwrap();
         let (app_tx, mut app_rx) = mpsc::unbounded_channel();
-        let check = passing_onboarding_check_command(
+        let check = passing_onboarding_test_command(
             &root,
             &format!(
                 "onboarding-no-codex-trust-{}-{}",
@@ -29174,11 +29200,11 @@ async fn onboarding_non_auto_or_non_codex_apply_does_not_create_codex_trust() {
         {
             let onboarding = app.onboarding.as_mut().unwrap();
             onboarding.automation = automation;
-            onboarding.check_commands = vec![check];
+            onboarding.test_commands = vec![check];
         }
 
         app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
-        receive_and_handle_onboarding_verification_finished(&mut app, &mut app_rx).await;
+        receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
 
         assert!(app.onboarding.is_none(), "{harness:?} {automation:?}");
         let trust_path = crate::codex_trust::trust_path_for_repo(&root).unwrap();
@@ -29190,7 +29216,7 @@ async fn onboarding_non_auto_or_non_codex_apply_does_not_create_codex_trust() {
 }
 
 #[tokio::test]
-async fn onboarding_apply_persists_explicit_empty_checks() {
+async fn onboarding_apply_persists_explicit_empty_tests() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root.clone()).unwrap();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
@@ -29200,30 +29226,30 @@ async fn onboarding_apply_persists_explicit_empty_checks() {
     )));
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.check_commands = Vec::new();
+        onboarding.test_commands = Vec::new();
     }
 
     app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
-    assert!(app.onboarding.as_ref().unwrap().verification_pending);
-    receive_and_handle_onboarding_verification_finished(&mut app, &mut app_rx).await;
+    assert!(app.onboarding.as_ref().unwrap().test_run_pending);
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
 
     assert!(app.onboarding.is_none());
     let forgra_config: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(crate::harness_config::config_path(&root)).unwrap(),
     )
     .unwrap();
-    assert_eq!(forgra_config["queue"]["checks"], json!([]));
+    assert_eq!(forgra_config["queue"]["tests"], json!([]));
 
     let tui_config: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
     assert_eq!(
-        tui_config["workflow_overrides"]["plan_implement_review"]["checks"]["commands"],
+        tui_config["workflow_overrides"]["plan_implement_review"]["tests"]["commands"],
         json!([])
     );
 }
 
 #[tokio::test]
-async fn onboarding_from_git_subdirectory_uses_launch_dir_for_detection_and_verification() {
+async fn onboarding_from_git_subdirectory_uses_launch_dir_for_detection_and_test_run() {
     let (_temp, root) = temp_root();
     init_git_repo(&root);
     fs::write(root.join("README.md"), "root\n").unwrap();
@@ -29249,15 +29275,15 @@ async fn onboarding_from_git_subdirectory_uses_launch_dir_for_detection_and_veri
     );
 
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
-    let check = relative_onboarding_check_command(&launch_dir, "launch-cwd-pass", true);
+    let check = relative_onboarding_test_command(&launch_dir, "launch-cwd-pass", true);
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
         HarnessKind::Codex,
         true,
     )));
-    app.onboarding.as_mut().unwrap().check_commands = vec![check.clone()];
+    app.onboarding.as_mut().unwrap().test_commands = vec![check.clone()];
 
     app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
-    receive_and_handle_onboarding_verification_finished(&mut app, &mut app_rx).await;
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
 
     assert!(app.onboarding.is_none());
     assert!(fs::read_to_string(crate::harness_config::config_path(&root)).is_ok());
@@ -29268,7 +29294,7 @@ async fn onboarding_from_git_subdirectory_uses_launch_dir_for_detection_and_veri
         &fs::read_to_string(crate::harness_config::config_path(&root)).unwrap(),
     )
     .unwrap();
-    assert_eq!(forgra_config["queue"]["checks"], json!([check]));
+    assert_eq!(forgra_config["queue"]["tests"], json!([check]));
 }
 
 #[tokio::test]
@@ -29326,8 +29352,8 @@ async fn assert_onboarding_ai_requests(
         }))
         .unwrap(),
     );
-    let failing = relative_onboarding_check_command(&launch_dir, "launch-cwd-fail", false);
-    let repaired = relative_onboarding_check_command(&launch_dir, "launch-cwd-repaired", true);
+    let failing = relative_onboarding_test_command(&launch_dir, "launch-cwd-fail", false);
+    let repaired = relative_onboarding_test_command(&launch_dir, "launch-cwd-repaired", true);
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
         (
             "onboarding_project_detection".to_owned(),
@@ -29339,7 +29365,7 @@ async fn assert_onboarding_ai_requests(
             }))],
         ),
         (
-            "onboarding_check_command_repair".to_owned(),
+            "onboarding_test_command_repair".to_owned(),
             vec![FakeAction::json(json!({
                 "commands": [repaired.clone()],
                 "rationale": "use the command available from the launch directory"
@@ -29406,7 +29432,7 @@ async fn assert_onboarding_ai_requests(
         app.onboarding.as_ref().unwrap().primary_harness,
         Some(other_harness)
     );
-    app.onboarding.as_mut().unwrap().step = OnboardingStep::Checks;
+    app.onboarding.as_mut().unwrap().step = OnboardingStep::Tests;
 
     app.start_onboarding_detection_if_needed_with_adapters(&app_tx, adapters.clone());
     let message = receive_tui_message(&mut app_rx).await;
@@ -29423,18 +29449,18 @@ async fn assert_onboarding_ai_requests(
         plan_profile
     );
     assert_eq!(
-        app.onboarding.as_ref().unwrap().check_commands,
+        app.onboarding.as_ref().unwrap().test_commands,
         vec![failing.clone()]
     );
 
     app.apply_onboarding_with_adapters(&app_tx, adapters);
-    receive_and_handle_onboarding_verification_finished(&mut app, &mut app_rx).await;
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
 
     assert!(app.onboarding.is_none());
     let requests = fake.requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].step_id, "onboarding_project_detection");
-    assert_eq!(requests[1].step_id, "onboarding_check_command_repair");
+    assert_eq!(requests[1].step_id, "onboarding_test_command_repair");
     let expected_options = HarnessOptions {
         model: Some(expected_model.to_owned()),
         effort: Some(expected_effort.to_owned()),
@@ -29450,7 +29476,7 @@ async fn assert_onboarding_ai_requests(
         &fs::read_to_string(crate::harness_config::config_path(&root)).unwrap(),
     )
     .unwrap();
-    assert_eq!(forgra_config["queue"]["checks"], json!([repaired]));
+    assert_eq!(forgra_config["queue"]["tests"], json!([repaired]));
 }
 
 #[tokio::test]
@@ -29465,7 +29491,7 @@ async fn onboarding_derives_remote_push_without_triage_settings() {
         write_tui_config(&root, r#"{"tasks":{"max_active":1}}"#);
         let mut app = TuiApp::new(root.clone()).unwrap();
         let (app_tx, mut app_rx) = mpsc::unbounded_channel();
-        let check = passing_onboarding_check_command(&root, automation.id());
+        let check = passing_onboarding_test_command(&root, automation.id());
         app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
             HarnessKind::Codex,
             true,
@@ -29473,11 +29499,11 @@ async fn onboarding_derives_remote_push_without_triage_settings() {
         {
             let onboarding = app.onboarding.as_mut().unwrap();
             onboarding.automation = automation;
-            onboarding.check_commands = vec![check];
+            onboarding.test_commands = vec![check];
         }
 
         app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
-        receive_and_handle_onboarding_verification_finished(&mut app, &mut app_rx).await;
+        receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
 
         let tui_config: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
@@ -29534,21 +29560,24 @@ exit 0
     cargo.to_string()
 }
 
-async fn verify_onboarding_without_harness(root: &Utf8Path, commands: Vec<Vec<String>>) -> TuiApp {
+async fn run_onboarding_tests_without_harness(
+    root: &Utf8Path,
+    commands: Vec<Vec<String>>,
+) -> TuiApp {
     let mut app = TuiApp::new(root.to_owned()).unwrap();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
         HarnessKind::Codex,
         true,
     )));
-    app.onboarding.as_mut().unwrap().check_commands = commands;
+    app.onboarding.as_mut().unwrap().test_commands = commands;
     app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
-    receive_and_handle_onboarding_verification_finished(&mut app, &mut app_rx).await;
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
     app
 }
 
 #[tokio::test]
-async fn onboarding_missing_nextest_verifies_and_saves_cargo_test_for_workflow_and_queue() {
+async fn onboarding_missing_nextest_runs_and_saves_cargo_test_for_workflow_and_queue() {
     let (_temp, root) = temp_root();
     let cargo = onboarding_cargo_without_nextest(&root);
     let commands = vec![
@@ -29556,7 +29585,7 @@ async fn onboarding_missing_nextest_verifies_and_saves_cargo_test_for_workflow_a
         vec![cargo.clone(), "nextest".into(), "run".into()],
         vec![cargo.clone(), "clippy".into()],
     ];
-    let app = verify_onboarding_without_harness(&root, commands).await;
+    let app = run_onboarding_tests_without_harness(&root, commands).await;
 
     assert!(app.onboarding.is_none(), "{:?}", app.error_message);
     let calls = fs::read_to_string(root.join("calls.txt")).unwrap();
@@ -29582,15 +29611,15 @@ async fn onboarding_missing_nextest_verifies_and_saves_cargo_test_for_workflow_a
     .unwrap();
     let tui: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
-    assert_eq!(config["queue"]["checks"], expected);
+    assert_eq!(config["queue"]["tests"], expected);
     assert_eq!(
-        tui["workflow_overrides"]["plan_implement_review"]["checks"]["commands"],
+        tui["workflow_overrides"]["plan_implement_review"]["tests"]["commands"],
         expected
     );
 }
 
 #[tokio::test]
-async fn onboarding_missing_nextest_keeps_failed_fallback_and_custom_checks_editable() {
+async fn onboarding_missing_nextest_keeps_failed_fallback_and_custom_tests_editable() {
     for custom in [false, true] {
         let (_temp, root) = temp_root();
         let cargo = onboarding_cargo_without_nextest(&root);
@@ -29599,16 +29628,16 @@ async fn onboarding_missing_nextest_keeps_failed_fallback_and_custom_checks_edit
         if custom {
             check.extend(["--profile".into(), "ci".into()]);
         }
-        let app = verify_onboarding_without_harness(&root, vec![check.clone()]).await;
+        let app = run_onboarding_tests_without_harness(&root, vec![check.clone()]).await;
 
         let wizard = app.onboarding.as_ref().unwrap();
-        let error = wizard.verification_error.as_deref().unwrap();
+        let error = wizard.test_run_error.as_deref().unwrap();
         if custom {
-            assert_eq!(wizard.check_commands, vec![check]);
+            assert_eq!(wizard.test_commands, vec![check]);
             assert!(error.contains("Install cargo-nextest"), "{error}");
         } else {
-            assert_eq!(wizard.check_commands, vec![vec![cargo, "test".to_owned()]]);
-            assert!(error.contains("Revised checks still failed"), "{error}");
+            assert_eq!(wizard.test_commands, vec![vec![cargo, "test".to_owned()]]);
+            assert!(error.contains("Revised tests still failed"), "{error}");
         }
         assert!(!crate::harness_config::config_path(&root).exists());
         assert!(!tui_config_path(&root).exists());
@@ -29626,17 +29655,17 @@ async fn onboarding_missing_nextest_survives_a_later_check_launch_error() {
         }
         let missing = vec![root.join("missing-check.exe").to_string()];
         let commands = vec![nextest, missing.clone()];
-        let app = verify_onboarding_without_harness(&root, commands.clone()).await;
+        let app = run_onboarding_tests_without_harness(&root, commands.clone()).await;
 
         let wizard = app.onboarding.as_ref().unwrap();
-        let error = wizard.verification_error.as_deref().unwrap();
+        let error = wizard.test_run_error.as_deref().unwrap();
         let calls = fs::read_to_string(root.join("calls.txt")).unwrap();
         if custom {
-            assert_eq!(wizard.check_commands, commands);
+            assert_eq!(wizard.test_commands, commands);
             assert!(error.contains("Install cargo-nextest"), "{error}");
             assert_eq!(calls.trim(), "nextest run --locked");
         } else {
-            assert_eq!(wizard.check_commands, [vec![cargo, "test".into()], missing]);
+            assert_eq!(wizard.test_commands, [vec![cargo, "test".into()], missing]);
             assert!(error.contains("missing-check.exe"), "{error}");
             assert_eq!(wizard.selected_command, 1);
             assert_eq!(calls.lines().collect::<Vec<_>>(), ["nextest run", "test"]);
@@ -29647,20 +29676,20 @@ async fn onboarding_missing_nextest_survives_a_later_check_launch_error() {
 }
 
 #[tokio::test]
-async fn onboarding_failed_initial_checks_can_persist_harness_repaired_commands() {
+async fn onboarding_failed_initial_tests_can_persist_harness_repaired_commands() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root.clone()).unwrap();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
-    let initial = failing_onboarding_check_command(&root, "onboarding-initial-fail");
-    let repaired = passing_onboarding_check_command(&root, "onboarding-repaired-pass");
+    let initial = failing_onboarding_test_command(&root, "onboarding-initial-fail");
+    let repaired = passing_onboarding_test_command(&root, "onboarding-repaired-pass");
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
         HarnessKind::Codex,
         true,
     )));
-    app.onboarding.as_mut().unwrap().check_commands = vec![initial];
+    app.onboarding.as_mut().unwrap().test_commands = vec![initial];
 
     let fake = Arc::new(FakeHarnessAdapter::with_actions([(
-        "onboarding_check_command_repair".to_owned(),
+        "onboarding_test_command_repair".to_owned(),
         vec![FakeAction::json(json!({
             "commands": [repaired.clone()],
             "rationale": "use the available local smoke check"
@@ -29670,14 +29699,14 @@ async fn onboarding_failed_initial_checks_can_persist_harness_repaired_commands(
     adapters.insert(HarnessKind::Codex, fake.clone());
 
     app.apply_onboarding_with_adapters(&app_tx, adapters);
-    receive_and_handle_onboarding_verification_finished(&mut app, &mut app_rx).await;
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
 
     assert!(app.onboarding.is_none());
     let forgra_config: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(crate::harness_config::config_path(&root)).unwrap(),
     )
     .unwrap();
-    assert_eq!(forgra_config["queue"]["checks"], json!([repaired]));
+    assert_eq!(forgra_config["queue"]["tests"], json!([repaired]));
     let requests = fake.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].harness_role, Some(HarnessRole::WorkflowPlan));
@@ -29695,16 +29724,16 @@ async fn onboarding_failed_retry_keeps_dialog_open_without_completed_config() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root.clone()).unwrap();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
-    let initial = failing_onboarding_check_command(&root, "onboarding-initial-fail");
-    let repaired = failing_onboarding_check_command(&root, "onboarding-repaired-fail");
+    let initial = failing_onboarding_test_command(&root, "onboarding-initial-fail");
+    let repaired = failing_onboarding_test_command(&root, "onboarding-repaired-fail");
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
         HarnessKind::Codex,
         true,
     )));
-    app.onboarding.as_mut().unwrap().check_commands = vec![initial];
+    app.onboarding.as_mut().unwrap().test_commands = vec![initial];
 
     let fake = Arc::new(FakeHarnessAdapter::with_actions([(
-        "onboarding_check_command_repair".to_owned(),
+        "onboarding_test_command_repair".to_owned(),
         vec![FakeAction::json(json!({
             "commands": [repaired.clone()],
             "rationale": "retry the revised local smoke check"
@@ -29714,17 +29743,17 @@ async fn onboarding_failed_retry_keeps_dialog_open_without_completed_config() {
     adapters.insert(HarnessKind::Codex, fake);
 
     app.apply_onboarding_with_adapters(&app_tx, adapters);
-    receive_and_handle_onboarding_verification_finished(&mut app, &mut app_rx).await;
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
 
     let onboarding = app.onboarding.as_ref().unwrap();
-    assert_eq!(onboarding.step, OnboardingStep::Checks);
-    assert!(!onboarding.verification_pending);
-    assert_eq!(onboarding.check_commands, vec![repaired]);
+    assert_eq!(onboarding.step, OnboardingStep::Tests);
+    assert!(!onboarding.test_run_pending);
+    assert_eq!(onboarding.test_commands, vec![repaired]);
     assert!(
         onboarding
-            .verification_error
+            .test_run_error
             .as_deref()
-            .is_some_and(|message| message.contains("Revised checks still failed"))
+            .is_some_and(|message| message.contains("Revised tests still failed"))
     );
 
     app.icon_mode = IconMode::Ascii;
@@ -29734,9 +29763,9 @@ async fn onboarding_failed_retry_keeps_dialog_open_without_completed_config() {
         .map(|row| buffer_row_text(&buffer, row, 0, buffer.area.width))
         .expect("repaired command row");
     assert!(text.contains("Step 2 of 2"), "{text}");
-    assert!(text.contains("Project Checks"), "{text}");
+    assert!(text.contains("Project Tests"), "{text}");
     assert!(repaired_row.contains("!"), "{repaired_row}");
-    assert!(text.contains("Revised checks still failed"), "{text}");
+    assert!(text.contains("Revised tests still failed"), "{text}");
 
     assert!(fs::read_to_string(crate::harness_config::config_path(&root)).is_err());
     assert!(fs::read_to_string(tui_config_path(&root)).is_err());
@@ -29747,30 +29776,30 @@ async fn onboarding_invalid_harness_repair_output_keeps_dialog_open() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root.clone()).unwrap();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
-    let initial = failing_onboarding_check_command(&root, "onboarding-initial-fail");
+    let initial = failing_onboarding_test_command(&root, "onboarding-initial-fail");
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
         HarnessKind::Codex,
         true,
     )));
-    app.onboarding.as_mut().unwrap().check_commands = vec![initial.clone()];
+    app.onboarding.as_mut().unwrap().test_commands = vec![initial.clone()];
 
     let fake = Arc::new(FakeHarnessAdapter::with_actions([(
-        "onboarding_check_command_repair".to_owned(),
+        "onboarding_test_command_repair".to_owned(),
         vec![FakeAction::json(json!({ "commands": [[]] }))],
     )]));
     let mut adapters = HarnessAdapterMap::new();
     adapters.insert(HarnessKind::Codex, fake);
 
     app.apply_onboarding_with_adapters(&app_tx, adapters);
-    receive_and_handle_onboarding_verification_finished(&mut app, &mut app_rx).await;
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
 
     let onboarding = app.onboarding.as_ref().unwrap();
-    assert_eq!(onboarding.check_commands, vec![initial]);
+    assert_eq!(onboarding.test_commands, vec![initial]);
     assert!(
         onboarding
-            .verification_error
+            .test_run_error
             .as_deref()
-            .is_some_and(|message| message.contains("Check command repair failed"))
+            .is_some_and(|message| message.contains("Test command repair failed"))
     );
     assert!(fs::read_to_string(crate::harness_config::config_path(&root)).is_err());
 }
@@ -29780,50 +29809,50 @@ async fn onboarding_harness_repair_failure_keeps_dialog_open() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root.clone()).unwrap();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
-    let initial = failing_onboarding_check_command(&root, "onboarding-initial-fail");
+    let initial = failing_onboarding_test_command(&root, "onboarding-initial-fail");
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
         HarnessKind::Codex,
         true,
     )));
-    app.onboarding.as_mut().unwrap().check_commands = vec![initial.clone()];
+    app.onboarding.as_mut().unwrap().test_commands = vec![initial.clone()];
 
     let fake = Arc::new(FakeHarnessAdapter::with_actions([(
-        "onboarding_check_command_repair".to_owned(),
+        "onboarding_test_command_repair".to_owned(),
         vec![FakeAction::fail("repair unavailable".to_owned())],
     )]));
     let mut adapters = HarnessAdapterMap::new();
     adapters.insert(HarnessKind::Codex, fake);
 
     app.apply_onboarding_with_adapters(&app_tx, adapters);
-    receive_and_handle_onboarding_verification_finished(&mut app, &mut app_rx).await;
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
 
     let onboarding = app.onboarding.as_ref().unwrap();
-    assert_eq!(onboarding.step, OnboardingStep::Checks);
-    assert_eq!(onboarding.check_commands, vec![initial]);
+    assert_eq!(onboarding.step, OnboardingStep::Tests);
+    assert_eq!(onboarding.test_commands, vec![initial]);
     assert!(
         onboarding
-            .verification_error
+            .test_run_error
             .as_deref()
-            .is_some_and(|message| message.contains("Check command repair failed"))
+            .is_some_and(|message| message.contains("Test command repair failed"))
     );
     assert!(fs::read_to_string(crate::harness_config::config_path(&root)).is_err());
     assert!(fs::read_to_string(tui_config_path(&root)).is_err());
 }
 
 #[tokio::test]
-async fn onboarding_stop_during_failed_check_repair_ignores_late_completion() {
+async fn onboarding_stop_during_failed_test_repair_ignores_late_completion() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root.clone()).unwrap();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
-    let initial = failing_onboarding_check_command(&root, "onboarding-initial-stop-repair");
+    let initial = failing_onboarding_test_command(&root, "onboarding-initial-stop-repair");
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
         HarnessKind::Codex,
         true,
     )));
-    app.onboarding.as_mut().unwrap().check_commands = vec![initial.clone()];
+    app.onboarding.as_mut().unwrap().test_commands = vec![initial.clone()];
 
     let fake = Arc::new(FakeHarnessAdapter::with_actions([(
-        "onboarding_check_command_repair".to_owned(),
+        "onboarding_test_command_repair".to_owned(),
         vec![FakeAction::wait_until_cancelled()],
     )]));
     let mut adapters = HarnessAdapterMap::new();
@@ -29831,7 +29860,7 @@ async fn onboarding_stop_during_failed_check_repair_ignores_late_completion() {
 
     app.apply_onboarding_with_adapters(&app_tx, adapters);
     wait_for_fake_calls(&fake, 1).await;
-    let original_request_id = app.onboarding.as_ref().unwrap().verification_request_id;
+    let original_request_id = app.onboarding.as_ref().unwrap().test_run_request_id;
 
     app.handle_onboarding_key(
         KeyEvent::new(KeyCode::Char('S'), KeyModifiers::NONE),
@@ -29841,34 +29870,34 @@ async fn onboarding_stop_during_failed_check_repair_ignores_late_completion() {
 
     {
         let onboarding = app.onboarding.as_ref().unwrap();
-        assert!(!onboarding.verification_pending);
-        assert!(onboarding.verification_cancellation_token.is_none());
-        assert_ne!(onboarding.verification_request_id, original_request_id);
+        assert!(!onboarding.test_run_pending);
+        assert!(onboarding.test_run_cancellation_token.is_none());
+        assert_ne!(onboarding.test_run_request_id, original_request_id);
         assert_eq!(
-            onboarding.verification_error.as_deref(),
-            Some("verification stopped")
+            onboarding.test_run_error.as_deref(),
+            Some("test run stopped")
         );
-        assert!(onboarding.verification_command_statuses.is_empty());
-        assert_eq!(onboarding.check_commands, vec![initial.clone()]);
+        assert!(onboarding.test_run_command_statuses.is_empty());
+        assert_eq!(onboarding.test_commands, vec![initial.clone()]);
     }
 
-    receive_and_handle_onboarding_verification_finished(&mut app, &mut app_rx).await;
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
 
     let onboarding = app.onboarding.as_ref().unwrap();
-    assert!(!onboarding.verification_pending);
+    assert!(!onboarding.test_run_pending);
     assert_eq!(
-        onboarding.verification_error.as_deref(),
-        Some("verification stopped")
+        onboarding.test_run_error.as_deref(),
+        Some("test run stopped")
     );
-    assert!(onboarding.verification_command_statuses.is_empty());
-    assert_eq!(onboarding.check_commands, vec![initial]);
-    assert_eq!(fake.calls(), ["onboarding_check_command_repair"]);
+    assert!(onboarding.test_run_command_statuses.is_empty());
+    assert_eq!(onboarding.test_commands, vec![initial]);
+    assert_eq!(fake.calls(), ["onboarding_test_command_repair"]);
     assert!(fs::read_to_string(crate::harness_config::config_path(&root)).is_err());
     assert!(fs::read_to_string(tui_config_path(&root)).is_err());
 }
 
 #[test]
-fn onboarding_stale_verification_messages_are_ignored() {
+fn onboarding_stale_test_run_messages_are_ignored() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root.clone()).unwrap();
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
@@ -29877,19 +29906,19 @@ fn onboarding_stale_verification_messages_are_ignored() {
     )));
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.verification_pending = true;
-        onboarding.verification_request_id = 7;
-        onboarding.verification_phase = Some(OnboardingVerificationPhase::InitialChecks);
-        onboarding.check_commands = vec![vec!["old".to_owned()]];
+        onboarding.test_run_pending = true;
+        onboarding.test_run_request_id = 7;
+        onboarding.test_run_phase = Some(OnboardingTestRunPhase::InitialTests);
+        onboarding.test_commands = vec![vec!["old".to_owned()]];
     }
 
     app.handle_tui_message(TuiMessage::Onboarding(
-        TuiOnboardingMessage::VerificationFinished {
+        TuiOnboardingMessage::TestRunFinished {
             request_id: 6,
-            outcome: OnboardingVerificationOutcome {
-                phase: OnboardingVerificationPhase::InitialChecks,
+            outcome: OnboardingTestRunOutcome {
+                phase: OnboardingTestRunPhase::InitialTests,
                 commands: vec![vec!["new".to_owned()]],
-                result: Some(RunChecksResult {
+                result: Some(RunTestsResult {
                     passed: true,
                     summary: "passed".to_owned(),
                     commands: Vec::new(),
@@ -29901,8 +29930,8 @@ fn onboarding_stale_verification_messages_are_ignored() {
     ));
 
     let onboarding = app.onboarding.as_ref().unwrap();
-    assert!(onboarding.verification_pending);
-    assert_eq!(onboarding.check_commands, vec![vec!["old".to_owned()]]);
+    assert!(onboarding.test_run_pending);
+    assert_eq!(onboarding.test_commands, vec![vec!["old".to_owned()]]);
     assert!(fs::read_to_string(crate::harness_config::config_path(&root)).is_err());
 }
 
@@ -29923,14 +29952,14 @@ fn onboarding_apply_requires_enabled_available_harness() {
 }
 
 #[test]
-fn onboarding_check_command_editing_updates_command_list() {
+fn onboarding_test_command_editing_updates_command_list() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root).unwrap();
     let (app_tx, _) = mpsc::unbounded_channel();
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.step = OnboardingStep::Checks;
-        onboarding.check_commands = vec![vec!["git".to_owned(), "status".to_owned()]];
+        onboarding.step = OnboardingStep::Tests;
+        onboarding.test_commands = vec![vec!["git".to_owned(), "status".to_owned()]];
     }
     let text = render_to_text(&mut app, 120, 30);
     assert!(!text.contains("[Esc Dismiss]"), "{text}");
@@ -29958,7 +29987,7 @@ fn onboarding_check_command_editing_updates_command_list() {
         .unwrap();
 
     assert_eq!(
-        app.onboarding.as_ref().unwrap().check_commands,
+        app.onboarding.as_ref().unwrap().test_commands,
         vec![vec!["cargo".to_owned(), "test".to_owned()]]
     );
 }
@@ -29970,8 +29999,8 @@ fn onboarding_edit_mode_esc_cancels_without_dismissing() {
     let (app_tx, _) = mpsc::unbounded_channel();
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.step = OnboardingStep::Checks;
-        onboarding.check_commands = vec![vec!["git".to_owned(), "status".to_owned()]];
+        onboarding.step = OnboardingStep::Tests;
+        onboarding.test_commands = vec![vec!["git".to_owned(), "status".to_owned()]];
     }
 
     app.handle_onboarding_key(
@@ -29988,22 +30017,22 @@ fn onboarding_edit_mode_esc_cancels_without_dismissing() {
         .unwrap();
 
     let onboarding = app.onboarding.as_ref().unwrap();
-    assert_eq!(onboarding.step, OnboardingStep::Checks);
+    assert_eq!(onboarding.step, OnboardingStep::Tests);
     assert!(onboarding.editing_command.is_none());
     assert_eq!(
-        onboarding.check_commands,
+        onboarding.test_commands,
         vec![vec!["git".to_owned(), "status".to_owned()]]
     );
     assert!(fs::read_to_string(tui_config_path(&root)).is_err());
 }
 
 #[test]
-fn onboarding_short_detection_and_checks_content_uses_shorter_popup() {
+fn onboarding_short_detection_and_tests_content_uses_shorter_popup() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root).unwrap();
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.step = OnboardingStep::Checks;
+        onboarding.step = OnboardingStep::Tests;
         onboarding.detection_pending = false;
         onboarding.detection_result = ProjectDetectionResult {
             project_type_label: "Rust".to_owned(),
@@ -30012,7 +30041,7 @@ fn onboarding_short_detection_and_checks_content_uses_shorter_popup() {
             rationale: String::new(),
             environment_setup: None,
         };
-        onboarding.check_commands = onboarding.detection_result.commands.clone();
+        onboarding.test_commands = onboarding.detection_result.commands.clone();
     }
 
     render_to_buffer(&mut app, 100, 30);
@@ -30025,8 +30054,8 @@ fn onboarding_long_content_expands_to_terminal_margin_without_old_cap() {
     let mut app = TuiApp::new(root).unwrap();
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.step = OnboardingStep::Checks;
-        onboarding.check_commands =
+        onboarding.step = OnboardingStep::Tests;
+        onboarding.test_commands =
             vec![vec!["cargo".to_owned(), "test".to_owned(), "x".repeat(180)]];
     }
 
@@ -30043,7 +30072,7 @@ fn onboarding_long_rationale_wraps_reason_value_without_capping_commands() {
     let mut app = TuiApp::new(root).unwrap();
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.step = OnboardingStep::Checks;
+        onboarding.step = OnboardingStep::Tests;
         onboarding.detection_result = ProjectDetectionResult {
             project_type_label: "Rust".to_owned(),
             commands: Vec::new(),
@@ -30051,7 +30080,7 @@ fn onboarding_long_rationale_wraps_reason_value_without_capping_commands() {
             rationale: "r".repeat(180),
             environment_setup: None,
         };
-        onboarding.check_commands = vec![vec!["cargo".to_owned(), "test".to_owned()]];
+        onboarding.test_commands = vec![vec!["cargo".to_owned(), "test".to_owned()]];
     }
 
     let buffer = render_to_buffer(&mut app, 200, 30);
@@ -30081,13 +30110,13 @@ fn onboarding_long_rationale_wraps_reason_value_without_capping_commands() {
 }
 
 #[test]
-fn onboarding_overflowing_checks_show_range_and_keep_chrome_visible() {
+fn onboarding_overflowing_tests_show_range_and_keep_chrome_visible() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root).unwrap();
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.step = OnboardingStep::Checks;
-        onboarding.check_commands = numbered_check_commands(14);
+        onboarding.step = OnboardingStep::Tests;
+        onboarding.test_commands = numbered_test_commands(14);
     }
 
     let buffer = render_to_buffer(&mut app, 100, 16);
@@ -30097,7 +30126,7 @@ fn onboarding_overflowing_checks_show_range_and_keep_chrome_visible() {
     assert_eq!(hit.viewport_height, 4);
     assert_eq!(hit.max_scroll, 16);
     assert!(text.contains("Step 2 of 2"), "{text}");
-    assert!(text.contains("Project Checks"), "{text}");
+    assert!(text.contains("Project Tests"), "{text}");
     assert!(text.contains("Project  Unknown"), "{text}");
     assert!(text.contains("[Backspace Back]"), "{text}");
     assert!(!text.contains("[Esc Dismiss]"), "{text}");
@@ -30183,8 +30212,8 @@ fn onboarding_page_home_end_keys_update_body_scroll() {
     let (app_tx, _) = mpsc::unbounded_channel();
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.step = OnboardingStep::Checks;
-        onboarding.check_commands = numbered_check_commands(20);
+        onboarding.step = OnboardingStep::Tests;
+        onboarding.test_commands = numbered_test_commands(20);
     }
     render_to_buffer(&mut app, 80, 12);
     let hit = onboarding_body_hit(&app);
@@ -30223,8 +30252,8 @@ fn onboarding_mouse_wheel_scrolls_body_only() {
     let mut app = TuiApp::new(root).unwrap();
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.step = OnboardingStep::Checks;
-        onboarding.check_commands = numbered_check_commands(20);
+        onboarding.step = OnboardingStep::Tests;
+        onboarding.test_commands = numbered_test_commands(20);
     }
     render_to_buffer(&mut app, 80, 12);
     let body = onboarding_body_hit(&app).body_area;
@@ -30257,13 +30286,13 @@ fn onboarding_mouse_wheel_scrolls_body_only() {
 }
 
 #[test]
-fn onboarding_checks_arrows_preserve_selection_and_auto_scroll() {
+fn onboarding_tests_arrows_preserve_selection_and_auto_scroll() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root).unwrap();
     let (app_tx, _) = mpsc::unbounded_channel();
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.step = OnboardingStep::Checks;
+        onboarding.step = OnboardingStep::Tests;
         onboarding.detection_started = true;
         onboarding.detection_result = ProjectDetectionResult {
             project_type_label: "Unknown".to_owned(),
@@ -30272,7 +30301,7 @@ fn onboarding_checks_arrows_preserve_selection_and_auto_scroll() {
             rationale: String::new(),
             environment_setup: None,
         };
-        onboarding.check_commands = numbered_check_commands(12);
+        onboarding.test_commands = numbered_test_commands(12);
     }
     render_to_buffer(&mut app, 80, 12);
     let viewport_height = usize::from(onboarding_body_hit(&app).viewport_height);
@@ -30305,13 +30334,13 @@ fn onboarding_checks_arrows_preserve_selection_and_auto_scroll() {
 }
 
 #[test]
-fn onboarding_verification_progress_auto_scrolls_to_running_command() {
+fn onboarding_test_run_progress_auto_scrolls_to_running_command() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root).unwrap();
     let request_id = 23;
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.step = OnboardingStep::Checks;
+        onboarding.step = OnboardingStep::Tests;
         onboarding.detection_started = true;
         onboarding.detection_result = ProjectDetectionResult {
             project_type_label: "Unknown".to_owned(),
@@ -30320,19 +30349,19 @@ fn onboarding_verification_progress_auto_scrolls_to_running_command() {
             rationale: String::new(),
             environment_setup: None,
         };
-        onboarding.verification_pending = true;
-        onboarding.verification_request_id = request_id;
-        onboarding.verification_phase = Some(OnboardingVerificationPhase::InitialChecks);
-        onboarding.check_commands = numbered_check_commands(18);
+        onboarding.test_run_pending = true;
+        onboarding.test_run_request_id = request_id;
+        onboarding.test_run_phase = Some(OnboardingTestRunPhase::InitialTests);
+        onboarding.test_commands = numbered_test_commands(18);
     }
     render_to_buffer(&mut app, 80, 12);
     let viewport_height = usize::from(onboarding_body_hit(&app).viewport_height);
 
     app.handle_tui_message(TuiMessage::Onboarding(
-        TuiOnboardingMessage::VerificationProgress {
+        TuiOnboardingMessage::TestRunProgress {
             request_id,
-            progress: OnboardingVerificationProgress::CommandStarted {
-                phase: OnboardingVerificationPhase::InitialChecks,
+            progress: OnboardingTestRunProgress::CommandStarted {
+                phase: OnboardingTestRunPhase::InitialTests,
                 index: 14,
                 command: vec!["check".to_owned(), "15".to_owned()],
             },
@@ -30347,14 +30376,14 @@ fn onboarding_verification_progress_auto_scrolls_to_running_command() {
 }
 
 #[test]
-fn onboarding_verification_failure_selects_and_reveals_first_failed_command() {
+fn onboarding_test_run_failure_selects_and_reveals_first_failed_command() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root).unwrap();
     let request_id = 29;
-    let commands = numbered_check_commands(14);
+    let commands = numbered_test_commands(14);
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.step = OnboardingStep::Checks;
+        onboarding.step = OnboardingStep::Tests;
         onboarding.detection_started = true;
         onboarding.detection_result = ProjectDetectionResult {
             project_type_label: "Unknown".to_owned(),
@@ -30363,28 +30392,28 @@ fn onboarding_verification_failure_selects_and_reveals_first_failed_command() {
             rationale: String::new(),
             environment_setup: None,
         };
-        onboarding.verification_pending = true;
-        onboarding.verification_request_id = request_id;
-        onboarding.verification_phase = Some(OnboardingVerificationPhase::InitialChecks);
-        onboarding.check_commands = commands.clone();
+        onboarding.test_run_pending = true;
+        onboarding.test_run_request_id = request_id;
+        onboarding.test_run_phase = Some(OnboardingTestRunPhase::InitialTests);
+        onboarding.test_commands = commands.clone();
     }
     render_to_buffer(&mut app, 80, 12);
     let viewport_height = usize::from(onboarding_body_hit(&app).viewport_height);
     let result_commands = commands
         .iter()
         .enumerate()
-        .map(|(index, command)| check_command_progress_result(command.clone(), index != 11))
+        .map(|(index, command)| test_command_progress_result(command.clone(), index != 11))
         .collect::<Vec<_>>();
 
     app.handle_tui_message(TuiMessage::Onboarding(
-        TuiOnboardingMessage::VerificationFinished {
+        TuiOnboardingMessage::TestRunFinished {
             request_id,
-            outcome: OnboardingVerificationOutcome {
-                phase: OnboardingVerificationPhase::InitialChecks,
+            outcome: OnboardingTestRunOutcome {
+                phase: OnboardingTestRunPhase::InitialTests,
                 commands,
-                result: Some(RunChecksResult {
+                result: Some(RunTestsResult {
                     passed: false,
-                    summary: "1 check failed".to_owned(),
+                    summary: "1 test command failed".to_owned(),
                     commands: result_commands,
                 }),
                 initial_result: None,
@@ -30395,7 +30424,7 @@ fn onboarding_verification_failure_selects_and_reveals_first_failed_command() {
 
     let onboarding = app.onboarding.as_ref().unwrap();
     let selected_body_row = 5usize + 11;
-    assert!(!onboarding.verification_pending);
+    assert!(!onboarding.test_run_pending);
     assert_eq!(onboarding.selected_command, 11);
     assert!(selected_body_row >= onboarding.body_scroll);
     assert!(selected_body_row < onboarding.body_scroll + viewport_height);
@@ -30413,50 +30442,50 @@ fn onboarding_revised_runner_error_preserves_progress_statuses_after_failure() {
     let revised = vec![revised_fmt.clone(), revised_test.clone()];
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.step = OnboardingStep::Checks;
-        onboarding.verification_pending = true;
-        onboarding.verification_request_id = request_id;
-        onboarding.verification_phase = Some(OnboardingVerificationPhase::HarnessRepair);
-        onboarding.check_commands = vec![initial.clone()];
+        onboarding.step = OnboardingStep::Tests;
+        onboarding.test_run_pending = true;
+        onboarding.test_run_request_id = request_id;
+        onboarding.test_run_phase = Some(OnboardingTestRunPhase::HarnessRepair);
+        onboarding.test_commands = vec![initial.clone()];
     }
 
     app.handle_tui_message(TuiMessage::Onboarding(
-        TuiOnboardingMessage::VerificationProgress {
+        TuiOnboardingMessage::TestRunProgress {
             request_id,
-            progress: OnboardingVerificationProgress::RepairStarted {
-                result: Some(RunChecksResult {
+            progress: OnboardingTestRunProgress::RepairStarted {
+                result: Some(RunTestsResult {
                     passed: false,
-                    summary: "1 check failed".to_owned(),
-                    commands: vec![check_command_progress_result(initial.clone(), false)],
+                    summary: "1 test command failed".to_owned(),
+                    commands: vec![test_command_progress_result(initial.clone(), false)],
                 }),
                 error: None,
             },
         },
     ));
     app.handle_tui_message(TuiMessage::Onboarding(
-        TuiOnboardingMessage::VerificationProgress {
+        TuiOnboardingMessage::TestRunProgress {
             request_id,
-            progress: OnboardingVerificationProgress::RevisedCommandsReady {
-                phase: OnboardingVerificationPhase::HarnessRepair,
+            progress: OnboardingTestRunProgress::RevisedCommandsReady {
+                phase: OnboardingTestRunPhase::HarnessRepair,
                 commands: revised.clone(),
             },
         },
     ));
     app.handle_tui_message(TuiMessage::Onboarding(
-        TuiOnboardingMessage::VerificationProgress {
+        TuiOnboardingMessage::TestRunProgress {
             request_id,
-            progress: OnboardingVerificationProgress::CommandStarted {
-                phase: OnboardingVerificationPhase::HarnessRepair,
+            progress: OnboardingTestRunProgress::CommandStarted {
+                phase: OnboardingTestRunPhase::HarnessRepair,
                 index: 1,
                 command: revised_test.clone(),
             },
         },
     ));
     app.handle_tui_message(TuiMessage::Onboarding(
-        TuiOnboardingMessage::VerificationProgress {
+        TuiOnboardingMessage::TestRunProgress {
             request_id,
-            progress: OnboardingVerificationProgress::CommandErrored {
-                phase: OnboardingVerificationPhase::HarnessRepair,
+            progress: OnboardingTestRunProgress::CommandErrored {
+                phase: OnboardingTestRunPhase::HarnessRepair,
                 index: 1,
                 command: revised_test.clone(),
                 error: "runner unavailable".to_owned(),
@@ -30465,25 +30494,25 @@ fn onboarding_revised_runner_error_preserves_progress_statuses_after_failure() {
     ));
 
     app.handle_tui_message(TuiMessage::Onboarding(
-        TuiOnboardingMessage::VerificationFinished {
+        TuiOnboardingMessage::TestRunFinished {
             request_id,
-            outcome: OnboardingVerificationOutcome {
-                phase: OnboardingVerificationPhase::HarnessRepair,
+            outcome: OnboardingTestRunOutcome {
+                phase: OnboardingTestRunPhase::HarnessRepair,
                 commands: revised.clone(),
                 result: None,
-                initial_result: Some(RunChecksResult {
+                initial_result: Some(RunTestsResult {
                     passed: false,
-                    summary: "1 check failed".to_owned(),
-                    commands: vec![check_command_progress_result(initial, false)],
+                    summary: "1 test command failed".to_owned(),
+                    commands: vec![test_command_progress_result(initial, false)],
                 }),
-                error: Some("Revised check verification failed: runner unavailable".to_owned()),
+                error: Some("Revised test run failed: runner unavailable".to_owned()),
             },
         },
     ));
 
     let onboarding = app.onboarding.as_ref().unwrap();
-    assert!(!onboarding.verification_pending);
-    assert_eq!(onboarding.check_commands, revised);
+    assert!(!onboarding.test_run_pending);
+    assert_eq!(onboarding.test_commands, revised);
     assert_eq!(onboarding.selected_command, 1);
 
     let buffer = render_to_buffer(&mut app, 140, 30);
@@ -30499,7 +30528,7 @@ fn onboarding_revised_runner_error_preserves_progress_statuses_after_failure() {
     assert!(!fmt_row.contains("+ cargo fmt --check"), "{fmt_row}");
     assert!(test_row.contains("! cargo test --locked"), "{test_row}");
     assert!(
-        text.contains("Revised check verification failed: runner unavailable"),
+        text.contains("Revised test run failed: runner unavailable"),
         "{text}"
     );
 }
@@ -30536,7 +30565,7 @@ fn workflow_overrides_config_accepts_blank_commands_and_rejects_empty_arguments(
         r#"{
             "workflow_overrides": {
                 "plan_implement_review": {
-                    "run_checks": {
+                    "run_tests": {
                         "commands": [[]]
                     }
                 }
@@ -30549,7 +30578,7 @@ fn workflow_overrides_config_accepts_blank_commands_and_rejects_empty_arguments(
         .workflow_overrides
         .get("plan_implement_review")
         .unwrap()
-        .get("run_checks")
+        .get("run_tests")
         .unwrap()
         .commands
         .as_ref()
@@ -30560,7 +30589,7 @@ fn workflow_overrides_config_accepts_blank_commands_and_rejects_empty_arguments(
         r#"{
             "workflow_overrides": {
                 "plan_implement_review": {
-                    "run_checks": {
+                    "run_tests": {
                         "commands": [["cargo", ""]]
                     }
                 }
@@ -34338,9 +34367,9 @@ fn settings_reselecting_ignored_codex_full_access_scrubs_queue_warning_not_task_
         .unwrap()
         .role_warning(HarnessRole::WorkflowPlan)
         .unwrap();
-    let step = Step::tool::<RunChecksResult>(
-        "checks",
-        ToolSpec::RunChecks { commands: vec![] },
+    let step = Step::tool::<RunTestsResult>(
+        "tests",
+        ToolSpec::RunTests { commands: vec![] },
         Vec::new(),
         StepMode::ReadOnly,
     )
@@ -43988,8 +44017,8 @@ fn workflow_composer_renders_mermaid_preview_with_compact_labels() {
     assert!(layout.layout.source.contains("PLAN"));
     assert!(layout.layout.source.contains("Codex / Astra 6.3 / xhigh"));
     assert!(layout.layout.source.contains("S2[\""));
-    assert!(layout.layout.source.contains("CHECKS"));
-    assert!(layout.layout.source.contains("run checks"));
+    assert!(layout.layout.source.contains("TESTS"));
+    assert!(layout.layout.source.contains("run tests"));
     assert!(layout.layout.source.contains("S4[\""));
     assert!(layout.layout.source.contains("GIT"));
     assert_eq!(git_node.detail, "Codex / Sol 6.2 / high");
@@ -44031,7 +44060,7 @@ fn workflow_composer_renders_mermaid_preview_with_compact_labels() {
             .y
             .saturating_add(COMPOSER_HEADER_ROWS + COMPOSER_WORKFLOW_PREVIEW_ROWS)
     );
-    for step_title in ["PLAN", "IMPLEMENT", "CHECKS", "REVIEW", "GIT"] {
+    for step_title in ["PLAN", "IMPLEMENT", "TESTS", "REVIEW", "GIT"] {
         assert!(strip_text.contains(step_title), "missing {step_title}");
     }
     assert!(!strip_text.contains("✓"));
@@ -44040,8 +44069,8 @@ fn workflow_composer_renders_mermaid_preview_with_compact_labels() {
     assert!(!strip_text.contains("·"));
     assert!(strip_text.contains("✋"));
     assert!(strip_text.contains("⚡"));
-    assert!(strip_text.contains("run checks"));
-    assert!(!strip_text.contains("RUN CHECKS"));
+    assert!(strip_text.contains("run tests"));
+    assert!(!strip_text.contains("RUN TESTS"));
     assert!(!strip_text.contains("H auto"));
     assert!(!strip_text.contains("●"));
     assert!(!strip_text.contains("[ ]"));
@@ -44080,7 +44109,7 @@ fn workflow_composer_preview_uses_tight_labels_when_full_does_not_fit() {
     let strip_text = composer_workflow_preview_strip_text(&app, &text);
     assert!(strip_text.contains("Codex/Astra 6.3/xhigh"));
     assert!(!strip_text.contains("Codex / Astra 6.3 / xhigh"));
-    for step_title in ["PLAN", "IMPLEMENT", "CHECKS", "REVIEW", "GIT"] {
+    for step_title in ["PLAN", "IMPLEMENT", "TESTS", "REVIEW", "GIT"] {
         assert!(strip_text.contains(step_title), "missing {step_title}");
     }
 
@@ -44344,14 +44373,14 @@ fn workflow_composer_git_node_uses_git_role_profile() {
         .iter()
         .find(|node| node.step_id == "git")
         .unwrap();
-    let checks_node = layout
+    let tests_node = layout
         .nodes
         .iter()
-        .find(|node| node.step_id == "checks")
+        .find(|node| node.step_id == "tests")
         .unwrap();
 
     assert_eq!(git_node.detail, "Codex / gpt-commit / high");
-    assert_eq!(checks_node.detail, "run checks");
+    assert_eq!(tests_node.detail, "run tests");
     assert!(layout.layout.source.contains("Codex / gpt-commit / high"));
     assert!(!layout.layout.source.contains("resolver-model"));
     assert_ne!(git_node.detail, "git");
@@ -44413,7 +44442,7 @@ fn workflow_composer_connector_icons_follow_automation_overrides() {
         .or_default();
     overrides.entry("plan".to_owned()).or_default().automation =
         Some(StepAutomationMode::Automatic);
-    overrides.entry("checks".to_owned()).or_default().automation = Some(StepAutomationMode::Manual);
+    overrides.entry("tests".to_owned()).or_default().automation = Some(StepAutomationMode::Manual);
 
     let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
     assert!(layout.layout.source.contains("S0 -->|⚡| S1"));
@@ -44437,7 +44466,7 @@ fn workflow_composer_automation_hits_follow_icon_modes() {
     let mut app = test_app(root);
     let workflow_id = app.composer.workflow_id.clone();
 
-    for (icon_mode, plan_icon, checks_icon, git_icon) in [
+    for (icon_mode, plan_icon, tests_icon, git_icon) in [
         (IconMode::Unicode, "✋", "⚡", "⚡"),
         (IconMode::Nerd, "✋", "⚡", "⚡"),
         (IconMode::Ascii, "M", "A", "A"),
@@ -44450,19 +44479,19 @@ fn workflow_composer_automation_hits_follow_icon_modes() {
         let hits = composer_workflow_field_hits(&app, ComposerWorkflowField::Automation);
         assert_eq!(hits.len(), layout.layout.edges.len() + 1);
         assert!(hits.iter().any(|hit| hit.step_id == "plan"));
-        assert!(hits.iter().any(|hit| hit.step_id == "checks"));
+        assert!(hits.iter().any(|hit| hit.step_id == "tests"));
         assert!(hits.iter().any(|hit| hit.step_id == "git"));
 
         let plan = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Automation);
-        let checks = composer_workflow_field_hit(&app, "checks", ComposerWorkflowField::Automation);
+        let tests = composer_workflow_field_hit(&app, "tests", ComposerWorkflowField::Automation);
         let git = composer_workflow_field_hit(&app, "git", ComposerWorkflowField::Automation);
         assert_eq!(
             buffer_row_text(&buffer, plan.area.y, plan.area.x, plan.area.width).trim_end(),
             plan_icon
         );
         assert_eq!(
-            buffer_row_text(&buffer, checks.area.y, checks.area.x, checks.area.width).trim_end(),
-            checks_icon
+            buffer_row_text(&buffer, tests.area.y, tests.area.x, tests.area.width).trim_end(),
+            tests_icon
         );
         assert_eq!(
             buffer_row_text(&buffer, git.area.y, git.area.x, git.area.width).trim_end(),
@@ -44513,7 +44542,7 @@ fn workflow_composer_wide_automation_connectors_keep_downstream_borders_aligned(
 
         let automation_hits = composer_workflow_field_hits(&app, ComposerWorkflowField::Automation);
         assert!(automation_hits.iter().any(|hit| hit.step_id == "plan"));
-        assert!(automation_hits.iter().any(|hit| hit.step_id == "checks"));
+        assert!(automation_hits.iter().any(|hit| hit.step_id == "tests"));
 
         for edge in &layout.layout.edges {
             let node = layout
@@ -44560,9 +44589,9 @@ fn workflow_composer_final_automation_icon_is_declared_final_step_only() {
     let app = test_app(root);
     let graph = WorkflowGraph::builder()
         .step(
-            crate::workflows::types::Step::tool::<RunChecksResult>(
+            crate::workflows::types::Step::tool::<RunTestsResult>(
                 "start",
-                ToolSpec::RunChecks {
+                ToolSpec::RunTests {
                     commands: Vec::new(),
                 },
                 Vec::new(),
@@ -44572,9 +44601,9 @@ fn workflow_composer_final_automation_icon_is_declared_final_step_only() {
             .with_description("x"),
         )
         .step(
-            crate::workflows::types::Step::tool::<RunChecksResult>(
+            crate::workflows::types::Step::tool::<RunTestsResult>(
                 "left",
-                ToolSpec::RunChecks {
+                ToolSpec::RunTests {
                     commands: Vec::new(),
                 },
                 vec!["start".to_owned()],
@@ -44584,9 +44613,9 @@ fn workflow_composer_final_automation_icon_is_declared_final_step_only() {
             .with_description("x"),
         )
         .step(
-            crate::workflows::types::Step::tool::<RunChecksResult>(
+            crate::workflows::types::Step::tool::<RunTestsResult>(
                 "right",
-                ToolSpec::RunChecks {
+                ToolSpec::RunTests {
                     commands: Vec::new(),
                 },
                 vec!["start".to_owned()],
@@ -44661,26 +44690,26 @@ fn workflow_composer_connector_automation_click_toggles_and_clears_overrides() {
     );
 
     render_to_text(&mut app, 260, 30);
-    let checks = composer_workflow_field_hit(&app, "checks", ComposerWorkflowField::Automation);
+    let tests = composer_workflow_field_hit(&app, "tests", ComposerWorkflowField::Automation);
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
-        checks.area.x,
-        checks.area.y,
+        tests.area.x,
+        tests.area.y,
     ));
     assert_eq!(
-        workflow_step_automation_override(&app, &workflow_id, "checks"),
+        workflow_step_automation_override(&app, &workflow_id, "tests"),
         Some(StepAutomationMode::Manual)
     );
 
     render_to_text(&mut app, 260, 30);
-    let checks = composer_workflow_field_hit(&app, "checks", ComposerWorkflowField::Automation);
+    let tests = composer_workflow_field_hit(&app, "tests", ComposerWorkflowField::Automation);
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
-        checks.area.x,
-        checks.area.y,
+        tests.area.x,
+        tests.area.y,
     ));
     assert_eq!(
-        workflow_step_automation_override(&app, &workflow_id, "checks"),
+        workflow_step_automation_override(&app, &workflow_id, "tests"),
         None
     );
 
@@ -45405,13 +45434,13 @@ fn workflow_composer_approval_rows_follow_effective_harness_support() {
         "{:?}",
         app.composer_workflow_title_menu_entries_for_step_id("git")
     );
-    let checks = format!(
+    let tests = format!(
         "{:?}",
-        app.composer_workflow_title_menu_entries_for_step_id("checks")
+        app.composer_workflow_title_menu_entries_for_step_id("tests")
     );
     assert!(plan.contains("Approval: Ask the User"), "{plan}");
     assert!(git.contains("Approval: Ask the User"), "{git}");
-    assert!(!checks.contains("Approval:"), "{checks}");
+    assert!(!tests.contains("Approval:"), "{tests}");
 
     app.update_workflow_node_override(&workflow_id, "plan", |override_config| {
         override_config.harness = Some(HarnessKind::Antigravity);
@@ -45894,19 +45923,19 @@ fn workflow_composer_step_title_menu_reset_rows_clear_overrides() {
 }
 
 #[test]
-fn workflow_composer_run_check_title_menu_edits_removes_adds_and_reports_invalid_commands() {
+fn workflow_composer_run_test_title_menu_edits_removes_adds_and_reports_invalid_commands() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
     let workflow_id = app.composer.workflow_id.clone();
     app.workflow_overrides
         .entry(workflow_id.clone())
         .or_default()
-        .entry("checks".to_owned())
+        .entry("tests".to_owned())
         .or_default()
         .commands = Some(vec![vec!["cargo".to_owned(), "test".to_owned()]]);
 
     render_to_text(&mut app, 260, 30);
-    let title = composer_workflow_title_hit(&app, "checks");
+    let title = composer_workflow_title_hit(&app, "tests");
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
         title.area.x,
@@ -45968,11 +45997,11 @@ fn workflow_composer_run_check_title_menu_edits_removes_adds_and_reports_invalid
             ref step_id,
             command_index: 0,
             ref value,
-        }) if step_id == "checks" && value == "cargo test"
+        }) if step_id == "tests" && value == "cargo test"
     ));
 
     app.composer.popover = Some(ComposerPopover::WorkflowCommand {
-        step_id: "checks".to_owned(),
+        step_id: "tests".to_owned(),
         command_index: 0,
         value: "cargo fmt".to_owned(),
     });
@@ -45980,7 +46009,7 @@ fn workflow_composer_run_check_title_menu_edits_removes_adds_and_reports_invalid
     assert_eq!(
         app.workflow_overrides
             .get(&workflow_id)
-            .and_then(|steps| steps.get("checks"))
+            .and_then(|steps| steps.get("tests"))
             .and_then(|override_config| override_config.commands.as_ref())
             .unwrap()[0],
         vec!["cargo".to_owned(), "fmt".to_owned()]
@@ -45988,12 +46017,12 @@ fn workflow_composer_run_check_title_menu_edits_removes_adds_and_reports_invalid
     let config: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
     assert_eq!(
-        config["workflow_overrides"][workflow_id.as_str()]["checks"]["commands"][0],
+        config["workflow_overrides"][workflow_id.as_str()]["tests"]["commands"][0],
         json!(["cargo", "fmt"])
     );
 
     render_to_text(&mut app, 260, 30);
-    let title = composer_workflow_title_hit(&app, "checks");
+    let title = composer_workflow_title_hit(&app, "tests");
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
         title.area.x,
@@ -46017,7 +46046,7 @@ fn workflow_composer_run_check_title_menu_edits_removes_adds_and_reports_invalid
     assert!(
         app.workflow_overrides
             .get(&workflow_id)
-            .and_then(|steps| steps.get("checks"))
+            .and_then(|steps| steps.get("tests"))
             .and_then(|override_config| override_config.commands.as_ref())
             .is_some_and(Vec::is_empty)
     );
@@ -46026,7 +46055,7 @@ fn workflow_composer_run_check_title_menu_edits_removes_adds_and_reports_invalid
         Some(ComposerPopover::WorkflowTitleMenu {
             ref step_id,
             selected: 0,
-        }) if step_id == "checks"
+        }) if step_id == "tests"
     ));
     let text = render_to_text(&mut app, 260, 30);
     assert!(text.contains("Add command"));
@@ -46041,7 +46070,7 @@ fn workflow_composer_run_check_title_menu_edits_removes_adds_and_reports_invalid
     ));
     assert!(matches!(
         app.composer.popover,
-        Some(ComposerPopover::WorkflowAddCommand { ref step_id, .. }) if step_id == "checks"
+        Some(ComposerPopover::WorkflowAddCommand { ref step_id, .. }) if step_id == "tests"
     ));
     for ch in "cargo clippy".chars() {
         app.handle_composer_popover_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
@@ -46050,7 +46079,7 @@ fn workflow_composer_run_check_title_menu_edits_removes_adds_and_reports_invalid
     assert_eq!(
         app.workflow_overrides
             .get(&workflow_id)
-            .and_then(|steps| steps.get("checks"))
+            .and_then(|steps| steps.get("tests"))
             .and_then(|override_config| override_config.commands.as_ref())
             .unwrap()
             .last()
@@ -46059,7 +46088,7 @@ fn workflow_composer_run_check_title_menu_edits_removes_adds_and_reports_invalid
     );
 
     app.composer.popover = Some(ComposerPopover::WorkflowCommand {
-        step_id: "checks".to_owned(),
+        step_id: "tests".to_owned(),
         command_index: 0,
         value: "\"unterminated".to_owned(),
     });
@@ -46721,7 +46750,7 @@ fn workflow_graph_layout_centers_top_down_single_lane_nodes() {
         "expected single-lane node centers to align: {centers:?}"
     );
     assert!(layout.source.contains("S0[\"IMPLEMENT\nT auto M\nx\"]"));
-    assert!(layout.source.contains("S1[\"CHECKS\nT auto R\nx\"]"));
+    assert!(layout.source.contains("S1[\"TESTS\nT auto R\nx\"]"));
     assert!(layout.source.contains("S2[\"REVIEW\nT auto R\nx\"]"));
     assert!(layout.source.contains("S0 -->|A| S1"));
     assert!(layout.source.contains("S1 -->|A| S2"));
@@ -46900,11 +46929,11 @@ fn workflow_mermaid_graph_marks_selected_and_overridden_nodes() {
 
 #[test]
 fn workflow_node_visual_truncates_rows_and_uses_tool_description() {
-    use crate::workflows::types::{RunChecksResult, Step, ToolSpec};
+    use crate::workflows::types::{RunTestsResult, Step, ToolSpec};
 
-    let step = Step::tool::<RunChecksResult>(
+    let step = Step::tool::<RunTestsResult>(
         "inspect_this_extremely_long_workflow_step_identifier",
-        ToolSpec::RunChecks {
+        ToolSpec::RunTests {
             commands: vec![vec!["cargo".to_owned(), "test".to_owned()]],
         },
         Vec::new(),
@@ -47081,12 +47110,12 @@ fn seed_legacy_review_approval_run(root: &Utf8Path, artifact: serde_json::Value)
 }
 
 fn workflow_single_lane_test_graph() -> crate::workflows::types::WorkflowGraph {
-    use crate::workflows::types::{RunChecksResult, Step, ToolSpec, WorkflowGraph};
+    use crate::workflows::types::{RunTestsResult, Step, ToolSpec, WorkflowGraph};
 
     WorkflowGraph::new(vec![
-        Step::tool::<RunChecksResult>(
+        Step::tool::<RunTestsResult>(
             "implement",
-            ToolSpec::RunChecks {
+            ToolSpec::RunTests {
                 commands: Vec::new(),
             },
             Vec::new(),
@@ -47094,9 +47123,9 @@ fn workflow_single_lane_test_graph() -> crate::workflows::types::WorkflowGraph {
         )
         .unwrap()
         .with_description("x"),
-        Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks {
+        Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests {
                 commands: Vec::new(),
             },
             vec!["implement".to_owned()],
@@ -47104,12 +47133,12 @@ fn workflow_single_lane_test_graph() -> crate::workflows::types::WorkflowGraph {
         )
         .unwrap()
         .with_description("x"),
-        Step::tool::<RunChecksResult>(
+        Step::tool::<RunTestsResult>(
             "review",
-            ToolSpec::RunChecks {
+            ToolSpec::RunTests {
                 commands: Vec::new(),
             },
-            vec!["checks".to_owned()],
+            vec!["tests".to_owned()],
             StepMode::ReadOnly,
         )
         .unwrap()
@@ -47119,12 +47148,12 @@ fn workflow_single_lane_test_graph() -> crate::workflows::types::WorkflowGraph {
 }
 
 fn workflow_branching_test_graph() -> crate::workflows::types::WorkflowGraph {
-    use crate::workflows::types::{RunChecksResult, Step, ToolSpec, WorkflowGraph};
+    use crate::workflows::types::{RunTestsResult, Step, ToolSpec, WorkflowGraph};
 
     WorkflowGraph::new(vec![
-        Step::tool::<RunChecksResult>(
+        Step::tool::<RunTestsResult>(
             "start",
-            ToolSpec::RunChecks {
+            ToolSpec::RunTests {
                 commands: Vec::new(),
             },
             Vec::new(),
@@ -47132,9 +47161,9 @@ fn workflow_branching_test_graph() -> crate::workflows::types::WorkflowGraph {
         )
         .unwrap()
         .with_description("x"),
-        Step::tool::<RunChecksResult>(
+        Step::tool::<RunTestsResult>(
             "left",
-            ToolSpec::RunChecks {
+            ToolSpec::RunTests {
                 commands: Vec::new(),
             },
             vec!["start".to_owned()],
@@ -47142,9 +47171,9 @@ fn workflow_branching_test_graph() -> crate::workflows::types::WorkflowGraph {
         )
         .unwrap()
         .with_description("x"),
-        Step::tool::<RunChecksResult>(
+        Step::tool::<RunTestsResult>(
             "right",
-            ToolSpec::RunChecks {
+            ToolSpec::RunTests {
                 commands: Vec::new(),
             },
             vec!["start".to_owned()],
@@ -47152,9 +47181,9 @@ fn workflow_branching_test_graph() -> crate::workflows::types::WorkflowGraph {
         )
         .unwrap()
         .with_description("x"),
-        Step::tool::<RunChecksResult>(
+        Step::tool::<RunTestsResult>(
             "join",
-            ToolSpec::RunChecks {
+            ToolSpec::RunTests {
                 commands: Vec::new(),
             },
             vec!["left".to_owned(), "right".to_owned()],
@@ -49187,7 +49216,7 @@ fn dashboard_queue_warning_buttons_use_first_two_words_without_an_icon() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     for (label, rest) in [
-        ("Queue blocked", "at a1b2c3d4: checks failed"),
+        ("Queue blocked", "at a1b2c3d4: tests failed"),
         ("Queue refresh", "failed: unavailable"),
         ("Task delivery", "reconciliation failed: unavailable"),
         ("Queue projection", "refresh failed: unavailable"),
@@ -49466,7 +49495,7 @@ fn queue_tab_renders_recovery_lines_and_row_hitbox_height() {
         attempt_count: 1,
         pooled_worktree_path: Some("pool/rehearsal".into()),
         rehearsed_patch_path: Some(".forgra/queue/rehearsed.patch".into()),
-        failure_reason: Some("queue check failed".to_owned()),
+        failure_reason: Some("queue test failed".to_owned()),
         target_head_ref: None,
         target_replay_started: false,
     });
@@ -49475,7 +49504,7 @@ fn queue_tab_renders_recovery_lines_and_row_hitbox_height() {
         attempt_count: 1,
         pooled_worktree_path: Some("pool/rehearsal".into()),
         resolved_patch_path: Some(".forgra/queue/resolved.patch".into()),
-        failure_reason: Some("queue check failed".to_owned()),
+        failure_reason: Some("queue test failed".to_owned()),
         ..Default::default()
     });
     item.ai_conflict_recovery_conflicted_paths = vec!["README.md".to_owned()];
@@ -49487,10 +49516,7 @@ fn queue_tab_renders_recovery_lines_and_row_hitbox_height() {
 
     assert!(text.contains("retained_worktree: pool/rehearsal"), "{text}");
     assert!(text.contains("conflicted_path: README.md"), "{text}");
-    assert!(
-        text.contains("failure_reason: queue check failed"),
-        "{text}"
-    );
+    assert!(text.contains("failure_reason: queue test failed"), "{text}");
     assert!(
         text.contains("rehearsed_patch: .forgra/queue/rehearsed.patch"),
         "{text}"
@@ -52804,7 +52830,7 @@ fn pending_onboarding_work_schedules_animation_redraws() {
     assert!(app.next_animation_redraw_at(now).is_some());
 
     app.onboarding.as_mut().unwrap().detection_pending = false;
-    app.onboarding.as_mut().unwrap().verification_pending = true;
+    app.onboarding.as_mut().unwrap().test_run_pending = true;
     assert!(app.next_animation_redraw_at(now).is_some());
 }
 
@@ -55393,7 +55419,7 @@ fn workspace_restore_resets_whole_state_for_legacy_core_identifiers() {
 #[test]
 fn workspace_restore_expanded_task_tab_with_large_transcript_keeps_input_responsive() {
     let (_temp, root) = temp_root();
-    let step_ids = ["plan", "implement", "checks", "review", "git"];
+    let step_ids = ["plan", "implement", "tests", "review", "git"];
     let mut metadata = TaskMetadata::new("test", root.clone(), None, TaskKind::Workflow, 1);
     metadata.status = TaskStatus::Completed;
     metadata.steps = step_ids
@@ -57445,9 +57471,9 @@ fn waiting_question_task_with_id(
         metadata.graph = Some(workflow_render_test_graph());
     }
     if is_git_conflict_resolution {
-        let checks_step = crate::workflows::types::Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks {
+        let tests_step = crate::workflows::types::Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests {
                 commands: vec![vec!["forgra-noop-check".to_owned()]],
             },
             Vec::new(),
@@ -57458,17 +57484,17 @@ fn waiting_question_task_with_id(
         let mut git_step = crate::workflows::types::Step::tool::<CommitMessage>(
             git_step_id,
             ToolSpec::Git {
-                checks_step: "checks".to_owned(),
+                tests_step: "tests".to_owned(),
                 commands: vec![vec!["forgra-noop-check".to_owned()]],
             },
-            vec!["checks".to_owned()],
+            vec!["tests".to_owned()],
             StepMode::Mutating,
         )
         .unwrap();
         git_step.prompt_catalog_id = "workflow.plan_implement_review.git".to_owned();
         metadata.graph = Some(
             WorkflowGraph::builder()
-                .steps([checks_step, git_step])
+                .steps([tests_step, git_step])
                 .final_step(git_step_id)
                 .build()
                 .unwrap(),
@@ -58317,9 +58343,9 @@ fn assert_truncated_task_title(run: &RecentTask, hidden_tail: &str) {
     assert!(task_full_title(run).contains(hidden_tail));
 }
 
-fn reworkable_checks_blocked_task(root: &Utf8Path) -> RecentTask {
+fn reworkable_tests_blocked_task(root: &Utf8Path) -> RecentTask {
     use crate::workflows::types::{
-        ImplementationResult, PermissionPosture, RunChecksResult, Step, ToolSpec,
+        ImplementationResult, PermissionPosture, RunTestsResult, Step, ToolSpec,
     };
 
     let implement = Step::harness::<ImplementationResult>(
@@ -58332,21 +58358,21 @@ fn reworkable_checks_blocked_task(root: &Utf8Path) -> RecentTask {
         PermissionPosture::WorkspaceWrite,
     )
     .unwrap();
-    let checks = Step::tool::<RunChecksResult>(
-        "checks",
-        ToolSpec::RunChecks {
+    let tests = Step::tool::<RunTestsResult>(
+        "tests",
+        ToolSpec::RunTests {
             commands: Vec::new(),
         },
         vec!["implement".to_owned()],
         StepMode::ReadOnly,
     )
     .unwrap();
-    let graph = WorkflowGraph::new(vec![implement, checks]).unwrap();
+    let graph = WorkflowGraph::new(vec![implement, tests]).unwrap();
     let mut metadata = TaskMetadata::new(
-        "checks blocked",
+        "tests blocked",
         root.to_path_buf(),
         Some(WorkflowInput {
-            user_prompt: "checks blocked".to_owned(),
+            user_prompt: "tests blocked".to_owned(),
             target: root.to_path_buf(),
             input: None,
             image_attachments: Vec::new(),
@@ -58380,14 +58406,14 @@ fn reworkable_checks_blocked_task(root: &Utf8Path) -> RecentTask {
             completed_at: None,
         },
         StepTaskMetadata {
-            id: "checks".to_owned(),
+            id: "tests".to_owned(),
             harness: Some(HarnessKind::FakeCodex),
             mode: StepMode::ReadOnly,
             status: StepStatus::Blocked,
             pending_question: None,
             attempts: 2,
             worktree: None,
-            artifact: Some("artifacts/checks.json".to_owned()),
+            artifact: Some("artifacts/tests.json".to_owned()),
             patch: None,
             auxiliary_artifacts: Vec::new(),
             warnings: Vec::new(),
@@ -58396,7 +58422,7 @@ fn reworkable_checks_blocked_task(root: &Utf8Path) -> RecentTask {
             request_usage: Vec::new(),
             eta_threshold_reached: false,
             retry_state: Default::default(),
-            error: Some("workflow checks failed".to_owned()),
+            error: Some("workflow tests failed".to_owned()),
             accumulated_elapsed_ms: 0,
             started_at: None,
             completed_at: None,
@@ -58419,10 +58445,10 @@ fn reworkable_checks_blocked_task(root: &Utf8Path) -> RecentTask {
         .unwrap();
     store
         .write_artifact(
-            "checks",
+            "tests",
             &serde_json::json!({
                 "passed": false,
-                "summary": "workflow checks failed",
+                "summary": "workflow tests failed",
                 "commands": [{
                     "command": ["cargo", "fmt", "--check"],
                     "status_code": 1,
@@ -58436,12 +58462,12 @@ fn reworkable_checks_blocked_task(root: &Utf8Path) -> RecentTask {
         .unwrap();
     store
         .write_question(
-            "checks",
+            "tests",
             &serde_json::json!({
                 "task_id": metadata.id,
-                "step_id": "checks",
-                "question": "workflow checks failed",
-                "presentation": {"kind": "checkpoint", "step": "checks"},
+                "step_id": "tests",
+                "question": "workflow tests failed",
+                "presentation": {"kind": "checkpoint", "step": "tests"},
                 "options": [],
                 "output_schema": {"type": "object"}
             }),
@@ -58599,7 +58625,7 @@ fn stale_head_blocked_task(root: &Utf8Path) -> RecentTask {
 }
 
 fn lifecycle_refresh_scope_blocked_task(root: &Utf8Path) -> RecentTask {
-    let mut run = reworkable_checks_blocked_task(root);
+    let mut run = reworkable_tests_blocked_task(root);
     run.metadata.workflow_id = "lifecycle refresh scope blocked".to_owned();
     run.metadata.title = "lifecycle refresh scope blocked".to_owned();
     run.metadata.prompt = "lifecycle refresh scope blocked".to_owned();
@@ -58609,7 +58635,7 @@ fn lifecycle_refresh_scope_blocked_task(root: &Utf8Path) -> RecentTask {
         })
         .unwrap();
     run.metadata
-        .update_step("checks", |step| {
+        .update_step("tests", |step| {
             step.error = Some(
                 "conflict resolver edited paths outside original patch scope: stray.txt".to_owned(),
             );
@@ -58620,7 +58646,7 @@ fn lifecycle_refresh_scope_blocked_task(root: &Utf8Path) -> RecentTask {
     store
         .write_patch_artifacts("implement", "diff --git a/README.md b/README.md\n")
         .unwrap();
-    store.remove_question("checks").unwrap();
+    store.remove_question("tests").unwrap();
     run.metadata = store.read_metadata().unwrap();
     run
 }
@@ -58687,11 +58713,11 @@ fn live_answer_channel_closed_blocked_task(root: &Utf8Path) -> RecentTask {
 }
 
 fn reworkable_git_conflict_blocked_task(root: &Utf8Path) -> RecentTask {
-    use crate::workflows::types::{CommitMessage, RunChecksResult, Step, ToolSpec};
+    use crate::workflows::types::{CommitMessage, RunTestsResult, Step, ToolSpec};
 
-    let checks = Step::tool::<RunChecksResult>(
-        "checks",
-        ToolSpec::RunChecks {
+    let tests = Step::tool::<RunTestsResult>(
+        "tests",
+        ToolSpec::RunTests {
             commands: Vec::new(),
         },
         Vec::new(),
@@ -58701,15 +58727,15 @@ fn reworkable_git_conflict_blocked_task(root: &Utf8Path) -> RecentTask {
     let mut git = Step::tool::<CommitMessage>(
         "git",
         ToolSpec::Git {
-            checks_step: "checks".to_owned(),
+            tests_step: "tests".to_owned(),
             commands: Vec::new(),
         },
-        vec!["checks".to_owned()],
+        vec!["tests".to_owned()],
         StepMode::Mutating,
     )
     .unwrap();
     git.prompt_catalog_id = "workflow.plan_implement_review.git".to_owned();
-    let graph = WorkflowGraph::new(vec![checks, git]).unwrap();
+    let graph = WorkflowGraph::new(vec![tests, git]).unwrap();
     let mut metadata = TaskMetadata::new(
         "git conflict blocked",
         root.to_path_buf(),
@@ -58726,14 +58752,14 @@ fn reworkable_git_conflict_blocked_task(root: &Utf8Path) -> RecentTask {
     metadata.graph = Some(graph);
     metadata.steps = vec![
         StepTaskMetadata {
-            id: "checks".to_owned(),
+            id: "tests".to_owned(),
             harness: None,
             mode: StepMode::ReadOnly,
             status: StepStatus::Completed,
             pending_question: None,
             attempts: 1,
             worktree: None,
-            artifact: Some("artifacts/checks.json".to_owned()),
+            artifact: Some("artifacts/tests.json".to_owned()),
             patch: None,
             auxiliary_artifacts: Vec::new(),
             warnings: Vec::new(),
@@ -58774,10 +58800,10 @@ fn reworkable_git_conflict_blocked_task(root: &Utf8Path) -> RecentTask {
     let store = ArtifactStore::create(root, &metadata).unwrap();
     store
         .write_artifact(
-            "checks",
+            "tests",
             &serde_json::json!({
                 "passed": true,
-                "summary": "checks passed",
+                "summary": "tests passed",
                 "commands": []
             }),
             &serde_json::json!({"type": "object"}),
@@ -59950,14 +59976,14 @@ fn onboarding_popup_height(app: &TuiApp) -> u16 {
     onboarding_body_hit(app).body_area.height.saturating_add(8)
 }
 
-fn numbered_check_commands(count: usize) -> Vec<Vec<String>> {
+fn numbered_test_commands(count: usize) -> Vec<Vec<String>> {
     (1..=count)
         .map(|index| vec!["check".to_owned(), format!("{index:02}")])
         .collect()
 }
 
-fn check_command_progress_result(command: Vec<String>, success: bool) -> CheckCommandResult {
-    CheckCommandResult {
+fn test_command_progress_result(command: Vec<String>, success: bool) -> TestCommandResult {
+    TestCommandResult {
         command,
         status_code: Some(if success { 0 } else { 1 }),
         success,
@@ -60714,7 +60740,7 @@ async fn receive_tui_message(rx: &mut mpsc::UnboundedReceiver<TuiMessage>) -> Tu
         .expect("TUI message channel closed")
 }
 
-async fn receive_and_handle_onboarding_verification_finished(
+async fn receive_and_handle_onboarding_test_run_finished(
     app: &mut TuiApp,
     rx: &mut mpsc::UnboundedReceiver<TuiMessage>,
 ) {
@@ -60722,7 +60748,7 @@ async fn receive_and_handle_onboarding_verification_finished(
         let message = receive_tui_message(rx).await;
         let finished = matches!(
             message,
-            TuiMessage::Onboarding(TuiOnboardingMessage::VerificationFinished { .. })
+            TuiMessage::Onboarding(TuiOnboardingMessage::TestRunFinished { .. })
         );
         app.handle_tui_message(message);
         if finished {
@@ -60744,8 +60770,8 @@ async fn wait_for_fake_calls(fake: &Arc<FakeHarnessAdapter>, expected: usize) {
     );
 }
 
-fn passing_onboarding_check_command(root: &Utf8Path, name: &str) -> Vec<String> {
-    write_onboarding_check_script(
+fn passing_onboarding_test_command(root: &Utf8Path, name: &str) -> Vec<String> {
+    write_onboarding_test_script(
         root,
         name,
         r#"@echo off
@@ -60758,8 +60784,8 @@ exit 0
     )
 }
 
-fn long_running_onboarding_check_command(root: &Utf8Path, name: &str) -> Vec<String> {
-    write_onboarding_check_script(
+fn long_running_onboarding_test_command(root: &Utf8Path, name: &str) -> Vec<String> {
+    write_onboarding_test_script(
         root,
         name,
         r#"@echo off
@@ -60776,8 +60802,8 @@ exit 0
     )
 }
 
-fn failing_onboarding_check_command(root: &Utf8Path, name: &str) -> Vec<String> {
-    write_onboarding_check_script(
+fn failing_onboarding_test_command(root: &Utf8Path, name: &str) -> Vec<String> {
+    write_onboarding_test_script(
         root,
         name,
         r#"@echo off
@@ -60792,7 +60818,7 @@ exit 1
     )
 }
 
-fn relative_onboarding_check_command(root: &Utf8Path, name: &str, pass: bool) -> Vec<String> {
+fn relative_onboarding_test_command(root: &Utf8Path, name: &str, pass: bool) -> Vec<String> {
     if cfg!(windows) {
         let file_name = format!("{name}.cmd");
         let body = if pass {
@@ -60814,7 +60840,7 @@ fn relative_onboarding_check_command(root: &Utf8Path, name: &str, pass: bool) ->
     }
 }
 
-fn write_onboarding_check_script(
+fn write_onboarding_test_script(
     root: &Utf8Path,
     name: &str,
     windows_body: &str,

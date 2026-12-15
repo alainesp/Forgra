@@ -1,18 +1,17 @@
 use super::*;
 
 use crate::harness_config::ForgraConfig;
-use crate::task_checks::{
-    CheckCommandProgress, CheckFailurePolicy, CheckRunOptions, DEFAULT_CHECK_TIMEOUT,
-    run_check_commands,
+use crate::task_tests::{
+    DEFAULT_TEST_TIMEOUT, TestCommandProgress, TestFailurePolicy, TestRunOptions, run_test_commands,
 };
-use crate::workflows::types::CheckCommandResult;
+use crate::workflows::types::TestCommandResult;
 use time::format_description::well_known::Rfc3339;
 
 const PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID: &str = "plan_implement_review";
 const ASK_WORKFLOW_ID: &str = "ask";
-const CHECKS_STEP_ID: &str = "checks";
+const TESTS_STEP_ID: &str = "tests";
 const ONBOARDING_DETECTION_STEP_ID: &str = "onboarding_project_detection";
-const ONBOARDING_REPAIR_STEP_ID: &str = "onboarding_check_command_repair";
+const ONBOARDING_REPAIR_STEP_ID: &str = "onboarding_test_command_repair";
 const ONBOARDING_DETECTION_TIMEOUT: Duration = Duration::ZERO;
 const ONBOARDING_VISIBLE_WORKFLOWS: [&str; 2] =
     [ASK_WORKFLOW_ID, PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID];
@@ -24,40 +23,40 @@ const ONBOARDING_FOOTER_HEIGHT: u16 = 1;
 const ONBOARDING_SEPARATOR_ROWS: u16 = 2;
 const ONBOARDING_TITLE: &str = "Onboarding";
 const ONBOARDING_REASON_WRAP_COLUMNS: usize = 88;
-const ONBOARDING_VERIFICATION_STOPPED_MESSAGE: &str = "verification stopped";
+const ONBOARDING_TEST_RUN_STOPPED_MESSAGE: &str = "test run stopped";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OnboardingStep {
     Setup,
-    Checks,
+    Tests,
 }
 
 impl OnboardingStep {
     fn next(self) -> Self {
         match self {
-            Self::Setup => Self::Checks,
-            Self::Checks => Self::Checks,
+            Self::Setup => Self::Tests,
+            Self::Tests => Self::Tests,
         }
     }
 
     fn previous(self) -> Self {
         match self {
             Self::Setup => Self::Setup,
-            Self::Checks => Self::Setup,
+            Self::Tests => Self::Setup,
         }
     }
 
     fn title(self) -> &'static str {
         match self {
             Self::Setup => "Setup",
-            Self::Checks => "Project Checks",
+            Self::Tests => "Project Tests",
         }
     }
 
     fn ordinal(self) -> u8 {
         match self {
             Self::Setup => 1,
-            Self::Checks => 2,
+            Self::Tests => 2,
         }
     }
 }
@@ -171,51 +170,51 @@ pub(super) struct ProjectDetectionResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OnboardingVerificationPhase {
-    InitialChecks,
+pub(super) enum OnboardingTestRunPhase {
+    InitialTests,
     CargoTestFallback,
     HarnessRepair,
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct OnboardingVerificationOutcome {
-    pub(super) phase: OnboardingVerificationPhase,
+pub(super) struct OnboardingTestRunOutcome {
+    pub(super) phase: OnboardingTestRunPhase,
     pub(super) commands: Vec<Vec<String>>,
-    pub(super) result: Option<RunChecksResult>,
-    pub(super) initial_result: Option<RunChecksResult>,
+    pub(super) result: Option<RunTestsResult>,
+    pub(super) initial_result: Option<RunTestsResult>,
     pub(super) error: Option<String>,
 }
 
-impl OnboardingVerificationOutcome {
+impl OnboardingTestRunOutcome {
     fn passed(&self) -> bool {
         self.error.is_none() && self.result.as_ref().is_some_and(|result| result.passed)
     }
 }
 
 #[derive(Debug, Clone)]
-pub(super) enum OnboardingVerificationProgress {
+pub(super) enum OnboardingTestRunProgress {
     CommandStarted {
-        phase: OnboardingVerificationPhase,
+        phase: OnboardingTestRunPhase,
         index: usize,
         command: Vec<String>,
     },
     CommandFinished {
-        phase: OnboardingVerificationPhase,
+        phase: OnboardingTestRunPhase,
         index: usize,
-        result: CheckCommandResult,
+        result: TestCommandResult,
     },
     CommandErrored {
-        phase: OnboardingVerificationPhase,
+        phase: OnboardingTestRunPhase,
         index: usize,
         command: Vec<String>,
         error: String,
     },
     RepairStarted {
-        result: Option<RunChecksResult>,
+        result: Option<RunTestsResult>,
         error: Option<String>,
     },
     RevisedCommandsReady {
-        phase: OnboardingVerificationPhase,
+        phase: OnboardingTestRunPhase,
         commands: Vec<Vec<String>>,
     },
 }
@@ -229,18 +228,18 @@ pub(super) enum OnboardingCommandStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct CheckCommandRepairResult {
+struct TestCommandRepairResult {
     commands: Vec<Vec<String>>,
     #[serde(default)]
     rationale: String,
 }
 
-struct OnboardingInitialCheckFailure {
-    result: Option<RunChecksResult>,
+struct OnboardingInitialTestFailure {
+    result: Option<RunTestsResult>,
     error: Option<String>,
 }
 
-struct OnboardingVerificationContext {
+struct OnboardingTestRunContext {
     base: Utf8PathBuf,
     primary_harness: HarnessKind,
     harness_options: HarnessOptions,
@@ -263,17 +262,17 @@ pub(super) struct OnboardingWizard {
     pub(super) detection_cancellation_token: Option<CancellationToken>,
     pub(super) detection_result: ProjectDetectionResult,
     pub(super) detection_warning: Option<String>,
-    pub(super) check_commands: Vec<Vec<String>>,
+    pub(super) test_commands: Vec<Vec<String>>,
     pub(super) selected_command: usize,
     pub(super) editing_command: Option<String>,
     pub(super) body_scroll: usize,
-    pub(super) verification_pending: bool,
-    pub(super) verification_request_id: u64,
-    pub(super) verification_cancellation_token: Option<CancellationToken>,
-    pub(super) verification_phase: Option<OnboardingVerificationPhase>,
-    pub(super) verification_command_statuses: Vec<OnboardingCommandStatus>,
-    pub(super) last_check_result: Option<RunChecksResult>,
-    pub(super) verification_error: Option<String>,
+    pub(super) test_run_pending: bool,
+    pub(super) test_run_request_id: u64,
+    pub(super) test_run_cancellation_token: Option<CancellationToken>,
+    pub(super) test_run_phase: Option<OnboardingTestRunPhase>,
+    pub(super) test_run_command_statuses: Vec<OnboardingCommandStatus>,
+    pub(super) last_test_result: Option<RunTestsResult>,
+    pub(super) test_run_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -316,19 +315,19 @@ impl OnboardingWizard {
             detection_started: false,
             detection_request_id: 0,
             detection_cancellation_token: None,
-            check_commands: fallback.commands.clone(),
+            test_commands: fallback.commands.clone(),
             detection_result: fallback,
             detection_warning: None,
             selected_command: 0,
             editing_command: None,
             body_scroll: 0,
-            verification_pending: false,
-            verification_request_id: 0,
-            verification_cancellation_token: None,
-            verification_phase: None,
-            verification_command_statuses: Vec::new(),
-            last_check_result: None,
-            verification_error: None,
+            test_run_pending: false,
+            test_run_request_id: 0,
+            test_run_cancellation_token: None,
+            test_run_phase: None,
+            test_run_command_statuses: Vec::new(),
+            last_test_result: None,
+            test_run_error: None,
         };
         if let Some(report) = doctor_report {
             wizard.apply_doctor_report(report);
@@ -388,11 +387,11 @@ impl OnboardingWizard {
     fn apply_enabled(&self) -> bool {
         self.enabled_primary_harness_exists()
             && self
-                .check_commands
+                .test_commands
                 .iter()
                 .all(|command| valid_command(command))
             && !self.detection_pending
-            && !self.verification_pending
+            && !self.test_run_pending
             && self.editing_command.is_none()
     }
 
@@ -440,16 +439,16 @@ impl OnboardingWizard {
     fn clamp_selected_command(&mut self) {
         self.selected_command = self
             .selected_command
-            .min(self.check_commands.len().saturating_sub(1));
+            .min(self.test_commands.len().saturating_sub(1));
     }
 
-    fn replace_check_commands(&mut self, commands: Vec<Vec<String>>) {
-        self.check_commands = commands;
+    fn replace_test_commands(&mut self, commands: Vec<Vec<String>>) {
+        self.test_commands = commands;
         self.clamp_selected_command();
     }
 
     fn set_detection_result(&mut self, result: ProjectDetectionResult) {
-        self.replace_check_commands(result.commands.clone());
+        self.replace_test_commands(result.commands.clone());
         self.detection_result = result;
     }
 
@@ -457,19 +456,19 @@ impl OnboardingWizard {
         &mut self,
         fallback: ProjectDetectionResult,
         detection_request_id: u64,
-        verification_request_id: u64,
+        test_run_request_id: u64,
     ) {
         self.cancel_detection_token();
-        self.cancel_verification_token();
+        self.cancel_test_run_token();
         self.detection_request_id = detection_request_id;
         self.detection_pending = false;
         self.detection_started = false;
         self.detection_warning = None;
         self.set_detection_result(fallback);
-        self.verification_request_id = verification_request_id;
-        self.verification_pending = false;
-        self.verification_phase = None;
-        self.clear_verification_feedback();
+        self.test_run_request_id = test_run_request_id;
+        self.test_run_pending = false;
+        self.test_run_phase = None;
+        self.clear_test_run_feedback();
         self.reset_body_scroll();
     }
 
@@ -481,19 +480,19 @@ impl OnboardingWizard {
         self.detection_warning =
             Some("Defaults detection stopped; using local commands.".to_owned());
         self.set_detection_result(fallback);
-        self.clear_verification_feedback();
+        self.clear_test_run_feedback();
         self.reset_body_scroll();
     }
 
-    fn stop_verification(&mut self, request_id: u64) {
-        self.cancel_verification_token();
-        self.verification_request_id = request_id;
-        self.verification_pending = false;
-        self.verification_phase = None;
-        self.last_check_result = None;
-        self.verification_error = Some(ONBOARDING_VERIFICATION_STOPPED_MESSAGE.to_owned());
-        self.verification_command_statuses.clear();
-        self.step = OnboardingStep::Checks;
+    fn stop_test_run(&mut self, request_id: u64) {
+        self.cancel_test_run_token();
+        self.test_run_request_id = request_id;
+        self.test_run_pending = false;
+        self.test_run_phase = None;
+        self.last_test_result = None;
+        self.test_run_error = Some(ONBOARDING_TEST_RUN_STOPPED_MESSAGE.to_owned());
+        self.test_run_command_statuses.clear();
+        self.step = OnboardingStep::Tests;
         self.clamp_selected_command();
     }
 
@@ -511,7 +510,7 @@ impl OnboardingWizard {
     ) {
         self.set_detection_result(fallback);
         self.reset_body_scroll();
-        self.clear_verification_feedback();
+        self.clear_test_run_feedback();
         self.detection_request_id = request_id;
         self.cancel_detection_token();
         self.detection_cancellation_token = Some(cancellation_token);
@@ -525,7 +524,7 @@ impl OnboardingWizard {
         self.detection_pending = false;
         self.detection_warning = None;
         self.set_detection_result(result);
-        self.clear_verification_feedback();
+        self.clear_test_run_feedback();
         self.reset_body_scroll();
     }
 
@@ -535,15 +534,15 @@ impl OnboardingWizard {
         }
     }
 
-    fn cancel_verification_token(&mut self) {
-        if let Some(token) = self.verification_cancellation_token.take() {
+    fn cancel_test_run_token(&mut self) {
+        if let Some(token) = self.test_run_cancellation_token.take() {
             token.cancel();
         }
     }
 
     fn cancel_pending_tokens(&mut self) {
         self.cancel_detection_token();
-        self.cancel_verification_token();
+        self.cancel_test_run_token();
     }
 
     fn toggle_selected_harness(&mut self) -> bool {
@@ -588,16 +587,16 @@ impl OnboardingWizard {
     }
 
     fn move_selected_command(&mut self, delta: isize) {
-        if self.check_commands.is_empty() {
+        if self.test_commands.is_empty() {
             self.selected_command = 0;
             return;
         }
         self.selected_command =
-            offset_index(self.selected_command, self.check_commands.len(), delta);
+            offset_index(self.selected_command, self.test_commands.len(), delta);
     }
 
     fn ensure_selected_command_visible(&mut self, viewport_height: u16, max_scroll: usize) {
-        if self.step != OnboardingStep::Checks || self.check_commands.is_empty() {
+        if self.step != OnboardingStep::Tests || self.test_commands.is_empty() {
             self.clamp_body_scroll(max_scroll);
             return;
         }
@@ -610,13 +609,13 @@ impl OnboardingWizard {
         viewport_height: u16,
         max_scroll: usize,
     ) {
-        if self.step != OnboardingStep::Checks || self.check_commands.is_empty() {
+        if self.step != OnboardingStep::Tests || self.test_commands.is_empty() {
             self.clamp_body_scroll(max_scroll);
             return;
         }
         let viewport = usize::from(viewport_height.max(1));
         let command_row = onboarding_command_body_offset(self)
-            .saturating_add(command_index.min(self.check_commands.len() - 1));
+            .saturating_add(command_index.min(self.test_commands.len() - 1));
         if command_row < self.body_scroll {
             self.body_scroll = command_row;
         } else if command_row >= self.body_scroll.saturating_add(viewport) {
@@ -625,23 +624,23 @@ impl OnboardingWizard {
         self.clamp_body_scroll(max_scroll);
     }
 
-    fn reset_verification_command_statuses(&mut self) {
-        self.verification_command_statuses =
-            vec![OnboardingCommandStatus::NotStarted; self.check_commands.len()];
+    fn reset_test_run_command_statuses(&mut self) {
+        self.test_run_command_statuses =
+            vec![OnboardingCommandStatus::NotStarted; self.test_commands.len()];
     }
 
-    fn set_verification_command_status(&mut self, index: usize, status: OnboardingCommandStatus) {
-        if self.verification_command_statuses.len() != self.check_commands.len() {
-            self.reset_verification_command_statuses();
+    fn set_test_run_command_status(&mut self, index: usize, status: OnboardingCommandStatus) {
+        if self.test_run_command_statuses.len() != self.test_commands.len() {
+            self.reset_test_run_command_statuses();
         }
-        if let Some(slot) = self.verification_command_statuses.get_mut(index) {
+        if let Some(slot) = self.test_run_command_statuses.get_mut(index) {
             *slot = status;
         }
     }
 
     fn start_editing_selected_command(&mut self) {
         let value = self
-            .check_commands
+            .test_commands
             .get(self.selected_command)
             .map(|command| command_line(command))
             .unwrap_or_default();
@@ -649,14 +648,14 @@ impl OnboardingWizard {
     }
 
     fn start_adding_command(&mut self) {
-        self.selected_command = self.check_commands.len();
+        self.selected_command = self.test_commands.len();
         self.editing_command = Some(String::new());
     }
 
     fn delete_selected_command(&mut self) {
-        if self.selected_command < self.check_commands.len() {
-            self.check_commands.remove(self.selected_command);
-            self.clear_verification_feedback();
+        if self.selected_command < self.test_commands.len() {
+            self.test_commands.remove(self.selected_command);
+            self.clear_test_run_feedback();
             self.clamp_selected_command();
         }
     }
@@ -667,16 +666,16 @@ impl OnboardingWizard {
         };
         let command = parse_command_line(&value)?;
         if !command.is_empty() {
-            if self.selected_command < self.check_commands.len() {
-                self.check_commands[self.selected_command] = command;
+            if self.selected_command < self.test_commands.len() {
+                self.test_commands[self.selected_command] = command;
             } else {
-                self.check_commands.push(command);
-                self.selected_command = self.check_commands.len().saturating_sub(1);
+                self.test_commands.push(command);
+                self.selected_command = self.test_commands.len().saturating_sub(1);
             }
-            self.clear_verification_feedback();
-        } else if self.selected_command < self.check_commands.len() {
-            self.check_commands.remove(self.selected_command);
-            self.clear_verification_feedback();
+            self.clear_test_run_feedback();
+        } else if self.selected_command < self.test_commands.len() {
+            self.test_commands.remove(self.selected_command);
+            self.clear_test_run_feedback();
             self.clamp_selected_command();
         }
         Ok(())
@@ -687,117 +686,117 @@ impl OnboardingWizard {
         self.clamp_selected_command();
     }
 
-    fn reset_verification_feedback_for_start(&mut self) {
-        self.last_check_result = None;
-        self.verification_error = None;
-        self.reset_verification_command_statuses();
+    fn reset_test_run_feedback_for_start(&mut self) {
+        self.last_test_result = None;
+        self.test_run_error = None;
+        self.reset_test_run_command_statuses();
     }
 
-    fn clear_verification_feedback(&mut self) {
-        self.last_check_result = None;
-        self.verification_error = None;
-        self.verification_command_statuses.clear();
-        if !self.verification_pending {
-            self.verification_phase = None;
+    fn clear_test_run_feedback(&mut self) {
+        self.last_test_result = None;
+        self.test_run_error = None;
+        self.test_run_command_statuses.clear();
+        if !self.test_run_pending {
+            self.test_run_phase = None;
         }
     }
 
-    fn start_verification(&mut self, request_id: u64, cancellation_token: CancellationToken) {
-        self.verification_request_id = request_id;
-        self.cancel_verification_token();
-        self.verification_cancellation_token = Some(cancellation_token);
-        self.verification_pending = true;
-        self.verification_phase = Some(OnboardingVerificationPhase::InitialChecks);
-        self.reset_verification_feedback_for_start();
-        self.step = OnboardingStep::Checks;
+    fn start_test_run(&mut self, request_id: u64, cancellation_token: CancellationToken) {
+        self.test_run_request_id = request_id;
+        self.cancel_test_run_token();
+        self.test_run_cancellation_token = Some(cancellation_token);
+        self.test_run_pending = true;
+        self.test_run_phase = Some(OnboardingTestRunPhase::InitialTests);
+        self.reset_test_run_feedback_for_start();
+        self.step = OnboardingStep::Tests;
     }
 
-    fn handle_verification_progress(
+    fn handle_test_run_progress(
         &mut self,
-        progress: OnboardingVerificationProgress,
+        progress: OnboardingTestRunProgress,
         viewport: OnboardingBodyViewport,
     ) {
-        self.step = OnboardingStep::Checks;
+        self.step = OnboardingStep::Tests;
         match progress {
-            OnboardingVerificationProgress::CommandStarted {
+            OnboardingTestRunProgress::CommandStarted {
                 phase,
                 index,
                 command: _command,
             } => {
-                self.verification_phase = Some(phase);
-                self.set_verification_command_status(index, OnboardingCommandStatus::Running);
+                self.test_run_phase = Some(phase);
+                self.set_test_run_command_status(index, OnboardingCommandStatus::Running);
                 self.ensure_command_index_visible(
                     index,
                     viewport.viewport_height,
                     viewport.max_scroll,
                 );
             }
-            OnboardingVerificationProgress::CommandFinished {
+            OnboardingTestRunProgress::CommandFinished {
                 phase,
                 index,
                 result,
             } => {
-                self.verification_phase = Some(phase);
+                self.test_run_phase = Some(phase);
                 let status = if result.success {
                     OnboardingCommandStatus::Success
                 } else {
                     OnboardingCommandStatus::Failed
                 };
-                self.set_verification_command_status(index, status);
+                self.set_test_run_command_status(index, status);
             }
-            OnboardingVerificationProgress::CommandErrored {
+            OnboardingTestRunProgress::CommandErrored {
                 phase,
                 index,
                 command: _command,
                 error: _error,
             } => {
-                self.verification_phase = Some(phase);
-                self.set_verification_command_status(index, OnboardingCommandStatus::Failed);
+                self.test_run_phase = Some(phase);
+                self.set_test_run_command_status(index, OnboardingCommandStatus::Failed);
             }
-            OnboardingVerificationProgress::RepairStarted {
+            OnboardingTestRunProgress::RepairStarted {
                 result,
                 error: _error,
             } => {
-                self.verification_phase = Some(OnboardingVerificationPhase::HarnessRepair);
+                self.test_run_phase = Some(OnboardingTestRunPhase::HarnessRepair);
                 if let Some(result) = result {
-                    self.verification_command_statuses =
-                        onboarding_statuses_from_result(&self.check_commands, &result);
-                    self.last_check_result = Some(result);
+                    self.test_run_command_statuses =
+                        onboarding_statuses_from_result(&self.test_commands, &result);
+                    self.last_test_result = Some(result);
                 }
             }
-            OnboardingVerificationProgress::RevisedCommandsReady { phase, commands } => {
-                self.verification_phase = Some(phase);
-                self.replace_check_commands(commands);
-                self.last_check_result = None;
-                self.verification_error = None;
-                self.reset_verification_command_statuses();
+            OnboardingTestRunProgress::RevisedCommandsReady { phase, commands } => {
+                self.test_run_phase = Some(phase);
+                self.replace_test_commands(commands);
+                self.last_test_result = None;
+                self.test_run_error = None;
+                self.reset_test_run_command_statuses();
                 self.reset_body_scroll();
             }
         }
     }
 
-    fn finish_verification(&mut self, outcome: &OnboardingVerificationOutcome) {
-        self.verification_cancellation_token = None;
-        self.verification_pending = false;
-        self.verification_phase = Some(outcome.phase);
-        self.last_check_result =
+    fn finish_test_run(&mut self, outcome: &OnboardingTestRunOutcome) {
+        self.test_run_cancellation_token = None;
+        self.test_run_pending = false;
+        self.test_run_phase = Some(outcome.phase);
+        self.last_test_result =
             onboarding_result_matching_commands(&outcome.commands, outcome).cloned();
-        self.verification_error = outcome.error.clone();
-        if outcome.phase != OnboardingVerificationPhase::InitialChecks {
-            self.replace_check_commands(outcome.commands.clone());
+        self.test_run_error = outcome.error.clone();
+        if outcome.phase != OnboardingTestRunPhase::InitialTests {
+            self.replace_test_commands(outcome.commands.clone());
         }
-        if let Some(result) = self.last_check_result.as_ref() {
-            self.verification_command_statuses =
-                onboarding_statuses_from_result(&self.check_commands, result);
-        } else if self.verification_command_statuses.len() != self.check_commands.len()
+        if let Some(result) = self.last_test_result.as_ref() {
+            self.test_run_command_statuses =
+                onboarding_statuses_from_result(&self.test_commands, result);
+        } else if self.test_run_command_statuses.len() != self.test_commands.len()
             || self
-                .verification_command_statuses
+                .test_run_command_statuses
                 .iter()
                 .all(|status| *status == OnboardingCommandStatus::NotStarted)
         {
-            self.verification_command_statuses.clear();
+            self.test_run_command_statuses.clear();
         }
-        self.step = OnboardingStep::Checks;
+        self.step = OnboardingStep::Tests;
     }
 
     fn reveal_first_failed_command(&mut self, viewport: OnboardingBodyViewport) {
@@ -897,7 +896,7 @@ impl TuiApp {
                 return Ok(());
             }
 
-            if onboarding.verification_pending {
+            if onboarding.test_run_pending {
                 return Ok(());
             }
 
@@ -936,7 +935,7 @@ impl TuiApp {
                     }
                     _ => {}
                 },
-                OnboardingStep::Checks => match key.code {
+                OnboardingStep::Tests => match key.code {
                     KeyCode::Up => {
                         onboarding.move_selected_command(-1);
                         onboarding.ensure_selected_command_visible(
@@ -989,16 +988,13 @@ impl TuiApp {
     }
 
     fn stop_pending_onboarding_work(&mut self) -> bool {
-        let (stop_detection, stop_verification) = match &self.onboarding {
-            Some(onboarding) => (
-                onboarding.detection_pending,
-                onboarding.verification_pending,
-            ),
+        let (stop_detection, stop_test_run) = match &self.onboarding {
+            Some(onboarding) => (onboarding.detection_pending, onboarding.test_run_pending),
             None => return false,
         };
         let mut stopped = false;
         let detection_request_id = stop_detection.then(|| self.next_onboarding_request_id());
-        let verification_request_id = stop_verification.then(|| self.next_onboarding_request_id());
+        let test_run_request_id = stop_test_run.then(|| self.next_onboarding_request_id());
         let fallback = stop_detection.then(|| detect_project_locally(&self.base_dir));
         let Some(onboarding) = &mut self.onboarding else {
             return false;
@@ -1007,8 +1003,8 @@ impl TuiApp {
             onboarding.stop_defaults_detection(fallback, request_id);
             stopped = true;
         }
-        if let Some(request_id) = verification_request_id {
-            onboarding.stop_verification(request_id);
+        if let Some(request_id) = test_run_request_id {
+            onboarding.stop_test_run(request_id);
             stopped = true;
         }
         stopped
@@ -1061,9 +1057,9 @@ impl TuiApp {
         }
         let fallback = detect_project_locally(&self.base_dir);
         let detection_request_id = self.next_onboarding_request_id();
-        let verification_request_id = self.next_onboarding_request_id();
+        let test_run_request_id = self.next_onboarding_request_id();
         if let Some(onboarding) = &mut self.onboarding {
-            onboarding.reset_detection(fallback, detection_request_id, verification_request_id);
+            onboarding.reset_detection(fallback, detection_request_id, test_run_request_id);
         }
     }
 
@@ -1082,7 +1078,7 @@ impl TuiApp {
         let Some(onboarding) = self.onboarding.as_ref() else {
             return;
         };
-        if onboarding.step != OnboardingStep::Checks
+        if onboarding.step != OnboardingStep::Tests
             || onboarding.detection_started
             || onboarding.detection_pending
         {
@@ -1137,19 +1133,19 @@ impl TuiApp {
         onboarding.finish_detection(result);
     }
 
-    pub(super) fn handle_onboarding_verification_progress(
+    pub(super) fn handle_onboarding_test_run_progress(
         &mut self,
         request_id: u64,
-        progress: OnboardingVerificationProgress,
+        progress: OnboardingTestRunProgress,
     ) {
         let viewport = self.onboarding_body_viewport(0);
         let Some(onboarding) = &mut self.onboarding else {
             return;
         };
-        if request_id != onboarding.verification_request_id || !onboarding.verification_pending {
+        if request_id != onboarding.test_run_request_id || !onboarding.test_run_pending {
             return;
         }
-        onboarding.handle_verification_progress(progress, viewport);
+        onboarding.handle_test_run_progress(progress, viewport);
     }
 
     pub(super) fn skip_onboarding(&mut self) {
@@ -1195,7 +1191,7 @@ impl TuiApp {
                 return;
             }
             (
-                onboarding.check_commands.clone(),
+                onboarding.test_commands.clone(),
                 onboarding.detection_result.environment_setup.clone(),
             )
         };
@@ -1209,11 +1205,11 @@ impl TuiApp {
         let Some(onboarding) = &mut self.onboarding else {
             return;
         };
-        onboarding.start_verification(request_id, cancellation_token.clone());
+        onboarding.start_test_run(request_id, cancellation_token.clone());
 
         let tx = app_tx.clone();
         let progress_tx = app_tx.clone();
-        let context = OnboardingVerificationContext {
+        let context = OnboardingTestRunContext {
             base: self.base_dir.clone(),
             primary_harness: plan_harness,
             harness_options,
@@ -1222,18 +1218,17 @@ impl TuiApp {
             cancellation_token,
         };
         tokio::spawn(async move {
-            let outcome =
-                verify_onboarding_checks_with_progress(context, commands, move |progress| {
-                    let _ = progress_tx.send(TuiMessage::Onboarding(
-                        TuiOnboardingMessage::VerificationProgress {
-                            request_id,
-                            progress,
-                        },
-                    ));
-                })
-                .await;
+            let outcome = run_onboarding_tests_with_progress(context, commands, move |progress| {
+                let _ = progress_tx.send(TuiMessage::Onboarding(
+                    TuiOnboardingMessage::TestRunProgress {
+                        request_id,
+                        progress,
+                    },
+                ));
+            })
+            .await;
             let _ = tx.send(TuiMessage::Onboarding(
-                TuiOnboardingMessage::VerificationFinished {
+                TuiOnboardingMessage::TestRunFinished {
                     request_id,
                     outcome,
                 },
@@ -1241,10 +1236,10 @@ impl TuiApp {
         });
     }
 
-    pub(super) fn handle_onboarding_verification_finished(
+    pub(super) fn handle_onboarding_test_run_finished(
         &mut self,
         request_id: u64,
-        outcome: OnboardingVerificationOutcome,
+        outcome: OnboardingTestRunOutcome,
     ) {
         let viewport = self.onboarding_body_viewport(0);
         let passed = outcome.passed();
@@ -1253,10 +1248,10 @@ impl TuiApp {
             let Some(onboarding) = &mut self.onboarding else {
                 return;
             };
-            if request_id != onboarding.verification_request_id {
+            if request_id != onboarding.test_run_request_id {
                 return;
             }
-            onboarding.finish_verification(&outcome);
+            onboarding.finish_test_run(&outcome);
             if !passed {
                 onboarding.reveal_first_failed_command(viewport);
             }
@@ -1269,7 +1264,7 @@ impl TuiApp {
             let persist_result = self.persist_onboarding_config(&outcome.commands);
             if let Err(error) = persist_result {
                 self.error_message = Some(error);
-            } else if outcome.phase == OnboardingVerificationPhase::CargoTestFallback {
+            } else if outcome.phase == OnboardingTestRunPhase::CargoTestFallback {
                 self.status_message = Some(
                     "Onboarding saved with cargo test because nextest is unavailable".to_owned(),
                 );
@@ -1403,8 +1398,8 @@ impl TuiApp {
                 spans.push(Span::styled("[P Primary] ", muted));
                 spans.push(Span::styled("[Enter/N Next]", muted));
             }
-            OnboardingStep::Checks => {
-                if onboarding.verification_pending {
+            OnboardingStep::Tests => {
+                if onboarding.test_run_pending {
                     spans.push(Span::styled(
                         "[S Stop] ",
                         Style::default().fg(self.palette.warning),
@@ -1456,7 +1451,7 @@ impl TuiApp {
     fn onboarding_body_lines(&self, onboarding: &OnboardingWizard) -> Vec<Line<'static>> {
         match onboarding.step {
             OnboardingStep::Setup => self.onboarding_setup_lines(onboarding),
-            OnboardingStep::Checks => self.onboarding_checks_lines(onboarding),
+            OnboardingStep::Tests => self.onboarding_tests_lines(onboarding),
         }
     }
 
@@ -1628,16 +1623,16 @@ impl TuiApp {
         lines
     }
 
-    fn onboarding_checks_lines(&self, onboarding: &OnboardingWizard) -> Vec<Line<'static>> {
+    fn onboarding_tests_lines(&self, onboarding: &OnboardingWizard) -> Vec<Line<'static>> {
         let mut lines = self.onboarding_project_detection_lines(onboarding);
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Check Commands",
+            "Test Commands",
             Style::default().add_modifier(Modifier::BOLD),
         )));
-        for (index, command) in onboarding.check_commands.iter().enumerate() {
+        for (index, command) in onboarding.test_commands.iter().enumerate() {
             let selected = index == onboarding.selected_command;
-            let command_selected = selected && !onboarding.verification_pending;
+            let command_selected = selected && !onboarding.test_run_pending;
             let style = if onboarding.detection_pending {
                 self.palette.muted_style()
             } else if command_selected {
@@ -1657,7 +1652,7 @@ impl TuiApp {
             spans.push(Span::styled(command_line(command), style));
             lines.push(Line::from(spans));
         }
-        if onboarding.check_commands.is_empty() {
+        if onboarding.test_commands.is_empty() {
             lines.push(Line::from(Span::styled(
                 "No commands configured",
                 self.palette.muted_style(),
@@ -1670,32 +1665,32 @@ impl TuiApp {
                 Span::styled(value.clone(), Style::default().fg(self.palette.accent)),
             ]));
         }
-        if onboarding.verification_pending {
+        if onboarding.test_run_pending {
             lines.push(Line::from(""));
-            let message = match onboarding.verification_phase {
-                Some(OnboardingVerificationPhase::CargoTestFallback) => {
-                    "nextest unavailable, retrying checks with cargo test...".to_owned()
+            let message = match onboarding.test_run_phase {
+                Some(OnboardingTestRunPhase::CargoTestFallback) => {
+                    "nextest unavailable, retrying tests with cargo test...".to_owned()
                 }
-                Some(OnboardingVerificationPhase::HarnessRepair) => {
+                Some(OnboardingTestRunPhase::HarnessRepair) => {
                     let harness = onboarding
                         .primary_harness
                         .map(|harness| harness.display_name())
                         .unwrap_or("primary harness");
-                    format!("asking {harness} to revise checks and retrying once...")
+                    format!("asking {harness} to revise tests and retrying once...")
                 }
-                _ => "running check commands before saving onboarding...".to_owned(),
+                _ => "running test commands before saving onboarding...".to_owned(),
             };
             lines.push(Line::from(Span::styled(
                 message,
                 Style::default().fg(self.palette.accent),
             )));
-        } else if let Some(error) = &onboarding.verification_error {
+        } else if let Some(error) = &onboarding.test_run_error {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 error.clone(),
                 Style::default().fg(self.palette.warning),
             )));
-        } else if let Some(result) = &onboarding.last_check_result {
+        } else if let Some(result) = &onboarding.last_test_result {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::raw(result.summary.clone())));
         }
@@ -1903,7 +1898,7 @@ fn onboarding_detection_defaults_status(onboarding: &OnboardingWizard) -> String
             .primary_harness
             .map(|harness| harness.display_name())
             .unwrap_or("primary harness");
-        format!("asking {harness} for better check commands...")
+        format!("asking {harness} for better test commands...")
     } else {
         "ready".to_owned()
     }
@@ -2002,24 +1997,24 @@ fn onboarding_command_status(
     index: usize,
     command: &[String],
 ) -> Option<OnboardingCommandStatus> {
-    if onboarding.verification_pending {
+    if onboarding.test_run_pending {
         return Some(
             onboarding
-                .verification_command_statuses
+                .test_run_command_statuses
                 .get(index)
                 .copied()
                 .unwrap_or(OnboardingCommandStatus::NotStarted),
         );
     }
-    if onboarding.verification_command_statuses.len() == onboarding.check_commands.len() {
-        return onboarding.verification_command_statuses.get(index).copied();
+    if onboarding.test_run_command_statuses.len() == onboarding.test_commands.len() {
+        return onboarding.test_run_command_statuses.get(index).copied();
     }
-    if let Some(status) = onboarding.verification_command_statuses.get(index).copied()
+    if let Some(status) = onboarding.test_run_command_statuses.get(index).copied()
         && status != OnboardingCommandStatus::NotStarted
     {
         return Some(status);
     }
-    if let Some(result) = &onboarding.last_check_result
+    if let Some(result) = &onboarding.last_test_result
         && !result.passed
         && let Some(command_result) = result
             .commands
@@ -2038,15 +2033,14 @@ fn onboarding_command_status(
             OnboardingCommandStatus::Failed
         });
     }
-    onboarding.verification_error.as_ref().and_then(|error| {
-        (error != ONBOARDING_VERIFICATION_STOPPED_MESSAGE)
-            .then_some(OnboardingCommandStatus::Failed)
+    onboarding.test_run_error.as_ref().and_then(|error| {
+        (error != ONBOARDING_TEST_RUN_STOPPED_MESSAGE).then_some(OnboardingCommandStatus::Failed)
     })
 }
 
 fn onboarding_statuses_from_result(
     commands: &[Vec<String>],
-    result: &RunChecksResult,
+    result: &RunTestsResult,
 ) -> Vec<OnboardingCommandStatus> {
     commands
         .iter()
@@ -2076,8 +2070,8 @@ fn onboarding_statuses_from_result(
 
 fn onboarding_result_matching_commands<'a>(
     commands: &[Vec<String>],
-    outcome: &'a OnboardingVerificationOutcome,
-) -> Option<&'a RunChecksResult> {
+    outcome: &'a OnboardingTestRunOutcome,
+) -> Option<&'a RunTestsResult> {
     outcome
         .result
         .as_ref()
@@ -2090,7 +2084,7 @@ fn onboarding_result_matching_commands<'a>(
         })
 }
 
-fn onboarding_result_commands_match(commands: &[Vec<String>], result: &RunChecksResult) -> bool {
+fn onboarding_result_commands_match(commands: &[Vec<String>], result: &RunTestsResult) -> bool {
     result.commands.len() == commands.len()
         && result
             .commands
@@ -2101,13 +2095,13 @@ fn onboarding_result_commands_match(commands: &[Vec<String>], result: &RunChecks
 
 fn onboarding_first_failed_command_index(onboarding: &OnboardingWizard) -> Option<usize> {
     onboarding
-        .verification_command_statuses
+        .test_run_command_statuses
         .iter()
         .position(|status| *status == OnboardingCommandStatus::Failed)
         .or_else(|| {
-            onboarding.verification_error.as_ref().and_then(|error| {
-                (error != ONBOARDING_VERIFICATION_STOPPED_MESSAGE
-                    && !onboarding.check_commands.is_empty())
+            onboarding.test_run_error.as_ref().and_then(|error| {
+                (error != ONBOARDING_TEST_RUN_STOPPED_MESSAGE
+                    && !onboarding.test_commands.is_empty())
                 .then_some(0)
             })
         })
@@ -2298,34 +2292,34 @@ fn project_detection_schema() -> serde_json::Value {
     })
 }
 
-async fn verify_onboarding_checks_with_progress<F>(
-    context: OnboardingVerificationContext,
+async fn run_onboarding_tests_with_progress<F>(
+    context: OnboardingTestRunContext,
     commands: Vec<Vec<String>>,
     mut on_progress: F,
-) -> OnboardingVerificationOutcome
+) -> OnboardingTestRunOutcome
 where
-    F: FnMut(OnboardingVerificationProgress),
+    F: FnMut(OnboardingTestRunProgress),
 {
-    let initial = run_onboarding_check_commands(
+    let initial = run_onboarding_test_commands(
         &context.base,
         &commands,
         context.environment_setup.as_ref(),
-        OnboardingVerificationPhase::InitialChecks,
+        OnboardingTestRunPhase::InitialTests,
         &context.cancellation_token,
         &mut on_progress,
     )
     .await;
     match initial {
         Ok(result) if context.cancellation_token.is_cancelled() => {
-            onboarding_verification_stopped_outcome(
-                OnboardingVerificationPhase::InitialChecks,
+            onboarding_test_run_stopped_outcome(
+                OnboardingTestRunPhase::InitialTests,
                 commands,
                 Some(result.clone()),
                 Some(result),
             )
         }
-        Ok(result) if result.passed => OnboardingVerificationOutcome {
-            phase: OnboardingVerificationPhase::InitialChecks,
+        Ok(result) if result.passed => OnboardingTestRunOutcome {
+            phase: OnboardingTestRunPhase::InitialTests,
             commands,
             result: Some(result),
             initial_result: None,
@@ -2333,17 +2327,17 @@ where
         },
         Ok(result) => {
             if context.cancellation_token.is_cancelled() {
-                return onboarding_verification_stopped_outcome(
-                    OnboardingVerificationPhase::InitialChecks,
+                return onboarding_test_run_stopped_outcome(
+                    OnboardingTestRunPhase::InitialTests,
                     commands,
                     Some(result.clone()),
                     Some(result),
                 );
             }
-            repair_and_retry_onboarding_checks(
+            repair_and_retry_onboarding_tests(
                 context,
                 commands,
-                OnboardingInitialCheckFailure {
+                OnboardingInitialTestFailure {
                     result: Some(result),
                     error: None,
                 },
@@ -2356,17 +2350,17 @@ where
             if context.cancellation_token.is_cancelled()
                 || crate::task_runner::is_user_abort_error(&message)
             {
-                return onboarding_verification_stopped_outcome(
-                    OnboardingVerificationPhase::InitialChecks,
+                return onboarding_test_run_stopped_outcome(
+                    OnboardingTestRunPhase::InitialTests,
                     commands,
                     None,
                     None,
                 );
             }
-            repair_and_retry_onboarding_checks(
+            repair_and_retry_onboarding_tests(
                 context,
                 commands,
-                OnboardingInitialCheckFailure {
+                OnboardingInitialTestFailure {
                     result: None,
                     error: Some(message),
                 },
@@ -2377,7 +2371,7 @@ where
     }
 }
 
-fn missing_cargo_nextest(result: &CheckCommandResult) -> bool {
+fn missing_cargo_nextest(result: &TestCommandResult) -> bool {
     !result.success
         && result.status_code == Some(101)
         && result.command.first().is_some_and(|program| {
@@ -2393,18 +2387,18 @@ fn missing_cargo_nextest(result: &CheckCommandResult) -> bool {
             .any(|line| sanitize_plain_text(line).trim() == "error: no such command: `nextest`")
 }
 
-async fn repair_and_retry_onboarding_checks<F>(
-    context: OnboardingVerificationContext,
+async fn repair_and_retry_onboarding_tests<F>(
+    context: OnboardingTestRunContext,
     mut commands: Vec<Vec<String>>,
-    initial_failure: OnboardingInitialCheckFailure,
+    initial_failure: OnboardingInitialTestFailure,
     on_progress: &mut F,
-) -> OnboardingVerificationOutcome
+) -> OnboardingTestRunOutcome
 where
-    F: FnMut(OnboardingVerificationProgress),
+    F: FnMut(OnboardingTestRunProgress),
 {
     if context.cancellation_token.is_cancelled() {
-        return onboarding_verification_stopped_outcome(
-            OnboardingVerificationPhase::InitialChecks,
+        return onboarding_test_run_stopped_outcome(
+            OnboardingTestRunPhase::InitialTests,
             commands,
             initial_failure.result.clone(),
             initial_failure.result.clone(),
@@ -2414,22 +2408,22 @@ where
         .result
         .iter()
         .flat_map(|result| result.commands.iter().enumerate())
-        .filter(|(_, check)| missing_cargo_nextest(check))
+        .filter(|(_, result)| missing_cargo_nextest(result))
         .collect();
     if !missing_nextest.is_empty() {
         // Only the plain run has an unambiguous replacement. Keep aliases and
         // custom selectors intact for the user to review.
         if missing_nextest
             .iter()
-            .any(|(_, check)| check.command[1..] != ["nextest", "run"])
+            .any(|(_, result)| result.command[1..] != ["nextest", "run"])
         {
-            return OnboardingVerificationOutcome {
-                phase: OnboardingVerificationPhase::InitialChecks,
+            return OnboardingTestRunOutcome {
+                phase: OnboardingTestRunPhase::InitialTests,
                 commands,
                 result: initial_failure.result,
                 initial_result: None,
                 error: Some(
-                    "Install cargo-nextest or edit the check to use cargo test.".to_owned(),
+                    "Install cargo-nextest or edit the test command to use cargo test.".to_owned(),
                 ),
             };
         }
@@ -2441,20 +2435,20 @@ where
                 commands[index] = fallback;
             }
         }
-        return retry_onboarding_checks(
+        return retry_onboarding_tests(
             context,
             commands,
             initial_failure.result,
-            OnboardingVerificationPhase::CargoTestFallback,
+            OnboardingTestRunPhase::CargoTestFallback,
             on_progress,
         )
         .await;
     }
-    on_progress(OnboardingVerificationProgress::RepairStarted {
+    on_progress(OnboardingTestRunProgress::RepairStarted {
         result: initial_failure.result.clone(),
         error: initial_failure.error.clone(),
     });
-    let repair_result = repair_onboarding_check_commands(
+    let repair_result = repair_onboarding_test_commands(
         &context,
         &commands,
         initial_failure.result.as_ref(),
@@ -2468,52 +2462,52 @@ where
             if context.cancellation_token.is_cancelled()
                 || crate::task_runner::is_user_abort_error(&message)
             {
-                return onboarding_verification_stopped_outcome(
-                    OnboardingVerificationPhase::HarnessRepair,
+                return onboarding_test_run_stopped_outcome(
+                    OnboardingTestRunPhase::HarnessRepair,
                     commands,
                     initial_failure.result.clone(),
                     initial_failure.result.clone(),
                 );
             }
-            return OnboardingVerificationOutcome {
-                phase: OnboardingVerificationPhase::HarnessRepair,
+            return OnboardingTestRunOutcome {
+                phase: OnboardingTestRunPhase::HarnessRepair,
                 commands,
                 result: initial_failure.result.clone(),
                 initial_result: initial_failure.result.clone(),
-                error: Some(format!("Check command repair failed: {message}")),
+                error: Some(format!("Test command repair failed: {message}")),
             };
         }
     };
-    retry_onboarding_checks(
+    retry_onboarding_tests(
         context,
         repaired_commands,
         initial_failure.result,
-        OnboardingVerificationPhase::HarnessRepair,
+        OnboardingTestRunPhase::HarnessRepair,
         on_progress,
     )
     .await
 }
 
-async fn retry_onboarding_checks(
-    context: OnboardingVerificationContext,
+async fn retry_onboarding_tests(
+    context: OnboardingTestRunContext,
     commands: Vec<Vec<String>>,
-    initial_result: Option<RunChecksResult>,
-    phase: OnboardingVerificationPhase,
-    on_progress: &mut impl FnMut(OnboardingVerificationProgress),
-) -> OnboardingVerificationOutcome {
+    initial_result: Option<RunTestsResult>,
+    phase: OnboardingTestRunPhase,
+    on_progress: &mut impl FnMut(OnboardingTestRunProgress),
+) -> OnboardingTestRunOutcome {
     if context.cancellation_token.is_cancelled() {
-        return onboarding_verification_stopped_outcome(
+        return onboarding_test_run_stopped_outcome(
             phase,
             commands,
             initial_result.clone(),
             initial_result,
         );
     }
-    on_progress(OnboardingVerificationProgress::RevisedCommandsReady {
+    on_progress(OnboardingTestRunProgress::RevisedCommandsReady {
         phase,
         commands: commands.clone(),
     });
-    match run_onboarding_check_commands(
+    match run_onboarding_test_commands(
         &context.base,
         &commands,
         context.environment_setup.as_ref(),
@@ -2524,12 +2518,12 @@ async fn retry_onboarding_checks(
     .await
     {
         Ok(result) if context.cancellation_token.is_cancelled() => {
-            onboarding_verification_stopped_outcome(phase, commands, Some(result), initial_result)
+            onboarding_test_run_stopped_outcome(phase, commands, Some(result), initial_result)
         }
         Ok(result) => {
             let error = (!result.passed)
-                .then(|| concise_check_failure("Revised checks still failed", &result));
-            OnboardingVerificationOutcome {
+                .then(|| concise_test_failure("Revised tests still failed", &result));
+            OnboardingTestRunOutcome {
                 phase,
                 commands,
                 result: Some(result),
@@ -2542,94 +2536,92 @@ async fn retry_onboarding_checks(
             if context.cancellation_token.is_cancelled()
                 || crate::task_runner::is_user_abort_error(&message)
             {
-                onboarding_verification_stopped_outcome(
+                onboarding_test_run_stopped_outcome(
                     phase,
                     commands,
                     initial_result.clone(),
                     initial_result,
                 )
             } else {
-                OnboardingVerificationOutcome {
+                OnboardingTestRunOutcome {
                     phase,
                     commands,
                     result: None,
                     initial_result,
-                    error: Some(format!("Revised check verification failed: {message}")),
+                    error: Some(format!("Revised test run failed: {message}")),
                 }
             }
         }
     }
 }
 
-fn onboarding_verification_stopped_outcome(
-    phase: OnboardingVerificationPhase,
+fn onboarding_test_run_stopped_outcome(
+    phase: OnboardingTestRunPhase,
     commands: Vec<Vec<String>>,
-    result: Option<RunChecksResult>,
-    initial_result: Option<RunChecksResult>,
-) -> OnboardingVerificationOutcome {
-    OnboardingVerificationOutcome {
+    result: Option<RunTestsResult>,
+    initial_result: Option<RunTestsResult>,
+) -> OnboardingTestRunOutcome {
+    OnboardingTestRunOutcome {
         phase,
         commands,
         result,
         initial_result,
-        error: Some(ONBOARDING_VERIFICATION_STOPPED_MESSAGE.to_owned()),
+        error: Some(ONBOARDING_TEST_RUN_STOPPED_MESSAGE.to_owned()),
     }
 }
 
-async fn run_onboarding_check_commands(
+async fn run_onboarding_test_commands(
     base: &Utf8Path,
     commands: &[Vec<String>],
     environment_setup: Option<&ProjectEnvironmentSetup>,
-    phase: OnboardingVerificationPhase,
+    phase: OnboardingTestRunPhase,
     cancellation_token: &CancellationToken,
-    on_progress: &mut impl FnMut(OnboardingVerificationProgress),
-) -> Result<RunChecksResult> {
+    on_progress: &mut impl FnMut(OnboardingTestRunProgress),
+) -> Result<RunTestsResult> {
     let project_environment = project_environment_for_setup(base, environment_setup);
-    let mut options = CheckRunOptions::workflow(DEFAULT_CHECK_TIMEOUT);
-    if phase == OnboardingVerificationPhase::InitialChecks {
+    let mut options = TestRunOptions::workflow(DEFAULT_TEST_TIMEOUT);
+    if phase == OnboardingTestRunPhase::InitialTests {
         // A later launch error must not hide earlier diagnostics used to choose the retry.
-        options.failure_policy = CheckFailurePolicy::RecordFailedCommand;
+        options.failure_policy = TestFailurePolicy::RecordFailedCommand;
     }
-    run_check_commands(
+    run_test_commands(
         base,
         commands,
         cancellation_token,
         &project_environment,
         options,
         |progress| {
-            on_progress(onboarding_verification_progress_from_runner(
-                phase, progress,
-            ));
+            on_progress(onboarding_test_run_progress_from_runner(phase, progress));
             Ok(())
         },
     )
     .await
 }
 
-fn onboarding_verification_progress_from_runner(
-    phase: OnboardingVerificationPhase,
-    progress: CheckCommandProgress,
-) -> OnboardingVerificationProgress {
+fn onboarding_test_run_progress_from_runner(
+    phase: OnboardingTestRunPhase,
+    progress: TestCommandProgress,
+) -> OnboardingTestRunProgress {
     match progress {
-        CheckCommandProgress::Started { index, command } => {
-            OnboardingVerificationProgress::CommandStarted {
+        TestCommandProgress::Started { index, command } => {
+            OnboardingTestRunProgress::CommandStarted {
                 phase,
                 index,
                 command,
             }
         }
-        CheckCommandProgress::Finished { index, result } => {
-            OnboardingVerificationProgress::CommandFinished {
+        TestCommandProgress::Finished { index, result } => {
+            OnboardingTestRunProgress::CommandFinished {
                 phase,
                 index,
                 result,
             }
         }
-        CheckCommandProgress::Errored {
+        TestCommandProgress::Errored {
             index,
             command,
             error,
-        } => OnboardingVerificationProgress::CommandErrored {
+        } => OnboardingTestRunProgress::CommandErrored {
             phase,
             index,
             command,
@@ -2638,16 +2630,15 @@ fn onboarding_verification_progress_from_runner(
     }
 }
 
-async fn repair_onboarding_check_commands(
-    context: &OnboardingVerificationContext,
+async fn repair_onboarding_test_commands(
+    context: &OnboardingTestRunContext,
     commands: &[Vec<String>],
-    failed_result: Option<&RunChecksResult>,
+    failed_result: Option<&RunTestsResult>,
     failure_error: Option<&str>,
 ) -> Result<Vec<Vec<String>>> {
     let project_environment =
         project_environment_for_setup(&context.base, context.environment_setup.as_ref());
-    let prompt =
-        check_command_repair_prompt(&context.base, commands, failed_result, failure_error)?;
+    let prompt = test_command_repair_prompt(&context.base, commands, failed_result, failure_error)?;
     let request = HarnessRequest {
         harness: context.primary_harness,
         harness_role: Some(HarnessRole::WorkflowPlan),
@@ -2657,7 +2648,7 @@ async fn repair_onboarding_check_commands(
         prompt: prompt.clone(),
         image_attachments: Vec::new(),
         cwd: context.base.clone(),
-        output_schema: check_command_repair_schema(),
+        output_schema: test_command_repair_schema(),
         output_format: StepArtifactFormat::Json,
         timeout: ONBOARDING_DETECTION_TIMEOUT,
         mode: StepMode::ReadOnly,
@@ -2670,11 +2661,11 @@ async fn repair_onboarding_check_commands(
         ),
     };
     Ok(
-        crate::structured_output::execute_direct_v2::<CheckCommandRepairResult, _>(
+        crate::structured_output::execute_direct_v2::<TestCommandRepairResult, _>(
             &context.adapters,
             request,
             &prompt,
-            |result| validate_check_command_repair_commands(&result.commands),
+            |result| validate_test_command_repair_commands(&result.commands),
         )
         .await?
         .parsed
@@ -2682,19 +2673,19 @@ async fn repair_onboarding_check_commands(
     )
 }
 
-fn check_command_repair_prompt(
+fn test_command_repair_prompt(
     base: &Utf8Path,
     commands: &[Vec<String>],
-    failed_result: Option<&RunChecksResult>,
+    failed_result: Option<&RunTestsResult>,
     failure_error: Option<&str>,
 ) -> Result<String> {
     let failure_summary = match (failed_result, failure_error) {
-        (Some(result), _) => check_result_prompt_summary(result),
+        (Some(result), _) => test_result_prompt_summary(result),
         (None, Some(error)) => format!("Runner error: {}", truncate_for_prompt(error, 1200)),
-        (None, None) => "Unknown check failure".to_owned(),
+        (None, None) => "Unknown test failure".to_owned(),
     };
     PromptCatalog::load_for_target(base)?.render(
-        "tui.onboarding.check_command_repair",
+        "tui.onboarding.test_command_repair",
         None,
         &crate::prompt_catalog::PromptValues::new()
             .with("target", base.to_string())
@@ -2710,7 +2701,7 @@ fn check_command_repair_prompt(
     )
 }
 
-fn check_command_repair_schema() -> serde_json::Value {
+fn test_command_repair_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
         "required": ["commands"],
@@ -3104,8 +3095,8 @@ fn validate_project_detection_commands(commands: &[Vec<String>]) -> Result<()> {
     validate_onboarding_commands(commands, "project detection")
 }
 
-fn validate_check_command_repair_commands(commands: &[Vec<String>]) -> Result<()> {
-    validate_onboarding_commands(commands, "check command repair")
+fn validate_test_command_repair_commands(commands: &[Vec<String>]) -> Result<()> {
+    validate_onboarding_commands(commands, "test command repair")
 }
 
 fn validate_onboarding_commands(commands: &[Vec<String>], source: &str) -> Result<()> {
@@ -3124,7 +3115,7 @@ fn valid_command(command: &[String]) -> bool {
     !command.is_empty() && command.iter().all(|part| !part.trim().is_empty())
 }
 
-fn concise_check_failure(prefix: &str, result: &RunChecksResult) -> String {
+fn concise_test_failure(prefix: &str, result: &RunTestsResult) -> String {
     let Some(failed) = result.commands.iter().find(|command| !command.success) else {
         return format!("{prefix}: {}", result.summary);
     };
@@ -3142,7 +3133,7 @@ fn concise_check_failure(prefix: &str, result: &RunChecksResult) -> String {
     )
 }
 
-fn check_result_prompt_summary(result: &RunChecksResult) -> String {
+fn test_result_prompt_summary(result: &RunTestsResult) -> String {
     let mut lines = vec![result.summary.clone()];
     for command in &result.commands {
         lines.push(format!(
@@ -3218,7 +3209,7 @@ fn apply_onboarding_workflow_overrides(
     update_workflow_override_node(
         overrides,
         PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID,
-        CHECKS_STEP_ID,
+        TESTS_STEP_ID,
         |node| {
             node.commands = Some(commands.to_vec());
         },
@@ -3298,7 +3289,7 @@ mod tests {
         assert!(!detection.contains("OnboardingProjectDetectionResult V2"));
         assert!(!detection.contains("transport schema"));
 
-        let repair = check_command_repair_prompt(
+        let repair = test_command_repair_prompt(
             &root,
             &[command(["cargo", "test"])],
             None,
@@ -3308,31 +3299,31 @@ mod tests {
         assert!(repair.contains("Return exactly one JSON object"));
         assert!(repair.contains("`commands`"));
         assert!(repair.contains("`rationale`"));
-        assert!(!repair.contains("CheckCommandRepairResult V2"));
+        assert!(!repair.contains("TestCommandRepairResult V2"));
     }
 
     #[test]
     fn missing_nextest_requires_cargos_missing_command_diagnostic() {
-        let mut check = CheckCommandResult {
+        let mut result = TestCommandResult {
             command: command(["cargo", "nextest", "run"]),
             status_code: Some(101),
             success: false,
             stdout: String::new(),
             stderr: "error: no such command: `nextest`\n\nhelp: install cargo-nextest".to_owned(),
         };
-        assert!(missing_cargo_nextest(&check));
-        check.stderr = "\x1b[1m\x1b[91merror\x1b[0m: no such command: `nextest`\r\n".to_owned();
-        assert!(missing_cargo_nextest(&check));
-        check.command[0] = "other".to_owned();
-        assert!(!missing_cargo_nextest(&check));
-        check.command[0] = "cargo".to_owned();
-        check.status_code = Some(100);
-        assert!(!missing_cargo_nextest(&check));
-        check.status_code = Some(101);
-        check.stderr = "error: no such command: `other`\nhelp: try nextest".to_owned();
-        assert!(!missing_cargo_nextest(&check));
-        check.stderr = "error: nextest test run failed".to_owned();
-        assert!(!missing_cargo_nextest(&check));
+        assert!(missing_cargo_nextest(&result));
+        result.stderr = "\x1b[1m\x1b[91merror\x1b[0m: no such command: `nextest`\r\n".to_owned();
+        assert!(missing_cargo_nextest(&result));
+        result.command[0] = "other".to_owned();
+        assert!(!missing_cargo_nextest(&result));
+        result.command[0] = "cargo".to_owned();
+        result.status_code = Some(100);
+        assert!(!missing_cargo_nextest(&result));
+        result.status_code = Some(101);
+        result.stderr = "error: no such command: `other`\nhelp: try nextest".to_owned();
+        assert!(!missing_cargo_nextest(&result));
+        result.stderr = "error: nextest test run failed".to_owned();
+        assert!(!missing_cargo_nextest(&result));
     }
 
     #[test]
@@ -3715,7 +3706,7 @@ mod tests {
             Some(StepAutomationMode::Automatic)
         );
         assert_eq!(
-            overrides[PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID][CHECKS_STEP_ID].commands,
+            overrides[PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID][TESTS_STEP_ID].commands,
             Some(vec![command(["cargo", "test"])])
         );
         assert_eq!(

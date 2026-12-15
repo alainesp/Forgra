@@ -4020,7 +4020,7 @@ fn dashboard_active_task_idle_metadata(
     if !matches!(
         run.metadata.status,
         TaskStatus::Running | TaskStatus::WaitingForDependencies | TaskStatus::WaitingForUser
-    ) || dashboard_running_step_is_run_checks(run)
+    ) || dashboard_running_step_is_run_tests(run)
     {
         return None;
     }
@@ -4039,7 +4039,7 @@ fn dashboard_active_task_idle_metadata(
     ))
 }
 
-fn dashboard_running_step_is_run_checks(run: &RecentTask) -> bool {
+fn dashboard_running_step_is_run_tests(run: &RecentTask) -> bool {
     let Some(graph) = &run.metadata.graph else {
         return false;
     };
@@ -4047,7 +4047,7 @@ fn dashboard_running_step_is_run_checks(run: &RecentTask) -> bool {
         step.status == crate::artifacts::StepStatus::Running
             && matches!(
                 graph.step(&step.id).and_then(Step::tool_spec),
-                Some(ToolSpec::RunChecks { .. })
+                Some(ToolSpec::RunTests { .. })
             )
     })
 }
@@ -4336,13 +4336,13 @@ fn dashboard_step_summaries_for_task_with_projection(
         .map(|id| {
             run.metadata.step(&id).map_or_else(
                 || DashboardStepSummary {
-                    label: compact_name_part(&id, STEP_LABEL_CAP),
+                    label: compact_name_part(step_display_name(&id), STEP_LABEL_CAP),
                     timer: None,
                     cost: None,
                     synthetic_state: None,
                 },
                 |step| DashboardStepSummary {
-                    label: compact_name_part(&step.id, STEP_LABEL_CAP),
+                    label: compact_name_part(step_display_name(&step.id), STEP_LABEL_CAP),
                     timer: dashboard_step_timer(step, missing_completed_at),
                     cost: live
                         .and_then(|steps| steps.get(&step.id))
@@ -6013,15 +6013,15 @@ mod tests {
     }
 
     #[test]
-    fn checks_card_keeps_running_status_and_suppresses_idle_during_run_checks() {
+    fn tests_card_keeps_running_status_and_suppresses_idle_during_run_tests() {
         use crate::artifacts::{StepStatus, StepTaskMetadata};
-        use crate::workflows::types::{RunChecksResult, Step, ToolSpec, WorkflowGraph};
+        use crate::workflows::types::{RunTestsResult, Step, ToolSpec, WorkflowGraph};
 
         let (_temp, root) = crate::test_support::temp_utf8_dir();
-        let mut run = dashboard_test_task(&root, "Checks", TaskStatus::Running);
-        let step = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks { commands: vec![] },
+        let mut run = dashboard_test_task(&root, "Tests", TaskStatus::Running);
+        let step = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests { commands: vec![] },
             vec![],
             StepMode::ReadOnly,
         )
@@ -6033,7 +6033,7 @@ mod tests {
         run.metadata.graph = Some(WorkflowGraph::new(vec![step]).unwrap());
         run.metadata.steps.push(state);
         run.metadata
-            .record_step_execution_start("checks", 1, OffsetDateTime::UNIX_EPOCH);
+            .record_step_execution_start("tests", 1, OffsetDateTime::UNIX_EPOCH);
 
         let now = OffsetDateTime::UNIX_EPOCH + time::Duration::minutes(4);
         let active = dashboard_idle_test_active(Some(OffsetDateTime::UNIX_EPOCH));
@@ -6050,7 +6050,7 @@ mod tests {
         let buffer = render_dashboard_test_buffer(&mut app, 120, 40);
         let rendered = dashboard_buffer_text(&buffer);
         assert!(rendered.contains("RUNNING"), "{rendered}");
-        assert!(!rendered.contains("Waiting for check slot"), "{rendered}");
+        assert!(!rendered.contains("Waiting for test slot"), "{rendered}");
         assert!(!rendered.contains("idle "), "{rendered}");
     }
 

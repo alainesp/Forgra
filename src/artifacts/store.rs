@@ -433,8 +433,20 @@ impl ArtifactStore {
         self.numbered_record_path::<ReviewRework>(index, None)
     }
 
-    pub fn check_rework_path(&self, index: usize) -> Utf8PathBuf {
-        self.numbered_record_path::<CheckRework>(index, None)
+    pub fn test_rework_path(&self, index: usize) -> Result<Utf8PathBuf> {
+        let mut found = None;
+        self.scan_records::<TestRework>(
+            &self.read_metadata()?,
+            false,
+            |_, file_index, path, _| {
+                if file_index == index {
+                    found = Some(path.to_owned());
+                }
+            },
+        )?;
+        Ok(found.unwrap_or_else(|| {
+            task_history_dir(&self.root).join(format!("{}-{index:04}.json", TestRework::PREFIX))
+        }))
     }
 
     pub fn failure_retry_path(&self, index: usize) -> Utf8PathBuf {
@@ -1104,54 +1116,54 @@ impl ArtifactStore {
         })
     }
 
-    pub fn append_check_rework(
+    pub fn append_test_rework(
         &self,
-        check_step: &str,
+        tests_step: &str,
         implement_step: &str,
         feedback: &str,
         automatic: bool,
-    ) -> Result<CheckRework> {
-        validate_step_id(check_step)?;
+    ) -> Result<TestRework> {
+        validate_step_id(tests_step)?;
         validate_step_id(implement_step)?;
-        let checks = self.read_artifact(check_step)?;
-        self.append_check_rework_from_value(check_step, implement_step, feedback, automatic, checks)
+        let tests = self.read_artifact(tests_step)?;
+        self.append_test_rework_from_value(tests_step, implement_step, feedback, automatic, tests)
     }
 
-    pub fn append_check_rework_from_value(
+    pub fn append_test_rework_from_value(
         &self,
-        check_step: &str,
+        tests_step: &str,
         implement_step: &str,
         feedback: &str,
         automatic: bool,
-        checks: Value,
-    ) -> Result<CheckRework> {
-        validate_step_id(check_step)?;
+        tests: Value,
+    ) -> Result<TestRework> {
+        validate_step_id(tests_step)?;
         validate_step_id(implement_step)?;
-        self.append_numbered_json_record(check_step, |index| CheckRework {
+        self.append_numbered_json_record(tests_step, |index| TestRework {
             index,
-            check_step: check_step.to_owned(),
+            tests_step: tests_step.to_owned(),
             implement_step: implement_step.to_owned(),
             feedback: feedback.to_owned(),
             automatic,
-            checks,
+            tests,
             requested_at: OffsetDateTime::now_utc(),
         })
     }
 
-    pub fn latest_check_rework(&self, implement_step: &str) -> Result<Option<CheckRework>> {
+    pub fn latest_test_rework(&self, implement_step: &str) -> Result<Option<TestRework>> {
         validate_step_id(implement_step)?;
-        self.latest_numbered_entry(|rework: &CheckRework| rework.implement_step == implement_step)
+        self.latest_numbered_entry(|rework: &TestRework| rework.implement_step == implement_step)
     }
 
-    pub fn check_reworks_for_step(&self, check_step: &str) -> Result<Vec<CheckRework>> {
-        validate_step_id(check_step)?;
-        self.matching_numbered_entries(|entry: &CheckRework| entry.check_step == check_step)
+    pub fn test_reworks_for_step(&self, tests_step: &str) -> Result<Vec<TestRework>> {
+        validate_step_id(tests_step)?;
+        self.matching_numbered_entries(|entry: &TestRework| entry.tests_step == tests_step)
     }
 
-    pub(crate) fn automatic_check_reworks_with_sequence(
+    pub(crate) fn automatic_test_reworks_with_sequence(
         &self,
-    ) -> Result<Vec<(Option<u32>, CheckRework)>> {
-        self.matching_numbered_entries_with_sequence(|entry: &CheckRework| entry.automatic)
+    ) -> Result<Vec<(Option<u32>, TestRework)>> {
+        self.matching_numbered_entries_with_sequence(|entry: &TestRework| entry.automatic)
     }
 
     pub fn append_failure_retry(
@@ -1481,7 +1493,7 @@ impl ArtifactStore {
     {
         self.with_locked_metadata(|mut metadata| {
             let execution = self.ensure_execution_locked(&mut metadata, step_id, None)?;
-            let index = next_index(self.scan_records::<T>(&metadata, true, |_, _| {})?)?;
+            let index = next_index(self.scan_records::<T>(&metadata, true, |_, _, _, _| {})?)?;
             let record = build(index);
             write_numbered_json(&execution.root(), T::PREFIX, index, &record)?;
             Ok(record)
@@ -1493,7 +1505,7 @@ impl ArtifactStore {
         T: DeserializeOwned + NumberedJsonRecord,
     {
         let mut latest: Option<T> = None;
-        self.scan_records(&self.read_metadata()?, false, |_, record: T| {
+        self.scan_records(&self.read_metadata()?, false, |_, _, _, record: T| {
             if matches(&record)
                 && latest
                     .as_ref()
@@ -1524,11 +1536,15 @@ impl ArtifactStore {
         T: DeserializeOwned + NumberedJsonRecord,
     {
         let mut entries = Vec::new();
-        self.scan_records(&self.read_metadata()?, false, |sequence, record: T| {
-            if matches(&record) {
-                entries.push((sequence, record));
-            }
-        })?;
+        self.scan_records(
+            &self.read_metadata()?,
+            false,
+            |sequence, _, _, record: T| {
+                if matches(&record) {
+                    entries.push((sequence, record));
+                }
+            },
+        )?;
         entries.sort_by_key(|(_, value)| value.index());
         Ok(entries)
     }
@@ -1537,20 +1553,44 @@ impl ArtifactStore {
         &self,
         metadata: &TaskMetadata,
         allocating: bool,
-        mut visit: impl FnMut(Option<u32>, T),
+        mut visit: impl FnMut(Option<u32>, usize, &Utf8Path, T),
     ) -> Result<usize> {
         let mut highest = 0;
+        let mut paths = Vec::new();
+        let mut indexes = HashMap::new();
         for (sequence, dir) in self.numbered_record_dirs(metadata) {
-            let files = scan_numbered_files(&dir, T::PREFIX, allocating, |_, path| {
-                if let Some(record) =
-                    super::json::try_read_json_or_quarantine::<T>(path, "numbered history")?
+            let files = scan_numbered_files(&dir, T::PREFIX, allocating, |index, path| {
+                if T::PREFIX == TestRework::PREFIX
+                    && let Some(other) = indexes.insert(index, path.to_owned())
                 {
-                    highest = highest.max(record.index());
-                    visit(sequence, record);
+                    bail!(
+                        "duplicate test rework index {index} at {} and {}",
+                        other.display(),
+                        path.display()
+                    );
                 }
+                let path = Utf8Path::from_path(path).context("non-UTF-8 history path")?;
+                paths.push((sequence, index, path.to_owned()));
                 Ok(())
             })?;
             highest = highest.max(files);
+        }
+        // Detect collisions before a malformed file can be quarantined.
+        let mut records = HashMap::new();
+        for (sequence, file_index, path) in paths {
+            if let Some(record) = super::json::try_read_json_or_quarantine::<T>(
+                path.as_std_path(),
+                "numbered history",
+            )? {
+                let index = record.index();
+                if T::PREFIX == TestRework::PREFIX
+                    && let Some(other) = records.insert(index, path.clone())
+                {
+                    bail!("duplicate test rework record index {index} at {other} and {path}");
+                }
+                highest = highest.max(index);
+                visit(sequence, file_index, &path, record);
+            }
         }
         Ok(highest)
     }

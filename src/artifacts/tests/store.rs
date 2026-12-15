@@ -83,27 +83,27 @@ fn artifact_store_treats_unmarked_task_directory_as_unknown_without_modifying_it
 }
 
 #[test]
-fn metadata_edits_preserve_historical_check_batches() {
+fn metadata_edits_preserve_historical_test_batches() {
     let (_temp, target) = temp_utf8_dir();
     let mut metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
     let started_at = OffsetDateTime::now_utc();
-    metadata.record_step_execution_start("checks", 1, started_at);
-    metadata.record_step_execution_start("checks", 2, started_at);
+    metadata.record_step_execution_start("tests", 1, started_at);
+    metadata.record_step_execution_start("tests", 2, started_at);
     let store = ArtifactStore::create(&target, &metadata).unwrap();
     let mut saved: Value = read_json(store.metadata_path()).unwrap();
     let batches = json!([{
         "slot_wait_ms": 42, "execution_ms": 108,
         "commands": [{"command": ["cargo", "test"], "started_at": started_at, "duration_ms": 96}]
     }]);
-    saved["step_executions"][0]["check_batches"] = batches.clone();
+    saved["step_executions"][0]["test_batches"] = batches.clone();
     write_json(store.metadata_path(), &saved).unwrap();
 
     store.set_favorite(true).unwrap();
     let rewritten: Value = read_json(store.metadata_path()).unwrap();
-    assert_eq!(rewritten["step_executions"][0]["check_batches"], batches);
+    assert_eq!(rewritten["step_executions"][0]["test_batches"], batches);
     assert!(
         rewritten["step_executions"][1]
-            .get("check_batches")
+            .get("test_batches")
             .is_none()
     );
 }
@@ -633,14 +633,78 @@ fn review_reworks_keep_global_indices_when_filtered_by_implementation() {
 }
 
 #[test]
-fn check_reworks_persist_the_failed_commands_and_automatic_flag() {
+fn mixed_test_reworks_preserve_history_and_block_duplicate_indexes() {
+    let (_temp, store) = temp_store();
+    let history = task_history_dir(store.root());
+    fs::create_dir_all(&history).unwrap();
+    let old = history.join("check-rework-0001.json");
+    write_json(
+        &old,
+        &json!({
+            "index": 3, "check_step": "checks", "implement_step":"implement",
+            "feedback":"old", "automatic":true, "checks":{"passed":false},
+            "requested_at":OffsetDateTime::UNIX_EPOCH
+        }),
+    )
+    .unwrap();
+    assert_eq!(store.test_rework_path(1).unwrap(), old);
+    let saved = store.latest_test_rework("implement").unwrap().unwrap();
+    assert_eq!(saved.tests_step, "checks");
+    let new = serde_json::to_value(saved).unwrap();
+    assert_eq!(new["tests"]["passed"], false);
+    assert!(new.get("check_step").is_none());
+    let append =
+        || store.append_test_rework_from_value("checks", "implement", "new", true, json!({}));
+    assert_eq!(append().unwrap().index, 4);
+    fs::write(history.join("check-rework-0008.json"), "{").unwrap();
+    assert_eq!(
+        store.automatic_test_reworks_with_sequence().unwrap().len(),
+        2
+    );
+    assert_eq!(append().unwrap().index, 9);
+    let canonical = store.test_rework_path(9).unwrap();
+    let collision = history.join("check-rework-0009.json");
+    fs::write(&collision, "{").unwrap();
+    for error in [
+        store.test_rework_path(9).unwrap_err(),
+        append().unwrap_err(),
+        store.latest_test_rework("implement").unwrap_err(),
+    ] {
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(canonical.as_str()) && message.contains(collision.as_str()),
+            "{message}"
+        );
+    }
+    assert_eq!(fs::read_to_string(collision).unwrap(), "{");
+    assert!(canonical.is_file());
+}
+
+#[test]
+fn mixed_test_reworks_lookup_rejects_duplicate_record_indexes() {
+    let (_temp, store) = temp_store();
+    store
+        .append_test_rework_from_value("tests", "implement", "new", true, json!({}))
+        .unwrap();
+    let canonical = store.test_rework_path(1).unwrap();
+    let contents = fs::read(&canonical).unwrap();
+    let history = task_history_dir(store.root());
+    fs::create_dir_all(&history).unwrap();
+    let other = history.join("check-rework-0002.json");
+    fs::write(&other, &contents).unwrap();
+    let error = store.test_rework_path(1).unwrap_err().to_string();
+    assert!(error.contains(canonical.as_str()) && error.contains(other.as_str()));
+    assert_eq!(fs::read(&canonical).unwrap(), contents);
+    assert_eq!(fs::read(&other).unwrap(), contents);
+}
+
+#[test]
+fn test_reworks_persist_the_failed_commands_and_automatic_flag() {
     let (_temp, store) = temp_store();
 
-    store
-        .acquire_execution_for_write("checks", Some(1))
-        .unwrap();
+    store.acquire_execution_for_write("tests", Some(1)).unwrap();
     write_json(
-        store.artifact_path("checks"),
+        store.artifact_path("tests"),
         &json!({
             "passed": false,
             "summary": "failed",
@@ -654,18 +718,18 @@ fn check_reworks_persist_the_failed_commands_and_automatic_flag() {
         }),
     )
     .unwrap();
-    let check_rework = store
-        .append_check_rework("checks", "implement", "fix checks", true)
+    let test_rework = store
+        .append_test_rework("tests", "implement", "fix tests", true)
         .unwrap();
-    assert_eq!(check_rework.index, 1);
-    assert!(check_rework.automatic);
-    assert_eq!(check_rework.checks["commands"][0]["stderr"], "err");
-    let saved = store.latest_check_rework("implement").unwrap().unwrap();
+    assert_eq!(test_rework.index, 1);
+    assert!(test_rework.automatic);
+    assert_eq!(test_rework.tests["commands"][0]["stderr"], "err");
+    let saved = store.latest_test_rework("implement").unwrap().unwrap();
     assert_eq!(saved.index, 1);
     assert!(saved.automatic);
-    assert_eq!(saved.checks, check_rework.checks);
-    assert_eq!(store.check_reworks_for_step("checks").unwrap().len(), 1);
-    assert!(store.check_reworks_for_step("other").unwrap().is_empty());
+    assert_eq!(saved.tests, test_rework.tests);
+    assert_eq!(store.test_reworks_for_step("tests").unwrap().len(), 1);
+    assert!(store.test_reworks_for_step("other").unwrap().is_empty());
 }
 
 #[test]
@@ -852,7 +916,7 @@ fn auxiliary_names_are_validated_before_allocation_and_recovery_evidence_is_pres
         "event-0001.json",
         "revision-10000.json",
         "rework-0001.json",
-        "check-rework-0001.json",
+        "test-rework-0001.json",
     ] {
         assert!(
             store

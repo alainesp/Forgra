@@ -2686,7 +2686,7 @@ mod tests {
     }
 
     #[test]
-    fn implementation_validation_summary_splits_semicolon_checks() {
+    fn implementation_validation_summary_splits_semicolon_tests() {
         let actual = implementation_validation_summary_lines(
             "cargo fmt --check passed; cargo clippy passed; cargo test passed",
         );
@@ -3676,7 +3676,7 @@ fn checkpoint_artifact_text(path: &Utf8Path) -> Option<String> {
 }
 
 fn failure_checkpoint_body_text(run: &RecentTask, step_id: &str, question: &str) -> String {
-    let mut body = format!("Step: {step_id}\n");
+    let mut body = format!("Step: {}\n", step_display_name(step_id));
     if let Some(error) = run
         .metadata
         .step(step_id)

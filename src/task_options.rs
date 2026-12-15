@@ -45,7 +45,8 @@ pub enum StepSkillOverride {
 pub struct TaskOptions {
     step_harness_overrides: BTreeMap<String, StepHarnessOverride>,
     step_automation_overrides: BTreeMap<String, StepAutomationMode>,
-    run_check_commands: BTreeMap<String, Vec<Vec<String>>>,
+    #[serde(alias = "run_check_commands")]
+    run_test_commands: BTreeMap<String, Vec<Vec<String>>>,
     role_overrides: BTreeMap<HarnessRole, HarnessProfile>,
     automation: TaskAutomationMode,
     #[serde(
@@ -71,6 +72,22 @@ pub struct TaskOptions {
 }
 
 impl TaskOptions {
+    pub(crate) fn align_tests_step(&mut self, id: &str) {
+        fn align<T>(map: &mut BTreeMap<String, T>, id: &str, old: &str) {
+            if let Some(value) = map.remove(old) {
+                map.entry(id.to_owned()).or_insert(value);
+            }
+        }
+        // Prefer an exact saved ID, then canonical settings, then legacy settings.
+        for source in ["tests", "checks"] {
+            if source != id {
+                align(&mut self.run_test_commands, id, source);
+                align(&mut self.step_automation_overrides, id, source);
+                align(&mut self.step_harness_overrides, id, source);
+            }
+        }
+    }
+
     pub fn serial() -> Self {
         Self::default().with_serial(true)
     }
@@ -81,7 +98,7 @@ impl TaskOptions {
         Self::from_parts(overrides, [], [])
     }
 
-    pub fn with_run_check_commands(
+    pub fn with_run_test_commands(
         commands: impl IntoIterator<Item = (String, Vec<Vec<String>>)>,
     ) -> Self {
         Self::from_parts([], commands, [])
@@ -95,10 +112,10 @@ impl TaskOptions {
 
     pub fn with_runtime_overrides(
         step_overrides: impl IntoIterator<Item = (String, StepHarnessOverride)>,
-        run_check_commands: impl IntoIterator<Item = (String, Vec<Vec<String>>)>,
+        run_test_commands: impl IntoIterator<Item = (String, Vec<Vec<String>>)>,
         role_overrides: impl IntoIterator<Item = (HarnessRole, HarnessProfile)>,
     ) -> Self {
-        Self::from_parts(step_overrides, run_check_commands, role_overrides)
+        Self::from_parts(step_overrides, run_test_commands, role_overrides)
     }
 
     pub fn with_automation(mut self, automation: TaskAutomationMode) -> Self {
@@ -156,7 +173,7 @@ impl TaskOptions {
 
     fn from_parts(
         step_overrides: impl IntoIterator<Item = (String, StepHarnessOverride)>,
-        run_check_commands: impl IntoIterator<Item = (String, Vec<Vec<String>>)>,
+        run_test_commands: impl IntoIterator<Item = (String, Vec<Vec<String>>)>,
         role_overrides: impl IntoIterator<Item = (HarnessRole, HarnessProfile)>,
     ) -> Self {
         let mut options = Self::default();
@@ -167,10 +184,10 @@ impl TaskOptions {
         if !step_harness_overrides.is_empty() {
             options.step_harness_overrides = step_harness_overrides;
         }
-        let run_check_commands: BTreeMap<String, Vec<Vec<String>>> =
-            run_check_commands.into_iter().collect();
-        if !run_check_commands.is_empty() {
-            options.run_check_commands = run_check_commands;
+        let run_test_commands: BTreeMap<String, Vec<Vec<String>>> =
+            run_test_commands.into_iter().collect();
+        if !run_test_commands.is_empty() {
+            options.run_test_commands = run_test_commands;
         }
         let role_overrides: BTreeMap<HarnessRole, HarnessProfile> =
             role_overrides.into_iter().collect();
@@ -184,8 +201,8 @@ impl TaskOptions {
         self.step_harness_overrides.get(step_id)
     }
 
-    pub fn run_check_commands_for_step(&self, step_id: &str) -> Option<&[Vec<String>]> {
-        self.run_check_commands.get(step_id).map(Vec::as_slice)
+    pub fn run_test_commands_for_step(&self, step_id: &str) -> Option<&[Vec<String>]> {
+        self.run_test_commands.get(step_id).map(Vec::as_slice)
     }
 
     pub fn role_override(&self, role: HarnessRole) -> Option<&HarnessProfile> {

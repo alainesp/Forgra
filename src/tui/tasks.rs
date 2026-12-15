@@ -984,7 +984,11 @@ impl TuiApp {
                         format!("{:?}", step.status),
                         Style::default().fg(step_color(step.status, self.palette)),
                     ),
-                    Span::raw(format!("  {}  attempts: {}", step.id, step.attempts)),
+                    Span::raw(format!(
+                        "  {}  attempts: {}",
+                        step_display_name(&step.id),
+                        step.attempts
+                    )),
                 ]))
             })
             .collect::<Vec<_>>();

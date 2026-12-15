@@ -201,7 +201,8 @@ pub(super) fn validate_auxiliary_name(name: &str) -> Result<()> {
         Some((
             PlanRevision::PREFIX
                 | ReviewRework::PREFIX
-                | CheckRework::PREFIX
+                | "check-rework"
+                | TestRework::PREFIX
                 | FailureRetry::PREFIX
                 | StepRetryFeedback::PREFIX
                 | StepUserAnswer::PREFIX

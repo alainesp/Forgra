@@ -265,7 +265,7 @@ fn fill_missing<T>(target: &mut Option<T>, source: Option<T>) {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepRetryState {
-    /// Checks execution holding the submitted patch until implementation preflight succeeds.
+    /// Tests execution holding the submitted patch until implementation preflight succeeds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_rework_execution: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -683,7 +683,7 @@ pub struct TaskSubtaskPlannerMetadata {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CheckCommandTiming {
+pub struct TestCommandTiming {
     pub command: Vec<String>,
     pub started_at: OffsetDateTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -691,17 +691,18 @@ pub struct CheckCommandTiming {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CheckBatchTiming {
+pub struct TestBatchTiming {
     pub slot_wait_ms: Option<u64>,
     pub execution_ms: Option<u64>,
-    pub commands: Vec<CheckCommandTiming>,
+    pub commands: Vec<TestCommandTiming>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepExecutionRecord {
-    /// Timing history from tasks created before checks were recorded in the transcript.
+    /// Timing history from tasks created before tests were recorded in the transcript.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub check_batches: Vec<CheckBatchTiming>,
+    #[serde(alias = "check_batches")]
+    pub test_batches: Vec<TestBatchTiming>,
     pub sequence: u32,
     pub step_id: String,
     pub attempt: u32,
@@ -1086,7 +1087,7 @@ impl TaskMetadata {
         let directory_label = display_label.as_deref().unwrap_or(step_id);
         let execution_dir = execution_directory_name(sequence, directory_label);
         self.step_executions.push(StepExecutionRecord {
-            check_batches: Vec::new(),
+            test_batches: Vec::new(),
             sequence,
             step_id: step_id.to_owned(),
             attempt,
@@ -1475,7 +1476,7 @@ mod tests {
             metadata.step_executions,
             vec![
                 StepExecutionRecord {
-                    check_batches: Vec::new(),
+                    test_batches: Vec::new(),
                     sequence: 1,
                     step_id: "plan".to_owned(),
                     attempt: 1,
@@ -1487,7 +1488,7 @@ mod tests {
                     completed_at: None,
                 },
                 StepExecutionRecord {
-                    check_batches: Vec::new(),
+                    test_batches: Vec::new(),
                     sequence: 2,
                     step_id: "review".to_owned(),
                     attempt: 2,

@@ -136,9 +136,9 @@ impl TuiApp {
     }
 
     fn has_pending_onboarding_animation(&self) -> bool {
-        self.onboarding.as_ref().is_some_and(|onboarding| {
-            onboarding.detection_pending || onboarding.verification_pending
-        })
+        self.onboarding
+            .as_ref()
+            .is_some_and(|onboarding| onboarding.detection_pending || onboarding.test_run_pending)
     }
 
     fn composer_caret_animation_visible(&self) -> bool {
@@ -1615,7 +1615,7 @@ mod redraw_scheduler_tests {
     }
 
     #[test]
-    fn task_stream_messages_request_deferred_redraw_without_work_queue_checks() {
+    fn task_stream_messages_request_deferred_redraw_without_work_queue_tests() {
         let task_output = TuiMessage::Task(TuiTaskMessage::Event {
             task_key: 7,
             event: TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Stdout {
@@ -1727,7 +1727,7 @@ mod redraw_scheduler_tests {
     }
 
     #[test]
-    fn finish_messages_request_work_queue_checks() {
+    fn finish_messages_request_work_queue_tests() {
         let run_finished = TuiMessage::Task(TuiTaskMessage::Finished {
             task_key: 1,
             result: Ok(TaskOutcome {

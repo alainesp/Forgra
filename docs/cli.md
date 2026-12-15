@@ -23,7 +23,7 @@ forgra ask "Where does this project define its entry points?" --target .
 
 Ask sends the prompt to the harness and writes local task state. It runs in an isolated worktree based on committed HEAD.
 
-Before editing, review approvals and checks in [onboarding](tui.md#onboarding-and-validation). The saved workflow checks apply to launches from the TUI composer. CLI `task create` and `task run` keep the built-in Checks batch empty even after onboarding. Configured [queue checks](worktrees.md#delivery-phases) still run during delivery.
+Before editing, review approvals and tests in [onboarding](tui.md#onboarding-and-validation). The saved workflow tests apply to launches from the TUI composer. CLI `task create` and `task run` keep the built-in Tests batch empty even after onboarding. Configured [queue tests](worktrees.md#delivery-phases) still run during delivery.
 
 ## Side-effect classes
 
@@ -64,7 +64,7 @@ For Antigravity, doctor checks that `agy acp --help` succeeds. This capability c
 | `forgra task show <task_id>` | Shows full task metadata. **Inspect.** | Output is JSON with or without the accepted `--json` flag. For a saved blocked worktree, `worktree_recovery.folder` points to the editable files. |
 | `forgra task resume <task_id>` | Resumes incomplete, waiting, stopped, or actionable blocked work. **Run**, then possibly **Enqueue**. | Restores runtime options. A still-waiting resume does not refresh the retained worktree until executable work is reachable. |
 | `forgra task answer <task_id> <step_id>` | Records one decision. **Local**. Checkpoint acceptance or rejection also triggers **Run**, then possibly **Enqueue**. | Choose one answer form below. Use `task show` to identify the pending step. |
-| `forgra task retry-step <task_id> <step_id>` | Retries the requested step and continues unfinished work. **Run**, then possibly **Enqueue**. | Keeps earlier attempts and saved overrides. Retrying blocked failed Checks can restart Implement and its descendants. |
+| `forgra task retry-step <task_id> <step_id>` | Retries the requested step and continues unfinished work. **Run**, then possibly **Enqueue**. | Keeps earlier attempts and saved overrides. Retrying blocked failed Tests can restart Implement and its descendants. |
 | `forgra task label add <task_id> <labels>...` | Adds normalized labels. **Local.** | Deduplicates case-insensitively and keeps the first spelling. |
 | `forgra task label remove <task_id> <labels>...` | Removes matching labels. **Local.** | Matches case-insensitively. |
 | `forgra task label set <task_id> <labels>...` | Replaces all labels. **Local.** | Requires at least one label. Use clear to remove all. |
@@ -76,7 +76,9 @@ For Antigravity, doctor checks that `agy acp --help` succeeds. This capability c
 
 Both `task create` and `task run` accept `--input-file <path>` for additional JSON, repeated `--label` and `--depends-on` flags, and `--jobs` (default `1`). Run `task start` from the task’s repository. See [execution order](workflows.md#task-lifecycle).
 
-Existing tasks keep their saved workflow checks on start, resume, and retry. Changing `queue.checks` affects [delivery](worktrees.md#delivery-phases). To run different workflow checks, edit the **Checks** commands in the [TUI composer](workflows.md#built-in-workflows) and launch a fresh task there.
+Use the exact saved step ID from `forgra task show <task_id>` for both `task retry-step` and `task answer`. The TUI displays Tests for both generations. Use `checks` for a historical step saved under that ID and `tests` for the new step. For `task answer`, the ID must belong to the pending question. A mismatch fails before execution or any task status change. Neither `task checks migrate` nor `task tests migrate` exists.
+
+Existing tasks keep their saved workflow tests on start, resume, and retry. Changing `queue.tests` affects [delivery](worktrees.md#delivery-phases). To run different workflow tests, edit the **Tests** commands in the [TUI composer](workflows.md#built-in-workflows) and launch a fresh task there.
 
 ### Answering a waiting task
 

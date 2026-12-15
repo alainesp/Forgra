@@ -43,7 +43,7 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 | Registry and skills | `src/registry.rs`, `src/skills.rs` |
 | Task execution and durable options | `src/task_runner.rs`, `src/task_runner/types.rs`, `src/task_options.rs`, `src/task_dependencies.rs` |
 | User questions and launch manifests | `src/user_questions.rs`, `src/launch_manifest.rs` |
-| Check and review rework | `src/task_checks.rs` owns check-failure recovery and the queue calls it directly. `src/task_runner.rs` owns review rework. Both use `src/artifacts/rework.rs` through the artifacts facade to reset the implementation step and its descendants. |
+| Test and review rework | `src/task_tests.rs` owns test-failure recovery and the queue calls it directly. `src/task_runner.rs` owns review rework. Both use `src/artifacts/rework.rs` through the artifacts facade to reset the implementation step and its descendants. |
 | Artifacts and delivery state | `src/artifacts.rs`, `src/artifacts/records.rs` for numbered histories, `src/artifacts/store.rs` for execution paths and handoffs, `src/task_delivery.rs`. `src/task_runner/blocked_worktree.rs` coordinates capture and restore through `src/git/recovery.rs`. |
 | Git isolation and queue delivery | `src/git.rs` exposes the working-directory mapping in `src/git/task_cwd.rs` for both task execution and queue rehearsals. `src/queue.rs` owns delivery. |
 | Trackers and GitHub code hosting | `src/connectors.rs`, `src/connectors/`, `src/github.rs` |
@@ -72,7 +72,7 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 - Do not require live harness or service credentials in automated tests. Use deterministic fake adapters and APIs. For a Codex-only regression, confirm real credentialed behavior first, then encode it in fakes.
 - Keep workflow execution git-targeted and isolated. Read-only steps may inspect task worktree state but must not change git-visible files unless the workflow source explicitly sets `allow_read_only_mutations = true`, which changes the violation to a delivery-visible warning.
 - Keep `worktrees.reuse` as the only worktree-pool setting. Forced cleanup of a running task or one with an active execution owner removes the task record and preserves its pooled worktree lease. Idle pooled slots are removed only by the explicit prune path.
-- Keep queue delivery conservative: clean target, remote synchronization, isolated rehearsal, conflict handling, configured checks, path-scope validation, then destination-specific commit or publication.
+- Keep queue delivery conservative: clean target, remote synchronization, isolated rehearsal, conflict handling, configured tests, path-scope validation, then destination-specific commit or publication.
 - Keep `--jobs` at `1` by default and higher values opt-in. The runner executes graph steps sequentially. TUI and automation concurrency limits govern separate tasks.
 - Keep the TUI scheduler bounded and serial semantics exclusive. Closing an active-task tab detaches the view; interrupting live sessions or killing processes requires confirmation.
 - Start a queued interactive Codex follow-up only after the preceding turn's completion is durably recorded.
@@ -81,11 +81,11 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 
 ## Validation
 
-Match validation to the change risk. During workflow implementation, run focused tests for the changed behavior. Leave each scheduled check to the Checks step, including formatting, Clippy, and the default test suite. Changing reporting, retry flags, worker counts, or the test runner still duplicates an unfiltered scheduled suite. Run any other required checks during implementation and report which commands you ran.
+Match validation to the change risk. During workflow implementation, run focused tests for the changed behavior. Leave scheduled commands to the Tests step, including formatting, Clippy, and the default test suite. Changing reporting, retry flags, worker counts, or the test runner still duplicates an unfiltered scheduled suite. Run any other required checks during implementation and report which commands you ran.
 
-`cargo nextest run` is the default Checks suite. The warm target for the entire batch, from formatting through Clippy and tests, is three minutes. The configured failure timeout is separate. Run `cargo test-full` (also available as `cargo test-all`) for the complete suite, including the longer workflow and delivery scenarios. To run one of those scenarios on its own, use `cargo nextest run --features full-test-suite <test_name>`.
+`cargo nextest run` is the default Tests suite. The warm target for the entire batch, from formatting through Clippy and tests, is three minutes. The configured failure timeout is separate. Run `cargo test-full` (also available as `cargo test-all`) for the complete suite, including the longer workflow and delivery scenarios. To run one of those scenarios on its own, use `cargo nextest run --features full-test-suite <test_name>`.
 
-The table describes the full validation gate across implementation and Checks. Use this repository’s Cargo aliases for broad implementation runs. Focused tests can run directly. These aliases are local to the Forgra source repository.
+The table describes the full validation gate across implementation and Tests. Use this repository’s Cargo aliases for broad implementation runs. Focused tests can run directly. These aliases are local to the Forgra source repository.
 
 | Change | Required checks |
 | --- | --- |
@@ -96,7 +96,7 @@ The table describes the full validation gate across implementation and Checks. U
 | TUI behavior | Add `cargo run --bin tui_status_probe -- --timeout 180` |
 | Broad scheduler, PTY, process, or live-session behavior | Use `cargo run --bin tui_status_probe -- --all --timeout 300` |
 
-Run the TUI library suite separately with `cargo test-tui` (`tui-harness-tests`). The timed probe lists those tests, checks registry and Doctor JSON, and exercises terminal scenarios. `--all` adds scenarios, formatting and full-feature Clippy. `--timeout` bounds individual commands and waits. Leave scheduled probes to Checks. `cargo test-probe` targets the probe binary’s own tests. `cargo test-cli` runs the CLI and ACP integration targets (`cli-integration-tests`). `full-test-suite` enables both features and `probe-tests` for `coverage_probe`. See [Cargo aliases](.cargo/config.toml) and [targets](Cargo.toml).
+Run the TUI library suite separately with `cargo test-tui` (`tui-harness-tests`). The timed probe lists those tests, checks registry and Doctor JSON, and exercises terminal scenarios. `--all` adds scenarios, formatting and full-feature Clippy. `--timeout` bounds individual commands and waits. Leave scheduled probes to Tests. `cargo test-probe` targets the probe binary’s own tests. `cargo test-cli` runs the CLI and ACP integration targets (`cli-integration-tests`). `full-test-suite` enables both features and `probe-tests` for `coverage_probe`. See [Cargo aliases](.cargo/config.toml) and [targets](Cargo.toml).
 
 When validating Linux builds from Windows via WSL (`Ubuntu`), set a persistent Linux ext4 `CARGO_TARGET_DIR` (for example `CARGO_TARGET_DIR="$HOME/.cache/forgra-linux-target"`) so Linux artifacts stay fast, survive WSL VM restarts (unlike `/tmp`), and do not overwrite Windows `./target` outputs.
 

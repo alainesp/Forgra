@@ -47,7 +47,7 @@ impl TaskOutputEntry {
             Self::Folder { label, .. } => sanitize_plain_text(label),
             Self::File { step_id, label, .. } => format!(
                 "{}/{}",
-                sanitize_plain_text(step_id),
+                sanitize_plain_text(step_display_name(step_id)),
                 sanitize_plain_text(label)
             ),
             Self::LiveTranscript { .. } => "Transcript".to_owned(),
@@ -202,7 +202,11 @@ pub(in crate::tui) fn task_output_entries(
         let expanded = expanded_steps.contains(&key);
         entries.push(TaskOutputEntry::Folder {
             key,
-            label: execution.execution_dir.clone(),
+            label: if execution.step_id == "checks" {
+                format!("{:02}-Tests", execution.sequence)
+            } else {
+                execution.execution_dir.clone()
+            },
             expanded,
         });
         if !expanded {
@@ -297,6 +301,7 @@ fn is_hidden_execution_file(file_name: &str) -> bool {
         || file_name.starts_with("revision-")
         || file_name.starts_with("rework-")
         || file_name.starts_with("check-rework-")
+        || file_name.starts_with("test-rework-")
         || file_name.starts_with("retry-")
         || file_name.starts_with("retry-feedback-")
 }

@@ -41,12 +41,12 @@ pub(crate) mod runtime_config;
 #[allow(dead_code)]
 pub(crate) mod skills;
 pub(crate) mod structured_output;
-pub(crate) mod task_checks;
 pub(crate) mod task_delivery;
 pub(crate) mod task_dependencies;
 pub mod task_options;
 #[allow(dead_code)]
 pub(crate) mod task_runner;
+pub(crate) mod task_tests;
 pub(crate) mod task_titles;
 #[cfg(test)]
 pub(crate) mod test_support;

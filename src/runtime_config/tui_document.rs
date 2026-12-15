@@ -788,9 +788,30 @@ fn validate_workflow_overrides(
         if workflow_id.is_empty() {
             bail!("workflow_overrides contains an empty workflow id");
         }
+        let mut steps = steps
+            .into_iter()
+            .map(|(id, node)| (id.trim().to_owned(), node))
+            .collect::<BTreeMap<_, _>>();
+        if workflow_id == "plan_implement_review"
+            && let Some(old) = steps.remove("checks")
+        {
+            if let Some(node) = steps.get_mut("tests") {
+                node.harness = node.harness.take().or(old.harness);
+                node.model = node.model.take().or(old.model);
+                node.effort = node.effort.take().or(old.effort);
+                node.codex_service_tier = node.codex_service_tier.or(old.codex_service_tier);
+                node.approval_policy = node.approval_policy.or(old.approval_policy);
+                node.commands = node.commands.take().or(old.commands);
+                node.automation = node.automation.take().or(old.automation);
+                if node.skill == RawSkillOverride::Inherit {
+                    node.skill = old.skill;
+                }
+            } else {
+                steps.insert("tests".into(), old);
+            }
+        }
         let mut validated_steps = BTreeMap::new();
         for (step_id, raw_override) in steps {
-            let step_id = step_id.trim();
             if step_id.is_empty() {
                 bail!("workflow_overrides.{workflow_id} contains an empty step id");
             }
@@ -817,7 +838,7 @@ fn validate_workflow_overrides(
                 .map(validate_commands)
                 .transpose()
                 .with_context(|| {
-                    format!("invalid run_checks commands for '{workflow_id}.{step_id}'")
+                    format!("invalid run_tests commands for '{workflow_id}.{step_id}'")
                 })?;
             let automation = raw_override
                 .automation
@@ -853,7 +874,7 @@ fn validate_workflow_overrides(
                 automation,
             };
             if !node.is_empty() {
-                validated_steps.insert(step_id.to_owned(), node);
+                validated_steps.insert(step_id, node);
             }
         }
         if !validated_steps.is_empty() {
@@ -1222,6 +1243,36 @@ pub(crate) fn read_remote_push_after_task_delivery(base: &Utf8Path) -> bool {
 mod tests {
     use super::*;
     use crate::artifacts::set_before_persist_fault_hook;
+
+    #[test]
+    fn tests_override_merges_before_validation_and_keeps_explicit_removals() {
+        let mut raw = json!({"workflow_overrides": {"plan_implement_review": {
+            "checks": {"commands":[["bad",""]], "skill":"old", "model":"legacy", "automation":"invalid"},
+            "tests": {"commands":[], "skill": null, "automation":"manual"},
+            "run_checks": {"model":"inactive"},
+            "run_tests": {"model":"inactive"}
+        }}});
+        let parsed = parse_and_validate_strict(&raw.to_string()).unwrap();
+        let nodes = &parsed.workflow_overrides["plan_implement_review"];
+        assert!(!nodes.contains_key("checks"));
+        assert_eq!(nodes["tests"].model.as_deref(), Some("legacy"));
+        assert_eq!(nodes["tests"].skill, Some(StepSkillOverride::None));
+        assert_eq!(nodes["tests"].commands, Some(vec![]));
+        for (old, new) in [("checks", " tests "), (" checks ", "tests")] {
+            let padded = raw
+                .to_string()
+                .replace("\"checks\"", &format!("\"{old}\""))
+                .replace("\"tests\"", &format!("\"{new}\""));
+            let parsed = parse_and_validate_strict(&padded).unwrap();
+            assert_eq!(&parsed.workflow_overrides["plan_implement_review"], nodes);
+        }
+        let nodes = &mut raw["workflow_overrides"]["plan_implement_review"];
+        nodes["tests"]["harness"] = json!("antigravity");
+        nodes["checks"]["codex_service_tier"] = json!("fast");
+        assert!(parse_and_validate_strict(&raw.to_string()).is_err());
+        raw["workflow_overrides"]["plan_implement_review"]["checks"] = json!({"commands": 42});
+        assert!(parse_and_validate_strict(&raw.to_string()).is_err());
+    }
 
     #[test]
     fn strict_validation_rejects_unknown_nested_fields() {

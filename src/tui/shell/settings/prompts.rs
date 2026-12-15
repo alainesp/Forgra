@@ -43,7 +43,7 @@ const TASK_LIFECYCLE_PROMPT_ORDER: &[&str] = &[
     "callsite.task.question_answers",
     "callsite.task.implementation_retry",
     "callsite.task.mutating_no_diff_retry",
-    "callsite.task.checks_rework",
+    "callsite.task.tests_rework",
     "callsite.task.review_rework",
     "callsite.task.retry_feedback",
 ];
@@ -61,10 +61,17 @@ const TUI_PROMPT_ORDER: &[&str] = &[
     "tui.interactive.review",
     "tui.image_only_fallback",
     "tui.onboarding.project_detection",
-    "tui.onboarding.check_command_repair",
+    "tui.onboarding.test_command_repair",
     "tui.git.commit_generation",
     "tui.for_each.item",
 ];
+
+#[derive(PartialEq, Eq)]
+enum PromptSave {
+    Normal,
+    AcceptWarnings,
+    OverwriteExternal,
+}
 
 #[derive(Debug, Clone)]
 struct PromptPresentationGroup {
@@ -130,13 +137,11 @@ impl TuiApp {
                         self.error_message =
                             Some(format!("Reloading prompt catalog failed: {error:#}"));
                     }
-                    self.settings.prompts.external_conflict = false;
                 }
                 KeyCode::Char('o') => {
-                    if let Err(error) = self.save_prompt_draft(true) {
+                    if let Err(error) = self.save_prompt_draft(PromptSave::OverwriteExternal) {
                         self.error_message = Some(format!("Saving prompt failed: {error:#}"));
                     }
-                    self.settings.prompts.external_conflict = false;
                 }
                 _ => {}
             }
@@ -166,7 +171,7 @@ impl TuiApp {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('s') => {
-                    if let Err(error) = self.save_prompt_draft(false) {
+                    if let Err(error) = self.save_prompt_draft(PromptSave::Normal) {
                         self.error_message = Some(format!("Saving prompt failed: {error:#}"));
                     }
                 }
@@ -564,7 +569,9 @@ impl TuiApp {
             KeyCode::Char('y') | KeyCode::Enter => {
                 self.settings.prompts.confirmation = None;
                 let result = match confirmation {
-                    PromptSettingsConfirmation::ApplyWarnings => self.save_prompt_draft(true),
+                    PromptSettingsConfirmation::ApplyWarnings => {
+                        self.save_prompt_draft(PromptSave::AcceptWarnings)
+                    }
                     PromptSettingsConfirmation::ResetCurrent => self.reset_current_prompt(),
                     PromptSettingsConfirmation::ResetCategory => self.reset_prompt_category(),
                     PromptSettingsConfirmation::ResetAll => self.reset_all_prompts(),
@@ -946,8 +953,29 @@ impl TuiApp {
             );
     }
 
-    fn save_prompt_draft(&mut self, apply_anyway: bool) -> Result<()> {
-        if !self.settings.prompts.pending_family_draft() {
+    fn selected_prompt_has_alias_conflict(&self) -> bool {
+        self.settings
+            .prompts
+            .catalog
+            .as_ref()
+            .is_some_and(|catalog| {
+                self.selected_prompt_id()
+                    .is_some_and(|id| catalog.alias_conflict(&id))
+            })
+    }
+
+    fn save_prompt_draft(&mut self, action: PromptSave) -> Result<()> {
+        let id = self
+            .selected_prompt_id()
+            .ok_or_else(|| anyhow!("no prompt is selected"))?;
+        if !self.settings.prompts.pending_family_draft()
+            && !self
+                .settings
+                .prompts
+                .catalog
+                .as_ref()
+                .is_some_and(|catalog| catalog.has_legacy_override(&id))
+        {
             return Ok(());
         }
         if self.settings.prompts.validation_error.is_some() {
@@ -960,26 +988,24 @@ impl TuiApp {
                 &warnings,
                 &self.settings.prompts.acknowledged_warnings,
             );
-        if !apply_anyway && (self.settings.prompts.source_mixed || warnings_need_confirmation) {
+        if action == PromptSave::Normal
+            && (self.settings.prompts.source_mixed || warnings_need_confirmation)
+        {
             self.settings.prompts.confirmation = Some(PromptSettingsConfirmation::ApplyWarnings);
             return Ok(());
         }
-        let id = self
-            .selected_prompt_id()
-            .ok_or_else(|| anyhow!("no prompt is selected"))?;
         let acknowledgments = if warnings.is_empty() {
             Vec::new()
         } else {
             warning_acknowledgments(&self.settings.prompts.draft, &warnings)
         };
-        let overwrite_external_change = self.settings.prompts.external_conflict;
         let catalog = self
             .settings
             .prompts
             .catalog
             .as_mut()
             .ok_or_else(|| anyhow!("prompt catalog is not loaded"))?;
-        if overwrite_external_change {
+        if action == PromptSave::OverwriteExternal {
             catalog.save_family_override_overwriting_external_change(
                 &id,
                 self.settings.prompts.draft.clone(),
@@ -997,6 +1023,7 @@ impl TuiApp {
         self.settings.prompts.acknowledged_warnings = acknowledgments;
         self.settings.prompts.last_edit = None;
         self.settings.prompts.source_mixed = false;
+        self.settings.prompts.external_conflict = false;
         self.settings.prompts.external_signature = self.prompt_file_signature();
         self.status_message = Some(format!("saved prompt override {id}"));
         Ok(())
@@ -1006,14 +1033,17 @@ impl TuiApp {
         let Some(last_edit) = self.settings.prompts.last_edit else {
             return;
         };
-        if self.settings.prompts.source_mixed
+        if self.settings.prompts.external_conflict
+            || self.settings.prompts.source_mixed
+            || !self.settings.prompts.dirty()
+            || self.selected_prompt_has_alias_conflict()
             || last_edit.elapsed() < PROMPT_AUTOSAVE_DEBOUNCE
             || self.settings.prompts.validation_error.is_some()
             || !self.settings.prompts.draft_warnings.is_empty()
         {
             return;
         }
-        if let Err(error) = self.save_prompt_draft(false) {
+        if let Err(error) = self.save_prompt_draft(PromptSave::Normal) {
             self.error_message = Some(format!("Prompt autosave failed: {error:#}"));
         }
     }
@@ -1083,7 +1113,8 @@ impl TuiApp {
         if signature == self.settings.prompts.external_signature {
             return;
         }
-        if self.settings.prompts.pending_family_draft() {
+        if self.settings.prompts.pending_family_draft() || self.selected_prompt_has_alias_conflict()
+        {
             let Some(id) = self.selected_prompt_id() else {
                 self.settings.prompts.external_conflict = true;
                 return;
@@ -1850,6 +1881,11 @@ impl TuiApp {
                 ),
                 Style::default().fg(Color::Yellow),
             ));
+        } else if self.selected_prompt_has_alias_conflict() {
+            spans.push(Span::styled(
+                "  Conflicting overrides. Ctrl+S confirms this version",
+                Style::default().fg(Color::Yellow),
+            ));
         } else if self.settings.prompts.source_mixed {
             spans.push(Span::styled(
                 "  Mixed family · Ctrl+S to unify, or reset/abandon",
@@ -2439,7 +2475,7 @@ mod tests {
         app.settings.prompts.draft = "{{unknown}}".to_owned();
         app.validate_prompt_draft();
         assert!(app.settings.prompts.validation_error.is_some());
-        assert!(app.save_prompt_draft(false).is_err());
+        assert!(app.save_prompt_draft(PromptSave::Normal).is_err());
 
         app.load_selected_prompt_draft(0).unwrap();
         let before = app.settings.prompts.draft.clone();
@@ -2659,7 +2695,7 @@ mod tests {
         assert_eq!(app.settings.prompts.draft, "Interactive {{user_prompt}}");
         assert!(app.settings.prompts.source_mixed);
 
-        app.save_prompt_draft(false).unwrap();
+        app.save_prompt_draft(PromptSave::Normal).unwrap();
         assert_eq!(
             app.settings.prompts.confirmation,
             Some(PromptSettingsConfirmation::ApplyWarnings)
@@ -3295,6 +3331,101 @@ mod tests {
         write_json(path, &file).unwrap();
         app.detect_external_prompt_change();
         assert!(app.settings.prompts.external_conflict);
+    }
+
+    #[test]
+    fn prompt_settings_external_alias_edit_stops_autosave_until_overwrite() {
+        let id = "callsite.task.tests_rework";
+        for key in [id, "callsite.task.checks_rework"] {
+            let (_temp, root) = temp_git_repo();
+            let path = crate::prompt_catalog::prompts_path(&root);
+            let mut app = TuiApp::new(root).unwrap();
+            app.open_prompt_settings();
+            app.settings.prompts.filter = id.into();
+            app.load_selected_prompt_draft(0).unwrap();
+            app.insert_prompt_text(" local");
+            let draft = app.settings.prompts.draft.clone();
+            let doc = json!({"version":crate::prompt_catalog::PROMPT_OVERRIDES_VERSION,"overrides":{
+                (key):{"template":"external {{prompt}} {{tests_rework_feedback}}","base_hash":"a"}
+            }});
+            write_json(&path, &doc).unwrap();
+            app.settings.prompts.last_edit =
+                Some(std::time::Instant::now() - PROMPT_AUTOSAVE_DEBOUNCE);
+            app.detect_external_prompt_change();
+            assert!(app.settings.prompts.external_conflict);
+            app.maybe_autosave_prompt_draft();
+            assert_eq!(read_json::<Value>(&path).unwrap(), doc);
+            app.handle_prompt_settings_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+            assert!(!app.settings.prompts.external_conflict);
+            assert_eq!(
+                read_json::<Value>(&path).unwrap()["overrides"][id]["template"],
+                draft
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_settings_explicit_save_consolidates_unchanged_aliases() {
+        let id = "callsite.task.tests_rework";
+        let old = "callsite.task.checks_rework";
+        let template = "same {{prompt}} {{tests_rework_feedback}}";
+        for pair in [false, true] {
+            let (_temp, root) = temp_git_repo();
+            let path = crate::prompt_catalog::prompts_path(&root);
+            let mut doc = json!({"version":crate::prompt_catalog::PROMPT_OVERRIDES_VERSION,"overrides":{
+                (old):{"template":"same {{prompt}} {{checks_rework_feedback}}","base_hash":"a"}
+            }});
+            if pair {
+                doc["overrides"][id] = json!({"template":template,"base_hash":"b"});
+            }
+            write_json(&path, &doc).unwrap();
+            let mut app = TuiApp::new(root).unwrap();
+            app.open_prompt_settings();
+            app.settings.prompts.filter = id.into();
+            app.load_selected_prompt_draft(0).unwrap();
+            assert!(!app.selected_prompt_has_alias_conflict());
+            assert!(!app.settings.prompts.dirty());
+            assert_eq!(read_json::<Value>(&path).unwrap(), doc);
+            app.handle_prompt_settings_key(KeyEvent::new(
+                KeyCode::Char('s'),
+                KeyModifiers::CONTROL,
+            ));
+            let saved: Value = read_json(&path).unwrap();
+            assert!(saved["overrides"].get(old).is_none());
+            assert_eq!(saved["overrides"][id]["template"], template);
+        }
+    }
+
+    #[test]
+    fn prompt_settings_test_alias_conflict_requires_explicit_save() {
+        let (_temp, root) = temp_git_repo();
+        let path = crate::prompt_catalog::prompts_path(&root);
+        let id = "callsite.task.tests_rework";
+        let old = "callsite.task.checks_rework";
+        let doc = json!({"version":crate::prompt_catalog::PROMPT_OVERRIDES_VERSION,"overrides":{
+            (id):{"template":"new {{prompt}} {{tests_rework_feedback}}","base_hash":"a"},
+            (old):{"template":"old {{prompt}} {{checks_rework_feedback}}","base_hash":"b"}
+        }});
+        write_json(&path, &doc).unwrap();
+        let mut app = TuiApp::new(root).unwrap();
+        app.open_prompt_settings();
+        app.settings.prompts.filter = id.into();
+        app.load_selected_prompt_draft(0).unwrap();
+        assert!(app.selected_prompt_has_alias_conflict());
+        app.settings.prompts.region = PromptSettingsRegion::Editor;
+        app.insert_prompt_text(" edit");
+        app.settings.prompts.last_edit = Some(std::time::Instant::now() - PROMPT_AUTOSAVE_DEBOUNCE);
+        app.maybe_autosave_prompt_draft();
+        assert_eq!(read_json::<Value>(&path).unwrap(), doc);
+        app.load_selected_prompt_draft(0).unwrap();
+        assert!(!app.settings.prompts.dirty());
+        app.handle_prompt_settings_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let saved: Value = read_json(&path).unwrap();
+        assert!(saved["overrides"].get(old).is_none());
+        assert_eq!(
+            saved["overrides"][id]["template"],
+            doc["overrides"][id]["template"]
+        );
     }
 
     #[test]

@@ -4,7 +4,7 @@ use anyhow::Result;
 
 use super::types::{
     HarnessKind, HarnessRole, ImplementationResult, PermissionPosture, ReviewResult,
-    RunChecksResult, Step, StepAutomationMode, StepMode, ToolSpec, Workflow, WorkflowGraph,
+    RunTestsResult, Step, StepAutomationMode, StepMode, ToolSpec, Workflow, WorkflowGraph,
     WorkflowInput,
 };
 
@@ -14,11 +14,11 @@ pub const PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID: &str = "plan_implement_review";
 
 const PLAN_STEP: &str = "plan";
 const IMPLEMENT_STEP: &str = "implement";
-const CHECKS_STEP: &str = "checks";
+const TESTS_STEP: &str = "tests";
 const REVIEW_STEP: &str = "review";
 const GIT_STEP: &str = "git";
 const HARNESS_STEP_TIMEOUT: Duration = Duration::ZERO;
-const CHECKS_STEP_TIMEOUT: Duration = Duration::from_secs(60 * 30);
+const TESTS_STEP_TIMEOUT: Duration = Duration::from_secs(60 * 30);
 
 impl Workflow for PlanImplementReviewWorkflow {
     fn id(&self) -> &'static str {
@@ -34,7 +34,7 @@ impl Workflow for PlanImplementReviewWorkflow {
             .steps([
                 plan_step(),
                 implement_step(),
-                checks_step(),
+                tests_step(),
                 review_step(),
                 git_step(),
             ])
@@ -73,17 +73,17 @@ fn implement_step() -> Step {
     .with_automation(StepAutomationMode::Manual)
 }
 
-fn checks_step() -> Step {
-    static_step(Step::tool::<RunChecksResult>(
-        CHECKS_STEP,
-        ToolSpec::RunChecks {
+fn tests_step() -> Step {
+    static_step(Step::tool::<RunTestsResult>(
+        TESTS_STEP,
+        ToolSpec::RunTests {
             commands: Vec::new(),
         },
         deps(&[IMPLEMENT_STEP]),
         StepMode::ReadOnly,
     ))
-    .with_timeout(CHECKS_STEP_TIMEOUT)
-    .with_description("Run the required verification commands")
+    .with_timeout(TESTS_STEP_TIMEOUT)
+    .with_description("Run the required test commands")
 }
 
 fn review_step() -> Step {
@@ -91,7 +91,7 @@ fn review_step() -> Step {
         REVIEW_STEP,
         HarnessKind::Codex,
         "workflow.plan_implement_review.review_v2",
-        deps(&[PLAN_STEP, IMPLEMENT_STEP, CHECKS_STEP]),
+        deps(&[PLAN_STEP, IMPLEMENT_STEP, TESTS_STEP]),
         StepMode::ReadOnly,
         HARNESS_STEP_TIMEOUT,
         PermissionPosture::ReadOnly,
@@ -112,10 +112,10 @@ fn deps(step_ids: &[&str]) -> Vec<String> {
 fn git_step() -> Step {
     static_step(Step::git_tool(
         GIT_STEP,
-        CHECKS_STEP,
+        TESTS_STEP,
         Vec::new(),
         "workflow.plan_implement_review.git",
-        deps(&[IMPLEMENT_STEP, CHECKS_STEP, REVIEW_STEP]),
+        deps(&[IMPLEMENT_STEP, TESTS_STEP, REVIEW_STEP]),
         HARNESS_STEP_TIMEOUT,
     ))
     .with_description("Prepare the final patch and commit message")
@@ -153,7 +153,7 @@ mod tests {
                 .iter()
                 .map(|step| step.id.as_str())
                 .collect::<Vec<_>>(),
-            ["plan", "implement", "checks", "review", "git"]
+            ["plan", "implement", "tests", "review", "git"]
         );
         assert_eq!(graph.final_step_id(), Some("git"));
         for removed in ["approve_plan", "collect_patch", "gate", "finalize"] {
@@ -230,22 +230,44 @@ mod tests {
     }
 
     #[test]
-    fn checks_step_contract_is_stable() {
-        let graph = workflow_graph();
+    fn historical_tests_graph_keeps_identity_and_schema_but_writes_new_fields() {
+        let current = serde_json::to_string(&workflow_graph()).unwrap();
+        let old = current
+            .replace("\"tests\"", "\"checks\"")
+            .replace("run_tests", "run_checks")
+            .replace("tests_step", "checks_step")
+            .replace("RunTestsResult", "RunChecksResult")
+            .replace("TestCommandResult", "CheckCommandResult");
+        let graph: WorkflowGraph = serde_json::from_str(&old).unwrap();
         let step = graph.step("checks").unwrap();
+        assert_eq!(step.output_type_title(), Some("RunChecksResult"));
+        assert_eq!(step.tool_spec().unwrap().id(), "run_tests");
+        let saved = serde_json::to_value(graph).unwrap();
+        let expected: serde_json::Value = serde_json::from_str(
+            &old.replace("run_checks", "run_tests")
+                .replace("checks_step", "tests_step"),
+        )
+        .unwrap();
+        assert_eq!(saved, expected);
+    }
 
-        assert_eq!(step.description, "Run the required verification commands");
+    #[test]
+    fn tests_step_contract_is_stable() {
+        let graph = workflow_graph();
+        let step = graph.step("tests").unwrap();
+
+        assert_eq!(step.description, "Run the required test commands");
         assert_eq!(step.required_artifacts, ["implement"].map(str::to_owned));
         assert_eq!(step.mode, StepMode::ReadOnly);
-        assert_eq!(step.timeout(), CHECKS_STEP_TIMEOUT);
+        assert_eq!(step.timeout(), TESTS_STEP_TIMEOUT);
         assert_eq!(step.permission, PermissionPosture::ReadOnly);
         assert_eq!(step.automation, StepAutomationMode::Automatic);
-        assert_eq!(step.output_type_title(), Some("RunChecksResult"));
+        assert_eq!(step.output_type_title(), Some("RunTestsResult"));
         match &step.kind {
             StepKind::Tool {
-                tool: ToolSpec::RunChecks { commands },
+                tool: ToolSpec::RunTests { commands },
             } => assert!(commands.is_empty()),
-            other => panic!("checks should be a run-check tool, got {other:?}"),
+            other => panic!("tests should be a run-test tool, got {other:?}"),
         }
     }
 
@@ -263,7 +285,7 @@ mod tests {
         assert_eq!(step.harness_role, Some(HarnessRole::WorkflowReview));
         assert_eq!(
             step.required_artifacts,
-            ["plan", "implement", "checks"].map(str::to_owned)
+            ["plan", "implement", "tests"].map(str::to_owned)
         );
         assert_eq!(step.artifact_format, StepArtifactFormat::Json);
         assert_eq!(step.mode, StepMode::ReadOnly);
@@ -288,7 +310,7 @@ mod tests {
         );
         assert_eq!(
             step.required_artifacts,
-            ["implement", "checks", "review"].map(str::to_owned)
+            ["implement", "tests", "review"].map(str::to_owned)
         );
         assert_eq!(step.harness_role, Some(HarnessRole::Git));
         assert_eq!(step.mode, StepMode::Mutating);
@@ -302,11 +324,11 @@ mod tests {
             StepKind::Tool {
                 tool:
                     ToolSpec::Git {
-                        checks_step,
+                        tests_step,
                         commands,
                     },
             } => {
-                assert_eq!(checks_step, CHECKS_STEP);
+                assert_eq!(tests_step, TESTS_STEP);
                 assert!(commands.is_empty());
             }
             other => panic!("git should be a git tool, got {other:?}"),

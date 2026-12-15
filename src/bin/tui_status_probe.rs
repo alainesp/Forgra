@@ -47,7 +47,7 @@ const PROBE_IMPLEMENTATION_CONTENT: &str = "changed by tui_status_probe fake har
 const PLAN_MARKDOWN: &str = "## Plan\n- record prompt\n- make deterministic fixture change";
 const REVISED_PLAN_MARKDOWN: &str =
     "## Revised Plan\n- record prompt\n- make deterministic fixture change after feedback";
-const REQUIRED_WORKFLOW_STEPS: [&str; 5] = ["plan", "implement", "checks", "review", "git"];
+const REQUIRED_WORKFLOW_STEPS: [&str; 5] = ["plan", "implement", "tests", "review", "git"];
 const FAKE_CODEX_PLAN_QUESTION_ENV: &str = "FORGRA_FAKE_CODEX_PLAN_QUESTION";
 const FAKE_CODEX_RETRY_GATE_ENV: &str = "FORGRA_FAKE_CODEX_RETRY_GATE";
 const COVERAGE_MODE_ENV: &str = "FORGRA_TUI_PROBE_COVERAGE_MODE";
@@ -3629,7 +3629,7 @@ fn completed_workflow_steps(
         .iter()
         .enumerate()
         .map(|(index, step_id)| StepExecutionRecord {
-            check_batches: Vec::new(),
+            test_batches: Vec::new(),
             sequence: (index + 1) as u32,
             step_id: (*step_id).to_owned(),
             attempt: 1,
@@ -3693,7 +3693,7 @@ fn write_workflow_probe_tui_config(
                         "automation": automation,
                         "skill": null
                     },
-                    "checks": {
+                    "tests": {
                         "commands": [["git", "status", "--short"]]
                     },
                     "review": {
@@ -3938,7 +3938,7 @@ fn assert_completed_workflow(
     for (step_id, format) in [
         ("plan", StepArtifactFormat::Markdown),
         ("implement", StepArtifactFormat::Json),
-        ("checks", StepArtifactFormat::Json),
+        ("tests", StepArtifactFormat::Json),
         ("review", StepArtifactFormat::Json),
         ("git", StepArtifactFormat::Json),
     ] {
@@ -4597,7 +4597,7 @@ fn create_fixture(ctx: &ProbeContext) -> Result<()> {
                 "git": "antigravity_probe"
             },
             "queue": {
-                "checks": [["git", "status", "--short"]]
+                "tests": [["git", "status", "--short"]]
             }
         }))?,
     )?;

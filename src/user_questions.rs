@@ -47,10 +47,18 @@ pub(crate) fn reconcile_queued_user_question(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
 ) -> Result<Option<String>> {
+    reconcile_question_for_step(store, metadata, None)
+}
+
+pub(crate) fn reconcile_question_for_step(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    expected_step: Option<&str>,
+) -> Result<Option<String>> {
     if !task_status_allows_question_reconciliation(metadata.status) {
         return Ok(None);
     }
-    let Some(graph) = metadata.graph.clone() else {
+    let Some(graph) = metadata.graph.as_ref() else {
         return Ok(None);
     };
 
@@ -88,6 +96,12 @@ pub(crate) fn reconcile_queued_user_question(
             continue;
         }
 
+        if let Some(expected) = expected_step {
+            anyhow::ensure!(
+                expected == step_id,
+                "pending question is for step '{step_id}', not '{expected}'"
+            );
+        }
         if step_meta.status != StepStatus::WaitingForUser {
             metadata.update_step(&step_id, |step_meta| {
                 step_meta.status = StepStatus::WaitingForUser;

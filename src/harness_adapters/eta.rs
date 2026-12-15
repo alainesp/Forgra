@@ -32,7 +32,7 @@ fn estimate_prompt(elapsed: Duration, id: &str) -> String {
         minutes => format!("{minutes} minutes"),
     };
     format!(
-        r#"You have spent {elapsed} of active time on this Implement run. Estimate the whole minutes remaining to complete implementation, including focused validation and expected fixes. Exclude the separate Checks, Review and Git steps.
+        r#"You have spent {elapsed} of active time on this Implement run. Estimate the whole minutes remaining to complete implementation, including focused validation and expected fixes. Exclude the separate Tests, Review and Git steps.
 
 Send a separate progress message containing exactly `{{"forgra_eta":"{id}","remaining_minutes":N}}`. Replace N with an unquoted nonnegative whole number.
 
@@ -620,7 +620,7 @@ mod tests {
         let prompt = restarted.due().unwrap();
         assert!(prompt.contains("spent less than a minute of active time"));
         assert!(prompt.contains("including focused validation and expected fixes"));
-        assert!(prompt.contains("Exclude the separate Checks, Review and Git steps"));
+        assert!(prompt.contains("Exclude the separate Tests, Review and Git steps"));
         assert!(prompt.contains(&reply(&restarted, "N")));
         assert_eq!(prompt.matches("remaining_minutes").count(), 1);
         assert!(prompt.contains("unquoted nonnegative whole number"));

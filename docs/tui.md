@@ -49,7 +49,7 @@ Crash reports are redacted Markdown under `.forgra/crashes/`; process logs are u
 
 ### Windows redraw recovery
 
-On Windows, if a redraw fails with error 1450 (insufficient system resources), Forgra retries after 50 ms and doubles the delay up to one second. Running workflows, onboarding checks, interactive sessions, and terminal processes continue. An active delivery can finish, but the queue waits for a successful full repaint before starting the next item. New workflows also wait for that repaint.
+On Windows, if a redraw fails with error 1450 (insufficient system resources), Forgra retries after 50 ms and doubles the delay up to one second. Running workflows, onboarding tests, interactive sessions, and terminal processes continue. An active delivery can finish, but the queue waits for a successful full repaint before starting the next item. New workflows also wait for that repaint.
 
 Forgra keeps track of terminal focus while discarding keyboard, mouse, and paste input entered against the stale screen. If a bracketed paste crosses the repaint, Forgra discards the rest of the paste through its end marker. Wait for the display to recover before entering commands.
 
@@ -61,7 +61,7 @@ Keep the four configuration/state files separate:
 
 | File | Authority |
 | --- | --- |
-| `.forgra/config.json` | Harness profiles, models/efforts, Codex service tier, approval and Codex sandbox policy, queue checks, worktree reuse, automation, and project environment setup. |
+| `.forgra/config.json` | Harness profiles, models/efforts, Codex service tier, approval and Codex sandbox policy, queue tests, worktree reuse, automation, and project environment setup. |
 | `.forgra/prompts.json` | Project-scoped prompt overrides, versioned independently and written with the same crash-safe atomic persistence used by task artifacts. |
 | `.forgra/tui.json` | User-facing TUI preferences, workflow overrides/delivery snapshots, scheduler settings, connectors, labels, Git behavior, and onboarding. |
 | `.forgra/tui-state.json` | Runtime workspace restoration listed above. |
@@ -84,7 +84,7 @@ General Settings exposes `git`, `git_conflict_resolution`, `ask`, `plan`, `imple
 
 Codex prefers `gpt-6.3-astra` for general workflow steps and new interactive chats. Implement and the Default chat preset use `high` effort by default. Conflict resolution, Ask, Plan, and Review use `xhigh`, as do the Plan and Review chat presets.
 
-The Git role prefers `gpt-6.2-sol` with `high` effort for workflow Git steps, queue-generated commit messages, and the Git panel. [Onboarding](#onboarding-and-validation) uses `gpt-6.2-sol` with `high` effort for Codex check suggestions even when the Plan profile specifies a different model or effort.
+The Git role prefers `gpt-6.2-sol` with `high` effort for workflow Git steps, queue-generated commit messages, and the Git panel. [Onboarding](#onboarding-and-validation) uses `gpt-6.2-sol` with `high` effort for Codex test command suggestions even when the Plan profile specifies a different model or effort.
 
 The workflow composer uses the selected target’s Git root for its profile and model catalog. An unset model takes the role’s preferred model when the catalog lists it or is empty. If a populated catalog omits it, Forgra uses the advertised default, then the first model if none is marked. With an empty catalog, the Git model pickers in Settings and the workflow composer offer both Sol and Astra.
 
@@ -94,7 +94,7 @@ The composer, Settings, workflow nodes, task details, and Charts show compact mo
 
 Selecting Antigravity (`agy`) in the interactive composer, workflow editor, or role settings previews **Neon / High**. The model picker groups Neon's efforts under one entry and keeps standalone names such as **Orchestrator (Argon)**. Choose **Automatic** to clear a model or effort override. The picker keeps Automatic selected while the header shows the inherited choice. If High is unavailable, a new session uses Neon's own effort. If Neon is unavailable, agy keeps its session default. Reopening a chat restores its saved model and effort. Changing models in an open chat uses the new model's effort unless you select one.
 
-The supported project environment recipe is `project_environment.setup.kind = "visual_studio_dev_shell"` on Windows, with installation/host/target architecture fields. It is resolved through Visual Studio tooling and injected into project-facing checks, harnesses, Codex app-server workers, and local terminals. Resolution failure warns and continues without injection. Internal git plumbing and queued `/git` commands do not receive it.
+The supported project environment recipe is `project_environment.setup.kind = "visual_studio_dev_shell"` on Windows, with installation/host/target architecture fields. It is resolved through Visual Studio tooling and injected into project-facing tests, harnesses, Codex app-server workers, and local terminals. Resolution failure warns and continues without injection. Internal git plumbing and queued `/git` commands do not receive it.
 
 Connectors are canonical in [Connectors](connectors.md); worktree reuse and delivery are canonical in [Worktrees](worktrees.md); automation settings are canonical in [Automation](automation.md).
 
@@ -144,7 +144,7 @@ Each estimate requires at least five samples. Forgra tries the last 90 days firs
 
 ### Implement estimates
 
-After 10 active minutes of Implement, Forgra asks Codex or Antigravity how much time remains in the running session. The estimate includes focused validation and expected fixes and excludes the separate Checks, Review and Git steps. These predictions may use additional provider tokens. Requests continue if you close the task tab or leave the dashboard. Only workflows started or resumed by the TUI qualify. Chats, CLI runs, automation and output repair attempts skip these requests.
+After 10 active minutes of Implement, Forgra asks Codex or Antigravity how much time remains in the running session. The estimate includes focused validation and expected fixes and excludes the separate Tests, Review and Git steps. These predictions may use additional provider tokens. Requests continue if you close the task tab or leave the dashboard. Only workflows started or resumed by the TUI qualify. Chats, CLI runs, automation and output repair attempts skip these requests.
 
 The bottom-right border of a dashboard card shows the latest estimate, rounded up to whole minutes (for example, `ETA ~12m`). At zero it shows `ETA overdue` until a refresh or removal. A grouped card follows its displayed child. The label stays blank until an estimate arrives and disappears if the card is too narrow.
 
@@ -314,13 +314,19 @@ The owner can apply or skip onboarding. Skip saves a completion marker. Apply wr
 | Semi-auto (initial choice) | Auto | Inherit workflow defaults | On |
 | Auto | Full Access | Automatic | On |
 
-The TUI composer applies the step automation preset to both public workflows. Manual adds a completion checkpoint even to Ask. New CLI tasks use the shared role profiles but skip TUI step overrides, including automation and workflow Checks commands. [Delivery checks](worktrees.md#delivery-phases) apply to tasks from either launcher.
+The TUI composer applies the step automation preset to both public workflows. Manual adds a completion checkpoint even to Ask. New CLI tasks use the shared role profiles but skip TUI step overrides, including automation and workflow test commands. [Delivery tests](worktrees.md#delivery-phases) apply to tasks from either launcher.
 
 Applying Auto with Codex as primary also records repository trust for the configured role profiles. Review that choice carefully. Even in Auto, [Codex](workflows.md#codex-plan-interview) and [Antigravity](workflows.md#antigravity-plan-interview) can pause for interview answers. Antigravity users can find sign-in instructions in [First run](cli.md#first-run).
 
-Onboarding uses the effective Plan profile to suggest project check commands. Forgra runs the commands locally before saving them. If verification fails, onboarding can ask for one revision and run the revised commands locally. When Plan uses Codex, both requests use `gpt-6.2-sol` with `high` reasoning and retain the profile’s service tier, sandbox, and approval policy. Other harnesses use their configured Plan profiles. Ordinary Plan runs use their saved settings.
+Forgra merges `workflow_overrides.plan_implement_review.checks` into `tests` before validating the combined settings. Canonical fields win, including `commands: []` and `skill: null`. The next workflow settings save consolidates the entry under `tests`. Neither `run_tests` nor `run_checks` selects this workflow step.
 
-If Cargo reports that `nextest` is missing during `cargo nextest run`, onboarding uses its one retry to verify the full list with `cargo test`. It saves the revised workflow and queue checks only if they all pass. For aliases or commands with extra options, onboarding keeps the list open for editing. To keep using nextest, run `cargo install cargo-nextest --locked` and verify `cargo nextest --version` before applying onboarding. Existing saved checks stay unchanged until you apply onboarding again.
+The prompt editor and new snapshots use `callsite.task.tests_rework`, `tui.onboarding.test_command_repair`, `{{test_commands}}`, `{{tests_result}}` and `{{tests_rework_feedback}}`. The corresponding `checks_rework`, `check_command_repair`, `check_commands`, `checks_result` and `checks_rework_feedback` spellings remain readable. Literal text, escaped examples and existing snapshots are preserved.
+
+Conflicting or invalid pairs pause autosave for that prompt. The canonical entry wins, with the default shown if invalid. Ctrl+S confirms the displayed version and consolidates both spellings under the canonical ID, even for an unchanged legacy override. Reset removes both spellings. If another editor changes either entry while you have a draft, autosave pauses until you reload with `l` or explicitly overwrite with `o`.
+
+Onboarding uses the effective Plan profile to suggest project test commands. Forgra runs the commands locally before saving them. If the test run fails, onboarding can ask for one revision and run the revised commands locally. When Plan uses Codex, both requests use `gpt-6.2-sol` with `high` reasoning and retain the profile’s service tier, sandbox, and approval policy. Other harnesses use their configured Plan profiles. Ordinary Plan runs use their saved settings.
+
+If Cargo reports that `nextest` is missing during `cargo nextest run`, onboarding uses its one retry to verify the full list with `cargo test`. It saves the revised workflow and queue tests only if they all pass. For aliases or commands with extra options, onboarding keeps the list open for editing. To keep using nextest, run `cargo install cargo-nextest --locked` and verify `cargo nextest --version` before applying onboarding. Existing saved tests stay unchanged until you apply onboarding again.
 
 Visual Studio C++ detection precedes .NET and can save the Developer Shell recipe. Rerunning onboarding preserves unrelated overrides and removes a stale project-environment recipe when no environment is detected. Merely loading an existing repository configuration does not add `roles.ask`, rewrite the file, or migrate persisted legacy Ask graphs; new Ask launches use the standalone default until the role is configured.
 

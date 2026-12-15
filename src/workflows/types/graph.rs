@@ -400,8 +400,8 @@ fn validate_step_kind(step: &Step) -> Result<()> {
             }
         }
         StepKind::Tool { tool } => match tool {
-            ToolSpec::RunChecks { commands } => {
-                validate_tool_commands(&step.id, "run_checks", commands)?;
+            ToolSpec::RunTests { commands } => {
+                validate_tool_commands(&step.id, "run_tests", commands)?;
             }
             ToolSpec::CollectPatch => {}
             ToolSpec::Gate { artifact } => {
@@ -413,13 +413,13 @@ fn validate_step_kind(step: &Step) -> Result<()> {
             ToolSpec::FinalizeResult {
                 patch_artifact,
                 commit_intent_artifact,
-                checks_artifact,
+                tests_artifact,
                 summary_artifact,
             } => {
                 for required in [
                     Some(patch_artifact),
                     Some(commit_intent_artifact),
-                    checks_artifact.as_ref(),
+                    tests_artifact.as_ref(),
                     summary_artifact.as_ref(),
                 ]
                 .into_iter()
@@ -429,7 +429,7 @@ fn validate_step_kind(step: &Step) -> Result<()> {
                 }
             }
             ToolSpec::Git {
-                checks_step,
+                tests_step,
                 commands,
             } => {
                 if step.prompt_catalog_id.trim().is_empty() {
@@ -439,10 +439,10 @@ fn validate_step_kind(step: &Step) -> Result<()> {
                     bail!("git step '{}' must be mutating", step.id);
                 }
                 validate_tool_commands(&step.id, "git", commands)?;
-                if checks_step.trim().is_empty() {
-                    bail!("git step '{}' checks_step cannot be empty", step.id);
+                if tests_step.trim().is_empty() {
+                    bail!("git step '{}' tests_step cannot be empty", step.id);
                 }
-                validate_required_artifact(step, "git", "checks_step", checks_step)?;
+                validate_required_artifact(step, "git", "tests_step", tests_step)?;
             }
         },
         StepKind::AskUser { question } => {
@@ -639,7 +639,7 @@ mod tests {
     };
     use super::super::outputs::{
         CollectPatchResult, CommitIntent, FinalWorkflowResult, GateResult, ImplementationResult,
-        RunChecksResult,
+        RunTestsResult,
     };
     use super::super::step::{Step, StepKind, ToolSpec, UserQuestionPresentation};
     use super::*;
@@ -780,15 +780,15 @@ mod tests {
         let graph = WorkflowGraph::new(vec![
             test_step("plan"),
             mutating_test_step("implement", vec!["plan".into()]),
-            test_step_requiring("checks", vec!["implement".into()]),
-            test_step_requiring("review", vec!["plan".into(), "checks".into()]),
+            test_step_requiring("tests", vec!["implement".into()]),
+            test_step_requiring("review", vec!["plan".into(), "tests".into()]),
             test_step_requiring("unrelated", vec!["plan".into()]),
         ])
         .unwrap();
 
         assert_eq!(
             graph.descendant_step_ids_inclusive("implement").unwrap(),
-            ["implement", "checks", "review"]
+            ["implement", "tests", "review"]
         );
     }
 
@@ -831,8 +831,8 @@ mod tests {
         let graph = WorkflowGraph::new(vec![
             test_step("plan"),
             mutating_test_step("implement", vec!["plan".into()]),
-            test_step_requiring("checks", vec!["implement".into()]),
-            mutating_test_step("git", vec!["checks".into()]),
+            test_step_requiring("tests", vec!["implement".into()]),
+            mutating_test_step("git", vec!["tests".into()]),
             test_step_requiring("summary", vec!["git".into()]),
         ])
         .unwrap();
@@ -900,14 +900,14 @@ mod tests {
         let graph = WorkflowGraph::new(vec![
             test_step("plan"),
             mutating_test_step("implement", vec!["plan".into()]),
-            test_step_requiring("checks", vec!["implement".into()]),
+            test_step_requiring("tests", vec!["implement".into()]),
             test_step_requiring(
                 "review",
-                vec!["plan".into(), "implement".into(), "checks".into()],
+                vec!["plan".into(), "implement".into(), "tests".into()],
             ),
             mutating_test_step(
                 "git",
-                vec!["implement".into(), "checks".into(), "review".into()],
+                vec!["implement".into(), "tests".into(), "review".into()],
             ),
         ]);
 
@@ -938,9 +938,9 @@ mod tests {
         empty_prompt.prompt_catalog_id.clear();
         assert!(WorkflowGraph::new(vec![empty_prompt]).is_err());
 
-        let empty_command = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks {
+        let empty_command = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests {
                 commands: vec![Vec::new()],
             },
             Vec::new(),
@@ -949,9 +949,9 @@ mod tests {
         .unwrap();
         assert!(WorkflowGraph::new(vec![empty_command]).is_err());
 
-        let empty_arg = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks {
+        let empty_arg = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests {
                 commands: vec![vec!["cargo".into(), " ".into()]],
             },
             Vec::new(),
@@ -987,7 +987,7 @@ mod tests {
             ToolSpec::FinalizeResult {
                 patch_artifact: "patch".into(),
                 commit_intent_artifact: "commit".into(),
-                checks_artifact: Some("checks".into()),
+                tests_artifact: Some("tests".into()),
                 summary_artifact: Some("summary".into()),
             },
             vec!["patch".into()],
@@ -1113,7 +1113,7 @@ mod tests {
             ToolSpec::FinalizeResult {
                 patch_artifact: "collect_patch".into(),
                 commit_intent_artifact: "commit_intent".into(),
-                checks_artifact: None,
+                tests_artifact: None,
                 summary_artifact: None,
             },
             vec!["collect_patch".into(), "commit_intent".into()],
@@ -1230,7 +1230,7 @@ mod tests {
             ToolSpec::FinalizeResult {
                 patch_artifact: "bad/id".into(),
                 commit_intent_artifact: "commit_intent".into(),
-                checks_artifact: None,
+                tests_artifact: None,
                 summary_artifact: None,
             },
             vec!["collect_patch".into(), "commit_intent".into()],
@@ -1251,16 +1251,16 @@ mod tests {
         let mut git = Step::tool::<CommitIntent>(
             "git",
             ToolSpec::Git {
-                checks_step: "bad/id".into(),
+                tests_step: "bad/id".into(),
                 commands: Vec::new(),
             },
-            vec!["checks".into()],
+            vec!["tests".into()],
             StepMode::Mutating,
         )
         .unwrap();
         git.prompt_catalog_id = "workflow.plan_implement_review.git".to_owned();
         assert!(
-            WorkflowGraph::new(vec![test_step("checks"), git])
+            WorkflowGraph::new(vec![test_step("tests"), git])
                 .unwrap_err()
                 .to_string()
                 .contains("step id")

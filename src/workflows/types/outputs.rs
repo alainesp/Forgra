@@ -183,7 +183,7 @@ impl ReviewArtifact {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct CheckCommandResult {
+pub struct TestCommandResult {
     pub command: Vec<String>,
     pub status_code: Option<i32>,
     pub success: bool,
@@ -194,10 +194,10 @@ pub struct CheckCommandResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct RunChecksResult {
+pub struct RunTestsResult {
     pub passed: bool,
     pub summary: String,
-    pub commands: Vec<CheckCommandResult>,
+    pub commands: Vec<TestCommandResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -475,7 +475,8 @@ pub struct FinalWorkflowResult {
     pub patch_artifact: String,
     pub commit_message: CommitMessage,
     pub summary: String,
-    pub check_summary: String,
+    #[serde(alias = "check_summary")]
+    pub test_summary: String,
 }
 
 #[cfg(test)]
@@ -512,7 +513,7 @@ mod tests {
             ),
             ("ReviewResult", output_schema::<LegacyReviewResult>()),
             ("ReviewResultV2", output_schema::<ReviewResult>()),
-            ("RunChecksResult", output_schema::<RunChecksResult>()),
+            ("RunTestsResult", output_schema::<RunTestsResult>()),
             (
                 "GitConflictResolutionCheckpoint",
                 output_schema::<GitConflictResolutionCheckpoint>(),

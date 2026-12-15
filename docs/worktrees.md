@@ -8,7 +8,7 @@ Every workflow task requires a git target, including read-only tasks. Preparatio
 
 Read-only plan, check, review, and commit-message steps therefore see the implementation state without touching the target checkout. A read-only executable step that changes tracked or non-ignored untracked files fails policy by default: Forgra records the before/after status, restores the pre-step baseline, and stops before retries, checkpoints, or delivery. A source step may set `allow_read_only_mutations = true` to keep the edits and emit a warning that follows the task into delivery validation. Violation and warning diagnostics use descriptive JSON names in the owning execution directory.
 
-Before each strict read-only step, Forgra resets the task worktree to the target `HEAD` and replays the last durable root `final.patch`. Before handing off from, or resuming after, an attempted strict read-only step, it similarly resets to the retained worktree's captured `HEAD` and replays that durable patch; the next implementation or Git preflight remains responsible for target-`HEAD` movement and conflicts. Partial review, check, and build output is therefore discarded without losing captured implementation progress, including when a failed review is skipped before the Git step. Steps with `allow_read_only_mutations = true` keep their live edits eligible for later patch capture.
+Before each strict read-only step, Forgra resets the task worktree to the target `HEAD` and replays the last durable root `final.patch`. Before handing off from, or resuming after, an attempted strict read-only step, it similarly resets to the retained worktree's captured `HEAD` and replays that durable patch; the next implementation or Git preflight remains responsible for target-`HEAD` movement and conflicts. Partial review, test, and build output is therefore discarded without losing captured implementation progress, including when a failed review is skipped before the Git step. Steps with `allow_read_only_mutations = true` keep their live edits eligible for later patch capture.
 
 ## Refresh and replay
 
@@ -84,32 +84,34 @@ A task awaiting enqueue can show `CompletedPendingDelivery`. An enqueue failure 
 | --- | --- |
 | Enqueue | Require a deliverable final patch, reject child-subtask or blocked/already-delivered work, deduplicate in-flight delivery, and enqueue required remote sync first. |
 | Target preflight | Require a clean target checkout and record its current `HEAD`. Queue-owned git is non-interactive and bounded. |
-| Rehearsal | Reset a pooled resolver worktree to that `HEAD`, apply the patch three-way, resolve conflicts if configured, stage, run queue checks, prepare/reuse the commit message, and ensure post-check changes remain inside the original touched paths. |
+| Rehearsal | Reset a pooled resolver worktree to that `HEAD`, apply the patch three-way, resolve conflicts if configured, stage, run queue tests, prepare/reuse the commit message, and ensure post-test changes remain inside the original touched paths. |
 | Destination | Replay and commit on the current target branch, or commit in the resolver worktree and publish a task/PR branch. |
 | Completion | Record commit/publication state, update task delivery metadata, and release or retain the resolver lease according to the outcome. |
 
-Queue checks come from `.forgra/config.json`:
+Queue tests come from `.forgra/config.json`:
 
 ```json
 {
   "queue": {
-    "checks": [["cargo", "test"]],
-    "check_timeout_seconds": 1800
+    "tests": [["cargo", "test"]],
+    "test_timeout_seconds": 1800
   }
 }
 ```
 
-Workflow, queue, and onboarding checks run directly without cross-process slot locking. Workflow Checks stream each command's start and result into the step's semantic transcript, and waiting or running checks can be interrupted.
+Queue settings accept `checks` and `check_timeout_seconds` indefinitely as independent aliases for `tests` and `test_timeout_seconds`. Duplicate values must match. Saving queue settings keeps the configured timeout and writes only canonical keys. New transcript command events use `forgra/test-command` and item IDs starting with `test:`.
 
-Queue checks stop at the first failure and run with non-interactive Git. The batch timeout covers command execution and defaults to `1800` seconds. Configure a positive value. For task delivery, a timeout, a command launch failure or missing nextest can block the queue item as an infrastructure failure. Fix the environment and retry the item. Code failures can send the task back for check rework. Direct queued Git work blocks with retained output.
+Workflow, queue, and onboarding tests run directly without cross-process slot locking. The Tests step streams each command's start and result into the step's semantic transcript, and waiting or running tests can be interrupted.
 
-For a task targeting a subdirectory, rehearsal checks and agents use the corresponding directory in the resolver checkout. Check edits inside the patch's path set can become part of the rehearsed patch. Extra paths block delivery before target apply.
+Queue tests stop at the first failure and run with non-interactive Git. The batch timeout covers command execution and defaults to `1800` seconds. Configure a positive value. For task delivery, a timeout, a command launch failure or missing nextest can block the queue item as an infrastructure failure. Fix the environment and retry the item. Code failures can send the task back for test rework. Direct queued Git work blocks with retained output.
 
-The queue snapshots `final.patch` before rehearsal. When delivery checks send a task back to Implement, the Checks execution saves that same snapshot as `delivery-rework.patch`. If another task attempt is active or has superseded the checked attempt, the queue blocks the stale rework request.
+For a task targeting a subdirectory, rehearsal tests and agents use the corresponding directory in the resolver checkout. Edits made by tests inside the patch's path set can become part of the rehearsed patch. Extra paths block delivery before target apply.
+
+The queue snapshots `final.patch` before rehearsal. When delivery tests send a task back to Implement, the Tests execution saves that same snapshot as `delivery-rework.patch`. If another task attempt is active or has superseded the checked attempt, the queue blocks the stale rework request.
 
 Implement replays the snapshot onto the current target `HEAD` in its isolated worktree, using its usual conflict resolver if needed. A handoff queued by an older version recovers the original Git execution's patch if Implement has yet to start rework. Once replay succeeds, retries preserve the worktree's latest edits, including across an interruption between reset and apply. The original Git execution keeps its patch.
 
-After a successful current-branch rehearsal, the queue verifies that the target is still clean and still at the rehearsed `HEAD`, applies the rehearsed patch, stages it, and runs `git commit` with normal hooks. Queue checks are not rerun in the target checkout. If the target head changes, Forgra rehearses once more against the new head; a second race blocks for retry or cancellation.
+After a successful current-branch rehearsal, the queue verifies that the target is still clean and still at the rehearsed `HEAD`, applies the rehearsed patch, stages it, and runs `git commit` with normal hooks. Queue tests are not rerun in the target checkout. If the target head changes, Forgra rehearses once more against the new head; a second race blocks for retry or cancellation.
 
 Task-branch and pull-request delivery do not replay onto the target checkout. They detach the resolver worktree, commit there, update a generated branch, and push with `--force-with-lease` when publication is required. Pull-request delivery always pushes its branch and then creates or updates the GitHub PR. Provider configuration, branch naming, API repository selection, and PR body rules are canonical in [Connectors](connectors.md).
 

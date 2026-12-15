@@ -23,7 +23,7 @@ pub struct HarnessRoleInfo {
 
 const DEFAULT_ROLE_HARNESS: HarnessKind = HarnessKind::Codex;
 const CODEX_WORKFLOW_DEEP_REASONING_EFFORT: &str = "xhigh";
-pub const DEFAULT_QUEUE_CHECK_TIMEOUT_SECONDS: u64 = 60 * 30;
+pub const DEFAULT_QUEUE_TEST_TIMEOUT_SECONDS: u64 = 60 * 30;
 
 pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 6] = [
     HarnessRoleInfo {
@@ -133,25 +133,66 @@ impl HarnessProfile {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawQueueConfig")]
 pub struct QueueConfig {
-    #[serde(default)]
-    pub checks: Vec<Vec<String>>,
-    #[serde(default = "default_queue_check_timeout_seconds")]
-    pub check_timeout_seconds: u64,
+    pub tests: Vec<Vec<String>>,
+    pub test_timeout_seconds: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawQueueConfig {
+    #[serde(default, deserialize_with = "present_queue_value")]
+    tests: Option<Vec<Vec<String>>>,
+    #[serde(default, deserialize_with = "present_queue_value")]
+    checks: Option<Vec<Vec<String>>>,
+    #[serde(default, deserialize_with = "present_queue_value")]
+    test_timeout_seconds: Option<u64>,
+    #[serde(default, deserialize_with = "present_queue_value")]
+    check_timeout_seconds: Option<u64>,
+}
+
+// A missing key inherits its default, but an explicit null is invalid.
+fn present_queue_value<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+impl TryFrom<RawQueueConfig> for QueueConfig {
+    type Error = anyhow::Error;
+
+    fn try_from(raw: RawQueueConfig) -> Result<Self> {
+        if matches!((&raw.tests, &raw.checks), (Some(a), Some(b)) if a != b) {
+            bail!("queue.tests and queue.checks differ");
+        }
+        if matches!((raw.test_timeout_seconds, raw.check_timeout_seconds), (Some(a), Some(b)) if a != b)
+        {
+            bail!("queue.test_timeout_seconds and queue.check_timeout_seconds differ");
+        }
+        Ok(Self {
+            tests: raw.tests.or(raw.checks).unwrap_or_default(),
+            test_timeout_seconds: raw
+                .test_timeout_seconds
+                .or(raw.check_timeout_seconds)
+                .unwrap_or_else(default_queue_test_timeout_seconds),
+        })
+    }
 }
 
 impl Default for QueueConfig {
     fn default() -> Self {
         Self {
-            checks: Vec::new(),
-            check_timeout_seconds: default_queue_check_timeout_seconds(),
+            tests: Vec::new(),
+            test_timeout_seconds: default_queue_test_timeout_seconds(),
         }
     }
 }
 
-fn default_queue_check_timeout_seconds() -> u64 {
-    DEFAULT_QUEUE_CHECK_TIMEOUT_SECONDS
+fn default_queue_test_timeout_seconds() -> u64 {
+    DEFAULT_QUEUE_TEST_TIMEOUT_SECONDS
 }
 
 #[derive(Debug, Clone, Default, Hash, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,8 +359,8 @@ pub fn parse_forgra_config(text: &str) -> Result<ForgraConfig> {
 }
 
 fn validate_queue_config(config: &QueueConfig) -> Result<()> {
-    if config.check_timeout_seconds == 0 {
-        bail!("queue.check_timeout_seconds must be positive");
+    if config.test_timeout_seconds == 0 {
+        bail!("queue.test_timeout_seconds must be positive");
     }
     Ok(())
 }
@@ -405,7 +446,7 @@ pub fn update_onboarding_forgra_config(
     enabled_harnesses: &[HarnessKind],
     primary_harness: HarnessKind,
     approval_policy: ApprovalPolicy,
-    queue_checks: &[Vec<String>],
+    queue_tests: &[Vec<String>],
     project_environment_setup: Option<&ProjectEnvironmentSetup>,
 ) -> Result<()> {
     if !HarnessKind::REAL_HARNESSES.contains(&primary_harness) {
@@ -422,12 +463,12 @@ pub fn update_onboarding_forgra_config(
             );
         }
     }
-    validate_queue_check_commands(queue_checks)?;
+    validate_queue_test_commands(queue_tests)?;
 
     let path = config_path(base);
     let (mut root, config) = read_mutable_config_root(&path)?;
     write_enabled_harnesses_to_root(&mut root, enabled_harnesses)?;
-    write_queue_checks_to_root(&mut root, queue_checks)?;
+    write_queue_tests_to_root(&mut root, queue_tests)?;
     write_project_environment_setup_to_root(&mut root, project_environment_setup)?;
     for info in HARNESS_ROLE_INFOS {
         let profile_name = profile_name_for_role_or_default(&config, info.role);
@@ -482,12 +523,16 @@ fn write_enabled_harnesses_to_root(
     Ok(())
 }
 
-fn write_queue_checks_to_root(
+fn write_queue_tests_to_root(
     root: &mut serde_json::Value,
-    queue_checks: &[Vec<String>],
+    queue_tests: &[Vec<String>],
 ) -> Result<()> {
     let queue = writable_config_object(root, "queue")?;
-    queue.insert("checks".to_owned(), serde_json::json!(queue_checks));
+    queue.remove("checks");
+    if let Some(timeout) = queue.remove("check_timeout_seconds") {
+        queue.insert("test_timeout_seconds".to_owned(), timeout);
+    }
+    queue.insert("tests".to_owned(), serde_json::json!(queue_tests));
     Ok(())
 }
 
@@ -764,17 +809,17 @@ fn harness_role_info(role: HarnessRole) -> &'static HarnessRoleInfo {
         .expect("all harness roles have metadata")
 }
 
-pub fn validate_queue_checks(config: &ForgraConfig) -> Result<()> {
-    validate_queue_check_commands(&config.queue.checks)
+pub fn validate_queue_tests(config: &ForgraConfig) -> Result<()> {
+    validate_queue_test_commands(&config.queue.tests)
 }
 
-fn validate_queue_check_commands(commands: &[Vec<String>]) -> Result<()> {
+fn validate_queue_test_commands(commands: &[Vec<String>]) -> Result<()> {
     for command in commands {
         if command.is_empty() {
-            bail!("queue checks cannot contain an empty command");
+            bail!("queue tests cannot contain an empty command");
         }
         if command.iter().any(|part| part.trim().is_empty()) {
-            bail!("queue checks cannot contain empty arguments");
+            bail!("queue tests cannot contain empty arguments");
         }
     }
     Ok(())
@@ -801,7 +846,7 @@ pub fn load_validated_forgra_config(base: &Utf8Path) -> Result<ForgraConfig> {
     if let Some(warning) = warning {
         return Err(anyhow!(warning));
     }
-    validate_queue_checks(&config).with_context(|| "validating queue checks")?;
+    validate_queue_tests(&config).with_context(|| "validating queue tests")?;
     validate_automation_config(&config.automation)
         .with_context(|| "validating automation rules")?;
     Ok(config)
@@ -817,7 +862,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_profiles_roles_and_queue_checks() {
+    fn parses_profiles_roles_and_queue_tests() {
         let text = serde_json::to_string(&json!({
             "harnesses": {
                 "enabled": ["codex", "agy", "codex"]
@@ -839,7 +884,7 @@ mod tests {
                 "review": "antigravity"
             },
             "queue": {
-                "checks": [["cargo", "test"]]
+                "tests": [["cargo", "test"]]
             },
             "project_environment": {
                 "setup": {
@@ -873,10 +918,10 @@ mod tests {
             config.harness_profiles["antigravity"].approval_policy,
             Some(ApprovalPolicy::FullAccess)
         );
-        assert_eq!(config.queue.checks, vec![vec!["cargo", "test"]]);
+        assert_eq!(config.queue.tests, vec![vec!["cargo", "test"]]);
         assert_eq!(
-            config.queue.check_timeout_seconds,
-            DEFAULT_QUEUE_CHECK_TIMEOUT_SECONDS
+            config.queue.test_timeout_seconds,
+            DEFAULT_QUEUE_TEST_TIMEOUT_SECONDS
         );
         assert_eq!(
             config.project_environment.setup,
@@ -937,20 +982,56 @@ mod tests {
     }
 
     #[test]
-    fn config_parses_and_validates_queue_check_timeout() {
+    fn queue_test_keys_are_independent_and_consolidate_on_save() {
+        let mut root = serde_json::json!({"queue":{
+            "tests":[["one"]], "checks":[["one"]],
+            "check_timeout_seconds":42, "test_timeout_seconds":42
+        }});
+        let config = parse_forgra_config(&root.to_string()).unwrap();
+        assert_eq!(config.queue.test_timeout_seconds, 42);
+        for (key, other, value) in [
+            ("tests", "checks", serde_json::json!([])),
+            (
+                "check_timeout_seconds",
+                "test_timeout_seconds",
+                serde_json::json!(1),
+            ),
+        ] {
+            let mut bad = root.clone();
+            bad["queue"][key] = value;
+            let error = parse_forgra_config(&bad.to_string())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(key) && error.contains(other), "{error}");
+        }
+        root["queue"]
+            .as_object_mut()
+            .unwrap()
+            .remove("test_timeout_seconds");
+        write_queue_tests_to_root(&mut root, &[]).unwrap();
+        assert_eq!(
+            root["queue"],
+            serde_json::json!({"tests":[], "test_timeout_seconds":42})
+        );
+        assert!(parse_forgra_config(r#"{"queue":{"check_timeout_seconds":0}}"#).is_err());
+        assert!(parse_forgra_config(r#"{"queue":{"tests":null}}"#).is_err());
+    }
+
+    #[test]
+    fn config_parses_and_validates_queue_test_timeout() {
         let config = parse_forgra_config(
             r#"{
                 "queue": {
-                    "checks": [["cargo", "test"]],
-                    "check_timeout_seconds": 42
+                    "tests": [["cargo", "test"]],
+                    "test_timeout_seconds": 42
                 }
             }"#,
         )
         .unwrap();
-        assert_eq!(config.queue.check_timeout_seconds, 42);
+        assert_eq!(config.queue.test_timeout_seconds, 42);
 
-        let error = parse_forgra_config(r#"{"queue":{"check_timeout_seconds":0}}"#).unwrap_err();
-        assert!(format!("{error:#}").contains("queue.check_timeout_seconds must be positive"));
+        let error = parse_forgra_config(r#"{"queue":{"test_timeout_seconds":0}}"#).unwrap_err();
+        assert!(format!("{error:#}").contains("queue.test_timeout_seconds must be positive"));
     }
 
     #[test]
@@ -1232,7 +1313,7 @@ mod tests {
             "harnesses": {"enabled": ["codex"]},
             "harness_profiles": {"plan": {"harness": "codex"}},
             "roles": {"plan": "plan"},
-            "queue": {"checks": [], "check_timeout_seconds": 60},
+            "queue": {"tests": [], "test_timeout_seconds": 60},
             "automation": {
                 "auto_learn": {"interval": "none"},
                 "rules": [{
@@ -1931,7 +2012,7 @@ mod tests {
         fs::write(
             &path,
             r#"{
-                "queue": { "checks": [["cargo", "test"]] },
+                "queue": { "tests": [["cargo", "test"]] },
                 "worktrees": { "reuse": false },
                 "unknown": { "keep": true },
                 "harness_profiles": {
@@ -2131,9 +2212,9 @@ mod tests {
         assert!(warning.unwrap().contains("Forgra config ignored"));
 
         fs::remove_dir(&path).unwrap();
-        fs::write(&path, r#"{"queue":{"checks":[["cargo","test"]]}}"#).unwrap();
+        fs::write(&path, r#"{"queue":{"tests":[["cargo","test"]]}}"#).unwrap();
         let validated = load_validated_forgra_config(&root).unwrap();
-        assert_eq!(validated.queue.checks, vec![vec!["cargo", "test"]]);
+        assert_eq!(validated.queue.tests, vec![vec!["cargo", "test"]]);
     }
 
     #[test]
@@ -2157,19 +2238,19 @@ mod tests {
     }
 
     #[test]
-    fn queue_check_validation_rejects_empty_commands_and_arguments() {
+    fn queue_test_validation_rejects_empty_commands_and_arguments() {
         let mut config = ForgraConfig::default();
-        config.queue.checks = vec![vec![]];
+        config.queue.tests = vec![vec![]];
         assert!(
-            validate_queue_checks(&config)
+            validate_queue_tests(&config)
                 .unwrap_err()
                 .to_string()
                 .contains("empty command")
         );
 
-        config.queue.checks = vec![vec!["cargo".to_owned(), " ".to_owned()]];
+        config.queue.tests = vec![vec!["cargo".to_owned(), " ".to_owned()]];
         assert!(
-            validate_queue_checks(&config)
+            validate_queue_tests(&config)
                 .unwrap_err()
                 .to_string()
                 .contains("empty arguments")

@@ -20,20 +20,20 @@ use crate::log_redaction::{redact_command_args, redact_secrets};
 use crate::project_environment::ProjectCommandEnvironment;
 use crate::task_options::restore_task_options;
 use crate::workflows::types::{
-    CheckCommandResult, RunChecksResult, Step, StepKind, ToolSpec, WorkflowGraph,
+    RunTestsResult, Step, StepKind, TestCommandResult, ToolSpec, WorkflowGraph,
 };
 
-pub(crate) const DEFAULT_CHECK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+pub(crate) const DEFAULT_TEST_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone)]
-pub(crate) enum CheckCommandProgress {
+pub(crate) enum TestCommandProgress {
     Started {
         index: usize,
         command: Vec<String>,
     },
     Finished {
         index: usize,
-        result: CheckCommandResult,
+        result: TestCommandResult,
     },
     Errored {
         index: usize,
@@ -43,28 +43,28 @@ pub(crate) enum CheckCommandProgress {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CheckFailurePolicy {
+pub(crate) enum TestFailurePolicy {
     PropagateError,
     RecordFailedCommand,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct CheckRunOptions<'a> {
+pub(crate) struct TestRunOptions<'a> {
     pub label_prefix: &'a str,
     pub timeout: Duration,
     pub fail_fast: bool,
     pub git_non_interactive: bool,
-    pub failure_policy: CheckFailurePolicy,
+    pub failure_policy: TestFailurePolicy,
 }
 
-impl CheckRunOptions<'static> {
+impl TestRunOptions<'static> {
     pub(crate) fn workflow(timeout: Duration) -> Self {
         Self {
             label_prefix: "workflow",
             timeout,
             fail_fast: false,
             git_non_interactive: false,
-            failure_policy: CheckFailurePolicy::PropagateError,
+            failure_policy: TestFailurePolicy::PropagateError,
         }
     }
 
@@ -74,7 +74,7 @@ impl CheckRunOptions<'static> {
             timeout,
             fail_fast: true,
             git_non_interactive: true,
-            failure_policy: CheckFailurePolicy::RecordFailedCommand,
+            failure_policy: TestFailurePolicy::RecordFailedCommand,
         }
     }
 }
@@ -90,22 +90,22 @@ pub(crate) fn project_tokio_command(
     builder
 }
 
-pub(crate) async fn run_check_commands<F>(
+pub(crate) async fn run_test_commands<F>(
     cwd: &Utf8Path,
     commands: &[Vec<String>],
     cancellation_token: &CancellationToken,
     project_environment: &ProjectCommandEnvironment,
-    options: CheckRunOptions<'_>,
+    options: TestRunOptions<'_>,
     mut on_progress: F,
-) -> Result<RunChecksResult>
+) -> Result<RunTestsResult>
 where
-    F: FnMut(CheckCommandProgress) -> Result<()>,
+    F: FnMut(TestCommandProgress) -> Result<()>,
 {
     let prefix = options.label_prefix;
     if commands.is_empty() {
-        return Ok(RunChecksResult {
+        return Ok(RunTestsResult {
             passed: true,
-            summary: format!("no {prefix} checks configured"),
+            summary: format!("no {prefix} test commands configured"),
             commands: Vec::new(),
         });
     }
@@ -119,34 +119,34 @@ where
     let mut results = Vec::new();
     for (index, command) in commands.iter().enumerate() {
         if command.is_empty() {
-            bail!("{prefix} check command cannot be empty");
+            bail!("{prefix} test command cannot be empty");
         }
         if command.iter().any(|part| part.trim().is_empty()) {
-            bail!("{prefix} check command arguments cannot be empty");
+            bail!("{prefix} test command arguments cannot be empty");
         }
         if cancellation_token.is_cancelled() {
             bail!("aborted by user");
         }
         let redacted_command = redact_command_args(command);
         let command_display = redacted_command.join(" ");
-        on_progress(CheckCommandProgress::Started {
+        on_progress(TestCommandProgress::Started {
             index,
             command: redacted_command.clone(),
         })?;
         if Instant::now() >= deadline {
             let timeout_message = format!(
-                "{prefix} checks timed out after {} seconds",
+                "{prefix} tests timed out after {} seconds",
                 options.timeout.as_secs()
             );
-            on_progress(CheckCommandProgress::Errored {
+            on_progress(TestCommandProgress::Errored {
                 index,
                 command: redacted_command.clone(),
                 error: timeout_message.clone(),
             })?;
             match options.failure_policy {
-                CheckFailurePolicy::PropagateError => bail!("{timeout_message}"),
-                CheckFailurePolicy::RecordFailedCommand => {
-                    results.push(CheckCommandResult {
+                TestFailurePolicy::PropagateError => bail!("{timeout_message}"),
+                TestFailurePolicy::RecordFailedCommand => {
+                    results.push(TestCommandResult {
                         command: redacted_command,
                         status_code: None,
                         success: false,
@@ -161,7 +161,7 @@ where
         if options.git_non_interactive {
             command_builder.env("GIT_TERMINAL_PROMPT", "0");
         }
-        let label = format!("{prefix} check '{command_display}'");
+        let label = format!("{prefix} test '{command_display}'");
         let output = match run_async_command(
             command_builder,
             label,
@@ -176,23 +176,23 @@ where
                     .downcast_ref::<BoundedProcessTimeout>()
                     .expect("timeout checked above");
                 let timeout_message = format!(
-                    "{prefix} checks timed out after {} seconds",
+                    "{prefix} tests timed out after {} seconds",
                     timeout.timeout.as_secs()
                 );
-                on_progress(CheckCommandProgress::Errored {
+                on_progress(TestCommandProgress::Errored {
                     index,
                     command: redacted_command.clone(),
                     error: timeout_message.clone(),
                 })?;
                 match options.failure_policy {
-                    CheckFailurePolicy::PropagateError => return Err(anyhow!("{timeout_message}")),
-                    CheckFailurePolicy::RecordFailedCommand => {
+                    TestFailurePolicy::PropagateError => return Err(anyhow!("{timeout_message}")),
+                    TestFailurePolicy::RecordFailedCommand => {
                         let mut stderr = redact_secrets(&String::from_utf8_lossy(&timeout.stderr));
                         if !stderr.trim().is_empty() {
                             stderr.push('\n');
                         }
                         stderr.push_str(&timeout_message);
-                        results.push(CheckCommandResult {
+                        results.push(TestCommandResult {
                             command: redacted_command,
                             status_code: None,
                             success: false,
@@ -204,25 +204,25 @@ where
                 }
             }
             Err(error) => match options.failure_policy {
-                CheckFailurePolicy::PropagateError => {
+                TestFailurePolicy::PropagateError => {
                     let message = format!("{error:#}");
-                    on_progress(CheckCommandProgress::Errored {
+                    on_progress(TestCommandProgress::Errored {
                         index,
                         command: redacted_command,
                         error: message,
                     })?;
                     return Err(error);
                 }
-                CheckFailurePolicy::RecordFailedCommand => {
+                TestFailurePolicy::RecordFailedCommand => {
                     let message = redact_secrets(&format!(
-                        "failed to launch {prefix} check '{command_display}': {error:#}"
+                        "failed to launch {prefix} test '{command_display}': {error:#}"
                     ));
-                    on_progress(CheckCommandProgress::Errored {
+                    on_progress(TestCommandProgress::Errored {
                         index,
                         command: redacted_command.clone(),
                         error: message.clone(),
                     })?;
-                    results.push(CheckCommandResult {
+                    results.push(TestCommandResult {
                         command: redacted_command,
                         status_code: None,
                         success: false,
@@ -234,14 +234,14 @@ where
             },
         };
         let success = output.status.success();
-        let result = CheckCommandResult {
+        let result = TestCommandResult {
             command: redacted_command,
             status_code: output.status.code(),
             success,
             stdout: redact_secrets(&String::from_utf8_lossy(&output.stdout)),
             stderr: redact_secrets(&String::from_utf8_lossy(&output.stderr)),
         };
-        on_progress(CheckCommandProgress::Finished {
+        on_progress(TestCommandProgress::Finished {
             index,
             result: result.clone(),
         })?;
@@ -252,12 +252,15 @@ where
     }
     let passed = results.iter().all(|result| result.success);
     let summary = if passed {
-        format!("{} {prefix} check(s) passed", results.len())
+        format!("{} {prefix} test command(s) passed", results.len())
     } else {
         let failed = results.iter().filter(|result| !result.success).count();
-        format!("{failed} of {} {prefix} check(s) failed", results.len())
+        format!(
+            "{failed} of {} {prefix} test command(s) failed",
+            results.len()
+        )
     };
-    Ok(RunChecksResult {
+    Ok(RunTestsResult {
         passed,
         summary,
         commands: results,
@@ -265,85 +268,85 @@ where
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum TaskCheckReworkRequest<'a> {
+pub(crate) enum TaskTestReworkRequest<'a> {
     AutomaticFailure {
-        check_step: &'a str,
+        tests_step: &'a str,
     },
     ExplicitRetry {
         requested_step: &'a str,
     },
     ManualCheckpointRejection {
-        check_step: &'a str,
+        tests_step: &'a str,
         feedback: &'a str,
     },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PreparedCheckRework {
-    pub check_step: String,
+pub(crate) struct PreparedTestRework {
+    pub tests_step: String,
     pub implement_step: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TaskCheckReworkOutcome {
-    Applied(PreparedCheckRework),
+pub(crate) enum TaskTestReworkOutcome {
+    Applied(PreparedTestRework),
     NotApplicable,
-    AutomaticBudgetExhausted(PreparedCheckRework),
+    AutomaticBudgetExhausted(PreparedTestRework),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct QueueCheckRework {
-    pub check_step: String,
+pub(crate) struct QueueTestRework {
+    pub tests_step: String,
     pub implement_step: String,
 }
 
-pub(crate) fn prepare_task_check_rework(
+pub(crate) fn prepare_task_test_rework(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
     graph: &WorkflowGraph,
-    request: TaskCheckReworkRequest<'_>,
-) -> Result<TaskCheckReworkOutcome> {
+    request: TaskTestReworkRequest<'_>,
+) -> Result<TaskTestReworkOutcome> {
     match request {
-        TaskCheckReworkRequest::AutomaticFailure { check_step } => {
-            let Some(prepared) = check_rework_candidate(graph, check_step)? else {
-                return Ok(TaskCheckReworkOutcome::NotApplicable);
+        TaskTestReworkRequest::AutomaticFailure { tests_step } => {
+            let Some(prepared) = test_rework_candidate(graph, tests_step)? else {
+                return Ok(TaskTestReworkOutcome::NotApplicable);
             };
-            if !automatic_check_rework_budget_available(
+            if !automatic_test_rework_budget_available(
                 store,
-                &prepared.check_step,
+                &prepared.tests_step,
                 &prepared.implement_step,
             )? {
-                return Ok(TaskCheckReworkOutcome::AutomaticBudgetExhausted(prepared));
+                return Ok(TaskTestReworkOutcome::AutomaticBudgetExhausted(prepared));
             }
-            apply_check_rework(store, metadata, graph, &prepared, true, None, None)?;
-            Ok(TaskCheckReworkOutcome::Applied(prepared))
+            apply_test_rework(store, metadata, graph, &prepared, true, None, None)?;
+            Ok(TaskTestReworkOutcome::Applied(prepared))
         }
-        TaskCheckReworkRequest::ExplicitRetry { requested_step } => {
+        TaskTestReworkRequest::ExplicitRetry { requested_step } => {
             if metadata.status != TaskStatus::Blocked {
-                return Ok(TaskCheckReworkOutcome::NotApplicable);
+                return Ok(TaskTestReworkOutcome::NotApplicable);
             }
             let Some(prepared) = graph.steps().iter().find_map(|step| {
                 let step_meta = metadata.step(&step.id)?;
                 (step_meta.status == StepStatus::Blocked)
-                    .then(|| classify_failed_check(store, graph, &step.id).ok().flatten())
+                    .then(|| classify_failed_test(store, graph, &step.id).ok().flatten())
                     .flatten()
             }) else {
-                return Ok(TaskCheckReworkOutcome::NotApplicable);
+                return Ok(TaskTestReworkOutcome::NotApplicable);
             };
-            if requested_step != prepared.check_step && requested_step != prepared.implement_step {
-                return Ok(TaskCheckReworkOutcome::NotApplicable);
+            if requested_step != prepared.tests_step && requested_step != prepared.implement_step {
+                return Ok(TaskTestReworkOutcome::NotApplicable);
             }
-            apply_check_rework(store, metadata, graph, &prepared, false, None, None)?;
-            Ok(TaskCheckReworkOutcome::Applied(prepared))
+            apply_test_rework(store, metadata, graph, &prepared, false, None, None)?;
+            Ok(TaskTestReworkOutcome::Applied(prepared))
         }
-        TaskCheckReworkRequest::ManualCheckpointRejection {
-            check_step,
+        TaskTestReworkRequest::ManualCheckpointRejection {
+            tests_step,
             feedback,
         } => {
-            let Some(prepared) = classify_failed_check(store, graph, check_step)? else {
-                return Ok(TaskCheckReworkOutcome::NotApplicable);
+            let Some(prepared) = classify_failed_test(store, graph, tests_step)? else {
+                return Ok(TaskTestReworkOutcome::NotApplicable);
             };
-            apply_check_rework(
+            apply_test_rework(
                 store,
                 metadata,
                 graph,
@@ -352,40 +355,40 @@ pub(crate) fn prepare_task_check_rework(
                 Some(feedback),
                 None,
             )?;
-            Ok(TaskCheckReworkOutcome::Applied(prepared))
+            Ok(TaskTestReworkOutcome::Applied(prepared))
         }
     }
 }
 
-pub(crate) fn prepare_queue_check_rework(
+pub(crate) fn prepare_queue_test_rework(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
     submitted_patch: &Utf8Path,
-    checks: &RunChecksResult,
-) -> Result<QueueCheckRework> {
+    tests: &RunTestsResult,
+) -> Result<QueueTestRework> {
     let _execution_lock = store.acquire_execution_lock()?;
     if !matches!(metadata.kind, TaskKind::Workflow) {
-        bail!("queue-check rework is only supported for workflow tasks");
+        bail!("queue-test rework is only supported for workflow tasks");
     }
     let graph = metadata
         .graph
         .clone()
         .ok_or_else(|| anyhow::anyhow!("workflow task metadata is missing its graph"))?;
-    let check_step = queue_rework_check_step(&graph)?;
-    let prepared = PreparedCheckRework {
-        check_step: check_step.id.clone(),
-        implement_step: check_rework_implement_step(&graph, check_step)?,
+    let tests_step = queue_rework_tests_step(&graph)?;
+    let prepared = PreparedTestRework {
+        tests_step: tests_step.id.clone(),
+        implement_step: test_rework_implement_step(&graph, tests_step)?,
     };
     let current = store.read_metadata()?;
     anyhow::ensure!(
         current.step_executions == metadata.step_executions && current.status == metadata.status,
-        "task changed during delivery checks; retry delivery to check its latest patch"
+        "task changed during delivery tests; retry delivery to check its latest patch"
     );
     *metadata = current;
     save_delivery_rework_patch(
         store,
         metadata,
-        &prepared.check_step,
+        &prepared.tests_step,
         &prepared.implement_step,
         submitted_patch,
     )?;
@@ -393,17 +396,17 @@ pub(crate) fn prepare_queue_check_rework(
     write_tui_launch_manifest(store.root(), &manifest)?;
     // Publish Queued together with the replay source and the reset step pointers.
     metadata.set_status(TaskStatus::Queued);
-    apply_check_rework(
+    apply_test_rework(
         store,
         metadata,
         &graph,
         &prepared,
         false,
         None,
-        Some(serde_json::to_value(checks)?),
+        Some(serde_json::to_value(tests)?),
     )?;
-    Ok(QueueCheckRework {
-        check_step: prepared.check_step,
+    Ok(QueueTestRework {
+        tests_step: prepared.tests_step,
         implement_step: prepared.implement_step,
     })
 }
@@ -411,11 +414,11 @@ pub(crate) fn prepare_queue_check_rework(
 fn save_delivery_rework_patch(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
-    checks: &str,
+    tests: &str,
     implement: &str,
     patch_path: &Utf8Path,
 ) -> Result<()> {
-    let execution = store.acquire_execution_for_write(checks, None)?;
+    let execution = store.acquire_execution_for_write(tests, None)?;
     let bytes =
         crate::artifacts::copy_file_atomic(patch_path, execution.delivery_rework_patch_path())?;
     anyhow::ensure!(bytes > 0, "submitted delivery patch is empty");
@@ -426,7 +429,7 @@ fn save_delivery_rework_patch(
     Ok(())
 }
 
-/// Older queues recorded the failed checks after Git completed, without pinning its patch.
+/// Older queues recorded the failed tests after Git completed, without pinning its patch.
 pub(crate) fn recover_pending_delivery_rework(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
@@ -444,15 +447,15 @@ pub(crate) fn recover_pending_delivery_rework(
         return Ok(());
     };
     // After a newer Implement starts, its worktree (even an empty diff) is authoritative.
-    let Some((git, checks)) = metadata
+    let Some((git, tests)) = metadata
         .step_executions
         .iter()
         .rev()
         .take_while(|execution| execution.sequence > previous.sequence)
         .find_map(|execution| match &graph.step(&execution.step_id)?.kind {
             StepKind::Tool {
-                tool: ToolSpec::Git { checks_step, .. },
-            } => Some((execution, checks_step)),
+                tool: ToolSpec::Git { tests_step, .. },
+            } => Some((execution, tests_step)),
             _ => None,
         })
     else {
@@ -460,115 +463,115 @@ pub(crate) fn recover_pending_delivery_rework(
     };
     if let Some(completed) = git.completed_at
         && metadata
-            .latest_step_execution(checks)
-            .is_some_and(|check| check.sequence < git.sequence)
-        && let Some(rework) = store.latest_check_rework(&step.id)?
-        && rework.check_step == *checks
+            .latest_step_execution(tests)
+            .is_some_and(|execution| execution.sequence < git.sequence)
+        && let Some(rework) = store.latest_test_rework(&step.id)?
+        && rework.tests_step == *tests
         && rework.requested_at >= completed
     {
         let patch = store.execution(git.sequence)?.patch_path();
-        save_delivery_rework_patch(store, metadata, checks, &step.id, &patch)?;
+        save_delivery_rework_patch(store, metadata, tests, &step.id, &patch)?;
         store.write_runtime_metadata_preserving_user_fields(metadata)?;
     }
     Ok(())
 }
 
-pub(crate) fn classify_failed_check(
+pub(crate) fn classify_failed_test(
     store: &ArtifactStore,
     graph: &WorkflowGraph,
-    check_step: &str,
-) -> Result<Option<PreparedCheckRework>> {
-    let Some(prepared) = check_rework_candidate(graph, check_step)? else {
+    tests_step: &str,
+) -> Result<Option<PreparedTestRework>> {
+    let Some(prepared) = test_rework_candidate(graph, tests_step)? else {
         return Ok(None);
     };
-    let Ok(checks_value) = store.read_artifact(&prepared.check_step) else {
+    let Ok(tests_value) = store.read_artifact(&prepared.tests_step) else {
         return Ok(None);
     };
-    let Ok(checks) = serde_json::from_value::<RunChecksResult>(checks_value) else {
+    let Ok(tests) = serde_json::from_value::<RunTestsResult>(tests_value) else {
         return Ok(None);
     };
-    if checks.passed {
+    if tests.passed {
         return Ok(None);
     }
     Ok(Some(prepared))
 }
 
-fn check_rework_candidate(
+fn test_rework_candidate(
     graph: &WorkflowGraph,
-    check_step: &str,
-) -> Result<Option<PreparedCheckRework>> {
-    let Some(step) = graph.step(check_step) else {
+    tests_step: &str,
+) -> Result<Option<PreparedTestRework>> {
+    let Some(step) = graph.step(tests_step) else {
         return Ok(None);
     };
     if !matches!(
         step.kind,
         StepKind::Tool {
-            tool: ToolSpec::RunChecks { .. }
+            tool: ToolSpec::RunTests { .. }
         }
     ) {
         return Ok(None);
     }
-    let Ok(implement_step) = check_rework_implement_step(graph, step) else {
+    let Ok(implement_step) = test_rework_implement_step(graph, step) else {
         return Ok(None);
     };
-    Ok(Some(PreparedCheckRework {
-        check_step: step.id.clone(),
+    Ok(Some(PreparedTestRework {
+        tests_step: step.id.clone(),
         implement_step,
     }))
 }
 
-fn apply_check_rework(
+fn apply_test_rework(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
     graph: &WorkflowGraph,
-    prepared: &PreparedCheckRework,
+    prepared: &PreparedTestRework,
     automatic: bool,
     user_feedback: Option<&str>,
-    checks: Option<Value>,
+    tests: Option<Value>,
 ) -> Result<()> {
-    let checks = checks
+    let tests = tests
         .map(Ok)
-        .unwrap_or_else(|| store.read_artifact(&prepared.check_step))?;
+        .unwrap_or_else(|| store.read_artifact(&prepared.tests_step))?;
     let mut feedback = user_feedback.unwrap_or_default().trim().to_owned();
     if !metadata.compact_implementation_rework() {
-        let report = legacy_checks_rework_feedback(&checks)?;
+        let report = legacy_tests_rework_feedback(&tests)?;
         if !feedback.is_empty() {
             feedback.push_str("\n\n");
         }
         feedback.push_str(&report);
     }
-    store.append_check_rework_from_value(
-        &prepared.check_step,
+    store.append_test_rework_from_value(
+        &prepared.tests_step,
         &prepared.implement_step,
         &feedback,
         automatic,
-        checks,
+        tests,
     )?;
     reset_rework_descendants(store, metadata, graph, &prepared.implement_step)
 }
 
-fn check_rework_implement_step(graph: &WorkflowGraph, check_step: &Step) -> Result<String> {
-    let mut mutating = graph.mutating_ancestor_step_ids(&check_step.id)?;
+fn test_rework_implement_step(graph: &WorkflowGraph, tests_step: &Step) -> Result<String> {
+    let mut mutating = graph.mutating_ancestor_step_ids(&tests_step.id)?;
     if mutating.len() == 1 {
         return Ok(mutating.remove(0));
     }
     bail!(
-        "run_checks step '{}' must have exactly one mutating ancestor to request implementation rework; found {}",
-        check_step.id,
+        "run_tests step '{}' must have exactly one mutating ancestor to request implementation rework; found {}",
+        tests_step.id,
         mutating.len()
     )
 }
 
-pub(crate) fn checks_rework_feedback(rework: &crate::artifacts::CheckRework) -> Result<String> {
-    let checks =
-        RunChecksResult::deserialize(&rework.checks).context("reading recorded check rework")?;
+pub(crate) fn tests_rework_feedback(rework: &crate::artifacts::TestRework) -> Result<String> {
+    let tests =
+        RunTestsResult::deserialize(&rework.tests).context("reading recorded test rework")?;
     let mut parts = Vec::new();
-    for text in [rework.feedback.trim(), checks.summary.trim()] {
+    for text in [rework.feedback.trim(), tests.summary.trim()] {
         if !text.is_empty() {
             parts.push(text.to_owned());
         }
     }
-    for command in checks
+    for command in tests
         .commands
         .into_iter()
         .filter(|command| !command.success)
@@ -590,33 +593,33 @@ pub(crate) fn checks_rework_feedback(rework: &crate::artifacts::CheckRework) -> 
     Ok(parts.join("\n\n"))
 }
 
-fn legacy_checks_rework_feedback(checks: &Value) -> Result<String> {
-    let summary = checks
+fn legacy_tests_rework_feedback(tests: &Value) -> Result<String> {
+    let summary = tests
         .get("summary")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|summary| !summary.is_empty())
-        .unwrap_or("Workflow checks failed.");
-    let checks = serde_json::to_string_pretty(checks)?;
+        .unwrap_or("Workflow tests failed.");
+    let tests = serde_json::to_string_pretty(tests)?;
     Ok(format!(
-        "{summary}\n\nComplete failed checks artifact:\n{checks}"
+        "{summary}\n\nComplete failed tests artifact:\n{tests}"
     ))
 }
 
-const MAX_AUTOMATIC_CHECK_REWORKS_PER_TASK: usize = 3;
+const MAX_AUTOMATIC_TEST_REWORKS_PER_TASK: usize = 3;
 
-fn automatic_check_rework_budget_available(
+fn automatic_test_rework_budget_available(
     store: &ArtifactStore,
-    check_step: &str,
+    tests_step: &str,
     implement_step: &str,
 ) -> Result<bool> {
-    let auto_check_reworks = store.automatic_check_reworks_with_sequence()?;
-    if auto_check_reworks.len() >= MAX_AUTOMATIC_CHECK_REWORKS_PER_TASK {
+    let auto_test_reworks = store.automatic_test_reworks_with_sequence()?;
+    if auto_test_reworks.len() >= MAX_AUTOMATIC_TEST_REWORKS_PER_TASK {
         return Ok(false);
     }
-    let mut step_reworks = auto_check_reworks
+    let mut step_reworks = auto_test_reworks
         .into_iter()
-        .filter(|(_, rework)| rework.check_step == check_step);
+        .filter(|(_, rework)| rework.tests_step == tests_step);
     let latest_review = store
         .review_reworks_with_sequence_for_step(implement_step)?
         .into_iter()
@@ -629,9 +632,9 @@ fn automatic_check_rework_budget_available(
     let Some((latest_review_seq, latest_review)) = latest_review else {
         return Ok(step_reworks.next().is_none());
     };
-    let automatic_in_current_cycle = step_reworks.any(|(check_seq, rework)| {
+    let automatic_in_current_cycle = step_reworks.any(|(test_seq, rework)| {
         let after_by_sequence = matches!(
-            (check_seq, latest_review_seq),
+            (test_seq, latest_review_seq),
             (Some(c_seq), Some(r_seq)) if c_seq > r_seq
         );
         after_by_sequence || rework.requested_at > latest_review.requested_at
@@ -639,11 +642,11 @@ fn automatic_check_rework_budget_available(
     Ok(!automatic_in_current_cycle)
 }
 
-pub(crate) fn failed_checks_delivery_queue_warning(
+pub(crate) fn failed_tests_delivery_queue_warning(
     store: &ArtifactStore,
     metadata: &TaskMetadata,
     graph: &WorkflowGraph,
-    check_step: &str,
+    tests_step: &str,
 ) -> Option<String> {
     let delivers_via_git = graph.steps().iter().any(|step| {
         matches!(
@@ -662,23 +665,23 @@ pub(crate) fn failed_checks_delivery_queue_warning(
         .map(|repo| repo.root)
         .or_else(|| store.storage_base().ok())?;
     let (config, _) = load_forgra_config(&config_root);
-    if config.queue.checks.is_empty() {
+    if config.queue.tests.is_empty() {
         return None;
     }
-    let artifact = store.read_artifact(check_step).ok()?;
-    let checks: RunChecksResult = serde_json::from_value(artifact).ok()?;
-    let ToolSpec::RunChecks { commands } = graph.step(check_step)?.tool_spec()? else {
+    let artifact = store.read_artifact(tests_step).ok()?;
+    let tests: RunTestsResult = serde_json::from_value(artifact).ok()?;
+    let ToolSpec::RunTests { commands } = graph.step(tests_step)?.tool_spec()? else {
         return None;
     };
     let configured = metadata
         .runtime_options
         .as_ref()
-        .and_then(|options| options.run_check_commands_for_step(check_step))
+        .and_then(|options| options.run_test_commands_for_step(tests_step))
         .unwrap_or(commands);
     let mut overlapping = Vec::new();
-    for (command, original) in checks.commands.iter().zip(configured) {
+    for (command, original) in tests.commands.iter().zip(configured) {
         if !command.success
-            && config.queue.checks.contains(original)
+            && config.queue.tests.contains(original)
             && command.command == redact_command_args(original)
         {
             let rendered = shell_words::join(&command.command);
@@ -696,49 +699,49 @@ pub(crate) fn failed_checks_delivery_queue_warning(
         .collect::<Vec<_>>()
         .join(", ");
     Some(format!(
-        "Delivery will rerun {listed}. If a check fails again, the queue may block delivery or request implementation rework."
+        "Delivery will rerun {listed}. If a test command fails again, the queue may block delivery or request implementation rework."
     ))
 }
 
-fn queue_rework_check_step(graph: &WorkflowGraph) -> Result<&Step> {
+fn queue_rework_tests_step(graph: &WorkflowGraph) -> Result<&Step> {
     if let Some(final_step) = graph.final_step()
         && let StepKind::Tool {
-            tool: ToolSpec::Git { checks_step, .. },
+            tool: ToolSpec::Git { tests_step, .. },
         } = &final_step.kind
     {
         return graph
-            .step(checks_step)
-            .ok_or_else(|| anyhow::anyhow!("git checks_step '{checks_step}' is missing"));
+            .step(tests_step)
+            .ok_or_else(|| anyhow::anyhow!("git tests_step '{tests_step}' is missing"));
     }
 
-    if let Some(checks_step) = graph.steps().iter().find_map(|step| {
+    if let Some(tests_step) = graph.steps().iter().find_map(|step| {
         if let StepKind::Tool {
-            tool: ToolSpec::Git { checks_step, .. },
+            tool: ToolSpec::Git { tests_step, .. },
         } = &step.kind
         {
-            graph.step(checks_step)
+            graph.step(tests_step)
         } else {
             None
         }
     }) {
-        return Ok(checks_step);
+        return Ok(tests_step);
     }
 
-    let mut run_checks_steps = graph.steps().iter().filter(|step| {
+    let mut run_tests_steps = graph.steps().iter().filter(|step| {
         matches!(
             step.kind,
             StepKind::Tool {
-                tool: ToolSpec::RunChecks { .. }
+                tool: ToolSpec::RunTests { .. }
             }
         )
     });
-    let Some(check_step) = run_checks_steps.next() else {
-        bail!("workflow graph has no run-checks step for queue-check rework");
+    let Some(tests_step) = run_tests_steps.next() else {
+        bail!("workflow graph has no run-tests step for queue-test rework");
     };
-    if run_checks_steps.next().is_some() {
-        bail!("workflow graph has multiple run-checks steps and no git checks_step");
+    if run_tests_steps.next().is_some() {
+        bail!("workflow graph has multiple run-tests steps and no git tests_step");
     }
-    Ok(check_step)
+    Ok(tests_step)
 }
 
 #[cfg(test)]
@@ -748,7 +751,7 @@ mod tests {
     use camino::Utf8PathBuf;
 
     #[tokio::test]
-    async fn run_check_commands_respects_fail_fast_and_failure_policy() {
+    async fn run_test_commands_respects_fail_fast_and_failure_policy() {
         let temp = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let environment = ProjectCommandEnvironment::default();
@@ -773,53 +776,53 @@ mod tests {
         };
         let commands = vec![fail_cmd, pass_cmd];
 
-        let workflow = run_check_commands(
+        let workflow = run_test_commands(
             &root,
             &commands,
             &cancel,
             &environment,
-            CheckRunOptions::workflow(Duration::from_secs(10)),
+            TestRunOptions::workflow(Duration::from_secs(10)),
             |_| Ok(()),
         )
         .await
         .unwrap();
         assert!(!workflow.passed);
         assert_eq!(workflow.commands.len(), 2);
-        assert_eq!(workflow.summary, "1 of 2 workflow check(s) failed");
+        assert_eq!(workflow.summary, "1 of 2 workflow test command(s) failed");
 
-        let queue = run_check_commands(
+        let queue = run_test_commands(
             &root,
             &commands,
             &cancel,
             &environment,
-            CheckRunOptions::queue(Duration::from_secs(10)),
+            TestRunOptions::queue(Duration::from_secs(10)),
             |_| Ok(()),
         )
         .await
         .unwrap();
         assert!(!queue.passed);
         assert_eq!(queue.commands.len(), 1);
-        assert_eq!(queue.summary, "1 of 1 queue check(s) failed");
+        assert_eq!(queue.summary, "1 of 1 queue test command(s) failed");
 
         let missing = vec![vec!["forgra-definitely-missing-binary".to_owned()]];
         assert!(
-            run_check_commands(
+            run_test_commands(
                 &root,
                 &missing,
                 &cancel,
                 &environment,
-                CheckRunOptions::workflow(Duration::from_secs(10)),
+                TestRunOptions::workflow(Duration::from_secs(10)),
                 |_| Ok(()),
             )
             .await
             .is_err()
         );
-        let recorded = run_check_commands(
+        let recorded = run_test_commands(
             &root,
             &missing,
             &cancel,
             &environment,
-            CheckRunOptions::queue(Duration::from_secs(10)),
+            TestRunOptions::queue(Duration::from_secs(10)),
             |_| Ok(()),
         )
         .await
@@ -830,7 +833,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_failed_check_distinguishes_failed_from_passed_without_mutation() {
+    fn classify_failed_test_distinguishes_failed_from_passed_without_mutation() {
         let temp = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let implement = Step::tool::<CollectPatchResult>(
@@ -840,49 +843,46 @@ mod tests {
             StepMode::Mutating,
         )
         .unwrap();
-        let checks = Step::tool::<RunChecksResult>(
-            "checks",
-            ToolSpec::RunChecks { commands: vec![] },
+        let tests = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests { commands: vec![] },
             vec!["implement".to_owned()],
             StepMode::ReadOnly,
         )
         .unwrap();
-        let graph = WorkflowGraph::new(vec![implement, checks]).unwrap();
+        let graph = WorkflowGraph::new(vec![implement, tests]).unwrap();
         let mut metadata = TaskMetadata::new("workflow", root.clone(), None, TaskKind::Workflow, 1);
         metadata.graph = Some(graph.clone());
         let store = ArtifactStore::create(&root, &metadata).unwrap();
 
         store
             .write_artifact(
-                "checks",
+                "tests",
                 &serde_json::json!({
                     "passed": true,
-                    "summary": "1 workflow check(s) passed",
+                    "summary": "1 workflow test command(s) passed",
                     "commands": []
                 }),
                 &serde_json::json!({"type": "object"}),
             )
             .unwrap();
-        assert_eq!(
-            classify_failed_check(&store, &graph, "checks").unwrap(),
-            None
-        );
+        assert_eq!(classify_failed_test(&store, &graph, "tests").unwrap(), None);
 
         store
             .write_artifact(
-                "checks",
+                "tests",
                 &serde_json::json!({
                     "passed": false,
-                    "summary": "1 of 1 workflow check(s) failed",
+                    "summary": "1 of 1 workflow test command(s) failed",
                     "commands": []
                 }),
                 &serde_json::json!({"type": "object"}),
             )
             .unwrap();
         assert_eq!(
-            classify_failed_check(&store, &graph, "checks").unwrap(),
-            Some(PreparedCheckRework {
-                check_step: "checks".to_owned(),
+            classify_failed_test(&store, &graph, "tests").unwrap(),
+            Some(PreparedTestRework {
+                tests_step: "tests".to_owned(),
                 implement_step: "implement".to_owned(),
             })
         );

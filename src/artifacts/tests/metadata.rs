@@ -218,6 +218,21 @@ fn step_retry_state_deserializes_legacy_and_serializes_used_counters() {
 }
 
 #[test]
+fn historical_tests_timing_retains_execution_identity() {
+    let record: StepExecutionRecord = serde_json::from_value(json!({
+        "sequence":3, "step_id":"checks", "attempt":1, "execution_dir":"03-checks",
+        "started_at": OffsetDateTime::UNIX_EPOCH,
+        "check_batches":[{"execution_ms":7,"commands":[]}]
+    }))
+    .unwrap();
+    let value = serde_json::to_value(record).unwrap();
+    assert_eq!(value["step_id"], "checks");
+    assert_eq!(value["execution_dir"], "03-checks");
+    assert_eq!(value["test_batches"][0]["execution_ms"], 7);
+    assert!(value.get("check_batches").is_none());
+}
+
+#[test]
 fn step_execution_record_rejects_missing_execution_directory() {
     let parsed = serde_json::from_value::<StepExecutionRecord>(json!({
         "sequence": 3,

@@ -12,7 +12,7 @@ pub(crate) fn reset_rework_descendants(
     let reset_ids = graph.descendant_step_ids_inclusive(implement_step)?;
     store.ensure_metadata_matches_store(metadata)?;
     *metadata = store.mutate_current_metadata(|current| {
-        // Queue checks stage the replay pointer and Queued status together.
+        // Queue tests stage the replay pointer and Queued status together.
         // All other recovery state belongs to the latest durable snapshot.
         if metadata.status == TaskStatus::Queued
             && let Some(sequence) = metadata
@@ -62,12 +62,11 @@ mod tests {
         let (_temp, target) = crate::test_support::temp_utf8_dir();
         let implement =
             Step::ask_user::<GateResult>("implement", "implement?", Vec::new()).unwrap();
-        let checks =
-            Step::ask_user::<GateResult>("checks", "checks?", vec!["implement".to_owned()])
-                .unwrap();
+        let tests =
+            Step::ask_user::<GateResult>("tests", "tests?", vec!["implement".to_owned()]).unwrap();
         let review =
-            Step::ask_user::<GateResult>("review", "review?", vec!["checks".to_owned()]).unwrap();
-        let graph = WorkflowGraph::new(vec![implement, checks, review]).unwrap();
+            Step::ask_user::<GateResult>("review", "review?", vec!["tests".to_owned()]).unwrap();
+        let graph = WorkflowGraph::new(vec![implement, tests, review]).unwrap();
         let mut metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
         metadata.steps = graph
             .steps()
@@ -91,7 +90,7 @@ mod tests {
         );
         implement.eta_threshold_reached = true;
         let store = ArtifactStore::create(&target, &metadata).unwrap();
-        for step_id in ["implement", "checks", "review"] {
+        for step_id in ["implement", "tests", "review"] {
             store
                 .write_question(step_id, &json!({"prompt": "retry?"}))
                 .unwrap();
@@ -106,7 +105,7 @@ mod tests {
         let mut newer = store.read_metadata().unwrap();
         newer.runtime_options = Some(crate::task_options::TaskOptions::serial());
         newer
-            .step_mut("checks")
+            .step_mut("tests")
             .unwrap()
             .retry_state
             .process_retries_used = 3;
@@ -136,7 +135,7 @@ mod tests {
 
         let persisted = store.read_metadata().unwrap();
         assert!(persisted.step("implement").unwrap().eta_threshold_reached);
-        assert!(!persisted.step("checks").unwrap().eta_threshold_reached);
+        assert!(!persisted.step("tests").unwrap().eta_threshold_reached);
         assert_eq!(writes.get(), 1);
         assert_eq!(persisted.step_executions, newer.step_executions);
         assert_eq!(metadata.step_executions, newer.step_executions);
@@ -151,7 +150,7 @@ mod tests {
         );
         assert_eq!(
             persisted
-                .step("checks")
+                .step("tests")
                 .unwrap()
                 .retry_state
                 .process_retries_used,
@@ -176,7 +175,7 @@ mod tests {
         let graph = WorkflowGraph::new(vec![
             Step::ask_user::<GateResult>("plan", "plan?", vec![]).unwrap(),
             Step::ask_user::<GateResult>("implement", "implement?", vec!["plan".into()]).unwrap(),
-            Step::ask_user::<GateResult>("checks", "checks?", vec!["implement".into()]).unwrap(),
+            Step::ask_user::<GateResult>("tests", "tests?", vec!["implement".into()]).unwrap(),
         ])
         .unwrap();
         let mut metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
@@ -187,10 +186,10 @@ mod tests {
             .collect();
         let store = ArtifactStore::create(&target, &metadata).unwrap();
         store.write_question("implement", &1).unwrap();
-        store.write_question("checks", &1).unwrap();
+        store.write_question("tests", &1).unwrap();
         metadata = store.read_metadata().unwrap();
         store
-            .append_check_rework_from_value("checks", "implement", "retry", true, json!({}))
+            .append_test_rework_from_value("tests", "implement", "retry", true, json!({}))
             .unwrap();
         let other = store.write_question("plan", &1).unwrap();
         let caller = serde_json::to_value(&metadata).unwrap();
@@ -207,16 +206,16 @@ mod tests {
         drop(guard);
         assert_eq!(serde_json::to_value(&metadata).unwrap(), caller);
         assert_eq!(fs::read(store.metadata_path()).unwrap(), saved);
-        let newer = store.write_question("checks", &2).unwrap();
+        let newer = store.write_question("tests", &2).unwrap();
         let saved = fs::read(store.metadata_path()).unwrap();
         let error =
             reset_rework_descendants(&store, &mut metadata, &graph, "implement").unwrap_err();
         assert!(error.to_string().contains("pending question changed"));
         assert_eq!(serde_json::to_value(&metadata).unwrap(), caller);
         assert_eq!(fs::read(store.metadata_path()).unwrap(), saved);
-        assert_eq!(store.question_path("checks"), store.root().join(&newer));
+        assert_eq!(store.question_path("tests"), store.root().join(&newer));
         assert_eq!(
-            store.automatic_check_reworks_with_sequence().unwrap().len(),
+            store.automatic_test_reworks_with_sequence().unwrap().len(),
             1
         );
         metadata = store.read_metadata().unwrap();

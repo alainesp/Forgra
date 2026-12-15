@@ -502,7 +502,7 @@ impl TuiApp {
         self.clear_dialog_body_selection();
     }
 
-    fn non_footer_transient_overlay_open(&self) -> bool {
+    pub(super) fn non_footer_transient_overlay_open(&self) -> bool {
         self.command_palette.is_some()
             || self.task_label_editor.is_some()
             || self.branch_picker.is_some()

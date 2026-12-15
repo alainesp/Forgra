@@ -594,6 +594,19 @@ impl TuiApp {
             return Ok(false);
         }
         match mouse.kind {
+            MouseEventKind::Down(MouseButton::Right)
+                if mouse.modifiers.is_empty()
+                    && point_in_area(self.layout.composer_prompt, mouse.column, mouse.row)
+                    && !self.modal_dialogs_visible()
+                    && !self.non_footer_transient_overlay_open()
+                    && self.harness_limits_overlay.is_none() =>
+            {
+                self.focus_pane = FocusPane::Composer;
+                self.composer.focus = ComposerFocus::Prompt;
+                self.composer.reset_caret_blink();
+                self.paste_composer_clipboard(app_tx);
+                Ok(false)
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.error_message = None;
                 self.handle_mouse_down(mouse.column, mouse.row, app_tx, log_tx)

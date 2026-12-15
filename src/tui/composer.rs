@@ -2815,11 +2815,7 @@ impl TuiApp {
         }
 
         if self.composer.focus == ComposerFocus::Prompt && composer_paste_shortcut(key) {
-            if let Err(error) = self.handle_composer_clipboard_paste() {
-                self.error_message = Some(format!("paste failed: {error:#}"));
-            } else {
-                self.request_file_mention_candidate_refresh_if_needed(app_tx);
-            }
+            self.paste_composer_clipboard(app_tx);
             return Ok(false);
         }
 
@@ -2990,6 +2986,15 @@ impl TuiApp {
         self.refresh_slash_completion(false);
         self.refresh_file_completion(false);
         self.composer.reset_caret_blink();
+    }
+
+    pub(super) fn paste_composer_clipboard(&mut self, app_tx: &mpsc::UnboundedSender<TuiMessage>) {
+        self.error_message = None;
+        if let Err(error) = self.handle_composer_clipboard_paste() {
+            self.error_message = Some(format!("paste failed: {error:#}"));
+        } else {
+            self.request_file_mention_candidate_refresh_if_needed(app_tx);
+        }
     }
 
     fn handle_composer_clipboard_paste(&mut self) -> Result<()> {

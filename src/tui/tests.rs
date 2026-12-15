@@ -37386,6 +37386,223 @@ fn composer_clipboard_errors_surface_in_error_message_without_exiting() {
 }
 
 #[test]
+fn composer_right_click_focuses_and_pastes_at_caret_or_replaces_selection() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    set_clipboard_text("new ").unwrap();
+    for mode in [ComposerMode::Workflow, ComposerMode::Interactive] {
+        app.composer.mode = mode;
+        app.composer.set_prompt("a draft".to_owned());
+        app.composer.cursor = 2;
+        app.focus_pane = FocusPane::Main;
+        app.composer.focus = ComposerFocus::Mode;
+        render_to_buffer(&mut app, 100, 24);
+        let prompt = rendered_composer_prompt_area(&app);
+        let click = mouse(
+            MouseEventKind::Down(MouseButton::Right),
+            prompt.right() - 1,
+            prompt.bottom() - 1,
+        );
+        app.handle_mouse_event(click);
+        assert_eq!(app.focus_pane, FocusPane::Composer);
+        assert_eq!(app.composer.focus, ComposerFocus::Prompt);
+        assert_eq!(app.composer.prompt, "a new draft");
+        assert_eq!(app.composer.cursor, 6);
+
+        app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
+        app.handle_mouse_event(click);
+        assert_eq!(app.composer.prompt, "new ");
+        assert!(app.composer.selection.is_none());
+    }
+    take_test_clipboard_text();
+}
+
+#[test]
+fn composer_right_click_in_embedded_chats_skips_stop_and_collapses_multiline_text() {
+    set_clipboard_text("first\r\nsecond\r\nthird").unwrap();
+    for harness in [InteractiveHarness::Codex, InteractiveHarness::Antigravity] {
+        let (_temp, root) = temp_root();
+        let mut app = test_app(root);
+        clear_startup_tab(&mut app);
+        let mut tab = codex_session_stub("Chat");
+        tab.harness = harness;
+        app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
+        app.focus_pane = FocusPane::Main;
+        render_to_buffer(&mut app, 100, 24);
+        let stop = app.layout.codex_composer_control_hits[0].area;
+        let prompt = rendered_composer_prompt_area(&app);
+        let press = MouseEventKind::Down(MouseButton::Right);
+        app.handle_mouse_event(mouse(press, stop.x, stop.y + 1));
+        assert_eq!(app.focus_pane, FocusPane::Main);
+        assert!(app.composer.prompt.is_empty());
+        assert!(app.confirmation.is_none());
+
+        app.handle_mouse_event(mouse(press, prompt.x, prompt.y));
+        assert_eq!(app.focus_pane, FocusPane::Composer);
+        assert_eq!(app.composer.prompt, "first\nsecond\nthird");
+        assert!(app.composer.prompt_history.is_empty());
+        assert!(render_to_text(&mut app, 100, 24).contains("[3 lines pasted]"));
+    }
+    take_test_clipboard_text();
+}
+
+#[test]
+fn windows_vt_right_click_attaches_one_image_per_press() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    set_clipboard_text("fallback").unwrap();
+    set_test_clipboard_image(Some(tiny_clipboard_image()));
+    render_to_buffer(&mut app, 100, 24);
+    let prompt = rendered_composer_prompt_area(&app);
+    let mut decoder = WindowsVtInputConverter::new();
+    let x = prompt.x + 1;
+    let y = prompt.y + 1;
+    let reports = format!("\x1b[<2;{x};{y}M\x1b[<34;{x};{y}M\x1b[<2;{x};{y}m");
+    let mut events = Vec::new();
+    for unit in reports.encode_utf16() {
+        events.extend(decoder.parse_utf16_unit(unit, KeyModifiers::NONE, true));
+    }
+    events.extend(decoder.flush());
+    assert_eq!(events.len(), 3);
+    for event in events {
+        handle_terminal_event(&mut app, &app_tx, &log_tx, event).unwrap();
+    }
+    assert_eq!(app.composer.image_attachments.len(), 1);
+    assert!(app.composer.prompt.is_empty());
+
+    render_to_buffer(&mut app, 100, 24);
+    let prompt = rendered_composer_prompt_area(&app);
+    let press = MouseEventKind::Down(MouseButton::Right);
+    app.handle_mouse_event(mouse(press, prompt.x, prompt.y - 1));
+    assert_eq!(app.composer.image_attachments.len(), 1);
+    for _ in 0..5 {
+        app.handle_mouse_event(mouse(press, prompt.x, prompt.y));
+    }
+    assert_eq!(app.composer.image_attachments.len(), 5);
+    assert_eq!(
+        app.error_message.as_deref(),
+        Some("image attachment limit is 5")
+    );
+    set_test_clipboard_image(None);
+    take_test_clipboard_text();
+}
+
+#[test]
+fn composer_right_click_keeps_selection_and_focus_on_empty_or_failed_paste() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.composer.set_prompt("draft".to_owned());
+    app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
+    set_test_clipboard_image(None);
+    take_test_clipboard_text();
+    for error in [None, Some("unavailable")] {
+        app.focus_pane = FocusPane::Main;
+        render_to_buffer(&mut app, 100, 24);
+        let prompt = rendered_composer_prompt_area(&app);
+        set_test_clipboard_error(error.map(str::to_owned));
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Right),
+            prompt.x,
+            prompt.y,
+        ));
+        set_test_clipboard_error(None);
+        assert_eq!(app.focus_pane, FocusPane::Composer);
+        assert_eq!(app.composer.focus, ComposerFocus::Prompt);
+        assert_eq!(app.composer.prompt, "draft");
+        assert_eq!(app.composer.cursor, 5);
+        assert_eq!(composer_selection_bounds(&app), Some((0, 5)));
+        assert_eq!(
+            app.error_message,
+            error.map(|e| format!("paste failed: {e}"))
+        );
+    }
+}
+
+#[test]
+fn composer_right_click_ignores_modifiers_other_buttons_and_non_prompt_rows() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.focus_pane = FocusPane::Main;
+    app.composer.mode = ComposerMode::Workflow;
+    set_clipboard_text("ignored").unwrap();
+    render_to_buffer(&mut app, 120, 28);
+    let prompt = rendered_composer_prompt_area(&app);
+    let press = MouseEventKind::Down(MouseButton::Right);
+    for modifiers in [
+        KeyModifiers::SHIFT,
+        KeyModifiers::CONTROL,
+        KeyModifiers::ALT,
+    ] {
+        app.handle_mouse_event(MouseEvent {
+            modifiers,
+            ..mouse(press, prompt.x, prompt.y)
+        });
+    }
+    for kind in [
+        MouseEventKind::Up(MouseButton::Right),
+        MouseEventKind::Drag(MouseButton::Right),
+        MouseEventKind::Down(MouseButton::Middle),
+    ] {
+        app.handle_mouse_event(mouse(kind, prompt.x, prompt.y));
+    }
+    let header = app.layout.composer_control_hits.first().unwrap();
+    app.handle_mouse_event(mouse(press, header.x_start, header.y));
+    let preview = app.layout.composer_workflow_preview_area.unwrap();
+    app.handle_mouse_event(mouse(press, preview.x, preview.y));
+    app.handle_mouse_event(mouse(press, prompt.x, prompt.bottom()));
+    assert_eq!(app.focus_pane, FocusPane::Main);
+    assert!(app.composer.prompt.is_empty());
+    assert!(app.composer.popover.is_none());
+    take_test_clipboard_text();
+}
+
+#[test]
+fn composer_right_click_ignores_visible_dialog_picker_overlay_and_suggestions() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    set_clipboard_text("ignored").unwrap();
+    let check_ignored = |app: &mut TuiApp| {
+        render_to_buffer(app, 120, 28);
+        let prompt = rendered_composer_prompt_area(app);
+        let draft = app.composer.prompt.clone();
+        let focus = app.focus_pane;
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Right),
+            prompt.x,
+            prompt.y,
+        ));
+        assert_eq!(app.composer.prompt, draft);
+        assert_eq!(app.focus_pane, focus);
+    };
+    app.confirmation = Some(("Abort all?".to_owned(), ConfirmAction::AbortAllTasks));
+    assert!(app.modal_dialogs_visible());
+    check_ignored(&mut app);
+    app.confirmation = None;
+    app.composer.popover = Some(ComposerPopover::Mode { selected: 0 });
+    check_ignored(&mut app);
+    assert!(app.composer.popover.is_some());
+    app.composer.popover = None;
+    app.harness_limits_overlay = Some(HarnessLimitsOverlay {
+        anchor: Rect::new(10, 10, 12, 1),
+        ..Default::default()
+    });
+    check_ignored(&mut app);
+    assert!(app.harness_limits_overlay.is_some());
+    app.harness_limits_overlay = None;
+    app.composer.set_prompt("/pla".to_owned());
+    app.refresh_slash_completion(false);
+    check_ignored(&mut app);
+    assert!(app.composer.slash_completion.is_some());
+    app.composer.slash_completion = None;
+    seed_file_mention_candidates(&mut app, &["src/main.rs"]);
+    app.composer.set_prompt("@src".to_owned());
+    app.refresh_file_completion(false);
+    check_ignored(&mut app);
+    assert!(app.composer.file_completion.is_some());
+    take_test_clipboard_text();
+}
+
+#[test]
 fn composer_paste_shortcut_inserts_text_when_clipboard_has_no_image() {
     set_test_clipboard_image(None);
     let (_temp, root) = temp_root();

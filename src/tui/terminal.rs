@@ -290,7 +290,6 @@ pub(in crate::tui) struct WindowsVtInputConverter {
     parser: termwiz::input::InputParser,
     mouse: WindowsVtMouseState,
     pending_utf16_surrogate: Option<u16>,
-    pending_sgr_mouse_report: Vec<u8>,
     pending_vt_report: Vec<u8>,
     bracketed_paste_active: bool,
     bracketed_paste_marker_match: usize,
@@ -310,7 +309,6 @@ impl WindowsVtInputConverter {
             parser: termwiz::input::InputParser::new(),
             mouse: WindowsVtMouseState::default(),
             pending_utf16_surrogate: None,
-            pending_sgr_mouse_report: Vec::new(),
             pending_vt_report: Vec::new(),
             bracketed_paste_active: false,
             bracketed_paste_marker_match: 0,
@@ -322,13 +320,7 @@ impl WindowsVtInputConverter {
         if !bytes.is_empty() {
             self.pending_utf16_surrogate = None;
         }
-        let mut events = if !bytes.is_empty() && !self.pending_sgr_mouse_report.is_empty() {
-            self.flush_pending_sgr_mouse_report(true, KeyModifiers::NONE)
-        } else {
-            Vec::new()
-        };
-        events.extend(self.parse_bytes_with_key_modifiers(bytes, maybe_more, KeyModifiers::NONE));
-        events
+        self.parse_bytes_with_key_modifiers(bytes, maybe_more, KeyModifiers::NONE)
     }
 
     pub(in crate::tui) fn parse_utf16_unit(
@@ -365,16 +357,10 @@ impl WindowsVtInputConverter {
     }
 
     pub(in crate::tui) fn flush(&mut self) -> Vec<Event> {
-        let mut events = self.flush_pending_sgr_mouse_report(false, KeyModifiers::NONE);
-        events.extend(self.parse_bytes(&[], false));
-        events
+        self.parse_bytes(&[], false)
     }
 
     fn discard_pending(&mut self) {
-        // The SGR probe can still hold ESC or ESC [ from either paste marker.
-        for byte in std::mem::take(&mut self.pending_sgr_mouse_report) {
-            self.update_bracketed_paste_state(byte);
-        }
         *self = Self {
             bracketed_paste_active: self.bracketed_paste_active,
             bracketed_paste_marker_match: self.bracketed_paste_marker_match,
@@ -407,18 +393,6 @@ impl WindowsVtInputConverter {
     }
 
     fn parse_decoded_char_with_key_modifiers(
-        &mut self,
-        ch: char,
-        maybe_more: bool,
-        modifiers: KeyModifiers,
-    ) -> Vec<Event> {
-        if let Some(events) = self.parse_sgr_mouse_report_char(ch, maybe_more, modifiers) {
-            return events;
-        }
-        self.parse_char_with_key_modifiers(ch, maybe_more, modifiers)
-    }
-
-    fn parse_char_with_key_modifiers(
         &mut self,
         ch: char,
         maybe_more: bool,
@@ -471,6 +445,32 @@ impl WindowsVtInputConverter {
 
             self.pending_vt_report.push(byte);
             match decode_vt_report(&self.pending_vt_report, modifiers) {
+                VtReport::SgrMouse(button) => {
+                    const MODIFIERS: u16 = 4 | 8 | 16;
+                    const RIGHT_PRESS: u16 = 2;
+                    const RIGHT_DRAG: u16 = 32 | RIGHT_PRESS;
+                    const EXTENDED_BUTTON: u16 = 128;
+
+                    // Termwiz masks off extended button bits and maps drags to presses.
+                    if button >= EXTENDED_BUTTON {
+                        self.pending_vt_report.clear();
+                        continue;
+                    }
+                    let action = button & !MODIFIERS;
+                    if byte == b'M' && matches!(action, RIGHT_PRESS | RIGHT_DRAG) {
+                        // A preceding press or release may still be in this batch.
+                        events.extend(self.parse_termwiz_bytes(&termwiz_bytes, false, modifiers));
+                        termwiz_bytes.clear();
+                        if action == RIGHT_PRESS {
+                            // SGR explicitly starts a new press even if focus loss hid the release.
+                            self.mouse.pressed = None;
+                        } else if self.mouse.pressed != Some(MouseButton::Right) {
+                            self.pending_vt_report.clear();
+                            continue;
+                        }
+                    }
+                    termwiz_bytes.append(&mut self.pending_vt_report);
+                }
                 VtReport::Complete(event) => {
                     events.extend(self.parse_termwiz_bytes(&termwiz_bytes, false, modifiers));
                     self.reset_inactive_bracketed_paste_marker();
@@ -550,59 +550,6 @@ impl WindowsVtInputConverter {
             .collect()
     }
 
-    fn parse_sgr_mouse_report_char(
-        &mut self,
-        ch: char,
-        maybe_more: bool,
-        modifiers: KeyModifiers,
-    ) -> Option<Vec<Event>> {
-        if self.pending_sgr_mouse_report.is_empty() && ch != '\x1b' {
-            return None;
-        }
-
-        if ch.is_ascii() {
-            self.pending_sgr_mouse_report.push(ch as u8);
-        } else {
-            let mut buffer = [0_u8; 4];
-            self.pending_sgr_mouse_report
-                .extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
-        }
-
-        let pending = self.pending_sgr_mouse_report.as_slice();
-        if SGR_MOUSE_REPORT_PREFIX.starts_with(pending) {
-            return Some(Vec::new());
-        }
-
-        if pending.starts_with(SGR_MOUSE_REPORT_PREFIX) && pending.len() <= MAX_SGR_MOUSE_REPORT_LEN
-        {
-            if matches!(pending.last(), Some(b'M' | b'm')) {
-                let report = std::mem::take(&mut self.pending_sgr_mouse_report);
-                return Some(self.parse_bytes_with_key_modifiers(&report, false, modifiers));
-            }
-
-            if pending
-                .last()
-                .is_some_and(|byte| byte.is_ascii_digit() || *byte == b';')
-            {
-                return Some(Vec::new());
-            }
-        }
-
-        Some(self.flush_pending_sgr_mouse_report(maybe_more, modifiers))
-    }
-
-    fn flush_pending_sgr_mouse_report(
-        &mut self,
-        maybe_more: bool,
-        modifiers: KeyModifiers,
-    ) -> Vec<Event> {
-        if self.pending_sgr_mouse_report.is_empty() {
-            return Vec::new();
-        }
-        let report = std::mem::take(&mut self.pending_sgr_mouse_report);
-        self.parse_bytes_with_key_modifiers(&report, maybe_more, modifiers)
-    }
-
     fn convert_event(
         &mut self,
         event: TermwizInputEvent,
@@ -637,6 +584,7 @@ impl WindowsVtInputConverter {
 enum VtReport {
     Partial,
     Complete(Event),
+    SgrMouse(u16),
     Unrecognized,
 }
 
@@ -681,6 +629,20 @@ fn decode_vt_report(pending: &[u8], native_modifiers: KeyModifiers) -> VtReport 
         FOCUS_GAINED_REPORT => return VtReport::Complete(Event::FocusGained),
         b"\x1b" | b"\x1b[" => return VtReport::Partial,
         _ => {}
+    }
+    if let Some(report) = pending.strip_prefix(SGR_MOUSE_REPORT_PREFIX)
+        && pending.len() <= MAX_SGR_MOUSE_REPORT_LEN
+    {
+        if matches!(report.last(), None | Some(b'0'..=b'9' | b';')) {
+            return VtReport::Partial;
+        }
+        if matches!(report.last(), Some(b'M' | b'm'))
+            && let Ok(fields) = std::str::from_utf8(report)
+            && let Some((button, _)) = fields.split_once(';')
+            && let Ok(code) = button.parse()
+        {
+            return VtReport::SgrMouse(code);
+        }
     }
     let Some(report) = pending.strip_prefix(b"\x1b[") else {
         return VtReport::Unrecognized;
@@ -1023,10 +985,9 @@ mod windows_terminal_events {
     use winapi::um::winbase::{STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
     use winapi::um::wincon::{
         CONSOLE_SCREEN_BUFFER_INFO, DOUBLE_CLICK, FOCUS_EVENT, FROM_LEFT_1ST_BUTTON_PRESSED,
-        FROM_LEFT_2ND_BUTTON_PRESSED, FROM_LEFT_3RD_BUTTON_PRESSED, FROM_LEFT_4TH_BUTTON_PRESSED,
-        GetConsoleScreenBufferInfo, INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD, MOUSE_EVENT,
-        MOUSE_EVENT_RECORD, MOUSE_HWHEELED, MOUSE_MOVED, MOUSE_WHEELED, RIGHTMOST_BUTTON_PRESSED,
-        WINDOW_BUFFER_SIZE_EVENT,
+        FROM_LEFT_2ND_BUTTON_PRESSED, GetConsoleScreenBufferInfo, INPUT_RECORD, KEY_EVENT,
+        KEY_EVENT_RECORD, MOUSE_EVENT, MOUSE_EVENT_RECORD, MOUSE_HWHEELED, MOUSE_MOVED,
+        MOUSE_WHEELED, RIGHTMOST_BUTTON_PRESSED, WINDOW_BUFFER_SIZE_EVENT,
     };
     use winapi::um::winnt::HANDLE;
     use winapi::um::winuser;
@@ -1204,7 +1165,13 @@ mod windows_terminal_events {
                         windows_resize_coord(resize.dwSize.Y),
                     ));
                 }
-                FOCUS_EVENT => events.push(focus_event(record)),
+                FOCUS_EVENT => {
+                    let focus = focus_event(record);
+                    if focus == Event::FocusLost {
+                        self.native_mouse.right = false;
+                    }
+                    events.push(focus);
+                }
                 _ => {}
             }
             Ok(())
@@ -1294,11 +1261,7 @@ mod windows_terminal_events {
         fn from_state(state: DWORD) -> Self {
             Self {
                 left: state & FROM_LEFT_1ST_BUTTON_PRESSED != 0,
-                right: state
-                    & (RIGHTMOST_BUTTON_PRESSED
-                        | FROM_LEFT_3RD_BUTTON_PRESSED
-                        | FROM_LEFT_4TH_BUTTON_PRESSED)
-                    != 0,
+                right: state & RIGHTMOST_BUTTON_PRESSED != 0,
                 middle: state & FROM_LEFT_2ND_BUTTON_PRESSED != 0,
             }
         }
@@ -1431,11 +1394,61 @@ mod windows_terminal_events {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use winapi::um::wincon::{FROM_LEFT_3RD_BUTTON_PRESSED, FROM_LEFT_4TH_BUTTON_PRESSED};
+
+        #[test]
+        fn native_right_click_ignores_extra_buttons_and_repeated_state() {
+            let idle = NativeMouseButtons::default();
+            for button in [FROM_LEFT_3RD_BUTTON_PRESSED, FROM_LEFT_4TH_BUTTON_PRESSED] {
+                assert_eq!(
+                    idle.press_release_kind(NativeMouseButtons::from_state(button)),
+                    None
+                );
+            }
+            let pressed = NativeMouseButtons::from_state(RIGHTMOST_BUTTON_PRESSED);
+            assert_eq!(
+                idle.press_release_kind(pressed),
+                Some(MouseEventKind::Down(MouseButton::Right))
+            );
+            assert_eq!(pressed.press_release_kind(pressed), None);
+            assert_eq!(
+                pressed.press_release_kind(idle),
+                Some(MouseEventKind::Up(MouseButton::Right))
+            );
+        }
 
         fn idle_reader() -> WindowsTerminalEventReader {
             // The current process is a valid wait handle that stays unsignaled during the test.
             let idle = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
             WindowsTerminalEventReader::with_handles(idle.cast(), std::ptr::null_mut())
+        }
+
+        #[test]
+        fn native_right_click_after_focus_loss_is_a_new_press_without_release() {
+            let mut reader = idle_reader();
+            let mut events = Vec::new();
+            let mut press: INPUT_RECORD = unsafe { std::mem::zeroed() };
+            press.EventType = MOUSE_EVENT;
+            unsafe { press.Event.MouseEvent_mut() }.dwButtonState = RIGHTMOST_BUTTON_PRESSED;
+            let mut focus: INPUT_RECORD = unsafe { std::mem::zeroed() };
+            focus.EventType = FOCUS_EVENT;
+
+            reader.convert_record(&press, &mut events).unwrap();
+            reader.convert_record(&focus, &mut events).unwrap();
+            unsafe { focus.Event.FocusEvent_mut() }.bSetFocus = 1;
+            reader.convert_record(&focus, &mut events).unwrap();
+            reader.convert_record(&press, &mut events).unwrap();
+
+            let down = Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            });
+            assert_eq!(
+                events,
+                [down.clone(), Event::FocusLost, Event::FocusGained, down]
+            );
         }
 
         fn send_keys(reader: &mut WindowsTerminalEventReader, text: &str, events: &mut Vec<Event>) {
@@ -2041,6 +2054,63 @@ mod terminal_mode_tests {
         events.extend(converter.parse_bytes(b"\x1b[201~", false));
 
         assert_eq!(events, vec![Event::Paste(format!("\x1b{ch}"))]);
+    }
+
+    #[test]
+    fn windows_vt_mouse_reports_in_bracketed_paste_stay_literal() {
+        let mut converter = WindowsVtInputConverter::new();
+        let text = "\x1b[<2;11;6M\x1b[<34;11;6M\x1b[<130;11;6M";
+        let paste = format!("\x1b[200~{text}\x1b[201~");
+        assert_eq!(
+            converter.parse_bytes(paste.as_bytes(), false),
+            [Event::Paste(text.to_owned())]
+        );
+    }
+
+    #[test]
+    fn windows_vt_right_click_after_focus_loss_is_a_new_press_without_release() {
+        let mut converter = WindowsVtInputConverter::new();
+        let events = converter.parse_bytes(
+            b"\x1b[<2;11;6M\x1b[O\x1b[I\x1b[<2;11;6M\x1b[<34;11;6M\x1b[<2;11;6m",
+            false,
+        );
+        let right = |kind| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        assert_eq!(
+            events,
+            [
+                right(MouseEventKind::Down(MouseButton::Right)),
+                Event::FocusLost,
+                Event::FocusGained,
+                right(MouseEventKind::Down(MouseButton::Right)),
+                right(MouseEventKind::Drag(MouseButton::Right)),
+                right(MouseEventKind::Up(MouseButton::Right)),
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_vt_right_click_ignores_orphan_drag_and_extra_buttons() {
+        let mut converter = WindowsVtInputConverter::new();
+        let events = converter.parse_bytes(
+            b"\x1b[<34;11;6M\x1b[<128;11;6M\x1b[<129;11;6M\x1b[<130;11;6M\x1b[<18;11;6M",
+            false,
+        );
+        assert_eq!(
+            events,
+            [Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::CONTROL,
+            })]
+        );
     }
 
     #[test]

@@ -698,25 +698,14 @@ impl TuiApp {
                 self.harness_limits = entries;
                 self.harness_limits_last_refresh = Some(Instant::now());
                 self.harness_limits_warning = refresh.warning;
-                match persist_fresh_usage_limit_estimates(
-                    &self.state_dir,
-                    &self.recent_tasks,
-                    &self.interactive_sessions,
-                    &self.harness_limits,
-                    OffsetDateTime::now_utc(),
-                ) {
-                    Ok(Some(snapshot)) => {
-                        self.usage_limit_estimate_snapshot = Some(snapshot);
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        let message = format!("Usage-limit estimate cache save failed: {error:#}");
-                        if let Some(warning) = &mut self.harness_limits_warning {
-                            warning.push_str(&format!("; {message}"));
-                        } else {
-                            self.harness_limits_warning = Some(message);
-                        }
-                    }
+                if self
+                    .harness_limits
+                    .iter()
+                    .any(|entry| matches!(entry.status, HarnessLimitStatus::CodexUsage(_)))
+                {
+                    self.pending_limit_observation =
+                        Some((OffsetDateTime::now_utc(), self.harness_limits.clone()));
+                    self.apply_pending_limit_observation();
                 }
             }
             TuiRefreshMessage::Project { request_id, result } => {

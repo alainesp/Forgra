@@ -1320,12 +1320,7 @@ impl TuiApp {
             .cached_aggregation()
             .cloned()
             .unwrap_or_default();
-        let limit_estimates = estimate_limit_dollars(
-            &self.recent_tasks,
-            &self.interactive_sessions,
-            &self.harness_limits,
-            now,
-        );
+        let limit_estimates = self.current_limit_estimates([], now);
         let source_loc = self.charts.source_loc_status();
 
         let chunks = Layout::default()

@@ -1,4 +1,7 @@
 use super::*;
+use crate::artifacts::{
+    HarnessInvocationAudit, HarnessInvocationStatus, StepStatus, StepTaskMetadata,
+};
 
 const LIMIT_HISTORY_SAMPLE_THRESHOLD: usize = 5;
 const LIMIT_HISTORY_RECENT_DAYS: i64 = 90;
@@ -9,6 +12,7 @@ pub(super) struct TaskCostForecastInput {
     pub(super) run_options: TaskOptions,
     pub(super) harness_config: crate::harness_config::ForgraConfig,
     pub(super) model_catalog: HarnessCatalog,
+    prior_calls: ForecastCalls,
 }
 
 impl TaskCostForecastInput {
@@ -23,7 +27,16 @@ impl TaskCostForecastInput {
             run_options,
             harness_config,
             model_catalog,
+            prior_calls: ForecastCalls::default(),
         }
+    }
+
+    pub(super) fn load_prior_calls(&mut self, store: &ArtifactStore) {
+        self.prior_calls = ForecastCalls::load(&self.metadata, store.root());
+    }
+
+    pub(super) fn limit_task(&self) -> LimitTask<'_> {
+        LimitTask::new(&self.metadata, Some(&self.prior_calls))
     }
 
     #[cfg(test)]
@@ -36,7 +49,7 @@ impl TaskCostForecastInput {
         )
     }
 
-    fn step_harness_kind(&self, step: &crate::artifacts::StepTaskMetadata) -> Option<HarnessKind> {
+    fn step_harness_kind(&self, step: &StepTaskMetadata) -> Option<HarnessKind> {
         self.metadata
             .graph
             .as_ref()
@@ -63,15 +76,6 @@ pub(super) struct CostBand {
 }
 
 impl CostBand {
-    fn zero() -> Self {
-        Self {
-            lower_usd: 0.0,
-            mean_usd: 0.0,
-            upper_usd: 0.0,
-            samples: 0,
-        }
-    }
-
     fn from_samples(samples: &[f64]) -> Option<Self> {
         if samples.len() < LIMIT_HISTORY_SAMPLE_THRESHOLD {
             return None;
@@ -93,38 +97,12 @@ impl CostBand {
             samples: samples.len(),
         })
     }
-
-    fn add_assign(&mut self, other: Self) {
-        self.lower_usd += other.lower_usd;
-        self.mean_usd += other.mean_usd;
-        self.upper_usd += other.upper_usd;
-        self.samples = if self.samples == 0 {
-            other.samples
-        } else {
-            self.samples.min(other.samples)
-        };
-    }
-
-    fn minus_known_spend(self, known_spend_usd: f64) -> Self {
-        Self {
-            lower_usd: (self.lower_usd - known_spend_usd).max(0.0),
-            mean_usd: (self.mean_usd - known_spend_usd).max(0.0),
-            upper_usd: (self.upper_usd - known_spend_usd).max(0.0),
-            samples: self.samples,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct HarnessCostBand {
     pub(super) harness: HarnessKind,
     pub(super) band: CostBand,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CandidateRunCostMode {
-    FullRun,
-    Remaining,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -139,6 +117,16 @@ impl LimitWindowKind {
         match self {
             Self::FiveHour => "5h",
             Self::Weekly => "weekly",
+        }
+    }
+
+    pub(super) fn reading(
+        self,
+        details: &crate::rate_limits::ProviderRateLimitDetails,
+    ) -> Option<&crate::rate_limits::ProviderRateLimitWindow> {
+        match self {
+            Self::FiveHour => details.codex_five_hour_window(),
+            Self::Weekly => details.codex_weekly_window(),
         }
     }
 
@@ -162,7 +150,7 @@ pub(super) struct LimitWindowObservation {
     pub(super) observed_at: OffsetDateTime,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct LimitWindowDollarEstimate {
     pub(super) kind: LimitWindowKind,
     pub(super) full_limit_usd: f64,
@@ -170,6 +158,7 @@ pub(super) struct LimitWindowDollarEstimate {
     pub(super) used_percent: f64,
     pub(super) resets_at_epoch_secs: Option<i64>,
     pub(super) estimated_at: OffsetDateTime,
+    pub(super) repriced_spend: Vec<(OffsetDateTime, f64)>,
     pub(super) cached_estimated_at: Option<OffsetDateTime>,
 }
 
@@ -194,7 +183,7 @@ pub(super) struct LimitRiskAssessment {
 impl LimitRiskAssessment {
     pub(super) fn confirmation_message(self, task_id: Uuid, workflow_id: &str) -> String {
         format!(
-            "Task {} ({}) may exhaust the {} {} limit: remaining {}, active reserved {}, this task up to {} (inferred full {}, used {:.1}%{}). Continue?",
+            "Task {} ({}) may exhaust the {} {} limit: adjusted remaining {}, active reserved {}, this task up to {} (inferred full {}, last reported usage {:.1}%{}). Continue?",
             short_task_id(task_id),
             workflow_id,
             harness_limit_display_name(self.harness),
@@ -211,8 +200,183 @@ impl LimitRiskAssessment {
     }
 }
 
+// The latest invocation lives in metadata. Earlier ones are retained by the
+// dashboard worker so that rendering Charts never has to read audit files.
+#[derive(Debug, Default, Clone)]
+pub(super) struct ForecastCalls(BTreeMap<String, Vec<HarnessInvocationAudit>>);
+
+impl ForecastCalls {
+    pub(super) fn load(metadata: &TaskMetadata, task_dir: &Utf8Path) -> Self {
+        let mut calls = Self::default();
+        for execution in &metadata.step_executions {
+            let Some(step) = metadata.step(&execution.step_id) else {
+                continue;
+            };
+            if step
+                .latest_harness_invocation
+                .as_ref()
+                .is_none_or(|call| call.invocation_index <= 1)
+            {
+                continue;
+            }
+            let path = crate::artifacts::task_execution_file_path(
+                task_dir,
+                &execution.execution_dir,
+                "harness-invocations.json",
+            );
+            if let Ok(audits) = read_json(&path) {
+                calls.record(step, audits);
+            }
+        }
+        calls
+    }
+
+    pub(super) fn record(
+        &mut self,
+        step: &StepTaskMetadata,
+        mut audits: Vec<HarnessInvocationAudit>,
+    ) {
+        let Some(latest) = &step.latest_harness_invocation else {
+            return;
+        };
+        audits.retain(|call| call.invocation_index < latest.invocation_index);
+        if !audits.is_empty() {
+            self.0.entry(step.id.clone()).or_default().extend(audits);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LimitTask<'a> {
+    metadata: &'a TaskMetadata,
+    prior_calls: Option<&'a ForecastCalls>,
+}
+
+impl<'a> LimitTask<'a> {
+    pub(super) fn new(metadata: &'a TaskMetadata, prior_calls: Option<&'a ForecastCalls>) -> Self {
+        Self {
+            metadata,
+            prior_calls,
+        }
+    }
+
+    fn step_cost(
+        self,
+        step: &StepTaskMetadata,
+        harness: HarnessKind,
+        period: PricingPeriod,
+        scope: CostScope,
+    ) -> Option<f64> {
+        let prior = self.prior_calls.and_then(|calls| calls.0.get(&step.id));
+        let mut total = None;
+        if let Some(calls) = prior {
+            for call in calls {
+                if call.harness.real_kind() == harness
+                    && scope.includes(
+                        call.completed_at.unwrap_or(call.started_at),
+                        call.attempt,
+                        call.status,
+                    )
+                    && let Some(cost) =
+                        estimate_harness_invocations_cost_result(std::slice::from_ref(call), period)
+                            .and_then(|cost| cost.amount())
+                {
+                    *total.get_or_insert(0.0) += cost;
+                }
+            }
+        }
+        if step_harness_kind(step) != Some(harness) {
+            return total;
+        }
+        let latest = step.latest_harness_invocation.as_ref();
+        let timestamp = latest
+            .and_then(|call| call.completed_at)
+            .or(step.completed_at)
+            .unwrap_or(self.metadata.updated_at);
+        let included = match latest {
+            Some(call) => scope.includes(timestamp, call.attempt, call.status),
+            None => scope.includes(timestamp, 1, HarnessInvocationStatus::Completed),
+        };
+        if included {
+            let cost = if prior.is_some() || matches!(scope, CostScope::Continuing(_)) {
+                estimate_latest_invocation_cost_usd(step, period)
+            } else {
+                estimate_step_cost_result_at(step, period).and_then(|cost| cost.amount())
+            };
+            if let Some(cost) = cost {
+                *total.get_or_insert(0.0) += cost;
+            }
+        }
+        total
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CostScope {
+    All,
+    Window(OffsetDateTime, OffsetDateTime),
+    Continuing(u32),
+}
+
+impl CostScope {
+    fn includes(self, at: OffsetDateTime, attempt: u32, status: HarnessInvocationStatus) -> bool {
+        match self {
+            Self::All => true,
+            Self::Window(start, end) => (start..=end).contains(&at),
+            Self::Continuing(current) => {
+                attempt == current && status != HarnessInvocationStatus::Failed
+            }
+        }
+    }
+}
+
+// Overlay durable launch and active metadata by task ID so a task never
+// contributes both versions of its usage.
+fn latest_tasks<'a>(tasks: impl Iterator<Item = LimitTask<'a>>) -> Vec<LimitTask<'a>> {
+    let mut latest = BTreeMap::<Uuid, LimitTask<'a>>::new();
+    for task in tasks {
+        if latest
+            .get(&task.metadata.id)
+            .is_none_or(|old| old.metadata.updated_at <= task.metadata.updated_at)
+        {
+            latest.insert(task.metadata.id, task);
+        }
+    }
+    latest.into_values().collect()
+}
+
+impl TuiApp {
+    pub(super) fn limit_tasks<'a>(
+        &'a self,
+        updates: impl IntoIterator<Item = LimitTask<'a>>,
+    ) -> Vec<LimitTask<'a>> {
+        let recent = self.recent_tasks.iter().map(|run| {
+            let calls = self
+                .dashboard_task_projections
+                .get(&run.metadata.id)
+                .map(|projection| projection.forecast_calls.as_ref());
+            LimitTask::new(&run.metadata, calls)
+        });
+        latest_tasks(recent.chain(updates))
+    }
+}
+
+#[cfg(test)]
+pub(super) fn limit_task_metadata<'a>(
+    recent: &'a [RecentTask],
+    updates: impl IntoIterator<Item = &'a TaskMetadata>,
+) -> Vec<LimitTask<'a>> {
+    latest_tasks(
+        recent
+            .iter()
+            .map(|run| &run.metadata)
+            .chain(updates)
+            .map(|task| LimitTask::new(task, None)),
+    )
+}
+
 pub(super) fn estimate_limit_dollars(
-    tasks: &[RecentTask],
+    tasks: &[LimitTask<'_>],
     interactive_sessions: &[InteractiveSessionRecord],
     limits: &[HarnessLimitEntry],
     now: OffsetDateTime,
@@ -227,10 +391,7 @@ pub(super) fn estimate_limit_dollars(
             let windows = [LimitWindowKind::FiveHour, LimitWindowKind::Weekly]
                 .into_iter()
                 .filter_map(|kind| {
-                    let window = match kind {
-                        LimitWindowKind::FiveHour => limits.codex_five_hour_window(),
-                        LimitWindowKind::Weekly => limits.codex_weekly_window(),
-                    }?;
+                    let window = kind.reading(limits)?;
                     limit_window_dollar_estimate(
                         tasks,
                         interactive_sessions,
@@ -250,36 +411,21 @@ pub(super) fn estimate_limit_dollars(
         .collect()
 }
 
-pub(super) fn merged_limit_dollar_estimates(
-    tasks: &[RecentTask],
-    interactive_sessions: &[InteractiveSessionRecord],
-    limits: &[HarnessLimitEntry],
-    cached_estimates: &[LimitDollarEstimate],
-    now: OffsetDateTime,
-) -> Vec<LimitDollarEstimate> {
-    let live_estimates = estimate_limit_dollars(tasks, interactive_sessions, limits, now);
-    merge_limit_dollar_estimates(live_estimates, cached_estimates)
-}
-
 pub(super) fn assess_limit_risk(
-    tasks: &[RecentTask],
+    tasks: &[LimitTask<'_>],
     limit_estimates: &[LimitDollarEstimate],
     active_tasks: &[TaskCostForecastInput],
     candidate: &TaskCostForecastInput,
-    candidate_mode: CandidateRunCostMode,
     now: OffsetDateTime,
 ) -> Option<LimitRiskAssessment> {
     if limit_estimates.is_empty() {
         return None;
     }
-    let active_reservations = active_limit_reservations(tasks, active_tasks, now);
-    let candidate_bands =
-        estimate_candidate_task_cost_bands_for_input(tasks, candidate, candidate_mode, now);
+    let active_reservations =
+        active_limit_reservations(tasks, active_tasks, candidate.metadata.id, now);
+    let candidate_bands = estimate_remaining_task_cost_bands(tasks, candidate, now);
     let mut warnings = Vec::new();
     for candidate in candidate_bands {
-        if candidate.band.upper_usd <= 0.0 {
-            continue;
-        }
         let Some(limit) = limit_estimates
             .iter()
             .find(|limit| limit.harness == candidate.harness.real_kind())
@@ -318,67 +464,15 @@ pub(super) fn assess_limit_risk(
 pub(super) fn estimate_candidate_task_cost_bands(
     tasks: &[RecentTask],
     metadata: &TaskMetadata,
-    mode: CandidateRunCostMode,
     now: OffsetDateTime,
 ) -> Vec<HarnessCostBand> {
-    estimate_candidate_task_cost_bands_for_input(
-        tasks,
-        &TaskCostForecastInput::legacy(metadata.clone()),
-        mode,
-        now,
-    )
-}
-
-pub(super) fn estimate_candidate_task_cost_bands_for_input(
-    tasks: &[RecentTask],
-    input: &TaskCostForecastInput,
-    mode: CandidateRunCostMode,
-    now: OffsetDateTime,
-) -> Vec<HarnessCostBand> {
-    match mode {
-        CandidateRunCostMode::FullRun => estimate_full_task_cost_bands(tasks, input, now),
-        CandidateRunCostMode::Remaining => estimate_remaining_task_cost_bands(tasks, input, now),
-    }
+    let input = TaskCostForecastInput::legacy(metadata.clone());
+    estimate_remaining_task_cost_bands(&limit_task_metadata(tasks, []), &input, now)
 }
 
 fn risk_margin(assessment: &LimitRiskAssessment) -> f64 {
-    assessment.remaining_usd - assessment.active_reserved_upper_usd - assessment.candidate_upper_usd
-}
-
-fn merge_limit_dollar_estimates(
-    live_estimates: Vec<LimitDollarEstimate>,
-    cached_estimates: &[LimitDollarEstimate],
-) -> Vec<LimitDollarEstimate> {
-    let mut merged = live_estimates;
-    let mut live_windows = BTreeSet::new();
-    for estimate in &merged {
-        for window in &estimate.windows {
-            live_windows.insert((estimate.harness.real_kind(), window.kind));
-        }
-    }
-    for cached in cached_estimates {
-        let missing_windows = cached
-            .windows
-            .iter()
-            .copied()
-            .filter(|window| !live_windows.contains(&(cached.harness.real_kind(), window.kind)))
-            .collect::<Vec<_>>();
-        if missing_windows.is_empty() {
-            continue;
-        }
-        if let Some(existing) = merged
-            .iter_mut()
-            .find(|estimate| estimate.harness == cached.harness.real_kind())
-        {
-            existing.windows.extend(missing_windows);
-        } else {
-            merged.push(LimitDollarEstimate {
-                harness: cached.harness.real_kind(),
-                windows: missing_windows,
-            });
-        }
-    }
-    merged
+    assessment.remaining_usd
+        - (assessment.active_reserved_upper_usd + assessment.candidate_upper_usd)
 }
 
 fn cached_usage_snapshot_provenance(estimated_at: OffsetDateTime) -> String {
@@ -390,7 +484,7 @@ fn cached_usage_snapshot_provenance(estimated_at: OffsetDateTime) -> String {
 }
 
 pub(super) fn limit_window_dollar_estimate(
-    tasks: &[RecentTask],
+    tasks: &[LimitTask<'_>],
     interactive_sessions: &[InteractiveSessionRecord],
     harness: HarnessKind,
     observation: LimitWindowObservation,
@@ -405,25 +499,23 @@ pub(super) fn limit_window_dollar_estimate(
     if !used_percent.is_finite() || used_percent <= 0.0 {
         return None;
     }
-    let used_fraction = used_percent / 100.0;
-    let (window_start, window_end) =
-        limit_window_bounds(observed_at, resets_at_epoch_secs, kind.duration());
-    let known_cost_usd = known_cost_in_limit_window(
-        tasks,
-        interactive_sessions,
-        harness,
-        window_start,
-        window_end,
-        period,
-    );
-    if !known_cost_usd.is_finite() || known_cost_usd <= 0.0 {
+    if observation.expiry() <= observed_at {
         return None;
     }
-    let full_limit_usd = known_cost_usd / used_fraction;
-    if !full_limit_usd.is_finite() || full_limit_usd <= 0.0 {
-        return None;
-    }
-    let remaining_usd = (full_limit_usd * (1.0 - used_fraction)).max(0.0);
+    let known_cost_usd =
+        observation.spend(tasks, interactive_sessions, harness, observed_at, period);
+    let (full_limit_usd, remaining_usd) = observation.allowance(known_cost_usd)?;
+    // Freeze the same tokens at every rate that can take effect before reset.
+    // Running steps and chat turns may have changed by the time rates change.
+    let repriced_spend = PricingPeriod::CHANGES
+        .iter()
+        .copied()
+        .filter(|&(start, _)| observed_at < start && start < observation.expiry())
+        .map(|(start, rates)| {
+            let spend = observation.spend(tasks, interactive_sessions, harness, observed_at, rates);
+            (start, spend)
+        })
+        .collect();
     Some(LimitWindowDollarEstimate {
         kind,
         full_limit_usd,
@@ -431,53 +523,54 @@ pub(super) fn limit_window_dollar_estimate(
         used_percent,
         resets_at_epoch_secs,
         estimated_at: observed_at,
+        repriced_spend,
         cached_estimated_at: None,
     })
 }
 
-fn limit_window_bounds(
-    now: OffsetDateTime,
-    resets_at_epoch_secs: Option<i64>,
-    window_duration: time::Duration,
-) -> (OffsetDateTime, OffsetDateTime) {
-    let reset_at = resets_at_epoch_secs
-        .and_then(|secs| OffsetDateTime::from_unix_timestamp(secs).ok())
-        .unwrap_or(now);
-    let mut window_start = reset_at - window_duration;
-    if window_start > now {
-        window_start = now - window_duration;
+impl LimitWindowObservation {
+    pub(super) fn allowance(self, spend: f64) -> Option<(f64, f64)> {
+        let full = spend / (self.used_percent / 100.0);
+        (full.is_finite() && full > 0.0).then_some((full, (full - spend).max(0.0)))
     }
-    let window_end = reset_at.min(now);
-    (window_start, window_end)
-}
 
-fn known_cost_in_limit_window(
-    tasks: &[RecentTask],
-    interactive_sessions: &[InteractiveSessionRecord],
-    harness: HarnessKind,
-    window_start: OffsetDateTime,
-    window_end: OffsetDateTime,
-    period: PricingPeriod,
-) -> f64 {
-    let workflow_cost = tasks
-        .iter()
-        .flat_map(|run| {
-            run.metadata.steps.iter().filter_map(move |step| {
-                let timestamp = step_cost_timestamp(&run.metadata, step);
-                (timestamp >= window_start && timestamp <= window_end)
-                    .then(|| estimate_step_cost_usd_for_harness(step, harness, period))
-                    .flatten()
+    fn reset_at(self) -> Option<OffsetDateTime> {
+        self.resets_at_epoch_secs
+            .and_then(|secs| OffsetDateTime::from_unix_timestamp(secs).ok())
+    }
+
+    pub(super) fn expiry(self) -> OffsetDateTime {
+        self.reset_at()
+            .unwrap_or_else(|| self.observed_at + self.kind.duration())
+    }
+
+    pub(super) fn spend(
+        self,
+        tasks: &[LimitTask<'_>],
+        sessions: &[InteractiveSessionRecord],
+        harness: HarnessKind,
+        through: OffsetDateTime,
+        period: PricingPeriod,
+    ) -> f64 {
+        // Without a reset the start stays anchored to the observation, even
+        // as the end advances to include subsequently recorded usage.
+        let duration = self.kind.duration();
+        let start = self
+            .reset_at()
+            .map(|reset| reset - duration)
+            .filter(|start| *start <= self.observed_at)
+            .unwrap_or(self.observed_at - duration);
+        let workflow_cost = tasks
+            .iter()
+            .flat_map(|task| {
+                task.metadata.steps.iter().filter_map(move |step| {
+                    task.step_cost(step, harness, period, CostScope::Window(start, through))
+                })
             })
-        })
-        .sum::<f64>();
-    workflow_cost
-        + known_interactive_cost_in_limit_window(
-            interactive_sessions,
-            harness,
-            window_start,
-            window_end,
-            period,
-        )
+            .sum::<f64>();
+        workflow_cost
+            + known_interactive_cost_in_limit_window(sessions, harness, start, through, period)
+    }
 }
 
 fn known_interactive_cost_in_limit_window(
@@ -516,13 +609,14 @@ fn interactive_turn_cost_timestamp(
 }
 
 fn active_limit_reservations(
-    tasks: &[RecentTask],
+    tasks: &[LimitTask<'_>],
     active_tasks: &[TaskCostForecastInput],
+    candidate_id: Uuid,
     now: OffsetDateTime,
 ) -> BTreeMap<HarnessKind, f64> {
     let mut reservations = BTreeMap::new();
     for active in active_tasks {
-        if !matches!(active.metadata.kind, TaskKind::Workflow) {
+        if active.metadata.id == candidate_id {
             continue;
         }
         for reservation in estimate_remaining_task_cost_bands(tasks, active, now) {
@@ -532,276 +626,125 @@ fn active_limit_reservations(
     reservations
 }
 
-fn estimate_full_task_cost_bands(
-    tasks: &[RecentTask],
-    input: &TaskCostForecastInput,
-    now: OffsetDateTime,
-) -> Vec<HarnessCostBand> {
-    let metadata = &input.metadata;
-    if !matches!(metadata.kind, TaskKind::Workflow) {
-        return Vec::new();
-    }
-    run_harnesses(input, RunHarnessScope::AllSteps)
-        .into_iter()
-        .filter_map(|harness| {
-            full_run_history_band_for_candidate(tasks, &metadata.workflow_id, harness, now)
-                .map(|band| HarnessCostBand { harness, band })
-        })
-        .collect()
-}
-
 fn estimate_remaining_task_cost_bands(
-    tasks: &[RecentTask],
+    tasks: &[LimitTask<'_>],
     input: &TaskCostForecastInput,
     now: OffsetDateTime,
 ) -> Vec<HarnessCostBand> {
-    let metadata = &input.metadata;
-    if !matches!(metadata.kind, TaskKind::Workflow) {
+    if !matches!(input.metadata.kind, TaskKind::Workflow) {
         return Vec::new();
     }
-    let unfinished = metadata
-        .steps
-        .iter()
-        .filter(|step| step_is_unfinished(step))
-        .collect::<Vec<_>>();
-    if unfinished.is_empty() {
-        return Vec::new();
+    let period = PricingPeriod::at(now);
+    let mut unfinished = BTreeMap::<HarnessKind, Vec<(&str, f64)>>::new();
+    for step in &input.metadata.steps {
+        if matches!(step.status, StepStatus::Completed | StepStatus::Skipped) {
+            continue;
+        }
+        let Some(harness) = input.step_harness_kind(step) else {
+            continue;
+        };
+        let progress = if matches!(
+            step.status,
+            StepStatus::Running | StepStatus::WaitingForUser
+        ) {
+            input
+                .limit_task()
+                .step_cost(step, harness, period, CostScope::Continuing(step.attempts))
+                .unwrap_or_default()
+        } else {
+            0.0
+        };
+        unfinished
+            .entry(harness)
+            .or_default()
+            .push((&step.id, progress));
     }
-    let current_spend = known_run_spend_by_harness(metadata, PricingPeriod::at(now));
-    run_harnesses(input, RunHarnessScope::UnfinishedSteps)
+    unfinished
         .into_iter()
-        .filter_map(|harness| {
-            let band = remaining_harness_cost_band(
-                tasks,
-                input,
-                harness,
-                &unfinished,
-                &current_spend,
-                now,
-            )?;
-            (band.upper_usd > 0.0).then_some(HarnessCostBand { harness, band })
+        .filter_map(|(harness, steps)| {
+            let band =
+                remaining_harness_cost_band(tasks, input.limit_task(), harness, &steps, now)?;
+            Some(HarnessCostBand { harness, band })
         })
         .collect()
 }
 
 fn remaining_harness_cost_band(
-    tasks: &[RecentTask],
-    input: &TaskCostForecastInput,
+    tasks: &[LimitTask<'_>],
+    candidate: LimitTask<'_>,
     harness: HarnessKind,
-    unfinished: &[&crate::artifacts::StepTaskMetadata],
-    current_spend: &BTreeMap<HarnessKind, f64>,
+    unfinished: &[(&str, f64)],
     now: OffsetDateTime,
 ) -> Option<CostBand> {
-    let metadata = &input.metadata;
-    let mut sparse_step_data = false;
-    let mut remaining = CostBand::zero();
-    for step in unfinished
+    let period = PricingPeriod::at(now);
+    let same_workflow =
+        |run: LimitTask<'_>| run.metadata.workflow_id == candidate.metadata.workflow_id;
+
+    // Keep correlated steps together. A comparable run must cover every requested
+    // step, including those whose recorded progress leaves a zero residual.
+    let comparable = history_band(tasks, now, |run| {
+        if !same_workflow(run) {
+            return None;
+        }
+        unfinished.iter().try_fold(0.0, |total, &(id, progress)| {
+            let step = run.metadata.step(id)?;
+            let cost = run.step_cost(step, harness, period, CostScope::All)?;
+            (step.status == StepStatus::Completed && cost > 0.0)
+                .then_some(total + (cost - progress).max(0.0))
+        })
+    });
+    if let Some(band) = comparable {
+        return Some(band);
+    }
+
+    let completed = candidate
+        .metadata
+        .steps
         .iter()
-        .copied()
-        .filter(|step| input.step_harness_kind(step) == Some(harness))
-    {
-        let Some(step_band) =
-            step_history_band(tasks, &metadata.workflow_id, &step.id, harness, now)
-        else {
-            sparse_step_data = true;
-            break;
-        };
-        remaining.add_assign(step_band);
-    }
-    if !sparse_step_data && remaining.samples > 0 {
-        return Some(remaining);
-    }
-    let full_run = same_workflow_full_run_history_band(tasks, &metadata.workflow_id, harness, now)
-        .or_else(|| harness_full_run_history_band(tasks, harness, now))?;
-    let known_spend = current_spend.get(&harness).copied().unwrap_or(0.0);
-    Some(full_run.minus_known_spend(known_spend))
-}
-
-fn full_run_history_band_for_candidate(
-    tasks: &[RecentTask],
-    workflow_id: &str,
-    harness: HarnessKind,
-    now: OffsetDateTime,
-) -> Option<CostBand> {
-    same_workflow_full_run_history_band(tasks, workflow_id, harness, now)
-        .or_else(|| harness_full_run_history_band(tasks, harness, now))
-}
-
-fn same_workflow_full_run_history_band(
-    tasks: &[RecentTask],
-    workflow_id: &str,
-    harness: HarnessKind,
-    now: OffsetDateTime,
-) -> Option<CostBand> {
-    history_band(
-        tasks,
-        harness,
-        now,
-        CostSampleScope::FullRun {
-            workflow_id: Some(workflow_id),
-        },
-    )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CostSampleScope<'a> {
-    FullRun {
-        workflow_id: Option<&'a str>,
-    },
-    Step {
-        workflow_id: &'a str,
-        step_id: &'a str,
-    },
+        .filter(|step| step.status == StepStatus::Completed)
+        .filter_map(|step| candidate.step_cost(step, harness, period, CostScope::All))
+        .sum::<f64>();
+    let spent = completed + unfinished.iter().map(|(_, progress)| progress).sum::<f64>();
+    let whole_run = |run: LimitTask<'_>| {
+        let total = run
+            .metadata
+            .steps
+            .iter()
+            .filter_map(|step| run.step_cost(step, harness, period, CostScope::All))
+            .sum::<f64>();
+        (total > 0.0).then_some((total - spent).max(0.0))
+    };
+    history_band(tasks, now, |run| {
+        same_workflow(run).then(|| whole_run(run)).flatten()
+    })
+    .or_else(|| history_band(tasks, now, whole_run))
 }
 
 fn history_band(
-    tasks: &[RecentTask],
-    harness: HarnessKind,
+    tasks: &[LimitTask<'_>],
     now: OffsetDateTime,
-    scope: CostSampleScope<'_>,
+    sample: impl Fn(LimitTask<'_>) -> Option<f64>,
 ) -> Option<CostBand> {
-    CostBand::from_samples(&history_samples(
-        tasks,
-        harness,
-        now,
-        scope,
-        HistoryWindow::Recent90Days,
-    ))
-    .or_else(|| {
-        CostBand::from_samples(&history_samples(
-            tasks,
-            harness,
-            now,
-            scope,
-            HistoryWindow::AllTime,
-        ))
-    })
-}
-
-fn harness_full_run_history_band(
-    tasks: &[RecentTask],
-    harness: HarnessKind,
-    now: OffsetDateTime,
-) -> Option<CostBand> {
-    history_band(
-        tasks,
-        harness,
-        now,
-        CostSampleScope::FullRun { workflow_id: None },
-    )
-}
-
-fn step_history_band(
-    tasks: &[RecentTask],
-    workflow_id: &str,
-    step_id: &str,
-    harness: HarnessKind,
-    now: OffsetDateTime,
-) -> Option<CostBand> {
-    history_band(
-        tasks,
-        harness,
-        now,
-        CostSampleScope::Step {
-            workflow_id,
-            step_id,
-        },
-    )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HistoryWindow {
-    Recent90Days,
-    AllTime,
-}
-
-fn history_samples(
-    tasks: &[RecentTask],
-    harness: HarnessKind,
-    now: OffsetDateTime,
-    scope: CostSampleScope<'_>,
-    history_window: HistoryWindow,
-) -> Vec<f64> {
-    tasks
-        .iter()
-        .filter(|run| run_is_successful_workflow_history(&run.metadata))
-        .filter(|run| run_matches_history_window(&run.metadata, now, history_window))
-        .filter_map(|run| history_sample_from_run(run, harness, scope, PricingPeriod::at(now)))
-        .filter(|cost| *cost > 0.0)
-        .collect()
-}
-
-fn history_sample_from_run(
-    run: &RecentTask,
-    harness: HarnessKind,
-    scope: CostSampleScope<'_>,
-    period: PricingPeriod,
-) -> Option<f64> {
-    match scope {
-        CostSampleScope::FullRun { workflow_id } => workflow_id
-            .is_none_or(|id| run.metadata.workflow_id == id)
-            .then(|| {
-                known_run_spend_by_harness(&run.metadata, period)
-                    .get(&harness)
-                    .copied()
-            })
-            .flatten(),
-        CostSampleScope::Step {
-            workflow_id,
-            step_id,
-        } => (run.metadata.workflow_id == workflow_id)
-            .then(|| {
-                run.metadata
-                    .steps
-                    .iter()
-                    .find(|step| step.id == step_id)
-                    .and_then(|step| estimate_step_cost_usd_for_harness(step, harness, period))
-            })
-            .flatten(),
-    }
-}
-
-fn run_matches_history_window(
-    metadata: &TaskMetadata,
-    now: OffsetDateTime,
-    history_window: HistoryWindow,
-) -> bool {
-    match history_window {
-        HistoryWindow::AllTime => true,
-        HistoryWindow::Recent90Days => {
-            metadata.updated_at >= now - time::Duration::days(LIMIT_HISTORY_RECENT_DAYS)
+    let cutoff = now - time::Duration::days(LIMIT_HISTORY_RECENT_DAYS);
+    let mut samples = Vec::new();
+    for recent in [true, false] {
+        for &run in tasks {
+            if (run.metadata.updated_at >= cutoff) == recent
+                && matches!(run.metadata.kind, TaskKind::Workflow)
+                && run.metadata.status == TaskStatus::Completed
+                && let Some(cost) = sample(run)
+            {
+                samples.push(cost);
+            }
+        }
+        if let Some(band) = CostBand::from_samples(&samples) {
+            return Some(band);
         }
     }
+    None
 }
 
-fn known_run_spend_by_harness(
-    metadata: &TaskMetadata,
-    period: PricingPeriod,
-) -> BTreeMap<HarnessKind, f64> {
-    let mut spend = BTreeMap::new();
-    for step in &metadata.steps {
-        let Some(harness) = step_harness_kind(step) else {
-            continue;
-        };
-        let Some(cost) = estimate_step_cost_usd_for_harness(step, harness, period) else {
-            continue;
-        };
-        *spend.entry(harness).or_insert(0.0) += cost;
-    }
-    spend
-}
-
-fn estimate_step_cost_usd_for_harness(
-    step: &crate::artifacts::StepTaskMetadata,
-    harness: HarnessKind,
-    period: PricingPeriod,
-) -> Option<f64> {
-    (step_harness_kind(step)? == harness.real_kind())
-        .then(|| estimate_step_cost_result_at(step, period)?.amount())
-        .flatten()
-}
-
-fn step_harness_kind(step: &crate::artifacts::StepTaskMetadata) -> Option<HarnessKind> {
+fn step_harness_kind(step: &StepTaskMetadata) -> Option<HarnessKind> {
     step.latest_harness_invocation
         .as_ref()
         .map(|invocation| invocation.harness)
@@ -827,49 +770,6 @@ fn resolved_graph_step_harness_kind(
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RunHarnessScope {
-    AllSteps,
-    UnfinishedSteps,
-}
-
-fn run_harnesses(input: &TaskCostForecastInput, scope: RunHarnessScope) -> BTreeSet<HarnessKind> {
-    input
-        .metadata
-        .steps
-        .iter()
-        .filter(|step| match scope {
-            RunHarnessScope::AllSteps => true,
-            RunHarnessScope::UnfinishedSteps => step_is_unfinished(step),
-        })
-        .filter_map(|step| input.step_harness_kind(step))
-        .collect()
-}
-
-fn step_is_unfinished(step: &crate::artifacts::StepTaskMetadata) -> bool {
-    !matches!(
-        step.status,
-        crate::artifacts::StepStatus::Completed | crate::artifacts::StepStatus::Skipped
-    )
-}
-
-fn step_cost_timestamp(
-    metadata: &TaskMetadata,
-    step: &crate::artifacts::StepTaskMetadata,
-) -> OffsetDateTime {
-    step.completed_at
-        .or_else(|| {
-            step.latest_harness_invocation
-                .as_ref()
-                .and_then(|invocation| invocation.completed_at)
-        })
-        .unwrap_or(metadata.updated_at)
-}
-
-fn run_is_successful_workflow_history(metadata: &TaskMetadata) -> bool {
-    matches!(metadata.kind, TaskKind::Workflow) && matches!(metadata.status, TaskStatus::Completed)
-}
-
 pub(super) fn harness_limit_display_name(harness: HarnessKind) -> &'static str {
     harness.real_kind().display_name()
 }
@@ -877,10 +777,7 @@ pub(super) fn harness_limit_display_name(harness: HarnessKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::artifacts::{
-        HarnessInvocationStatus, StepHarnessInvocationSummary, StepStatus, StepTaskMetadata,
-        StepUsageMetrics,
-    };
+    use crate::artifacts::StepHarnessInvocationSummary;
 
     fn metadata(
         workflow_id: &str,
@@ -957,7 +854,7 @@ mod tests {
                 actual_codex_process_pid: None,
                 actual_codex_pool_instance_id: None,
                 started_at: OffsetDateTime::UNIX_EPOCH,
-                completed_at: Some(OffsetDateTime::UNIX_EPOCH),
+                completed_at: None,
                 usage,
                 request_usage: Vec::new(),
             }),
@@ -970,6 +867,37 @@ mod tests {
             started_at: None,
             completed_at: None,
         }
+    }
+
+    fn dollar_step(id: &str, dollars: u64, status: StepStatus) -> StepTaskMetadata {
+        let mut step = priced_step(id, 0, status);
+        // Standard Astra output costs $40 per million tokens.
+        step.usage.tokens_written = dollars * 25_000;
+        let latest = step.latest_harness_invocation.as_mut().unwrap();
+        latest.actual_model = Some("gpt-6.3-astra".into());
+        latest.usage = step.usage;
+        latest.completed_at = None;
+        latest.status = match status {
+            StepStatus::Running => HarnessInvocationStatus::Running,
+            StepStatus::WaitingForUser => HarnessInvocationStatus::WaitingForUser,
+            StepStatus::Failed => HarnessInvocationStatus::Failed,
+            _ => HarnessInvocationStatus::Completed,
+        };
+        step
+    }
+
+    fn history(now: OffsetDateTime, costs: [u64; 5]) -> Vec<RecentTask> {
+        costs
+            .into_iter()
+            .map(|cost| {
+                recent(metadata(
+                    "wf",
+                    TaskStatus::Completed,
+                    now - time::Duration::days(1),
+                    vec![dollar_step("plan", cost, StepStatus::Completed)],
+                ))
+            })
+            .collect()
     }
 
     fn codex_limit(
@@ -1065,6 +993,252 @@ mod tests {
     }
 
     #[test]
+    fn restored_allowance_counts_fresh_task_and_interactive_spend_once() {
+        let at = time::macros::datetime!(2026-12-15 12:00 UTC);
+        let later = at + time::Duration::hours(1);
+        let mut active = metadata(
+            "wf",
+            TaskStatus::Running,
+            at,
+            vec![
+                dollar_step("plan", 78, StepStatus::Completed),
+                dollar_step("implement", 2, StepStatus::Running),
+            ],
+        );
+        active.steps[0].completed_at = Some(at - time::Duration::minutes(290));
+        let recent = [recent(active.clone())];
+        let estimates = estimate_limit_dollars(
+            &limit_task_metadata(&recent, []),
+            &[],
+            &[codex_limit(80.0, 0.0, None, None)],
+            at,
+        );
+        let snapshot = UsageLimitEstimateSnapshot::from_estimates(at, &estimates);
+        let restored: UsageLimitEstimateSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        assert_close(estimates[0].windows[0].remaining_usd, 20.0);
+
+        active.updated_at = later;
+        active.steps[1] = dollar_step("implement", 4, StepStatus::Running);
+        let mut turn = interactive_turn(
+            0,
+            InteractiveSessionTurnStatus::Completed,
+            Some("gpt-6.3-astra"),
+            0,
+            later,
+        );
+        turn.usage.tokens_written = 50_000;
+        let sessions = [interactive_session(
+            InteractiveHarness::Codex,
+            later,
+            vec![turn],
+        )];
+        let tasks = limit_task_metadata(&recent, [&active, &recent[0].metadata]);
+        for source in [&snapshot, &restored, &restored] {
+            let window = &source.valid_estimates(&tasks, &sessions, later)[0].windows[0];
+            assert_close(window.full_limit_usd, 100.0);
+            assert_close(window.remaining_usd, 16.0);
+            assert_close(window.used_percent, 80.0);
+        }
+        let missing = restored.valid_estimates(&[], &sessions, later);
+        assert_close(missing[0].windows[0].remaining_usd, 20.0);
+        let expiry = at + time::Duration::hours(5);
+        assert!(
+            restored
+                .valid_estimates(&tasks, &sessions, expiry)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn only_unexpired_windows_compete_and_comparison_is_unrounded() {
+        let at = time::macros::datetime!(2026-12-15 12:00 UTC);
+        let reset = at + time::Duration::HOUR;
+        let spend = metadata(
+            "wf",
+            TaskStatus::Failed,
+            at,
+            vec![dollar_step("plan", 90, StepStatus::Failed)],
+        );
+        let estimates = estimate_limit_dollars(
+            &[LimitTask::new(&spend, None)],
+            &[],
+            &[codex_limit(95.0, 90.0, Some(reset.unix_timestamp()), None)],
+            at,
+        );
+        let snapshot = UsageLimitEstimateSnapshot::from_estimates(at, &estimates);
+        let runs = history(at, [10; 5]);
+        let candidate = TaskCostForecastInput::legacy(metadata(
+            "wf",
+            TaskStatus::Queued,
+            at,
+            vec![dollar_step("plan", 0, StepStatus::Pending)],
+        ));
+        let tasks = limit_task_metadata(&runs, []);
+        let risk = |limits: &[LimitDollarEstimate], now| {
+            assess_limit_risk(&tasks, limits, &[], &candidate, now)
+        };
+        assert_eq!(
+            risk(&estimates, at).unwrap().window,
+            LimitWindowKind::FiveHour
+        );
+        let mut limits = snapshot.valid_estimates(&[LimitTask::new(&spend, None)], &[], reset);
+        let warning = risk(&limits, reset).unwrap();
+        assert_eq!(warning.window, LimitWindowKind::Weekly);
+        assert_close(warning.remaining_usd, 10.0);
+        assert_close(warning.candidate_upper_usd, 10.0);
+        limits[0].windows[0].remaining_usd += 0.001;
+        assert!(risk(&limits, reset).is_none());
+        let already_reset = estimate_limit_dollars(
+            &[LimitTask::new(&spend, None)],
+            &[],
+            &[codex_limit(95.0, 90.0, Some(reset.unix_timestamp()), None)],
+            reset,
+        );
+        assert_eq!(already_reset[0].windows.len(), 1);
+        assert_eq!(already_reset[0].windows[0].kind, LimitWindowKind::Weekly);
+    }
+
+    #[test]
+    fn correlated_steps_reserve_the_same_total_on_activation() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let mut runs = history(now, [1, 3, 5, 7, 9]);
+        for (run, cost) in runs.iter_mut().zip([9, 7, 5, 3, 1]) {
+            run.metadata
+                .steps
+                .push(dollar_step("implement", cost, StepStatus::Completed));
+        }
+        let mut task = metadata(
+            "wf",
+            TaskStatus::Queued,
+            now,
+            vec![
+                dollar_step("plan", 0, StepStatus::Pending),
+                dollar_step("implement", 0, StepStatus::Pending),
+            ],
+        );
+        let before = estimate_candidate_task_cost_bands(&runs, &task, now)[0].band;
+        assert_close(before.upper_usd, 10.0);
+        task.status = TaskStatus::Running;
+        task.steps[0].status = StepStatus::Running;
+        let active = TaskCostForecastInput::legacy(task);
+        let tasks = limit_task_metadata(&runs, []);
+        let reserved = active_limit_reservations(&tasks, &[active], Uuid::new_v4(), now);
+        assert_close(reserved[&HarnessKind::Codex], 10.0);
+    }
+
+    #[test]
+    fn progress_is_limited_to_the_continuing_attempt_and_matching_step() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let runs = history(now, [10; 5]);
+        let reserve = |step| {
+            let task = metadata("wf", TaskStatus::Running, now, vec![step]);
+            estimate_candidate_task_cost_bands(&runs, &task, now)[0]
+                .band
+                .upper_usd
+        };
+        for status in [StepStatus::Running, StepStatus::WaitingForUser] {
+            assert_close(reserve(dollar_step("plan", 8, status)), 2.0);
+        }
+        let mut retry = dollar_step("plan", 8, StepStatus::Failed);
+        assert_close(reserve(retry.clone()), 10.0);
+        retry.reset_for_retry();
+        assert_close(reserve(retry.clone()), 10.0);
+        retry.status = StepStatus::Running;
+        retry.attempts = 2;
+        assert_close(reserve(retry.clone()), 10.0);
+        let mut current = dollar_step("plan", 2, StepStatus::Running);
+        let latest = current.latest_harness_invocation.as_mut().unwrap();
+        latest.attempt = 2;
+        latest.invocation_index = 2;
+        retry.usage.saturating_add_assign(current.usage);
+        retry.latest_harness_invocation = current.latest_harness_invocation;
+        assert_close(reserve(retry), 8.0);
+        let mut rework = dollar_step("plan", 8, StepStatus::Completed);
+        rework.reset_for_retry();
+        assert_close(reserve(rework), 10.0);
+    }
+
+    #[test]
+    fn zero_residuals_stay_in_the_distribution_and_do_not_offset_other_steps() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let mut runs = history(now, [4, 6, 8, 10, 12]);
+        let mut task = metadata(
+            "wf",
+            TaskStatus::Running,
+            now,
+            vec![dollar_step("plan", 8, StepStatus::Running)],
+        );
+        let band = estimate_candidate_task_cost_bands(&runs, &task, now)[0].band;
+        assert_eq!(
+            band,
+            CostBand::from_samples(&[0.0, 0.0, 0.0, 2.0, 4.0]).unwrap()
+        );
+        for run in &mut runs {
+            run.metadata
+                .steps
+                .push(dollar_step("implement", 5, StepStatus::Completed));
+        }
+        task.steps
+            .push(dollar_step("implement", 0, StepStatus::Pending));
+        let band = estimate_candidate_task_cost_bands(&runs, &task, now)[0].band;
+        assert_close(band.mean_usd, 6.2);
+    }
+
+    #[test]
+    fn fully_covered_candidate_still_warns_when_active_work_exhausts_the_window() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let history = history(now, [10; 5]);
+        let runs = limit_task_metadata(&history, []);
+        let active = TaskCostForecastInput::legacy(metadata(
+            "wf",
+            TaskStatus::Running,
+            now,
+            vec![dollar_step("plan", 0, StepStatus::Running)],
+        ));
+        let mut candidate = TaskCostForecastInput::legacy(metadata(
+            "wf",
+            TaskStatus::WaitingForUser,
+            now,
+            vec![dollar_step("plan", 10, StepStatus::WaitingForUser)],
+        ));
+        let limits = estimate_limit_dollars(
+            &[candidate.limit_task()],
+            &[],
+            &[codex_limit(50.0, 0.0, None, None)],
+            now,
+        );
+        let active = [active];
+        let warning = assess_limit_risk(&runs, &limits, &active, &candidate, now).unwrap();
+        assert_close(warning.candidate_upper_usd, 0.0);
+        assert_close(warning.active_reserved_upper_usd, warning.remaining_usd);
+        candidate.metadata.steps[0].status = StepStatus::Completed;
+        assert!(assess_limit_risk(&runs, &limits, &active, &candidate, now).is_none());
+    }
+
+    #[test]
+    fn sparse_history_fallback_credits_completed_and_continuing_work_only_once() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let runs = history(now, [10; 5]);
+        for workflow in ["wf", "other"] {
+            let task = metadata(
+                workflow,
+                TaskStatus::Running,
+                now,
+                vec![
+                    dollar_step("plan", 2, StepStatus::Completed),
+                    dollar_step("implement", 3, StepStatus::Running),
+                    dollar_step("review", 8, StepStatus::Failed),
+                    dollar_step("publish", 0, StepStatus::Skipped),
+                ],
+            );
+            let band = estimate_candidate_task_cost_bands(&runs, &task, now)[0].band;
+            assert_close(band.upper_usd, 5.0);
+            assert!(estimate_candidate_task_cost_bands(&runs[..4], &task, now).is_empty());
+        }
+    }
+
+    #[test]
     fn cost_band_uses_sample_standard_deviation_and_threshold() {
         assert_eq!(CostBand::from_samples(&[1.0, 2.0, 3.0, 4.0]), None);
         let band = CostBand::from_samples(&[1.0, 2.0, 3.0, 4.0, 5.0]).unwrap();
@@ -1105,10 +1279,55 @@ mod tests {
         assert_close(fresh[0].windows[0].full_limit_usd, 12.0);
 
         let repriced = snapshot.valid_estimates(&[], &sessions, boundary);
-        let window = repriced[0].windows[0];
+        let window = &repriced[0].windows[0];
         assert_close(window.full_limit_usd, 24.0);
-        assert_close(window.remaining_usd, 12.0);
+        assert_close(window.remaining_usd, 0.0);
         assert_eq!(window.cached_estimated_at, Some(observed_at));
+    }
+
+    #[test]
+    fn repricing_freezes_in_flight_step_and_chat_usage_across_cache_restoration() {
+        let boundary = time::macros::datetime!(2027-03-01 08:00 UTC);
+        let at = boundary - time::Duration::SECOND;
+        let mut step = priced_step("plan", 1, StepStatus::Running);
+        let latest = step.latest_harness_invocation.as_mut().unwrap();
+        latest.actual_model = Some("gpt-6.2-sol".into());
+        latest.actual_service_tier = Some("ultrafast".into());
+        latest.status = HarnessInvocationStatus::Running;
+        let mut task = metadata("wf", TaskStatus::Running, at, vec![step]);
+        let mut turn = interactive_turn(
+            0,
+            InteractiveSessionTurnStatus::Running,
+            Some("gpt-6.2-sol"),
+            1,
+            at,
+        );
+        turn.effective_service_tier = Some("ultrafast".into());
+        let mut sessions = [interactive_session(
+            InteractiveHarness::Codex,
+            at,
+            vec![turn],
+        )];
+        let fresh = estimate_limit_dollars(
+            &[LimitTask::new(&task, None)],
+            &sessions,
+            &[codex_limit(25.0, 0.0, None, None)],
+            at,
+        );
+        assert_close(fresh[0].windows[0].full_limit_usd, 48.0);
+        let snapshot = UsageLimitEstimateSnapshot::from_estimates(at, &fresh);
+        let restored: UsageLimitEstimateSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        task.updated_at = boundary;
+        task.steps[0].usage.tokens_read = 2_000_000;
+        sessions[0].turns[0].usage.tokens_read = 3_000_000;
+        for source in [&snapshot, &restored] {
+            let estimates =
+                source.valid_estimates(&[LimitTask::new(&task, None)], &sessions, boundary);
+            let window = &estimates[0].windows[0];
+            assert_close(window.full_limit_usd, 96.0);
+            assert_close(window.remaining_usd, 36.0);
+        }
     }
 
     #[test]
@@ -1129,7 +1348,7 @@ mod tests {
         ))];
 
         let estimates = estimate_limit_dollars(
-            &tasks,
+            &limit_task_metadata(&tasks, []),
             &[],
             &[codex_limit(12.5, 25.0, Some(reset), None)],
             now,
@@ -1140,11 +1359,11 @@ mod tests {
         assert_eq!(windows.len(), 2);
         assert_eq!(windows[0].kind, LimitWindowKind::FiveHour);
         assert_eq!(windows[1].kind, LimitWindowKind::Weekly);
-        let five_hour = windows[0];
+        let five_hour = &windows[0];
         assert_close(five_hour.full_limit_usd, 168.0);
         assert_close(five_hour.remaining_usd, 147.0);
         assert_close(five_hour.used_percent, 12.5);
-        let weekly = windows[1];
+        let weekly = &windows[1];
         assert_close(weekly.full_limit_usd, 294.0);
         assert_close(weekly.remaining_usd, 220.5);
         assert_close(weekly.used_percent, 25.0);
@@ -1192,7 +1411,7 @@ mod tests {
             )];
 
             let estimates = estimate_limit_dollars(
-                &tasks,
+                &limit_task_metadata(&tasks, []),
                 &sessions,
                 &[codex_limit(50.0, 0.0, Some(reset), None)],
                 now,
@@ -1200,7 +1419,7 @@ mod tests {
 
             assert_eq!(estimates.len(), 1, "{harness:?} {status:?}");
             assert_eq!(estimates[0].windows.len(), 1, "{harness:?} {status:?}");
-            let five_hour = estimates[0].windows[0];
+            let five_hour = &estimates[0].windows[0];
             for (field, actual, amount) in [
                 ("full", five_hour.full_limit_usd, expected),
                 ("remaining", five_hour.remaining_usd, expected / 2.0),
@@ -1246,7 +1465,7 @@ mod tests {
         );
 
         assert_eq!(estimates.len(), 1);
-        let five_hour = estimates[0].windows[0];
+        let five_hour = &estimates[0].windows[0];
         assert_close(five_hour.full_limit_usd, 7.0);
         assert_close(five_hour.remaining_usd, 3.5);
     }
@@ -1278,12 +1497,7 @@ mod tests {
             vec![priced_step("plan", 0, StepStatus::Pending)],
         );
 
-        let bands = estimate_candidate_task_cost_bands(
-            &tasks,
-            &candidate,
-            CandidateRunCostMode::FullRun,
-            now,
-        );
+        let bands = estimate_candidate_task_cost_bands(&tasks, &candidate, now);
 
         assert_eq!(bands.len(), 1);
         assert_close(bands[0].band.mean_usd, 5.25);
@@ -1294,12 +1508,7 @@ mod tests {
             now,
             vec![priced_step("plan", 0, StepStatus::Pending)],
         );
-        let bands = estimate_candidate_task_cost_bands(
-            &tasks,
-            &candidate,
-            CandidateRunCostMode::FullRun,
-            now,
-        );
+        let bands = estimate_candidate_task_cost_bands(&tasks, &candidate, now);
 
         assert_eq!(bands.len(), 1);
         assert!(bands[0].band.mean_usd > 10.0);
@@ -1332,19 +1541,14 @@ mod tests {
             vec![priced_step("plan", 0, StepStatus::Pending)],
         );
 
-        let bands = estimate_candidate_task_cost_bands(
-            &tasks,
-            &candidate,
-            CandidateRunCostMode::FullRun,
-            now,
-        );
+        let bands = estimate_candidate_task_cost_bands(&tasks, &candidate, now);
 
         assert_eq!(bands.len(), 1);
         assert_close(bands[0].band.mean_usd, 9.333_333_333_333_334);
     }
 
     #[test]
-    fn remaining_run_sums_step_bands_or_subtracts_known_spend_from_full_run() {
+    fn remaining_run_uses_comparable_steps_or_subtracts_progress_from_whole_runs() {
         let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(30);
         let mut tasks = Vec::new();
         for _ in 0..5 {
@@ -1368,12 +1572,7 @@ mod tests {
             ],
         );
 
-        let bands = estimate_candidate_task_cost_bands(
-            &tasks,
-            &candidate,
-            CandidateRunCostMode::Remaining,
-            now,
-        );
+        let bands = estimate_candidate_task_cost_bands(&tasks, &candidate, now);
 
         assert_eq!(bands.len(), 1);
         assert_close(bands[0].band.mean_usd, 5.25);
@@ -1387,15 +1586,49 @@ mod tests {
                 priced_step("review", 0, StepStatus::Pending),
             ],
         );
-        let bands = estimate_candidate_task_cost_bands(
-            &tasks,
-            &sparse_candidate,
-            CandidateRunCostMode::Remaining,
-            now,
-        );
+        let bands = estimate_candidate_task_cost_bands(&tasks, &sparse_candidate, now);
 
         assert_eq!(bands.len(), 1);
         assert_close(bands[0].band.mean_usd, 5.25);
+    }
+
+    #[test]
+    fn concurrent_reservations_are_provider_specific_and_exclude_the_candidate() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let antigravity = |status| {
+            let mut step = priced_step("review", 1, status);
+            step.harness = Some(HarnessKind::Antigravity);
+            let latest = step.latest_harness_invocation.as_mut().unwrap();
+            latest.harness = HarnessKind::Antigravity;
+            latest.actual_provider = None;
+            latest.actual_model = Some("Gemini 4 Neon (High)".into());
+            step
+        };
+        let mut runs = history(now, [10; 5]);
+        for run in &mut runs {
+            run.metadata.steps.push(antigravity(StepStatus::Completed));
+        }
+        let task = |progress, status| {
+            TaskCostForecastInput::legacy(metadata(
+                "wf",
+                TaskStatus::Running,
+                now,
+                vec![
+                    dollar_step("plan", progress, StepStatus::Running),
+                    antigravity(status),
+                ],
+            ))
+        };
+        let candidate = task(0, StepStatus::Pending);
+        let active = [
+            task(8, StepStatus::Pending),
+            task(4, StepStatus::Skipped),
+            candidate.clone(),
+        ];
+        let tasks = limit_task_metadata(&runs, []);
+        let reserved = active_limit_reservations(&tasks, &active, candidate.metadata.id, now);
+        assert_close(reserved[&HarnessKind::Codex], 8.0);
+        assert_close(reserved[&HarnessKind::Antigravity], 3.0);
     }
 
     #[test]
@@ -1433,14 +1666,14 @@ mod tests {
             Some((now + time::Duration::hours(1)).unix_timestamp()),
             None,
         )];
-        let limit_estimates = merged_limit_dollar_estimates(&tasks, &[], &limits, &[], now);
+        let tasks = limit_task_metadata(&tasks, []);
+        let limit_estimates = estimate_limit_dollars(&tasks, &[], &limits, now);
 
         let risk = assess_limit_risk(
             &tasks,
             &limit_estimates,
             &[active_input],
             &candidate_input,
-            CandidateRunCostMode::FullRun,
             now,
         )
         .expect("risk");
@@ -1470,7 +1703,8 @@ mod tests {
             Some((now + time::Duration::hours(1)).unix_timestamp()),
             None,
         )];
-        let limit_estimates = merged_limit_dollar_estimates(&tasks, &[], &limits, &[], now);
+        let tasks = limit_task_metadata(&tasks, []);
+        let limit_estimates = estimate_limit_dollars(&tasks, &[], &limits, now);
 
         let codex_graph_step = Step::harness::<crate::workflows::types::GateResult>(
             "plan",
@@ -1503,17 +1737,7 @@ mod tests {
         )]);
         let away_input = forecast_input(overridden_away, away_options);
 
-        assert!(
-            assess_limit_risk(
-                &tasks,
-                &limit_estimates,
-                &[],
-                &away_input,
-                CandidateRunCostMode::FullRun,
-                now,
-            )
-            .is_none()
-        );
+        assert!(assess_limit_risk(&tasks, &limit_estimates, &[], &away_input, now).is_none());
 
         let antigravity_graph_step = Step::harness::<crate::workflows::types::GateResult>(
             "plan",
@@ -1546,15 +1770,8 @@ mod tests {
         )]);
         let to_codex_input = forecast_input(overridden_to_codex, to_codex_options);
 
-        let risk = assess_limit_risk(
-            &tasks,
-            &limit_estimates,
-            &[],
-            &to_codex_input,
-            CandidateRunCostMode::FullRun,
-            now,
-        )
-        .expect("Codex override should warn");
+        let risk = assess_limit_risk(&tasks, &limit_estimates, &[], &to_codex_input, now)
+            .expect("Codex override should warn");
 
         assert_eq!(risk.harness, HarnessKind::Codex);
     }

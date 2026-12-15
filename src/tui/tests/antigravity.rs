@@ -93,7 +93,7 @@ async fn dashboard_live_acp_cost_tracks_held_workflow_across_detach_and_final_re
             );
             assert!(
                 limit_window_dollar_estimate(
-                    &app.recent_tasks,
+                    &limit_task_metadata(&app.recent_tasks, []),
                     &app.interactive_sessions,
                     HarnessKind::Antigravity,
                     LimitWindowObservation {

@@ -1,6 +1,6 @@
 use super::*;
 pub(super) use crate::launch_manifest::{
-    TuiLaunchManifest, TuiLaunchOperation, execute_tui_launch_manifest,
+    TuiLaunchManifest, execute_tui_launch_manifest,
     preserve_tui_launch_manifest_for_recovered_task, read_tui_launch_manifest,
     remove_tui_launch_manifest, task_base_from_task_dir, tui_launch_manifest_path,
     write_tui_launch_manifest,
@@ -745,7 +745,7 @@ impl TuiApp {
     ) -> Result<StartQueuedRunResult> {
         let run = self.queued_run_snapshot(task_key)?;
         let manifest = read_tui_launch_manifest(&run.task_dir)?;
-        if let Some(risk) = self.queued_run_limit_risk(&run, &manifest)? {
+        if let Some(risk) = self.queued_run_limit_risk(&run)? {
             let message = risk.confirmation_message(run.task_id, &run.workflow_id);
             if let Some(active) = self.active_tasks.get_mut(&task_key) {
                 active
@@ -838,7 +838,6 @@ impl TuiApp {
     fn queued_run_limit_risk(
         &self,
         run: &QueuedRunSnapshot,
-        manifest: &TuiLaunchManifest,
     ) -> Result<Option<LimitRiskAssessment>> {
         if self
             .active_tasks
@@ -847,38 +846,28 @@ impl TuiApp {
         {
             return Ok(None);
         }
-        let now = OffsetDateTime::now_utc();
-        let cached_estimates = self
-            .usage_limit_estimate_snapshot
-            .as_ref()
-            .map(|snapshot| {
-                snapshot.valid_estimates(&self.recent_tasks, &self.interactive_sessions, now)
-            })
-            .unwrap_or_default();
-        let limit_estimates = merged_limit_dollar_estimates(
-            &self.recent_tasks,
-            &self.interactive_sessions,
-            &self.harness_limits,
-            &cached_estimates,
-            now,
-        );
-        if limit_estimates.is_empty() {
+        let Some(snapshot) = &self.usage_limit_estimate_snapshot else {
+            return Ok(None);
+        };
+        if !snapshot.has_valid_window(OffsetDateTime::now_utc()) {
             return Ok(None);
         }
-        let candidate_mode = match &manifest.operation {
-            TuiLaunchOperation::Start { .. } => CandidateRunCostMode::FullRun,
-            TuiLaunchOperation::Resume { .. } => CandidateRunCostMode::Remaining,
-        };
         let Some(candidate) = load_task_cost_forecast_input(&run.task_dir, run.task_id)? else {
             return Ok(None);
         };
         let active_tasks = self.active_limit_forecast_inputs(run.task_key, run.task_id)?;
+        let now = OffsetDateTime::now_utc();
+        let updates = active_tasks
+            .iter()
+            .chain([&candidate])
+            .map(TaskCostForecastInput::limit_task);
+        let tasks = self.limit_tasks(updates);
+        let limit_estimates = self.limit_estimates_for_tasks(&tasks, now);
         Ok(assess_limit_risk(
-            &self.recent_tasks,
+            &tasks,
             &limit_estimates,
             &active_tasks,
             &candidate,
-            candidate_mode,
             now,
         ))
     }
@@ -996,7 +985,7 @@ impl TuiApp {
     }
 }
 
-fn active_task_metadata(active: &ActiveTask) -> Result<Option<TaskMetadata>> {
+pub(super) fn active_task_metadata(active: &ActiveTask) -> Result<Option<TaskMetadata>> {
     let (Some(task_id), Some(task_dir)) = (active.task_id, active.task_dir.as_ref()) else {
         return Ok(None);
     };
@@ -1047,12 +1036,9 @@ fn load_task_cost_forecast_input(
     }
     let options = metadata.runtime_options.clone().unwrap_or_default();
     let (harness_config, model_catalog) = load_limit_forecast_harness_settings(&base, &metadata)?;
-    Ok(Some(TaskCostForecastInput::new(
-        metadata,
-        options,
-        harness_config,
-        model_catalog,
-    )))
+    let mut input = TaskCostForecastInput::new(metadata, options, harness_config, model_catalog);
+    input.load_prior_calls(&store);
+    Ok(Some(input))
 }
 
 pub(super) fn load_limit_forecast_harness_settings(

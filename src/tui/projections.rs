@@ -233,6 +233,7 @@ struct DashboardInvocationCost {
 
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct DashboardTaskProjection {
+    pub(in crate::tui) forecast_calls: Arc<ForecastCalls>,
     pub(in crate::tui) antigravity_models: BTreeSet<Option<String>>,
     pub(in crate::tui) cost: DashboardCostProjection,
     pub(in crate::tui) context_window_compactions: u64,
@@ -474,6 +475,9 @@ fn load_dashboard_task_projection(
             step.context_window_compactions = step
                 .context_window_compactions
                 .saturating_add(invocation.usage.context_window_compactions);
+        }
+        if let Some(metadata) = task.metadata.step(&execution.step_id) {
+            Arc::make_mut(&mut projection.forecast_calls).record(metadata, invocations);
         }
     }
     for step_metadata in &task.metadata.steps {
@@ -867,6 +871,7 @@ impl TuiApp {
                         }
                     }
                     self.publish_session_snapshot(session_records);
+                    self.apply_pending_limit_observation();
                     self.refresh_chart_cache();
                     self.dashboard_frame_cache.clear();
                 }

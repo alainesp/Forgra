@@ -126,11 +126,21 @@ Workflow tasks with durable status `Blocked` appear in **Queued**. The worker re
 
 Serial tasks are exclusive: a serial task starts only when no other task is active, and later tasks wait while it runs. `/for-each` items are non-serial by default; `--serial` makes the batch ordered/exclusive.
 
-Before starting or resuming ordinary TUI workflow work, the scheduler uses cached provider limits plus global cost history and active reservations. If the candidate's upper cost band could exhaust an inferred remaining five-hour or weekly window, it remains queued behind a confirmation. Continue bypasses that warning for the pending start; cancel stops the queued task. CLI launches do not use this TUI forecast gate.
+Before starting or resuming a workflow, the TUI checks each provider's five-hour and weekly allowances independently. It warns when the high estimates for active work plus the candidate equal or exceed the adjusted remaining allowance, using unrounded dollars. Other queued tasks reserve nothing. If several windows qualify, the warning shows the one with the largest projected shortfall.
+
+The task stays queued and the warning stays unchanged while you decide. **Continue** accepts the risk for this launch. **Cancel** stops the queued task. CLI launches skip this check.
 
 Closing an active-task tab detaches the view only. Stopping queued/running work remains explicit. Restored launches start only when dependency, serial, limit, and capacity gates allow.
 
 Dashboard automatic archiving uses `TaskMetadata.updated_at`. Only completed, delivery-complete tasks age out: either a git commit/publication is recorded or the task has no patch requiring delivery. Patch-ready, undelivered completion stays on Dashboard regardless of age.
+
+### Task usage warnings
+
+For each provider, Forgra matches the unfinished steps to successful runs of the same workflow, accounting for provider overrides. For each comparable run, it subtracts recorded progress from the corresponding step cost, floors each result at zero, then adds the results. The high estimate is the mean of those run totals plus one sample standard deviation. Zero totals count. For example, if five runs each cost $10, the initial estimate stays $10 even when costs vary between steps.
+
+Running steps and continuing user questions get credit for the current attempt. If a step consistently costs $10 and has already used $8, Forgra reserves $2. A fresh retry or rework reserves the full $10. Completed and skipped steps need no further reservation. Even if continuing progress covers every sample, active work alone can still trigger a warning.
+
+Each estimate requires at least five samples. Forgra tries the last 90 days first, then all available history. If too few runs cover all relevant steps, it uses whole runs of the same workflow, then whole runs across the provider. It deducts completed work and continuing progress once from each whole-run sample. Without enough history or a usable [provider allowance](#provider-quotas), Forgra cannot warn for that provider.
 
 ### Implement estimates
 
@@ -160,7 +170,13 @@ Questions, approvals and provider rate-limit waits freeze all estimate timers an
 
 ### Provider quotas
 
-Forgra reads Codex limits through the [app-server account API](https://developers.openai.com/codex/app-server/) for configured roles. The periodic refresh interval is five minutes. Dollar estimates in `.forgra/usage-limit-estimates.json` are inferred from usage history. They expire at the reported reset or after one window duration when a reset is missing. A pricing period change triggers recalculation. See [API-equivalent costs](#api-equivalent-cost-estimates).
+Forgra reads Codex limits through the [app-server account API](https://developers.openai.com/codex/app-server/) for configured roles every five minutes. At each successful refresh it divides recorded workflow and interactive spending in each window by the provider's reported usage fraction. Charts shows this inferred full allowance. The warning shows both the last reported percentage and the adjusted dollars remaining.
+
+For example, $80 spent at 80% usage implies a $100 allowance. Another $4 of recorded spending leaves $16. Until the next refresh, Forgra subtracts current spending in the original window from the inferred full allowance and bounds the result between zero and the original remaining amount. When prices change, Forgra reprices the usage recorded at refresh and the current spending separately.
+
+Forgra uses invocation records to charge each call to its provider and window, including failed attempts and conflict resolution. A failed attempt before a five-hour reset can still count toward the weekly allowance. These are [API-equivalent estimates](#api-equivalent-cost-estimates). Missing invocation records can limit how accurately Forgra splits step costs. Some usage may be unpriced, and Forgra cannot observe all account usage outside the workspace.
+
+Forgra caches observations in `.forgra/usage-limit-estimates.json`. A failed refresh preserves valid estimates. A fresh zero reading clears the previous estimate because a zero percentage cannot establish an allowance. Each live or cached window expires at its reported reset, or one window duration after observation if no reset was reported.
 
 Quota groups are reported by the harness. A group name does not establish [direct API availability or pricing](model-pricing.md#google-gemini-developer-api).
 

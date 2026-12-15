@@ -105,6 +105,7 @@ pub struct TuiApp {
     pub(super) model_catalog_pending: bool,
     pub(super) agy_limits: AntigravityLimits,
     pub(super) harness_limits: Vec<HarnessLimitEntry>,
+    pub(super) pending_limit_observation: Option<(OffsetDateTime, Vec<HarnessLimitEntry>)>,
     pub(super) usage_limit_estimate_snapshot: Option<UsageLimitEstimateSnapshot>,
     pub(super) harness_limits_generation: u64,
     pub(super) harness_limits_pending: bool,
@@ -243,11 +244,7 @@ impl TuiApp {
         }
         let recent_tasks = Vec::new();
         let recent_task_cache = RecentTaskCache::default();
-        let task_dashboard_projection = ProjectionStore::from_snapshot(TaskDashboardSnapshot {
-            tasks: recent_tasks.clone(),
-            recent_cache: recent_task_cache.clone(),
-            ..TaskDashboardSnapshot::default()
-        });
+        let task_dashboard_projection = ProjectionStore::default();
         let interactive_sessions = Vec::new();
         let (usage_limit_estimate_snapshot, usage_limit_estimate_warning) =
             load_usage_limit_estimate_snapshot(&state_dir);
@@ -433,6 +430,7 @@ impl TuiApp {
             model_catalog_pending: false,
             agy_limits,
             harness_limits: Vec::new(),
+            pending_limit_observation: None,
             usage_limit_estimate_snapshot,
             harness_limits_generation: 0,
             harness_limits_pending: false,

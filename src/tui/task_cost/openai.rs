@@ -24,32 +24,29 @@ pub(in crate::tui) enum PricingPeriod {
 }
 
 impl PricingPeriod {
+    pub(in crate::tui) const CHANGES: &[(OffsetDateTime, Self)] = &[
+        (datetime!(2026-11-30 00:00 UTC), Self::SonnetRetired),
+        (datetime!(2026-12-01 00:00 UTC), Self::DecemberRates),
+        (datetime!(2026-12-01 08:00 UTC), Self::SolPromotionEnded),
+        (datetime!(2026-12-11 00:00 UTC), Self::Gpt5Retired),
+        (datetime!(2027-01-01 00:00 UTC), Self::JanuaryRates),
+        (
+            datetime!(2027-01-01 08:00 UTC),
+            Self::SpecializedPromotionUnconfirmed,
+        ),
+        (datetime!(2027-01-14 00:00 UTC), Self::Gpt4Retired),
+        (datetime!(2027-01-20 00:00 UTC), Self::AudioRetired),
+        (datetime!(2027-02-01 00:00 UTC), Self::CyberPreviewRetired),
+        (datetime!(2027-03-01 08:00 UTC), Self::UltrafastList),
+        (datetime!(2027-04-01 00:00 UTC), Self::LegacyCodexRetired),
+    ];
+
     pub(in crate::tui) fn at(now: OffsetDateTime) -> Self {
-        if now >= datetime!(2027-04-01 00:00 UTC) {
-            Self::LegacyCodexRetired
-        } else if now >= datetime!(2027-03-01 08:00 UTC) {
-            Self::UltrafastList
-        } else if now >= datetime!(2027-02-01 00:00 UTC) {
-            Self::CyberPreviewRetired
-        } else if now >= datetime!(2027-01-20 00:00 UTC) {
-            Self::AudioRetired
-        } else if now >= datetime!(2027-01-14 00:00 UTC) {
-            Self::Gpt4Retired
-        } else if now >= datetime!(2027-01-01 08:00 UTC) {
-            Self::SpecializedPromotionUnconfirmed
-        } else if now >= datetime!(2027-01-01 00:00 UTC) {
-            Self::JanuaryRates
-        } else if now >= datetime!(2026-12-11 00:00 UTC) {
-            Self::Gpt5Retired
-        } else if now >= datetime!(2026-12-01 08:00 UTC) {
-            Self::SolPromotionEnded
-        } else if now >= datetime!(2026-12-01 00:00 UTC) {
-            Self::DecemberRates
-        } else if now >= datetime!(2026-11-30 00:00 UTC) {
-            Self::SonnetRetired
-        } else {
-            Self::Verified
-        }
+        Self::CHANGES
+            .iter()
+            .rev()
+            .find_map(|&(start, period)| (now >= start).then_some(period))
+            .unwrap_or(Self::Verified)
     }
 
     pub(in crate::tui) fn current() -> Self {

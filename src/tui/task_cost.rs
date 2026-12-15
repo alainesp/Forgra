@@ -315,6 +315,23 @@ pub(in crate::tui) fn estimate_step_cost_result_at(
     lookup.estimate(period)
 }
 
+pub(in crate::tui) fn estimate_latest_invocation_cost_usd(
+    step: &StepTaskMetadata,
+    period: PricingPeriod,
+) -> Option<f64> {
+    let mut lookup = CostLookup::from_step(step)?;
+    if let Some(latest) = &step.latest_harness_invocation {
+        // Aggregate step usage survives retries and rework.
+        if step.attempts > 1 || latest.invocation_index > 1 {
+            lookup.usage = latest.usage;
+            lookup.request_usage = &latest.request_usage;
+        }
+    } else if step.attempts > 1 {
+        return None;
+    }
+    lookup.estimate(period)?.amount()
+}
+
 pub(in crate::tui) fn estimate_interactive_turn_cost(
     record: &super::InteractiveSessionRecord,
     turn: &super::InteractiveSessionTurnRecord,

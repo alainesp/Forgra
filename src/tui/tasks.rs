@@ -2529,6 +2529,7 @@ impl TuiApp {
                 self.dashboard_task_projections = snapshot.dashboard.clone();
                 self.refresh_live_costs();
                 self.task_dashboard_projection.publish_now(snapshot);
+                self.apply_pending_limit_observation();
                 self.dashboard_frame_cache.clear();
                 self.refresh_chart_cache();
             }

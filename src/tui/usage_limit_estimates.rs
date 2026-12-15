@@ -18,7 +18,7 @@ struct UsageLimitEstimateHarnessSnapshot {
     windows: Vec<UsageLimitEstimateWindowSnapshot>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct UsageLimitEstimateWindowSnapshot {
     window: LimitWindowKind,
     full_limit_usd: f64,
@@ -27,6 +27,8 @@ struct UsageLimitEstimateWindowSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resets_at_epoch_secs: Option<i64>,
     estimated_at: OffsetDateTime,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    repriced_spend: Vec<(OffsetDateTime, f64)>,
 }
 
 impl UsageLimitEstimateSnapshot {
@@ -48,6 +50,7 @@ impl UsageLimitEstimateSnapshot {
                         used_percent: window.used_percent,
                         resets_at_epoch_secs: window.resets_at_epoch_secs,
                         estimated_at: window.estimated_at,
+                        repriced_spend: window.repriced_spend.clone(),
                     })
                     .collect(),
             })
@@ -59,9 +62,37 @@ impl UsageLimitEstimateSnapshot {
         }
     }
 
+    fn discard_zero_windows(&mut self, limits: &[HarnessLimitEntry]) {
+        for entry in &mut self.entries {
+            let Some(details) = limits.iter().find_map(|limit| match &limit.status {
+                HarnessLimitStatus::CodexUsage(details)
+                    if limit.harness.real_kind() == entry.harness.real_kind() =>
+                {
+                    Some(details)
+                }
+                _ => None,
+            }) else {
+                continue;
+            };
+            entry.windows.retain(|window| {
+                window
+                    .window
+                    .reading(details)
+                    .is_none_or(|reading| reading.used_percent != 0.0)
+            });
+        }
+    }
+
+    pub(super) fn has_valid_window(&self, now: OffsetDateTime) -> bool {
+        self.entries
+            .iter()
+            .flat_map(|entry| &entry.windows)
+            .any(|window| window.is_valid_at(now))
+    }
+
     pub(super) fn valid_estimates(
         &self,
-        tasks: &[RecentTask],
+        tasks: &[LimitTask<'_>],
         interactive_sessions: &[InteractiveSessionRecord],
         now: OffsetDateTime,
     ) -> Vec<LimitDollarEstimate> {
@@ -76,28 +107,29 @@ impl UsageLimitEstimateSnapshot {
                 let windows = entry
                     .windows
                     .iter()
-                    .copied()
                     .filter(|window| window.is_valid_at(now))
                     .filter_map(|window| {
-                        let reprice = self.version < USAGE_LIMIT_ESTIMATE_CACHE_VERSION
-                            || PricingPeriod::at(window.estimated_at) != period;
-                        let (full_limit_usd, remaining_usd) = if reprice {
-                            let estimate = limit_window_dollar_estimate(
-                                tasks,
-                                interactive_sessions,
-                                harness,
-                                LimitWindowObservation {
-                                    kind: window.window,
-                                    used_percent: window.used_percent,
-                                    resets_at_epoch_secs: window.resets_at_epoch_secs,
-                                    observed_at: window.estimated_at,
-                                },
-                                period,
-                            )?;
-                            (estimate.full_limit_usd, estimate.remaining_usd)
-                        } else {
+                        let observation = window.observation();
+                        let current_price = self.version == USAGE_LIMIT_ESTIMATE_CACHE_VERSION
+                            && PricingPeriod::at(window.estimated_at) == period;
+                        let (full_limit_usd, original_remaining) = if current_price {
                             (window.full_limit_usd, window.remaining_usd)
+                        } else {
+                            let spend = window.spend_at_price(period).unwrap_or_else(|| {
+                                // Legacy snapshots can only reconstruct the original window.
+                                observation.spend(
+                                    tasks,
+                                    interactive_sessions,
+                                    harness,
+                                    window.estimated_at,
+                                    period,
+                                )
+                            });
+                            observation.allowance(spend)?
                         };
+                        let spent =
+                            observation.spend(tasks, interactive_sessions, harness, now, period);
+                        let remaining_usd = original_remaining.min(full_limit_usd - spent).max(0.0);
                         Some(LimitWindowDollarEstimate {
                             kind: window.window,
                             full_limit_usd,
@@ -106,6 +138,7 @@ impl UsageLimitEstimateSnapshot {
                             resets_at_epoch_secs: window.resets_at_epoch_secs,
                             estimated_at: window.estimated_at,
                             cached_estimated_at: Some(window.estimated_at),
+                            repriced_spend: Vec::new(),
                         })
                     })
                     .collect::<Vec<_>>();
@@ -116,20 +149,29 @@ impl UsageLimitEstimateSnapshot {
 }
 
 impl UsageLimitEstimateWindowSnapshot {
-    fn is_valid_at(self, now: OffsetDateTime) -> bool {
+    fn spend_at_price(&self, period: PricingPeriod) -> Option<f64> {
+        self.repriced_spend
+            .iter()
+            .find_map(|&(start, spend)| (PricingPeriod::at(start) == period).then_some(spend))
+    }
+
+    fn is_valid_at(&self, now: OffsetDateTime) -> bool {
         self.full_limit_usd.is_finite()
             && self.full_limit_usd > 0.0
             && self.remaining_usd.is_finite()
             && self.remaining_usd >= 0.0
             && self.used_percent.is_finite()
             && self.used_percent > 0.0
-            && self.expiry() > now
+            && self.observation().expiry() > now
     }
 
-    fn expiry(self) -> OffsetDateTime {
-        self.resets_at_epoch_secs
-            .and_then(|secs| OffsetDateTime::from_unix_timestamp(secs).ok())
-            .unwrap_or_else(|| self.estimated_at + self.window.duration())
+    fn observation(&self) -> LimitWindowObservation {
+        LimitWindowObservation {
+            kind: self.window,
+            used_percent: self.used_percent,
+            resets_at_epoch_secs: self.resets_at_epoch_secs,
+            observed_at: self.estimated_at,
+        }
     }
 }
 
@@ -169,23 +211,87 @@ pub(super) fn save_usage_limit_estimate_snapshot(
     write_json(usage_limit_estimates_path(state_dir), snapshot)
 }
 
-pub(super) fn persist_fresh_usage_limit_estimates(
-    state_dir: &Utf8Path,
-    recent_tasks: &[RecentTask],
-    interactive_sessions: &[InteractiveSessionRecord],
-    limits: &[HarnessLimitEntry],
-    now: OffsetDateTime,
-) -> Result<Option<UsageLimitEstimateSnapshot>> {
-    if !limits
-        .iter()
-        .any(|entry| matches!(entry.status, HarnessLimitStatus::CodexUsage(_)))
-    {
-        return Ok(None);
+impl TuiApp {
+    pub(super) fn apply_pending_limit_observation(&mut self) {
+        // The provider and the first task/session snapshot arrive independently.
+        // Keep the original observation time even if history finishes loading later.
+        if !self.task_dashboard_projection.is_loaded() {
+            // Zero usage needs no history. Clear only the affected cached windows.
+            if let Some(mut cached) = self.usage_limit_estimate_snapshot.clone() {
+                cached.discard_zero_windows(&self.harness_limits);
+                if self.usage_limit_estimate_snapshot.as_ref() != Some(&cached) {
+                    self.store_limit_snapshot(cached);
+                }
+            }
+            return;
+        }
+        let Some((now, limits)) = self.pending_limit_observation.take() else {
+            return;
+        };
+        let active = self
+            .active_tasks
+            .values()
+            .filter(|active| active.phase == ActiveTaskPhase::Running)
+            .filter_map(|active| {
+                let metadata = active_task_metadata(active).ok().flatten()?;
+                let calls = ForecastCalls::load(&metadata, active.task_dir.as_deref()?);
+                Some((metadata, calls))
+            })
+            .collect::<Vec<_>>();
+        let updates = active
+            .iter()
+            .map(|(metadata, calls)| LimitTask::new(metadata, Some(calls)));
+        let tasks = self.limit_tasks(updates);
+        let estimates = estimate_limit_dollars(&tasks, &self.interactive_sessions, &limits, now);
+        // Even a zero reading supersedes the previous observation. Keep the
+        // new in-memory snapshot if the cache cannot be written.
+        self.store_limit_snapshot(UsageLimitEstimateSnapshot::from_estimates(now, &estimates));
     }
-    let estimates = estimate_limit_dollars(recent_tasks, interactive_sessions, limits, now);
-    let snapshot = UsageLimitEstimateSnapshot::from_estimates(now, &estimates);
-    save_usage_limit_estimate_snapshot(state_dir, &snapshot)?;
-    Ok(Some(snapshot))
+
+    fn store_limit_snapshot(&mut self, snapshot: UsageLimitEstimateSnapshot) {
+        let result = save_usage_limit_estimate_snapshot(&self.state_dir, &snapshot);
+        self.usage_limit_estimate_snapshot = Some(snapshot);
+        if let Err(error) = result {
+            let message = format!("Usage-limit estimate cache save failed: {error:#}");
+            if let Some(warning) = &mut self.harness_limits_warning {
+                warning.push_str(&format!("; {message}"));
+            } else {
+                self.harness_limits_warning = Some(message);
+            }
+        }
+    }
+
+    pub(super) fn current_limit_estimates<'a>(
+        &'a self,
+        updates: impl IntoIterator<Item = LimitTask<'a>>,
+        now: OffsetDateTime,
+    ) -> Vec<LimitDollarEstimate> {
+        self.limit_estimates_for_tasks(&self.limit_tasks(updates), now)
+    }
+
+    pub(super) fn limit_estimates_for_tasks(
+        &self,
+        tasks: &[LimitTask<'_>],
+        now: OffsetDateTime,
+    ) -> Vec<LimitDollarEstimate> {
+        let Some(snapshot) = &self.usage_limit_estimate_snapshot else {
+            return Vec::new();
+        };
+        let mut estimates = snapshot.valid_estimates(tasks, &self.interactive_sessions, now);
+        for estimate in &mut estimates {
+            if self.pending_limit_observation.is_none()
+                && self.harness_limits.iter().any(|entry| {
+                    entry.harness.real_kind() == estimate.harness
+                        && matches!(entry.status, HarnessLimitStatus::CodexUsage(_))
+                })
+            {
+                for window in &mut estimate.windows {
+                    window.cached_estimated_at = None;
+                }
+            }
+        }
+        estimates
+    }
 }
 
 #[cfg(test)]
@@ -210,6 +316,7 @@ mod tests {
             used_percent: 90.0,
             resets_at_epoch_secs,
             estimated_at,
+            repriced_spend: Vec::new(),
         }
     }
 

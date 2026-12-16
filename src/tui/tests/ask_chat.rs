@@ -476,7 +476,8 @@ fn ask_inherits_successful_invocation_and_resumes_usage_and_local_settings() {
     invocation.cwd = worktree_pool_root(&root).join("released");
     let actual = invocation.actual.as_mut().unwrap();
     actual.thread_id = Some("retained".into());
-    actual.effort = Some("xhigh".into());
+    actual.effort = Some("high".into());
+    invocation.requested_effort = Some("xhigh".into());
     actual.service_tier = Some("ultrafast".into());
     invocation
         .request_usage

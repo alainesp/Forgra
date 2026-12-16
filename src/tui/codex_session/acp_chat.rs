@@ -110,6 +110,7 @@ pub(super) async fn run_acp_chat(
         writer.flush()?;
     }
     let context = CodexSessionTurnContext {
+        evidence: None,
         ask: launch.ask,
         identity: launch.identity,
         base_dir: &launch.cwd,

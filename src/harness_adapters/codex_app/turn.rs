@@ -18,6 +18,7 @@ use super::requests::{
 use super::usage::{CodexUsageTracker, emit_usage_snapshot};
 use super::{codex_thread_start_params, codex_turn_input, codex_turn_start_params};
 use crate::artifacts::{HarnessInvocationActual, RequestUsageRecord, StepUsageMetrics};
+use crate::codex_app_server::effort::{self, Evidence};
 use crate::codex_app_server::{
     CodexAppServerInterleavedError, CodexAppServerMessage, PendingThreadRead,
 };
@@ -44,6 +45,18 @@ pub(super) enum CodexTurnOutcome {
     RestartAppServer,
 }
 
+async fn report_effort_warning(
+    request: &HarnessRequest,
+    stderr: &mut BoundedTextTail,
+    note: String,
+) -> Result<()> {
+    emit_semantic_transcript_event(request, codex_tool_output_event("warning", "codex", &note));
+    if let Some(sender) = &request.execution.output.effort_warnings {
+        let _ = sender.send(note.trim().to_owned());
+    }
+    append_stderr(request, stderr, &note).await
+}
+
 pub(super) async fn run_codex_app_server_turn(
     request: &mut HarnessRequest,
     original_prompt: &mut String,
@@ -58,6 +71,7 @@ pub(super) async fn run_codex_app_server_turn(
         thread_id,
         mut turn_id,
         mut actual_invocation,
+        mut evidence,
     } = start_codex_app_server_turn(request, stderr).await?;
     let mut final_message = CodexFinalMessageTracker::default();
     let mut usage_tracker = CodexUsageTracker::continuing(retained_usage.0, retained_usage.1);
@@ -76,6 +90,7 @@ pub(super) async fn run_codex_app_server_turn(
             thread_id: &thread_id,
             turn_id: &mut turn_id,
             actual_invocation: &mut actual_invocation,
+            evidence: &mut evidence,
             stdout,
             stderr,
             final_message: &mut final_message,
@@ -116,6 +131,13 @@ pub(super) async fn run_codex_app_server_turn(
         }
     }
 
+    actual_invocation.effort = evidence.effective();
+    if wait_result.is_ok()
+        && let Some(note) =
+            evidence.mismatch(request.options.model.as_deref(), request.codex_effort())
+    {
+        report_effort_warning(request, stderr, note).await?;
+    }
     let actual_invocation = (!actual_invocation.is_empty()).then_some(actual_invocation);
     let usage = usage_tracker.snapshot();
     let request_usage = usage_tracker.request_usage();
@@ -136,6 +158,7 @@ struct CodexStartedTurn {
     thread_id: String,
     turn_id: String,
     actual_invocation: HarnessInvocationActual,
+    evidence: Evidence,
 }
 
 async fn start_codex_app_server_turn(
@@ -186,30 +209,39 @@ async fn start_codex_app_server_turn(
     actual_invocation.thread_id = Some(thread_id.clone());
     actual_invocation.merge_missing(actual_invocation_from_process_info(&process_info));
 
+    let base = request
+        .execution
+        .workspace
+        .catalog_root
+        .as_deref()
+        .unwrap_or(&request.cwd);
+    let model = request
+        .options
+        .model
+        .as_deref()
+        .or(actual_invocation.model.as_deref());
+    if let Some(note) = effort::unsupported(base, model, request.options.effort.as_deref()) {
+        report_effort_warning(request, stderr, note).await?;
+    }
     let input = codex_turn_input(request)?;
     request.prompt = prompt_for_codex_app_server_log(request)?;
+    let mut params = codex_turn_start_params(request, &thread_id, input);
+    effort::use_thread_model(&mut params, actual_invocation.model.as_deref());
     let started = client
-        .turn_start(
-            codex_turn_start_params(request, &thread_id, input),
-            CODEX_APP_SERVER_METHOD_TIMEOUT,
-        )
+        .turn_start(params, CODEX_APP_SERVER_METHOD_TIMEOUT)
         .await
+        .map_err(|error| effort::failure(error, model, request.codex_effort()))
         .context("starting Codex app-server turn")?;
     let turn_id = turn_id_from_start_response(&started)?;
     actual_invocation.turn_id = Some(turn_id.clone());
     let turn_selection = actual_invocation_from_turn_start(&started);
-    if request.harness_role == Some(HarnessRole::Fast) {
-        // A turn can override its thread defaults.
-        if turn_selection.model.is_some() {
-            actual_invocation.model.clone_from(&turn_selection.model);
-        }
-        if turn_selection.effort.is_some() {
-            actual_invocation.effort.clone_from(&turn_selection.effort);
-        }
+    if request.harness_role == Some(HarnessRole::Fast) && turn_selection.model.is_some() {
+        actual_invocation.model.clone_from(&turn_selection.model);
     }
     merge_turn_selection(&mut actual_invocation, turn_selection);
 
     Ok(CodexStartedTurn {
+        evidence: Evidence::started(&started, &thread_id),
         client,
         thread_id,
         turn_id,
@@ -237,6 +269,7 @@ struct CodexTurnRuntime<'a> {
     thread_id: &'a str,
     turn_id: &'a mut String,
     actual_invocation: &'a mut HarnessInvocationActual,
+    evidence: &'a mut Evidence,
     stdout: &'a mut BoundedTextTail,
     stderr: &'a mut BoundedTextTail,
     final_message: &'a mut CodexFinalMessageTracker,
@@ -451,6 +484,12 @@ async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<Codex
                     {
                         return Ok(CodexTurnOutcome::UserQuestion(batch));
                     }
+                    if let Some(note) = runtime.evidence.mismatch(
+                        runtime.request.options.model.as_deref(),
+                        runtime.request.codex_effort(),
+                    ) {
+                        report_effort_warning(runtime.request, runtime.stderr, note).await?;
+                    }
                     let paused_at = tokio::time::Instant::now();
                     let follow_up =
                         answer_async_questions(runtime.request, runtime.original_prompt, batch)
@@ -527,18 +566,13 @@ async fn handle_codex_turn_message(
             {
                 emit_semantic_transcript_event(runtime.request, key.into_transcript_notice());
             }
+            runtime
+                .evidence
+                .observe(&method, &params, runtime.thread_id, runtime.turn_id);
             if method == "thread/settings/updated" {
                 let model = effective_model_from_settings(&params);
                 if model.is_some() {
                     runtime.actual_invocation.model = model.clone();
-                }
-                if runtime.request.harness_role == Some(HarnessRole::Fast) {
-                    let settings = params.get("threadSettings").unwrap_or(&params);
-                    if let Some(effort) = string_field(settings, "reasoningEffort")
-                        .or_else(|| string_field(settings, "effort"))
-                    {
-                        runtime.actual_invocation.effort = Some(effort);
-                    }
                 }
                 let service_tier = effective_service_tier_from_settings(&params);
                 if service_tier.is_some() {
@@ -573,7 +607,13 @@ async fn handle_codex_turn_message(
                 && let Some(turn) = params.get("turn")
             {
                 if runtime.question_interrupt.is_none() || turn["status"] != "interrupted" {
-                    ensure_turn_succeeded(turn)?;
+                    ensure_turn_succeeded(turn).map_err(|error| {
+                        effort::failure(
+                            error,
+                            runtime.request.options.model.as_deref(),
+                            runtime.request.codex_effort(),
+                        )
+                    })?;
                 }
                 return Ok(CodexTurnMessageOutcome::Completed(turn.clone()));
             }
@@ -903,13 +943,19 @@ async fn recover_codex_app_server_turn(
 }
 
 async fn start_continuation(runtime: &mut CodexTurnRuntime<'_>, input: Vec<Value>) -> Result<()> {
+    let mut params = codex_turn_start_params(runtime.request, runtime.thread_id, input);
+    effort::use_thread_model(&mut params, runtime.actual_invocation.model.as_deref());
     let started = runtime
         .client
-        .turn_start(
-            codex_turn_start_params(runtime.request, runtime.thread_id, input),
-            CODEX_APP_SERVER_METHOD_TIMEOUT,
-        )
+        .turn_start(params, CODEX_APP_SERVER_METHOD_TIMEOUT)
         .await
+        .map_err(|error| {
+            effort::failure(
+                error,
+                runtime.request.options.model.as_deref(),
+                runtime.request.codex_effort(),
+            )
+        })
         .context("starting Codex app-server continuation turn")?;
     let next_turn_id = turn_id_from_start_response(&started)?;
     if next_turn_id == *runtime.turn_id {
@@ -917,6 +963,7 @@ async fn start_continuation(runtime: &mut CodexTurnRuntime<'_>, input: Vec<Value
     }
     *runtime.final_message = CodexFinalMessageTracker::default();
     runtime.last_activity = tokio::time::Instant::now();
+    *runtime.evidence = Evidence::started(&started, runtime.thread_id);
     *runtime.turn_id = next_turn_id.clone();
     runtime.actual_invocation.turn_id = Some(next_turn_id);
     merge_turn_selection(
@@ -959,10 +1006,7 @@ fn actual_invocation_from_thread_start(value: &Value) -> HarnessInvocationActual
             .map(str::to_owned),
         turn_id: None,
         model: string_field(value, "model").or_else(|| nested_string_field(thread, "model")),
-        effort: string_field(value, "reasoningEffort")
-            .or_else(|| string_field(value, "effort"))
-            .or_else(|| nested_string_field(thread, "reasoningEffort"))
-            .or_else(|| nested_string_field(thread, "effort")),
+        effort: None,
         service_tier: service_tier_field(value).or_else(|| thread.and_then(service_tier_field)),
         provider: string_field(value, "modelProvider")
             .or_else(|| string_field(value, "provider"))
@@ -985,10 +1029,7 @@ fn actual_invocation_from_turn_start(value: &Value) -> HarnessInvocationActual {
             .and_then(Value::as_str)
             .map(str::to_owned),
         model: string_field(value, "model").or_else(|| nested_string_field(turn, "model")),
-        effort: string_field(value, "reasoningEffort")
-            .or_else(|| string_field(value, "effort"))
-            .or_else(|| nested_string_field(turn, "reasoningEffort"))
-            .or_else(|| nested_string_field(turn, "effort")),
+        effort: None,
         service_tier: service_tier_field(value).or_else(|| turn.and_then(service_tier_field)),
         provider: string_field(value, "modelProvider")
             .or_else(|| string_field(value, "provider"))

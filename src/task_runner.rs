@@ -568,6 +568,7 @@ pub struct TaskRunner {
 }
 
 struct GraphExecutionOptions {
+    catalog_root: Utf8PathBuf,
     fast_profile: Option<HarnessProfile>,
     retry_step: Option<String>,
     recover_original_patch_step: Option<String>,
@@ -581,6 +582,7 @@ struct GraphExecutionOptions {
 }
 
 struct GraphExecutionSettings {
+    catalog_root: Utf8PathBuf,
     fast_profile: Option<HarnessProfile>,
     harness_config: ForgraConfig,
     codex_trust: CodexTrustEvaluation,
@@ -606,6 +608,7 @@ fn load_graph_execution_settings(
         )
     });
     Ok(GraphExecutionSettings {
+        catalog_root: config_base.to_owned(),
         fast_profile,
         harness_config,
         codex_trust,
@@ -1838,6 +1841,7 @@ impl TaskRunner {
                     fast_profile: settings.fast_profile,
                     harness_config: settings.harness_config,
                     codex_trust: settings.codex_trust,
+                    catalog_root: settings.catalog_root,
                     model_catalog: settings.model_catalog,
                     worktrees: settings.worktrees,
                     project_environment: ProjectCommandEnvironment::default(),
@@ -2237,6 +2241,7 @@ impl TaskRunner {
                     fast_profile: settings.fast_profile,
                     harness_config: settings.harness_config,
                     codex_trust: settings.codex_trust,
+                    catalog_root: settings.catalog_root,
                     model_catalog: settings.model_catalog,
                     worktrees: settings.worktrees,
                     project_environment: ProjectCommandEnvironment::default(),
@@ -2366,6 +2371,7 @@ impl TaskRunner {
                     fast_profile: settings.fast_profile,
                     harness_config: settings.harness_config,
                     codex_trust: settings.codex_trust,
+                    catalog_root: settings.catalog_root,
                     model_catalog: settings.model_catalog,
                     worktrees: settings.worktrees,
                     project_environment: ProjectCommandEnvironment::default(),
@@ -2477,6 +2483,7 @@ impl TaskRunner {
                     fast_profile: settings.fast_profile,
                     harness_config: settings.harness_config,
                     codex_trust: settings.codex_trust,
+                    catalog_root: settings.catalog_root,
                     model_catalog: settings.model_catalog,
                     worktrees: settings.worktrees,
                     project_environment: ProjectCommandEnvironment::default(),
@@ -3217,6 +3224,7 @@ impl TaskRunner {
                         options.project_environment.clone(),
                     )
                     .with_acp_recovery(acp_recovery)
+                    .with_catalog_root(&options.catalog_root)
                     .with_prompt_snapshot(metadata.prompt_snapshot.clone()),
                 ),
             };
@@ -5424,6 +5432,7 @@ impl TaskRunner {
                     parent_step_id,
                     options.retry_step.as_deref(),
                 )?)
+                .with_catalog_root(&options.catalog_root)
                 .with_prompt_snapshot(metadata.prompt_snapshot.clone()),
             ),
         };
@@ -5606,6 +5615,7 @@ impl TaskRunner {
                         &step.id,
                         options.retry_step.as_deref(),
                     )?)
+                    .with_catalog_root(&options.catalog_root)
                     .with_prompt_snapshot(metadata.prompt_snapshot.clone()),
                 ),
             };
@@ -28621,10 +28631,18 @@ exit 1
         let runner = fake_builtin_runner(fake.clone())
             .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
         let task = runner
-            .start(
+            .start_controlled_with_options(
                 "plan_implement_review",
                 workflow_input(&target, "request"),
                 1,
+                TaskControl::default(),
+                TaskOptions::with_step_harness_overrides([(
+                    "implement".to_owned(),
+                    StepHarnessOverride {
+                        effort: Some("medium".to_owned()),
+                        ..Default::default()
+                    },
+                )]),
             )
             .await?;
         let id = task.task_id;
@@ -28661,6 +28679,7 @@ exit 1
         }
         let calls = fake.requests();
         let edit = calls.last().unwrap();
+        assert_eq!(edit.options.effort.as_deref(), Some("medium"));
         assert_eq!(edit.harness_role, Some(HarnessRole::WorkflowImplement));
         assert!(edit.prompt.contains("[HIGH] selected issue\noperator note"));
         assert!(!edit.prompt.contains("skipped issue"));
@@ -30722,7 +30741,19 @@ exit 1
         )]));
         let runner = fake_builtin_runner(fake.clone());
         let id = runner
-            .start("ask", workflow_input(&target, "original question"), 1)
+            .start_controlled_with_options(
+                "ask",
+                workflow_input(&target, "original question"),
+                1,
+                TaskControl::default(),
+                TaskOptions::with_step_harness_overrides([(
+                    "ask".to_owned(),
+                    StepHarnessOverride {
+                        effort: Some("medium".to_owned()),
+                        ..Default::default()
+                    },
+                )]),
+            )
             .await
             .unwrap()
             .task_id;
@@ -30731,6 +30762,7 @@ exit 1
         assert_eq!(outcome.status, TaskStatus::Completed);
         assert_eq!(fake.calls(), ["ask", "ask"]);
         for request in fake.requests() {
+            assert_eq!(request.options.effort.as_deref(), Some("medium"));
             assert_eq!(request.harness_role, Some(HarnessRole::WorkflowAsk));
             assert!(request.prompt.contains("original question"));
         }

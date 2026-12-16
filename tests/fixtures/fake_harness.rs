@@ -79,13 +79,6 @@ fn json_string_field(line: &str, field: &str) -> Option<String> {
     Some(rest[..end].to_owned())
 }
 
-fn requested_reasoning_effort(line: &str) -> String {
-    json_string_field(line, "reasoningEffort")
-        .or_else(|| json_string_field(line, "effort"))
-        .or_else(|| json_string_field(line, "reasoning_effort"))
-        .unwrap_or_else(|| "low".to_owned())
-}
-
 fn requested_service_tier_json(line: &str) -> &'static str {
     if line.contains("\"serviceTier\":\"fast\"") {
         "\"priority\""
@@ -355,8 +348,8 @@ fn run_fake_codex_app_server(mode: &str) {
                 stdout.flush().unwrap();
                 continue;
             }
-            let requested_effort = requested_reasoning_effort(&line);
-            let requested_effort_json = json_string(&requested_effort);
+            assert!(!line.contains("collaborationMode"));
+            let requested_effort_json = json_string("high");
             let requested_service_tier_json = requested_service_tier_json(&line);
             writeln!(
                 stdout,
@@ -505,8 +498,24 @@ fn run_fake_codex_app_server(mode: &str) {
                 );
                 write_async_plan_turn(mode, turn_start_count, &line, interrupted);
             }
-            let requested_effort = requested_reasoning_effort(&line);
-            let requested_effort_json = json_string(&requested_effort);
+            let requested_effort = json_string_field(&line, "effort").expect("turn effort");
+            assert!(!line.contains("\"reasoningEffort\""));
+            assert_eq!(
+                json_string_field(&line, "reasoning_effort"),
+                Some(requested_effort.clone())
+            );
+            let requested_effort_json = match mode {
+                "codex-app-effort-error" => {
+                    writeln!(stdout, "{{\"id\":{},\"error\":{{\"code\":-32602,\"message\":\"unsupported effort\"}}}}", id).unwrap();
+                    stdout.flush().unwrap();
+                    continue;
+                }
+                "codex-app-idle-recovery-stale-turn" if turn_start_count == 2 => "null".to_owned(),
+                "codex-app-effort-missing" => "null".to_owned(),
+                "async-race" if turn_start_count == 1 => json_string("low"),
+                "codex-app-effort-mismatch" => json_string("low"),
+                _ => json_string(&requested_effort),
+            };
             writeln!(
                 stdout,
                 "{{\"id\":{},\"result\":{{\"turn\":{{\"id\":{},\"items\":[],\"itemsView\":\"full\",\"status\":\"inProgress\",\"error\":null,\"startedAt\":0,\"completedAt\":null,\"durationMs\":null}},\"reasoningEffort\":{}}}}}",

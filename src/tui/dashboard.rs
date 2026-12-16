@@ -5774,6 +5774,8 @@ mod tests {
         record.turns = [7, 8]
             .into_iter()
             .map(|index| InteractiveSessionTurnRecord {
+                requested_effort: None,
+                effective_effort: None,
                 acp_launch: None,
                 index,
                 status: InteractiveSessionTurnStatus::Pending,

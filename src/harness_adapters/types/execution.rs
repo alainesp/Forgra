@@ -175,6 +175,7 @@ impl Default for HarnessExecutionControl {
 
 #[derive(Debug, Clone, Default)]
 pub struct HarnessExecutionOutput {
+    pub(crate) effort_warnings: Option<mpsc::UnboundedSender<String>>,
     pub event_sender: Option<mpsc::UnboundedSender<HarnessStreamEvent>>,
     pub(crate) live_acp_usage: Option<crate::acp::live_usage::LiveUsageHandle>,
     pub(crate) usage_persisted: Option<watch::Receiver<()>>,
@@ -192,6 +193,7 @@ impl HarnessExecutionOutput {
     ) -> Self {
         Self {
             event_sender,
+            effort_warnings: None,
             live_acp_usage: None,
             usage_persisted: None,
             stdout_log_path,
@@ -216,6 +218,8 @@ impl HarnessExecutionOutput {
 
 #[derive(Debug, Clone, Default)]
 pub struct HarnessExecutionWorkspace {
+    /// Repository that owns model discovery, independent of the execution worktree.
+    pub(crate) catalog_root: Option<Utf8PathBuf>,
     /// Keep the native Codex thread for interactive follow-ups.
     pub retain_thread: bool,
     pub acp_recovery: Option<crate::harness_adapters::AcpRecovery>,
@@ -232,6 +236,7 @@ impl HarnessExecutionWorkspace {
         project_environment: ProjectCommandEnvironment,
     ) -> Self {
         Self {
+            catalog_root: None,
             retain_thread: false,
             acp_recovery: None,
             codex_process_owner,
@@ -239,6 +244,11 @@ impl HarnessExecutionWorkspace {
             project_environment,
             prompt_snapshot: None,
         }
+    }
+
+    pub(crate) fn with_catalog_root(mut self, root: &camino::Utf8Path) -> Self {
+        self.catalog_root = Some(root.to_owned());
+        self
     }
 
     pub fn with_acp_recovery(

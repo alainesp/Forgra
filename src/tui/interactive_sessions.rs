@@ -40,6 +40,10 @@ pub(super) struct InteractiveSessionTurnRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) requested_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) requested_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) effective_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) requested_service_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) effective_service_tier: Option<String>,
@@ -93,6 +97,10 @@ pub(super) struct InteractiveSessionTerminalResult {
     pub(super) turn_index: u32,
     pub(super) turn_generation: u64,
     pub(super) requested_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) requested_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) effective_effort: Option<String>,
     pub(super) completed_at: OffsetDateTime,
     pub(super) usage: StepUsageMetrics,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -166,6 +174,8 @@ impl InteractiveSessionTurnRecord {
             turn_generation: None,
             requested_model,
             requested_service_tier,
+            requested_effort: None,
+            effective_effort: None,
             effective_service_tier: None,
             started_at: None,
             completed_at: None,
@@ -220,6 +230,8 @@ impl InteractiveSessionTerminalResult {
             session_id,
             turn_index,
             turn_generation,
+            requested_effort: None,
+            effective_effort: None,
             requested_model: normalized_optional_value(requested_model.as_deref()),
             completed_at,
             usage,
@@ -443,6 +455,11 @@ impl InteractiveSessionRecord {
             .requested_model
             .clone()
             .or_else(|| turn.requested_model.clone());
+        if let Some(requested) = &terminal_result.requested_effort {
+            turn.requested_effort = Some(requested.clone());
+        }
+        turn.effective_effort
+            .clone_from(&terminal_result.effective_effort);
         turn.usage = terminal_result.usage;
         turn.request_usage = terminal_result.request_usage.clone();
         if turn.started_at.is_none() {
@@ -939,15 +956,14 @@ impl TuiApp {
         session_id: Uuid,
         requested_model: Option<String>,
         requested_service_tier: Option<String>,
+        requested_effort: Option<String>,
         acp_launch: Option<InteractiveLaunchOptions>,
     ) -> Option<u32> {
         self.update_interactive_session(session_id, |record| {
             let index = record.push_pending_turn(requested_model, requested_service_tier);
-            record
-                .turns
-                .last_mut()
-                .expect("newly appended turn")
-                .acp_launch = acp_launch;
+            let turn = record.turns.last_mut().expect("newly appended turn");
+            turn.acp_launch = acp_launch;
+            turn.requested_effort = requested_effort;
             index
         })
         .and_then(|update| update.persistence.ok().map(|()| update.result))
@@ -1629,6 +1645,8 @@ mod tests {
         let legacy_terminal: InteractiveSessionTerminalResult =
             serde_json::from_value(legacy_terminal_value).unwrap();
         assert!(legacy_terminal.request_usage.is_empty());
+        assert_eq!(legacy_terminal.effective_effort, None);
+        assert_eq!(legacy.turns[0].requested_effort, None);
     }
 
     #[test]
@@ -1700,19 +1718,18 @@ mod tests {
         let matching_turn = matching.push_pending_turn(Some("gpt-5.3-codex".to_owned()), None);
         matching.mark_turn_running(Some(matching_turn), 7);
         save_interactive_session(&root, &matching).unwrap();
-        save_interactive_session_terminal_result(
-            &root,
-            &InteractiveSessionTerminalResult::successful(
-                matching.id,
-                matching_turn,
-                7,
-                Some("gpt-5.3-codex".to_owned()),
-                completed_at,
-                usage,
-                request_usage.clone(),
-            ),
-        )
-        .unwrap();
+        let mut checkpoint = InteractiveSessionTerminalResult::successful(
+            matching.id,
+            matching_turn,
+            7,
+            Some("gpt-5.3-codex".to_owned()),
+            completed_at,
+            usage,
+            request_usage.clone(),
+        );
+        checkpoint.requested_effort = Some("medium".into());
+        checkpoint.effective_effort = Some("high".into());
+        save_interactive_session_terminal_result(&root, &checkpoint).unwrap();
 
         let mut mismatched = InteractiveSessionRecord::new(
             InteractiveHarness::Codex,
@@ -1793,6 +1810,14 @@ mod tests {
             InteractiveSessionTurnStatus::Completed
         );
         assert_eq!(recovered_matching.turns[0].usage, usage);
+        assert_eq!(
+            recovered_matching.turns[0].requested_effort.as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            recovered_matching.turns[0].effective_effort.as_deref(),
+            Some("high")
+        );
         assert_eq!(recovered_matching.turns[0].request_usage, request_usage);
 
         for session_id in [mismatched.id, interrupted.id] {
@@ -1958,6 +1983,7 @@ mod tests {
         for prompt in ["failed follow-up", "queued follow-up"] {
             app.add_interactive_session_pending_turn(
                 record.id,
+                None,
                 None,
                 None,
                 Some(InteractiveLaunchOptions {

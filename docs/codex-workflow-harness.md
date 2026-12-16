@@ -46,7 +46,7 @@ When a regression involves planning, turn output, user-input requests, approvals
 Use a disposable branch/worktree and exercise the full boundary:
 
 1. Start `plan_implement_review` from the TUI.
-2. Confirm the plan thread uses native `collaborationMode: plan`.
+2. Confirm each planning turn sets `collaborationMode.mode` to `plan`.
 3. Answer any app-server user-input request through Forgra.
 4. Exercise the relevant plan/review/checkpoint path.
 5. Complete implementation, tests, review, and commit-message generation.
@@ -97,6 +97,12 @@ Forgra sends the resolved `serviceTier` on `thread/start`, `thread/resume` and `
 Model discovery checks `serviceTiers` independently for Fast (`fast` or `priority`) and UltraFast (`ultrafast`). An explicit list without a tier marks it unsupported. Missing metadata, including older caches, leaves support unknown and selectable. Only a user model edit downgrades unsupported speeds. UltraFast falls back to supported Fast or Standard, and Fast falls back to Standard. Catalog refresh, launch, resume and retry preserve saved speeds.
 
 Workflow Git steps, queue-generated commit messages, and the TUI Git panel use the Codex Git role, which prefers `gpt-6.2-sol` with `high` effort. The Fast forecast role prefers `gpt-6.2-sol` with `low` effort. Other Codex roles prefer `gpt-6.3-astra`. Conflict resolution, Ask, Plan, and Review default to `xhigh` effort, and Implement defaults to `high`.
+
+Every Codex `turn/start` sends `effort` and the same value in `collaborationMode.settings.reasoning_effort`. The settings include the selected model and null `developer_instructions` for built-in instructions. Workflow Plan uses native `plan` mode. All other roles explicitly select `default`. The same contract applies to question continuations, retries, rework, resumed tasks and pooled workers. Codex CLI 0.177.4 ignored thread `config.collaborationMode` and the turn parameter `reasoningEffort`. A legacy standalone Medium request ran at High. A legacy workflow xhigh request also carried the selection in its turn collaboration settings and ran at xhigh. In read-only Astra probes with a High thread default, the corrected Plan turn ran at Medium and a resumed Default turn ran at xhigh without configuration warnings.
+
+Forgra checks explicit efforts against the target repository's model catalog, including when queue Git and conflict resolution run in isolated rehearsal directories. An unadvertised effort produces a warning and is sent unchanged. A confirmed mismatch also warns and preserves the result without retrying.
+
+Invocation `requested_effort` records the resolved selection. Only the current turn's start response or an explicitly matching turn notification can establish `actual.effort` and summary `actual_effort`. Conflicting or ambiguous reports leave effort unknown. Before starting a live question continuation, Forgra reports any confirmed mismatch on the completed turn. Each new turn starts with empty evidence. In the probes, the public settings notification identified only the thread. The private execution metadata used to verify these probes is never read by Forgra. Thread defaults, including those in historical records, cannot verify a turn. Fast uses requested effort for ETA calibration when the effective value is unknown.
 
 Forgra resolves model and effort independently after applying saved profiles and step overrides. An unset model takes the role’s preferred model when the catalog lists it or is empty. If a populated catalog omits the preferred model, Forgra uses its advertised default or, if none is marked, its first model. An unset effort takes the role default when supported. If the selected model lacks that effort, Forgra uses the model’s advertised default effort or `medium` if none is given. Reasoning, image, and Fast controls come from discovered capabilities, including Astra’s `max` and `ultra` efforts when advertised. Offline capabilities stay conservative.
 

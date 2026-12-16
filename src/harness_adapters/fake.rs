@@ -148,6 +148,7 @@ pub struct FakeHarnessAdapter {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeHarnessCall {
+    pub catalog_root: Option<Utf8PathBuf>,
     pub step_id: String,
     pub harness: HarnessKind,
     pub harness_role: Option<HarnessRole>,
@@ -199,6 +200,7 @@ impl HarnessAdapter for FakeHarnessAdapter {
             .lock()
             .expect("fake requests lock")
             .push(FakeHarnessCall {
+                catalog_root: request.execution.workspace.catalog_root.clone(),
                 step_id: request.step_id.clone(),
                 harness: request.harness,
                 harness_role: request.harness_role,

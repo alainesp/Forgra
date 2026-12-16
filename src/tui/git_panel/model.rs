@@ -607,6 +607,7 @@ pub(in crate::tui) enum GeneratedCommitScope {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct GeneratedGitCommitPrefill {
+    pub(in crate::tui) warnings: Vec<String>,
     pub(in crate::tui) scope: GeneratedCommitScope,
     pub(in crate::tui) message: crate::queue::QueueCommitMessage,
     pub(in crate::tui) command: String,

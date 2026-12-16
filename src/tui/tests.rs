@@ -1016,6 +1016,8 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
     record.updated_at = base + time::Duration::seconds(100);
     record.turns = vec![
         InteractiveSessionTurnRecord {
+            requested_effort: None,
+            effective_effort: None,
             acp_launch: None,
             index: 1,
             status: InteractiveSessionTurnStatus::Completed,
@@ -1032,6 +1034,8 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
             request_usage: Vec::new(),
         },
         InteractiveSessionTurnRecord {
+            requested_effort: None,
+            effective_effort: None,
             acp_launch: None,
             index: 2,
             status: InteractiveSessionTurnStatus::Completed,
@@ -1048,6 +1052,8 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
             request_usage: Vec::new(),
         },
         InteractiveSessionTurnRecord {
+            requested_effort: None,
+            effective_effort: None,
             acp_launch: None,
             index: 3,
             status: InteractiveSessionTurnStatus::Pending,
@@ -1152,6 +1158,8 @@ fn dashboard_interactive_turns_truncate_to_first_ellipsis_and_latest() {
     record.updated_at = base;
     record.turns = (1..=10)
         .map(|index| InteractiveSessionTurnRecord {
+            requested_effort: None,
+            effective_effort: None,
             acp_launch: None,
             index,
             status: InteractiveSessionTurnStatus::Pending,
@@ -43966,6 +43974,7 @@ fn chat_draft_git_prefill_is_delivered_to_dashboard() {
     app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Plan, 0);
     app.composer.set_prompt("keep this".into());
     app.apply_generated_commit_prefill(GeneratedGitCommitPrefill {
+        warnings: vec!["Warning: provider reported effort low".into()],
         scope: GeneratedCommitScope::Staged,
         message: crate::queue::QueueCommitMessage {
             subject: "example".into(),
@@ -43974,6 +43983,10 @@ fn chat_draft_git_prefill_is_delivered_to_dashboard() {
         command: "/git commit -m example".into(),
     });
     assert_eq!(app.composer.prompt, "keep this");
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("Warning: provider reported effort low")
+    );
     app.activate_tab_by_id(dashboard);
     assert_eq!(app.composer.prompt, "/git commit -m example");
 }
@@ -47902,6 +47915,10 @@ fn interactive_composer_default_chips_fall_back_to_default_text() {
 #[test]
 fn interactive_composer_codex_presets_use_role_default_efforts() {
     let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        r#"{"roles":{"plan":"custom","review":"custom"},"harness_profiles":{"custom":{"harness":"codex","effort":"medium"}}}"#,
+    );
     let mut app = test_app(root);
     app.composer.mode = ComposerMode::Interactive;
 
@@ -49170,26 +49187,15 @@ fn codex_session_start_params_default_to_implement_effort() {
     let thread_params = codex_session_thread_start_params(&root, &options);
     let turn_params = codex_session_turn_start_params(&root, &options, "thread_fake").unwrap();
 
+    assert!(thread_params.get("config").is_none());
+    assert!(thread_params.get("reasoningEffort").is_none());
+    assert!(turn_params.get("reasoningEffort").is_none());
+    assert_eq!(turn_params["effort"], "high");
+    assert_eq!(turn_params["collaborationMode"]["mode"], "default");
     assert_eq!(
-        thread_params
-            .pointer("/config/collaborationMode/settings/reasoning_effort")
-            .and_then(serde_json::Value::as_str),
-        Some("high")
+        turn_params["collaborationMode"]["settings"]["reasoning_effort"],
+        "high"
     );
-    assert_eq!(
-        thread_params
-            .get("reasoningEffort")
-            .and_then(serde_json::Value::as_str),
-        Some("high")
-    );
-    assert_eq!(
-        turn_params
-            .get("reasoningEffort")
-            .and_then(serde_json::Value::as_str),
-        Some("high")
-    );
-    assert!(thread_params.get("effort").is_none());
-    assert!(turn_params.get("effort").is_none());
 }
 
 #[test]
@@ -49245,24 +49251,22 @@ fn codex_session_start_params_infer_plan_and_preserve_explicit_effort() {
     let plan_turn = codex_session_turn_start_params(&root, &plan, "thread_fake").unwrap();
     let review_thread = codex_session_thread_start_params(&root, &review);
 
-    assert_eq!(
-        plan_thread
-            .get("reasoningEffort")
-            .and_then(serde_json::Value::as_str),
-        Some("xhigh")
-    );
-    assert_eq!(
-        plan_turn
-            .get("reasoningEffort")
-            .and_then(serde_json::Value::as_str),
-        Some("xhigh")
-    );
-    assert_eq!(
-        review_thread
-            .get("reasoningEffort")
-            .and_then(serde_json::Value::as_str),
-        Some("medium")
-    );
+    let review_turn = codex_session_turn_start_params(&root, &review, "thread_fake").unwrap();
+    for thread in [plan_thread, review_thread] {
+        assert!(thread.get("config").is_none());
+        assert!(thread.get("reasoningEffort").is_none());
+    }
+    for (turn, mode, effort) in [
+        (plan_turn, "plan", "xhigh"),
+        (review_turn, "default", "medium"),
+    ] {
+        assert_eq!(turn["effort"], effort);
+        assert_eq!(turn["collaborationMode"]["mode"], mode);
+        assert_eq!(
+            turn["collaborationMode"]["settings"]["reasoning_effort"],
+            effort
+        );
+    }
 }
 
 #[test]
@@ -53763,6 +53767,7 @@ fn stale_codex_turn_events_do_not_mutate_restarted_session() {
         tab_id,
         stale_generation,
         CodexSessionEvent::Finished {
+            effective_effort: None,
             turn_index: 1,
             requested_model: None,
             usage: StepUsageMetrics::default(),
@@ -53922,12 +53927,14 @@ fn codex_session_terminal_event_atomically_updates_only_active_turn_record() {
         Some("gpt-5.3-codex".to_owned()),
         None,
         None,
+        None,
     );
 
     app.handle_codex_session_event_with_sender(
         tab_id,
         turn_generation.saturating_add(1),
         CodexSessionEvent::Finished {
+            effective_effort: None,
             turn_index,
             requested_model: Some("gpt-5.3-codex".to_owned()),
             usage: StepUsageMetrics {
@@ -53960,6 +53967,7 @@ fn codex_session_terminal_event_atomically_updates_only_active_turn_record() {
         tab_id,
         turn_generation,
         CodexSessionEvent::Finished {
+            effective_effort: None,
             turn_index,
             requested_model: Some("gpt-5.3-codex".to_owned()),
             usage: StepUsageMetrics {
@@ -54008,6 +54016,7 @@ fn codex_terminal_metadata_save_failure_blocks_queued_turn_and_preserves_recover
             Some("gpt-5.3-codex".to_owned()),
             None,
             None,
+            None,
         )
         .expect("persisted queued turn");
     let mut queued_options = codex_launch_options("queued prompt");
@@ -54050,6 +54059,7 @@ fn codex_terminal_metadata_save_failure_blocks_queued_turn_and_preserves_recover
         tab_id,
         turn_generation,
         CodexSessionEvent::Finished {
+            effective_effort: None,
             turn_index,
             requested_model: Some("gpt-5.3-codex".to_owned()),
             usage,
@@ -54140,10 +54150,14 @@ async fn queued_chat_speed_and_model_are_sent_together_on_resume_and_turn_start(
     let mut app = test_app(root.clone());
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut first = codex_launch_options("first");
+    first.preset = InteractivePreset::Plan;
+    first.harness_options.effort = Some("medium".into());
     first.harness_options.model = Some("old".into());
     app.open_native_chat(InteractiveHarness::Codex, first, &tx, None);
     let tab = app.active_tab_id().unwrap();
     let mut next = codex_launch_options("second");
+    next.preset = InteractivePreset::Default;
+    next.harness_options.effort = Some("xhigh".into());
     next.harness_options.model = Some("new".into());
     next.harness_options.codex_service_tier = Some(CodexServiceTierOverride::UltraFast);
     assert!(app.submit_focused_codex_session_turn(next, &tx));
@@ -54168,6 +54182,18 @@ async fn queued_chat_speed_and_model_are_sent_together_on_resume_and_turn_start(
     for (index, request) in requests.iter().enumerate() {
         let params = &request["params"];
         assert_eq!(params["model"], if index < 2 { "old" } else { "new" });
+        assert!(params.get("reasoningEffort").is_none());
+        assert!(params.get("config").is_none());
+        if request["method"] == "turn/start" {
+            let mode = &params["collaborationMode"];
+            assert_eq!(mode["mode"], if index == 1 { "plan" } else { "default" });
+            assert_eq!(
+                params["effort"],
+                if index == 1 { "medium" } else { "xhigh" }
+            );
+            assert_eq!(mode["settings"]["reasoning_effort"], params["effort"]);
+            assert_eq!(mode["settings"]["model"], params["model"]);
+        }
         let speed = if index < 2 {
             json!(null)
         } else {
@@ -54190,6 +54216,7 @@ fn codex_session_queued_prompt_creates_pending_turn_record() {
 
     let mut options = codex_launch_options("queued prompt");
     options.harness_options.model = Some("gpt-5.3-codex".to_owned());
+    options.harness_options.effort = Some("medium".into());
     assert!(app.submit_focused_codex_session_turn(options, &app_tx));
 
     let session = codex_session_tab_ref(&app, tab_id);
@@ -54204,6 +54231,8 @@ fn codex_session_queued_prompt_creates_pending_turn_record() {
     let pending = record.turns.iter().find(|turn| turn.index == 2).unwrap();
     assert_eq!(pending.status, InteractiveSessionTurnStatus::Pending);
     assert_eq!(pending.requested_model.as_deref(), Some("gpt-5.3-codex"));
+    assert_eq!(pending.requested_effort.as_deref(), Some("medium"));
+    assert_eq!(pending.effective_effort, None);
     assert!(pending.started_at.is_none());
 }
 

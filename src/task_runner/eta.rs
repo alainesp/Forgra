@@ -1,6 +1,7 @@
 //! Independent Implement forecasts. Only the runner owns the audit and active clock.
 //! Each worker has its own cancellation token and private response channel.
 use super::*;
+use crate::codex_app_server::effort;
 use crate::harness_adapters::{ApprovalPolicy, CodexSandboxMode, EtaUpdate};
 use std::collections::VecDeque;
 use tokio_util::sync::CancellationToken;
@@ -214,6 +215,7 @@ pub(super) struct Controller {
     step: String,
     sender: mpsc::UnboundedSender<HarnessStreamEvent>,
     profile: HarnessProfile,
+    catalog_root: Option<Utf8PathBuf>,
     cwd: Utf8PathBuf,
     environment: crate::project_environment::ProjectCommandEnvironment,
     attempt: u32,
@@ -241,6 +243,7 @@ impl Controller {
                 .clone()
                 .expect("runner event channel"),
             profile,
+            catalog_root: request.execution.workspace.catalog_root.clone(),
             cwd: request.cwd.clone(),
             environment: request.execution.workspace.project_environment.clone(),
             attempt: request.execution.control.attempt,
@@ -262,6 +265,14 @@ impl Controller {
         let _ = self.sender.send(HarnessStreamEvent::Eta {
             step_id: self.step.clone(),
             update,
+        });
+    }
+
+    // Worker output is private. Reconstruct diagnostics from selection metadata only.
+    fn warn_effort(&self, note: String) {
+        let _ = self.sender.send(HarnessStreamEvent::SemanticTranscript {
+            step_id: self.step.clone(),
+            event: crate::codex_semantic::codex_tool_output_event("warning", "Fast", note),
         });
     }
 
@@ -360,7 +371,22 @@ impl Controller {
                 HarnessExecutionWorkspace::new(None, None, self.environment.clone()),
             ),
         };
+        request
+            .execution
+            .workspace
+            .catalog_root
+            .clone_from(&self.catalog_root);
         request.execution.idle_recovery.policy.max_recoveries = 0;
+        if request.harness.real_kind() == HarnessKind::Codex
+            && let Some(base) = self.catalog_root.as_deref()
+            && let Some(note) = effort::unsupported(
+                base,
+                request.options.model.as_deref(),
+                request.options.effort.as_deref(),
+            )
+        {
+            self.warn_effort(note);
+        }
         let index = begin_harness_invocation_audit(store, metadata, &self.step, &request)?;
         let adapters = adapters.clone();
         let worker = tokio::spawn(async move {
@@ -429,10 +455,17 @@ impl Controller {
                     .and_then(|record| record.model.as_deref())
             })
             .or(self.profile.model.as_deref());
-        let effort = actual
+        let effective = actual
             .and_then(|a| a.effort.as_deref())
-            .filter(|effort| !effort.trim().is_empty())
-            .or(self.profile.effort.as_deref());
+            .filter(|effort| !effort.trim().is_empty());
+        if self.profile.harness.real_kind() == HarnessKind::Codex
+            && let Some(requested) = self.profile.effort.as_deref()
+            && let Some(note) =
+                effort::mismatch(self.profile.model.as_deref(), requested, effective)
+        {
+            self.warn_effort(note);
+        }
+        let effort = effective.or(self.profile.effort.as_deref());
         let minutes = calibrated_minutes(response.output.as_ref()?.json()?, model, effort)?;
         let elapsed = self.clock.elapsed();
         let expires = elapsed.checked_add(Duration::from_secs(minutes.checked_mul(60)?))?;
@@ -501,6 +534,10 @@ impl Controller {
                         ]
                         .iter()
                         .any(|term| lower.contains(term));
+                    if self.profile.harness.real_kind() == HarnessKind::Codex {
+                        rejected |= lower.contains("unsupported effort")
+                            || lower.contains("invalid effort");
+                    }
                     error = "Forecast request failed";
                 }
             },
@@ -518,13 +555,17 @@ impl Controller {
         } else if late {
             error = "Forecast timed out";
         }
-        pending.finish(
-            store,
-            metadata,
-            &self.step,
-            response,
-            (!accepted).then_some(error),
-        )?;
+        let diagnostic = (!accepted).then(|| {
+            if self.profile.harness.real_kind() == HarnessKind::Codex
+                && let Some(requested) = self.profile.effort.as_deref()
+            {
+                let selection = effort::selection(self.profile.model.as_deref(), requested);
+                format!("{error} ({selection})")
+            } else {
+                error.to_owned()
+            }
+        });
+        pending.finish(store, metadata, &self.step, response, diagnostic.as_deref())?;
         if !accepted {
             self.misses += 1;
             if rejected || self.misses >= 3 {
@@ -971,6 +1012,10 @@ mod tests {
             let transcript = fs::read_to_string(store.transcript_path()).unwrap();
             assert!(transcript.contains("still working"));
             assert!(!transcript.contains("forecast"));
+            assert_eq!(
+                transcript.contains("provider reported effort medium"),
+                fast == HarnessKind::Codex
+            );
         }
     }
 
@@ -1075,10 +1120,14 @@ mod tests {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let (_, mut metadata, store, adapters, mut calls) = setup(&root, HarnessKind::Codex);
         let (tx, _events) = mpsc::unbounded_channel();
-        for reason in ["quota exhausted", "provider rejected"] {
+        for (provider, reason) in [
+            (HarnessKind::Antigravity, "quota exhausted"),
+            (HarnessKind::Antigravity, "provider rejected"),
+            (HarnessKind::Codex, "unsupported effort"),
+        ] {
             let mut eta = Controller::new(
                 &request(&root, HarnessKind::Codex, tx.clone()),
-                profile(HarnessKind::Antigravity),
+                profile(provider),
                 true,
             );
             eta.advance(Wake::Timer, &adapters, &store, &mut metadata)
@@ -1091,6 +1140,9 @@ mod tests {
             let audit = store.read_harness_invocations("implement").unwrap();
             let error = audit.last().unwrap().error.as_ref().unwrap();
             assert!(!error.contains("hidden"));
+            if provider == HarnessKind::Codex {
+                assert!(error.contains("other") && error.contains("requested effort low"));
+            }
         }
     }
 }

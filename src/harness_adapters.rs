@@ -114,6 +114,9 @@ mod tests {
         CodexAppHeartbeatReadError,
         CodexAppHeartbeatSystemErrorRestart,
         CodexAppContextCompaction,
+        CodexAppEffortError,
+        CodexAppEffortMissing,
+        CodexAppEffortMismatch,
         CodexAppServiceTierError,
         NotLoadedMixedOutput,
         StreamedJsonNoTurnCompleted,
@@ -162,6 +165,9 @@ mod tests {
                     "codex-app-heartbeat-system-error-restart"
                 }
                 Self::CodexAppContextCompaction => "codex-app-context-compaction",
+                Self::CodexAppEffortError => "codex-app-effort-error",
+                Self::CodexAppEffortMissing => "codex-app-effort-missing",
+                Self::CodexAppEffortMismatch => "codex-app-effort-mismatch",
                 Self::CodexAppServiceTierError => "codex-app-service-tier-error",
                 Self::NotLoadedMixedOutput => "notloaded-mixed-output",
                 Self::StreamedJsonNoTurnCompleted => "streamed-json-no-turn-completed",
@@ -705,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_app_server_plan_mode_is_passed_to_thread_and_turn_settings() {
+    fn codex_app_server_plan_mode_is_passed_only_to_turn_settings() {
         let (_temp, cwd) = temp_utf8_dir();
         let request = harness_request_for_command_contract(
             cwd,
@@ -729,18 +735,15 @@ mod tests {
         let thread_params = codex_thread_start_params(&request);
         let turn_params = codex_turn_start_params(&request, "thread_fake", input);
 
-        assert_eq!(thread_params["reasoningEffort"], json!("high"));
-        assert_eq!(turn_params["reasoningEffort"], json!("high"));
+        assert!(thread_params.get("reasoningEffort").is_none());
+        assert!(thread_params.get("config").is_none());
+        assert!(turn_params.get("reasoningEffort").is_none());
+        assert_eq!(turn_params["effort"], json!("high"));
+        assert_eq!(
+            turn_params["collaborationMode"]["settings"]["reasoning_effort"],
+            turn_params["effort"]
+        );
         assert!(thread_params.get("effort").is_none());
-        assert!(turn_params.get("effort").is_none());
-        assert_eq!(
-            thread_params["config"]["collaborationMode"]["mode"],
-            json!("plan")
-        );
-        assert_eq!(
-            thread_params["config"]["collaborationMode"]["settings"]["reasoning_effort"],
-            json!("high")
-        );
         assert_eq!(turn_params["collaborationMode"]["mode"], json!("plan"));
         assert_eq!(
             turn_params["collaborationMode"]["settings"]["model"],
@@ -771,7 +774,7 @@ mod tests {
         assert_eq!(thread["ephemeral"], true);
         assert_eq!(thread["sandbox"], "read-only");
         assert_eq!(turn["sandboxPolicy"]["type"], "readOnly");
-        assert_eq!(turn["reasoningEffort"], "low");
+        assert_eq!(turn["effort"], "low");
         assert_eq!(thread["approvalPolicy"], "never");
         assert_eq!(turn["approvalPolicy"], "never");
         assert!(turn["outputSchema"].is_object());
@@ -807,6 +810,88 @@ mod tests {
 
             assert_eq!(thread.get("serviceTier").cloned(), expected);
             assert_eq!(turn.get("serviceTier").cloned(), expected);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn codex_effort_warnings_use_target_catalog_outside_worktree() -> Result<()> {
+        use crate::harness_catalog::{
+            HarnessCatalog, parse_codex_debug_models, save_tui_model_catalog,
+        };
+
+        let shim = HarnessCliShim::new(ShimMode::CodexAppEffortMismatch);
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut catalog = HarnessCatalog::default();
+        let entry =
+            parse_codex_debug_models(r#"[{"model":"limited","supported_efforts":["low"]}]"#)?;
+        catalog.harnesses.insert(HarnessKind::Codex, entry);
+        save_tui_model_catalog(&root, &catalog)?;
+
+        let mut request = codex_markdown_request(&shim, HarnessRole::Git);
+        request.options.model = Some("limited".into());
+        request.options.effort = Some("medium".into());
+        request.execution.workspace.catalog_root = Some(root);
+        let (warnings, mut received) = mpsc::unbounded_channel();
+        request.execution.output.effort_warnings = Some(warnings);
+        let response = CodexAdapter.execute(request).await?;
+        for expected in ["not advertised", "provider reported effort low"] {
+            let note = received.try_recv()?;
+            assert!(note.contains(expected) && note.contains("requested effort medium"));
+            assert!(response.stderr.contains(&note));
+        }
+        assert!(response.output.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn codex_effort_provider_results() {
+        for mode in [
+            ShimMode::CodexAppEffortError,
+            ShimMode::CodexAppEffortMissing,
+            ShimMode::CodexAppEffortMismatch,
+        ] {
+            let shim = HarnessCliShim::new(mode);
+            let cwd = workdir(&shim);
+            let result = execute_adapter(
+                &CodexAdapter,
+                HarnessKind::Codex,
+                &cwd,
+                HarnessOptions {
+                    model: Some("codex-model".into()),
+                    effort: Some("medium".into()),
+                    ..Default::default()
+                },
+                StepMode::ReadOnly,
+                PermissionPosture::ReadOnly,
+                SHIM_COMPLETION_TIMEOUT,
+            )
+            .await;
+            match mode {
+                ShimMode::CodexAppEffortError => {
+                    let error = format!("{:#}", result.unwrap_err());
+                    assert!(error.contains("unsupported effort"), "{error}");
+                    assert!(error.contains("codex-model") && error.contains("medium"));
+                }
+                _ => {
+                    let response = result.unwrap();
+                    let mismatch = matches!(mode, ShimMode::CodexAppEffortMismatch);
+                    assert_eq!(
+                        response.actual_invocation.unwrap().effort.as_deref(),
+                        mismatch.then_some("low")
+                    );
+                    assert_eq!(
+                        response.stderr.contains("provider reported effort"),
+                        mismatch
+                    );
+                }
+            }
+            let records = shim.records();
+            let expected = fs::canonicalize(&cwd).unwrap();
+            let count = records
+                .iter()
+                .filter(|r| fs::canonicalize(&r.cwd).is_ok_and(|path| path == expected))
+                .count();
+            assert_eq!(count, 1);
         }
     }
 
@@ -888,14 +973,15 @@ mod tests {
             let turn_params = codex_turn_start_params(&request, "thread_fake", input);
 
             assert_eq!(thread_params["ephemeral"], true, "{role:?}");
-            assert_eq!(thread_params["reasoningEffort"], json!("medium"));
-            assert_eq!(turn_params["reasoningEffort"], json!("medium"));
-            assert!(thread_params.get("effort").is_none());
-            assert!(turn_params.get("effort").is_none());
+            assert!(thread_params.get("reasoningEffort").is_none());
+            assert!(thread_params.get("config").is_none());
+            assert!(turn_params.get("reasoningEffort").is_none());
+            assert_eq!(turn_params["effort"], json!("medium"));
             assert_eq!(
-                thread_params["config"]["collaborationMode"]["mode"],
-                json!("default")
+                turn_params["collaborationMode"]["settings"]["reasoning_effort"],
+                turn_params["effort"]
             );
+            assert!(thread_params.get("effort").is_none());
             let mode = &turn_params["collaborationMode"];
             assert_eq!(mode["mode"], json!("default"), "{role:?}");
             assert_eq!(mode["settings"]["model"], json!("codex-model"), "{role:?}");
@@ -916,6 +1002,7 @@ mod tests {
             (HarnessRole::WorkflowImplement, "high"),
             (HarnessRole::WorkflowReview, "xhigh"),
             (HarnessRole::Git, "high"),
+            (HarnessRole::Fast, "low"),
             (HarnessRole::ConflictResolution, "xhigh"),
         ] {
             let request = harness_request_for_command_contract(
@@ -940,8 +1027,14 @@ mod tests {
             let thread_params = codex_thread_start_params(&request);
             let turn_params = codex_turn_start_params(&request, "thread_fake", input);
 
-            assert_eq!(thread_params["reasoningEffort"], json!(expected_effort));
-            assert_eq!(turn_params["reasoningEffort"], json!(expected_effort));
+            assert!(thread_params.get("reasoningEffort").is_none());
+            assert!(thread_params.get("config").is_none());
+            assert!(turn_params.get("reasoningEffort").is_none());
+            assert_eq!(turn_params["effort"], json!(expected_effort));
+            assert_eq!(
+                turn_params["collaborationMode"]["settings"]["reasoning_effort"],
+                turn_params["effort"]
+            );
         }
     }
 
@@ -2032,6 +2125,8 @@ mod tests {
             let mut request = codex_markdown_request(&shim, HarnessRole::WorkflowPlan);
             request.execution =
                 execution_with_event_sender_and_live_answer_receiver(events, receiver);
+            let (warnings, mut received) = mpsc::unbounded_channel();
+            request.execution.output.effort_warnings = Some(warnings);
             let mut snapshot = crate::prompt_catalog::PromptCatalog::load_for_target(&request.cwd)?
                 .snapshot_for_workflow("plan_implement_review");
             snapshot
@@ -2087,6 +2182,28 @@ mod tests {
             let mut expected_questions = vec!["Which greeting?", "What punctuation?"];
             if matches!(mode, ShimMode::AsyncRace) {
                 expected_questions.push("Ready?");
+                assert!(
+                    received
+                        .try_recv()?
+                        .contains("provider reported effort low")
+                );
+                assert!(received.try_recv().is_err());
+                assert_eq!(
+                    response
+                        .stderr
+                        .matches("provider reported effort low")
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    response
+                        .actual_invocation
+                        .as_ref()
+                        .unwrap()
+                        .effort
+                        .as_deref(),
+                    Some("xhigh")
+                );
             }
             assert_eq!(seen, expected_questions);
             assert_eq!(
@@ -2464,6 +2581,7 @@ mod tests {
             response.output.as_ref().and_then(HarnessOutput::markdown),
             Some("{\"harness\":\"codex\",\"turn\":2}")
         );
+        assert_eq!(response.actual_invocation.as_ref().unwrap().effort, None);
         assert_eq!(response.usage.tool_calls, 1);
         assert_eq!(response.usage.tokens_read, 12);
         assert_eq!(response.usage.tokens_written, 5);

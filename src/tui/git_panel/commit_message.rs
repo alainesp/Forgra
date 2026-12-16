@@ -49,13 +49,15 @@ impl TuiApp {
         composer.file_completion = None;
         composer.reset_caret_blink();
         composer.focus = ComposerFocus::Prompt;
-        self.status_message = Some(
+        self.status_message = Some(if prefill.warnings.is_empty() {
             match prefill.scope {
                 GeneratedCommitScope::Staged => "generated commit message for staged changes",
                 GeneratedCommitScope::AllChanges => "generated commit message for all changes",
             }
-            .to_owned(),
-        );
+            .to_owned()
+        } else {
+            prefill.warnings.join(" ")
+        });
     }
 }
 
@@ -96,6 +98,7 @@ pub(in crate::tui) async fn generate_git_commit_prefill(
             .with("changed_files", changed_files)
             .with("diff", bounded_diff),
     )?;
+    let (warnings_tx, mut warnings_rx) = mpsc::unbounded_channel();
     let request = HarnessRequest {
         harness: profile.harness,
         harness_role: Some(HarnessRole::Git),
@@ -115,7 +118,10 @@ pub(in crate::tui) async fn generate_git_commit_prefill(
         options: profile.harness_options(),
         execution: HarnessExecution::new(
             HarnessExecutionControl::default(),
-            HarnessExecutionOutput::default(),
+            HarnessExecutionOutput {
+                effort_warnings: Some(warnings_tx),
+                ..Default::default()
+            },
             HarnessExecutionWorkspace::new(None, None, project_environment),
         ),
     };
@@ -131,7 +137,14 @@ pub(in crate::tui) async fn generate_git_commit_prefill(
         .parsed;
     let message = normalize_git_commit_message(message)?;
     let command = generated_commit_command(scope.kind, &message);
+    let mut warnings = Vec::new();
+    while let Ok(note) = warnings_rx.try_recv() {
+        if !warnings.contains(&note) {
+            warnings.push(note);
+        }
+    }
     Ok(GeneratedGitCommitPrefill {
+        warnings,
         scope: scope.kind,
         message,
         command,

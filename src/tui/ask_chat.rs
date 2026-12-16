@@ -306,10 +306,13 @@ fn initial_settings(
     let mut options = HarnessOptions::default();
     if let Some(s) = summary {
         options.model = s.actual_model.clone().or_else(|| s.requested_model.clone());
-        options.effort = s
-            .actual_effort
-            .clone()
-            .or_else(|| s.requested_effort.clone());
+        options.effort = if harness == InteractiveHarness::Codex {
+            s.requested_effort.clone()
+        } else {
+            s.actual_effort
+                .clone()
+                .or_else(|| s.requested_effort.clone())
+        };
         if harness == InteractiveHarness::Codex {
             options.codex_service_tier = [
                 s.actual_service_tier.as_deref(),

@@ -970,6 +970,8 @@ mod tests {
         timestamp: OffsetDateTime,
     ) -> InteractiveSessionTurnRecord {
         InteractiveSessionTurnRecord {
+            requested_effort: None,
+            effective_effort: None,
             acp_launch: None,
             index,
             status,

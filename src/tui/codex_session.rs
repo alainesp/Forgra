@@ -1,6 +1,6 @@
 use super::*;
 use crate::artifacts::encode_transcript_event;
-use crate::codex_app_server::CodexAppServerMessage;
+use crate::codex_app_server::{CodexAppServerMessage, effort};
 use crate::codex_process_pool::{
     CodexPooledClient, CodexProcessOwner, CodexProcessPool, codex_process_log_line,
     normalize_codex_process_cwd,
@@ -264,6 +264,7 @@ pub(super) enum CodexSessionEvent {
         answer_sender: mpsc::UnboundedSender<HarnessLiveAnswer>,
     },
     Finished {
+        effective_effort: Option<String>,
         turn_index: u32,
         requested_model: Option<String>,
         usage: StepUsageMetrics,
@@ -479,7 +480,9 @@ impl TuiApp {
             (harness == InteractiveHarness::Codex)
                 .then(|| codex_requested_service_tier_label(&options).to_owned()),
         );
-        record.turns.last_mut().expect("first turn").acp_launch = acp_launch;
+        let first = record.turns.last_mut().expect("first turn");
+        first.acp_launch = acp_launch;
+        first.requested_effort = requested_effort(harness, &options);
         tab.session_id = record.id;
         let launch = begin_codex_session_turn(tab_id, &mut tab, options, Some(turn_index));
         if let Err(error) = self.add_interactive_session(record) {
@@ -586,6 +589,7 @@ impl TuiApp {
             options.harness_options.model.clone(),
             (harness == InteractiveHarness::Codex)
                 .then(|| codex_requested_service_tier_label(&options).to_owned()),
+            requested_effort(harness, &options),
             acp_launch,
         );
         let MainTabKind::CodexSession(tab) = &mut self.tabs[index].kind else {
@@ -679,6 +683,8 @@ impl TuiApp {
                     (harness == InteractiveHarness::Codex)
                         .then(|| codex_requested_service_tier_label(&options).to_owned()),
                 );
+                r.turns.last_mut().expect("Ask turn").requested_effort =
+                    requested_effort(harness, &options);
                 let ask = r.ask.as_mut().expect("Ask record");
                 let speed = ask.settings.codex_service_tier;
                 ask.settings = options.harness_options.clone();
@@ -884,6 +890,7 @@ impl TuiApp {
                 self.status_message = Some(format!("{harness} session is waiting for input"));
             }
             CodexSessionEvent::Finished {
+                effective_effort,
                 turn_index,
                 requested_model,
                 usage,
@@ -898,18 +905,18 @@ impl TuiApp {
                     let session_attachments = next_options.image_attachments.clone();
                     (tab_id, session_title, session_attachments)
                 });
-                let terminal_update = self.mark_interactive_session_turn_finished(
-                    InteractiveSessionTerminalResult::successful(
-                        session_id,
-                        turn_index,
-                        turn_generation,
-                        requested_model,
-                        completed_at,
-                        usage,
-                        request_usage,
-                    ),
-                    continuation,
+                let mut terminal = InteractiveSessionTerminalResult::successful(
+                    session_id,
+                    turn_index,
+                    turn_generation,
+                    requested_model,
+                    completed_at,
+                    usage,
+                    request_usage,
                 );
+                terminal.effective_effort = effective_effort;
+                let terminal_update =
+                    self.mark_interactive_session_turn_finished(terminal, continuation);
                 match terminal_update {
                     Ok(true) => {}
                     Ok(false) => {
@@ -2242,11 +2249,25 @@ async fn run_codex_session_turn(
     let mut params = codex_session_turn_start_params(&cwd, &options, &thread_id)?;
     if ask.is_some() {
         params["approvalPolicy"] = json!("never");
-        params["effort"] = json!(codex_session_effort(&options));
+    }
+    let model = options
+        .harness_options
+        .model
+        .as_deref()
+        .or_else(|| thread_response["model"].as_str());
+    effort::use_thread_model(&mut params, model);
+    if let Some(note) =
+        effort::unsupported(&state_dir, model, options.harness_options.effort.as_deref())
+    {
+        let event =
+            crate::artifacts::TranscriptEvent::tool_output(None, Some("codex".into()), note);
+        log_writer.write_semantic_event(&event)?;
+        push_codex_session_semantic_event(&output_buffer, identity.turn_generation, event);
     }
     let turn = client
         .turn_start(params, CODEX_SESSION_METHOD_TIMEOUT)
-        .await?;
+        .await
+        .map_err(|error| effort::failure(error, model, codex_session_effort(&options)))?;
     let turn_effective_service_tier = effective_service_tier_from_value(&turn);
     if let Some(effective) = turn_effective_service_tier.as_ref() {
         let _ = app_tx.send(codex_session_event_message(
@@ -2274,6 +2295,7 @@ async fn run_codex_session_turn(
     let result = wait_for_codex_session_turn(
         &mut client,
         CodexSessionTurnContext {
+            evidence: Some(effort::Evidence::started(&turn, &thread_id)),
             ask,
             identity,
             base_dir: &cwd,
@@ -2294,6 +2316,7 @@ async fn run_codex_session_turn(
 }
 
 struct CodexSessionTurnContext<'a> {
+    evidence: Option<effort::Evidence>,
     ask: Option<AskKey>,
     identity: CodexSessionTurnIdentity,
     base_dir: &'a Utf8Path,
@@ -2386,7 +2409,7 @@ fn persist_codex_session_terminal_success(
     let completed_at = OffsetDateTime::now_utc();
     let requested_model =
         normalized_optional_value(context.options.harness_options.model.as_deref());
-    let terminal_result = InteractiveSessionTerminalResult::successful(
+    let mut terminal_result = InteractiveSessionTerminalResult::successful(
         context.identity.session_id,
         context.identity.turn_index,
         context.identity.turn_generation,
@@ -2395,6 +2418,10 @@ fn persist_codex_session_terminal_success(
         usage,
         request_usage.clone(),
     );
+    if let Some(evidence) = &context.evidence {
+        terminal_result.requested_effort = Some(codex_session_effort(context.options).to_owned());
+        terminal_result.effective_effort = evidence.effective();
+    }
     if let Some(key) = context.ask {
         let dir = key.dir(context.state_dir);
         let transcript = ask_turn_paths(&dir, context.identity.turn_index).markdown;
@@ -2416,6 +2443,7 @@ fn persist_codex_session_terminal_success(
         )
     })?;
     Ok(CodexSessionEvent::Finished {
+        effective_effort: terminal_result.effective_effort,
         turn_index: context.identity.turn_index,
         requested_model,
         usage,
@@ -2480,7 +2508,7 @@ impl AskAnswer {
 
 async fn wait_for_codex_session_turn(
     client: &mut CodexPooledClient,
-    context: CodexSessionTurnContext<'_>,
+    mut context: CodexSessionTurnContext<'_>,
     log_writer: &mut CodexSessionLogWriter,
     thread_id: &str,
     turn_id: &str,
@@ -2517,6 +2545,9 @@ async fn wait_for_codex_session_turn(
         }
         match message {
             CodexAppServerMessage::Notification { method, params, .. } => {
+                if let Some(evidence) = &mut context.evidence {
+                    evidence.observe(&method, &params, thread_id, turn_id);
+                }
                 if method == "thread/settings/updated"
                     && let Some(effective_service_tier) =
                         effective_service_tier_from_settings(&params)
@@ -2581,7 +2612,27 @@ async fn wait_for_codex_session_turn(
                             continue;
                         }
                         if let Some(turn) = params.get("turn") {
-                            ensure_codex_session_turn_succeeded(turn)?;
+                            let model = context.options.harness_options.model.as_deref();
+                            let requested = codex_session_effort(context.options);
+                            ensure_codex_session_turn_succeeded(turn)
+                                .map_err(|error| effort::failure(error, model, requested))?;
+                            if let Some(note) = context
+                                .evidence
+                                .as_ref()
+                                .and_then(|e| e.mismatch(model, requested))
+                            {
+                                let event = crate::artifacts::TranscriptEvent::tool_output(
+                                    None,
+                                    Some("codex".into()),
+                                    note,
+                                );
+                                log_writer.write_semantic_event(&event)?;
+                                push_codex_session_semantic_event(
+                                    context.output_buffer,
+                                    context.identity.turn_generation,
+                                    event,
+                                );
+                            }
                         } else {
                             bail!("Codex app-server turn completed notification missing turn");
                         }
@@ -2845,17 +2896,6 @@ pub(super) fn codex_session_thread_start_params(
         "sandbox": codex_session_sandbox_label(options),
         "ephemeral": false,
         "threadSource": "forgra",
-        "reasoningEffort": codex_session_effort(options),
-        "config": {
-            "collaborationMode": {
-                "mode": codex_session_collaboration_mode(options),
-                "settings": {
-                    "model": options.harness_options.model.as_deref().unwrap_or(""),
-                    "reasoning_effort": codex_session_effort(options),
-                    "developer_instructions": null
-                }
-            }
-        }
     });
     if let Some(model) = options.harness_options.model.as_deref() {
         params["model"] = Value::String(model.to_owned());
@@ -2876,11 +2916,13 @@ pub(super) fn codex_session_turn_start_params(
         "approvalPolicy": "on-request",
         "approvalsReviewer": "user",
         "sandboxPolicy": codex_session_sandbox_policy(base_dir, options),
-        "reasoningEffort": codex_session_effort(options),
     });
-    if let Some(model) = &options.harness_options.model {
-        params["model"] = json!(model);
-    }
+    effort::configure(
+        &mut params,
+        options.harness_options.model.as_deref(),
+        codex_session_effort(options),
+        codex_session_collaboration_mode(options),
+    );
     params["serviceTier"] = options.harness_options.codex_speed().wire_value();
     Ok(params)
 }
@@ -2926,6 +2968,13 @@ fn service_tier_value(value: &Value) -> Option<String> {
         Value::Null => Some("standard".to_owned()),
         _ => None,
     }
+}
+
+fn requested_effort(
+    harness: InteractiveHarness,
+    options: &InteractiveLaunchOptions,
+) -> Option<String> {
+    (harness == InteractiveHarness::Codex).then(|| codex_session_effort(options).to_owned())
 }
 
 fn codex_session_effort(options: &InteractiveLaunchOptions) -> &str {
@@ -3597,6 +3646,10 @@ mod tests {
         let mut options = test_codex_launch_options("finish safely");
         options.harness_options.model = Some("gpt-5.3-codex".to_owned());
         let context = CodexSessionTurnContext {
+            evidence: Some(effort::Evidence::started(
+                &json!({"turn":{"id":"t","effort":"low"}}),
+                "thread",
+            )),
             ask: None,
             identity: CodexSessionTurnIdentity {
                 tab_id: 7,
@@ -3637,6 +3690,11 @@ mod tests {
         );
         let terminal_result: InteractiveSessionTerminalResult =
             read_json(interactive_session_terminal_result_path(&root, session_id)).unwrap();
+        assert_eq!(
+            terminal_result.requested_effort.as_deref(),
+            Some(codex_session_effort(&options))
+        );
+        assert_eq!(terminal_result.effective_effort.as_deref(), Some("low"));
         assert_eq!(terminal_result.format_version, 1);
         assert_eq!(terminal_result.session_id, session_id);
         assert_eq!(terminal_result.turn_index, 2);
@@ -3668,6 +3726,7 @@ mod tests {
             shared_codex_session_output_buffer(9, paths.markdown.clone(), app_tx.clone());
         let options = test_codex_launch_options("checkpoint failure");
         let context = CodexSessionTurnContext {
+            evidence: Some(effort::Evidence::default()),
             ask: None,
             identity: CodexSessionTurnIdentity {
                 tab_id: 9,

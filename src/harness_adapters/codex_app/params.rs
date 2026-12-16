@@ -15,12 +15,13 @@ pub(in crate::harness_adapters) fn codex_turn_start_params(
         "approvalPolicy": if request.harness_role == Some(HarnessRole::Fast) { "never" } else { "on-request" },
         "approvalsReviewer": "user",
         "sandboxPolicy": codex_sandbox_policy(request),
-        "reasoningEffort": codex_effort(request),
-        "collaborationMode": codex_collaboration_mode(request),
     });
-    if let Some(model) = request.options.model.as_deref() {
-        params["model"] = Value::String(model.to_owned());
-    }
+    crate::codex_app_server::effort::configure(
+        &mut params,
+        request.options.model.as_deref(),
+        request.codex_effort(),
+        codex_collaboration_mode_kind(request),
+    );
     params["serviceTier"] = request.options.codex_speed().wire_value();
     if request.output_format == StepArtifactFormat::Json {
         params["outputSchema"] = codex_strict_output_schema(&request.output_schema);
@@ -36,27 +37,12 @@ pub(in crate::harness_adapters) fn codex_thread_start_params(request: &HarnessRe
         "sandbox": codex_sandbox(request),
         "ephemeral": !request.execution.workspace.retain_thread,
         "threadSource": "forgra",
-        "reasoningEffort": codex_effort(request),
-        "config": {
-            "collaborationMode": codex_collaboration_mode(request)
-        }
     });
     if let Some(model) = request.options.model.as_deref() {
         params["model"] = Value::String(model.to_owned());
     }
     params["serviceTier"] = request.options.codex_speed().wire_value();
     params
-}
-
-fn codex_collaboration_mode(request: &HarnessRequest) -> Value {
-    json!({
-        "mode": codex_collaboration_mode_kind(request),
-        "settings": {
-            "model": request.options.model.as_deref().unwrap_or(""),
-            "reasoning_effort": codex_effort(request),
-            "developer_instructions": null
-        }
-    })
 }
 
 fn codex_collaboration_mode_kind(request: &HarnessRequest) -> &'static str {
@@ -129,10 +115,6 @@ fn codex_sandbox_policy(request: &HarnessRequest) -> Value {
             "type": "dangerFullAccess"
         }),
     }
-}
-
-fn codex_effort(request: &HarnessRequest) -> &str {
-    request.codex_effort()
 }
 
 fn codex_sandbox_mode(request: &HarnessRequest) -> CodexSandboxMode {

@@ -5484,6 +5484,7 @@ impl QueueExecutor {
                     Some(cwd.to_path_buf()),
                     project_environment,
                 )
+                .with_catalog_root(&repo.root)
                 .with_acp_recovery(acp_recovery)
                 .with_prompt_snapshot(item.prompt_snapshot.clone()),
             ),
@@ -6022,6 +6023,7 @@ impl QueueExecutor {
                     None,
                     project_environment,
                 )
+                .with_catalog_root(config_root)
                 .with_prompt_snapshot(item.prompt_snapshot.clone()),
             ),
         };
@@ -12777,6 +12779,10 @@ mod tests {
             .find(|request| request.step_id == "queue_conflict_resolution")
             .expect("resolver request");
         assert_eq!(resolver_request.cwd, resolver_worktree.join("pkg"));
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_eq!(request.catalog_root.as_ref(), Some(&root));
+        }
         assert_eq!(
             resolver_request.workspace_writable_root.as_ref(),
             Some(resolver_worktree)

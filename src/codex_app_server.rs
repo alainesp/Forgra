@@ -1,3 +1,5 @@
+pub(crate) mod effort;
+
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

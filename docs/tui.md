@@ -212,7 +212,7 @@ If Forgra finds `agy` but cannot verify its version or ACP support, Doctor shows
 
 ### Agent Progress
 
-Running Dashboard cards, including chats, show checklist progress and context usage on the bottom-right border, for example `List 2/5 · Ctx 16%`. A grouped card follows the displayed child. The border stays outside copied card text. When space permits, the workflow status row keeps the completed compaction count (`Compactions 2` or `Cmp 2` on narrow cards).
+Running Dashboard cards, including chats, show checklist progress and context usage on the bottom-right border, for example `List 2/5 · ctx 16%`. A grouped card follows the displayed child. The border stays outside copied card text. When space permits, the workflow status row keeps the completed compaction count (`Compactions 2` or `Cmp 2` on narrow cards).
 
 Narrow cards reserve space for context first, then the checklist. The card skips any reading that is missing or too wide. If neither reading fits, the border stays plain. Readings never truncate or resize the card.
 

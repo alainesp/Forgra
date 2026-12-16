@@ -922,15 +922,15 @@ fn dashboard_progress_follows_displayed_child_without_countdown() {
     }
     let text = render_to_text(&mut app, 180, 40);
     assert!(!text.contains("ETA "));
-    assert!(text.contains(" Ctx 42% ┘"), "{text}");
-    assert_eq!(text.matches("Ctx ").count(), 1, "{text}");
-    assert!(!text.contains("Ctx 63%"));
+    assert!(text.contains(" ctx 42% ┘"), "{text}");
+    assert_eq!(text.matches("ctx ").count(), 1, "{text}");
+    assert!(!text.contains("ctx 63%"));
     app.active_tasks.remove(&first_key);
     app.recent_tasks[1].metadata.status = TaskStatus::Completed;
     let text = render_to_text(&mut app, 180, 40);
     assert!(!text.contains("ETA "));
-    assert!(text.contains(" Ctx 63% ┘"), "{text}");
-    assert_eq!(text.matches("Ctx ").count(), 1, "{text}");
+    assert!(text.contains(" ctx 63% ┘"), "{text}");
+    assert_eq!(text.matches("ctx ").count(), 1, "{text}");
     app.abort_all_active_tasks();
 }
 
@@ -1081,9 +1081,9 @@ fn dashboard_running_chat_progress_stays_on_border_and_out_of_copied_text() {
     assert_eq!(card, before);
     let border = buffer_row_text(&buffer, card.bottom() - 1, card.x, card.width);
     assert!(border.starts_with('└'), "{border}");
-    assert!(border.ends_with(" List 1/1 · Ctx 42k ┘"), "{border}");
+    assert!(border.ends_with(" List 1/1 · ctx 42k ┘"), "{border}");
     let text = buffer_to_text(&buffer);
-    assert_eq!(text.matches("Ctx ").count(), 1);
+    assert_eq!(text.matches("ctx ").count(), 1);
     assert_eq!(text.matches("List ").count(), 1);
 
     take_test_clipboard_text();
@@ -1091,7 +1091,7 @@ fn dashboard_running_chat_progress_stays_on_border_and_out_of_copied_text() {
     app.copy_dashboard_card_text_selection_for_scope(scope);
     let copied = take_test_clipboard_text().unwrap();
     assert!(copied.contains(title));
-    assert!(!copied.contains("Ctx") && !copied.contains("List"));
+    assert!(!copied.contains("ctx") && !copied.contains("List"));
 }
 
 #[test]

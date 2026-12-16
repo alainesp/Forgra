@@ -3790,9 +3790,11 @@ fn dashboard_progress_label(
     };
 
     // Allocate space in priority order, then render in reading order.
-    let context = metadata
-        .context
-        .and_then(|ctx| fit(Span::styled(ctx.label(), ctx.style(muted, palette))));
+    let context = metadata.context.and_then(|ctx| {
+        let mut label = ctx.label();
+        label.make_ascii_lowercase();
+        fit(Span::styled(label, ctx.style(muted, palette)))
+    });
     let list = metadata
         .checklist
         .as_ref()
@@ -5559,9 +5561,9 @@ mod tests {
             capacity: Some(100),
         });
         for (width, expected) in [
-            (24, " List 2/5 · Ctx 16% "),
-            (23, " Ctx 16% "),
-            (13, " Ctx 16% "),
+            (24, " List 2/5 · ctx 16% "),
+            (23, " ctx 16% "),
+            (13, " ctx 16% "),
         ] {
             let line = label(&card, width).unwrap();
             assert_eq!(line.to_string(), expected);
@@ -5579,9 +5581,9 @@ mod tests {
                 capacity: Some(100),
             });
             let line = label(&card, 24).unwrap();
-            assert_eq!(line.to_string(), format!(" List 2/5 · Ctx {used}% "));
+            assert_eq!(line.to_string(), format!(" List 2/5 · ctx {used}% "));
             for span in line.spans {
-                let expected = if span.content.starts_with("Ctx") {
+                let expected = if span.content.starts_with("ctx") {
                     color
                 } else {
                     palette.muted
@@ -5589,6 +5591,11 @@ mod tests {
                 assert_eq!(span.style.fg, Some(expected));
             }
         }
+        card.aggregate_metadata.context = Some(Context {
+            used: 500,
+            capacity: None,
+        });
+        assert_eq!(label(&card, 13).unwrap().to_string(), " ctx 500 ");
         card.aggregate_metadata.context = Some(Context {
             used: 123_456_000,
             capacity: None,
@@ -6449,7 +6456,7 @@ mod tests {
             });
             card.aggregate_metadata.checklist = Some("2/5".into());
             let wide = dashboard_status_line(&card, 110, status, palette.muted_style(), palette);
-            assert!(!wide.to_string().contains("Ctx"));
+            assert!(!wide.to_string().contains("ctx"));
             assert!(!wide.to_string().contains("List"));
             assert!(wide.to_string().contains("Compactions 2"));
             assert_eq!(compact_width, dashboard_card_content_width(&card, mode));
